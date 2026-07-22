@@ -134,7 +134,7 @@ async fn seed_email_install(
             platform_org_id: BOT_EMAIL.to_string(),
             platform_base_url: None,
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "bot_email_address": BOT_EMAIL,
@@ -216,7 +216,7 @@ async fn email_install_validates_imap_smtp_creds() {
 
     // 1. Happy path: valid IMAP creds + plaintext Mailpit SMTP.
     let body = serde_json::json!({
-        "tenant_id": DEFAULT_TENANT_ID,
+        "org_id": DEFAULT_TENANT_ID,
         "bot_email_address": BOT_EMAIL,
         "imap_host": "127.0.0.1",
         "imap_port": fake_imap.port,
@@ -270,7 +270,7 @@ async fn email_install_validates_imap_smtp_creds() {
 
     // 2. Bad IMAP password → 400 + "IMAP LOGIN failed".  No new row.
     let bad_imap_body = serde_json::json!({
-        "tenant_id": DEFAULT_TENANT_ID,
+        "org_id": DEFAULT_TENANT_ID,
         "bot_email_address": "bot2@acme.com",
         "imap_host": "127.0.0.1",
         "imap_port": fake_imap.port,
@@ -309,7 +309,7 @@ async fn email_install_validates_imap_smtp_creds() {
     // 3. Bad SMTP port (point at a non-listening port) → 400 + "SMTP".
     let bad_smtp_port = 1; // ports 1 are typically unbound
     let bad_smtp_body = serde_json::json!({
-        "tenant_id": DEFAULT_TENANT_ID,
+        "org_id": DEFAULT_TENANT_ID,
         "bot_email_address": "bot3@acme.com",
         "imap_host": "127.0.0.1",
         "imap_port": fake_imap.port,
@@ -445,7 +445,7 @@ async fn mint_user_bind_token(state: &AppState, _sender_email: &str) -> String {
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "email".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         ah_user_id: "user-alice".to_string(),
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + 600,
@@ -461,7 +461,7 @@ async fn mint_project_bind_token(state: &AppState, workspace_id: &str) -> String
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "email".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         ah_user_id: "user-admin".to_string(),
         scope: CHAT_PROJECT_BIND_SCOPE.to_string(),
         exp: now + 600,

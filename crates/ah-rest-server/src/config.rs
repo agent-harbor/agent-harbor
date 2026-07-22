@@ -44,7 +44,7 @@ pub enum DeploymentMode {
     /// - Full JWT authentication required for all tenant-scoped endpoints
     /// - Tenant ID is extracted from JWT claims
     /// - Requests without valid JWT are rejected with 401 Unauthorized
-    /// - Requests with JWT missing tenant_id claim are rejected with 403 Forbidden
+    /// - Requests with JWT missing org_id claim are rejected with 403 Forbidden
     MultiTenant,
 }
 

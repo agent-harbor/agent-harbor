@@ -30,15 +30,15 @@
 //! use ah_local_db::TenantId;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000")?;
+//! let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000")?;
 //! let pool = sqlx::PgPool::connect("postgres://localhost/agent_harbor").await?;
 //!
 //! // Get partition name for a tenant
-//! let partition_name = partition_name_for_tenant(&tenant_id, "tasks");
+//! let partition_name = partition_name_for_tenant(&org_id, "tasks");
 //! println!("Partition name: {}", partition_name);
 //!
 //! // Create partitions for a new tenant
-//! create_tenant_partition(&pool, &tenant_id).await?;
+//! create_tenant_partition(&pool, &org_id).await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -47,7 +47,7 @@
 //!
 //! This implementation uses PostgreSQL's native partitioning feature with the
 //! LIST partitioning strategy. Each tenant gets its own partition based on the
-//! tenant_id column.
+//! org_id column.
 //!
 //! References:
 //! - https://www.postgresql.org/docs/current/ddl-partitioning.html
@@ -67,13 +67,13 @@ use sqlx::PgPool;
 /// ```
 /// # use ah_core::db::partitions::sanitize_tenant_id;
 /// # use ah_local_db::TenantId;
-/// let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
-/// let sanitized = sanitize_tenant_id(&tenant_id);
+/// let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
+/// let sanitized = sanitize_tenant_id(&org_id);
 /// assert_eq!(sanitized, "123e4567e89b12d3a456426614174000");
 /// ```
-pub fn sanitize_tenant_id(tenant_id: &TenantId) -> String {
+pub fn sanitize_tenant_id(org_id: &TenantId) -> String {
     // TenantId is already validated as a UUID, so we just need to remove hyphens
-    tenant_id.as_str().replace('-', "")
+    org_id.as_str().replace('-', "")
 }
 
 /// Generate a partition name for a tenant and table.
@@ -85,12 +85,12 @@ pub fn sanitize_tenant_id(tenant_id: &TenantId) -> String {
 /// ```
 /// # use ah_core::db::partitions::partition_name_for_tenant;
 /// # use ah_local_db::TenantId;
-/// let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
-/// let name = partition_name_for_tenant(&tenant_id, "tasks");
+/// let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
+/// let name = partition_name_for_tenant(&org_id, "tasks");
 /// assert_eq!(name, "tasks_tenant_123e4567e89b12d3a456426614174000");
 /// ```
-pub fn partition_name_for_tenant(tenant_id: &TenantId, table_name: &str) -> String {
-    format!("{}_tenant_{}", table_name, sanitize_tenant_id(tenant_id))
+pub fn partition_name_for_tenant(org_id: &TenantId, table_name: &str) -> String {
+    format!("{}_tenant_{}", table_name, sanitize_tenant_id(org_id))
 }
 
 /// Create partitions for a new tenant.
@@ -127,15 +127,15 @@ pub fn partition_name_for_tenant(tenant_id: &TenantId, table_name: &str) -> Stri
 /// # use ah_core::db::partitions::create_tenant_partition;
 /// # use ah_local_db::TenantId;
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000")?;
+/// let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000")?;
 /// let pool = sqlx::PgPool::connect("postgres://localhost/agent_harbor").await?;
 ///
-/// create_tenant_partition(&pool, &tenant_id).await?;
+/// create_tenant_partition(&pool, &org_id).await?;
 /// # Ok(())
 /// # }
 /// ```
-pub async fn create_tenant_partition(pool: &PgPool, tenant_id: &TenantId) -> crate::Result<()> {
-    let tenant_id_str = tenant_id.as_str();
+pub async fn create_tenant_partition(pool: &PgPool, org_id: &TenantId) -> crate::Result<()> {
+    let tenant_id_str = org_id.as_str();
 
     // List of tables that support tenant partitioning
     // Note: Currently, tables are not partitioned by default. This is prepared
@@ -149,11 +149,11 @@ pub async fn create_tenant_partition(pool: &PgPool, tenant_id: &TenantId) -> cra
     ];
 
     for table in tables {
-        let partition_name = partition_name_for_tenant(tenant_id, table);
+        let partition_name = partition_name_for_tenant(org_id, table);
 
         // Create partition using PostgreSQL's native partitioning
         // We use EXECUTE format() to safely construct the partition DDL
-        // The tenant_id is bound as a parameter to prevent SQL injection
+        // The org_id is bound as a parameter to prevent SQL injection
         let sql = format!(
             r#"
             DO $$
@@ -227,14 +227,14 @@ pub async fn create_tenant_partition(pool: &PgPool, tenant_id: &TenantId) -> cra
 /// # use ah_core::db::partitions::drop_tenant_partition;
 /// # use ah_local_db::TenantId;
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000")?;
+/// let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000")?;
 /// let pool = sqlx::PgPool::connect("postgres://localhost/agent_harbor").await?;
 ///
-/// drop_tenant_partition(&pool, &tenant_id).await?;
+/// drop_tenant_partition(&pool, &org_id).await?;
 /// # Ok(())
 /// # }
 /// ```
-pub async fn drop_tenant_partition(pool: &PgPool, tenant_id: &TenantId) -> crate::Result<()> {
+pub async fn drop_tenant_partition(pool: &PgPool, org_id: &TenantId) -> crate::Result<()> {
     let tables = vec![
         "tasks",
         "sessions",
@@ -244,7 +244,7 @@ pub async fn drop_tenant_partition(pool: &PgPool, tenant_id: &TenantId) -> crate
     ];
 
     for table in tables {
-        let partition_name = partition_name_for_tenant(tenant_id, table);
+        let partition_name = partition_name_for_tenant(org_id, table);
 
         // Drop partition if it exists
         // PostgreSQL will handle CASCADE automatically for dependent objects
@@ -267,50 +267,50 @@ mod tests {
 
     #[test]
     fn test_sanitize_tenant_id() {
-        let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
-        let sanitized = sanitize_tenant_id(&tenant_id);
+        let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let sanitized = sanitize_tenant_id(&org_id);
         assert_eq!(sanitized, "123e4567e89b12d3a456426614174000");
         assert!(!sanitized.contains('-'));
     }
 
     #[test]
     fn test_sanitize_default_tenant() {
-        let tenant_id = TenantId::default();
-        let sanitized = sanitize_tenant_id(&tenant_id);
+        let org_id = TenantId::default();
+        let sanitized = sanitize_tenant_id(&org_id);
         assert_eq!(sanitized, "00000000000000000000000000000000");
     }
 
     #[test]
     fn test_partition_name_for_tenant() {
-        let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
 
         assert_eq!(
-            partition_name_for_tenant(&tenant_id, "tasks"),
+            partition_name_for_tenant(&org_id, "tasks"),
             "tasks_tenant_123e4567e89b12d3a456426614174000"
         );
 
         assert_eq!(
-            partition_name_for_tenant(&tenant_id, "sessions"),
+            partition_name_for_tenant(&org_id, "sessions"),
             "sessions_tenant_123e4567e89b12d3a456426614174000"
         );
 
         assert_eq!(
-            partition_name_for_tenant(&tenant_id, "audit_events"),
+            partition_name_for_tenant(&org_id, "audit_events"),
             "audit_events_tenant_123e4567e89b12d3a456426614174000"
         );
     }
 
     #[test]
     fn test_partition_name_for_default_tenant() {
-        let tenant_id = TenantId::default();
-        let name = partition_name_for_tenant(&tenant_id, "tasks");
+        let org_id = TenantId::default();
+        let name = partition_name_for_tenant(&org_id, "tasks");
         assert_eq!(name, "tasks_tenant_00000000000000000000000000000000");
     }
 
     #[test]
     fn test_partition_name_is_valid_postgres_identifier() {
-        let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
-        let name = partition_name_for_tenant(&tenant_id, "tasks");
+        let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let name = partition_name_for_tenant(&org_id, "tasks");
 
         // PostgreSQL identifiers must:
         // - Start with a letter or underscore

@@ -121,7 +121,7 @@ pub fn install_to_org(install: &ChatOrgInstall) -> OrgInstall {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
-        tenant_id: install.tenant_id.clone(),
+        org_id: install.org_id.clone(),
         extra,
     }
 }
@@ -959,7 +959,7 @@ impl ProductionIrcDispatcher {
                         IRC_CHANNEL_TYPE,
                         &key,
                         &ctx.sender_nick,
-                        &claims.tenant_id,
+                        &claims.org_id,
                         &claims.ah_user_id,
                     )
                     .await
@@ -1052,7 +1052,7 @@ impl ProductionIrcDispatcher {
             .upsert(
                 IRC_CHANNEL_TYPE,
                 &platform_chat_id,
-                &claims.tenant_id,
+                &claims.org_id,
                 &workspace_id,
                 &claims.ah_user_id,
             )
@@ -1126,7 +1126,7 @@ impl ProductionIrcDispatcher {
             &pending_room_id,
             &key,
             &binding.ah_user_id,
-            &binding.tenant_id,
+            &binding.org_id,
             choices.clone(),
         );
 
@@ -1174,7 +1174,7 @@ impl ProductionIrcDispatcher {
             .upsert(
                 IRC_CHANNEL_TYPE,
                 &platform_chat_id,
-                &consumed.pick.tenant_id,
+                &consumed.pick.org_id,
                 &consumed.pick.choice.workspace_id,
                 &consumed.pick.ah_user_id,
             )
@@ -1283,7 +1283,7 @@ pub struct ConsumedPickForUser {
     /// Recovered `platform_chat_id` (the channel key the picker was
     /// opened in).
     pub room_key: String,
-    /// The picked workspace + the captured ah_user_id / tenant_id.
+    /// The picked workspace + the captured ah_user_id / org_id.
     pub pick: crate::channel_inbound::ConsumedPick,
 }
 

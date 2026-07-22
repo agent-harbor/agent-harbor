@@ -82,7 +82,7 @@ fn explicit_tenant(headers: &HeaderMap, query: &HashMap<String, String>) -> Opti
 /// headless) or is the single-user default, so those callers fall back to the
 /// header/query/default path unchanged.
 fn authenticated_tenant(tenant_ctx: Option<&TenantContext>) -> Option<String> {
-    let id = tenant_ctx?.tenant_id().as_str();
+    let id = tenant_ctx?.org_id().as_str();
     if id == ah_local_db::DEFAULT_TENANT_ID {
         None
     } else {

@@ -750,7 +750,7 @@ mod tests {
             id: "install-1".to_string(),
             channel_type: EMAIL_CHANNEL_TYPE.to_string(),
             bot_handle: bot_email.to_string(),
-            tenant_id: "tenant-1".to_string(),
+            org_id: "tenant-1".to_string(),
             extra: HashMap::from([(
                 "bot_email_address".to_string(),
                 serde_json::Value::String(bot_email.to_string()),

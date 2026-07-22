@@ -686,7 +686,7 @@ fn create_live_task_request(
     from_snapshot: Option<String>,
 ) -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: Some("live-devcontainer-task-launch".to_string()),
         prompt: "live devcontainer OCI task launch".to_string(),
         repo: RepoConfig {

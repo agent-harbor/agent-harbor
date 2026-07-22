@@ -228,11 +228,11 @@ pub enum QuotaError {
 /// to `DelegatedAgentsStore` directly.
 #[async_trait::async_trait]
 pub trait QuotaStore: Send + Sync {
-    /// Read an outbound counter for `(tenant_id, agent_id,
+    /// Read an outbound counter for `(org_id, agent_id,
     /// bucket_kind, bucket_key)`.  Returns 0 when no row exists.
     async fn read_outbound_counter(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         bucket_kind: BucketKind,
         bucket_key: &str,
@@ -244,7 +244,7 @@ pub trait QuotaStore: Send + Sync {
     /// undercount.
     async fn increment_outbound_counter(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         bucket_kind: BucketKind,
         bucket_key: &str,
@@ -255,7 +255,7 @@ pub trait QuotaStore: Send + Sync {
     /// when no row exists.
     async fn read_cost_total_cents(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         period_month: &str,
     ) -> Result<i64, QuotaError>;
@@ -267,7 +267,7 @@ pub trait QuotaStore: Send + Sync {
     /// completion finishes.
     async fn add_cost_cents(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         period_month: &str,
         cents: i64,
@@ -279,7 +279,7 @@ pub trait QuotaStore: Send + Sync {
     async fn set_paused_due_to_cost_budget(
         &self,
         agent_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         paused: bool,
     ) -> Result<(), QuotaError>;
 }
@@ -300,21 +300,21 @@ impl StoreBackedQuotaStore {
 impl QuotaStore for StoreBackedQuotaStore {
     async fn read_outbound_counter(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         bucket_kind: BucketKind,
         bucket_key: &str,
     ) -> Result<u64, QuotaError> {
         let store = DelegatedAgentsStore::new(self.pool.as_ref());
         store
-            .read_outbound_counter(tenant_id, agent_id, bucket_kind.as_db_str(), bucket_key)
+            .read_outbound_counter(org_id, agent_id, bucket_kind.as_db_str(), bucket_key)
             .await
             .map_err(|e| QuotaError::Storage(e.to_string()))
     }
 
     async fn increment_outbound_counter(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         bucket_kind: BucketKind,
         bucket_key: &str,
@@ -323,7 +323,7 @@ impl QuotaStore for StoreBackedQuotaStore {
         let store = DelegatedAgentsStore::new(self.pool.as_ref());
         store
             .increment_outbound_counter(
-                tenant_id,
+                org_id,
                 agent_id,
                 bucket_kind.as_db_str(),
                 bucket_key,
@@ -335,20 +335,20 @@ impl QuotaStore for StoreBackedQuotaStore {
 
     async fn read_cost_total_cents(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         period_month: &str,
     ) -> Result<i64, QuotaError> {
         let store = DelegatedAgentsStore::new(self.pool.as_ref());
         store
-            .read_cost_total_cents(tenant_id, agent_id, period_month)
+            .read_cost_total_cents(org_id, agent_id, period_month)
             .await
             .map_err(|e| QuotaError::Storage(e.to_string()))
     }
 
     async fn add_cost_cents(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         period_month: &str,
         cents: i64,
@@ -356,7 +356,7 @@ impl QuotaStore for StoreBackedQuotaStore {
     ) -> Result<i64, QuotaError> {
         let store = DelegatedAgentsStore::new(self.pool.as_ref());
         store
-            .add_cost_cents(tenant_id, agent_id, period_month, cents, now)
+            .add_cost_cents(org_id, agent_id, period_month, cents, now)
             .await
             .map_err(|e| QuotaError::Storage(e.to_string()))
     }
@@ -364,12 +364,12 @@ impl QuotaStore for StoreBackedQuotaStore {
     async fn set_paused_due_to_cost_budget(
         &self,
         agent_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         paused: bool,
     ) -> Result<(), QuotaError> {
         let store = DelegatedAgentsStore::new(self.pool.as_ref());
         store
-            .set_paused_due_to_cost_budget(agent_id, tenant_id, paused)
+            .set_paused_due_to_cost_budget(agent_id, org_id, paused)
             .await
             .map_err(|e| QuotaError::Storage(e.to_string()))
     }
@@ -496,7 +496,7 @@ impl<S: QuotaStore> QuotaGate<S> {
     async fn flip_pause_and_notify(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         budget_cents: i64,
         current_cents: i64,
         now: DateTime<Utc>,
@@ -505,7 +505,7 @@ impl<S: QuotaStore> QuotaGate<S> {
         // short-circuits on the cheaper flag read.  Failure to flip
         // the bit is logged but does not change the outcome (we still
         // reject).
-        match self.store.set_paused_due_to_cost_budget(&agent.id, tenant_id, true).await {
+        match self.store.set_paused_due_to_cost_budget(&agent.id, org_id, true).await {
             Ok(()) => {}
             Err(e) => {
                 tracing::warn!(
@@ -532,7 +532,7 @@ impl<S: QuotaStore> QuotaGate<S> {
         };
         let notif = build_cost_budget_exhausted_notification(
             agent,
-            tenant_id,
+            org_id,
             budget_cents,
             current_cents,
             now,
@@ -542,7 +542,7 @@ impl<S: QuotaStore> QuotaGate<S> {
                 target: "ah_delegated_agent_session::quota_gate",
                 error = %err,
                 delegated_agent_id = %agent.id,
-                tenant_id = %tenant_id,
+                org_id = %org_id,
                 "failed to publish DelegatedAgentCostBudgetExhausted notification; the durable pause flag is the source of truth",
             );
         }
@@ -564,7 +564,7 @@ impl<S: QuotaStore> QuotaGate<S> {
     pub async fn check_inbound(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         now: DateTime<Utc>,
     ) -> Result<QuotaDecision, QuotaError> {
         // Step 1: cost-budget short-circuit.
@@ -577,7 +577,7 @@ impl<S: QuotaStore> QuotaGate<S> {
         if agent.paused_due_to_cost_budget {
             let current = self
                 .store
-                .read_cost_total_cents(tenant_id, &agent.id, &month_bucket_key(now))
+                .read_cost_total_cents(org_id, &agent.id, &month_bucket_key(now))
                 .await?;
             return Ok(QuotaDecision::Reject {
                 reason: QuotaRejectReason::MonthlyCostBudgetExhausted {
@@ -593,10 +593,10 @@ impl<S: QuotaStore> QuotaGate<S> {
         if budget > 0 {
             let current = self
                 .store
-                .read_cost_total_cents(tenant_id, &agent.id, &month_bucket_key(now))
+                .read_cost_total_cents(org_id, &agent.id, &month_bucket_key(now))
                 .await?;
             if current >= budget {
-                self.flip_pause_and_notify(agent, tenant_id, budget, current, now).await;
+                self.flip_pause_and_notify(agent, org_id, budget, current, now).await;
                 return Ok(QuotaDecision::Reject {
                     reason: QuotaRejectReason::MonthlyCostBudgetExhausted {
                         limit_cents: budget,
@@ -614,7 +614,7 @@ impl<S: QuotaStore> QuotaGate<S> {
             let key = hour_bucket_key(now);
             let current = self
                 .store
-                .read_outbound_counter(tenant_id, &agent.id, BucketKind::InboundHour, &key)
+                .read_outbound_counter(org_id, &agent.id, BucketKind::InboundHour, &key)
                 .await?;
             if current >= u64::from(limit) {
                 return Ok(QuotaDecision::Reject {
@@ -639,7 +639,7 @@ impl<S: QuotaStore> QuotaGate<S> {
     pub async fn check_outbound(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         target_key: &str,
         now: DateTime<Utc>,
     ) -> Result<QuotaDecision, QuotaError> {
@@ -648,7 +648,7 @@ impl<S: QuotaStore> QuotaGate<S> {
         if agent.paused_due_to_cost_budget {
             let current = self
                 .store
-                .read_cost_total_cents(tenant_id, &agent.id, &month_bucket_key(now))
+                .read_cost_total_cents(org_id, &agent.id, &month_bucket_key(now))
                 .await?;
             return Ok(QuotaDecision::Reject {
                 reason: QuotaRejectReason::MonthlyCostBudgetExhausted {
@@ -664,10 +664,10 @@ impl<S: QuotaStore> QuotaGate<S> {
         if budget > 0 {
             let current = self
                 .store
-                .read_cost_total_cents(tenant_id, &agent.id, &month_bucket_key(now))
+                .read_cost_total_cents(org_id, &agent.id, &month_bucket_key(now))
                 .await?;
             if current >= budget {
-                self.flip_pause_and_notify(agent, tenant_id, budget, current, now).await;
+                self.flip_pause_and_notify(agent, org_id, budget, current, now).await;
                 return Ok(QuotaDecision::Reject {
                     reason: QuotaRejectReason::MonthlyCostBudgetExhausted {
                         limit_cents: budget,
@@ -683,7 +683,7 @@ impl<S: QuotaStore> QuotaGate<S> {
             let key = hour_bucket_key(now);
             let current = self
                 .store
-                .read_outbound_counter(tenant_id, &agent.id, BucketKind::Hour, &key)
+                .read_outbound_counter(org_id, &agent.id, BucketKind::Hour, &key)
                 .await?;
             if current >= u64::from(hour_limit) {
                 return Ok(QuotaDecision::Reject {
@@ -701,7 +701,7 @@ impl<S: QuotaStore> QuotaGate<S> {
             let key = day_bucket_key(now);
             let current = self
                 .store
-                .read_outbound_counter(tenant_id, &agent.id, BucketKind::Day, &key)
+                .read_outbound_counter(org_id, &agent.id, BucketKind::Day, &key)
                 .await?;
             if current >= u64::from(day_limit) {
                 return Ok(QuotaDecision::Reject {
@@ -721,7 +721,7 @@ impl<S: QuotaStore> QuotaGate<S> {
             let key = per_target_day_bucket_key(now, target_key);
             let current = self
                 .store
-                .read_outbound_counter(tenant_id, &agent.id, BucketKind::PerTargetDay, &key)
+                .read_outbound_counter(org_id, &agent.id, BucketKind::PerTargetDay, &key)
                 .await?;
             if current >= u64::from(target_limit) {
                 return Ok(QuotaDecision::Reject {
@@ -746,13 +746,13 @@ impl<S: QuotaStore> QuotaGate<S> {
     pub async fn record_outbound_dispatched(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         target_key: &str,
         now: DateTime<Utc>,
     ) -> Result<(), QuotaError> {
         self.store
             .increment_outbound_counter(
-                tenant_id,
+                org_id,
                 &agent.id,
                 BucketKind::Hour,
                 &hour_bucket_key(now),
@@ -761,7 +761,7 @@ impl<S: QuotaStore> QuotaGate<S> {
             .await?;
         self.store
             .increment_outbound_counter(
-                tenant_id,
+                org_id,
                 &agent.id,
                 BucketKind::Day,
                 &day_bucket_key(now),
@@ -771,7 +771,7 @@ impl<S: QuotaStore> QuotaGate<S> {
         if !target_key.is_empty() {
             self.store
                 .increment_outbound_counter(
-                    tenant_id,
+                    org_id,
                     &agent.id,
                     BucketKind::PerTargetDay,
                     &per_target_day_bucket_key(now, target_key),
@@ -788,12 +788,12 @@ impl<S: QuotaStore> QuotaGate<S> {
     pub async fn record_inbound_accepted(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         now: DateTime<Utc>,
     ) -> Result<(), QuotaError> {
         self.store
             .increment_outbound_counter(
-                tenant_id,
+                org_id,
                 &agent.id,
                 BucketKind::InboundHour,
                 &hour_bucket_key(now),
@@ -814,7 +814,7 @@ impl<S: QuotaStore> QuotaGate<S> {
 /// can render a per-period breakdown without re-querying the ledger.
 pub fn build_cost_budget_exhausted_notification(
     agent: &DelegatedAgent,
-    tenant_id: &str,
+    org_id: &str,
     budget_cents: i64,
     current_cents: i64,
     now: DateTime<Utc>,
@@ -826,8 +826,8 @@ pub fn build_cost_budget_exhausted_notification(
         serde_json::Value::String(agent.id.clone()),
     );
     extras.insert(
-        "tenant_id".into(),
-        serde_json::Value::String(tenant_id.to_string()),
+        "org_id".into(),
+        serde_json::Value::String(org_id.to_string()),
     );
     extras.insert("budget_cents".into(), serde_json::Value::from(budget_cents));
     extras.insert(
@@ -858,7 +858,7 @@ pub fn build_cost_budget_exhausted_notification(
 
     NewNotification {
         recipient: NotificationRecipient::Role {
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             role: "operator".to_string(),
         },
         kind: NotificationKind::DelegatedAgentCostBudgetExhausted,
@@ -929,11 +929,11 @@ impl InMemoryQuotaStore {
     /// Inspect the persistent pause bit for the given agent.  Useful
     /// in tests that assert the cost-budget exhaustion path flipped
     /// the flag.
-    pub fn is_paused_due_to_cost_budget(&self, tenant_id: &str, agent_id: &str) -> bool {
+    pub fn is_paused_due_to_cost_budget(&self, org_id: &str, agent_id: &str) -> bool {
         let inner = self.inner.lock().unwrap();
         inner
             .paused
-            .get(&(tenant_id.to_string(), agent_id.to_string()))
+            .get(&(org_id.to_string(), agent_id.to_string()))
             .copied()
             .unwrap_or(false)
     }
@@ -941,7 +941,7 @@ impl InMemoryQuotaStore {
     /// Read the raw counter value (without any quota checks).
     pub fn raw_counter(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         bucket_kind: BucketKind,
         bucket_key: &str,
@@ -950,7 +950,7 @@ impl InMemoryQuotaStore {
         inner
             .counters
             .get(&(
-                tenant_id.to_string(),
+                org_id.to_string(),
                 agent_id.to_string(),
                 bucket_kind.as_db_str().to_string(),
                 bucket_key.to_string(),
@@ -964,18 +964,18 @@ impl InMemoryQuotaStore {
 impl QuotaStore for InMemoryQuotaStore {
     async fn read_outbound_counter(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         bucket_kind: BucketKind,
         bucket_key: &str,
     ) -> Result<u64, QuotaError> {
         self.check_storage_error()?;
-        Ok(self.raw_counter(tenant_id, agent_id, bucket_kind, bucket_key))
+        Ok(self.raw_counter(org_id, agent_id, bucket_kind, bucket_key))
     }
 
     async fn increment_outbound_counter(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         bucket_kind: BucketKind,
         bucket_key: &str,
@@ -986,7 +986,7 @@ impl QuotaStore for InMemoryQuotaStore {
         let entry = inner
             .counters
             .entry((
-                tenant_id.to_string(),
+                org_id.to_string(),
                 agent_id.to_string(),
                 bucket_kind.as_db_str().to_string(),
                 bucket_key.to_string(),
@@ -998,7 +998,7 @@ impl QuotaStore for InMemoryQuotaStore {
 
     async fn read_cost_total_cents(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         period_month: &str,
     ) -> Result<i64, QuotaError> {
@@ -1007,7 +1007,7 @@ impl QuotaStore for InMemoryQuotaStore {
         Ok(inner
             .cost
             .get(&(
-                tenant_id.to_string(),
+                org_id.to_string(),
                 agent_id.to_string(),
                 period_month.to_string(),
             ))
@@ -1017,7 +1017,7 @@ impl QuotaStore for InMemoryQuotaStore {
 
     async fn add_cost_cents(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         period_month: &str,
         cents: i64,
@@ -1028,7 +1028,7 @@ impl QuotaStore for InMemoryQuotaStore {
         let entry = inner
             .cost
             .entry((
-                tenant_id.to_string(),
+                org_id.to_string(),
                 agent_id.to_string(),
                 period_month.to_string(),
             ))
@@ -1040,12 +1040,12 @@ impl QuotaStore for InMemoryQuotaStore {
     async fn set_paused_due_to_cost_budget(
         &self,
         agent_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         paused: bool,
     ) -> Result<(), QuotaError> {
         self.check_storage_error()?;
         let mut inner = self.inner.lock().unwrap();
-        inner.paused.insert((tenant_id.to_string(), agent_id.to_string()), paused);
+        inner.paused.insert((org_id.to_string(), agent_id.to_string()), paused);
         Ok(())
     }
 }
@@ -1074,7 +1074,7 @@ mod tests {
     ) -> DelegatedAgent {
         let mut a = sample_agent_with_scope(SessionScope::Thread);
         a.id = "agent-q".into();
-        a.tenant_id = "tenant-A".into();
+        a.org_id = "tenant-A".into();
         a.rate_outbound_per_hour = rate_per_hour;
         a.rate_outbound_per_day = rate_per_day;
         a.rate_outbound_per_target_per_day = rate_per_target;
@@ -1089,7 +1089,7 @@ mod tests {
         let store = Arc::new(InMemoryQuotaStore::new());
         let gate = QuotaGate::new(store);
         let d = gate
-            .check_outbound(&agent, &agent.tenant_id, "mastodon:account-42", now())
+            .check_outbound(&agent, &agent.org_id, "mastodon:account-42", now())
             .await
             .unwrap();
         assert!(d.is_allowed());
@@ -1122,7 +1122,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let d = gate.check_outbound(&agent, &agent.tenant_id, "tg:user-1", n).await.unwrap();
+        let d = gate.check_outbound(&agent, &agent.org_id, "tg:user-1", n).await.unwrap();
         match d {
             QuotaDecision::Reject {
                 reason: QuotaRejectReason::HourlyOutboundExceeded { limit, current },
@@ -1150,7 +1150,7 @@ mod tests {
             .increment_outbound_counter("tenant-A", "agent-q", BucketKind::PerTargetDay, &key, n)
             .await
             .unwrap();
-        let d = gate.check_outbound(&agent, &agent.tenant_id, target, n).await.unwrap();
+        let d = gate.check_outbound(&agent, &agent.org_id, target, n).await.unwrap();
         match d {
             QuotaDecision::Reject {
                 reason:
@@ -1174,7 +1174,7 @@ mod tests {
         agent.paused_due_to_cost_budget = true;
         let store = Arc::new(InMemoryQuotaStore::new());
         let gate = QuotaGate::new(store);
-        let d = gate.check_inbound(&agent, &agent.tenant_id, now()).await.unwrap();
+        let d = gate.check_inbound(&agent, &agent.org_id, now()).await.unwrap();
         match d {
             QuotaDecision::Reject {
                 reason: QuotaRejectReason::MonthlyCostBudgetExhausted { .. },
@@ -1192,7 +1192,7 @@ mod tests {
             .await
             .unwrap();
         let gate = QuotaGate::new(store.clone());
-        let d = gate.check_inbound(&agent, &agent.tenant_id, now()).await.unwrap();
+        let d = gate.check_inbound(&agent, &agent.org_id, now()).await.unwrap();
         match d {
             QuotaDecision::Reject {
                 reason:
@@ -1208,7 +1208,7 @@ mod tests {
         }
         // The flag should have been flipped.
         assert!(
-            store.is_paused_due_to_cost_budget(&agent.tenant_id, &agent.id),
+            store.is_paused_due_to_cost_budget(&agent.org_id, &agent.id),
             "the cost-budget exhaustion path must flip paused_due_to_cost_budget",
         );
     }
@@ -1219,7 +1219,7 @@ mod tests {
         let store = Arc::new(InMemoryQuotaStore::with_storage_error("backend down"));
         let gate = QuotaGate::new(store);
         let err = gate
-            .check_inbound(&agent, &agent.tenant_id, now())
+            .check_inbound(&agent, &agent.org_id, now())
             .await
             .expect_err("must surface storage error");
         match err {
@@ -1233,7 +1233,7 @@ mod tests {
         let store = Arc::new(InMemoryQuotaStore::with_storage_error("backend down"));
         let gate = QuotaGate::new(store);
         let err = gate
-            .check_outbound(&agent, &agent.tenant_id, "mastodon:account-1", now())
+            .check_outbound(&agent, &agent.org_id, "mastodon:account-1", now())
             .await
             .expect_err("must surface storage error");
         assert!(matches!(err, QuotaError::Storage(_)));
@@ -1245,12 +1245,12 @@ mod tests {
         let store = Arc::new(InMemoryQuotaStore::new());
         let gate = QuotaGate::new(store.clone());
         let target = "tg:user-1";
-        gate.record_outbound_dispatched(&agent, &agent.tenant_id, target, now())
+        gate.record_outbound_dispatched(&agent, &agent.org_id, target, now())
             .await
             .unwrap();
         assert_eq!(
             store.raw_counter(
-                &agent.tenant_id,
+                &agent.org_id,
                 &agent.id,
                 BucketKind::Hour,
                 &hour_bucket_key(now())
@@ -1259,7 +1259,7 @@ mod tests {
         );
         assert_eq!(
             store.raw_counter(
-                &agent.tenant_id,
+                &agent.org_id,
                 &agent.id,
                 BucketKind::Day,
                 &day_bucket_key(now())
@@ -1268,7 +1268,7 @@ mod tests {
         );
         assert_eq!(
             store.raw_counter(
-                &agent.tenant_id,
+                &agent.org_id,
                 &agent.id,
                 BucketKind::PerTargetDay,
                 &per_target_day_bucket_key(now(), target)
@@ -1283,22 +1283,22 @@ mod tests {
         // agent_id by construction; the counters MUST be partitioned
         // by tenant.
         let mut a1 = agent_with(2, 100, 100, 100.0);
-        a1.tenant_id = "T1".into();
+        a1.org_id = "T1".into();
         let mut a2 = agent_with(2, 100, 100, 100.0);
-        a2.tenant_id = "T2".into();
+        a2.org_id = "T2".into();
 
         let store = Arc::new(InMemoryQuotaStore::new());
         let gate = QuotaGate::new(store.clone());
 
         // Burn T1's hourly quota.
         let n = now();
-        gate.record_outbound_dispatched(&a1, &a1.tenant_id, "x", n).await.unwrap();
-        gate.record_outbound_dispatched(&a1, &a1.tenant_id, "x", n).await.unwrap();
-        let d = gate.check_outbound(&a1, &a1.tenant_id, "x", n).await.unwrap();
+        gate.record_outbound_dispatched(&a1, &a1.org_id, "x", n).await.unwrap();
+        gate.record_outbound_dispatched(&a1, &a1.org_id, "x", n).await.unwrap();
+        let d = gate.check_outbound(&a1, &a1.org_id, "x", n).await.unwrap();
         assert!(!d.is_allowed(), "T1 should now be capped");
 
         // T2 should still have full headroom.
-        let d = gate.check_outbound(&a2, &a2.tenant_id, "x", n).await.unwrap();
+        let d = gate.check_outbound(&a2, &a2.org_id, "x", n).await.unwrap();
         assert!(
             d.is_allowed(),
             "T2 must not observe T1's counters; got {d:?}",
@@ -1370,7 +1370,7 @@ mod tests {
             let now = Utc::now();
             let resp = ah_notification_routing::Notification {
                 id: uuid::Uuid::now_v7(),
-                tenant_id: "test-tenant".to_string(),
+                org_id: "test-tenant".to_string(),
                 recipient: notif.recipient.clone(),
                 kind: notif.kind,
                 urgency: notif.urgency,
@@ -1415,7 +1415,7 @@ mod tests {
         let notifier = Arc::new(RecordingNotificationRouter::new());
         let gate = QuotaGate::new(store.clone())
             .with_cost_budget_notifier(notifier.clone() as Arc<dyn NotificationRouter>);
-        let d = gate.check_inbound(&agent, &agent.tenant_id, now()).await.unwrap();
+        let d = gate.check_inbound(&agent, &agent.org_id, now()).await.unwrap();
         match d {
             QuotaDecision::Reject {
                 reason: QuotaRejectReason::MonthlyCostBudgetExhausted { .. },
@@ -1424,7 +1424,7 @@ mod tests {
         }
         // Durable flag was flipped.
         assert!(
-            store.is_paused_due_to_cost_budget(&agent.tenant_id, &agent.id),
+            store.is_paused_due_to_cost_budget(&agent.org_id, &agent.id),
             "cost-budget exhaustion must flip the durable pause flag",
         );
         // A single notification was published with the right kind +
@@ -1439,8 +1439,8 @@ mod tests {
         let n = &recorded[0];
         assert_eq!(n.kind, NotificationKind::DelegatedAgentCostBudgetExhausted);
         match &n.recipient {
-            NotificationRecipient::Role { tenant_id, role } => {
-                assert_eq!(tenant_id, &agent.tenant_id);
+            NotificationRecipient::Role { org_id, role } => {
+                assert_eq!(org_id, &agent.org_id);
                 assert_eq!(role, "operator");
             }
             other => panic!("expected Role{{ operator }} recipient, got {other:?}"),
@@ -1455,7 +1455,7 @@ mod tests {
         }
         let extras = &n.payload.extras;
         assert_eq!(extras["delegated_agent_id"], serde_json::json!(agent.id));
-        assert_eq!(extras["tenant_id"], serde_json::json!(agent.tenant_id));
+        assert_eq!(extras["org_id"], serde_json::json!(agent.org_id));
         assert_eq!(extras["budget_cents"], serde_json::json!(100));
         assert_eq!(extras["current_cents"], serde_json::json!(100));
         assert_eq!(
@@ -1477,7 +1477,7 @@ mod tests {
             .with_cost_budget_notifier(notifier.clone() as Arc<dyn NotificationRouter>);
 
         // First call: flag flips, one notification emitted.
-        let d = gate.check_inbound(&agent, &agent.tenant_id, now()).await.unwrap();
+        let d = gate.check_inbound(&agent, &agent.org_id, now()).await.unwrap();
         assert!(!d.is_allowed());
         assert_eq!(notifier.recorded().len(), 1);
 
@@ -1485,7 +1485,7 @@ mod tests {
         // In production, the next agent snapshot reads
         // `paused_due_to_cost_budget = true`, so we mirror that here.
         agent.paused_due_to_cost_budget = true;
-        let d2 = gate.check_inbound(&agent, &agent.tenant_id, now()).await.unwrap();
+        let d2 = gate.check_inbound(&agent, &agent.org_id, now()).await.unwrap();
         match d2 {
             QuotaDecision::Reject {
                 reason: QuotaRejectReason::MonthlyCostBudgetExhausted { .. },
@@ -1512,7 +1512,7 @@ mod tests {
         let gate = QuotaGate::new(store)
             .with_cost_budget_notifier(notifier.clone() as Arc<dyn NotificationRouter>);
         let err = gate
-            .check_inbound(&agent, &agent.tenant_id, now())
+            .check_inbound(&agent, &agent.org_id, now())
             .await
             .expect_err("must FAIL CLOSED on storage error");
         assert!(matches!(err, QuotaError::Storage(_)));
@@ -1540,7 +1540,7 @@ mod tests {
         notifier.set_publish_error(Some("router temporarily unavailable".into()));
         let gate = QuotaGate::new(store.clone())
             .with_cost_budget_notifier(notifier.clone() as Arc<dyn NotificationRouter>);
-        let d = gate.check_inbound(&agent, &agent.tenant_id, now()).await.unwrap();
+        let d = gate.check_inbound(&agent, &agent.org_id, now()).await.unwrap();
         match d {
             QuotaDecision::Reject {
                 reason: QuotaRejectReason::MonthlyCostBudgetExhausted { .. },
@@ -1551,7 +1551,7 @@ mod tests {
         // publish failed -- the durable observable is the load-bearing
         // signal.
         assert!(
-            store.is_paused_due_to_cost_budget(&agent.tenant_id, &agent.id),
+            store.is_paused_due_to_cost_budget(&agent.org_id, &agent.id),
             "publish failure must not regress the durable pause flag",
         );
         // No recorded publish (the error path didn't reach the

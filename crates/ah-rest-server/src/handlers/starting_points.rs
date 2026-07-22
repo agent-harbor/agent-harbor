@@ -572,11 +572,11 @@ async fn cloud_image_intent_tracking_status(
         r#"
         SELECT intent_json
         FROM cloud_image_intents
-        WHERE tenant_id = ?
+        WHERE org_id = ?
         ORDER BY updated_at ASC, logical_artifact_id ASC
         "#,
     )
-    .bind(tenant_ctx.tenant_id().as_str())
+    .bind(tenant_ctx.org_id().as_str())
     .fetch_all(state.db.pool())
     .await;
 
@@ -1569,7 +1569,7 @@ mod tests {
         sqlx::query(
             r#"
             INSERT INTO image_gc_reconciliation_runs (
-                tenant_id, run_id, source, status, started_at, finished_at, dry_run,
+                org_id, run_id, source, status, started_at, finished_at, dry_run,
                 adopted_in_flight_builds, deleted_orphaned_cloud_images,
                 stale_locks_removed, partial_finalizations_removed,
                 stale_create_intents_removed, reclaimed_cloud_storage_cost_micros,
@@ -1577,7 +1577,7 @@ mod tests {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
-        .bind(tenant.tenant_id().as_str())
+        .bind(tenant.org_id().as_str())
         .bind("malformed-reconciliation-source")
         .bind("manual-cli")
         .bind("succeeded")
@@ -1755,11 +1755,11 @@ mod tests {
         sqlx::query(
             r#"
             INSERT INTO cloud_image_intents
-                (tenant_id, logical_artifact_id, intent_json, updated_at)
+                (org_id, logical_artifact_id, intent_json, updated_at)
             VALUES (?, ?, ?, ?)
             "#,
         )
-        .bind(tenant.tenant_id().as_str())
+        .bind(tenant.org_id().as_str())
         .bind(&intent.logical_artifact_id)
         .bind(intent_json)
         .bind(now.to_rfc3339())

@@ -9,7 +9,7 @@
 //!   the WebUI hands the token to the user who then runs
 //!   `/connect <token>` inside the chat room to establish the binding.
 //! - `GET /api/v1/chat/rooms` — list bindings the running tenant can
-//!   see, with optional `?network=`, `?workspace_id=`, `?tenant_id=`
+//!   see, with optional `?network=`, `?workspace_id=`, `?org_id=`
 //!   filters.
 //! - `GET /api/v1/chat/rooms/{id}` — fetch one binding by primary key.
 //! - `DELETE /api/v1/chat/rooms/{id}` — revoke by primary key.
@@ -60,7 +60,7 @@ pub struct CreateRoomTokenRequest {
     /// authed tenant id (cross-tenant room-token mints are rejected
     /// 403).
     #[serde(default)]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     /// Optional override for the token TTL in seconds.  Capped server-
     /// side at 1 hour to limit replay window.
     #[serde(default)]
@@ -105,11 +105,11 @@ pub async fn create_room_token(
     // tenant mints.  This is a defense-in-depth check; the access
     // helper below would also catch it once Slice 3 lands the real
     // workspace-membership lookup.
-    let authed_tenant_id = tenant.tenant_id().as_str().to_string();
-    let tenant_id = req.tenant_id.unwrap_or_else(|| authed_tenant_id.clone());
-    if tenant_id != authed_tenant_id {
+    let authed_tenant_id = tenant.org_id().as_str().to_string();
+    let org_id = req.org_id.unwrap_or_else(|| authed_tenant_id.clone());
+    if org_id != authed_tenant_id {
         return Err(ServerError::Forbidden(format!(
-            "cannot mint a room-token for tenant '{tenant_id}' from authed tenant '{authed_tenant_id}'"
+            "cannot mint a room-token for tenant '{org_id}' from authed tenant '{authed_tenant_id}'"
         )));
     }
 
@@ -126,7 +126,7 @@ pub async fn create_room_token(
         .clone()
         .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
     let allowed = access_checker
-        .has_access(&tenant_id, &req.workspace_id, &ah_user_id)
+        .has_access(&org_id, &req.workspace_id, &ah_user_id)
         .await
         .map_err(|e| ServerError::Internal(format!("workspace access check: {e}")))?;
     if !allowed {
@@ -167,7 +167,7 @@ pub async fn create_room_token(
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: req.network.clone(),
-        tenant_id: tenant_id.clone(),
+        org_id: org_id.clone(),
         ah_user_id: ah_user_id.clone(),
         scope: CHAT_ROOM_BIND_SCOPE.to_string(),
         exp: now + ttl,
@@ -188,7 +188,7 @@ pub async fn create_room_token(
         id: "platform-bot".to_string(),
         channel_type: req.network.clone(),
         bot_handle: bot_username.clone(),
-        tenant_id: tenant_id.clone(),
+        org_id: org_id.clone(),
         extra: HashMap::new(),
     };
     let instructions = render_room_onboarding_instructions(req.network.as_str(), &install, &token)
@@ -277,7 +277,7 @@ pub struct RoomView {
     /// Platform-side chat id.
     pub platform_chat_id: String,
     /// Owning tenant.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Workspace the room is pinned to.
     pub workspace_id: String,
     /// AH user id who authorized the binding.
@@ -294,7 +294,7 @@ impl From<ChatRoomBinding> for RoomView {
             id: b.id,
             channel_type: b.channel_type,
             platform_chat_id: b.platform_chat_id,
-            tenant_id: b.tenant_id,
+            org_id: b.org_id,
             workspace_id: b.workspace_id,
             bound_by_ah_user_id: b.bound_by_ah_user_id,
             bound_at: b.bound_at,
@@ -322,7 +322,7 @@ pub struct ListRoomsQuery {
     /// Optional tenant filter.  Defaults to the authed tenant's view —
     /// when set, must equal the authed tenant id.
     #[serde(default)]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
 }
 
 /// `GET /api/v1/chat/rooms`.
@@ -331,12 +331,12 @@ pub async fn list_rooms(
     Extension(tenant): Extension<TenantContext>,
     Query(query): Query<ListRoomsQuery>,
 ) -> Result<Json<ListRoomsResponse>, ServerError> {
-    let authed_tenant_id = tenant.tenant_id().as_str().to_string();
+    let authed_tenant_id = tenant.org_id().as_str().to_string();
     // The privacy model: the running tenant can only see their own
-    // rooms.  An explicit `tenant_id` query param must match the
+    // rooms.  An explicit `org_id` query param must match the
     // authed tenant; otherwise we substitute the authed tenant so the
     // caller can't probe foreign-tenant data.
-    let tenant_filter = match query.tenant_id.as_deref() {
+    let tenant_filter = match query.org_id.as_deref() {
         Some(other) if other != authed_tenant_id => {
             return Err(ServerError::Forbidden(format!(
                 "cannot list rooms for tenant '{other}' from authed tenant '{authed_tenant_id}'"
@@ -348,7 +348,7 @@ pub async fn list_rooms(
     let filter = ChatRoomBindingListFilter {
         ah_user_id: None,
         channel_type: query.network,
-        tenant_id: tenant_filter,
+        org_id: tenant_filter,
         workspace_id: query.workspace_id,
     };
     let rooms = state
@@ -377,7 +377,7 @@ pub async fn get_room(
     };
     // Privacy preservation matching the M2 pattern: cross-tenant rows
     // are surfaced as 404, not 403, so the caller cannot probe row ids.
-    if binding.tenant_id != tenant.tenant_id().as_str() {
+    if binding.org_id != tenant.org_id().as_str() {
         return Err(ServerError::NotFound("room binding not found".to_string()));
     }
     Ok(Json(RoomView::from(binding)))
@@ -397,7 +397,7 @@ pub async fn delete_room(
     let Some(binding) = binding else {
         return Err(ServerError::NotFound("room binding not found".to_string()));
     };
-    if binding.tenant_id != tenant.tenant_id().as_str() {
+    if binding.org_id != tenant.org_id().as_str() {
         return Err(ServerError::NotFound("room binding not found".to_string()));
     }
     state

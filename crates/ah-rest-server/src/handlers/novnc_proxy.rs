@@ -108,7 +108,7 @@ async fn proxy_scoped(
     path: String,
     query: Option<String>,
 ) -> Response {
-    let caller = Some(tenant_ctx.tenant_id().as_str());
+    let caller = Some(tenant_ctx.org_id().as_str());
     match resolve_scoped_upstream(request_id, caller) {
         ScopedUpstream::Forbidden => {
             warn!(
@@ -728,7 +728,7 @@ mod tests {
     /// This is the M5 `test_login_surface_authorized_to_request_owner_only`
     /// acceptance case: it exercises the exact `resolve_scoped_upstream` path the
     /// `/novnc/{id}/…` proxy runs, with the caller identity being the tenant id
-    /// the tenant middleware resolves (`tenant_ctx.tenant_id()`), which is the
+    /// the tenant middleware resolves (`tenant_ctx.org_id()`), which is the
     /// same value the M5 create handler binds as the request `owner`.
     #[test]
     #[serial_test::serial(login_surface_registry)]

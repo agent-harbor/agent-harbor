@@ -64,7 +64,7 @@ pub type TenantId = String;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledTask {
     pub id: ScheduledTaskId,
-    pub tenant_id: TenantId,
+    pub org_id: TenantId,
     pub name: String,
     pub description: Option<String>,
     pub status: ScheduledTaskStatus,
@@ -288,7 +288,7 @@ pub enum ScheduledTaskSpec {
 pub struct ScheduledTaskRun {
     pub id: ScheduledTaskRunId,
     pub scheduled_task_id: ScheduledTaskId,
-    pub tenant_id: TenantId,
+    pub org_id: TenantId,
     /// When the fire was due.  The UNIQUE index on
     /// `(scheduled_task_id, fire_at)` deduplicates multi-host claims.
     pub fire_at: DateTime<Utc>,
@@ -359,7 +359,7 @@ pub struct ScheduledTaskRun {
 pub struct ScheduledTaskRunExtras {
     pub id: String,
     pub run_id: ScheduledTaskRunId,
-    pub tenant_id: TenantId,
+    pub org_id: TenantId,
     /// One-off prompt that replaces `task_spec.task_payload_json.prompt`
     /// when the dispatcher forwards the trigger to the regular task
     /// surface.  The stored task spec is not mutated.

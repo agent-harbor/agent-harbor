@@ -37,7 +37,7 @@ async fn seed_tenant(admin: &AnyPool, label: &str) -> anyhow::Result<SeededTenan
     let org_id = uuid::Uuid::new_v4().to_string();
     let slug = format!("{label}-{}", uniq());
     sqlx::query(
-        "INSERT INTO tenants (id, name, slug, status, plan, plan_seats_limit) \
+        "INSERT INTO orgs (id, name, slug, status, plan, plan_seats_limit) \
          VALUES ($1::uuid, $2, $3, 'active', 'team', 50)",
     )
     .bind(&org_id)

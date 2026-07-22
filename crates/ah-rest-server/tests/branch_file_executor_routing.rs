@@ -210,13 +210,13 @@ async fn spawn_server_with_mode(
     Harness { base_url, mock }
 }
 
-fn jwt_for_tenant(tenant_id: &str) -> String {
+fn jwt_for_tenant(org_id: &str) -> String {
     let claims = Claims {
         sub: "branch-file-test-user".to_string(),
         exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
         iss: None,
         aud: None,
-        tenant_id: Some(tenant_id.to_string()),
+        org_id: Some(org_id.to_string()),
         project_id: None,
         roles: vec!["user".to_string()],
     };

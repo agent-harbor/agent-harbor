@@ -4,7 +4,7 @@
 //! Tenant-scoped channel registry.
 //!
 //! This module replaces the old `.ah/channels.toml` filesystem registry.
-//! Every channel row carries a `tenant_id`; queries filter on it
+//! Every channel row carries a `org_id`; queries filter on it
 //! automatically so callers cannot accidentally read another tenant's
 //! data.  Tokens are never persisted in plaintext: they live in
 //! `channel_secrets` wrapped under the per-tenant DEK (envelope
@@ -311,7 +311,7 @@ pub trait ChannelStore: Send + Sync {
 
 /// A single row returned by [`ChannelStore::list_for_supervisor`].
 ///
-/// Carries the `tenant_id` explicitly (since this is the cross-tenant
+/// Carries the `org_id` explicitly (since this is the cross-tenant
 /// supervisor view) so the supervisor can build a tenant-scoped
 /// dispatcher from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,7 +319,7 @@ pub struct SupervisorChannelRow {
     /// Channel id.
     pub id: String,
     /// UUID of the tenant that owns this channel.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Channel type.
     pub channel_type: String,
     /// Telegram `chat_id` (M0/M1).  M2's deep-link flow leaves this `None`.
@@ -361,13 +361,13 @@ pub struct ChannelStats {
     /// Channel id.
     pub channel_id: String,
     /// Tenant owner.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Channel type.
     pub channel_type: String,
     /// Current row status (`active` | `paused` | `errored`).
     pub status: String,
     /// Total `channel_messages` rows tagged with this channel's
-    /// (channel_type, tenant_id) — both inbound and outbound directions.
+    /// (channel_type, org_id) — both inbound and outbound directions.
     pub message_count: i64,
     /// Latest message timestamp (Unix seconds) for the channel.  `None`
     /// when no message history exists.
@@ -422,11 +422,11 @@ impl DbChannelStore {
                    last_error, last_error_at,
                    transport, webhook_secret, webhook_url, production
             FROM channels
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(id)
-        .bind(tenant.tenant_id().as_str())
+        .bind(tenant.org_id().as_str())
         .fetch_optional(self.db.pool())
         .await?;
 
@@ -497,11 +497,11 @@ impl DbChannelStore {
             r#"
             SELECT nonce, ciphertext
             FROM channel_secrets
-            WHERE channel_id = ? AND tenant_id = ?
+            WHERE channel_id = ? AND org_id = ?
             "#,
         )
         .bind(id)
-        .bind(tenant.tenant_id().as_str())
+        .bind(tenant.org_id().as_str())
         .fetch_optional(self.db.pool())
         .await?;
         let Some(row) = row else { return Ok(None) };
@@ -538,14 +538,14 @@ impl ChannelStore for DbChannelStore {
         sqlx::query(
             r#"
             INSERT INTO channels
-                (id, tenant_id, channel_type, chat_id, purpose, status,
+                (id, org_id, channel_type, chat_id, purpose, status,
                  agent, workspace_path, model, config_json,
                  created_at, updated_at, transport, production)
             VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
-        .bind(tenant.tenant_id().as_str())
+        .bind(tenant.org_id().as_str())
         .bind(&params.channel_type)
         .bind(&params.chat_id)
         .bind(&params.purpose)
@@ -587,11 +587,11 @@ impl ChannelStore for DbChannelStore {
                    last_error, last_error_at,
                    transport, webhook_secret, webhook_url, production
             FROM channels
-            WHERE tenant_id = ?
+            WHERE org_id = ?
             ORDER BY created_at ASC, id ASC
             "#,
         )
-        .bind(tenant.tenant_id().as_str())
+        .bind(tenant.org_id().as_str())
         .fetch_all(self.db.pool())
         .await?;
 
@@ -656,7 +656,7 @@ impl ChannelStore for DbChannelStore {
                 webhook_secret = ?,
                 webhook_url = ?,
                 production = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(&channel_type)
@@ -673,7 +673,7 @@ impl ChannelStore for DbChannelStore {
         .bind(&webhook_url)
         .bind(if production { 1i64 } else { 0i64 })
         .bind(id)
-        .bind(tenant.tenant_id().as_str())
+        .bind(tenant.org_id().as_str())
         .execute(self.db.pool())
         .await?;
 
@@ -689,15 +689,15 @@ impl ChannelStore for DbChannelStore {
         // for SQLite when foreign_keys=ON.  We DELETE the secret row
         // explicitly as well to keep behaviour consistent across backends
         // and across PRAGMA states.
-        sqlx::query("DELETE FROM channel_secrets WHERE channel_id = ? AND tenant_id = ?")
+        sqlx::query("DELETE FROM channel_secrets WHERE channel_id = ? AND org_id = ?")
             .bind(id)
-            .bind(tenant.tenant_id().as_str())
+            .bind(tenant.org_id().as_str())
             .execute(self.db.pool())
             .await?;
 
-        let result = sqlx::query("DELETE FROM channels WHERE id = ? AND tenant_id = ?")
+        let result = sqlx::query("DELETE FROM channels WHERE id = ? AND org_id = ?")
             .bind(id)
-            .bind(tenant.tenant_id().as_str())
+            .bind(tenant.org_id().as_str())
             .execute(self.db.pool())
             .await?;
         if result.rows_affected() == 0 {
@@ -714,9 +714,9 @@ impl ChannelStore for DbChannelStore {
     ) -> Result<(), ChannelStoreError> {
         // Confirm the channel exists in this tenant before touching the secret.
         let exists: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM channels WHERE id = ? AND tenant_id = ?")
+            sqlx::query_as("SELECT COUNT(*) FROM channels WHERE id = ? AND org_id = ?")
                 .bind(id)
-                .bind(tenant.tenant_id().as_str())
+                .bind(tenant.org_id().as_str())
                 .fetch_one(self.db.pool())
                 .await?;
         if exists.0 == 0 {
@@ -725,9 +725,9 @@ impl ChannelStore for DbChannelStore {
 
         match plaintext {
             None => {
-                sqlx::query("DELETE FROM channel_secrets WHERE channel_id = ? AND tenant_id = ?")
+                sqlx::query("DELETE FROM channel_secrets WHERE channel_id = ? AND org_id = ?")
                     .bind(id)
-                    .bind(tenant.tenant_id().as_str())
+                    .bind(tenant.org_id().as_str())
                     .execute(self.db.pool())
                     .await?;
             }
@@ -739,7 +739,7 @@ impl ChannelStore for DbChannelStore {
                 sqlx::query(
                     r#"
                     INSERT INTO channel_secrets
-                        (channel_id, tenant_id, nonce, ciphertext, created_at, updated_at)
+                        (channel_id, org_id, nonce, ciphertext, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(channel_id) DO UPDATE SET
                         nonce = excluded.nonce,
@@ -748,7 +748,7 @@ impl ChannelStore for DbChannelStore {
                     "#,
                 )
                 .bind(id)
-                .bind(tenant.tenant_id().as_str())
+                .bind(tenant.org_id().as_str())
                 .bind(&wrapped.nonce)
                 .bind(&wrapped.ciphertext)
                 .bind(&now)
@@ -771,7 +771,7 @@ impl ChannelStore for DbChannelStore {
     async fn list_for_supervisor(&self) -> Result<Vec<SupervisorChannelRow>, ChannelStoreError> {
         let rows = sqlx::query(
             r#"
-            SELECT id, tenant_id, channel_type, chat_id, purpose, status, agent,
+            SELECT id, org_id, channel_type, chat_id, purpose, status, agent,
                    workspace_path, model, config_json,
                    transport, webhook_secret, webhook_url, production
             FROM channels
@@ -795,7 +795,7 @@ impl ChannelStore for DbChannelStore {
             });
             out.push(SupervisorChannelRow {
                 id: row.try_get("id")?,
-                tenant_id: row.try_get("tenant_id")?,
+                org_id: row.try_get("org_id")?,
                 channel_type: row.try_get("channel_type")?,
                 chat_id: row.try_get("chat_id")?,
                 purpose: row.try_get("purpose")?,
@@ -826,14 +826,14 @@ impl ChannelStore for DbChannelStore {
             SET last_error = ?,
                 last_error_at = ?,
                 updated_at = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(reason)
         .bind(&now)
         .bind(&now)
         .bind(id)
-        .bind(tenant.tenant_id().as_str())
+        .bind(tenant.org_id().as_str())
         .execute(self.db.pool())
         .await?;
         if result.rows_affected() == 0 {
@@ -852,12 +852,12 @@ impl ChannelStore for DbChannelStore {
         let count: (i64,) = sqlx::query_as(
             r#"
             SELECT COUNT(*) FROM channels
-            WHERE tenant_id = ?
+            WHERE org_id = ?
               AND channel_type = 'telegram'
               AND (purpose IS NULL OR purpose != 'platform')
             "#,
         )
-        .bind(tenant.tenant_id().as_str())
+        .bind(tenant.org_id().as_str())
         .fetch_one(self.db.pool())
         .await?;
         Ok(count.0.max(0) as u32)
@@ -872,7 +872,7 @@ impl ChannelStore for DbChannelStore {
         }
         let row = sqlx::query(
             r#"
-            SELECT id, tenant_id, channel_type, chat_id, purpose, status, agent,
+            SELECT id, org_id, channel_type, chat_id, purpose, status, agent,
                    workspace_path, model, config_json,
                    transport, webhook_secret, webhook_url, production
             FROM channels
@@ -894,7 +894,7 @@ impl ChannelStore for DbChannelStore {
         });
         Ok(Some(SupervisorChannelRow {
             id: row.try_get("id")?,
-            tenant_id: row.try_get("tenant_id")?,
+            org_id: row.try_get("org_id")?,
             channel_type: row.try_get("channel_type")?,
             chat_id: row.try_get("chat_id")?,
             purpose: row.try_get("purpose")?,
@@ -914,18 +914,18 @@ impl ChannelStore for DbChannelStore {
         &self,
         tenant: &TenantContext,
     ) -> Result<Vec<ChannelStats>, ChannelStoreError> {
-        let tenant_id = tenant.tenant_id().as_str();
+        let org_id = tenant.org_id().as_str();
         // Step 1: load every channel row for the tenant with the
         // metadata needed by the observability surface.
         let rows = sqlx::query(
             r#"
-            SELECT id, tenant_id, channel_type, status, last_error, last_error_at
+            SELECT id, org_id, channel_type, status, last_error, last_error_at
             FROM channels
-            WHERE tenant_id = ?
+            WHERE org_id = ?
             ORDER BY created_at ASC, id ASC
             "#,
         )
-        .bind(tenant_id)
+        .bind(org_id)
         .fetch_all(self.db.pool())
         .await?;
 
@@ -938,17 +938,17 @@ impl ChannelStore for DbChannelStore {
             let last_error_at: Option<String> = row.try_get("last_error_at").ok();
 
             // Step 2: roll up per-channel message counts and the latest
-            // message timestamp.  Scoped by (tenant_id, channel_type) so
+            // message timestamp.  Scoped by (org_id, channel_type) so
             // each row's stats reflect what the dispatcher persisted via
             // ChannelMessageStore for that channel transport.
             let agg = sqlx::query(
                 r#"
                 SELECT COUNT(*) AS msg_count, MAX(timestamp) AS last_ts
                 FROM channel_messages
-                WHERE tenant_id = ? AND channel_type = ?
+                WHERE org_id = ? AND channel_type = ?
                 "#,
             )
-            .bind(tenant_id)
+            .bind(org_id)
             .bind(&channel_type)
             .fetch_one(self.db.pool())
             .await?;
@@ -957,7 +957,7 @@ impl ChannelStore for DbChannelStore {
 
             out.push(ChannelStats {
                 channel_id,
-                tenant_id: tenant_id.to_string(),
+                org_id: org_id.to_string(),
                 channel_type,
                 status,
                 message_count,
@@ -1173,12 +1173,12 @@ mod tests {
             .id;
 
         // Snapshot the wrapped ciphertexts so we can prove they changed.
-        async fn snapshot(db: &Database, tenant_id: &str, channel_id: &str) -> (Vec<u8>, Vec<u8>) {
+        async fn snapshot(db: &Database, org_id: &str, channel_id: &str) -> (Vec<u8>, Vec<u8>) {
             let row = sqlx::query(
-                "SELECT nonce, ciphertext FROM channel_secrets WHERE channel_id = ? AND tenant_id = ?",
+                "SELECT nonce, ciphertext FROM channel_secrets WHERE channel_id = ? AND org_id = ?",
             )
             .bind(channel_id)
-            .bind(tenant_id)
+            .bind(org_id)
             .fetch_one(db.pool())
             .await
             .unwrap();
@@ -1187,16 +1187,16 @@ mod tests {
             (nonce, ct)
         }
 
-        let before_1 = snapshot(&db, tenant_t.tenant_id().as_str(), &id_1).await;
-        let before_2 = snapshot(&db, tenant_t.tenant_id().as_str(), &id_2).await;
-        let before_3 = snapshot(&db, tenant_t.tenant_id().as_str(), &id_3).await;
+        let before_1 = snapshot(&db, tenant_t.org_id().as_str(), &id_1).await;
+        let before_2 = snapshot(&db, tenant_t.org_id().as_str(), &id_2).await;
+        let before_3 = snapshot(&db, tenant_t.org_id().as_str(), &id_3).await;
 
         // Snapshot the wrapped DEK too — it should change after rotation.
-        async fn dek_snapshot(db: &Database, tenant_id: &str) -> (Vec<u8>, Vec<u8>) {
+        async fn dek_snapshot(db: &Database, org_id: &str) -> (Vec<u8>, Vec<u8>) {
             let row = sqlx::query(
-                "SELECT wrapped_dek_nonce, wrapped_dek_ciphertext FROM tenant_data_keys WHERE tenant_id = ?",
+                "SELECT wrapped_dek_nonce, wrapped_dek_ciphertext FROM tenant_data_keys WHERE org_id = ?",
             )
-            .bind(tenant_id)
+            .bind(org_id)
             .fetch_one(db.pool())
             .await
             .unwrap();
@@ -1204,21 +1204,21 @@ mod tests {
             let ct: Vec<u8> = row.try_get("wrapped_dek_ciphertext").unwrap();
             (nonce, ct)
         }
-        let dek_before = dek_snapshot(&db, tenant_t.tenant_id().as_str()).await;
+        let dek_before = dek_snapshot(&db, tenant_t.org_id().as_str()).await;
 
         // Rotate.
         dek_manager.rotate_tenant_key(&tenant_t).await.expect("rotate");
 
         // After rotation: every channel_secrets row must have changed.
-        let after_1 = snapshot(&db, tenant_t.tenant_id().as_str(), &id_1).await;
-        let after_2 = snapshot(&db, tenant_t.tenant_id().as_str(), &id_2).await;
-        let after_3 = snapshot(&db, tenant_t.tenant_id().as_str(), &id_3).await;
+        let after_1 = snapshot(&db, tenant_t.org_id().as_str(), &id_1).await;
+        let after_2 = snapshot(&db, tenant_t.org_id().as_str(), &id_2).await;
+        let after_3 = snapshot(&db, tenant_t.org_id().as_str(), &id_3).await;
         assert_ne!(before_1, after_1, "channel 1 ciphertext must change");
         assert_ne!(before_2, after_2, "channel 2 ciphertext must change");
         assert_ne!(before_3, after_3, "channel 3 ciphertext must change");
 
         // The wrapped DEK changed too.
-        let dek_after = dek_snapshot(&db, tenant_t.tenant_id().as_str()).await;
+        let dek_after = dek_snapshot(&db, tenant_t.org_id().as_str()).await;
         assert_ne!(dek_before, dek_after, "wrapped DEK must change");
 
         // …but the plaintext tokens must still round-trip via the public API.
@@ -1319,7 +1319,7 @@ mod tests {
         );
 
         // Cross-tenant lookup by webhook secret round-trips, including
-        // returning the right tenant_id even when the caller has no
+        // returning the right org_id even when the caller has no
         // tenant context of their own.
         store
             .update(
@@ -1336,7 +1336,7 @@ mod tests {
         let by_secret = store.find_by_webhook_secret("abcd1234").await.expect("find_by_secret");
         let by_secret = by_secret.expect("must find row by secret");
         assert_eq!(by_secret.id, id);
-        assert_eq!(by_secret.tenant_id, tenant_a.tenant_id().as_str());
+        assert_eq!(by_secret.org_id, tenant_a.org_id().as_str());
         assert_eq!(by_secret.transport, "webhook");
 
         // Wrong secret returns None (and doesn't leak which tenants exist).

@@ -67,7 +67,7 @@ struct CapturedLaunchRequest {
     #[serde(default)]
     server_ca_pin_sha256: String,
     #[serde(default)]
-    tenant_id: Option<String>,
+    org_id: Option<String>,
     #[serde(default)]
     project_id: Option<String>,
     #[serde(default)]
@@ -156,7 +156,7 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
         server_url: &base_url,
         fleet_url: None,
         server_ca_pin_sha256: "0123456789abcdef",
-        tenant_id: Some("lr3-cli-tenant"),
+        org_id: Some("lr3-cli-tenant"),
         project_id: Some("lr3-cli-project"),
         enrollment_timeout_ms: Some(5_000),
         credential_files: Vec::new(),
@@ -196,7 +196,7 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
     assert_eq!(body.owner_rest_base_url.as_deref(), Some(base_url.as_str()));
     assert_eq!(body.server_url, base_url);
     assert_eq!(body.server_ca_pin_sha256, "0123456789abcdef");
-    assert_eq!(body.tenant_id.as_deref(), Some("lr3-cli-tenant"));
+    assert_eq!(body.org_id.as_deref(), Some("lr3-cli-tenant"));
     assert_eq!(body.project_id.as_deref(), Some("lr3-cli-project"));
     assert_eq!(body.enrollment_timeout_ms, Some(5_000));
     assert_eq!(body.output_files, vec!["target/ah-review/report.json"]);
@@ -231,7 +231,7 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
         server_url: &base_url,
         fleet_url: None,
         server_ca_pin_sha256: "",
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         enrollment_timeout_ms: None,
         credential_files: Vec::new(),
@@ -258,7 +258,7 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
     assert_eq!(body.model, None);
     assert_eq!(body.acp_agent_cmd, None);
     assert_eq!(body.fs_snapshots, None);
-    assert_eq!(body.tenant_id, None);
+    assert_eq!(body.org_id, None);
     assert_eq!(body.project_id, None);
     assert_eq!(body.enrollment_timeout_ms, None);
 }
@@ -339,7 +339,7 @@ async fn cli_thin_client_propagates_timeout_status() {
         server_url: &base_url,
         fleet_url: None,
         server_ca_pin_sha256: "",
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         enrollment_timeout_ms: None,
         credential_files: Vec::new(),
@@ -378,7 +378,7 @@ async fn cli_thin_client_propagates_error_status() {
         server_url: &base_url,
         fleet_url: None,
         server_ca_pin_sha256: "",
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         enrollment_timeout_ms: None,
         credential_files: Vec::new(),

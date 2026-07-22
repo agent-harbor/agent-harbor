@@ -359,7 +359,7 @@ pub struct VmStageConfig<'a> {
     /// TLS pin recorded in the payload.
     pub server_ca_pin_sha256: &'a str,
     /// Tenant id stamped into the JWT scope.
-    pub tenant_id: &'a str,
+    pub org_id: &'a str,
     /// Optional project id; falls back to [`DEFAULT_PROJECT_ID`].
     pub project_id: Option<&'a str>,
     /// Capability hint stamped into the JWT scope (recorded for
@@ -453,7 +453,7 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
     let project_id = cfg.project_id.map(|s| s.to_string());
     let scope = BootstrapTokenScope {
         vm_id: vm_id.to_string(),
-        tenant_id: cfg.tenant_id.to_string(),
+        org_id: cfg.org_id.to_string(),
         project_id,
         feature_set_hint: cfg.feature_set_hint.to_vec(),
         expires_at: None,
@@ -494,7 +494,7 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
     };
     let payload = BootstrapPayload::new(
         vm_id,
-        cfg.tenant_id,
+        cfg.org_id,
         cfg.project_id.unwrap_or(DEFAULT_PROJECT_ID),
         creator,
         enrollment,
@@ -575,7 +575,7 @@ pub async fn run_session_via_enrolled_vm(cfg: VmSessionLaunchConfig) -> Result<E
         server_url: &cfg.server_url,
         fleet_url: None,
         server_ca_pin_sha256: &cfg.server_ca_pin_sha256,
-        tenant_id: DEFAULT_TENANT_ID,
+        org_id: DEFAULT_TENANT_ID,
         project_id: Some(DEFAULT_PROJECT_ID),
         feature_set_hint: &[],
     };
@@ -674,7 +674,7 @@ pub async fn await_enrollment(
 
 /// Validate a minted JWT against `issuer` and return the decoded
 /// claims. Convenience wrapper over `issuer.validate()` so tests can
-/// assert on `vm_id` / `tenant_id` / `feature_set_hint`.
+/// assert on `vm_id` / `org_id` / `feature_set_hint`.
 pub fn validate_minted_token(
     issuer: &BootstrapTokenIssuer,
     token: &str,
@@ -883,7 +883,7 @@ pub struct VmSessionLaunchRestRequest<'a> {
     pub fleet_url: Option<&'a str>,
     pub server_ca_pin_sha256: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<&'a str>,
+    pub org_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1008,7 +1008,7 @@ mod tests {
             server_url: "http://127.0.0.1:3001",
             fleet_url: Some("https://127.0.0.1:4433"),
             server_ca_pin_sha256: "",
-            tenant_id: Some("tenant"),
+            org_id: Some("tenant"),
             project_id: Some("project"),
             enrollment_timeout_ms: Some(1_000),
             credential_files: Vec::new(),

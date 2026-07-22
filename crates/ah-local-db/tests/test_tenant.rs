@@ -6,7 +6,7 @@
 //! These tests verify that:
 //! - All Store types require TenantContext
 //! - SELECT queries only return data for the specified tenant
-//! - INSERT queries automatically use tenant_id from context
+//! - INSERT queries automatically use org_id from context
 //! - UPDATE/DELETE operations fail silently for cross-tenant access
 //! - SystemContext provides cross-tenant access for admin operations
 
@@ -133,7 +133,7 @@ async fn test_cross_tenant_get_by_id_returns_none() {
 
 /// Test that updating another tenant's record fails silently.
 ///
-/// The UPDATE query includes `WHERE tenant_id = ?`, so attempting to update
+/// The UPDATE query includes `WHERE org_id = ?`, so attempting to update
 /// a task from a different tenant will result in 0 rows affected (no error).
 #[tokio::test]
 async fn test_cross_tenant_update_fails() {
@@ -180,7 +180,7 @@ async fn test_cross_tenant_update_fails() {
 
 /// Test that deleting another tenant's record fails silently.
 ///
-/// The DELETE query includes `WHERE tenant_id = ?`, so attempting to delete
+/// The DELETE query includes `WHERE org_id = ?`, so attempting to delete
 /// a task from a different tenant will result in 0 rows affected (no error).
 #[tokio::test]
 async fn test_cross_tenant_delete_fails() {
@@ -217,19 +217,19 @@ async fn test_cross_tenant_delete_fails() {
     );
 }
 
-/// Test that INSERT automatically uses tenant_id from TenantContext.
+/// Test that INSERT automatically uses org_id from TenantContext.
 ///
-/// The developer should not be able to accidentally omit tenant_id or
+/// The developer should not be able to accidentally omit org_id or
 /// specify the wrong tenant. The Store automatically sets it from context.
 #[tokio::test]
 async fn test_insert_uses_tenant_from_context() {
     let db = Database::open_in_memory().await.unwrap();
 
     // Create a tenant
-    let tenant_id = TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
-    let tenant_ctx = TenantContext::new(tenant_id.clone());
+    let org_id = TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
+    let tenant_ctx = TenantContext::new(org_id.clone());
 
-    // Create a task without specifying tenant_id
+    // Create a task without specifying org_id
     let store = TaskStore::new(db.pool(), &tenant_ctx);
     let task = CreateTaskParams {
         id: Some(TaskId::from_string("task-1")),
@@ -239,14 +239,14 @@ async fn test_insert_uses_tenant_from_context() {
     };
     store.create(&task).await.unwrap();
 
-    // Verify the task was created with the correct tenant_id by querying directly
-    let row = sqlx::query("SELECT tenant_id FROM tasks WHERE id = ?")
+    // Verify the task was created with the correct org_id by querying directly
+    let row = sqlx::query("SELECT org_id FROM tasks WHERE id = ?")
         .bind("task-1")
         .fetch_one(db.pool())
         .await
         .unwrap();
     let stored_tenant_id: String = row.try_get(0).unwrap();
-    assert_eq!(stored_tenant_id, tenant_id.as_str());
+    assert_eq!(stored_tenant_id, org_id.as_str());
 
     // Verify the task is visible through the correct tenant context
     let found = store.get(&TaskId::from_string("task-1")).await.unwrap();
@@ -279,7 +279,7 @@ async fn test_default_tenant_context() {
     store.create(&task).await.unwrap();
 
     // Verify the task uses the default tenant ID
-    let row = sqlx::query("SELECT tenant_id FROM tasks WHERE id = ?")
+    let row = sqlx::query("SELECT org_id FROM tasks WHERE id = ?")
         .bind("default-task")
         .fetch_one(db.pool())
         .await

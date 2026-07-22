@@ -575,7 +575,7 @@ fn test_real_exec_exports_follower_identity_environment() {
                 transports: TransportMethod::preference_order(),
                 workspace_dir: Some(workspace.path().to_path_buf()),
             }],
-            tenant_id: "00000000-0000-0000-0000-000000000000".to_string(),
+            org_id: "00000000-0000-0000-0000-000000000000".to_string(),
         }],
     };
     let args = ExecArgs {

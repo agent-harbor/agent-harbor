@@ -158,7 +158,7 @@ pub fn install_to_org(install: &ChatOrgInstall) -> ah_bot_manager::OrgInstall {
         id: install.id.to_string(),
         channel_type: install.channel_type.clone(),
         bot_handle: String::new(),
-        tenant_id: install.tenant_id.clone(),
+        org_id: install.org_id.clone(),
         extra,
     }
 }
@@ -528,8 +528,8 @@ impl ProductionSlackDispatcher {
         // Update last_seen_at (best-effort).
         let _ = self.chat_bindings.mark_seen("slack", &user_id).await;
 
-        let target_tenant = TenantContext::new(TenantId::new(&binding.tenant_id).map_err(|e| {
-            anyhow::anyhow!("invalid tenant_id in slack binding {}: {e}", binding.id)
+        let target_tenant = TenantContext::new(TenantId::new(&binding.org_id).map_err(|e| {
+            anyhow::anyhow!("invalid org_id in slack binding {}: {e}", binding.id)
         })?);
 
         let inbound = self.to_inbound(&event, &install);
@@ -636,9 +636,9 @@ impl ProductionSlackDispatcher {
             return Ok(());
         };
 
-        let target_tenant = TenantContext::new(TenantId::new(&binding.tenant_id).map_err(|e| {
+        let target_tenant = TenantContext::new(TenantId::new(&binding.org_id).map_err(|e| {
             anyhow::anyhow!(
-                "invalid tenant_id in slack room binding {}: {e}",
+                "invalid org_id in slack room binding {}: {e}",
                 binding.id
             )
         })?);
@@ -781,7 +781,7 @@ impl ProductionSlackDispatcher {
             .clone()
             .unwrap_or_else(|| Arc::new(AllowAllAccess) as Arc<dyn WorkspaceAccessCheck>);
         let allowed = access_checker
-            .has_access(&pre_claims.tenant_id, &workspace_id, &pre_claims.ah_user_id)
+            .has_access(&pre_claims.org_id, &workspace_id, &pre_claims.ah_user_id)
             .await
             .map_err(|e| anyhow::anyhow!("workspace access check: {e}"))?;
         if !allowed {
@@ -837,7 +837,7 @@ impl ProductionSlackDispatcher {
             .upsert(
                 "slack",
                 &event.channel,
-                &claims.tenant_id,
+                &claims.org_id,
                 &workspace_id,
                 &claims.ah_user_id,
             )
@@ -922,7 +922,7 @@ impl ProductionSlackDispatcher {
             &event.channel,
             &user_id,
             &binding.ah_user_id,
-            &binding.tenant_id,
+            &binding.org_id,
             choices.clone(),
         );
 

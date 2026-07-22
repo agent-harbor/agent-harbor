@@ -622,7 +622,7 @@ async fn record_ahr_session(
     };
 
     let request = CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "Create a utils module for the project. Read the existing config, update sources, and add tests.".to_string(),
         repo: RepoConfig {

@@ -46,16 +46,16 @@ const TEST_JWT_SECRET: &str = "test-secret-key-for-jwt-signing-do-not-use-in-pro
 struct Claims {
     sub: String,
     exp: usize,
-    tenant_id: Option<String>,
+    org_id: Option<String>,
     project_id: Option<String>,
     roles: Vec<String>,
 }
 
-fn create_jwt_token(tenant_id: &str) -> String {
+fn create_jwt_token(org_id: &str) -> String {
     let claims = Claims {
         sub: "placement-info-test-user".to_string(),
         exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
-        tenant_id: Some(tenant_id.to_string()),
+        org_id: Some(org_id.to_string()),
         project_id: None,
         roles: vec!["user".to_string()],
     };
@@ -273,7 +273,7 @@ async fn placement_info_rest_endpoint_returns_200_with_candidates() {
                 platform_org_id: "test-org".to_string(),
                 platform_base_url: None,
                 access_token_enc: b"test-token".to_vec(),
-                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                org_id: DEFAULT_TENANT_ID.to_string(),
                 installed_by_ah_user_id: "installer".to_string(),
                 install_metadata: None,
                 enterprise_id: None,
@@ -424,7 +424,7 @@ async fn placement_info_rest_endpoint_422_unsatisfiable() {
                 platform_org_id: "test-org-unsat".to_string(),
                 platform_base_url: None,
                 access_token_enc: b"test-token".to_vec(),
-                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                org_id: DEFAULT_TENANT_ID.to_string(),
                 installed_by_ah_user_id: "installer".to_string(),
                 install_metadata: None,
                 enterprise_id: None,
@@ -534,7 +534,7 @@ async fn placement_info_rest_endpoint_unregistered_channel_200() {
                 platform_org_id: "test-org-slack".to_string(),
                 platform_base_url: None,
                 access_token_enc: b"test-token".to_vec(),
-                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                org_id: DEFAULT_TENANT_ID.to_string(),
                 installed_by_ah_user_id: "installer".to_string(),
                 install_metadata: None,
                 enterprise_id: None,
@@ -641,7 +641,7 @@ async fn placement_info_rest_endpoint_is_tenant_scoped_in_multi_tenant_mode() {
                     platform_org_id: "tenant-a-org".to_string(),
                     platform_base_url: None,
                     access_token_enc: b"tenant-a-token".to_vec(),
-                    tenant_id: tenant_a.to_string(),
+                    org_id: tenant_a.to_string(),
                     installed_by_ah_user_id: "tenant-a-installer".to_string(),
                     install_metadata: None,
                     enterprise_id: None,

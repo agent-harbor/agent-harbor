@@ -352,12 +352,12 @@ impl EngagementGateway {
             return decision;
         };
         let now = Utc::now();
-        match gate.check_inbound(agent, &agent.tenant_id, now).await {
+        match gate.check_inbound(agent, &agent.org_id, now).await {
             Ok(QuotaDecision::Allow) => {
                 // Best-effort increment.  Failure here does NOT change
                 // the decision (we already chose Accept) but is
                 // logged.
-                if let Err(err) = gate.record_inbound_accepted(agent, &agent.tenant_id, now).await {
+                if let Err(err) = gate.record_inbound_accepted(agent, &agent.org_id, now).await {
                     tracing::warn!(
                         target: "ah_delegated_agent_session::engagement",
                         error = %err,

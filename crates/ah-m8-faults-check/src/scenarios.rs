@@ -200,7 +200,7 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
         let ops = OperationsStore::new(&pool);
         let params = IntendParams {
             lease_id: lease_id.clone(),
-            tenant_id: org.clone(),
+            org_id: org.clone(),
             team_id: org.clone(),
             orchestrator: "mock-cloud".to_string(),
             lease_kind: LeaseKind::SessionInstance,
@@ -278,7 +278,7 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
         let ops = OperationsStore::new(&pool);
         let params = IntendParams {
             lease_id: lease_id.clone(),
-            tenant_id: org.clone(),
+            org_id: org.clone(),
             team_id: org.clone(),
             orchestrator: "mock-cloud".to_string(),
             lease_kind: LeaseKind::SessionInstance,
@@ -367,7 +367,7 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
         let ops = OperationsStore::new(&pool);
         let params = IntendParams {
             lease_id: lease_id.clone(),
-            tenant_id: org.clone(),
+            org_id: org.clone(),
             team_id: org.clone(),
             orchestrator: "mock-cloud".to_string(),
             lease_kind: LeaseKind::SessionInstance,
@@ -632,7 +632,7 @@ pub async fn network_partition_split_owner(url: &str) -> anyhow::Result<()> {
     let ops = OperationsStore::new(&pool);
     let params = IntendParams {
         lease_id: lease_id.clone(),
-        tenant_id: org.clone(),
+        org_id: org.clone(),
         team_id: org.clone(),
         orchestrator: "mock-cloud".to_string(),
         lease_kind: LeaseKind::SessionInstance,
@@ -751,7 +751,7 @@ pub async fn db_failover_midflight(url: &str) -> anyhow::Result<()> {
         let ops = OperationsStore::new(&pool);
         let params = IntendParams {
             lease_id: lease_id.clone(),
-            tenant_id: org.clone(),
+            org_id: org.clone(),
             team_id: org.clone(),
             orchestrator: "mock-cloud".to_string(),
             lease_kind: LeaseKind::SessionInstance,
@@ -1100,7 +1100,7 @@ pub async fn rolling_upgrade_mixed_schema_replicas(url: &str) -> anyhow::Result<
     let ops_old = OperationsStore::new(&pool_old);
     let params = IntendParams {
         lease_id: lease_id.clone(),
-        tenant_id: org.clone(),
+        org_id: org.clone(),
         team_id: org.clone(),
         orchestrator: "mock-cloud".to_string(),
         lease_kind: LeaseKind::SessionInstance,
@@ -1470,7 +1470,7 @@ pub async fn cross_tenant_attack_matrix(url: &str) -> anyhow::Result<()> {
     );
 
     // ---- Plane 2: lease/DB tenant isolation. A lease created for tenant A
-    //      carries tenant A's tenant_id/team_id; a per-orchestrator listing
+    //      carries tenant A's org_id/team_id; a per-orchestrator listing
     //      returns the lease, but its tenant scoping fields are A's, not B's —
     //      the application authorizes by these, so B cannot claim A's lease. ----
     let lease_a = format!("xt-lease-a-{suffix}");
@@ -1478,7 +1478,7 @@ pub async fn cross_tenant_attack_matrix(url: &str) -> anyhow::Result<()> {
     store
         .intend(&IntendParams {
             lease_id: lease_a.clone(),
-            tenant_id: tenant_a.clone(),
+            org_id: tenant_a.clone(),
             team_id: tenant_a.clone(),
             orchestrator: "mock-cloud".to_string(),
             lease_kind: LeaseKind::SessionInstance,
@@ -1491,13 +1491,13 @@ pub async fn cross_tenant_attack_matrix(url: &str) -> anyhow::Result<()> {
         .await?;
     let got = store.get(&lease_a).await?.expect("lease a");
     anyhow::ensure!(
-        got.tenant_id == tenant_a && got.team_id == tenant_a,
-        "the lease is scoped to tenant A (tenant_id={}, team_id={}); authz keys off these, so tenant B cannot claim it",
-        got.tenant_id,
+        got.org_id == tenant_a && got.team_id == tenant_a,
+        "the lease is scoped to tenant A (org_id={}, team_id={}); authz keys off these, so tenant B cannot claim it",
+        got.org_id,
         got.team_id
     );
     anyhow::ensure!(
-        got.tenant_id != tenant_b,
+        got.org_id != tenant_b,
         "the lease's tenant is NOT tenant B"
     );
 

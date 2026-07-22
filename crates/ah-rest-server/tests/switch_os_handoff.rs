@@ -147,7 +147,7 @@ impl SwitchOsPolicy for DenyAllPolicy {
 fn make_request() -> CreateTaskRequest {
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "do the work".into(),
         repo: RepoConfig {
@@ -247,8 +247,8 @@ async fn seed_source_lease(db: &Database, session_id: &str, source_executor: &st
     store
         .intend(&IntendParams {
             lease_id: lease_id.clone(),
-            tenant_id: TenantContext::default().tenant_id().as_str().to_string(),
-            team_id: TenantContext::default().tenant_id().as_str().to_string(),
+            org_id: TenantContext::default().org_id().as_str().to_string(),
+            team_id: TenantContext::default().org_id().as_str().to_string(),
             orchestrator: SOURCE_ORCHESTRATOR.to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some(session_id.to_string()),

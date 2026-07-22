@@ -190,7 +190,7 @@ impl ChatMatrixAdapter for TelegramMatrixAdapter {
         let choices: Vec<WorkspaceChoice> = workspaces
             .into_iter()
             .map(|(workspace_id, display_name)| WorkspaceChoice {
-                tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
                 workspace_id,
                 display_name,
             })

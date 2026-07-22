@@ -267,16 +267,16 @@ const SHOW_RECENT_RUNS: u32 = 10;
 /// [1]: ah_scheduled_tasks_runtime::Runner
 pub struct ScheduledTaskTools<'a> {
     store: ScheduledTasksStore<'a>,
-    tenant_id: TenantId,
+    org_id: TenantId,
     wakeup_tx: Option<UnboundedSender<()>>,
 }
 
 impl<'a> ScheduledTaskTools<'a> {
     /// Build a new tools surface around the supplied pool + tenant.
-    pub fn new(pool: &'a AnyPool, tenant_id: TenantId) -> Self {
+    pub fn new(pool: &'a AnyPool, org_id: TenantId) -> Self {
         Self {
             store: ScheduledTasksStore::new(pool),
-            tenant_id,
+            org_id,
             wakeup_tx: None,
         }
     }
@@ -318,7 +318,7 @@ impl<'a> ScheduledTaskTools<'a> {
         };
         let task = ScheduledTask {
             id: Uuid::now_v7().to_string(),
-            tenant_id: self.tenant_id.clone(),
+            org_id: self.org_id.clone(),
             name: payload.name,
             description: payload.description,
             status: payload.status,
@@ -345,7 +345,7 @@ impl<'a> ScheduledTaskTools<'a> {
     /// `manager.scheduled_task.list` -- list all scheduled tasks in
     /// the configured tenant.
     pub async fn list(&self, params: ListInput) -> Result<Vec<ScheduledTask>, ToolError> {
-        let mut items = self.store.list_tasks(&self.tenant_id, params.include_disabled).await?;
+        let mut items = self.store.list_tasks(&self.org_id, params.include_disabled).await?;
         if let Some(want_paused) = params.paused {
             items.retain(|t| matches!(t.status, ScheduledTaskStatus::Paused) == want_paused);
         }
@@ -354,9 +354,9 @@ impl<'a> ScheduledTaskTools<'a> {
 
     /// `manager.scheduled_task.show` -- task + next 5 fires + last 10 runs.
     pub async fn show(&self, id: &str) -> Result<ShowOutput, ToolError> {
-        let task = self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+        let task = self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
         let next_fires = preview_fires(&task.schedule, Utc::now(), SHOW_NEXT_FIRES)?;
-        let recent_runs = self.store.list_runs(&self.tenant_id, id, SHOW_RECENT_RUNS).await?;
+        let recent_runs = self.store.list_runs(&self.org_id, id, SHOW_RECENT_RUNS).await?;
         Ok(ShowOutput {
             task,
             next_fires,
@@ -369,7 +369,7 @@ impl<'a> ScheduledTaskTools<'a> {
     /// recomputed when the schedule field changes.
     pub async fn update(&self, id: &str, payload: UpdateInput) -> Result<ScheduledTask, ToolError> {
         let mut current =
-            self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+            self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
         if let Some(name) = payload.name {
             if name.trim().is_empty() {
                 return Err(ToolError::InvalidInput("name must be non-empty".into()));
@@ -420,7 +420,7 @@ impl<'a> ScheduledTaskTools<'a> {
     /// `manager.scheduled_task.pause` -- flip to `Paused`; idempotent.
     pub async fn pause(&self, id: &str) -> Result<ScheduledTask, ToolError> {
         let mut task =
-            self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+            self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
         if matches!(task.status, ScheduledTaskStatus::Paused) {
             self.wake_runner();
             return Ok(task);
@@ -436,7 +436,7 @@ impl<'a> ScheduledTaskTools<'a> {
     /// recompute `next_fire_at`.  Idempotent on an already-enabled row.
     pub async fn resume(&self, id: &str) -> Result<ScheduledTask, ToolError> {
         let mut task =
-            self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+            self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
         if matches!(task.status, ScheduledTaskStatus::Enabled) {
             self.wake_runner();
             return Ok(task);
@@ -466,17 +466,17 @@ impl<'a> ScheduledTaskTools<'a> {
         id: &str,
         payload: TriggerInput,
     ) -> Result<TriggerOutput, ToolError> {
-        let task = self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
+        let task = self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
         let now = Utc::now();
         let mut replaced_run_ids: Vec<String> = Vec::new();
         match task.concurrency_policy {
             ConcurrencyPolicy::Allow => {}
             ConcurrencyPolicy::Forbid => {
-                if self.store.has_in_flight_run(&self.tenant_id, &task.id).await? {
+                if self.store.has_in_flight_run(&self.org_id, &task.id).await? {
                     let skipped = ScheduledTaskRun {
                         id: Uuid::now_v7().to_string(),
                         scheduled_task_id: task.id.clone(),
-                        tenant_id: self.tenant_id.clone(),
+                        org_id: self.org_id.clone(),
                         fire_at: now,
                         started_at: None,
                         ended_at: Some(now),
@@ -501,9 +501,9 @@ impl<'a> ScheduledTaskTools<'a> {
             }
             ConcurrencyPolicy::Replace => {
                 let in_flight =
-                    self.store.list_in_flight_run_ids(&self.tenant_id, &task.id).await?;
+                    self.store.list_in_flight_run_ids(&self.org_id, &task.id).await?;
                 for (old_run_id, _target_task_id) in &in_flight {
-                    self.store.mark_run_replaced(&self.tenant_id, old_run_id, now).await?;
+                    self.store.mark_run_replaced(&self.org_id, old_run_id, now).await?;
                     replaced_run_ids.push(old_run_id.clone());
                 }
             }
@@ -514,7 +514,7 @@ impl<'a> ScheduledTaskTools<'a> {
             Some(ScheduledTaskRunExtras {
                 id: Uuid::now_v7().to_string(),
                 run_id: run_id.clone(),
-                tenant_id: self.tenant_id.clone(),
+                org_id: self.org_id.clone(),
                 override_prompt: payload.override_prompt.clone(),
                 labels: payload.labels.clone(),
                 created_at: now,
@@ -528,7 +528,7 @@ impl<'a> ScheduledTaskTools<'a> {
         let new_run = ScheduledTaskRun {
             id: run_id.clone(),
             scheduled_task_id: task.id.clone(),
-            tenant_id: self.tenant_id.clone(),
+            org_id: self.org_id.clone(),
             fire_at: now,
             started_at: None,
             ended_at: None,
@@ -551,7 +551,7 @@ impl<'a> ScheduledTaskTools<'a> {
                 "labels": labels_echo,
                 "trigger_origin": "manager_tool",
             });
-            self.store.set_run_metadata(&self.tenant_id, &run_id, &meta).await?;
+            self.store.set_run_metadata(&self.org_id, &run_id, &meta).await?;
             ScheduledTaskRun {
                 metadata_json: Some(meta),
                 ..new_run
@@ -572,8 +572,8 @@ impl<'a> ScheduledTaskTools<'a> {
     pub async fn delete(&self, id: &str) -> Result<(), ToolError> {
         // Existence check first so unknown ids surface NotFound rather
         // than the store's generic "not found in tenant" error.
-        let _ = self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
-        self.store.delete_task(&self.tenant_id, id).await?;
+        let _ = self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
+        self.store.delete_task(&self.org_id, id).await?;
         self.wake_runner();
         Ok(())
     }
@@ -586,8 +586,8 @@ impl<'a> ScheduledTaskTools<'a> {
         limit: u32,
     ) -> Result<Vec<ScheduledTaskRun>, ToolError> {
         // Existence check for NotFound semantics.
-        let _ = self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
-        let runs = self.store.list_runs(&self.tenant_id, id, limit).await?;
+        let _ = self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
+        let runs = self.store.list_runs(&self.org_id, id, limit).await?;
         Ok(runs)
     }
 
@@ -596,8 +596,8 @@ impl<'a> ScheduledTaskTools<'a> {
     /// (returns the row unchanged).
     pub async fn cancel_run(&self, id: &str, run_id: &str) -> Result<ScheduledTaskRun, ToolError> {
         // Parent existence first.
-        let _ = self.store.get_task(&self.tenant_id, id).await?.ok_or(ToolError::NotFound)?;
-        let run = self.store.get_run(&self.tenant_id, run_id).await?.ok_or(ToolError::NotFound)?;
+        let _ = self.store.get_task(&self.org_id, id).await?.ok_or(ToolError::NotFound)?;
+        let run = self.store.get_run(&self.org_id, run_id).await?.ok_or(ToolError::NotFound)?;
         if run.scheduled_task_id != id {
             return Err(ToolError::NotFound);
         }
@@ -607,7 +607,7 @@ impl<'a> ScheduledTaskTools<'a> {
         let now = Utc::now();
         self.store
             .update_run_state(
-                &self.tenant_id,
+                &self.org_id,
                 run_id,
                 RunState::Cancelled,
                 Some(now),
@@ -615,7 +615,7 @@ impl<'a> ScheduledTaskTools<'a> {
             )
             .await?;
         let updated =
-            self.store.get_run(&self.tenant_id, run_id).await?.ok_or(ToolError::NotFound)?;
+            self.store.get_run(&self.org_id, run_id).await?.ok_or(ToolError::NotFound)?;
         Ok(updated)
     }
 

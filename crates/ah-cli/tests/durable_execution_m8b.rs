@@ -244,7 +244,7 @@ async fn mint(
 // ===========================================================================
 
 /// A real UUID tenant id so `require_tenant_session`'s `TenantId` parse passes
-/// and the cached session's `tenant_id` matches the request context. The same
+/// and the cached session's `org_id` matches the request context. The same
 /// string is the acting org + user for the membership check (the membership
 /// store accepts arbitrary ids), keeping the registration self-consistent.
 const TENANT_UUID: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -361,7 +361,7 @@ async fn closed_pool() -> AnyPool {
 /// Build a minimal `CreateTaskRequest` for seeding one running session.
 fn sample_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: Some(TENANT_UUID.to_string()),
+        org_id: Some(TENANT_UUID.to_string()),
         project_id: None,
         prompt: "M8b emergency stop".to_string(),
         repo: RepoConfig {
@@ -493,7 +493,7 @@ async fn emergency_stop_via_safety_action_store() {
     fallback
         .register_launch(ah_rest_server::safety_fallback::SafetyLaunchRegistration {
             session_id: session_id.clone(),
-            tenant_id: TENANT_UUID.to_string(),
+            org_id: TENANT_UUID.to_string(),
             acting_org_id: TENANT_UUID.to_string(),
             user_id: TENANT_UUID.to_string(),
             executor_id: "exec-1".to_string(),
@@ -862,7 +862,7 @@ async fn degraded_mode_matrix_holds_during_db_outage() {
     fallback
         .register_launch(ah_rest_server::safety_fallback::SafetyLaunchRegistration {
             session_id: session_id.clone(),
-            tenant_id: TENANT_UUID.to_string(),
+            org_id: TENANT_UUID.to_string(),
             acting_org_id: TENANT_UUID.to_string(),
             user_id: TENANT_UUID.to_string(),
             executor_id: "exec-1".to_string(),

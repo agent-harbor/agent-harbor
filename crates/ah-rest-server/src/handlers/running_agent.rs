@@ -76,7 +76,7 @@ pub(crate) fn map_participant_authz_error(err: ParticipantAuthzError) -> ServerE
 /// fallback for requests that carry no cryptographic principal (default tenant),
 /// and as the fail-closed default on a real tenant with no principal.
 pub(crate) fn caller_authority(tenant_ctx: &TenantContext) -> CallerAuthority {
-    CallerAuthority::user(tenant_ctx.tenant_id().to_string())
+    CallerAuthority::user(tenant_ctx.org_id().to_string())
 }
 
 /// Build the caller's attribution authority for a delivery request, sourcing the
@@ -399,7 +399,7 @@ mod tests {
         use ah_rest_api_contract::{ParticipantKind, PromptFrom};
 
         let tenant = TenantContext::default();
-        let principal = tenant.tenant_id().to_string();
+        let principal = tenant.org_id().to_string();
 
         // `from` omitted → attributed to the caller as Owner (unchanged).
         let caller = caller_authority(&tenant);

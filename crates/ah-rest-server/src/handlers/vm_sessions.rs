@@ -184,7 +184,7 @@ pub struct VmSessionLaunchRequest {
     /// Tenant id stamped into the JWT scope. Falls back to the default
     /// tenant (`00000000-0000-0000-0000-000000000000`) when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     /// Project id stamped into the JWT scope. Falls back to
     /// `"ah-local-default"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,23 +336,23 @@ pub async fn launch(
     // In multi-tenant mode this token is a delegated capability: the remote
     // daemon redeems it and inherits the stamped tenant scope. Bind that scope
     // to the authenticated REST tenant instead of trusting request JSON.
-    let tenant_id = if matches!(
+    let org_id = if matches!(
         state.config.deployment_mode,
         crate::config::DeploymentMode::MultiTenant
     ) {
-        let authenticated_tenant = tenant_ctx.tenant_id().as_str().to_string();
-        if let Some(requested_tenant) = req.tenant_id.as_deref().map(str::trim) {
+        let authenticated_tenant = tenant_ctx.org_id().as_str().to_string();
+        if let Some(requested_tenant) = req.org_id.as_deref().map(str::trim) {
             if !requested_tenant.is_empty() && requested_tenant != authenticated_tenant {
                 return err(
                     StatusCode::FORBIDDEN,
                     "tenant_mismatch",
-                    "vm-sessions/launch tenant_id must match the authenticated tenant",
+                    "vm-sessions/launch org_id must match the authenticated tenant",
                 );
             }
         }
         authenticated_tenant
     } else {
-        req.tenant_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
+        req.org_id.clone().unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
     };
 
     // Reject a request that names a `parent_session_id` the authenticated
@@ -365,7 +365,7 @@ pub async fn launch(
     // route via `forget_executor_session_route`'s parent fan-out.
     if let Err(response) = verify_parent_session_ownership(
         &state,
-        tenant_ctx.tenant_id().as_str(),
+        tenant_ctx.org_id().as_str(),
         req.parent_session_id.as_deref(),
     )
     .await
@@ -376,7 +376,7 @@ pub async fn launch(
     let project_id = Some(req.project_id.clone().unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string()));
     let scope = BootstrapTokenScope {
         vm_id: req.vm_name.clone(),
-        tenant_id: tenant_id.clone(),
+        org_id: org_id.clone(),
         project_id: project_id.clone(),
         feature_set_hint: vec![],
         expires_at: None,
@@ -408,7 +408,7 @@ pub async fn launch(
         server_url: req.server_url.clone(),
         fleet_url: req.fleet_url.clone(),
         server_ca_pin_sha256: req.server_ca_pin_sha256.clone(),
-        tenant_id: tenant_id.clone(),
+        org_id: org_id.clone(),
         project_id: project_id.clone(),
         runtime_env: req.runtime_env.clone(),
     };
@@ -425,7 +425,7 @@ pub async fn launch(
         &state,
         &req,
         &session_id,
-        &tenant_id,
+        &org_id,
         project_id.as_deref(),
         VmSessionRecordUpdate::new(
             SessionStatus::Provisioning,
@@ -486,7 +486,7 @@ pub async fn launch(
             &state,
             &req,
             &session_id,
-            &tenant_id,
+            &org_id,
             project_id.as_deref(),
             VmSessionRecordUpdate::new(
                 SessionStatus::Failed,
@@ -534,7 +534,7 @@ pub async fn launch(
             &state,
             &req,
             &session_id,
-            &tenant_id,
+            &org_id,
             project_id.as_deref(),
             VmSessionRecordUpdate::new(
                 SessionStatus::Cancelled,
@@ -595,7 +595,7 @@ pub async fn launch(
                 &state,
                 &req,
                 &session_id,
-                &tenant_id,
+                &org_id,
                 project_id.as_deref(),
                 VmSessionRecordUpdate::new(
                     SessionStatus::Running,
@@ -610,13 +610,13 @@ pub async fn launch(
             // Dispatch `ExecuteAgent` over that connection and return
             // the captured stdout/stderr/exit_code synchronously.
             let response =
-                dispatch_execute_agent(&state, &vm_id, &session_id, &tenant_id, &req, &minted.jti)
+                dispatch_execute_agent(&state, &vm_id, &session_id, &org_id, &req, &minted.jti)
                     .await;
             record_vm_session_response(
                 &state,
                 &req,
                 &session_id,
-                &tenant_id,
+                &org_id,
                 project_id.as_deref(),
                 &response,
             )
@@ -628,7 +628,7 @@ pub async fn launch(
                 &state,
                 &req,
                 &session_id,
-                &tenant_id,
+                &org_id,
                 project_id.as_deref(),
                 VmSessionRecordUpdate::new(
                     SessionStatus::Cancelled,
@@ -654,7 +654,7 @@ pub async fn launch(
                 &state,
                 &req,
                 &session_id,
-                &tenant_id,
+                &org_id,
                 project_id.as_deref(),
                 VmSessionRecordUpdate::new(
                     SessionStatus::Failed,
@@ -895,7 +895,7 @@ async fn record_vm_session_response(
     state: &AppState,
     req: &VmSessionLaunchRequest,
     session_id: &str,
-    tenant_id: &str,
+    org_id: &str,
     project_id: Option<&str>,
     response: &VmSessionLaunchResponse,
 ) {
@@ -913,7 +913,7 @@ async fn record_vm_session_response(
         state,
         req,
         session_id,
-        tenant_id,
+        org_id,
         project_id,
         VmSessionRecordUpdate::new(
             vm_session_status_from_response(response),
@@ -958,7 +958,7 @@ async fn record_vm_session_state(
     state: &AppState,
     req: &VmSessionLaunchRequest,
     session_id: &str,
-    tenant_id: &str,
+    org_id: &str,
     project_id: Option<&str>,
     update: VmSessionRecordUpdate<'_>,
 ) {
@@ -971,7 +971,7 @@ async fn record_vm_session_state(
     let timestamp = now.timestamp_millis().max(0) as u64;
     match state.session_store.get_session(session_id).await {
         Ok(Some(mut existing)) => {
-            existing.session.tenant_id = tenant_id_for_session_metadata(tenant_id);
+            existing.session.org_id = tenant_id_for_session_metadata(org_id);
             existing.session.project_id = project_id.map(ToString::to_string);
             existing.session.task.labels = task_labels_for_request(req);
             existing.session.task.prompt = session_task_prompt_for_request(req);
@@ -1014,7 +1014,7 @@ async fn record_vm_session_state(
             let session = InternalSession {
                 session: Session {
                     id: session_id.to_string(),
-                    tenant_id: tenant_id_for_session_metadata(tenant_id),
+                    org_id: tenant_id_for_session_metadata(org_id),
                     project_id: project_id.map(ToString::to_string),
                     task: TaskInfo {
                         prompt: session_task_prompt_for_request(req),
@@ -1056,7 +1056,7 @@ async fn record_vm_session_state(
                 fleet_assignment: None,
             };
             let launch_params = task_launch_params_for_request(session_id, req);
-            let task_id = verified_task_id_for_request(state, tenant_id, req).await;
+            let task_id = verified_task_id_for_request(state, org_id, req).await;
             if let Err(err) =
                 state.session_store.insert_session(session, task_id, Some(launch_params)).await
             {
@@ -1125,7 +1125,7 @@ async fn register_executor_session_routes(
     state: &AppState,
     vm_id: &str,
     session_id: &str,
-    tenant_id: &str,
+    org_id: &str,
     req: &VmSessionLaunchRequest,
     client: std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient>,
 ) {
@@ -1139,7 +1139,7 @@ async fn register_executor_session_routes(
                 &route_session_id,
                 session_id,
                 vm_id,
-                tenant_id,
+                org_id,
                 client.clone(),
             )
             .await;
@@ -1147,7 +1147,7 @@ async fn register_executor_session_routes(
             vm_id = %vm_id,
             session_id = %route_session_id,
             launch_session_id = %session_id,
-            tenant_id,
+            org_id,
             "SC9: registered session in executor router for pull-RPC dispatch"
         );
     }
@@ -1156,14 +1156,14 @@ async fn register_executor_session_routes(
 /// Lifecycle security gate: refuse a launch whose `parent_session_id` is not
 /// owned by the authenticated tenant.
 ///
-/// `tenant_id` is the value derived from the authenticated tenant context. In
+/// `org_id` is the value derived from the authenticated tenant context. In
 /// single-user deployments the session store accepts unscoped legacy rows, so
 /// this still rejects launches that name a non-existent parent id. Otherwise
 /// the launch could install a route alias under a free-floating key that a
 /// later legitimate session may collide with.
 async fn verify_parent_session_ownership(
     state: &AppState,
-    tenant_id: &str,
+    org_id: &str,
     parent_session_id: Option<&str>,
 ) -> Result<(), axum::response::Response> {
     let Some(parent_id) = parent_session_id.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -1174,7 +1174,7 @@ async fn verify_parent_session_ownership(
         crate::config::DeploymentMode::SingleUser
     );
 
-    if parent_session_ownership_visible(state, tenant_id, parent_id, allow_unscoped).await? {
+    if parent_session_ownership_visible(state, org_id, parent_id, allow_unscoped).await? {
         return Ok(());
     }
 
@@ -1183,11 +1183,11 @@ async fn verify_parent_session_ownership(
         let deadline = started + PARENT_SESSION_LOCAL_MATERIAL_WAIT;
         while Instant::now() < deadline {
             tokio::time::sleep(PARENT_SESSION_LOCAL_MATERIAL_POLL_INTERVAL).await;
-            if parent_session_ownership_visible(state, tenant_id, parent_id, allow_unscoped).await?
+            if parent_session_ownership_visible(state, org_id, parent_id, allow_unscoped).await?
             {
                 debug!(
                     parent_session_id = %parent_id,
-                    tenant_id = %tenant_id,
+                    org_id = %org_id,
                     waited_ms = started.elapsed().as_millis(),
                     "vm-sessions/launch: accepted parent_session_id after local recording material became visible"
                 );
@@ -1198,7 +1198,7 @@ async fn verify_parent_session_ownership(
 
     warn!(
         parent_session_id = %parent_id,
-        tenant_id = %tenant_id,
+        org_id = %org_id,
         "vm-sessions/launch: refusing parent_session_id the authenticated tenant does not own"
     );
     Err(err(
@@ -1210,19 +1210,19 @@ async fn verify_parent_session_ownership(
 
 async fn parent_session_ownership_visible(
     state: &AppState,
-    tenant_id: &str,
+    org_id: &str,
     parent_id: &str,
     allow_unscoped: bool,
 ) -> Result<bool, axum::response::Response> {
     match state
         .session_store
-        .get_session_for_tenant(parent_id, tenant_id, allow_unscoped)
+        .get_session_for_tenant(parent_id, org_id, allow_unscoped)
         .await
     {
         Ok(Some(_)) => Ok(true),
         Ok(None) => {
             if allow_unscoped {
-                if let Ok(tenant_uuid) = TenantId::new(tenant_id) {
+                if let Ok(tenant_uuid) = TenantId::new(org_id) {
                     let tenant_ctx = TenantContext::new(tenant_uuid);
                     match legacy_session_material_exists(state, &tenant_ctx, parent_id).await {
                         Ok(true) => return Ok(true),
@@ -1230,7 +1230,7 @@ async fn parent_session_ownership_visible(
                         Err(error) => {
                             warn!(
                                 parent_session_id = %parent_id,
-                                tenant_id = %tenant_id,
+                                org_id = %org_id,
                                 error = %error,
                                 "vm-sessions/launch: failed to verify legacy parent session material"
                             );
@@ -1248,7 +1248,7 @@ async fn parent_session_ownership_visible(
         Err(error) => {
             warn!(
                 parent_session_id = %parent_id,
-                tenant_id = %tenant_id,
+                org_id = %org_id,
                 error = %error,
                 "vm-sessions/launch: failed to verify parent_session_id ownership"
             );
@@ -1263,18 +1263,18 @@ async fn parent_session_ownership_visible(
 
 async fn verified_task_id_for_request(
     state: &AppState,
-    tenant_id: &str,
+    org_id: &str,
     req: &VmSessionLaunchRequest,
 ) -> Option<String> {
     let requested = non_blank_string(&req.task_id)?;
-    let Ok(tenant_id) = TenantId::new(tenant_id) else {
+    let Ok(org_id) = TenantId::new(org_id) else {
         warn!(
             task_id = %requested,
             "vm-sessions/launch: cannot verify task link because tenant id is invalid"
         );
         return None;
     };
-    let tenant_ctx = TenantContext::new(tenant_id);
+    let tenant_ctx = TenantContext::new(org_id);
     let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
 
     match task_store.get(&TaskId(requested.clone())).await {
@@ -1352,8 +1352,8 @@ fn task_labels_for_request(req: &VmSessionLaunchRequest) -> HashMap<String, Stri
     labels
 }
 
-fn tenant_id_for_session_metadata(tenant_id: &str) -> Option<String> {
-    ah_local_db::TenantId::new(tenant_id).ok().map(|_| tenant_id.to_string())
+fn tenant_id_for_session_metadata(org_id: &str) -> Option<String> {
+    ah_local_db::TenantId::new(org_id).ok().map(|_| org_id.to_string())
 }
 
 fn is_terminal_session_status(status: &SessionStatus) -> bool {
@@ -1429,7 +1429,7 @@ async fn dispatch_execute_agent(
     state: &AppState,
     vm_id: &str,
     session_id: &str,
-    tenant_id: &str,
+    org_id: &str,
     req: &VmSessionLaunchRequest,
     bootstrap_jti: &str,
 ) -> VmSessionLaunchResponse {
@@ -1466,7 +1466,7 @@ async fn dispatch_execute_agent(
     // `503 executor_unreachable` envelope via the presence check.
     let client: std::sync::Arc<dyn crate::executor_routing::ExecutorPullClient> =
         std::sync::Arc::new(crate::executor_routing::QuicPullClient::new(conn.clone()));
-    register_executor_session_routes(state, vm_id, session_id, tenant_id, req, client).await;
+    register_executor_session_routes(state, vm_id, session_id, org_id, req, client).await;
 
     let rpc_request = execute_agent_request_for_launch(req, session_id);
 
@@ -1836,7 +1836,7 @@ mod tests {
             owner_rest_base_url: None,
             fleet_url: Some("https://127.0.0.1:4433".to_string()),
             server_ca_pin_sha256: String::new(),
-            tenant_id: Some(DEFAULT_TENANT_ID.to_string()),
+            org_id: Some(DEFAULT_TENANT_ID.to_string()),
             project_id: Some(DEFAULT_PROJECT_ID.to_string()),
             enrollment_timeout_ms: Some(1_000),
             credential_files: Vec::new(),
@@ -1860,7 +1860,7 @@ mod tests {
             server_url: "https://127.0.0.1:9443".to_string(),
             fleet_url: None,
             server_ca_pin_sha256: String::new(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             project_id: Some(DEFAULT_PROJECT_ID.to_string()),
             runtime_env: BTreeMap::new(),
         }

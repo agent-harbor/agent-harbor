@@ -82,7 +82,7 @@ fn make_task(
     let now = Utc::now();
     ScheduledTask {
         id: uuid::Uuid::now_v7().to_string(),
-        tenant_id: tenant.to_string(),
+        org_id: tenant.to_string(),
         name: name.to_string(),
         description: None,
         status,
@@ -122,7 +122,7 @@ fn make_in_flight_run(task: &ScheduledTask, state: RunState) -> ScheduledTaskRun
     ScheduledTaskRun {
         id: uuid::Uuid::now_v7().to_string(),
         scheduled_task_id: task.id.clone(),
-        tenant_id: task.tenant_id.clone(),
+        org_id: task.org_id.clone(),
         fire_at: now,
         started_at: Some(now),
         ended_at: None,
@@ -588,7 +588,7 @@ async fn cancel_terminal_run_returns_200_unchanged() {
     let succeeded = ScheduledTaskRun {
         id: uuid::Uuid::now_v7().to_string(),
         scheduled_task_id: task.id.clone(),
-        tenant_id: task.tenant_id.clone(),
+        org_id: task.org_id.clone(),
         fire_at: now,
         started_at: Some(now),
         ended_at: Some(now),

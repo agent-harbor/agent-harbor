@@ -53,7 +53,7 @@ fn get_host_registry(state: &AppState) -> &dyn HostRegistry {
 
 fn tenant_visible_host(host: &AvailableHost, state: &AppState, tenant_ctx: &TenantContext) -> bool {
     state.config.deployment_mode == DeploymentMode::SingleUser
-        || host.tenant_id.as_deref() == Some(tenant_ctx.tenant_id().as_str())
+        || host.org_id.as_deref() == Some(tenant_ctx.org_id().as_str())
 }
 
 fn available_hosts_for_request(state: &AppState, tenant_ctx: &TenantContext) -> Vec<AvailableHost> {

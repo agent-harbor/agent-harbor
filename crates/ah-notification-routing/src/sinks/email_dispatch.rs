@@ -95,7 +95,7 @@ pub struct OutboundEmailMessage {
     /// Delivery id (stringified UUID).
     pub delivery_id: String,
     /// Tenant id the install belongs to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Correlation id the notification carries, when set.  Used by the
     /// dispatch backend to look up the prior Message-ID for threading.
     pub correlation_id: Option<String>,
@@ -132,7 +132,7 @@ pub trait EmailSendDispatch: Send + Sync {
     /// thread-root email.
     async fn lookup_thread_root(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         correlation_id: &str,
     ) -> Result<Option<String>, EmailDispatchError>;
 

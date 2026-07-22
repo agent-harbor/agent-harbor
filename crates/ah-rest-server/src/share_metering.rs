@@ -56,7 +56,7 @@ impl ShareParticipantClass {
 #[derive(Debug, Clone)]
 pub struct ShareOpenEvent {
     /// The owning tenant of the shared session (the grant's tenant).
-    pub tenant_id: String,
+    pub org_id: String,
     /// The shared session id.
     pub session_id: String,
     /// The capability grant id backing this open.

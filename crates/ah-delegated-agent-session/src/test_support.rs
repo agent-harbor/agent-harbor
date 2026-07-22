@@ -17,7 +17,7 @@ pub fn sample_agent_with_scope(scope: SessionScope) -> DelegatedAgent {
     let now = Utc::now();
     DelegatedAgent {
         id: "agent-1".into(),
-        tenant_id: "tenant-1".into(),
+        org_id: "tenant-1".into(),
         workspace_id: "ws-1".into(),
         name: "test-agent".into(),
         purpose: "Test fixture".into(),

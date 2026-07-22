@@ -700,7 +700,7 @@ const SEGMENT_PREFIX: &str = "seg-";
 pub struct ExecutorSpool {
     session_id: String,
     stream_id: String,
-    tenant_id: String,
+    org_id: String,
     producer_epoch: i64,
     dir: PathBuf,
     key: SymmetricKey,
@@ -730,7 +730,7 @@ impl ExecutorSpool {
         dir: impl Into<PathBuf>,
         session_id: impl Into<String>,
         stream_id: impl Into<String>,
-        tenant_id: impl Into<String>,
+        org_id: impl Into<String>,
         producer_epoch: i64,
         key: SymmetricKey,
         marks: SpoolMarks,
@@ -742,7 +742,7 @@ impl ExecutorSpool {
         let mut spool = Self {
             session_id: session_id.into(),
             stream_id: stream_id.into(),
-            tenant_id: tenant_id.into(),
+            org_id: org_id.into(),
             producer_epoch,
             dir,
             key,
@@ -1036,8 +1036,8 @@ impl ExecutorSpool {
         self.apply_ack(durable_acked)
     }
 
-    pub fn tenant_id(&self) -> &str {
-        &self.tenant_id
+    pub fn org_id(&self) -> &str {
+        &self.org_id
     }
 }
 

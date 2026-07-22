@@ -10,7 +10,7 @@
 //! `migrations/0001_notifications.sql`).
 //!
 //! Tenant scoping is enforced at the store layer: every list / get /
-//! update / delete query has a mandatory `tenant_id` predicate.  Callers
+//! update / delete query has a mandatory `org_id` predicate.  Callers
 //! pass the tenant id from the request's auth context.
 //!
 //! **BLOB serialization deviation from spec.** The original spec text
@@ -220,14 +220,14 @@ impl NotificationStore {
     /// context.
     pub async fn create_route(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         body: NewNotificationRoute,
     ) -> Result<NotificationRoute, StoreError> {
         let id = Uuid::now_v7();
         let now = Utc::now();
         let route = NotificationRoute {
             id,
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             owner_scope: body.owner_scope,
             owner_id: body.owner_id,
             name: body.name,
@@ -254,7 +254,7 @@ impl NotificationStore {
         sqlx::query(
             r#"
             INSERT INTO notification_routes (
-                id, tenant_id, owner_scope, owner_id, name,
+                id, org_id, owner_scope, owner_id, name,
                 match_filter, sink_kind, sink_config, priority, fanout,
                 failover, enabled, created_at, updated_at
             ) VALUES (
@@ -265,7 +265,7 @@ impl NotificationStore {
             "#,
         )
         .bind(route.id.to_string())
-        .bind(&route.tenant_id)
+        .bind(&route.org_id)
         .bind(route.owner_scope.as_str())
         .bind(&route.owner_id)
         .bind(&route.name)
@@ -291,7 +291,7 @@ impl NotificationStore {
     /// to 404 vs 403.
     pub async fn get_route(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         id: RouteId,
     ) -> Result<NotificationRoute, StoreError> {
         let row = sqlx::query("SELECT * FROM notification_routes WHERE id = ?")
@@ -299,8 +299,8 @@ impl NotificationStore {
             .fetch_optional(&self.pool)
             .await?;
         let row = row.ok_or(StoreError::RouteNotFound(id))?;
-        let row_tenant: String = row.get("tenant_id");
-        if row_tenant != tenant_id {
+        let row_tenant: String = row.get("org_id");
+        if row_tenant != org_id {
             return Err(StoreError::RouteTenantMismatch(id));
         }
         row_to_route(&row)
@@ -311,7 +311,7 @@ impl NotificationStore {
     /// `created_at` asc for deterministic ordering.
     pub async fn list_routes(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         filter: &ListRoutesFilter,
     ) -> Result<Vec<NotificationRoute>, StoreError> {
         // sqlx's compile-time-typed query macros don't compose well with
@@ -319,7 +319,7 @@ impl NotificationStore {
         // DATABASE_URL dependency in this workspace).  Build the SQL
         // ourselves; every bound parameter is `?`, so injection risk
         // is nil.
-        let mut sql = String::from("SELECT * FROM notification_routes WHERE tenant_id = ?");
+        let mut sql = String::from("SELECT * FROM notification_routes WHERE org_id = ?");
         if filter.owner_scope.is_some() {
             sql.push_str(" AND owner_scope = ?");
         }
@@ -331,7 +331,7 @@ impl NotificationStore {
         }
         sql.push_str(" ORDER BY priority DESC, created_at ASC");
 
-        let mut q = sqlx::query(&sql).bind(tenant_id);
+        let mut q = sqlx::query(&sql).bind(org_id);
         if let Some(scope) = filter.owner_scope {
             q = q.bind(scope.as_str());
         }
@@ -348,12 +348,12 @@ impl NotificationStore {
     /// Apply a partial update to a route.  Returns the updated row.
     pub async fn update_route(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         id: RouteId,
         patch: NotificationRoutePatch,
     ) -> Result<NotificationRoute, StoreError> {
         // Load the existing row first (also enforces the tenant check).
-        let mut existing = self.get_route(tenant_id, id).await?;
+        let mut existing = self.get_route(org_id, id).await?;
 
         if let Some(name_opt) = patch.name {
             existing.name = name_opt;
@@ -402,7 +402,7 @@ impl NotificationStore {
                 failover = ?,
                 enabled = ?,
                 updated_at = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(&existing.name)
@@ -415,7 +415,7 @@ impl NotificationStore {
         .bind(i64::from(existing.enabled))
         .bind(existing.updated_at.to_rfc3339())
         .bind(existing.id.to_string())
-        .bind(tenant_id)
+        .bind(org_id)
         .execute(&self.pool)
         .await?;
 
@@ -425,12 +425,12 @@ impl NotificationStore {
     /// Delete a route by id within the tenant.  Returns
     /// [`StoreError::RouteNotFound`] or [`StoreError::RouteTenantMismatch`]
     /// when appropriate, matching [`Self::get_route`]'s semantics.
-    pub async fn delete_route(&self, tenant_id: &str, id: RouteId) -> Result<(), StoreError> {
+    pub async fn delete_route(&self, org_id: &str, id: RouteId) -> Result<(), StoreError> {
         // Pre-check so we can distinguish 404 from 403.
-        let _ = self.get_route(tenant_id, id).await?;
-        sqlx::query("DELETE FROM notification_routes WHERE id = ? AND tenant_id = ?")
+        let _ = self.get_route(org_id, id).await?;
+        sqlx::query("DELETE FROM notification_routes WHERE id = ? AND org_id = ?")
             .bind(id.to_string())
-            .bind(tenant_id)
+            .bind(org_id)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -445,20 +445,20 @@ impl NotificationStore {
     // ====================================================================
 
     /// Persist a fresh notification.  Server-assigned fields (`id`,
-    /// `state`, `created_at`) are populated here from `tenant_id` + the
+    /// `state`, `created_at`) are populated here from `org_id` + the
     /// supplied [`NewNotification`].  Initial state is
     /// [`NotificationState::Pending`] — the caller (the router) then
     /// advances it through Routing / Delivering / Completed.
     pub async fn create_notification(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         body: &NewNotification,
     ) -> Result<Notification, StoreError> {
         let id = Uuid::now_v7();
         let now = Utc::now();
         let notif = Notification {
             id,
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             recipient: body.recipient.clone(),
             kind: body.kind,
             urgency: body.urgency,
@@ -489,7 +489,7 @@ impl NotificationStore {
         sqlx::query(
             r#"
             INSERT INTO notifications (
-                id, tenant_id, recipient_kind, recipient_id,
+                id, org_id, recipient_kind, recipient_id,
                 kind, urgency, source_kind, source_ref,
                 payload, expect_response, response_schema,
                 state, correlation_id, idempotency_key,
@@ -504,7 +504,7 @@ impl NotificationStore {
             "#,
         )
         .bind(notif.id.to_string())
-        .bind(&notif.tenant_id)
+        .bind(&notif.org_id)
         .bind(notif.recipient.kind_str())
         .bind(notif.recipient.id_str())
         .bind(notification_kind_as_str(notif.kind))
@@ -528,12 +528,12 @@ impl NotificationStore {
     /// Fetch a notification by id, tenant-scoped.
     pub async fn get_notification(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         id: NotificationId,
     ) -> Result<Option<Notification>, StoreError> {
-        let row = sqlx::query("SELECT * FROM notifications WHERE id = ? AND tenant_id = ?")
+        let row = sqlx::query("SELECT * FROM notifications WHERE id = ? AND org_id = ?")
             .bind(id.to_string())
-            .bind(tenant_id)
+            .bind(org_id)
             .fetch_optional(&self.pool)
             .await?;
         match row {
@@ -547,13 +547,13 @@ impl NotificationStore {
     /// inbox UI doesn't paginate the wrong direction.
     pub async fn list_notifications(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         recipient: &NotificationRecipient,
         filters: &ListNotificationsFilters,
     ) -> Result<Vec<Notification>, StoreError> {
         let mut sql = String::from(
             "SELECT * FROM notifications \
-             WHERE tenant_id = ? AND recipient_kind = ? AND recipient_id = ?",
+             WHERE org_id = ? AND recipient_kind = ? AND recipient_id = ?",
         );
         if filters.since.is_some() {
             sql.push_str(" AND created_at >= ?");
@@ -570,7 +570,7 @@ impl NotificationStore {
 
         let recipient_kind = recipient.kind_str().to_string();
         let recipient_id = recipient.id_str();
-        let mut q = sqlx::query(&sql).bind(tenant_id).bind(&recipient_kind).bind(&recipient_id);
+        let mut q = sqlx::query(&sql).bind(org_id).bind(&recipient_kind).bind(&recipient_id);
         if let Some(s) = filters.since {
             q = q.bind(s.to_rfc3339());
         }
@@ -761,7 +761,7 @@ impl NotificationStore {
     /// that case.
     pub async fn set_recipient(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         id: NotificationId,
         recipient: &NotificationRecipient,
     ) -> Result<(), StoreError> {
@@ -770,13 +770,13 @@ impl NotificationStore {
             UPDATE notifications
             SET recipient_kind = ?,
                 recipient_id = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(recipient.kind_str())
         .bind(recipient.id_str())
         .bind(id.to_string())
-        .bind(tenant_id)
+        .bind(org_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -786,7 +786,7 @@ impl NotificationStore {
     /// Records `completed_at` when entering a terminal state.
     pub async fn update_notification_state(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         id: NotificationId,
         new_state: NotificationState,
     ) -> Result<(), StoreError> {
@@ -802,13 +802,13 @@ impl NotificationStore {
             UPDATE notifications
             SET state = ?,
                 completed_at = COALESCE(completed_at, ?)
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(new_state.as_str())
         .bind(completed_at)
         .bind(id.to_string())
-        .bind(tenant_id)
+        .bind(org_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -823,15 +823,15 @@ impl NotificationStore {
     /// pathological duplicate never re-alerts.
     pub async fn find_live_by_correlation(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         correlation_id: &str,
     ) -> Result<Option<Notification>, StoreError> {
         let rows = sqlx::query(
             "SELECT * FROM notifications \
-             WHERE tenant_id = ? AND correlation_id = ? \
+             WHERE org_id = ? AND correlation_id = ? \
              ORDER BY created_at DESC",
         )
-        .bind(tenant_id)
+        .bind(org_id)
         .bind(correlation_id)
         .fetch_all(&self.pool)
         .await?;
@@ -851,7 +851,7 @@ impl NotificationStore {
     /// are left untouched.  No-op on a terminal notification.
     pub async fn update_notification_payload(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         id: NotificationId,
         payload: &NotificationPayload,
     ) -> Result<(), StoreError> {
@@ -859,12 +859,12 @@ impl NotificationStore {
             serde_json::to_vec(payload).map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
         sqlx::query(
             "UPDATE notifications SET payload = ? \
-             WHERE id = ? AND tenant_id = ? \
+             WHERE id = ? AND org_id = ? \
              AND state NOT IN ('completed','failed','expired','retracted')",
         )
         .bind(&payload_blob)
         .bind(id.to_string())
-        .bind(tenant_id)
+        .bind(org_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -876,17 +876,17 @@ impl NotificationStore {
     /// superseding the deliveries and calling `Sink::retract`.
     pub async fn mark_retracted(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         id: NotificationId,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE notifications \
              SET state = 'retracted', completed_at = COALESCE(completed_at, ?) \
-             WHERE id = ? AND tenant_id = ?",
+             WHERE id = ? AND org_id = ?",
         )
         .bind(Utc::now().to_rfc3339())
         .bind(id.to_string())
-        .bind(tenant_id)
+        .bind(org_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -938,7 +938,7 @@ impl NotificationStore {
     /// store.
     pub async fn acknowledge_notification(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         id: NotificationId,
         _recipient_user_id: Option<&str>,
         sink_id_hint: Option<&str>,
@@ -946,7 +946,7 @@ impl NotificationStore {
         // Look up the parent notification so we can choose between
         // Completed and AwaitingResponse for the post-ack state.
         let notif = self
-            .get_notification(tenant_id, id)
+            .get_notification(org_id, id)
             .await?
             .ok_or(StoreError::NotificationNotFound(id))?;
 
@@ -972,7 +972,7 @@ impl NotificationStore {
 
         if !notif.expect_response {
             // Synchronous happy path: ack completes the notification.
-            self.update_notification_state(tenant_id, id, NotificationState::Completed)
+            self.update_notification_state(org_id, id, NotificationState::Completed)
                 .await?;
         }
         Ok(())
@@ -1097,13 +1097,13 @@ fn recipient_from_db(kind: &str, id: &str) -> Result<NotificationRecipient, Stor
     match kind {
         "user" => Ok(NotificationRecipient::User(id.to_string())),
         "role" => {
-            // `id_str` for Role is `{tenant_id}/{role}`.
-            let (tenant_id, role) = id.split_once('/').ok_or_else(|| StoreError::UnknownEnum {
+            // `id_str` for Role is `{org_id}/{role}`.
+            let (org_id, role) = id.split_once('/').ok_or_else(|| StoreError::UnknownEnum {
                 column: "notifications.recipient_id (role format)",
                 value: id.to_string(),
             })?;
             Ok(NotificationRecipient::Role {
-                tenant_id: tenant_id.to_string(),
+                org_id: org_id.to_string(),
                 role: role.to_string(),
             })
         }
@@ -1155,7 +1155,7 @@ fn row_to_notification(row: &sqlx::sqlite::SqliteRow) -> Result<Notification, St
     let id_str: String = row.get("id");
     let id = Uuid::parse_str(&id_str)
         .map_err(|e| StoreError::Blob(format!("invalid notification id in DB: {e}")))?;
-    let tenant_id: String = row.get("tenant_id");
+    let org_id: String = row.get("org_id");
     let recipient_kind: String = row.get("recipient_kind");
     let recipient_id: String = row.get("recipient_id");
     let recipient = recipient_from_db(&recipient_kind, &recipient_id)?;
@@ -1205,7 +1205,7 @@ fn row_to_notification(row: &sqlx::sqlite::SqliteRow) -> Result<Notification, St
 
     Ok(Notification {
         id,
-        tenant_id,
+        org_id,
         recipient,
         kind,
         urgency,
@@ -1280,7 +1280,7 @@ fn row_to_route(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationRoute, Stor
     let id_str: String = row.get("id");
     let id = Uuid::parse_str(&id_str)
         .map_err(|e| StoreError::Blob(format!("invalid route id in DB: {e}")))?;
-    let tenant_id: String = row.get("tenant_id");
+    let org_id: String = row.get("org_id");
     let owner_scope_str: String = row.get("owner_scope");
     let owner_scope = OwnerScope::from_str_db(&owner_scope_str)
         .ok_or_else(|| StoreError::UnknownOwnerScope(owner_scope_str.clone()))?;
@@ -1315,7 +1315,7 @@ fn row_to_route(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationRoute, Stor
 
     Ok(NotificationRoute {
         id,
-        tenant_id,
+        org_id,
         owner_scope,
         owner_id,
         name,
@@ -1394,7 +1394,7 @@ mod tests {
     async fn create_and_get_route_round_trip() {
         let (store, _tmp) = fresh_store().await;
         let created = store.create_route("tenant-A", sample_new_route()).await.expect("create");
-        assert_eq!(created.tenant_id, "tenant-A");
+        assert_eq!(created.org_id, "tenant-A");
         let fetched = store.get_route("tenant-A", created.id).await.expect("get");
         assert_eq!(fetched, created, "round-trip should be byte-equal");
     }

@@ -355,7 +355,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         match row.concurrency_policy {
             ConcurrencyPolicy::Allow => {}
             ConcurrencyPolicy::Forbid => {
-                match store.has_in_flight_run(&row.tenant_id, &row.id).await {
+                match store.has_in_flight_run(&row.org_id, &row.id).await {
                     Ok(true) => {
                         if let Err(e) =
                             self.record_skipped_row(&row, fire_at, "ConcurrencyForbid", now).await
@@ -375,12 +375,12 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 }
             }
             ConcurrencyPolicy::Replace => {
-                match store.list_in_flight_run_ids(&row.tenant_id, &row.id).await {
+                match store.list_in_flight_run_ids(&row.org_id, &row.id).await {
                     Ok(in_flight) => {
                         let cancel_now = self.clock.now();
                         for (old_run_id, target_task_id) in &in_flight {
                             if let Err(e) =
-                                self.mark_replaced(&row.tenant_id, old_run_id, cancel_now).await
+                                self.mark_replaced(&row.org_id, old_run_id, cancel_now).await
                             {
                                 warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %old_run_id, error = %e, "failed to flip older run to Replaced");
                             }
@@ -406,7 +406,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         let pending_run = ScheduledTaskRun {
             id: run_id.clone(),
             scheduled_task_id: row.id.clone(),
-            tenant_id: row.tenant_id.clone(),
+            org_id: row.org_id.clone(),
             fire_at,
             started_at: None,
             ended_at: None,
@@ -447,7 +447,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         //    (S.5) can see in-flight runs even before the dispatcher
         //    returns.  Set started_at to `now`.
         if let Err(e) = store
-            .update_run_state(&row.tenant_id, &run_id, RunState::Running, None, None)
+            .update_run_state(&row.org_id, &run_id, RunState::Running, None, None)
             .await
         {
             warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %run_id, error = %e, "failed to flip run row to Running; continuing with dispatch");
@@ -492,7 +492,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 let failure_reason = classify_dispatch_error(&err, &err_msg);
                 if let Err(e) = store
                     .update_run_state_with_reason(
-                        &row.tenant_id,
+                        &row.org_id,
                         &run_id,
                         RunState::Failed,
                         Some(ended_at),
@@ -540,7 +540,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         let mut updated = row.clone();
         updated.last_fire_at = Some(fire_at);
         updated.last_run_state = Some(
-            match self.read_terminal_state(&row.tenant_id, &run_id).await {
+            match self.read_terminal_state(&row.org_id, &run_id).await {
                 Some(s) => s,
                 None => RunState::Failed,
             },
@@ -552,9 +552,9 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         }
     }
 
-    async fn read_terminal_state(&self, tenant_id: &str, run_id: &str) -> Option<RunState> {
+    async fn read_terminal_state(&self, org_id: &str, run_id: &str) -> Option<RunState> {
         let store = ScheduledTasksStore::new(&self.pool);
-        store.get_run(tenant_id, run_id).await.ok().flatten().map(|r| r.state)
+        store.get_run(org_id, run_id).await.ok().flatten().map(|r| r.state)
     }
 
     async fn write_succeeded(
@@ -576,7 +576,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 target_session_id = ?,
                 target_task_id = ?,
                 metadata_json = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(RunState::Succeeded.as_db_str())
@@ -585,7 +585,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         .bind(outcome.target_task_id.as_deref())
         .bind(metadata_str)
         .bind(run_id)
-        .bind(&task.tenant_id)
+        .bind(&task.org_id)
         .execute(&self.pool)
         .await?;
         if result.rows_affected() == 0 {
@@ -612,7 +612,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         let run = ScheduledTaskRun {
             id: uuid::Uuid::now_v7().to_string(),
             scheduled_task_id: task.id.clone(),
-            tenant_id: task.tenant_id.clone(),
+            org_id: task.org_id.clone(),
             fire_at,
             started_at: None,
             ended_at: Some(now),
@@ -639,7 +639,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
     /// the structured `skipped_reason = "ConcurrencyReplace"`.
     async fn mark_replaced(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         run_id: &str,
         when: DateTime<Utc>,
     ) -> Result<(), ScheduledTasksDbError> {
@@ -649,14 +649,14 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             SET state = ?,
                 ended_at = ?,
                 skipped_reason = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(RunState::Replaced.as_db_str())
         .bind(when.to_rfc3339())
         .bind("ConcurrencyReplace")
         .bind(run_id)
-        .bind(tenant_id)
+        .bind(org_id)
         .execute(&self.pool)
         .await?;
         if result.rows_affected() == 0 {
@@ -829,7 +829,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         let pending_run = ScheduledTaskRun {
             id: run_id.clone(),
             scheduled_task_id: task.id.clone(),
-            tenant_id: task.tenant_id.clone(),
+            org_id: task.org_id.clone(),
             fire_at,
             started_at: None,
             ended_at: None,
@@ -851,7 +851,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             }
         }
         if let Err(e) = store
-            .update_run_state(&task.tenant_id, &run_id, RunState::Running, None, None)
+            .update_run_state(&task.org_id, &run_id, RunState::Running, None, None)
             .await
         {
             warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "flip-to-Running failed for inline catch-up");
@@ -876,7 +876,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %run_id, error = %err, "inline catch-up dispatch failed");
                 if let Err(e) = store
                     .update_run_state(
-                        &task.tenant_id,
+                        &task.org_id,
                         &run_id,
                         RunState::Failed,
                         Some(ended_at),
@@ -906,7 +906,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         let run = ScheduledTaskRun {
             id: uuid::Uuid::now_v7().to_string(),
             scheduled_task_id: task.id.clone(),
-            tenant_id: task.tenant_id.clone(),
+            org_id: task.org_id.clone(),
             fire_at,
             started_at: None,
             ended_at: None,
@@ -1231,7 +1231,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             );
             if let Err(e) = store
                 .update_run_state_with_reason(
-                    &row.tenant_id,
+                    &row.org_id,
                     &row.run_id,
                     RunState::Failed,
                     Some(now),

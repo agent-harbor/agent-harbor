@@ -47,7 +47,7 @@ pub struct CreateProjectTokenRequest {
     /// authed tenant id (cross-tenant project-token mints are rejected
     /// 403).
     #[serde(default)]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     /// Optional platform-side project id (e.g. GitHub repo id).  Not
     /// embedded in the JWT — the comment that consumes the token
     /// identifies the repo by `repository.id` directly.  Kept for
@@ -93,11 +93,11 @@ pub async fn create_project_token(
         ));
     }
 
-    let authed_tenant_id = tenant.tenant_id().as_str().to_string();
-    let tenant_id = req.tenant_id.unwrap_or_else(|| authed_tenant_id.clone());
-    if tenant_id != authed_tenant_id {
+    let authed_tenant_id = tenant.org_id().as_str().to_string();
+    let org_id = req.org_id.unwrap_or_else(|| authed_tenant_id.clone());
+    if org_id != authed_tenant_id {
         return Err(ServerError::Forbidden(format!(
-            "cannot mint a project-token for tenant '{tenant_id}' from authed tenant '{authed_tenant_id}'"
+            "cannot mint a project-token for tenant '{org_id}' from authed tenant '{authed_tenant_id}'"
         )));
     }
 
@@ -112,7 +112,7 @@ pub async fn create_project_token(
         .clone()
         .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
     let allowed = access_checker
-        .has_access(&tenant_id, &req.workspace_id, &ah_user_id)
+        .has_access(&org_id, &req.workspace_id, &ah_user_id)
         .await
         .map_err(|e| ServerError::Internal(format!("workspace access check: {e}")))?;
     if !allowed {
@@ -126,7 +126,7 @@ pub async fn create_project_token(
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: req.network.clone(),
-        tenant_id: tenant_id.clone(),
+        org_id: org_id.clone(),
         ah_user_id: ah_user_id.clone(),
         scope: CHAT_PROJECT_BIND_SCOPE.to_string(),
         exp: now + ttl,

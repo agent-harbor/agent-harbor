@@ -100,7 +100,7 @@ impl<'a> SecurityAuditLogger<'a> {
                 "client_ip": client_ip,
                 "subject": subject,
                 "auth_method": auth_method,
-                "tenant_id": self.tenant_ctx.tenant_id().as_str(),
+                "org_id": self.tenant_ctx.org_id().as_str(),
             })),
         };
 
@@ -109,7 +109,7 @@ impl<'a> SecurityAuditLogger<'a> {
             event = "auth_success",
             client_ip = %client_ip,
             subject = %subject,
-            tenant_id = %self.tenant_ctx.tenant_id(),
+            org_id = %self.tenant_ctx.org_id(),
             "Authentication successful"
         );
         Ok(())
@@ -139,7 +139,7 @@ impl<'a> SecurityAuditLogger<'a> {
             details: Some(json!({
                 "client_ip": client_ip,
                 "subject": subject,
-                "tenant_id": self.tenant_ctx.tenant_id().as_str(),
+                "org_id": self.tenant_ctx.org_id().as_str(),
             })),
         };
 
@@ -183,7 +183,7 @@ impl<'a> SecurityAuditLogger<'a> {
                 "client_ip": client_ip,
                 "subject": subject,
                 "action": action,
-                "tenant_id": self.tenant_ctx.tenant_id().as_str(),
+                "org_id": self.tenant_ctx.org_id().as_str(),
             })),
         };
 
@@ -222,7 +222,7 @@ impl<'a> SecurityAuditLogger<'a> {
             details: Some(json!({
                 "client_ip": client_ip,
                 "rate_limit_key": rate_limit_key,
-                "tenant_id": self.tenant_ctx.tenant_id().as_str(),
+                "org_id": self.tenant_ctx.org_id().as_str(),
             })),
         };
 
@@ -261,7 +261,7 @@ impl<'a> SecurityAuditLogger<'a> {
                 "resource_type": resource_type,
                 "resource_id": resource_id,
                 "subject": subject,
-                "tenant_id": self.tenant_ctx.tenant_id().as_str(),
+                "org_id": self.tenant_ctx.org_id().as_str(),
             })),
         };
 
@@ -301,7 +301,7 @@ impl<'a> SecurityAuditLogger<'a> {
                 "resource_type": resource_type,
                 "resource_id": resource_id,
                 "subject": subject,
-                "tenant_id": self.tenant_ctx.tenant_id().as_str(),
+                "org_id": self.tenant_ctx.org_id().as_str(),
             })),
         };
 
@@ -384,7 +384,7 @@ impl<'a> SecurityAuditLogger<'a> {
                 "method": method,
                 "client_ip": client_ip,
                 "subject": subject,
-                "tenant_id": self.tenant_ctx.tenant_id().as_str(),
+                "org_id": self.tenant_ctx.org_id().as_str(),
             })),
         };
 
@@ -487,12 +487,12 @@ mod tests {
         // Should have 6 events
         assert_eq!(events.len(), 6, "All 6 security events should be logged");
 
-        // Verify each event has details with tenant_id
+        // Verify each event has details with org_id
         for event in &events {
             if let Some(details) = &event.details {
                 // All events should have tenant context in details
                 assert!(
-                    details.get("tenant_id").is_some() || details.get("target_tenant").is_some(),
+                    details.get("org_id").is_some() || details.get("target_tenant").is_some(),
                     "Event should have tenant context: {:?}",
                     event.event_type
                 );

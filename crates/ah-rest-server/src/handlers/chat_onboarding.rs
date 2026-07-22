@@ -9,7 +9,7 @@
 //!   the authenticated user on the given `network`.  Response carries a
 //!   pre-rendered deep-link URL the WebUI displays directly.
 //! - `GET /api/v1/chat/bindings` — list the authed user's bindings.
-//!   Supports optional `?network=` and `?tenant_id=` query filters.
+//!   Supports optional `?network=` and `?org_id=` query filters.
 //! - `GET /api/v1/chat/bindings/{id}` — fetch one row by primary key.
 //! - `DELETE /api/v1/chat/bindings/{id}` — revoke by primary key.
 //!
@@ -73,7 +73,7 @@ pub struct CreateStartTokenRequest {
     /// mirrors the guard the project-token and room-token mint handlers
     /// already enforce.  Telegram path ignores this field.
     #[serde(default)]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
 }
 
 /// Response from `POST /api/v1/chat/start-tokens`.
@@ -123,12 +123,12 @@ const DEFAULT_TTL_SECS: i64 = 15 * 60;
 /// Resolve the tenant a user-bind start token is minted for, enforcing
 /// the cross-tenant authorization boundary.
 ///
-/// The `tenant_id` claim baked into a user-bind JWT scopes the resulting
+/// The `org_id` claim baked into a user-bind JWT scopes the resulting
 /// chat-identity binding to that tenant.  An authenticated caller must
 /// only ever mint tokens for their own tenant: there is no cross-tenant
 /// admin role wired into this request path (the only `is_platform_admin`
 /// concept lives on the separate hosted-platform auth surface and is not
-/// available here).  When `req.tenant_id` is `Some(t)` and `t` differs
+/// available here).  When `req.org_id` is `Some(t)` and `t` differs
 /// from the authed tenant we reject with 403 — mirroring the guard the
 /// sibling project-token (`chat_projects.rs`) and room-token
 /// (`chat_rooms.rs`) mint handlers already enforce.  When it is `None`
@@ -137,8 +137,8 @@ fn resolve_target_tenant(
     tenant: &TenantContext,
     req: &CreateStartTokenRequest,
 ) -> Result<String, ServerError> {
-    let authed_tenant_id = tenant.tenant_id().as_str().to_string();
-    let target_tenant_id = req.tenant_id.clone().unwrap_or_else(|| authed_tenant_id.clone());
+    let authed_tenant_id = tenant.org_id().as_str().to_string();
+    let target_tenant_id = req.org_id.clone().unwrap_or_else(|| authed_tenant_id.clone());
     if target_tenant_id != authed_tenant_id {
         return Err(ServerError::Forbidden(format!(
             "cannot mint a start-token for tenant '{target_tenant_id}' from authed tenant '{authed_tenant_id}'"
@@ -178,7 +178,7 @@ pub async fn create_start_token(
     // GitLab-Channel M2: GitLab user-bind flow uses an OIDC variant of
     // the OAuth `authorize_url`.  The `platform_base_url` + client
     // credentials come from the per-tenant install row (resolved by
-    // `tenant_id`), not from server config — every install has its
+    // `org_id`), not from server config — every install has its
     // own `(base_url, client_id, client_secret)` tuple captured at
     // install time.
     if req.network == "gitlab" {
@@ -283,10 +283,10 @@ pub async fn create_start_token(
 
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
-    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ah_user_id = tenant.org_id().as_str().to_string();
     let claims = StartTokenClaims {
         network: req.network.clone(),
-        tenant_id: tenant.tenant_id().as_str().to_string(),
+        org_id: tenant.org_id().as_str().to_string(),
         ah_user_id,
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + ttl,
@@ -308,7 +308,7 @@ pub async fn create_start_token(
         id: claims.bot_channel_id.clone().unwrap_or_else(|| "platform-bot".to_string()),
         channel_type: req.network.clone(),
         bot_handle: bot.username.clone(),
-        tenant_id: tenant.tenant_id().as_str().to_string(),
+        org_id: tenant.org_id().as_str().to_string(),
         extra: HashMap::new(),
     };
     let (deep_link, open_chat_url) = render_onboarding_urls(req.network.as_str(), &install, &token)
@@ -344,14 +344,14 @@ async fn create_slack_start_token(
             ServerError::NotImplemented("slack_client_id not configured".to_string())
         })?;
 
-    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ah_user_id = tenant.org_id().as_str().to_string();
     let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "slack".to_string(),
-        tenant_id: target_tenant_id,
+        org_id: target_tenant_id,
         ah_user_id,
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + ttl,
@@ -403,14 +403,14 @@ async fn create_github_start_token(
         ServerError::NotImplemented("github_oauth_client_id not configured".to_string())
     })?;
 
-    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ah_user_id = tenant.org_id().as_str().to_string();
     let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "github".to_string(),
-        tenant_id: target_tenant_id,
+        org_id: target_tenant_id,
         ah_user_id,
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + ttl,
@@ -455,7 +455,7 @@ async fn create_gitlab_start_token(
     tenant: &TenantContext,
     req: &CreateStartTokenRequest,
 ) -> Result<Json<CreateStartTokenResponse>, ServerError> {
-    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ah_user_id = tenant.org_id().as_str().to_string();
     let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     let installs = state
@@ -486,7 +486,7 @@ async fn create_gitlab_start_token(
     let now = chrono::Utc::now().timestamp();
     let claims = ah_bot_manager::StartTokenClaims {
         network: "gitlab".to_string(),
-        tenant_id: target_tenant_id,
+        org_id: target_tenant_id,
         ah_user_id,
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + ttl,
@@ -536,14 +536,14 @@ async fn create_linear_start_token(
         ServerError::NotImplemented("linear_oauth_client_id not configured".to_string())
     })?;
 
-    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ah_user_id = tenant.org_id().as_str().to_string();
     let target_tenant_id = resolve_target_tenant(tenant, req)?;
 
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "linear".to_string(),
-        tenant_id: target_tenant_id,
+        org_id: target_tenant_id,
         ah_user_id,
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + ttl,
@@ -622,12 +622,12 @@ async fn create_email_start_token(
         ));
     }
 
-    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ah_user_id = tenant.org_id().as_str().to_string();
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "email".to_string(),
-        tenant_id: target_tenant_id,
+        org_id: target_tenant_id,
         ah_user_id,
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + ttl,
@@ -714,12 +714,12 @@ async fn create_whatsapp_start_token(
         .unwrap_or_else(|| install.platform_org_id.clone());
     let normalized_phone = display_phone.trim_start_matches('+').to_string();
 
-    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ah_user_id = tenant.org_id().as_str().to_string();
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "whatsapp".to_string(),
-        tenant_id: target_tenant_id,
+        org_id: target_tenant_id,
         ah_user_id,
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + ttl,
@@ -800,12 +800,12 @@ async fn create_irc_start_token(
         .unwrap_or_else(|| install.platform_org_id.clone());
     let server_port = metadata.get("server_port").and_then(|v| v.as_u64()).unwrap_or(6667);
 
-    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ah_user_id = tenant.org_id().as_str().to_string();
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "irc".to_string(),
-        tenant_id: target_tenant_id,
+        org_id: target_tenant_id,
         ah_user_id,
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + ttl,
@@ -873,12 +873,12 @@ async fn create_zulip_start_token(
         .clone()
         .unwrap_or_else(|| install.platform_org_id.clone());
 
-    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ah_user_id = tenant.org_id().as_str().to_string();
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "zulip".to_string(),
-        tenant_id: target_tenant_id,
+        org_id: target_tenant_id,
         ah_user_id,
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + ttl,
@@ -946,12 +946,12 @@ async fn create_matrix_start_token(
         .clone()
         .unwrap_or_else(|| install.platform_org_id.clone());
 
-    let ah_user_id = tenant.tenant_id().as_str().to_string();
+    let ah_user_id = tenant.org_id().as_str().to_string();
     let ttl = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(60, MAX_TTL_SECS);
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "matrix".to_string(),
-        tenant_id: target_tenant_id,
+        org_id: target_tenant_id,
         ah_user_id,
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + ttl,
@@ -1055,7 +1055,7 @@ pub struct BindingView {
     /// the bot).
     pub platform_chat_id: String,
     /// Owning tenant.
-    pub tenant_id: String,
+    pub org_id: String,
     /// AH user id.
     pub ah_user_id: String,
     /// When the binding was created (RFC3339).
@@ -1073,7 +1073,7 @@ impl From<ChatUserBinding> for BindingView {
             channel_type: b.channel_type,
             platform_user_id: b.platform_user_id,
             platform_chat_id: b.platform_chat_id,
-            tenant_id: b.tenant_id,
+            org_id: b.org_id,
             ah_user_id: b.ah_user_id,
             bound_at: b.bound_at,
             revoked_at: b.revoked_at,
@@ -1099,7 +1099,7 @@ pub struct ListBindingsQuery {
     /// by the ah_user_id scope; this filter is for callers that want
     /// to limit a multi-tenant user's view to one tenant.
     #[serde(default)]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
 }
 
 /// `GET /api/v1/chat/bindings`.
@@ -1108,13 +1108,13 @@ pub async fn list_bindings(
     Extension(tenant): Extension<TenantContext>,
     Query(query): Query<ListBindingsQuery>,
 ) -> Result<Json<ListBindingsResponse>, ServerError> {
-    let ah_user_id = tenant.tenant_id().as_str();
+    let ah_user_id = tenant.org_id().as_str();
     let bindings = state
         .chat_bindings
         .list_for_user(
             ah_user_id,
             query.network.as_deref(),
-            query.tenant_id.as_deref(),
+            query.org_id.as_deref(),
         )
         .await
         .map_err(|e| ServerError::Internal(format!("list bindings: {e}")))?;
@@ -1137,7 +1137,7 @@ pub async fn get_binding(
     let Some(binding) = binding else {
         return Err(ServerError::NotFound("binding not found".to_string()));
     };
-    if binding.ah_user_id != tenant.tenant_id().as_str() {
+    if binding.ah_user_id != tenant.org_id().as_str() {
         return Err(ServerError::NotFound("binding not found".to_string()));
     }
     Ok(Json(BindingView::from(binding)))
@@ -1159,7 +1159,7 @@ pub async fn delete_binding(
     let Some(binding) = binding else {
         return Err(ServerError::NotFound("binding not found".to_string()));
     };
-    if binding.ah_user_id != tenant.tenant_id().as_str() {
+    if binding.ah_user_id != tenant.org_id().as_str() {
         return Err(ServerError::NotFound("binding not found".to_string()));
     }
     state

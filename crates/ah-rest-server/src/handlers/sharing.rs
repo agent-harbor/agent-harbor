@@ -131,7 +131,7 @@ fn record_to_contract(rec: ShareGrantRecord) -> ShareGrant {
     ShareGrant {
         id: rec.id,
         session_id: rec.session_id,
-        tenant_id: rec.tenant_id,
+        org_id: rec.org_id,
         created_by: rec.created_by,
         mode: ShareMode::parse(&rec.mode).unwrap_or(ShareMode::View),
         scope: parse_scope(&rec.scope),
@@ -181,8 +181,8 @@ fn session_is_live(session: &InternalSession) -> bool {
     )
 }
 
-fn tenant_ctx_for(tenant_id: &str) -> TenantContext {
-    match TenantId::new(tenant_id.to_string()) {
+fn tenant_ctx_for(org_id: &str) -> TenantContext {
+    match TenantId::new(org_id.to_string()) {
         Ok(id) => TenantContext::new(id),
         Err(_) => TenantContext::default(),
     }
@@ -246,7 +246,7 @@ async fn audit_share(
             "grant_id": grant_id,
             "actor": actor,
             "origin": origin,
-            "tenant_id": tenant_ctx.tenant_id().as_str(),
+            "org_id": tenant_ctx.org_id().as_str(),
         })),
     };
     if let Err(err) = store.create(&params).await {
@@ -271,7 +271,7 @@ fn share_open_event(
     class: ShareParticipantClass,
 ) -> ShareOpenEvent {
     ShareOpenEvent {
-        tenant_id: rec.tenant_id.clone(),
+        org_id: rec.org_id.clone(),
         session_id: rec.session_id.clone(),
         grant_id: rec.id.clone(),
         actor: actor.map(str::to_string),
@@ -404,7 +404,7 @@ pub async fn mint_share(
     let new_grant = ah_local_db::NewShareGrant {
         id: id.clone(),
         session_id: session_id.clone(),
-        tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
+        org_id: tenant_ctx.org_id().as_str().to_string(),
         created_by: created_by.clone(),
         mode: req.mode.as_str().to_string(),
         scope: scope_tag(req.scope).to_string(),
@@ -439,7 +439,7 @@ pub async fn mint_share(
     let grant = ShareGrant {
         id,
         session_id: session_id.clone(),
-        tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
+        org_id: tenant_ctx.org_id().as_str().to_string(),
         created_by,
         mode: req.mode,
         scope: req.scope,
@@ -479,7 +479,7 @@ pub async fn list_shares(
 
     let store = ShareGrantStore::new(state.db.pool());
     let rows = store
-        .list_for_session(&session_id, tenant_ctx.tenant_id().as_str())
+        .list_for_session(&session_id, tenant_ctx.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("failed to list share grants: {e}")))?;
     let shares = rows.into_iter().map(record_to_contract).collect();
@@ -506,7 +506,7 @@ pub async fn revoke_share(
 
     let store = ShareGrantStore::new(state.db.pool());
     let existing = store
-        .get_for_tenant(&grant_id, tenant_ctx.tenant_id().as_str())
+        .get_for_tenant(&grant_id, tenant_ctx.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("failed to load share grant: {e}")))?;
     let existing = match existing {
@@ -515,7 +515,7 @@ pub async fn revoke_share(
     };
 
     let revoked = store
-        .revoke(&grant_id, tenant_ctx.tenant_id().as_str(), now_secs())
+        .revoke(&grant_id, tenant_ctx.org_id().as_str(), now_secs())
         .await
         .map_err(|e| ServerError::Internal(format!("failed to revoke share grant: {e}")))?;
 
@@ -590,7 +590,7 @@ pub(crate) async fn resolve_share_view_policy(
 ) -> ServerResult<(TenantContext, RedactionPolicy)> {
     let rec = resolve_token(state, session_id, token, ShareMode::View).await?;
     let grant_scope = parse_scope(&rec.scope);
-    let grant_tenant = tenant_ctx_for(&rec.tenant_id);
+    let grant_tenant = tenant_ctx_for(&rec.org_id);
     // External ⇒ secrets-only by default, or content-category when the operator
     // opted in (`sharing.redact-categories`); internal ⇒ None (owner invariant).
     let policy = external_share_policy(&state.config.sharing, grant_scope.is_external());
@@ -694,7 +694,7 @@ pub async fn resolve_shared(
 
     // Resolve the session under the grant's owning tenant (the token is the
     // authorization; tenant comes from the grant, not the caller).
-    let grant_tenant = tenant_ctx_for(&rec.tenant_id);
+    let grant_tenant = tenant_ctx_for(&rec.org_id);
     let internal = require_tenant_session(&state, &grant_tenant, &session_id).await?;
     let live = session_is_live(&internal);
 
@@ -758,7 +758,7 @@ pub async fn stream_permalink(
     // Streaming is a view capability; a valid token of any mode authorizes it.
     let rec = resolve_token(&state, &session_id, token, ShareMode::View).await?;
     let grant_scope = parse_scope(&rec.scope);
-    let grant_tenant = tenant_ctx_for(&rec.tenant_id);
+    let grant_tenant = tenant_ctx_for(&rec.org_id);
 
     // Enforce tenant-session membership under the grant's tenant before we open
     // the stream (404 on an unknown / mismatched session).
@@ -861,7 +861,7 @@ async fn authorize_drive(
 
     // Fail-closed: a view/suggest token cannot reach drive.
     let rec = resolve_token(state, session_id, token, ShareMode::Drive).await?;
-    let grant_tenant = tenant_ctx_for(&rec.tenant_id);
+    let grant_tenant = tenant_ctx_for(&rec.org_id);
 
     // Resolve the session under the grant's owning tenant (its workspace root is
     // the org-context source; the InternalSession is returned so callers reuse it).

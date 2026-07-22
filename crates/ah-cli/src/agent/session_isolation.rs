@@ -420,7 +420,7 @@ pub struct SessionCapability {
     /// The session this capability authorizes (and only this session).
     pub session_id: String,
     /// The tenant the session belongs to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Opaque high-entropy token bytes (hex). Single-session scoped.
     pub token: String,
     /// Unix seconds when the capability was issued.
@@ -437,14 +437,14 @@ impl SessionCapability {
     /// Mint a fresh, short-lived capability for a session at `now` (unix secs).
     /// The token is 256 bits of randomness; the capability is NOT derived from
     /// any executor/machine identity.
-    pub fn mint(session_id: &str, tenant_id: &str, now: i64) -> Self {
+    pub fn mint(session_id: &str, org_id: &str, now: i64) -> Self {
         use rand_core::{OsRng, RngCore};
         let mut bytes = [0u8; 32];
         OsRng.fill_bytes(&mut bytes);
         let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         Self {
             session_id: session_id.to_string(),
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             token,
             issued_at: now,
             expires_at: now + SESSION_CAPABILITY_TTL_SECS,
@@ -704,7 +704,7 @@ mod tests {
         // A forged long-lived "capability" (machine-identity-like) is rejected.
         let forged = SessionCapability {
             session_id: "sess-1".into(),
-            tenant_id: "tenant-a".into(),
+            org_id: "tenant-a".into(),
             token: "deadbeef".into(),
             issued_at: now,
             expires_at: now + SESSION_CAPABILITY_TTL_SECS * 100, // long-lived

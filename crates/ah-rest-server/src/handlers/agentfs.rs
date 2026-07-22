@@ -191,10 +191,10 @@ pub async fn create_import(
     Json(request): Json<CreateAgentFsImportRequest>,
 ) -> ServerResult<Json<CreateAgentFsImportResponse>> {
     let snapshots = state.agentfs_snapshots.clone();
-    let tenant_id = (!allow_unscoped_agentfs(&state)).then(|| tenant_id_string(&tenant_ctx));
+    let org_id = (!allow_unscoped_agentfs(&state)).then(|| tenant_id_string(&tenant_ctx));
     let allow_token_in_url = allow_unscoped_agentfs(&state);
     let response = tokio::task::spawn_blocking(move || {
-        snapshots.create_import(request, tenant_id, allow_token_in_url)
+        snapshots.create_import(request, org_id, allow_token_in_url)
     })
     .await
     .map_err(|err| ServerError::Internal(format!("AgentFS import task failed: {err}")))??;
@@ -207,7 +207,7 @@ pub async fn create_ahr_import(
     body: Bytes,
 ) -> ServerResult<Json<CreateAgentFsImportResponse>> {
     let snapshots = state.agentfs_snapshots.clone();
-    let tenant_id = (!allow_unscoped_agentfs(&state)).then(|| tenant_id_string(&tenant_ctx));
+    let org_id = (!allow_unscoped_agentfs(&state)).then(|| tenant_id_string(&tenant_ctx));
     let response = tokio::task::spawn_blocking(move || {
         let temp = tempfile::NamedTempFile::new().map_err(|err| {
             ServerError::Internal(format!("failed to create temporary AHR import file: {err}"))
@@ -223,7 +223,7 @@ pub async fn create_ahr_import(
                     "AHR file does not contain a SNAPSHOT_MANIFEST payload".to_string(),
                 )
             })?;
-        snapshots.create_import_from_ahr_payload(payload, tenant_id)
+        snapshots.create_import_from_ahr_payload(payload, org_id)
     })
     .await
     .map_err(|err| ServerError::Internal(format!("AgentFS AHR import task failed: {err}")))??;
@@ -236,10 +236,10 @@ pub async fn delete_import(
     Path(import_id): Path<String>,
 ) -> ServerResult<Json<DeleteAgentFsImportResponse>> {
     let snapshots = state.agentfs_snapshots.clone();
-    let tenant_id = tenant_id_string(&tenant_ctx);
+    let org_id = tenant_id_string(&tenant_ctx);
     let allow_unscoped = allow_unscoped_agentfs(&state);
     let response = tokio::task::spawn_blocking(move || {
-        snapshots.delete_import(&import_id, &tenant_id, allow_unscoped)
+        snapshots.delete_import(&import_id, &org_id, allow_unscoped)
     })
     .await
     .map_err(|err| ServerError::Internal(format!("AgentFS import delete task failed: {err}")))??;
@@ -260,12 +260,12 @@ pub async fn create_share(
         _ => {}
     }
     let public_base_url = public_base_url_from_headers(&headers)?;
-    let tenant_id = (!allow_unscoped_agentfs(&state)).then(|| tenant_id_string(&tenant_ctx));
+    let org_id = (!allow_unscoped_agentfs(&state)).then(|| tenant_id_string(&tenant_ctx));
     let include_bearer_token_in_url = allow_unscoped_agentfs(&state);
     Ok(Json(state.agentfs_snapshots.create_share(
         request,
         &public_base_url,
-        tenant_id,
+        org_id,
         include_bearer_token_in_url,
     )?))
 }
@@ -387,7 +387,7 @@ fn capability_token(
 }
 
 pub(crate) fn tenant_id_string(tenant_ctx: &TenantContext) -> String {
-    tenant_ctx.tenant_id().as_ref().to_string()
+    tenant_ctx.org_id().as_ref().to_string()
 }
 
 pub(crate) fn allow_unscoped_agentfs(state: &AppState) -> bool {
@@ -399,9 +399,9 @@ pub(crate) fn require_agentfs_snapshot_access(
     tenant_ctx: &TenantContext,
     snapshot_id: &str,
 ) -> ServerResult<()> {
-    let tenant_id = tenant_id_string(tenant_ctx);
+    let org_id = tenant_id_string(tenant_ctx);
     let owner = state.agentfs_snapshots.snapshot_tenant_id(snapshot_id)?;
-    if agentfs_owner_visible(owner.as_deref(), &tenant_id, allow_unscoped_agentfs(state)) {
+    if agentfs_owner_visible(owner.as_deref(), &org_id, allow_unscoped_agentfs(state)) {
         Ok(())
     } else {
         Err(ServerError::NotFound(format!(
@@ -416,9 +416,9 @@ pub(crate) fn require_agentfs_branch_access(
     tenant_ctx: &TenantContext,
     branch_id: &str,
 ) -> ServerResult<()> {
-    let tenant_id = tenant_id_string(tenant_ctx);
+    let org_id = tenant_id_string(tenant_ctx);
     let owner = state.agentfs_snapshots.branch_tenant_id(branch_id)?;
-    if agentfs_owner_visible(owner.as_deref(), &tenant_id, allow_unscoped_agentfs(state)) {
+    if agentfs_owner_visible(owner.as_deref(), &org_id, allow_unscoped_agentfs(state)) {
         Ok(())
     } else {
         Err(ServerError::NotFound(format!(
@@ -433,12 +433,12 @@ pub(crate) fn require_agentfs_branch_reference_access(
     tenant_ctx: &TenantContext,
     branch_id: &str,
 ) -> ServerResult<()> {
-    let tenant_id = tenant_id_string(tenant_ctx);
+    let org_id = tenant_id_string(tenant_ctx);
     match state.agentfs_snapshots.branch_tenant_id(branch_id) {
         Ok(owner)
             if agentfs_owner_visible(
                 owner.as_deref(),
-                &tenant_id,
+                &org_id,
                 allow_unscoped_agentfs(state),
             ) =>
         {
@@ -469,11 +469,11 @@ fn require_agentfs_blob_access(
             "invalid AgentFS b3 blob hash '{hash}'"
         )));
     }
-    let tenant_id = tenant_id_string(tenant_ctx);
+    let org_id = tenant_id_string(tenant_ctx);
     if state.agentfs_snapshots.blob_visible_to_tenant(
         algorithm,
         hash,
-        &tenant_id,
+        &org_id,
         allow_unscoped_agentfs(state),
     )? {
         Ok(())
@@ -489,9 +489,9 @@ fn is_valid_b3_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn agentfs_owner_visible(owner: Option<&str>, tenant_id: &str, allow_unscoped: bool) -> bool {
+fn agentfs_owner_visible(owner: Option<&str>, org_id: &str, allow_unscoped: bool) -> bool {
     match owner {
-        Some(owner) => owner == tenant_id,
+        Some(owner) => owner == org_id,
         None => allow_unscoped,
     }
 }

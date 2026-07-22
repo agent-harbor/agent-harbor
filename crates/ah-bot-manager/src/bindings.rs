@@ -47,7 +47,7 @@ pub struct ChatUserBinding {
     /// Platform-side chat id (the private chat between the user and the bot).
     pub platform_chat_id: String,
     /// UUID of the tenant this user belongs to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// AH user id this binding belongs to.
     pub ah_user_id: String,
     /// When the binding was created (RFC3339).
@@ -112,7 +112,7 @@ impl ChatBindingStore {
     /// Create or refresh an active binding for the given user.
     ///
     /// If an active row already exists for the same
-    /// `(channel_type, platform_user_id, tenant_id)`, its
+    /// `(channel_type, platform_user_id, org_id)`, its
     /// `platform_chat_id` and `ah_user_id` are refreshed and the row is
     /// returned.  A revoked row in the same triple is reactivated.
     /// Otherwise a fresh row is inserted.
@@ -121,27 +121,27 @@ impl ChatBindingStore {
         channel_type: &str,
         platform_user_id: &str,
         platform_chat_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         ah_user_id: &str,
     ) -> Result<ChatUserBinding, ChatBindingError> {
         let now = Utc::now().to_rfc3339();
 
         // Look up any existing row (active OR revoked) for the same
-        // (channel_type, platform_user_id, tenant_id) tuple.  The
+        // (channel_type, platform_user_id, org_id) tuple.  The
         // unique-when-active index keeps at most one active row, but
         // historical revoked rows may coexist; we update the most-
         // recent one (by bound_at) when present.
         let existing = sqlx::query(
             r#"
             SELECT id FROM chat_user_bindings
-            WHERE channel_type = ? AND platform_user_id = ? AND tenant_id = ?
+            WHERE channel_type = ? AND platform_user_id = ? AND org_id = ?
             ORDER BY (revoked_at IS NULL) DESC, bound_at DESC
             LIMIT 1
             "#,
         )
         .bind(channel_type)
         .bind(platform_user_id)
-        .bind(tenant_id)
+        .bind(org_id)
         .fetch_optional(self.db.pool())
         .await?;
 
@@ -169,7 +169,7 @@ impl ChatBindingStore {
         sqlx::query(
             r#"
             INSERT INTO chat_user_bindings
-                (channel_type, platform_user_id, platform_chat_id, tenant_id, ah_user_id,
+                (channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                  bound_at, revoked_at, last_seen_at)
             VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)
             "#,
@@ -177,7 +177,7 @@ impl ChatBindingStore {
         .bind(channel_type)
         .bind(platform_user_id)
         .bind(platform_chat_id)
-        .bind(tenant_id)
+        .bind(org_id)
         .bind(ah_user_id)
         .bind(&now)
         .execute(self.db.pool())
@@ -197,7 +197,7 @@ impl ChatBindingStore {
     pub async fn get_by_id(&self, id: i64) -> Result<Option<ChatUserBinding>, ChatBindingError> {
         let row = sqlx::query(
             r#"
-            SELECT id, channel_type, platform_user_id, platform_chat_id, tenant_id, ah_user_id,
+            SELECT id, channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                    bound_at, revoked_at, last_seen_at, delivery_failed_at
             FROM chat_user_bindings
             WHERE id = ?
@@ -221,7 +221,7 @@ impl ChatBindingStore {
     ) -> Result<Option<ChatUserBinding>, ChatBindingError> {
         let row = sqlx::query(
             r#"
-            SELECT id, channel_type, platform_user_id, platform_chat_id, tenant_id, ah_user_id,
+            SELECT id, channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                    bound_at, revoked_at, last_seen_at, delivery_failed_at
             FROM chat_user_bindings
             WHERE channel_type = ? AND platform_user_id = ?
@@ -238,23 +238,23 @@ impl ChatBindingStore {
 
     /// List every binding belonging to one AH user (across both active
     /// and revoked rows).  Optionally filter by `channel_type` and/or
-    /// `tenant_id`.  Ordered by `bound_at` ASC for stable test output.
+    /// `org_id`.  Ordered by `bound_at` ASC for stable test output.
     pub async fn list_for_user(
         &self,
         ah_user_id: &str,
         channel_type: Option<&str>,
-        tenant_id: Option<&str>,
+        org_id: Option<&str>,
     ) -> Result<Vec<ChatUserBinding>, ChatBindingError> {
         // sqlx::Any doesn't support nullable-bind dynamic SQL trivially;
         // build the predicate explicitly per filter combination.
-        let rows = match (channel_type, tenant_id) {
+        let rows = match (channel_type, org_id) {
             (Some(ct), Some(t)) => {
                 sqlx::query(
                     r#"
-                    SELECT id, channel_type, platform_user_id, platform_chat_id, tenant_id, ah_user_id,
+                    SELECT id, channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                            bound_at, revoked_at, last_seen_at
                     FROM chat_user_bindings
-                    WHERE ah_user_id = ? AND channel_type = ? AND tenant_id = ?
+                    WHERE ah_user_id = ? AND channel_type = ? AND org_id = ?
                     ORDER BY bound_at ASC, id ASC
                     "#,
                 )
@@ -267,7 +267,7 @@ impl ChatBindingStore {
             (Some(ct), None) => {
                 sqlx::query(
                     r#"
-                    SELECT id, channel_type, platform_user_id, platform_chat_id, tenant_id, ah_user_id,
+                    SELECT id, channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                            bound_at, revoked_at, last_seen_at
                     FROM chat_user_bindings
                     WHERE ah_user_id = ? AND channel_type = ?
@@ -282,10 +282,10 @@ impl ChatBindingStore {
             (None, Some(t)) => {
                 sqlx::query(
                     r#"
-                    SELECT id, channel_type, platform_user_id, platform_chat_id, tenant_id, ah_user_id,
+                    SELECT id, channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                            bound_at, revoked_at, last_seen_at
                     FROM chat_user_bindings
-                    WHERE ah_user_id = ? AND tenant_id = ?
+                    WHERE ah_user_id = ? AND org_id = ?
                     ORDER BY bound_at ASC, id ASC
                     "#,
                 )
@@ -297,7 +297,7 @@ impl ChatBindingStore {
             (None, None) => {
                 sqlx::query(
                     r#"
-                    SELECT id, channel_type, platform_user_id, platform_chat_id, tenant_id, ah_user_id,
+                    SELECT id, channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                            bound_at, revoked_at, last_seen_at
                     FROM chat_user_bindings
                     WHERE ah_user_id = ?
@@ -428,7 +428,7 @@ fn row_to_binding(row: sqlx::any::AnyRow) -> ChatUserBinding {
         channel_type: row.try_get("channel_type").unwrap_or_default(),
         platform_user_id: row.try_get("platform_user_id").unwrap_or_default(),
         platform_chat_id: row.try_get("platform_chat_id").unwrap_or_default(),
-        tenant_id: row.try_get("tenant_id").unwrap_or_default(),
+        org_id: row.try_get("org_id").unwrap_or_default(),
         ah_user_id: row.try_get("ah_user_id").unwrap_or_default(),
         bound_at: row.try_get("bound_at").unwrap_or_default(),
         revoked_at: row.try_get("revoked_at").ok(),
@@ -525,7 +525,7 @@ mod tests {
             .expect("upsert");
         assert_eq!(binding.channel_type, "telegram");
         assert_eq!(binding.platform_user_id, "12345");
-        assert_eq!(binding.tenant_id, "11111111-1111-1111-1111-111111111111");
+        assert_eq!(binding.org_id, "11111111-1111-1111-1111-111111111111");
         assert!(binding.is_active(), "fresh binding is active");
 
         // get_active surfaces it.
@@ -653,7 +653,7 @@ mod tests {
             .await
             .expect("tenant-2 upsert");
 
-        // Filter by tenant_id to disambiguate.
+        // Filter by org_id to disambiguate.
         let t1 = store
             .list_for_user(
                 "user-x",
@@ -663,7 +663,7 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(t1.len(), 1);
-        assert_eq!(t1[0].tenant_id, "11111111-1111-1111-1111-111111111111");
+        assert_eq!(t1[0].org_id, "11111111-1111-1111-1111-111111111111");
 
         let t2 = store
             .list_for_user(
@@ -674,7 +674,7 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(t2.len(), 1);
-        assert_eq!(t2[0].tenant_id, "22222222-2222-2222-2222-222222222222");
+        assert_eq!(t2[0].org_id, "22222222-2222-2222-2222-222222222222");
     }
 
     /// `DbJtiSeenSet` enforces uniqueness across multiple writers.

@@ -574,7 +574,7 @@ fn bootstrap_refuses_unknown_schema_version() {
     let bad_payload = json!({
         "schema_version": 2,
         "vm_id": "ah-vm-unknown",
-        "tenant_id": "acme",
+        "org_id": "acme",
         "project_id": "prod",
         "creator": {
             "ssh_authorized_key": "ssh-ed25519 AAAA",

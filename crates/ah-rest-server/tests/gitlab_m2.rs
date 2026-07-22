@@ -70,7 +70,7 @@ async fn start_gitlab_install(
     let resp = http
         .post(format!("http://{addr}/api/v1/chat/gitlab/install"))
         .json(&serde_json::json!({
-            "tenant_id": DEFAULT_TENANT_ID,
+            "org_id": DEFAULT_TENANT_ID,
             "platform_base_url": platform_base_url,
             "client_id": client_id,
             "client_secret": client_secret,
@@ -165,7 +165,7 @@ async fn seed_gitlab_install(
             platform_org_id: platform_org_id.to_string(),
             platform_base_url: Some(platform_base_url.to_string()),
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(metadata),
             enterprise_id: None,
@@ -186,7 +186,7 @@ async fn seed_project_binding(
             channel_type: "gitlab".to_string(),
             platform_project_id: project_id.to_string(),
             platform_project_path: Some(project_path.to_string()),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: workspace_id.to_string(),
             bound_by_ah_user_id: "installer".to_string(),
         })
@@ -416,7 +416,7 @@ async fn gitlab_install_rejects_client_secret_in_query_string() {
     let leaked_secret = "should-not-appear-in-response";
     let resp = reqwest::Client::new()
         .get(format!(
-            "http://{addr}/api/v1/chat/gitlab/install?tenant_id={tenant}&platform_base_url=https%3A%2F%2Fgitlab.example.test&client_id=test-client&client_secret={secret}",
+            "http://{addr}/api/v1/chat/gitlab/install?org_id={tenant}&platform_base_url=https%3A%2F%2Fgitlab.example.test&client_id=test-client&client_secret={secret}",
             tenant = DEFAULT_TENANT_ID,
             secret = leaked_secret,
         ))
@@ -924,7 +924,7 @@ async fn gitlab_project_flow_a_token_bind() {
     }
     let binding = binding.expect("project binding inserted");
     assert_eq!(binding.workspace_id, WORKSPACE_ID);
-    assert_eq!(binding.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(binding.org_id, DEFAULT_TENANT_ID);
     assert_eq!(binding.platform_project_id, PROJECT_ID.to_string());
 
     // The bot posts a confirmation note.
@@ -1041,12 +1041,12 @@ async fn gitlab_project_flow_b_workspace_picker() {
 
     let choices = vec![
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-1".to_string(),
             display_name: "acme/web".to_string(),
         },
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-2".to_string(),
             display_name: "acme/infra".to_string(),
         },

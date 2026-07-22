@@ -64,12 +64,12 @@ pub const CHAT_USER_BIND_SCOPE: &str = "user-bind";
 /// surfaces in the relevant trait.
 pub trait WorkspaceAccessCheck: Send + Sync {
     /// Return `true` when `ah_user_id` currently has access to the
-    /// named `(tenant_id, workspace_id)`.  Concrete impls are expected
+    /// named `(org_id, workspace_id)`.  Concrete impls are expected
     /// to perform a fast DB lookup; long-running calls block dispatcher
     /// progress.
     fn has_access<'a>(
         &'a self,
-        tenant_id: &'a str,
+        org_id: &'a str,
         workspace_id: &'a str,
         ah_user_id: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, anyhow::Error>> + Send + 'a>>;
@@ -95,12 +95,12 @@ impl WorkspaceAccessCheck for AllowAllAccess {
 
 /// One workspace choice rendered to the user in the M7 Slice 2 Flow B
 /// picker.  The dispatcher uses `display_name` for the numbered list
-/// shown in-room and persists `(tenant_id, workspace_id)` into
+/// shown in-room and persists `(org_id, workspace_id)` into
 /// `chat_room_bindings` once the user selects an entry.
 #[derive(Debug, Clone)]
 pub struct WorkspaceChoice {
     /// Owning tenant id (UUID).
-    pub tenant_id: String,
+    pub org_id: String,
     /// Workspace id.
     pub workspace_id: String,
     /// Human-readable label rendered in the picker (e.g.
@@ -205,7 +205,7 @@ struct PickerEntry {
     /// path can re-check workspace access without a second lookup.
     ah_user_id: String,
     /// Owning tenant id (mirrors the captured ah_user_id binding row).
-    tenant_id: String,
+    org_id: String,
     inserted_at: std::time::Instant,
 }
 
@@ -226,7 +226,7 @@ impl PickerState {
         platform_chat_id: &str,
         platform_user_id: &str,
         ah_user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         choices: Vec<WorkspaceChoice>,
     ) -> Option<usize> {
         let mut map = self.inner.lock().expect("picker state lock");
@@ -238,7 +238,7 @@ impl PickerState {
         let entry = PickerEntry {
             choices,
             ah_user_id: ah_user_id.to_string(),
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             inserted_at: std::time::Instant::now(),
         };
         let prior = map.insert(key, entry);
@@ -274,7 +274,7 @@ impl PickerState {
         Some(ConsumedPick {
             choice,
             ah_user_id: entry.ah_user_id,
-            tenant_id: entry.tenant_id,
+            org_id: entry.org_id,
         })
     }
 
@@ -313,7 +313,7 @@ impl PickerState {
         Some(ConsumedPick {
             choice,
             ah_user_id: entry.ah_user_id,
-            tenant_id: entry.tenant_id,
+            org_id: entry.org_id,
         })
     }
 
@@ -369,7 +369,7 @@ impl PickerState {
             ConsumedPick {
                 choice,
                 ah_user_id: entry.ah_user_id,
-                tenant_id: entry.tenant_id,
+                org_id: entry.org_id,
             },
         ))
     }
@@ -402,7 +402,7 @@ pub struct ConsumedPick {
     /// to re-verify workspace access at consume time).
     pub ah_user_id: String,
     /// The tenant the binding will be inserted under.
-    pub tenant_id: String,
+    pub org_id: String,
 }
 
 /// Reply text shown to an unbound Telegram user who DMs the platform bot.
@@ -1175,9 +1175,9 @@ impl ChannelInboundDispatcher {
 
         // Route to the bound tenant's agent (replaces the M0 per-channel
         // chat_id gate).
-        let target_tenant = TenantContext::new(TenantId::new(&binding.tenant_id).map_err(|e| {
+        let target_tenant = TenantContext::new(TenantId::new(&binding.org_id).map_err(|e| {
             anyhow::anyhow!(
-                "invalid tenant_id in binding row {} (channel={}, platform_user={}): {e}",
+                "invalid org_id in binding row {} (channel={}, platform_user={}): {e}",
                 binding.id,
                 binding.channel_type,
                 binding.platform_user_id,
@@ -1304,7 +1304,7 @@ impl ChannelInboundDispatcher {
                 channel_type,
                 user_id,
                 chat_id,
-                &claims.tenant_id,
+                &claims.org_id,
                 &claims.ah_user_id,
             )
             .await
@@ -1365,9 +1365,9 @@ impl ChannelInboundDispatcher {
         if let Some(binding) = existing {
             // Bound room: buffer + classify + (maybe) dispatch.
             let target_tenant =
-                TenantContext::new(TenantId::new(&binding.tenant_id).map_err(|e| {
+                TenantContext::new(TenantId::new(&binding.org_id).map_err(|e| {
                     anyhow::anyhow!(
-                        "invalid tenant_id in room binding row {} (channel={}, chat={}): {e}",
+                        "invalid org_id in room binding row {} (channel={}, chat={}): {e}",
                         binding.id,
                         binding.channel_type,
                         binding.platform_chat_id,
@@ -1430,7 +1430,7 @@ impl ChannelInboundDispatcher {
                     hooks.roles_lookup.as_deref().unwrap_or(empty_lookup.as_ref());
                 let decision = policy
                     .decide(
-                        &binding.tenant_id,
+                        &binding.org_id,
                         &binding.workspace_id,
                         &msg.channel_type,
                         platform_user_id,
@@ -1625,7 +1625,7 @@ impl ChannelInboundDispatcher {
             &conv.conversation_id,
             user_id,
             &binding.ah_user_id,
-            &binding.tenant_id,
+            &binding.org_id,
             choices,
         );
 
@@ -1673,7 +1673,7 @@ impl ChannelInboundDispatcher {
             .clone()
             .unwrap_or_else(|| Arc::new(AllowAllAccess) as Arc<dyn WorkspaceAccessCheck>);
         let allowed = access_checker
-            .has_access(&pick.tenant_id, &pick.choice.workspace_id, &pick.ah_user_id)
+            .has_access(&pick.org_id, &pick.choice.workspace_id, &pick.ah_user_id)
             .await
             .map_err(|e| anyhow::anyhow!("workspace access check: {e}"))?;
         if !allowed {
@@ -1693,7 +1693,7 @@ impl ChannelInboundDispatcher {
             .upsert(
                 channel_type,
                 &conv.conversation_id,
-                &pick.tenant_id,
+                &pick.org_id,
                 &pick.choice.workspace_id,
                 &pick.ah_user_id,
             )
@@ -1809,7 +1809,7 @@ impl ChannelInboundDispatcher {
             .clone()
             .unwrap_or_else(|| Arc::new(AllowAllAccess) as Arc<dyn WorkspaceAccessCheck>);
         let allowed = access_checker
-            .has_access(&pre_claims.tenant_id, &workspace_id, &pre_claims.ah_user_id)
+            .has_access(&pre_claims.org_id, &workspace_id, &pre_claims.ah_user_id)
             .await
             .map_err(|e| anyhow::anyhow!("workspace access check: {e}"))?;
         if !allowed {
@@ -1862,7 +1862,7 @@ impl ChannelInboundDispatcher {
             .upsert(
                 channel_type,
                 platform_chat_id,
-                &claims.tenant_id,
+                &claims.org_id,
                 &workspace_id,
                 &claims.ah_user_id,
             )

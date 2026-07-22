@@ -92,7 +92,7 @@ pub fn human_message_request(
     // wins), else address the specific user.
     let notif_recipient = match role {
         Some(role) => NotificationRecipient::Role {
-            tenant_id: DEFAULT_TENANT.to_string(),
+            org_id: DEFAULT_TENANT.to_string(),
             role,
         },
         None => NotificationRecipient::User(ah_user_id),

@@ -158,9 +158,9 @@ pub struct PendingDraft {
     pub status: DraftStatus,
     /// Owning tenant.  Sourced via JOIN through `delegated_agents` at
     /// read time -- the pending-drafts table itself does not carry a
-    /// `tenant_id` column.  Used by the REST layer to guard cross-
+    /// `org_id` column.  Used by the REST layer to guard cross-
     /// tenant queries.
-    pub tenant_id: String,
+    pub org_id: String,
     /// F.10: timestamp the adapter committed the send; `None` until
     /// `mark_draft_sent` runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,7 +177,7 @@ pub struct PendingDraft {
 
 /// Insert parameters for a new pending draft.  Server-managed fields
 /// (`id`, `decision*`, `edited_body`, `reject_reason`, `status`,
-/// `tenant_id`) are not in this struct.
+/// `org_id`) are not in this struct.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewPendingDraft {
     pub delegated_agent_id: String,
@@ -205,7 +205,7 @@ pub struct ListDraftsFilter {
     pub delegated_agent_id: String,
     /// Required tenant scope.  The REST layer carries this in via the
     /// tenant context.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Optional status filter; absent means "no status filter".
     pub status: Option<DraftStatus>,
     /// Page size.  Clamped to `[1, DRAFTS_MAX_LIMIT]`; defaults to
@@ -266,7 +266,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         .execute(self.pool())
         .await?;
 
-        // Read back via the JOIN so we get tenant_id populated and any
+        // Read back via the JOIN so we get org_id populated and any
         // server-side defaults applied uniformly with the read path.
         self.get_draft_unchecked(&id)
             .await?
@@ -275,14 +275,14 @@ impl<'a> DelegatedAgentsStore<'a> {
 
     /// Fetch a pending draft by id.  Returns `None` when the row does
     /// not exist or belongs to a different tenant.
-    pub async fn get_draft(&self, id: &str, tenant_id: &str) -> Result<Option<PendingDraft>> {
-        if tenant_id.is_empty() {
+    pub async fn get_draft(&self, id: &str, org_id: &str) -> Result<Option<PendingDraft>> {
+        if org_id.is_empty() {
             return Err(Error::generic(
-                "tenant_id must be non-empty; refusing cross-tenant query",
+                "org_id must be non-empty; refusing cross-tenant query",
             ));
         }
         match self.get_draft_unchecked(id).await? {
-            Some(d) if d.tenant_id == tenant_id => Ok(Some(d)),
+            Some(d) if d.org_id == org_id => Ok(Some(d)),
             _ => Ok(None),
         }
     }
@@ -300,9 +300,9 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// List drafts for an agent matching the filter.  Results are
     /// ordered by `created_at ASC, id ASC` for stable pagination.
     pub async fn list_drafts(&self, filter: &ListDraftsFilter) -> Result<Vec<PendingDraft>> {
-        if filter.tenant_id.is_empty() {
+        if filter.org_id.is_empty() {
             return Err(Error::generic(
-                "tenant_id must be non-empty; refusing cross-tenant query",
+                "org_id must be non-empty; refusing cross-tenant query",
             ));
         }
         let limit = clamp_limit(filter.limit);
@@ -315,11 +315,11 @@ impl<'a> DelegatedAgentsStore<'a> {
                    d.created_at, d.expires_at, d.correlated_notification_id,
                    d.decision, d.decision_by, d.decision_at, d.edited_body, d.reject_reason,
                    d.sent_at, d.platform_message_id, d.adapter_extras,
-                   a.tenant_id AS tenant_id
+                   a.org_id AS org_id
             FROM delegated_agent_pending_drafts d
             JOIN delegated_agents a ON a.id = d.delegated_agent_id
             WHERE d.delegated_agent_id = ?
-              AND a.tenant_id = ?
+              AND a.org_id = ?
             "#,
         );
         match filter.status {
@@ -335,7 +335,7 @@ impl<'a> DelegatedAgentsStore<'a> {
 
         let rows = sqlx::query(&sql)
             .bind(&filter.delegated_agent_id)
-            .bind(&filter.tenant_id)
+            .bind(&filter.org_id)
             .bind(limit as i64)
             .fetch_all(self.pool())
             .await?;
@@ -348,15 +348,15 @@ impl<'a> DelegatedAgentsStore<'a> {
     pub async fn record_decision(
         &self,
         draft_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         decision: DraftDecision,
         decision_by: &str,
         edited_body: Option<&str>,
         reject_reason: Option<&str>,
     ) -> Result<PendingDraft> {
-        if tenant_id.is_empty() {
+        if org_id.is_empty() {
             return Err(Error::generic(
-                "tenant_id must be non-empty; refusing cross-tenant query",
+                "org_id must be non-empty; refusing cross-tenant query",
             ));
         }
 
@@ -364,7 +364,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         // write under a single transaction so a concurrent decision on
         // the same draft is rejected via the `decision IS NULL` guard
         // in the UPDATE clause.
-        let existing = match self.get_draft(draft_id, tenant_id).await? {
+        let existing = match self.get_draft(draft_id, org_id).await? {
             Some(d) => d,
             None => {
                 return Err(Error::generic(format!(
@@ -412,7 +412,7 @@ impl<'a> DelegatedAgentsStore<'a> {
             )));
         }
 
-        self.get_draft(draft_id, tenant_id)
+        self.get_draft(draft_id, org_id)
             .await?
             .ok_or_else(|| Error::generic("pending draft disappeared mid-decision"))
     }
@@ -433,20 +433,20 @@ impl<'a> DelegatedAgentsStore<'a> {
     pub async fn mark_draft_sent(
         &self,
         draft_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         sent_at: DateTime<Utc>,
         platform_message_id: &str,
         adapter_extras: &serde_json::Value,
     ) -> Result<PendingDraft> {
-        if tenant_id.is_empty() {
+        if org_id.is_empty() {
             return Err(Error::generic(
-                "tenant_id must be non-empty; refusing cross-tenant query",
+                "org_id must be non-empty; refusing cross-tenant query",
             ));
         }
         // Tenant + existence guard before the UPDATE.  Cross-tenant
         // attempts surface as `not found` so the existence of the row
         // is not disclosed.
-        let _ = match self.get_draft(draft_id, tenant_id).await? {
+        let _ = match self.get_draft(draft_id, org_id).await? {
             Some(d) => d,
             None => {
                 return Err(Error::generic(format!(
@@ -477,7 +477,7 @@ impl<'a> DelegatedAgentsStore<'a> {
             )));
         }
 
-        self.get_draft(draft_id, tenant_id)
+        self.get_draft(draft_id, org_id)
             .await?
             .ok_or_else(|| Error::generic("pending draft disappeared mid-mark-sent"))
     }
@@ -513,7 +513,7 @@ const SELECT_DRAFT_SQL: &str = r#"
            d.created_at, d.expires_at, d.correlated_notification_id,
            d.decision, d.decision_by, d.decision_at, d.edited_body, d.reject_reason,
            d.sent_at, d.platform_message_id, d.adapter_extras,
-           a.tenant_id AS tenant_id
+           a.org_id AS org_id
     FROM delegated_agent_pending_drafts d
     JOIN delegated_agents a ON a.id = d.delegated_agent_id
     WHERE d.id = ?
@@ -542,7 +542,7 @@ fn map_draft_row(row: &sqlx::any::AnyRow) -> Result<PendingDraft> {
     let sent_at_str: Option<String> = row.try_get("sent_at").ok().flatten();
     let platform_message_id: Option<String> = row.try_get("platform_message_id").ok().flatten();
     let adapter_extras_bytes: Option<Vec<u8>> = row.try_get("adapter_extras").ok().flatten();
-    let tenant_id: String = row.try_get("tenant_id")?;
+    let org_id: String = row.try_get("org_id")?;
 
     let kind = outbound_kind_from_db_str(&kind_str).ok_or_else(|| {
         Error::generic(format!("invalid outbound kind in draft row: {kind_str:?}"))
@@ -610,7 +610,7 @@ fn map_draft_row(row: &sqlx::any::AnyRow) -> Result<PendingDraft> {
         edited_body,
         reject_reason,
         status,
-        tenant_id,
+        org_id,
         sent_at,
         platform_message_id,
         adapter_extras,
@@ -735,9 +735,9 @@ mod tests {
     const TENANT_A: &str = "00000000-0000-0000-0000-00000000000a";
     const TENANT_B: &str = "00000000-0000-0000-0000-00000000000b";
 
-    fn sample_new_agent(tenant_id: &str) -> NewDelegatedAgent {
+    fn sample_new_agent(org_id: &str) -> NewDelegatedAgent {
         NewDelegatedAgent {
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             workspace_id: "ws".into(),
             name: "agent".into(),
             purpose: "test".into(),
@@ -829,7 +829,7 @@ mod tests {
         assert_eq!(created.kind, OutboundKind::Post);
         assert_eq!(created.status, DraftStatus::Pending);
         assert!(created.decision.is_none());
-        assert_eq!(created.tenant_id, TENANT_A);
+        assert_eq!(created.org_id, TENANT_A);
         assert_eq!(created.attachments.len(), 1);
 
         let fetched = store.get_draft(&created.id, TENANT_A).await.unwrap().expect("present");
@@ -959,7 +959,7 @@ mod tests {
         let pending_list = store
             .list_drafts(&ListDraftsFilter {
                 delegated_agent_id: agent.id.clone(),
-                tenant_id: TENANT_A.into(),
+                org_id: TENANT_A.into(),
                 status: Some(DraftStatus::Pending),
                 limit: 0,
             })
@@ -972,7 +972,7 @@ mod tests {
         let decided_list = store
             .list_drafts(&ListDraftsFilter {
                 delegated_agent_id: agent.id.clone(),
-                tenant_id: TENANT_A.into(),
+                org_id: TENANT_A.into(),
                 status: Some(DraftStatus::Decided),
                 limit: 0,
             })
@@ -985,7 +985,7 @@ mod tests {
         let expired_list = store
             .list_drafts(&ListDraftsFilter {
                 delegated_agent_id: agent.id.clone(),
-                tenant_id: TENANT_A.into(),
+                org_id: TENANT_A.into(),
                 status: Some(DraftStatus::Expired),
                 limit: 0,
             })
@@ -999,7 +999,7 @@ mod tests {
         let all = store
             .list_drafts(&ListDraftsFilter {
                 delegated_agent_id: agent.id,
-                tenant_id: TENANT_A.into(),
+                org_id: TENANT_A.into(),
                 status: None,
                 limit: 0,
             })

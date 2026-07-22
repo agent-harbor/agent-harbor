@@ -401,15 +401,15 @@ impl CloudImageIntentStore for SqliteCloudImageIntentStore {
         sqlx::query(
             r#"
             INSERT INTO cloud_image_intents
-                (tenant_id, logical_artifact_id, intent_json, updated_at)
+                (org_id, logical_artifact_id, intent_json, updated_at)
             VALUES (?, ?, ?, ?)
-            ON CONFLICT(tenant_id, logical_artifact_id)
+            ON CONFLICT(org_id, logical_artifact_id)
             DO UPDATE SET
                 intent_json = excluded.intent_json,
                 updated_at = excluded.updated_at
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&intent.logical_artifact_id)
         .bind(intent_json)
         .bind(intent.updated_at.to_rfc3339())
@@ -423,10 +423,10 @@ impl CloudImageIntentStore for SqliteCloudImageIntentStore {
             r#"
             SELECT intent_json
             FROM cloud_image_intents
-            WHERE tenant_id = ? AND logical_artifact_id = ?
+            WHERE org_id = ? AND logical_artifact_id = ?
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(logical_artifact_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -443,11 +443,11 @@ impl CloudImageIntentStore for SqliteCloudImageIntentStore {
             r#"
             SELECT intent_json
             FROM cloud_image_intents
-            WHERE tenant_id = ?
+            WHERE org_id = ?
             ORDER BY updated_at ASC, logical_artifact_id ASC
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(&self.pool)
         .await?;
         let mut intents = Vec::new();

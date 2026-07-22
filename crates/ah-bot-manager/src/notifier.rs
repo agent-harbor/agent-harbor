@@ -46,14 +46,14 @@ pub enum ChannelChangeEvent {
         /// Channel id whose row was inserted.
         channel_id: String,
         /// Tenant that owns the new row.
-        tenant_id: String,
+        org_id: String,
     },
     /// A row was deleted.  The supervisor will abort the worker.
     Deleted {
         /// Channel id of the deleted row.
         channel_id: String,
         /// Tenant that previously owned the row.
-        tenant_id: String,
+        org_id: String,
     },
     /// A row's `status` column changed.  The supervisor reconciles by
     /// spawning the worker (on `active`) or aborting it (on `paused` /
@@ -300,7 +300,7 @@ mod tests {
         notifier
             .publish(ChannelChangeEvent::Inserted {
                 channel_id: "ch-1".to_string(),
-                tenant_id: "t-1".to_string(),
+                org_id: "t-1".to_string(),
             })
             .await
             .expect("publish");
@@ -326,7 +326,7 @@ mod tests {
         notifier
             .publish(ChannelChangeEvent::Deleted {
                 channel_id: "ch-2".to_string(),
-                tenant_id: "t-2".to_string(),
+                org_id: "t-2".to_string(),
             })
             .await
             .expect("publish must succeed without subscribers");

@@ -113,7 +113,7 @@ async fn seed_email_install(
             platform_org_id: bot_email.to_string(),
             platform_base_url: None,
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "bot_email_address": bot_email,

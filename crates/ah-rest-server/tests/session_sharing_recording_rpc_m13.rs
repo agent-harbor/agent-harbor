@@ -60,18 +60,18 @@ struct Claims {
     iss: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     aud: Option<String>,
-    tenant_id: Option<String>,
+    org_id: Option<String>,
     project_id: Option<String>,
     roles: Vec<String>,
 }
 
-fn create_jwt_token(tenant_id: &str) -> String {
+fn create_jwt_token(org_id: &str) -> String {
     let claims = Claims {
         sub: "test-user".to_string(),
         exp: (Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
         iss: None,
         aud: None,
-        tenant_id: Some(tenant_id.to_string()),
+        org_id: Some(org_id.to_string()),
         project_id: None,
         roles: vec!["user".to_string()],
     };
@@ -144,7 +144,7 @@ async fn create_server(temp: &Path) -> anyhow::Result<RunningServer> {
 
 fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: prompt.to_string(),
         repo: RepoConfig {
@@ -860,7 +860,7 @@ async fn test_recording_rpcs_redact_for_external_share_and_history_stays_owner_o
     // MultiTenant deps have no task controller, so this bypasses the HTTP
     // task-create path while giving `require_tenant_session` a real tenant-A row).
     let mut task_request = sample_task_request(&workspace, "S3 recording redaction");
-    task_request.tenant_id = Some(TENANT_A.to_string());
+    task_request.org_id = Some(TENANT_A.to_string());
     let session_ids = session_store.create_session(&task_request).await?;
     let session_id = session_ids.first().expect("session id").clone();
 

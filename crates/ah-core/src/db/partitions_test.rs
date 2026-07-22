@@ -51,11 +51,11 @@ mod tests {
             return;
         };
 
-        let tenant_id = TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
+        let org_id = TenantId::new("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap();
 
         // This should succeed even if tables aren't partitioned yet
         // (the function checks if tables are partitioned before creating partitions)
-        let result = create_tenant_partition(&pool, &tenant_id).await;
+        let result = create_tenant_partition(&pool, &org_id).await;
         assert!(
             result.is_ok(),
             "create_tenant_partition should succeed: {:?}",
@@ -65,15 +65,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_partition_name_generation() {
-        let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
 
-        let tasks_partition = partition_name_for_tenant(&tenant_id, "tasks");
+        let tasks_partition = partition_name_for_tenant(&org_id, "tasks");
         assert_eq!(
             tasks_partition,
             "tasks_tenant_123e4567e89b12d3a456426614174000"
         );
 
-        let sessions_partition = partition_name_for_tenant(&tenant_id, "sessions");
+        let sessions_partition = partition_name_for_tenant(&org_id, "sessions");
         assert_eq!(
             sessions_partition,
             "sessions_tenant_123e4567e89b12d3a456426614174000"
@@ -90,10 +90,10 @@ mod tests {
             return;
         };
 
-        let tenant_id = TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap();
+        let org_id = TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap();
 
         // Dropping non-existent partitions should be idempotent (no error)
-        let result = drop_tenant_partition(&pool, &tenant_id).await;
+        let result = drop_tenant_partition(&pool, &org_id).await;
         assert!(
             result.is_ok(),
             "drop_tenant_partition should be idempotent: {:?}",
@@ -101,7 +101,7 @@ mod tests {
         );
 
         // Dropping again should also succeed
-        let result = drop_tenant_partition(&pool, &tenant_id).await;
+        let result = drop_tenant_partition(&pool, &org_id).await;
         assert!(
             result.is_ok(),
             "drop_tenant_partition should be idempotent on second call: {:?}",
@@ -119,20 +119,20 @@ mod tests {
             return;
         };
 
-        let tenant_id = TenantId::new("cccccccc-cccc-cccc-cccc-cccccccccccc").unwrap();
+        let org_id = TenantId::new("cccccccc-cccc-cccc-cccc-cccccccccccc").unwrap();
 
         // Create partitions
-        let result = create_tenant_partition(&pool, &tenant_id).await;
+        let result = create_tenant_partition(&pool, &org_id).await;
         assert!(result.is_ok(), "Failed to create partitions: {:?}", result);
 
         // Drop partitions
-        let result = drop_tenant_partition(&pool, &tenant_id).await;
+        let result = drop_tenant_partition(&pool, &org_id).await;
         assert!(result.is_ok(), "Failed to drop partitions: {:?}", result);
     }
 
     #[tokio::test]
     async fn test_partition_name_valid_postgres_identifier() {
-        let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
         let tables = vec![
             "tasks",
             "sessions",
@@ -142,7 +142,7 @@ mod tests {
         ];
 
         for table in tables {
-            let partition_name = partition_name_for_tenant(&tenant_id, table);
+            let partition_name = partition_name_for_tenant(&org_id, table);
 
             // Verify it's a valid PostgreSQL identifier:
             // - Starts with letter or underscore
@@ -171,8 +171,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_default_tenant_partition() {
-        let tenant_id = TenantId::default(); // 00000000-0000-0000-0000-000000000000
-        let partition_name = partition_name_for_tenant(&tenant_id, "tasks");
+        let org_id = TenantId::default(); // 00000000-0000-0000-0000-000000000000
+        let partition_name = partition_name_for_tenant(&org_id, "tasks");
 
         assert_eq!(
             partition_name,

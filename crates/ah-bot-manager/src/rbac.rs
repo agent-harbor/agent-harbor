@@ -23,7 +23,7 @@
 //!
 //! The policy reads the mappings on every dispatcher call so insertions
 //! and deletions take effect on the next inbound — no restart required.
-//! Backed by the cheap `tenant_id+workspace_id+channel_type` index
+//! Backed by the cheap `org_id+workspace_id+channel_type` index
 //! installed by the M7 Slice 1 migration.
 
 use ah_local_db::Database;
@@ -38,9 +38,9 @@ pub struct RbacMapping {
     /// Auto-increment primary key (assigned on insert).
     pub id: i64,
     /// Tenant the mapping is scoped to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Workspace scope.  `None` means the mapping applies tenant-wide
-    /// (matches every workspace under `tenant_id`); `Some(ws)` scopes
+    /// (matches every workspace under `org_id`); `Some(ws)` scopes
     /// it to that specific workspace.
     pub workspace_id: Option<String>,
     /// Chat-platform identifier this mapping applies to
@@ -59,7 +59,7 @@ pub struct RbacMapping {
 #[derive(Debug, Clone)]
 pub struct NewRbacMapping {
     /// Tenant the mapping is scoped to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Workspace scope.  `None` = tenant-wide.
     pub workspace_id: Option<String>,
     /// Chat-platform identifier (`"telegram"`, ...).
@@ -102,12 +102,12 @@ impl ChatRbacStore {
         sqlx::query(
             r#"
             INSERT INTO chat_rbac_mappings
-                (tenant_id, workspace_id, channel_type, platform_role,
+                (org_id, workspace_id, channel_type, platform_role,
                  ah_workspace_role, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             "#,
         )
-        .bind(&m.tenant_id)
+        .bind(&m.org_id)
         .bind(m.workspace_id.as_deref())
         .bind(&m.channel_type)
         .bind(&m.platform_role)
@@ -122,10 +122,10 @@ impl ChatRbacStore {
         // backend-specific last_insert_id semantics.
         let row = sqlx::query(
             r#"
-            SELECT id, tenant_id, workspace_id, channel_type, platform_role,
+            SELECT id, org_id, workspace_id, channel_type, platform_role,
                    ah_workspace_role, created_at
             FROM chat_rbac_mappings
-            WHERE tenant_id = ?
+            WHERE org_id = ?
               AND (workspace_id = ? OR (workspace_id IS NULL AND ? IS NULL))
               AND channel_type = ?
               AND platform_role = ?
@@ -135,7 +135,7 @@ impl ChatRbacStore {
             LIMIT 1
             "#,
         )
-        .bind(&m.tenant_id)
+        .bind(&m.org_id)
         .bind(m.workspace_id.as_deref())
         .bind(m.workspace_id.as_deref())
         .bind(&m.channel_type)
@@ -164,7 +164,7 @@ impl ChatRbacStore {
     pub async fn get_by_id(&self, id: i64) -> Result<Option<RbacMapping>, ChatRbacError> {
         let row = sqlx::query(
             r#"
-            SELECT id, tenant_id, workspace_id, channel_type, platform_role,
+            SELECT id, org_id, workspace_id, channel_type, platform_role,
                    ah_workspace_role, created_at
             FROM chat_rbac_mappings
             WHERE id = ?
@@ -176,7 +176,7 @@ impl ChatRbacStore {
         Ok(row.map(row_to_mapping))
     }
 
-    /// List all mappings scoped to `(tenant_id, workspace_id?)`.
+    /// List all mappings scoped to `(org_id, workspace_id?)`.
     ///
     /// When `workspace_id` is `None`, returns rows where
     /// `workspace_id IS NULL` (tenant-wide mappings).  When
@@ -184,10 +184,10 @@ impl ChatRbacStore {
     /// **or** tenant-wide rows.  Filters by `channel_type` when provided.
     pub async fn list_for_workspace(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         workspace_id: Option<&str>,
     ) -> Result<Vec<RbacMapping>, ChatRbacError> {
-        self.list_filtered(tenant_id, workspace_id, None).await
+        self.list_filtered(org_id, workspace_id, None).await
     }
 
     /// As [`Self::list_for_workspace`] but additionally restricts by
@@ -195,7 +195,7 @@ impl ChatRbacStore {
     /// the policy object on every dispatcher call.
     pub async fn list_filtered(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         workspace_id: Option<&str>,
         channel_type: Option<&str>,
     ) -> Result<Vec<RbacMapping>, ChatRbacError> {
@@ -203,16 +203,16 @@ impl ChatRbacStore {
             if let Some(ct) = channel_type {
                 sqlx::query(
                     r#"
-                    SELECT id, tenant_id, workspace_id, channel_type, platform_role,
+                    SELECT id, org_id, workspace_id, channel_type, platform_role,
                            ah_workspace_role, created_at
                     FROM chat_rbac_mappings
-                    WHERE tenant_id = ?
+                    WHERE org_id = ?
                       AND (workspace_id = ? OR workspace_id IS NULL)
                       AND channel_type = ?
                     ORDER BY id ASC
                     "#,
                 )
-                .bind(tenant_id)
+                .bind(org_id)
                 .bind(ws)
                 .bind(ct)
                 .fetch_all(self.db.pool())
@@ -220,15 +220,15 @@ impl ChatRbacStore {
             } else {
                 sqlx::query(
                     r#"
-                    SELECT id, tenant_id, workspace_id, channel_type, platform_role,
+                    SELECT id, org_id, workspace_id, channel_type, platform_role,
                            ah_workspace_role, created_at
                     FROM chat_rbac_mappings
-                    WHERE tenant_id = ?
+                    WHERE org_id = ?
                       AND (workspace_id = ? OR workspace_id IS NULL)
                     ORDER BY id ASC
                     "#,
                 )
-                .bind(tenant_id)
+                .bind(org_id)
                 .bind(ws)
                 .fetch_all(self.db.pool())
                 .await?
@@ -236,31 +236,31 @@ impl ChatRbacStore {
         } else if let Some(ct) = channel_type {
             sqlx::query(
                 r#"
-                SELECT id, tenant_id, workspace_id, channel_type, platform_role,
+                SELECT id, org_id, workspace_id, channel_type, platform_role,
                        ah_workspace_role, created_at
                 FROM chat_rbac_mappings
-                WHERE tenant_id = ?
+                WHERE org_id = ?
                   AND workspace_id IS NULL
                   AND channel_type = ?
                 ORDER BY id ASC
                 "#,
             )
-            .bind(tenant_id)
+            .bind(org_id)
             .bind(ct)
             .fetch_all(self.db.pool())
             .await?
         } else {
             sqlx::query(
                 r#"
-                SELECT id, tenant_id, workspace_id, channel_type, platform_role,
+                SELECT id, org_id, workspace_id, channel_type, platform_role,
                        ah_workspace_role, created_at
                 FROM chat_rbac_mappings
-                WHERE tenant_id = ?
+                WHERE org_id = ?
                   AND workspace_id IS NULL
                 ORDER BY id ASC
                 "#,
             )
-            .bind(tenant_id)
+            .bind(org_id)
             .fetch_all(self.db.pool())
             .await?
         };
@@ -272,7 +272,7 @@ impl ChatRbacStore {
 fn row_to_mapping(row: sqlx::any::AnyRow) -> RbacMapping {
     RbacMapping {
         id: row.try_get("id").unwrap_or(0),
-        tenant_id: row.try_get("tenant_id").unwrap_or_default(),
+        org_id: row.try_get("org_id").unwrap_or_default(),
         workspace_id: row.try_get("workspace_id").ok(),
         channel_type: row.try_get("channel_type").unwrap_or_default(),
         platform_role: row.try_get("platform_role").unwrap_or_default(),
@@ -305,7 +305,7 @@ mod tests {
         // Insert a workspace-scoped mapping.
         let inserted = store
             .insert(NewRbacMapping {
-                tenant_id: TENANT_A.to_string(),
+                org_id: TENANT_A.to_string(),
                 workspace_id: Some("ws-1".to_string()),
                 channel_type: "telegram".to_string(),
                 platform_role: "telegram:admin".to_string(),
@@ -314,7 +314,7 @@ mod tests {
             .await
             .expect("insert");
         assert_ne!(inserted.id, 0);
-        assert_eq!(inserted.tenant_id, TENANT_A);
+        assert_eq!(inserted.org_id, TENANT_A);
         assert_eq!(inserted.workspace_id.as_deref(), Some("ws-1"));
         assert_eq!(inserted.platform_role, "telegram:admin");
         assert_eq!(inserted.ah_workspace_role, "admin");
@@ -345,7 +345,7 @@ mod tests {
         // Tenant-wide row.
         store
             .insert(NewRbacMapping {
-                tenant_id: TENANT_A.to_string(),
+                org_id: TENANT_A.to_string(),
                 workspace_id: None,
                 channel_type: "telegram".to_string(),
                 platform_role: "telegram:member".to_string(),
@@ -357,7 +357,7 @@ mod tests {
         // Workspace-scoped row.
         store
             .insert(NewRbacMapping {
-                tenant_id: TENANT_A.to_string(),
+                org_id: TENANT_A.to_string(),
                 workspace_id: Some("ws-1".to_string()),
                 channel_type: "telegram".to_string(),
                 platform_role: "telegram:admin".to_string(),
@@ -369,7 +369,7 @@ mod tests {
         // Different-workspace row.
         store
             .insert(NewRbacMapping {
-                tenant_id: TENANT_A.to_string(),
+                org_id: TENANT_A.to_string(),
                 workspace_id: Some("ws-2".to_string()),
                 channel_type: "telegram".to_string(),
                 platform_role: "telegram:admin".to_string(),
@@ -407,7 +407,7 @@ mod tests {
 
         store
             .insert(NewRbacMapping {
-                tenant_id: TENANT_A.to_string(),
+                org_id: TENANT_A.to_string(),
                 workspace_id: Some("ws-1".to_string()),
                 channel_type: "telegram".to_string(),
                 platform_role: "telegram:admin".to_string(),
@@ -417,7 +417,7 @@ mod tests {
             .expect("telegram row");
         store
             .insert(NewRbacMapping {
-                tenant_id: TENANT_A.to_string(),
+                org_id: TENANT_A.to_string(),
                 workspace_id: Some("ws-1".to_string()),
                 channel_type: "slack".to_string(),
                 platform_role: "slack:workspace_admin".to_string(),

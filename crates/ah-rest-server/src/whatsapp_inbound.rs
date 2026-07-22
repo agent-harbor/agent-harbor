@@ -128,7 +128,7 @@ pub fn install_to_org(install: &ChatOrgInstall) -> ah_bot_manager::OrgInstall {
         id: install.id.to_string(),
         channel_type: install.channel_type.clone(),
         bot_handle: String::new(),
-        tenant_id: install.tenant_id.clone(),
+        org_id: install.org_id.clone(),
         extra,
     }
 }
@@ -407,7 +407,7 @@ impl ProductionWhatsAppDispatcher {
                         "whatsapp",
                         &event.sender_phone,
                         &event.sender_phone,
-                        &claims.tenant_id,
+                        &claims.org_id,
                         &claims.ah_user_id,
                     )
                     .await

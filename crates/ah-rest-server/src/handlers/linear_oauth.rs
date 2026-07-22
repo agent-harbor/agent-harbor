@@ -6,7 +6,7 @@
 //!
 //! Endpoints:
 //!
-//! - `GET /api/v1/chat/linear/install?tenant_id=<uuid>` — mint a fresh
+//! - `GET /api/v1/chat/linear/install?org_id=<uuid>` — mint a fresh
 //!   JTI for the OAuth `state` parameter and redirect to Linear's
 //!   `/oauth/authorize` endpoint with the production scope set
 //!   (including the critical `actor=app` declaration).  Returns 400 if
@@ -54,7 +54,7 @@ const LINEAR_CHANNEL_TYPE: &str = "linear";
 /// to.
 #[derive(Debug, Clone)]
 struct LinearInstallState {
-    tenant_id: String,
+    org_id: String,
     inserted_at: Instant,
 }
 
@@ -96,10 +96,10 @@ impl LinearInstallStateStore {
 #[derive(Debug, Clone, Deserialize)]
 pub struct InstallQuery {
     /// Tenant the install is being created under.
-    pub tenant_id: String,
+    pub org_id: String,
 }
 
-/// `GET /api/v1/chat/linear/install?tenant_id=...`.
+/// `GET /api/v1/chat/linear/install?org_id=...`.
 ///
 /// Mints a fresh JTI used as the `state` parameter and redirects to
 /// Linear's `/oauth/authorize` endpoint with the production scope set.
@@ -109,8 +109,8 @@ pub async fn install_redirect(
     State(state): State<AppState>,
     Query(query): Query<InstallQuery>,
 ) -> Result<Redirect, ServerError> {
-    if query.tenant_id.trim().is_empty() {
-        return Err(ServerError::BadRequest("tenant_id is required".to_string()));
+    if query.org_id.trim().is_empty() {
+        return Err(ServerError::BadRequest("org_id is required".to_string()));
     }
 
     let Some(client_id) = state.config.linear_oauth_client_id.clone() else {
@@ -141,7 +141,7 @@ pub async fn install_redirect(
     state.linear_install_states.insert(
         jti.clone(),
         LinearInstallState {
-            tenant_id: query.tenant_id.clone(),
+            org_id: query.org_id.clone(),
             inserted_at: Instant::now(),
         },
     );
@@ -308,8 +308,8 @@ pub async fn install_callback(
     // Create the tombstone `channels` row + the `chat_org_installs`
     // row.  Mirrors the GitHub + GitLab handler pattern.
     let tenant_ctx = TenantContext::new(
-        TenantId::new(&install_state.tenant_id)
-            .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id in state: {e}")))?,
+        TenantId::new(&install_state.org_id)
+            .map_err(|e| ServerError::BadRequest(format!("invalid org_id in state: {e}")))?,
     );
 
     // Envelope-encrypt the OAuth access + refresh tokens under the
@@ -359,7 +359,7 @@ pub async fn install_callback(
             platform_org_id: workspace_info.organization_id.clone(),
             platform_base_url: None,
             access_token_enc,
-            tenant_id: install_state.tenant_id.clone(),
+            org_id: install_state.org_id.clone(),
             installed_by_ah_user_id: workspace_info.viewer_id.clone(),
             install_metadata: Some(install_metadata),
             enterprise_id: None,
@@ -373,7 +373,7 @@ pub async fn install_callback(
          (install id <code>{}</code>). You can close this window.</p></body></html>",
         html_escape(&workspace_info.workspace_url_key),
         html_escape(&workspace_info.organization_id),
-        html_escape(&install_state.tenant_id),
+        html_escape(&install_state.org_id),
         install.id,
     );
     Ok((
@@ -488,7 +488,7 @@ pub async fn user_oauth_callback(
             LINEAR_CHANNEL_TYPE,
             &viewer.id,
             &viewer.name,
-            &claims.tenant_id,
+            &claims.org_id,
             &claims.ah_user_id,
         )
         .await

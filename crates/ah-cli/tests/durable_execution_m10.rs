@@ -212,25 +212,25 @@ fn spec(orchestrator: &str, jti: &str, vm_name: &str) -> VmLaunchSpec {
         server_url: "https://127.0.0.1:4111".to_string(),
         fleet_url: Some("https://127.0.0.1:4433".to_string()),
         server_ca_pin_sha256: String::new(),
-        tenant_id: "ignored-by-launcher".to_string(),
+        org_id: "ignored-by-launcher".to_string(),
         project_id: Some("proj-1".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
     }
 }
 
-/// Build a launcher for `tenant_id` over the SHARED cloud + pool, with an
+/// Build a launcher for `org_id` over the SHARED cloud + pool, with an
 /// explicit isolation config + trust (so tests do not depend on process env).
 fn launcher_for(
     cloud: Arc<SharedMockCloud>,
     pool: &AnyPool,
-    tenant_id: &str,
+    org_id: &str,
     team_id: &str,
     config: SessionIsolationConfig,
     trust: TenantTrust,
 ) -> Arc<CloudVmSessionLauncher> {
     let identity = LeaseIdentity {
         deployment_id: "deploy-test".to_string(),
-        tenant_id: tenant_id.to_string(),
+        org_id: org_id.to_string(),
         team_id: team_id.to_string(),
         region: Some("us-east-1".to_string()),
         tenant_trust: trust,

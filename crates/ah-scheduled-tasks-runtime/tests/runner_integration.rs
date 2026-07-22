@@ -55,7 +55,7 @@ fn t0() -> DateTime<Utc> {
 fn task_with(name: &str, trigger: ScheduleTrigger, next_fire_at: DateTime<Utc>) -> ScheduledTask {
     ScheduledTask {
         id: Uuid::now_v7().to_string(),
-        tenant_id: TENANT_A.to_string(),
+        org_id: TENANT_A.to_string(),
         name: name.to_string(),
         description: None,
         status: ScheduledTaskStatus::Enabled,

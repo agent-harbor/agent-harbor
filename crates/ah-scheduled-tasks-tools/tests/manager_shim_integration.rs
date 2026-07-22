@@ -85,7 +85,7 @@ async fn manager_create_tool_dispatches_to_underlying_api() {
 
     // The shim returns the ScheduledTask JSON.
     assert_eq!(resp["name"], "shim-created");
-    assert_eq!(resp["tenant_id"], TENANT);
+    assert_eq!(resp["org_id"], TENANT);
     let id = resp["id"].as_str().expect("id present").to_string();
 
     // And the row genuinely landed in the store.

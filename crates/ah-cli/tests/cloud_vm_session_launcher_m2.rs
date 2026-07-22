@@ -288,7 +288,7 @@ fn spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
         server_url: "https://127.0.0.1:4111".to_string(),
         fleet_url: Some("https://127.0.0.1:4433".to_string()),
         server_ca_pin_sha256: String::new(),
-        tenant_id: "tenant-1".to_string(),
+        org_id: "tenant-1".to_string(),
         project_id: Some("proj-1".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
     }
@@ -297,7 +297,7 @@ fn spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
 fn identity() -> LeaseIdentity {
     LeaseIdentity {
         deployment_id: "deploy-test".to_string(),
-        tenant_id: "tenant-1".to_string(),
+        org_id: "tenant-1".to_string(),
         team_id: "org-1".to_string(),
         region: Some("us-east-1".to_string()),
         tenant_trust: ah_cli::agent::session_isolation::TenantTrust::MutuallyUntrusted,
@@ -663,7 +663,7 @@ async fn teardown_with_no_vm_id_flips_desired_terminated() {
     store
         .intend(&IntendParams {
             lease_id: lease_id.clone(),
-            tenant_id: id.tenant_id.clone(),
+            org_id: id.org_id.clone(),
             team_id: id.team_id.clone(),
             orchestrator: "aws-ec2".to_string(),
             lease_kind: LeaseKind::SessionInstance,

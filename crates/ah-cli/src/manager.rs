@@ -1003,7 +1003,7 @@ async fn run_remote_rooms(
                 "workspace_id": invite.workspace,
             });
             if let Some(t) = invite.tenant.as_deref() {
-                body["tenant_id"] = serde_json::Value::String(t.to_string());
+                body["org_id"] = serde_json::Value::String(t.to_string());
             }
             if let Some(ttl) = invite.ttl_secs {
                 body["ttl_secs"] = serde_json::Value::Number(ttl.into());
@@ -1130,7 +1130,7 @@ async fn run_remote_projects(
                 "workspace_id": bind.workspace,
             });
             if let Some(t) = bind.tenant.as_deref() {
-                body["tenant_id"] = serde_json::Value::String(t.to_string());
+                body["org_id"] = serde_json::Value::String(t.to_string());
             }
             if let Some(ttl) = bind.ttl_secs {
                 body["ttl_secs"] = serde_json::Value::Number(ttl.into());

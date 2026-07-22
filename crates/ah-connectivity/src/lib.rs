@@ -547,7 +547,7 @@ impl SshBridge for RealQuicBridge {
             probe_timeout: self.connect_timeout,
             relay,
             tunnel_authority: format!("{}:{}", target.host, target.port),
-            tenant_id: None, // TODO: Extract from connection metadata or parameters
+            org_id: None, // TODO: Extract from connection metadata or parameters
         }))
     }
 }
@@ -557,7 +557,7 @@ impl SshBridge for RealQuicBridge {
 ///
 /// # M5: Tenant Context
 ///
-/// Each session can optionally carry a tenant_id that will be validated on
+/// Each session can optionally carry a org_id that will be validated on
 /// every control message exchange. This ensures that executors can only
 /// communicate with the access point for their assigned tenant.
 pub struct QuicSession {
@@ -567,31 +567,31 @@ pub struct QuicSession {
     probe_timeout: Duration,
     relay: Option<String>,
     tunnel_authority: String,
-    /// Optional tenant_id for this session.
+    /// Optional org_id for this session.
     ///
     /// When set, this is validated against control messages to prevent
     /// cross-tenant communication. See M5 milestone in Multi-Tenant-Access-Point.status.org
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
 }
 
 impl QuicSession {
-    /// Set the tenant_id for this session.
+    /// Set the org_id for this session.
     ///
     /// This should be called immediately after session creation with the
-    /// tenant_id extracted from the enrollment token or SPIFFE certificate.
+    /// org_id extracted from the enrollment token or SPIFFE certificate.
     ///
     /// # Security
     ///
-    /// The tenant_id MUST come from a validated source. Once set, it cannot
+    /// The org_id MUST come from a validated source. Once set, it cannot
     /// be changed for the lifetime of the session.
-    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
-        self.tenant_id = Some(tenant_id.into());
+    pub fn with_tenant_id(mut self, org_id: impl Into<String>) -> Self {
+        self.org_id = Some(org_id.into());
         self
     }
 
-    /// Get the tenant_id for this session, if set.
-    pub fn tenant_id(&self) -> Option<&str> {
-        self.tenant_id.as_deref()
+    /// Get the org_id for this session, if set.
+    pub fn org_id(&self) -> Option<&str> {
+        self.org_id.as_deref()
     }
 
     /// Validate that a control message matches this session's tenant.
@@ -600,14 +600,14 @@ impl QuicSession {
     ///
     /// This MUST be called on every received control message to prevent
     /// tenant spoofing. Returns an error if:
-    /// - The session has no tenant_id set
-    /// - The message's tenant_id doesn't match the session's tenant_id
+    /// - The session has no org_id set
+    /// - The message's org_id doesn't match the session's org_id
     pub fn validate_control_message(
         &self,
         message: &control_messages::ControlMessage,
     ) -> Result<(), control_messages::TenantValidationError> {
         let session_tenant = self
-            .tenant_id
+            .org_id
             .as_ref()
             .ok_or(control_messages::TenantValidationError::Missing)?;
 
@@ -622,8 +622,8 @@ impl QuicSession {
     ///
     /// # Security
     ///
-    /// Before calling this, ensure the message's tenant_id matches the
-    /// session's tenant_id by calling validate_control_message.
+    /// Before calling this, ensure the message's org_id matches the
+    /// session's org_id by calling validate_control_message.
     pub async fn send_control_message(
         &self,
         message: &control_messages::ControlMessage,
@@ -651,7 +651,7 @@ impl QuicSession {
     ///
     /// Reads JSON from the provided stream and deserializes it as a control
     /// message. The caller is responsible for validating the message's
-    /// tenant_id using validate_control_message.
+    /// org_id using validate_control_message.
     pub async fn receive_control_message(
         recv: &mut quinn::RecvStream,
     ) -> Result<control_messages::ControlMessage, SshError> {

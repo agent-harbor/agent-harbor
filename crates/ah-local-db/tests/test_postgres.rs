@@ -454,7 +454,7 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
     leases
         .intend(&IntendParams {
             lease_id: lease_id.clone(),
-            tenant_id: "tenant-pg".into(),
+            org_id: "tenant-pg".into(),
             team_id: org.clone(),
             orchestrator: "aws-ec2".into(),
             lease_kind: ah_local_db::LeaseKind::SessionInstance,
@@ -666,7 +666,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
     let tenant_context = TenantContext::new(
         TenantId::new(uuid::Uuid::new_v4().to_string()).expect("valid tenant UUID"),
     );
-    let tenant = tenant_context.tenant_id().as_ref().to_string();
+    let tenant = tenant_context.org_id().as_ref().to_string();
     let now_unix = chrono::Utc::now().timestamp();
     let issued = IssuedSvidRow {
         serial_hex: serial.clone(),

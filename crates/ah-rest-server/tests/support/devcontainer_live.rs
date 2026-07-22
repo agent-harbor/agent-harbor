@@ -269,8 +269,8 @@ def session_payload(session_id, status, request):
             "logs": f"/api/v1/sessions/{session_id}/logs",
         },
     }
-    if request.get("tenant_id") is not None:
-        payload["tenant_id"] = request.get("tenant_id")
+    if request.get("org_id") is not None:
+        payload["org_id"] = request.get("org_id")
     return payload
 
 

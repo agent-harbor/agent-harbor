@@ -315,7 +315,7 @@ async fn create_task_with_scenario(
     };
 
     let request = CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "Test session capture".to_string(),
         repo: RepoConfig {
@@ -1232,7 +1232,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
     };
 
     let request = CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "Create a test file".to_string(),
         repo: RepoConfig {

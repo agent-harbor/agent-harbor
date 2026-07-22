@@ -90,7 +90,7 @@ pub struct VmLaunchSpec {
     /// trusting `server_url`.
     pub server_ca_pin_sha256: String,
     /// Tenant id stamped into the JWT scope and the BI1 payload.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Optional project id stamped into the JWT scope and the BI1
     /// payload.
     pub project_id: Option<String>,
@@ -182,7 +182,7 @@ pub struct StubVmSessionLaunchCall {
     pub vm_name: String,
     pub bootstrap_jwt: String,
     pub bootstrap_jti: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub project_id: Option<String>,
     pub allow_kvm: Option<bool>,
     pub cpus: Option<u32>,
@@ -282,7 +282,7 @@ impl VmSessionLauncher for StubVmSessionLauncher {
             vm_name: spec.vm_name.clone(),
             bootstrap_jwt: spec.bootstrap_jwt.clone(),
             bootstrap_jti: spec.bootstrap_jti.clone(),
-            tenant_id: spec.tenant_id.clone(),
+            org_id: spec.org_id.clone(),
             project_id: spec.project_id.clone(),
             allow_kvm: spec.allow_kvm,
             cpus: spec.cpus,

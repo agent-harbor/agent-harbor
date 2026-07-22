@@ -17,7 +17,7 @@
 //!
 //! # Tenant scoping
 //!
-//! All public methods take an explicit `tenant_id: &str` so cross-
+//! All public methods take an explicit `org_id: &str` so cross-
 //! tenant operations cannot happen by mistake. The pattern matches the
 //! `NotificationStore` in `ah-notification-routing` (Notification
 //! Routing A.1) rather than the `TenantContext` pattern in
@@ -60,7 +60,7 @@ use crate::{Error, Result};
 /// every other field is required.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewDelegatedAgent {
-    pub tenant_id: String,
+    pub org_id: String,
     pub workspace_id: String,
     pub name: String,
     pub purpose: String,
@@ -198,9 +198,9 @@ pub struct DelegatedAgentPatch {
 /// fields impose no constraint.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ListAgentsFilter {
-    /// Required tenant scope. The store rejects empty `tenant_id` to
+    /// Required tenant scope. The store rejects empty `org_id` to
     /// catch accidental cross-tenant queries.
-    pub tenant_id: String,
+    pub org_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,7 +215,7 @@ pub struct ListAgentsFilter {
 /// Insert parameters for a new workspace template.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewWorkspaceTemplate {
-    pub tenant_id: String,
+    pub org_id: String,
     pub name: String,
     pub description: Option<String>,
     pub components: Vec<WorkspaceTemplateComponent>,
@@ -356,7 +356,7 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// Insert a new delegated agent. Returns the persisted shape
     /// (server-assigned `id`, `created_at`, `updated_at`).
     pub async fn create_agent(&self, new_agent: &NewDelegatedAgent) -> Result<DelegatedAgent> {
-        validate_tenant_id(&new_agent.tenant_id)?;
+        validate_tenant_id(&new_agent.org_id)?;
         let id: DelegatedAgentId = uuid::Uuid::now_v7().to_string();
         let now = Utc::now();
 
@@ -377,7 +377,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         sqlx::query(
             r#"
             INSERT INTO delegated_agents (
-                id, tenant_id, workspace_id, name, purpose,
+                id, org_id, workspace_id, name, purpose,
                 created_by_ah_user_id, created_at, updated_at, status,
                 sandbox_profile_id, workspace_template_id,
                 session_scope, session_ttl_secs, session_max_messages, session_max_concurrent,
@@ -410,7 +410,7 @@ impl<'a> DelegatedAgentsStore<'a> {
             "#,
         )
         .bind(&id)
-        .bind(&new_agent.tenant_id)
+        .bind(&new_agent.org_id)
         .bind(&new_agent.workspace_id)
         .bind(&new_agent.name)
         .bind(&new_agent.purpose)
@@ -453,7 +453,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         .execute(self.pool)
         .await?;
 
-        self.get_agent(&id, &new_agent.tenant_id)
+        self.get_agent(&id, &new_agent.org_id)
             .await?
             .ok_or_else(|| Error::generic("delegated agent missing right after insert"))
     }
@@ -465,11 +465,11 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// soft-deleted rows are returned by `get_agent` (so consumers can
     /// inspect a revoked record) but hidden from the default
     /// `list_agents` filter.
-    pub async fn get_agent(&self, id: &str, tenant_id: &str) -> Result<Option<DelegatedAgent>> {
-        validate_tenant_id(tenant_id)?;
+    pub async fn get_agent(&self, id: &str, org_id: &str) -> Result<Option<DelegatedAgent>> {
+        validate_tenant_id(org_id)?;
         let row = sqlx::query(SELECT_AGENT_SQL)
             .bind(id)
-            .bind(tenant_id)
+            .bind(org_id)
             .fetch_optional(self.pool)
             .await?;
         match row {
@@ -481,7 +481,7 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// List agents matching the filter. The default filter hides
     /// `Revoked` rows; the explicit `include_revoked` flag opts in.
     pub async fn list_agents(&self, filter: &ListAgentsFilter) -> Result<Vec<DelegatedAgent>> {
-        validate_tenant_id(&filter.tenant_id)?;
+        validate_tenant_id(&filter.org_id)?;
 
         // The status filter takes one of three modes:
         //   * Explicit: WHERE status = ?            (one row class)
@@ -491,7 +491,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         //     no extra clause                       (all rows)
         let mut sql = String::from(
             r#"
-            SELECT id, tenant_id, workspace_id, name, purpose,
+            SELECT id, org_id, workspace_id, name, purpose,
                    created_by_ah_user_id, created_at, updated_at, status,
                    sandbox_profile_id, workspace_template_id,
                    session_scope, session_ttl_secs, session_max_messages, session_max_concurrent,
@@ -507,7 +507,7 @@ impl<'a> DelegatedAgentsStore<'a> {
                    allow_lower_tier_sandbox, allow_wildcard_egress,
                    paused_due_to_cost_budget
             FROM delegated_agents
-            WHERE tenant_id = ?
+            WHERE org_id = ?
             "#,
         );
         if let Some(status) = filter.status {
@@ -521,7 +521,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         }
         sql.push_str(" ORDER BY created_at ASC, id ASC");
 
-        let mut query = sqlx::query(&sql).bind(&filter.tenant_id);
+        let mut query = sqlx::query(&sql).bind(&filter.org_id);
         if let Some(status) = filter.status {
             query = query.bind(status.as_db_str());
         }
@@ -539,14 +539,14 @@ impl<'a> DelegatedAgentsStore<'a> {
     pub async fn update_agent(
         &self,
         id: &str,
-        tenant_id: &str,
+        org_id: &str,
         patch: &DelegatedAgentPatch,
     ) -> Result<DelegatedAgent> {
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(org_id)?;
         // Read-modify-write: simpler than building dynamic UPDATE
         // statements and keeps the JSON encoding contract centralized.
         let mut current = self
-            .get_agent(id, tenant_id)
+            .get_agent(id, org_id)
             .await?
             .ok_or_else(|| Error::generic(format!("delegated agent {id} not found in tenant")))?;
 
@@ -712,7 +712,7 @@ impl<'a> DelegatedAgentsStore<'a> {
                 audit_retention_days = ?,
                 allow_lower_tier_sandbox = ?,
                 allow_wildcard_egress = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(&current.workspace_id)
@@ -753,12 +753,12 @@ impl<'a> DelegatedAgentsStore<'a> {
         .bind(i64::from(current.allow_lower_tier_sandbox))
         .bind(i64::from(current.allow_wildcard_egress))
         .bind(id)
-        .bind(tenant_id)
+        .bind(org_id)
         .execute(self.pool)
         .await?;
 
         // Read back so the caller sees the canonical persisted shape.
-        self.get_agent(id, tenant_id)
+        self.get_agent(id, org_id)
             .await?
             .ok_or_else(|| Error::generic("delegated agent disappeared mid-update"))
     }
@@ -767,19 +767,19 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// table so audit-log entries that reference it never become
     /// orphans. Returns a generic error if the row does not exist or
     /// belongs to a different tenant.
-    pub async fn delete_agent(&self, id: &str, tenant_id: &str) -> Result<()> {
-        validate_tenant_id(tenant_id)?;
+    pub async fn delete_agent(&self, id: &str, org_id: &str) -> Result<()> {
+        validate_tenant_id(org_id)?;
         let now = Utc::now();
         let result = sqlx::query(
             r#"
             UPDATE delegated_agents
             SET status = 'revoked', updated_at = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(now.to_rfc3339())
         .bind(id)
-        .bind(tenant_id)
+        .bind(org_id)
         .execute(self.pool)
         .await?;
 
@@ -799,7 +799,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         &self,
         new_template: &NewWorkspaceTemplate,
     ) -> Result<WorkspaceTemplate> {
-        validate_tenant_id(&new_template.tenant_id)?;
+        validate_tenant_id(&new_template.org_id)?;
         let id: WorkspaceTemplateId = uuid::Uuid::now_v7().to_string();
         let now = Utc::now();
 
@@ -809,13 +809,13 @@ impl<'a> DelegatedAgentsStore<'a> {
         sqlx::query(
             r#"
             INSERT INTO delegated_agent_workspace_templates (
-                id, tenant_id, name, description, components, ephemeral_dirs,
+                id, org_id, name, description, components, ephemeral_dirs,
                 created_by_ah_user_id, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id)
-        .bind(&new_template.tenant_id)
+        .bind(&new_template.org_id)
         .bind(&new_template.name)
         .bind(new_template.description.as_deref())
         .bind(components)
@@ -826,7 +826,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         .execute(self.pool)
         .await?;
 
-        self.get_template(&id, &new_template.tenant_id)
+        self.get_template(&id, &new_template.org_id)
             .await?
             .ok_or_else(|| Error::generic("workspace template missing right after insert"))
     }
@@ -834,19 +834,19 @@ impl<'a> DelegatedAgentsStore<'a> {
     pub async fn get_template(
         &self,
         id: &str,
-        tenant_id: &str,
+        org_id: &str,
     ) -> Result<Option<WorkspaceTemplate>> {
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(org_id)?;
         let row = sqlx::query(
             r#"
-            SELECT id, tenant_id, name, description, components, ephemeral_dirs,
+            SELECT id, org_id, name, description, components, ephemeral_dirs,
                    created_by_ah_user_id, created_at, updated_at
             FROM delegated_agent_workspace_templates
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(id)
-        .bind(tenant_id)
+        .bind(org_id)
         .fetch_optional(self.pool)
         .await?;
         match row {
@@ -855,18 +855,18 @@ impl<'a> DelegatedAgentsStore<'a> {
         }
     }
 
-    pub async fn list_templates(&self, tenant_id: &str) -> Result<Vec<WorkspaceTemplate>> {
-        validate_tenant_id(tenant_id)?;
+    pub async fn list_templates(&self, org_id: &str) -> Result<Vec<WorkspaceTemplate>> {
+        validate_tenant_id(org_id)?;
         let rows = sqlx::query(
             r#"
-            SELECT id, tenant_id, name, description, components, ephemeral_dirs,
+            SELECT id, org_id, name, description, components, ephemeral_dirs,
                    created_by_ah_user_id, created_at, updated_at
             FROM delegated_agent_workspace_templates
-            WHERE tenant_id = ?
+            WHERE org_id = ?
             ORDER BY created_at ASC, id ASC
             "#,
         )
-        .bind(tenant_id)
+        .bind(org_id)
         .fetch_all(self.pool)
         .await?;
         rows.iter().map(map_template_row).collect()
@@ -875,11 +875,11 @@ impl<'a> DelegatedAgentsStore<'a> {
     pub async fn update_template(
         &self,
         id: &str,
-        tenant_id: &str,
+        org_id: &str,
         patch: &WorkspaceTemplatePatch,
     ) -> Result<WorkspaceTemplate> {
-        validate_tenant_id(tenant_id)?;
-        let mut current = self.get_template(id, tenant_id).await?.ok_or_else(|| {
+        validate_tenant_id(org_id)?;
+        let mut current = self.get_template(id, org_id).await?.ok_or_else(|| {
             Error::generic(format!("workspace template {id} not found in tenant"))
         })?;
 
@@ -910,7 +910,7 @@ impl<'a> DelegatedAgentsStore<'a> {
                 components = ?,
                 ephemeral_dirs = ?,
                 updated_at = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(&current.name)
@@ -919,11 +919,11 @@ impl<'a> DelegatedAgentsStore<'a> {
         .bind(ephemeral)
         .bind(now.to_rfc3339())
         .bind(id)
-        .bind(tenant_id)
+        .bind(org_id)
         .execute(self.pool)
         .await?;
 
-        self.get_template(id, tenant_id)
+        self.get_template(id, org_id)
             .await?
             .ok_or_else(|| Error::generic("workspace template disappeared mid-update"))
     }
@@ -935,16 +935,16 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// by a revoked agent). The REST layer surfaces a 404 if the row
     /// does not exist; we deliberately do not check whether other
     /// agents reference it.
-    pub async fn delete_template(&self, id: &str, tenant_id: &str) -> Result<()> {
-        validate_tenant_id(tenant_id)?;
+    pub async fn delete_template(&self, id: &str, org_id: &str) -> Result<()> {
+        validate_tenant_id(org_id)?;
         let result = sqlx::query(
             r#"
             DELETE FROM delegated_agent_workspace_templates
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(id)
-        .bind(tenant_id)
+        .bind(org_id)
         .execute(self.pool)
         .await?;
         if result.rows_affected() == 0 {
@@ -1274,7 +1274,7 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// Tenant isolation: the caller MUST verify `filter.delegated_agent_id`
     /// belongs to their tenant via `get_agent` before reaching this
     /// method.  The store does not re-verify because the audit log
-    /// table does not carry `tenant_id` (the spec keeps it lean).
+    /// table does not carry `org_id` (the spec keeps it lean).
     pub async fn list_audit_log(&self, filter: &AuditLogFilter) -> Result<AuditLogPage> {
         let limit = clamp_audit_limit(filter.limit);
 
@@ -1366,7 +1366,7 @@ impl<'a> DelegatedAgentsStore<'a> {
     ///
     /// Visibility rules (one switch on [`SelfReflectionScope`]):
     /// - [`SelfReflectionScope::OwnActivity`] → no scope filter beyond
-    ///   `(tenant_id, delegated_agent_id)`; the agent sees every audit
+    ///   `(org_id, delegated_agent_id)`; the agent sees every audit
     ///   entry it has ever produced inside its tenant.
     /// - [`SelfReflectionScope::OwnThreadsOnly`] → restricted to the
     ///   current session's entries (`session_id = current_session_id`).
@@ -1381,19 +1381,19 @@ impl<'a> DelegatedAgentsStore<'a> {
     ///   belonging to any delegated agent in the same tenant.
     ///
     /// Tenant isolation is enforced at the SQL layer: every WHERE
-    /// includes `da.tenant_id = ?`.
+    /// includes `da.org_id = ?`.
     ///
     /// Ordering: most-recent first (`ts DESC, id DESC`).
     pub async fn read_audit_log_for_self_reflection(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         scope: SelfReflectionScope,
         current_session_id: Option<&str>,
         current_scope_key: Option<&str>,
         limit: u32,
     ) -> Result<Vec<AuditLogEntry>> {
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(org_id)?;
         let limit = clamp_audit_limit(limit);
         // `current_scope_key` is only meaningful when the caller asks
         // for thread-scoped visibility; we still accept it here so the
@@ -1408,13 +1408,13 @@ impl<'a> DelegatedAgentsStore<'a> {
                            al.kind, al.payload, al.redactions_applied
                     FROM delegated_agent_audit_log al
                     JOIN delegated_agents da ON da.id = al.delegated_agent_id
-                    WHERE da.tenant_id = ?
+                    WHERE da.org_id = ?
                       AND al.delegated_agent_id = ?
                     ORDER BY al.ts DESC, al.id DESC
                     LIMIT ?
                     "#,
                 )
-                .bind(tenant_id)
+                .bind(org_id)
                 .bind(agent_id)
                 .bind(limit as i64)
                 .fetch_all(self.pool)
@@ -1437,14 +1437,14 @@ impl<'a> DelegatedAgentsStore<'a> {
                            al.kind, al.payload, al.redactions_applied
                     FROM delegated_agent_audit_log al
                     JOIN delegated_agents da ON da.id = al.delegated_agent_id
-                    WHERE da.tenant_id = ?
+                    WHERE da.org_id = ?
                       AND al.delegated_agent_id = ?
                       AND al.session_id = ?
                     ORDER BY al.ts DESC, al.id DESC
                     LIMIT ?
                     "#,
                 )
-                .bind(tenant_id)
+                .bind(org_id)
                 .bind(agent_id)
                 .bind(session_id)
                 .bind(limit as i64)
@@ -1459,12 +1459,12 @@ impl<'a> DelegatedAgentsStore<'a> {
                            al.kind, al.payload, al.redactions_applied
                     FROM delegated_agent_audit_log al
                     JOIN delegated_agents da ON da.id = al.delegated_agent_id
-                    WHERE da.tenant_id = ?
+                    WHERE da.org_id = ?
                     ORDER BY al.ts DESC, al.id DESC
                     LIMIT ?
                     "#,
                 )
-                .bind(tenant_id)
+                .bind(org_id)
                 .bind(limit as i64)
                 .fetch_all(self.pool)
                 .await?;
@@ -1498,7 +1498,7 @@ impl<'a> DelegatedAgentsStore<'a> {
     #[allow(clippy::too_many_arguments)]
     pub async fn read_audit_log_for_thread(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         scope: SelfReflectionScope,
         current_session_id: Option<&str>,
@@ -1506,7 +1506,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         target_scope_key: &str,
         limit: u32,
     ) -> Result<Vec<AuditLogEntry>> {
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(org_id)?;
         let _ = current_session_id;
         let limit = clamp_audit_limit(limit);
 
@@ -1560,13 +1560,13 @@ impl<'a> DelegatedAgentsStore<'a> {
                     FROM delegated_agent_audit_log al
                     JOIN delegated_agents da ON da.id = al.delegated_agent_id
                     JOIN delegated_agent_sessions s ON s.id = al.session_id
-                    WHERE da.tenant_id = ?
+                    WHERE da.org_id = ?
                       AND s.scope_key = ?
                     ORDER BY al.ts DESC, al.id DESC
                     LIMIT ?
                     "#,
                 )
-                .bind(tenant_id)
+                .bind(org_id)
                 .bind(target_scope_key)
                 .bind(limit as i64)
                 .fetch_all(self.pool)
@@ -1580,14 +1580,14 @@ impl<'a> DelegatedAgentsStore<'a> {
                     FROM delegated_agent_audit_log al
                     JOIN delegated_agents da ON da.id = al.delegated_agent_id
                     JOIN delegated_agent_sessions s ON s.id = al.session_id
-                    WHERE da.tenant_id = ?
+                    WHERE da.org_id = ?
                       AND al.delegated_agent_id = ?
                       AND s.scope_key = ?
                     ORDER BY al.ts DESC, al.id DESC
                     LIMIT ?
                     "#,
                 )
-                .bind(tenant_id)
+                .bind(org_id)
                 .bind(agent_id)
                 .bind(target_scope_key)
                 .bind(limit as i64)
@@ -1611,23 +1611,23 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// then SELECT for the final value.
     pub async fn increment_outbound_counter(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         bucket_kind: &str,
         bucket_key: &str,
         now: DateTime<Utc>,
     ) -> Result<u64> {
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(org_id)?;
         let now_str = now.to_rfc3339();
         sqlx::query(
             r#"
             INSERT INTO delegated_agent_outbound_counters (
-                tenant_id, agent_id, bucket_kind, bucket_key, count, created_at
+                org_id, agent_id, bucket_kind, bucket_key, count, created_at
             ) VALUES (?, ?, ?, ?, 0, ?)
-            ON CONFLICT (tenant_id, agent_id, bucket_kind, bucket_key) DO NOTHING
+            ON CONFLICT (org_id, agent_id, bucket_kind, bucket_key) DO NOTHING
             "#,
         )
-        .bind(tenant_id)
+        .bind(org_id)
         .bind(agent_id)
         .bind(bucket_kind)
         .bind(bucket_key)
@@ -1638,11 +1638,11 @@ impl<'a> DelegatedAgentsStore<'a> {
             r#"
             UPDATE delegated_agent_outbound_counters
             SET count = count + 1
-            WHERE tenant_id = ? AND agent_id = ?
+            WHERE org_id = ? AND agent_id = ?
               AND bucket_kind = ? AND bucket_key = ?
             "#,
         )
-        .bind(tenant_id)
+        .bind(org_id)
         .bind(agent_id)
         .bind(bucket_kind)
         .bind(bucket_key)
@@ -1651,11 +1651,11 @@ impl<'a> DelegatedAgentsStore<'a> {
         let new_count: i64 = sqlx::query_scalar(
             r#"
             SELECT count FROM delegated_agent_outbound_counters
-            WHERE tenant_id = ? AND agent_id = ?
+            WHERE org_id = ? AND agent_id = ?
               AND bucket_kind = ? AND bucket_key = ?
             "#,
         )
-        .bind(tenant_id)
+        .bind(org_id)
         .bind(agent_id)
         .bind(bucket_kind)
         .bind(bucket_key)
@@ -1663,7 +1663,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         .await?;
         if new_count < 0 {
             return Err(Error::generic(format!(
-                "negative count read back for ({tenant_id}, {agent_id}, {bucket_kind}, {bucket_key}): {new_count}"
+                "negative count read back for ({org_id}, {agent_id}, {bucket_kind}, {bucket_key}): {new_count}"
             )));
         }
         Ok(new_count as u64)
@@ -1673,20 +1673,20 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// when no row exists for that bucket.
     pub async fn read_outbound_counter(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         bucket_kind: &str,
         bucket_key: &str,
     ) -> Result<u64> {
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(org_id)?;
         let row: Option<i64> = sqlx::query_scalar(
             r#"
             SELECT count FROM delegated_agent_outbound_counters
-            WHERE tenant_id = ? AND agent_id = ?
+            WHERE org_id = ? AND agent_id = ?
               AND bucket_kind = ? AND bucket_key = ?
             "#,
         )
-        .bind(tenant_id)
+        .bind(org_id)
         .bind(agent_id)
         .bind(bucket_kind)
         .bind(bucket_key)
@@ -1694,7 +1694,7 @@ impl<'a> DelegatedAgentsStore<'a> {
         .await?;
         match row {
             Some(c) if c < 0 => Err(Error::generic(format!(
-                "negative count in counter row for ({tenant_id}, {agent_id}, {bucket_kind}, {bucket_key}): {c}"
+                "negative count in counter row for ({org_id}, {agent_id}, {bucket_kind}, {bucket_key}): {c}"
             ))),
             Some(c) => Ok(c as u64),
             None => Ok(0),
@@ -1705,13 +1705,13 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// total in cents.
     pub async fn add_cost_cents(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         period_month: &str,
         cents: i64,
         now: DateTime<Utc>,
     ) -> Result<i64> {
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(org_id)?;
         // sqlx-Any has been seen to mis-handle ON CONFLICT DO UPDATE
         // RETURNING under SQLite (the RETURNING value comes back but
         // the row is not persisted on the conflict branch).  Use a
@@ -1723,12 +1723,12 @@ impl<'a> DelegatedAgentsStore<'a> {
         sqlx::query(
             r#"
             INSERT INTO delegated_agent_cost_ledger (
-                tenant_id, agent_id, period_month, cost_cents, last_event_at
+                org_id, agent_id, period_month, cost_cents, last_event_at
             ) VALUES (?, ?, ?, 0, ?)
-            ON CONFLICT (tenant_id, agent_id, period_month) DO NOTHING
+            ON CONFLICT (org_id, agent_id, period_month) DO NOTHING
             "#,
         )
-        .bind(tenant_id)
+        .bind(org_id)
         .bind(agent_id)
         .bind(period_month)
         .bind(&now_str)
@@ -1739,12 +1739,12 @@ impl<'a> DelegatedAgentsStore<'a> {
             UPDATE delegated_agent_cost_ledger
             SET cost_cents = cost_cents + ?,
                 last_event_at = ?
-            WHERE tenant_id = ? AND agent_id = ? AND period_month = ?
+            WHERE org_id = ? AND agent_id = ? AND period_month = ?
             "#,
         )
         .bind(cents)
         .bind(&now_str)
-        .bind(tenant_id)
+        .bind(org_id)
         .bind(agent_id)
         .bind(period_month)
         .execute(self.pool)
@@ -1752,10 +1752,10 @@ impl<'a> DelegatedAgentsStore<'a> {
         let new_total: i64 = sqlx::query_scalar(
             r#"
             SELECT cost_cents FROM delegated_agent_cost_ledger
-            WHERE tenant_id = ? AND agent_id = ? AND period_month = ?
+            WHERE org_id = ? AND agent_id = ? AND period_month = ?
             "#,
         )
-        .bind(tenant_id)
+        .bind(org_id)
         .bind(agent_id)
         .bind(period_month)
         .fetch_one(self.pool)
@@ -1767,18 +1767,18 @@ impl<'a> DelegatedAgentsStore<'a> {
     /// when no row exists yet.
     pub async fn read_cost_total_cents(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         agent_id: &str,
         period_month: &str,
     ) -> Result<i64> {
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(org_id)?;
         let row: Option<i64> = sqlx::query_scalar(
             r#"
             SELECT cost_cents FROM delegated_agent_cost_ledger
-            WHERE tenant_id = ? AND agent_id = ? AND period_month = ?
+            WHERE org_id = ? AND agent_id = ? AND period_month = ?
             "#,
         )
-        .bind(tenant_id)
+        .bind(org_id)
         .bind(agent_id)
         .bind(period_month)
         .fetch_optional(self.pool)
@@ -1796,22 +1796,22 @@ impl<'a> DelegatedAgentsStore<'a> {
     pub async fn set_paused_due_to_cost_budget(
         &self,
         agent_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         paused: bool,
     ) -> Result<()> {
-        validate_tenant_id(tenant_id)?;
+        validate_tenant_id(org_id)?;
         let now = Utc::now();
         let result = sqlx::query(
             r#"
             UPDATE delegated_agents
             SET paused_due_to_cost_budget = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(i64::from(paused))
         .bind(now.to_rfc3339())
         .bind(agent_id)
-        .bind(tenant_id)
+        .bind(org_id)
         .execute(self.pool)
         .await?;
         if result.rows_affected() == 0 {
@@ -1833,11 +1833,11 @@ impl<'a> DelegatedAgentsStore<'a> {
     pub async fn prune_audit_log_for_retention(
         &self,
         agent_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         now: DateTime<Utc>,
     ) -> Result<(u64, u64)> {
-        validate_tenant_id(tenant_id)?;
-        let agent = match self.get_agent(agent_id, tenant_id).await? {
+        validate_tenant_id(org_id)?;
+        let agent = match self.get_agent(agent_id, org_id).await? {
             Some(a) => a,
             None => {
                 return Err(Error::generic(format!(
@@ -1913,7 +1913,7 @@ impl<'a> DelegatedAgentsStore<'a> {
 // ---------------------------------------------------------------------
 
 const SELECT_AGENT_SQL: &str = r#"
-    SELECT id, tenant_id, workspace_id, name, purpose,
+    SELECT id, org_id, workspace_id, name, purpose,
            created_by_ah_user_id, created_at, updated_at, status,
            sandbox_profile_id, workspace_template_id,
            session_scope, session_ttl_secs, session_max_messages, session_max_concurrent,
@@ -1929,12 +1929,12 @@ const SELECT_AGENT_SQL: &str = r#"
            allow_lower_tier_sandbox, allow_wildcard_egress,
            paused_due_to_cost_budget
     FROM delegated_agents
-    WHERE id = ? AND tenant_id = ?
+    WHERE id = ? AND org_id = ?
 "#;
 
 fn map_agent_row(row: &sqlx::any::AnyRow) -> Result<DelegatedAgent> {
     let id: String = row.try_get("id")?;
-    let tenant_id: String = row.try_get("tenant_id")?;
+    let org_id: String = row.try_get("org_id")?;
     let workspace_id: String = row.try_get("workspace_id")?;
     let name: String = row.try_get("name")?;
     let purpose: String = row.try_get("purpose")?;
@@ -2005,7 +2005,7 @@ fn map_agent_row(row: &sqlx::any::AnyRow) -> Result<DelegatedAgent> {
 
     Ok(DelegatedAgent {
         id,
-        tenant_id,
+        org_id,
         workspace_id,
         name,
         purpose,
@@ -2129,7 +2129,7 @@ fn decode_state(tag: &str, payload: Option<&[u8]>) -> Result<SessionState> {
 
 fn map_template_row(row: &sqlx::any::AnyRow) -> Result<WorkspaceTemplate> {
     let id: String = row.try_get("id")?;
-    let tenant_id: String = row.try_get("tenant_id")?;
+    let org_id: String = row.try_get("org_id")?;
     let name: String = row.try_get("name")?;
     let description: Option<String> = row.try_get("description")?;
     let components_bytes: Vec<u8> = row.try_get("components")?;
@@ -2139,7 +2139,7 @@ fn map_template_row(row: &sqlx::any::AnyRow) -> Result<WorkspaceTemplate> {
     let updated_at: String = row.try_get("updated_at")?;
     Ok(WorkspaceTemplate {
         id,
-        tenant_id,
+        org_id,
         name,
         description,
         components: json_decode(&components_bytes, "components")?,
@@ -2254,7 +2254,7 @@ fn clamp_u32(value: i64, field: &str) -> Result<u32> {
 fn validate_tenant_id(s: &str) -> Result<()> {
     if s.is_empty() {
         return Err(Error::generic(
-            "tenant_id must be non-empty; refusing cross-tenant query",
+            "org_id must be non-empty; refusing cross-tenant query",
         ));
     }
     Ok(())
@@ -2290,14 +2290,14 @@ mod tests {
     const TENANT_A: &str = "00000000-0000-0000-0000-00000000000a";
     const TENANT_B: &str = "00000000-0000-0000-0000-00000000000b";
 
-    fn sample_new_agent(tenant_id: &str, ws: &str) -> NewDelegatedAgent {
+    fn sample_new_agent(org_id: &str, ws: &str) -> NewDelegatedAgent {
         let mut custom_tools = BTreeMap::new();
         custom_tools.insert(
             "install-1".to_string(),
             vec!["mastodon_post_toot".to_string()],
         );
         NewDelegatedAgent {
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             workspace_id: ws.to_string(),
             name: "agent-1".into(),
             purpose: "test".into(),
@@ -2377,9 +2377,9 @@ mod tests {
         }
     }
 
-    fn sample_new_template(tenant_id: &str) -> NewWorkspaceTemplate {
+    fn sample_new_template(org_id: &str) -> NewWorkspaceTemplate {
         NewWorkspaceTemplate {
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             name: "marketing".into(),
             description: Some("marketing template".into()),
             components: vec![
@@ -2432,7 +2432,7 @@ mod tests {
         // List finds exactly the one row.
         let listed = store
             .list_agents(&ListAgentsFilter {
-                tenant_id: TENANT_A.into(),
+                org_id: TENANT_A.into(),
                 ..Default::default()
             })
             .await
@@ -2465,7 +2465,7 @@ mod tests {
         // Tenant A's list contains only tenant A's row.
         let listed_a = store
             .list_agents(&ListAgentsFilter {
-                tenant_id: TENANT_A.into(),
+                org_id: TENANT_A.into(),
                 ..Default::default()
             })
             .await
@@ -2476,7 +2476,7 @@ mod tests {
         // Tenant B's list contains exactly one row, and it's NOT A's.
         let listed_b = store
             .list_agents(&ListAgentsFilter {
-                tenant_id: TENANT_B.into(),
+                org_id: TENANT_B.into(),
                 ..Default::default()
             })
             .await
@@ -2531,7 +2531,7 @@ mod tests {
         // list_agents hides it by default.
         let default_list = store
             .list_agents(&ListAgentsFilter {
-                tenant_id: TENANT_A.into(),
+                org_id: TENANT_A.into(),
                 ..Default::default()
             })
             .await
@@ -2544,7 +2544,7 @@ mod tests {
         // include_revoked surfaces it.
         let full_list = store
             .list_agents(&ListAgentsFilter {
-                tenant_id: TENANT_A.into(),
+                org_id: TENANT_A.into(),
                 include_revoked: true,
                 ..Default::default()
             })

@@ -224,13 +224,13 @@ async fn spawn_server_with_options(
     }
 }
 
-fn bearer_for_tenant(tenant_id: &str) -> String {
+fn bearer_for_tenant(org_id: &str) -> String {
     let claims = Claims {
         sub: "review-attacker".to_string(),
         exp: (chrono::Utc::now().timestamp() + 3600) as usize,
         iss: None,
         aud: None,
-        tenant_id: Some(tenant_id.to_string()),
+        org_id: Some(org_id.to_string()),
         project_id: None,
         roles: vec![],
     };
@@ -297,7 +297,7 @@ async fn rest_endpoint_launches_vm_session() {
         "model": "claude-sonnet-4",
         "server_url": "https://127.0.0.1:9443",
         "server_ca_pin_sha256": "0123456789abcdef",
-        "tenant_id": "lr3-test-tenant",
+        "org_id": "lr3-test-tenant",
         "project_id": "lr3-test-project",
         "runtime_env": {
             "AH_NIX_DEVSHELL": "ci",
@@ -393,7 +393,7 @@ async fn rest_endpoint_launches_vm_session() {
     //     minted token against the same Arc must validate.
     let probe_scope = ah_rest_server::enrollment::tokens::BootstrapTokenScope {
         vm_id: vm_name.to_string(),
-        tenant_id: "lr3-test-tenant".to_string(),
+        org_id: "lr3-test-tenant".to_string(),
         project_id: Some("lr3-test-project".to_string()),
         feature_set_hint: vec![],
         expires_at: None,
@@ -404,7 +404,7 @@ async fn rest_endpoint_launches_vm_session() {
     // server's issuer is the same object the test holds.
     let claims = harness.issuer.validate(&probe.token).expect("validate probe");
     assert_eq!(claims.vm_id, vm_name);
-    assert_eq!(claims.tenant_id, "lr3-test-tenant");
+    assert_eq!(claims.org_id, "lr3-test-tenant");
     assert_eq!(claims.project_id.as_deref(), Some("lr3-test-project"));
 
     harness.handle.abort();
@@ -423,7 +423,7 @@ async fn rest_endpoint_persists_devcontainer_session_metadata_on_dispatch_error(
         "cwd": cwd,
         "server_url": "https://127.0.0.1:9443",
         "server_ca_pin_sha256": "",
-        "tenant_id": "lr3-test-tenant",
+        "org_id": "lr3-test-tenant",
         "project_id": "lr3-test-project",
         "enrollment_timeout_ms": 5_000,
     });
@@ -545,9 +545,9 @@ async fn rest_endpoint_reuses_executor_without_reusing_session_id() {
         assert_eq!(session["runtime"]["type"], "devcontainer");
         assert_eq!(session["runtime"]["devcontainer_path"], vm_name);
         assert_eq!(
-            session["tenant_id"].as_str(),
+            session["org_id"].as_str(),
             Some(ah_local_db::DEFAULT_TENANT_ID),
-            "VM-session launches that omit tenant_id must use the fleet default tenant"
+            "VM-session launches that omit org_id must use the fleet default tenant"
         );
     }
 
@@ -724,7 +724,7 @@ async fn multi_tenant_launch_rejects_request_body_tenant_spoofing() {
         "agent": "codex",
         "server_url": "https://127.0.0.1:9443",
         "server_ca_pin_sha256": "0123456789abcdef",
-        "tenant_id": victim_tenant,
+        "org_id": victim_tenant,
         "project_id": "victim-project",
         "enrollment_timeout_ms": 100,
     });
@@ -869,7 +869,7 @@ async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
@@ -993,7 +993,7 @@ async fn stop_session_tears_down_active_vm_launch_once() {
 /// A minimal `CreateTaskRequest` for seeding the stop companion's session.
 fn stop_task_request() -> ah_rest_api_contract::CreateTaskRequest {
     ah_rest_api_contract::CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "m8 admission stop companion".into(),
         repo: ah_rest_api_contract::RepoConfig {
@@ -1057,7 +1057,7 @@ fn vm_launch_spec_for_stop(vm_name: &str) -> VmLaunchSpec {
         server_url: "https://127.0.0.1:9443".to_string(),
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: ADMISSION_TEST_TENANT.to_string(),
+        org_id: ADMISSION_TEST_TENANT.to_string(),
         project_id: Some("ah-local-default".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
     }
@@ -1142,7 +1142,7 @@ async fn launch_registers_active_spec_before_invoking_launcher_so_cancellation_d
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: Some(ADMISSION_TEST_TENANT.to_string()),
+        org_id: Some(ADMISSION_TEST_TENANT.to_string()),
         project_id: Some("ah-local-default".to_string()),
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
@@ -1374,7 +1374,7 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: Some(ADMISSION_TEST_TENANT.to_string()),
+        org_id: Some(ADMISSION_TEST_TENANT.to_string()),
         project_id: Some("ah-local-default".to_string()),
         enrollment_timeout_ms: Some(2_000),
         credential_files: Vec::new(),
@@ -1567,7 +1567,7 @@ async fn concurrent_delete_session_during_launch_does_not_resurrect_deleted_sess
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: Some(ADMISSION_TEST_TENANT.to_string()),
+        org_id: Some(ADMISSION_TEST_TENANT.to_string()),
         project_id: Some("ah-local-default".to_string()),
         enrollment_timeout_ms: Some(2_000),
         credential_files: Vec::new(),
@@ -1847,7 +1847,7 @@ async fn concurrent_delete_session_between_row_insert_and_spec_register_does_not
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: Some(ADMISSION_TEST_TENANT.to_string()),
+        org_id: Some(ADMISSION_TEST_TENANT.to_string()),
         project_id: Some("ah-local-default".to_string()),
         enrollment_timeout_ms: Some(2_000),
         credential_files: Vec::new(),
@@ -2019,11 +2019,11 @@ impl SessionStore for ParentLookupNotifyingSessionStore {
     async fn get_session_for_tenant(
         &self,
         session_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         allow_unscoped: bool,
     ) -> anyhow::Result<Option<InternalSession>> {
         self.notify_parent_lookup(session_id);
-        self.inner.get_session_for_tenant(session_id, tenant_id, allow_unscoped).await
+        self.inner.get_session_for_tenant(session_id, org_id, allow_unscoped).await
     }
 
     async fn update_session(
@@ -2134,7 +2134,7 @@ impl SessionStore for ParentLookupNotifyingSessionStore {
 
 fn victim_create_task_request() -> ah_rest_api_contract::CreateTaskRequest {
     let mut request = stop_task_request();
-    request.tenant_id = Some(PARENT_OWNERSHIP_VICTIM_TENANT.to_string());
+    request.org_id = Some(PARENT_OWNERSHIP_VICTIM_TENANT.to_string());
     request.project_id = Some("victim-project".to_string());
     request.prompt = "victim recording session".to_string();
     request
@@ -2218,7 +2218,7 @@ async fn launch_rejects_parent_session_owned_by_another_tenant() {
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: None,
+        org_id: None,
         project_id: Some("attacker-project".to_string()),
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
@@ -2275,7 +2275,7 @@ async fn launch_rejects_parent_session_owned_by_another_tenant() {
         .expect("get victim session")
         .expect("victim session must still exist");
     assert_eq!(
-        victim_after.session.tenant_id.as_deref(),
+        victim_after.session.org_id.as_deref(),
         Some(PARENT_OWNERSHIP_VICTIM_TENANT),
         "victim session ownership must remain bound to tenant B"
     );
@@ -2288,7 +2288,7 @@ async fn launch_allows_parent_session_owned_by_authenticated_tenant() {
 
     let session_store = Arc::new(ah_rest_server::models::InMemorySessionStore::new());
     let mut parent_request = stop_task_request();
-    parent_request.tenant_id = Some(PARENT_OWNERSHIP_ATTACKER_TENANT.to_string());
+    parent_request.org_id = Some(PARENT_OWNERSHIP_ATTACKER_TENANT.to_string());
     parent_request.project_id = Some("attacker-project".to_string());
     parent_request.prompt = "same tenant parent recording session".to_string();
     let parent_ids = session_store
@@ -2359,7 +2359,7 @@ async fn launch_allows_parent_session_owned_by_authenticated_tenant() {
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: None,
+        org_id: None,
         project_id: Some("attacker-project".to_string()),
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
@@ -2415,7 +2415,7 @@ async fn launch_allows_parent_session_owned_by_authenticated_tenant() {
         .expect("get parent session")
         .expect("parent session must still exist");
     assert_eq!(
-        parent_after.session.tenant_id.as_deref(),
+        parent_after.session.org_id.as_deref(),
         Some(PARENT_OWNERSHIP_ATTACKER_TENANT),
         "parent session ownership must remain bound to the authenticated tenant"
     );
@@ -2506,7 +2506,7 @@ async fn launch_allows_single_user_parent_backed_by_empty_recordings_index() {
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
@@ -2638,7 +2638,7 @@ async fn launch_allows_single_user_recording_parent_when_bootstrap_tenant_is_leg
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: Some("ah-local".to_string()),
+        org_id: Some("ah-local".to_string()),
         project_id: None,
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
@@ -2766,7 +2766,7 @@ async fn launch_waits_for_single_user_parent_recordings_index_inserted_after_own
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
@@ -2925,7 +2925,7 @@ async fn launch_rejects_single_user_parent_backed_by_out_of_root_recordings_inde
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
@@ -3039,7 +3039,7 @@ async fn launch_rejects_recordings_index_parent_in_multi_tenant() {
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: None,
+        org_id: None,
         project_id: Some("attacker-project".to_string()),
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),
@@ -3163,7 +3163,7 @@ async fn launch_allows_single_user_parent_backed_only_by_recording_events() {
         owner_rest_base_url: None,
         fleet_url: None,
         server_ca_pin_sha256: String::new(),
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         enrollment_timeout_ms: Some(1_000),
         credential_files: Vec::new(),

@@ -10,7 +10,7 @@
 //!   1. DelegatedAgent (if notif.source = DelegatedAgent { id })
 //!      — only rules owned by that delegated agent's approval_routing.
 //!   2. User (recipient.user_id) — user's personal rules.
-//!   3. Tenant (recipient.tenant_id) — tenant-wide defaults.
+//!   3. Tenant (recipient.org_id) — tenant-wide defaults.
 //!   4. BuiltInDefault — shipped fallback.
 //! ```
 //!
@@ -152,7 +152,7 @@ impl RouteResolver {
         if let NotificationRecipient::User(user_id) = &notif.recipient {
             out.push(ScopeStep::User(user_id.clone()));
         }
-        out.push(ScopeStep::Tenant(notif.tenant_id.clone()));
+        out.push(ScopeStep::Tenant(notif.org_id.clone()));
         out.push(ScopeStep::BuiltInDefault);
         out
     }
@@ -166,7 +166,7 @@ impl RouteResolver {
             ScopeStep::DelegatedAgent(agent_id) => Ok(self
                 .store
                 .list_routes(
-                    &notif.tenant_id,
+                    &notif.org_id,
                     &ListRoutesFilter {
                         owner_scope: Some(OwnerScope::DelegatedAgent),
                         owner_id: Some(agent_id),
@@ -177,7 +177,7 @@ impl RouteResolver {
             ScopeStep::User(user_id) => Ok(self
                 .store
                 .list_routes(
-                    &notif.tenant_id,
+                    &notif.org_id,
                     &ListRoutesFilter {
                         owner_scope: Some(OwnerScope::User),
                         owner_id: Some(user_id),
@@ -185,10 +185,10 @@ impl RouteResolver {
                     },
                 )
                 .await?),
-            ScopeStep::Tenant(tenant_id) => Ok(self
+            ScopeStep::Tenant(org_id) => Ok(self
                 .store
                 .list_routes(
-                    &tenant_id,
+                    &org_id,
                     &ListRoutesFilter {
                         owner_scope: Some(OwnerScope::Tenant),
                         owner_id: None,
@@ -410,7 +410,7 @@ mod tests {
         let body = sample_new_notification();
         Notification {
             id: Uuid::now_v7(),
-            tenant_id: tenant.to_string(),
+            org_id: tenant.to_string(),
             recipient: body.recipient,
             kind: body.kind,
             urgency: body.urgency,
@@ -553,7 +553,7 @@ mod tests {
         // Catch-all builtin: empty filter, lowest priority.
         let builtin = NotificationRoute {
             id: Uuid::nil(),
-            tenant_id: "t".to_string(),
+            org_id: "t".to_string(),
             owner_scope: OwnerScope::BuiltInDefault,
             owner_id: "builtin".to_string(),
             name: Some("catch-all".to_string()),
@@ -683,7 +683,7 @@ mod tests {
         // Switch the notification to a Role recipient and re-check.
         notif.recipient = NotificationRecipient::Role {
             role: "admin".to_string(),
-            tenant_id: "t".to_string(),
+            org_id: "t".to_string(),
         };
         let filter_role_match = MatchFilter {
             recipient: Some(RecipientMatcher::Role("admin".to_string())),
@@ -728,7 +728,7 @@ mod tests {
     fn make_notif(kind: NotificationKind, urgency: Urgency) -> Notification {
         Notification {
             id: Uuid::now_v7(),
-            tenant_id: "t".to_string(),
+            org_id: "t".to_string(),
             recipient: NotificationRecipient::User("user-1".to_string()),
             kind,
             urgency,

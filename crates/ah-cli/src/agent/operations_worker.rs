@@ -232,7 +232,7 @@ async fn process_create(
         .payload
         .as_deref()
         .and_then(|p| serde_json::from_str::<BootstrapPayload>(p).ok())
-        .unwrap_or_else(|| build_bootstrap_payload(&vm_name, &lease.tenant_id));
+        .unwrap_or_else(|| build_bootstrap_payload(&vm_name, &lease.org_id));
 
     let adapter_for_blocking = adapter.clone();
     let token_for_blocking = token.clone();
@@ -442,7 +442,7 @@ fn base_image_from_attributes(attributes: Option<&str>) -> Option<String> {
 /// create. Mirrors the launcher's payload shape so the in-guest executor can
 /// enroll. (The launcher records the real enrollment proof on the lease; here
 /// we keep a minimal valid payload so the substrate create has a carrier.)
-fn build_bootstrap_payload(vm_name: &str, tenant_id: &str) -> BootstrapPayload {
+fn build_bootstrap_payload(vm_name: &str, org_id: &str) -> BootstrapPayload {
     let creator = CreatorCredential {
         ssh_authorized_key: String::new(),
         ssh_from_cidrs: vec![],
@@ -461,7 +461,7 @@ fn build_bootstrap_payload(vm_name: &str, tenant_id: &str) -> BootstrapPayload {
         iid_attestor: None,
         feature_set_hint: vec![],
     };
-    BootstrapPayload::new(vm_name, tenant_id, "ah-local-default", creator, enrollment)
+    BootstrapPayload::new(vm_name, org_id, "ah-local-default", creator, enrollment)
 }
 
 /// Spawn the periodic operations worker loop. Any replica may run one; the

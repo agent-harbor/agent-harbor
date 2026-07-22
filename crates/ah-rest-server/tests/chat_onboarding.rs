@@ -52,7 +52,7 @@ fn claims_now(jti: &str, exp_offset_secs: i64) -> StartTokenClaims {
     let now = chrono::Utc::now().timestamp();
     StartTokenClaims {
         network: "telegram".to_string(),
-        tenant_id: "11111111-1111-1111-1111-111111111111".to_string(),
+        org_id: "11111111-1111-1111-1111-111111111111".to_string(),
         ah_user_id: "user-1".to_string(),
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + exp_offset_secs,
@@ -186,7 +186,7 @@ async fn start_command_creates_binding() {
     dispatcher.handle_one(msg).await.expect("dispatch");
 
     let stored = bindings.get_active("telegram", "1001").await.expect("get").expect("binding");
-    assert_eq!(stored.tenant_id, claims.tenant_id);
+    assert_eq!(stored.org_id, claims.org_id);
     assert_eq!(stored.ah_user_id, claims.ah_user_id);
     assert_eq!(stored.platform_chat_id, "42");
     assert!(stored.is_active(), "fresh binding is active");
@@ -367,7 +367,7 @@ async fn dispatcher_routes_by_binding_lookup() {
         .expect("recv");
     let (inbound, ctx) = seen;
     assert_eq!(inbound.content, "hi from the bound user");
-    assert_eq!(ctx.tenant.tenant_id().as_str(), tenant_a);
+    assert_eq!(ctx.tenant.org_id().as_str(), tenant_a);
 
     // Outbound reply was routed.
     let sent = capture.sent();
@@ -443,7 +443,7 @@ async fn bindings_rest_round_trip() {
     let db = fresh_db().await;
     let bindings = ChatBindingStore::new(db.clone());
     let default_tenant = TenantContext::default();
-    let ah_user = default_tenant.tenant_id().as_str().to_string();
+    let ah_user = default_tenant.org_id().as_str().to_string();
     bindings
         .upsert("telegram", "11", "100", &ah_user, &ah_user)
         .await
@@ -494,7 +494,7 @@ async fn shared_bot_end_to_end_onboarding_mock() {
     // Mint a start token via the signer that the state already owns.
     let claims = StartTokenClaims {
         network: "telegram".to_string(),
-        tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
         ah_user_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: chrono::Utc::now().timestamp() + 300,
@@ -629,7 +629,7 @@ async fn shared_bot_end_to_end_onboarding_wiremock() {
     ));
     let claims = StartTokenClaims {
         network: "telegram".to_string(),
-        tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
         ah_user_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: chrono::Utc::now().timestamp() + 300,
@@ -895,7 +895,7 @@ fn parse_start_command_accepts_various_forms() {
 // ---------------------------------------------------------------------------
 
 /// `chat_start_token_round_trip` — POST /api/v1/chat/start-tokens with
-/// body `{"network":"telegram","tenant_id":...}` returns
+/// body `{"network":"telegram","org_id":...}` returns
 /// `{token, deep_link, open_chat_url, expires_at}`; the dispatcher
 /// validates the token via the `/start` handler and a binding row is
 /// persisted; a subsequent inbound from the same platform user routes
@@ -1304,9 +1304,9 @@ async fn chat_bindings_list_and_revoke_across_networks() {
 /// `start_token_rejects_cross_tenant_mint` — security regression for the
 /// cross-tenant identity-injection gap.  An authenticated caller (the
 /// default tenant, per `TenantContext::default()` test auth) that asks
-/// for a user-bind start token with an explicit foreign `tenant_id` must
+/// for a user-bind start token with an explicit foreign `org_id` must
 /// get 403 and have NO token minted / NO binding created — across every
-/// user-bind network.  Requests that omit `tenant_id` (default to the
+/// user-bind network.  Requests that omit `org_id` (default to the
 /// authed tenant) or pass the authed tenant explicitly still succeed.
 ///
 /// Mirrors the cross-tenant guard precedent in `chat_projects.rs`
@@ -1317,7 +1317,7 @@ async fn start_token_rejects_cross_tenant_mint() {
 
     // A tenant that is NOT the authed (default) tenant.
     const VICTIM_TENANT: &str = "22222222-2222-2222-2222-222222222222";
-    let authed_tenant = TenantContext::default().tenant_id().as_str().to_string();
+    let authed_tenant = TenantContext::default().org_id().as_str().to_string();
     assert_ne!(
         authed_tenant, VICTIM_TENANT,
         "victim must differ from authed"
@@ -1360,7 +1360,7 @@ async fn start_token_rejects_cross_tenant_mint() {
     for network in networks {
         let resp = client
             .post(&url)
-            .json(&serde_json::json!({ "network": network, "tenant_id": VICTIM_TENANT }))
+            .json(&serde_json::json!({ "network": network, "org_id": VICTIM_TENANT }))
             .send()
             .await
             .expect("POST start-tokens cross-tenant");
@@ -1377,18 +1377,18 @@ async fn start_token_rejects_cross_tenant_mint() {
         );
     }
 
-    // (2) A request that omits tenant_id defaults to the authed tenant
+    // (2) A request that omits org_id defaults to the authed tenant
     //     and succeeds (telegram path returns a deep-link token).
     let resp = client
         .post(&url)
         .json(&serde_json::json!({ "network": "telegram" }))
         .send()
         .await
-        .expect("POST start-tokens telegram (no tenant_id)");
+        .expect("POST start-tokens telegram (no org_id)");
     assert_eq!(
         resp.status().as_u16(),
         200,
-        "omitting tenant_id must default to the authed tenant and succeed; got {}",
+        "omitting org_id must default to the authed tenant and succeed; got {}",
         resp.status()
     );
     let body: serde_json::Value = resp.json().await.expect("json");
@@ -1397,14 +1397,14 @@ async fn start_token_rejects_cross_tenant_mint() {
         "successful mint must carry a token; got {body}"
     );
 
-    // (3) An explicit tenant_id equal to the authed tenant also succeeds
+    // (3) An explicit org_id equal to the authed tenant also succeeds
     //     (slack path returns an authorize_url token).
     let resp = client
         .post(&url)
-        .json(&serde_json::json!({ "network": "slack", "tenant_id": authed_tenant }))
+        .json(&serde_json::json!({ "network": "slack", "org_id": authed_tenant }))
         .send()
         .await
-        .expect("POST start-tokens slack (self tenant_id)");
+        .expect("POST start-tokens slack (self org_id)");
     assert_eq!(
         resp.status().as_u16(),
         200,

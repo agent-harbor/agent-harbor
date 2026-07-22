@@ -166,7 +166,7 @@ pub struct BasicNotificationRouter {
     /// construction time instead of threading it through every
     /// `publish` call.  The handler builds one router per request
     /// (cheap — both `store` and `registry` are `Arc`-shared).
-    tenant_id: String,
+    org_id: String,
 }
 
 impl BasicNotificationRouter {
@@ -174,14 +174,14 @@ impl BasicNotificationRouter {
     /// shipped built-in defaults from [`crate::builtin::builtin_routes`])
     /// and a fresh empty awaiters registry.  Suitable for tests that
     /// don't need to share the registry across requests.
-    pub fn new(store: Arc<NotificationStore>, registry: SinkRegistry, tenant_id: String) -> Self {
+    pub fn new(store: Arc<NotificationStore>, registry: SinkRegistry, org_id: String) -> Self {
         let resolver = Arc::new(RouteResolver::new(store.clone()));
         Self {
             store,
             registry,
             resolver,
             awaiters: Arc::new(PendingAwaitRegistry::new()),
-            tenant_id,
+            org_id,
         }
     }
 
@@ -194,14 +194,14 @@ impl BasicNotificationRouter {
         registry: SinkRegistry,
         resolver: Arc<RouteResolver>,
         awaiters: Arc<PendingAwaitRegistry>,
-        tenant_id: String,
+        org_id: String,
     ) -> Self {
         Self {
             store,
             registry,
             resolver,
             awaiters,
-            tenant_id,
+            org_id,
         }
     }
 
@@ -212,14 +212,14 @@ impl BasicNotificationRouter {
         store: Arc<NotificationStore>,
         registry: SinkRegistry,
         resolver: Arc<RouteResolver>,
-        tenant_id: String,
+        org_id: String,
     ) -> Self {
         Self::with_resolver_and_awaiters(
             store,
             registry,
             resolver,
             Arc::new(PendingAwaitRegistry::new()),
-            tenant_id,
+            org_id,
         )
     }
 
@@ -250,8 +250,8 @@ impl BasicNotificationRouter {
     /// The tenant this router persists notifications under (fixed at
     /// construction).  Used by level-triggered sources that need to scope a
     /// `find_live_by_correlation` lookup to the same tenant a publish lands in.
-    pub fn tenant_id(&self) -> &str {
-        &self.tenant_id
+    pub fn org_id(&self) -> &str {
+        &self.org_id
     }
 
     /// Resolve the list of `(sink, sink_config)` pairs to deliver `notif`
@@ -374,11 +374,11 @@ impl BasicNotificationRouter {
     /// Failed).
     async fn publish_inner(&self, body: NewNotification) -> Result<Notification, RouterError> {
         // 1. Persist the notification in Pending state.
-        let mut notif = self.store.create_notification(&self.tenant_id, &body).await?;
+        let mut notif = self.store.create_notification(&self.org_id, &body).await?;
 
         // 2. Move to Routing while we pick sinks.
         self.store
-            .update_notification_state(&self.tenant_id, notif.id, NotificationState::Routing)
+            .update_notification_state(&self.org_id, notif.id, NotificationState::Routing)
             .await?;
         notif.state = NotificationState::Routing;
 
@@ -386,7 +386,7 @@ impl BasicNotificationRouter {
         let pairs = self.select_sinks(&notif).await?;
         if pairs.is_empty() {
             self.store
-                .update_notification_state(&self.tenant_id, notif.id, NotificationState::Failed)
+                .update_notification_state(&self.org_id, notif.id, NotificationState::Failed)
                 .await?;
             notif.state = NotificationState::Failed;
             return Err(RouterError::NoSinkSelected(notif.id));
@@ -394,7 +394,7 @@ impl BasicNotificationRouter {
 
         // 4. Move parent to Delivering, then create + deliver per sink.
         self.store
-            .update_notification_state(&self.tenant_id, notif.id, NotificationState::Delivering)
+            .update_notification_state(&self.org_id, notif.id, NotificationState::Delivering)
             .await?;
         notif.state = NotificationState::Delivering;
 
@@ -466,7 +466,7 @@ impl BasicNotificationRouter {
             match record_response(
                 &self.store,
                 &self.registry,
-                &self.tenant_id,
+                &self.org_id,
                 notif.id,
                 payload.clone(),
                 Some(&sink_id),
@@ -481,7 +481,7 @@ impl BasicNotificationRouter {
                     let _ = delivery_id; // touch for the future logger
                     // Parent is now Completed via record_response.
                     if let Some(fresh) =
-                        self.store.get_notification(&self.tenant_id, notif.id).await?
+                        self.store.get_notification(&self.org_id, notif.id).await?
                     {
                         return Ok(fresh);
                     }
@@ -520,13 +520,13 @@ impl BasicNotificationRouter {
             NotificationState::Failed
         };
         self.store
-            .update_notification_state(&self.tenant_id, notif.id, next_state)
+            .update_notification_state(&self.org_id, notif.id, next_state)
             .await?;
         notif.state = next_state;
 
         if any_success {
             // Re-read so completed_at is reflected.
-            if let Some(fresh) = self.store.get_notification(&self.tenant_id, notif.id).await? {
+            if let Some(fresh) = self.store.get_notification(&self.org_id, notif.id).await? {
                 Ok(fresh)
             } else {
                 Ok(notif)
@@ -586,7 +586,7 @@ impl NotificationRouter for BasicNotificationRouter {
         // `insert(notif.id)` (the response REST handler may already
         // have recorded a Responded delivery + transitioned the
         // parent to Completed).  If so, resolve from the DB row.
-        if let Ok(Some(fresh)) = self.store.get_notification(&self.tenant_id, notif.id).await {
+        if let Ok(Some(fresh)) = self.store.get_notification(&self.org_id, notif.id).await {
             if fresh.state == NotificationState::Completed {
                 // A response landed already.  Pull the responded
                 // delivery + payload from the deliveries list.
@@ -645,7 +645,7 @@ impl NotificationRouter for BasicNotificationRouter {
                 let _ = self
                     .store
                     .update_notification_state(
-                        &self.tenant_id,
+                        &self.org_id,
                         notif.id,
                         NotificationState::Expired,
                     )
@@ -668,18 +668,18 @@ impl BasicNotificationRouter {
         // bypass this guard via the handler's terminal-state check, so
         // we know we can transition).
         self.store
-            .update_notification_state(&self.tenant_id, notif.id, NotificationState::Routing)
+            .update_notification_state(&self.org_id, notif.id, NotificationState::Routing)
             .await?;
 
         let pairs = self.select_sinks(notif).await?;
         if pairs.is_empty() {
             self.store
-                .update_notification_state(&self.tenant_id, notif.id, NotificationState::Failed)
+                .update_notification_state(&self.org_id, notif.id, NotificationState::Failed)
                 .await?;
             return Err(RouterError::NoSinkSelected(notif.id));
         }
         self.store
-            .update_notification_state(&self.tenant_id, notif.id, NotificationState::Delivering)
+            .update_notification_state(&self.org_id, notif.id, NotificationState::Delivering)
             .await?;
         let mut any_success = false;
         let mut errors: Vec<String> = Vec::new();
@@ -723,7 +723,7 @@ impl BasicNotificationRouter {
             NotificationState::Failed
         };
         self.store
-            .update_notification_state(&self.tenant_id, notif.id, next_state)
+            .update_notification_state(&self.org_id, notif.id, next_state)
             .await?;
         if any_success {
             Ok(())
@@ -753,16 +753,16 @@ impl BasicNotificationRouter {
     ) -> Result<LevelTriggeredOutcome, RouterError> {
         if let Some(correlation_id) = body.correlation_id.clone() {
             if let Some(existing) =
-                self.store.find_live_by_correlation(&self.tenant_id, &correlation_id).await?
+                self.store.find_live_by_correlation(&self.org_id, &correlation_id).await?
             {
                 // In-place update of the live item — mirror the current
                 // condition without a new delivery or a re-alert.
                 self.store
-                    .update_notification_payload(&self.tenant_id, existing.id, &body.payload)
+                    .update_notification_payload(&self.org_id, existing.id, &body.payload)
                     .await?;
                 let refreshed = self
                     .store
-                    .get_notification(&self.tenant_id, existing.id)
+                    .get_notification(&self.org_id, existing.id)
                     .await?
                     .unwrap_or(existing);
                 return Ok(LevelTriggeredOutcome {
@@ -792,7 +792,7 @@ impl BasicNotificationRouter {
         correlation_id: &str,
     ) -> Result<Option<uuid::Uuid>, RouterError> {
         let Some(notif) =
-            self.store.find_live_by_correlation(&self.tenant_id, correlation_id).await?
+            self.store.find_live_by_correlation(&self.org_id, correlation_id).await?
         else {
             return Ok(None);
         };
@@ -822,7 +822,7 @@ impl BasicNotificationRouter {
                 }
             }
         }
-        self.store.mark_retracted(&self.tenant_id, notif.id).await?;
+        self.store.mark_retracted(&self.org_id, notif.id).await?;
         Ok(Some(notif.id))
     }
 
@@ -938,14 +938,14 @@ pub async fn retract_siblings(
 pub async fn record_response(
     store: &NotificationStore,
     registry: &SinkRegistry,
-    tenant_id: &str,
+    org_id: &str,
     notification_id: uuid::Uuid,
     response: ResponsePayload,
     sink_id_hint: Option<&str>,
 ) -> Result<Option<ResolvedNotification>, RouterError> {
     let notif =
         store
-            .get_notification(tenant_id, notification_id)
+            .get_notification(org_id, notification_id)
             .await?
             .ok_or(RouterError::Store(StoreError::NotificationNotFound(
                 notification_id,
@@ -985,13 +985,13 @@ pub async fn record_response(
 
     // Transition the parent to Completed.
     store
-        .update_notification_state(tenant_id, notification_id, NotificationState::Completed)
+        .update_notification_state(org_id, notification_id, NotificationState::Completed)
         .await?;
 
     // Build the resolved notification.
     let fresh =
         store
-            .get_notification(tenant_id, notification_id)
+            .get_notification(org_id, notification_id)
             .await?
             .ok_or(RouterError::Store(StoreError::NotificationNotFound(
                 notification_id,
@@ -1033,14 +1033,14 @@ pub async fn record_response(
 pub async fn record_level_triggered_response(
     store: &NotificationStore,
     _registry: &SinkRegistry,
-    tenant_id: &str,
+    org_id: &str,
     notification_id: uuid::Uuid,
     response: ResponsePayload,
     sink_id_hint: Option<&str>,
 ) -> Result<Option<ResolvedNotification>, RouterError> {
     let notif =
         store
-            .get_notification(tenant_id, notification_id)
+            .get_notification(org_id, notification_id)
             .await?
             .ok_or(RouterError::Store(StoreError::NotificationNotFound(
                 notification_id,
@@ -1074,7 +1074,7 @@ pub async fn record_level_triggered_response(
 
     let fresh =
         store
-            .get_notification(tenant_id, notification_id)
+            .get_notification(org_id, notification_id)
             .await?
             .ok_or(RouterError::Store(StoreError::NotificationNotFound(
                 notification_id,
@@ -1089,7 +1089,7 @@ pub async fn record_level_triggered_response(
 }
 
 /// Helper used by callers who want to bypass the trait dispatch — e.g.
-/// the REST handler that needs a concrete `tenant_id` + a one-shot
+/// the REST handler that needs a concrete `org_id` + a one-shot
 /// publish.  Equivalent to constructing a [`BasicNotificationRouter`]
 /// and calling `publish`.
 ///
@@ -1098,11 +1098,11 @@ pub async fn record_level_triggered_response(
 pub async fn publish_with(
     store: &Arc<NotificationStore>,
     registry: &SinkRegistry,
-    tenant_id: &str,
+    org_id: &str,
     body: NewNotification,
 ) -> Result<Notification, RouterError> {
     let router =
-        BasicNotificationRouter::new(store.clone(), registry.clone(), tenant_id.to_string());
+        BasicNotificationRouter::new(store.clone(), registry.clone(), org_id.to_string());
     router.publish(body).await
 }
 

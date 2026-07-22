@@ -56,7 +56,7 @@ impl Drop for TestLog {
 struct Claims {
     sub: String,
     exp: usize,
-    tenant_id: Option<String>,
+    org_id: Option<String>,
     project_id: Option<String>,
     roles: Vec<String>,
 }
@@ -240,13 +240,13 @@ async fn seeded_state(tenant_a: &str, tenant_b: &str) -> AppState {
 
 async fn seed_task(
     state: &AppState,
-    tenant_id: &str,
+    org_id: &str,
     task_id: &str,
     prompt: &str,
     status: &str,
     workspace_path: Option<&str>,
 ) {
-    let tenant_ctx = TenantContext::new(TenantId::new(tenant_id).expect("valid tenant ID"));
+    let tenant_ctx = TenantContext::new(TenantId::new(org_id).expect("valid tenant ID"));
     let store = TaskStore::new(state.db.pool(), &tenant_ctx);
     let task_id = TaskId::from_string(task_id);
     store
@@ -272,19 +272,19 @@ async fn seed_task(
 
 async fn seed_task_session(
     state: &AppState,
-    tenant_id: &str,
+    org_id: &str,
     task_id: &str,
     session_id: &str,
     started_at: &str,
 ) {
-    test_insert_minimal_session_row(state.db.pool(), session_id, tenant_id)
+    test_insert_minimal_session_row(state.db.pool(), session_id, org_id)
         .await
         .expect("insert seeded session");
-    sqlx::query("UPDATE sessions SET task_id = ?, started_at = ? WHERE id = ? AND tenant_id = ?")
+    sqlx::query("UPDATE sessions SET task_id = ?, started_at = ? WHERE id = ? AND org_id = ?")
         .bind(task_id)
         .bind(started_at)
         .bind(session_id)
-        .bind(tenant_id)
+        .bind(org_id)
         .execute(state.db.pool())
         .await
         .expect("attach seeded session to task");
@@ -322,11 +322,11 @@ async fn wait_for_health(base_url: &str) {
     }
 }
 
-fn create_jwt_token(tenant_id: &str) -> String {
+fn create_jwt_token(org_id: &str) -> String {
     let claims = Claims {
         sub: "test-user".to_string(),
         exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
-        tenant_id: Some(tenant_id.to_string()),
+        org_id: Some(org_id.to_string()),
         project_id: None,
         roles: vec!["user".to_string()],
     };

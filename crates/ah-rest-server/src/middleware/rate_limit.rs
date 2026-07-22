@@ -20,7 +20,7 @@
 //! # Bucket Key Strategy
 //!
 //! The rate limit key is constructed as:
-//! - `tenant:<tenant_id>` for authenticated requests with tenant context
+//! - `tenant:<org_id>` for authenticated requests with tenant context
 //! - `ip:<client_ip>` for unauthenticated requests (fallback)
 //!
 //! This ensures:
@@ -85,15 +85,15 @@ impl RateLimitState {
     ///
     /// # Key Format
     ///
-    /// - For authenticated requests with tenant context: `tenant:<tenant_id>`
+    /// - For authenticated requests with tenant context: `tenant:<org_id>`
     /// - For unauthenticated requests: `ip:<client_ip>`
     ///
     /// This ensures tenant isolation: each tenant's rate limit is independent
     /// of other tenants, preventing one tenant from affecting another.
     pub fn build_rate_limit_key(tenant_ctx: Option<&TenantContext>, client_ip: &str) -> String {
         if let Some(ctx) = tenant_ctx {
-            // Use tenant_id as the bucket key for tenant isolation
-            format!("tenant:{}", ctx.tenant_id())
+            // Use org_id as the bucket key for tenant isolation
+            format!("tenant:{}", ctx.org_id())
         } else {
             // Fall back to IP-based limiting for unauthenticated requests
             format!("ip:{}", client_ip)
@@ -122,7 +122,7 @@ impl RateLimitState {
 /// # Rate Limit Key Strategy
 ///
 /// 1. If TenantContext is present (authenticated multi-tenant request):
-///    - Key: `tenant:<tenant_id>`
+///    - Key: `tenant:<org_id>`
 ///    - Each tenant has isolated rate limits
 ///
 /// 2. If no TenantContext (unauthenticated or single-user mode):
@@ -186,7 +186,7 @@ mod tests {
 
     // =========================================================================
     // Test: test_rate_limit_bucket_isolation
-    // Verifies that rate limit buckets are correctly keyed by tenant_id
+    // Verifies that rate limit buckets are correctly keyed by org_id
     // =========================================================================
 
     #[tokio::test]

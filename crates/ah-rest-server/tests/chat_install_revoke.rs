@@ -87,7 +87,7 @@ async fn seed_install(
             platform_org_id: format!("{channel_type}-org"),
             platform_base_url: None,
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: None,
             enterprise_id: None,

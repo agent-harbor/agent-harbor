@@ -7,7 +7,7 @@
 //! Endpoints:
 //!
 //! - `POST /api/v1/chat/gitlab/install` with JSON body
-//!   `{tenant_id, platform_base_url, client_id, client_secret}` — record
+//!   `{org_id, platform_base_url, client_id, client_secret}` — record
 //!   a short-lived install context keyed by a freshly-minted
 //!   JTI and redirect to `<platform_base_url>/oauth/authorize?...&state=<jti>`.
 //!   For gitlab.com tenants, the WebUI passes the AH-owned shared OAuth
@@ -67,7 +67,7 @@ const GITLAB_CHANNEL_TYPE: &str = "gitlab";
 /// authenticates with the per-tenant client_id/secret).
 #[derive(Debug, Clone)]
 struct GitLabInstallState {
-    tenant_id: String,
+    org_id: String,
     platform_base_url: String,
     client_id: String,
     client_secret: String,
@@ -114,7 +114,7 @@ impl GitLabInstallStateStore {
 #[derive(Debug, Clone, Deserialize)]
 pub struct InstallRequest {
     /// Tenant the install is being created under.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Per-tenant GitLab base URL.  `https://gitlab.com` for the
     /// AH-owned tenant; `https://gitlab.<company>.com` (or any
     /// self-hosted URL) for tenant-owned installs.
@@ -151,8 +151,8 @@ pub async fn install_redirect(
     State(state): State<AppState>,
     Json(query): Json<InstallRequest>,
 ) -> Result<Redirect, ServerError> {
-    if query.tenant_id.trim().is_empty() {
-        return Err(ServerError::BadRequest("tenant_id is required".to_string()));
+    if query.org_id.trim().is_empty() {
+        return Err(ServerError::BadRequest("org_id is required".to_string()));
     }
     if query.platform_base_url.trim().is_empty() {
         return Err(ServerError::BadRequest(
@@ -177,8 +177,8 @@ pub async fn install_redirect(
     )?;
 
     let tenant_ctx = TenantContext::new(
-        TenantId::new(&query.tenant_id)
-            .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id: {e}")))?,
+        TenantId::new(&query.org_id)
+            .map_err(|e| ServerError::BadRequest(format!("invalid org_id: {e}")))?,
     );
 
     // Mint a fresh JTI used as the `state` parameter.  We mark it as
@@ -197,7 +197,7 @@ pub async fn install_redirect(
     state.gitlab_install_states.insert(
         jti.clone(),
         GitLabInstallState {
-            tenant_id: query.tenant_id.clone(),
+            org_id: query.org_id.clone(),
             platform_base_url: base.clone(),
             client_id: query.client_id.clone(),
             client_secret: query.client_secret.clone(),
@@ -358,8 +358,8 @@ pub async fn install_callback(
 
     // Create a tombstone `channels` row + the `chat_org_installs` row.
     let tenant_ctx = TenantContext::new(
-        TenantId::new(&install_state.tenant_id)
-            .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id in state: {e}")))?,
+        TenantId::new(&install_state.org_id)
+            .map_err(|e| ServerError::BadRequest(format!("invalid org_id in state: {e}")))?,
     );
 
     // Envelope-encrypt the OAuth tokens + client secret under the
@@ -411,7 +411,7 @@ pub async fn install_callback(
             platform_org_id: user.username.clone(),
             platform_base_url: Some(install_state.platform_base_url.clone()),
             access_token_enc,
-            tenant_id: install_state.tenant_id.clone(),
+            org_id: install_state.org_id.clone(),
             installed_by_ah_user_id: user.username.clone(),
             install_metadata: Some(install_metadata),
             enterprise_id: None,
@@ -581,8 +581,8 @@ pub async fn install_gat(
     // under the tenant DEK (same mechanism as the OAuth tokens).
     let mut metadata = install.metadata_json();
     let tenant_ctx = TenantContext::new(
-        TenantId::new(&install.tenant_id)
-            .map_err(|e| ServerError::Internal(format!("invalid tenant_id on install: {e}")))?,
+        TenantId::new(&install.org_id)
+            .map_err(|e| ServerError::Internal(format!("invalid org_id on install: {e}")))?,
     );
     {
         let map = metadata.as_object_mut().ok_or_else(|| {
@@ -833,13 +833,13 @@ pub async fn user_oauth_callback(
     // + the OAuth credentials needed for the `code` exchange.
     let installs = state
         .chat_org_installs
-        .list_active_for_tenant(GITLAB_CHANNEL_TYPE, &claims.tenant_id)
+        .list_active_for_tenant(GITLAB_CHANNEL_TYPE, &claims.org_id)
         .await
         .map_err(|e| ServerError::Internal(format!("list_active_for_tenant: {e}")))?;
     let install = installs.into_iter().next().ok_or_else(|| {
         ServerError::BadRequest(format!(
             "no active GitLab install for tenant '{}'",
-            claims.tenant_id
+            claims.org_id
         ))
     })?;
     let base_url = install
@@ -848,8 +848,8 @@ pub async fn user_oauth_callback(
         .unwrap_or_else(|| ah_bot_manager::adapters::gitlab::DEFAULT_GITLAB_BASE_URL.to_string());
     // Decrypt the envelope-encrypted OAuth secrets before reading them.
     let install_tenant = TenantContext::new(
-        TenantId::new(&install.tenant_id)
-            .map_err(|e| ServerError::Internal(format!("invalid tenant_id on install: {e}")))?,
+        TenantId::new(&install.org_id)
+            .map_err(|e| ServerError::Internal(format!("invalid org_id on install: {e}")))?,
     );
     let metadata = crate::oauth_token_crypto::decrypt_metadata_tokens(
         &state,
@@ -935,7 +935,7 @@ pub async fn user_oauth_callback(
             GITLAB_CHANNEL_TYPE,
             &user.id.to_string(),
             &user.username,
-            &claims.tenant_id,
+            &claims.org_id,
             &claims.ah_user_id,
         )
         .await
@@ -1251,8 +1251,8 @@ pub async fn webhook_rescue(
     // calling create_group_webhook so the new GitLab hook gets the
     // fresh secret in the same call.
     let install_tenant = TenantContext::new(
-        TenantId::new(&install.tenant_id)
-            .map_err(|e| ServerError::Internal(format!("invalid tenant_id on install: {e}")))?,
+        TenantId::new(&install.org_id)
+            .map_err(|e| ServerError::Internal(format!("invalid org_id on install: {e}")))?,
     );
     let decrypted_metadata =
         crate::oauth_token_crypto::decrypt_metadata_tokens(&state, &install_tenant, &metadata)

@@ -235,7 +235,7 @@ async fn exercise_remote_rest(server: &RunningServer, log: &mut TestLog) -> Resu
 
     let sessions = client
         .list_sessions(Some(&FilterQuery {
-            tenant_id: request.tenant_id.clone(),
+            org_id: request.org_id.clone(),
             project_id: request.project_id.clone(),
             ..FilterQuery::default()
         }))
@@ -259,7 +259,7 @@ async fn exercise_remote_rest(server: &RunningServer, log: &mut TestLog) -> Resu
         "filtered session listing returned the wrong session"
     );
     ensure!(
-        session.tenant_id == request.tenant_id,
+        session.org_id == request.org_id,
         "filtered session tenant did not round-trip"
     );
     ensure!(
@@ -304,7 +304,7 @@ async fn exercise_remote_rest(server: &RunningServer, log: &mut TestLog) -> Resu
 
 fn sample_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: Some(TEST_TENANT_ID.into()),
+        org_id: Some(TEST_TENANT_ID.into()),
         project_id: Some("remote-smoke-project".into()),
         prompt: "Exercise the remote TUI REST contract".into(),
         repo: RepoConfig {

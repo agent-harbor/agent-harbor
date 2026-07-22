@@ -162,10 +162,10 @@ impl<'a> TaskStore<'a> {
     /// root before creating product-owned task/session rows. Hosted auth remains
     /// authoritative; this row supplies the legacy schema's UUID foreign key.
     async fn ensure_tenant_row(&self) -> crate::Result<()> {
-        let id = self.tenant.tenant_id().as_str();
+        let id = self.tenant.org_id().as_str();
         let id_expression = tenant_id_bind_expression(self.pool).await?;
         let template = format!(
-            "INSERT INTO tenants (id, name, slug, status) \
+            "INSERT INTO orgs (id, name, slug, status) \
              VALUES ({id_expression}, ?, ?, 'active') ON CONFLICT(id) DO NOTHING"
         );
         let sql = portable(self.pool, &template).await?;
@@ -185,7 +185,7 @@ impl<'a> TaskStore<'a> {
         let tenant_id_expression = tenant_id_bind_expression(self.pool).await?;
         let template = format!(
             r#"
-            INSERT INTO tasks (id, tenant_id, prompt, workspace_path, status, created_at, updated_at, created_by_user_id)
+            INSERT INTO tasks (id, org_id, prompt, workspace_path, status, created_at, updated_at, created_by_user_id)
             VALUES (?, {tenant_id_expression}, ?, ?, 'pending', ?, ?, ?)
             "#
         );
@@ -193,7 +193,7 @@ impl<'a> TaskStore<'a> {
         let sql = portable(self.pool, &template).await?;
         sqlx::query(&sql)
             .bind(&id.0)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .bind(&params.prompt)
             .bind(&params.workspace_path)
             .bind(&now)
@@ -216,13 +216,13 @@ impl<'a> TaskStore<'a> {
             self.pool,
             r#"
             SELECT id, prompt, workspace_path, status, created_at, updated_at, created_by_user_id
-            FROM tasks WHERE id = ? AND CAST(tenant_id AS TEXT) = ?
+            FROM tasks WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         )
         .await?;
         let row = sqlx::query(&sql)
             .bind(&id.0)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .fetch_optional(self.pool)
             .await?;
 
@@ -250,13 +250,13 @@ impl<'a> TaskStore<'a> {
         let status = params.status.as_ref().unwrap_or(&current.status);
         let workspace_path = params.workspace_path.as_ref().or(current.workspace_path.as_ref());
 
-        // Include tenant_id in WHERE clause to prevent cross-tenant modification
+        // Include org_id in WHERE clause to prevent cross-tenant modification
         let sql = portable(
             self.pool,
             r#"
             UPDATE tasks
             SET status = ?, workspace_path = ?, updated_at = ?
-            WHERE id = ? AND CAST(tenant_id AS TEXT) = ?
+            WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         )
         .await?;
@@ -265,7 +265,7 @@ impl<'a> TaskStore<'a> {
             .bind(workspace_path)
             .bind(&now)
             .bind(&id.0)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(self.pool)
             .await?;
 
@@ -280,7 +280,7 @@ impl<'a> TaskStore<'a> {
     pub async fn list(&self, filter: &TaskFilter) -> crate::Result<Vec<TaskRecord>> {
         let mut sql = String::from(
             "SELECT id, prompt, workspace_path, status, created_at, updated_at, created_by_user_id \
-             FROM tasks WHERE CAST(tenant_id AS TEXT) = ?",
+             FROM tasks WHERE CAST(org_id AS TEXT) = ?",
         );
 
         if filter.status.is_some() {
@@ -312,8 +312,8 @@ impl<'a> TaskStore<'a> {
         let sql = portable(self.pool, &sql).await?;
         let mut query = sqlx::query(&sql);
 
-        // Bind tenant_id first (corresponds to WHERE tenant_id = ?)
-        query = query.bind(self.tenant.tenant_id().as_str());
+        // Bind org_id first (corresponds to WHERE org_id = ?)
+        query = query.bind(self.tenant.org_id().as_str());
 
         if let Some(ref status) = filter.status {
             query = query.bind(status);
@@ -338,12 +338,12 @@ impl<'a> TaskStore<'a> {
     pub async fn delete(&self, id: &TaskId) -> crate::Result<()> {
         let sql = portable(
             self.pool,
-            "DELETE FROM tasks WHERE id = ? AND CAST(tenant_id AS TEXT) = ?",
+            "DELETE FROM tasks WHERE id = ? AND CAST(org_id AS TEXT) = ?",
         )
         .await?;
         sqlx::query(&sql)
             .bind(&id.0)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(self.pool)
             .await?;
         Ok(())
@@ -370,13 +370,13 @@ impl<'a> TaskStore<'a> {
             r#"
             SELECT task_id, COUNT(*) AS session_count
             FROM sessions
-            WHERE CAST(tenant_id AS TEXT) = ? AND task_id IS NOT NULL
+            WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL
             GROUP BY task_id
             "#,
         )
         .await?;
         let rows = sqlx::query(&sql)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .fetch_all(self.pool)
             .await?;
 
@@ -400,13 +400,13 @@ impl<'a> TaskStore<'a> {
             r#"
             SELECT task_id, id
             FROM sessions
-            WHERE CAST(tenant_id AS TEXT) = ? AND task_id IS NOT NULL
+            WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL
             ORDER BY task_id ASC, id ASC
             "#,
         )
         .await?;
         let rows = sqlx::query(&sql)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .fetch_all(self.pool)
             .await?;
 
@@ -594,11 +594,11 @@ impl<'a> RepoStore<'a> {
     pub async fn insert(&self, record: &RepoRecord) -> crate::Result<i64> {
         let row = sqlx::query(
             r#"
-            INSERT INTO repos (tenant_id, vcs, root_path, remote_url, default_branch, created_at)
+            INSERT INTO repos (org_id, vcs, root_path, remote_url, default_branch, created_at)
             VALUES (?, ?, ?, ?, ?, ?) RETURNING id
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&record.vcs)
         .bind(&record.root_path)
         .bind(&record.remote_url)
@@ -617,11 +617,11 @@ impl<'a> RepoStore<'a> {
         let row = sqlx::query(
             r#"
             SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE root_path = ? AND tenant_id = ?
+            FROM repos WHERE root_path = ? AND org_id = ?
             "#,
         )
         .bind(root_path)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -643,10 +643,10 @@ impl<'a> RepoStore<'a> {
         let rows = sqlx::query(
             r#"
             SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE tenant_id = ? ORDER BY created_at DESC
+            FROM repos WHERE org_id = ? ORDER BY created_at DESC
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(self.pool)
         .await?;
 
@@ -671,11 +671,11 @@ impl<'a> RepoStore<'a> {
         let row = sqlx::query(
             r#"
             SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE id = ? AND tenant_id = ?
+            FROM repos WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -713,11 +713,11 @@ impl<'a> AgentStore<'a> {
     pub async fn insert(&self, record: &AgentRecord) -> crate::Result<i64> {
         let row = sqlx::query(
             r#"
-            INSERT INTO agents (tenant_id, name, version, metadata)
+            INSERT INTO agents (org_id, name, version, metadata)
             VALUES (?, ?, ?, ?) RETURNING id
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&record.name)
         .bind(&record.version)
         .bind(&record.metadata)
@@ -738,12 +738,12 @@ impl<'a> AgentStore<'a> {
         let row = sqlx::query(
             r#"
             SELECT id, name, version, metadata
-            FROM agents WHERE name = ? AND version = ? AND tenant_id = ?
+            FROM agents WHERE name = ? AND version = ? AND org_id = ?
             "#,
         )
         .bind(name)
         .bind(version)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -779,11 +779,11 @@ impl<'a> RuntimeStore<'a> {
     pub async fn insert(&self, record: &RuntimeRecord) -> crate::Result<i64> {
         let row = sqlx::query(
             r#"
-            INSERT INTO runtimes (tenant_id, type, devcontainer_path, metadata)
+            INSERT INTO runtimes (org_id, type, devcontainer_path, metadata)
             VALUES (?, ?, ?, ?) RETURNING id
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&record.type_)
         .bind(&record.devcontainer_path)
         .bind(&record.metadata)
@@ -800,10 +800,10 @@ impl<'a> RuntimeStore<'a> {
         // Try to find existing local runtime for this tenant
         let row = sqlx::query(
             r#"
-            SELECT id FROM runtimes WHERE type = 'local' AND tenant_id = ?
+            SELECT id FROM runtimes WHERE type = 'local' AND org_id = ?
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -814,11 +814,11 @@ impl<'a> RuntimeStore<'a> {
         // Insert new local runtime for this tenant
         let row = sqlx::query(
             r#"
-            INSERT INTO runtimes (tenant_id, type, devcontainer_path, metadata)
+            INSERT INTO runtimes (org_id, type, devcontainer_path, metadata)
             VALUES (?, 'local', NULL, NULL) RETURNING id
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_one(self.pool)
         .await?;
         let id: i64 = row.try_get(0)?;
@@ -857,15 +857,15 @@ impl SessionStore {
         let sql = portable(
             pool,
             r#"
-            SELECT CAST(tenant_id AS TEXT) FROM sessions WHERE id = ?
+            SELECT CAST(org_id AS TEXT) FROM sessions WHERE id = ?
             "#,
         )
         .await?;
-        let tenant_id = sqlx::query_scalar::<_, String>(&sql)
+        let org_id = sqlx::query_scalar::<_, String>(&sql)
             .bind(session_id)
             .fetch_optional(pool)
             .await?;
-        Ok(tenant_id)
+        Ok(org_id)
     }
 
     /// Insert a new session record.
@@ -880,7 +880,7 @@ impl SessionStore {
         let template = format!(
             r#"
             INSERT INTO sessions (
-                id, tenant_id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+                id, org_id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                 mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                 log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                 parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
@@ -890,7 +890,7 @@ impl SessionStore {
             )
             VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
-                tenant_id = excluded.tenant_id,
+                org_id = excluded.org_id,
                 task_id = excluded.task_id,
                 role = excluded.role,
                 project_id = excluded.project_id,
@@ -922,13 +922,13 @@ impl SessionStore {
                 starting_point_selection_kind = excluded.starting_point_selection_kind,
                 starting_point_artifact_identity = excluded.starting_point_artifact_identity,
                 starting_point_fallback_reason = excluded.starting_point_fallback_reason
-            WHERE sessions.tenant_id = excluded.tenant_id
+            WHERE sessions.org_id = excluded.org_id
             "#
         );
         let sql = portable(&self.pool, &template).await?;
         let result = sqlx::query(&sql)
             .bind(&record.id)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .bind(&record.task_id)
             .bind(&record.role)
             .bind(&record.project_id)
@@ -984,13 +984,13 @@ impl SessionStore {
                    forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
-            FROM sessions WHERE id = ? AND CAST(tenant_id AS TEXT) = ?
+            FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         )
         .await?;
         let row = sqlx::query(&sql)
             .bind(session_id)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .fetch_optional(&self.pool)
             .await?;
 
@@ -1014,14 +1014,14 @@ impl SessionStore {
                    forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
-            FROM sessions WHERE task_id = ? AND CAST(tenant_id AS TEXT) = ?
+            FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
             ORDER BY started_at ASC
             "#,
         )
         .await?;
         let rows = sqlx::query(&sql)
             .bind(&task_id.0)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .fetch_all(&self.pool)
             .await?;
 
@@ -1081,7 +1081,7 @@ impl SessionStore {
             r#"
             UPDATE sessions
             SET status = ?, ended_at = ?
-            WHERE id = ? AND CAST(tenant_id AS TEXT) = ?
+            WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         )
         .await?;
@@ -1089,7 +1089,7 @@ impl SessionStore {
             .bind(status)
             .bind(ended_at)
             .bind(session_id)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -1108,14 +1108,14 @@ impl SessionStore {
             UPDATE sessions
             SET status = 'stopped',
                 ended_at = COALESCE(ended_at, ?)
-            WHERE CAST(tenant_id AS TEXT) = ?
+            WHERE CAST(org_id AS TEXT) = ?
               AND status = 'running'
             "#,
         )
         .await?;
         let result = sqlx::query(&sql)
             .bind(ended_at)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
@@ -1135,7 +1135,7 @@ impl SessionStore {
             UPDATE sessions
             SET status = 'failed',
                 ended_at = COALESCE(ended_at, ?)
-            WHERE CAST(tenant_id AS TEXT) = ?
+            WHERE CAST(org_id AS TEXT) = ?
               AND id LIKE 'vm-session-%'
               AND status IN ('provisioning', 'running')
             "#,
@@ -1143,7 +1143,7 @@ impl SessionStore {
         .await?;
         let result = sqlx::query(&sql)
             .bind(ended_at)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
@@ -1167,7 +1167,7 @@ impl SessionStore {
                 starting_point_selection_kind = ?,
                 starting_point_artifact_identity = ?,
                 starting_point_fallback_reason = ?
-            WHERE id = ? AND CAST(tenant_id AS TEXT) = ?
+            WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         )
         .await?;
@@ -1204,7 +1204,7 @@ impl SessionStore {
             .bind(&record.starting_point_artifact_identity)
             .bind(&record.starting_point_fallback_reason)
             .bind(&record.id)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -1216,12 +1216,12 @@ impl SessionStore {
     pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
         let sql = portable(
             &self.pool,
-            "DELETE FROM sessions WHERE id = ? AND CAST(tenant_id AS TEXT) = ?",
+            "DELETE FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?",
         )
         .await?;
         sqlx::query(&sql)
             .bind(session_id)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -1242,13 +1242,13 @@ impl SessionStore {
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions
-            WHERE CAST(tenant_id AS TEXT) = ?
+            WHERE CAST(org_id AS TEXT) = ?
             ORDER BY started_at DESC
             "#,
         )
         .await?;
         let rows = sqlx::query(&sql)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .fetch_all(&self.pool)
             .await?;
 
@@ -1262,7 +1262,7 @@ impl SessionStore {
     /// List sessions with the given status ordered by start time (newest first).
     ///
     /// Only returns sessions that belong to the current tenant. This uses the
-    /// `sessions(tenant_id, status)` index and is intended for dashboard and
+    /// `sessions(org_id, status)` index and is intended for dashboard and
     /// monitoring paths that commonly ask for only active sessions.
     pub async fn list_by_status(&self, status: &str) -> crate::Result<Vec<SessionRecord>> {
         let sql = portable(
@@ -1276,13 +1276,13 @@ impl SessionStore {
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions
-            WHERE CAST(tenant_id AS TEXT) = ? AND status = ?
+            WHERE CAST(org_id AS TEXT) = ? AND status = ?
             ORDER BY started_at DESC
             "#,
         )
         .await?;
         let rows = sqlx::query(&sql)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .bind(status)
             .fetch_all(&self.pool)
             .await?;
@@ -1302,14 +1302,14 @@ impl SessionStore {
             r#"
             SELECT COUNT(*)
             FROM sessions
-            WHERE CAST(tenant_id AS TEXT) = ?
+            WHERE CAST(org_id AS TEXT) = ?
               AND base_snapshot_id = ?
               AND status IN ('queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming', 'stopping')
             "#,
         )
         .await?;
         let count: i64 = sqlx::query_scalar(&sql)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .bind(starting_point_id)
             .fetch_one(&self.pool)
             .await?;
@@ -1327,14 +1327,14 @@ impl SessionStore {
             r#"
             SELECT COUNT(*)
             FROM sessions
-            WHERE CAST(tenant_id AS TEXT) = ?
+            WHERE CAST(org_id AS TEXT) = ?
               AND starting_point_artifact_identity = ?
               AND status IN ('queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming', 'stopping')
             "#,
         )
         .await?;
         let count: i64 = sqlx::query_scalar(&sql)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .bind(artifact_identity)
             .fetch_one(&self.pool)
             .await?;
@@ -1375,19 +1375,19 @@ pub struct RecordingsIndexRecord {
 pub async fn test_insert_minimal_session_row(
     pool: &AnyPool,
     session_id: &str,
-    tenant_id: &str,
+    org_id: &str,
 ) -> crate::Result<()> {
     sqlx::query(
         r#"
         INSERT INTO sessions
-            (id, tenant_id, status, started_at)
+            (id, org_id, status, started_at)
         VALUES
             (?, ?, 'running', strftime('%Y-%m-%dT%H:%M:%fZ','now'))
         ON CONFLICT(id) DO NOTHING
         "#,
     )
     .bind(session_id)
-    .bind(tenant_id)
+    .bind(org_id)
     .execute(pool)
     .await?;
     Ok(())
@@ -1539,13 +1539,13 @@ impl<'a> TaskLaunchParamsStore<'a> {
         let tenant_id_expression = tenant_id_bind_expression(self.pool).await?;
         let template = format!(
             r#"
-            INSERT INTO task_launch_params (tenant_id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace)
+            INSERT INTO task_launch_params (org_id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace)
             VALUES ({tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
             "#
         );
         let sql = portable(self.pool, &template).await?;
         let row = sqlx::query(&sql)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .bind(&record.session_id)
             .bind(&record.prompt)
             .bind(&record.repo_url)
@@ -1575,13 +1575,13 @@ impl<'a> TaskLaunchParamsStore<'a> {
             self.pool,
             r#"
             SELECT id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace
-            FROM task_launch_params WHERE session_id = ? AND CAST(tenant_id AS TEXT) = ?
+            FROM task_launch_params WHERE session_id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         )
         .await?;
         let row = sqlx::query(&sql)
             .bind(session_id)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .fetch_optional(self.pool)
             .await?;
 
@@ -1614,11 +1614,11 @@ impl<'a> TaskLaunchParamsStore<'a> {
                 r#"
                 SELECT id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace
                 FROM task_launch_params
-                WHERE CAST(tenant_id AS TEXT) = ? AND session_id IN ({placeholders})
+                WHERE CAST(org_id AS TEXT) = ? AND session_id IN ({placeholders})
                 "#
             );
             let sql = portable(self.pool, &sql).await?;
-            let mut query = sqlx::query(&sql).bind(self.tenant.tenant_id().as_str());
+            let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
             for session_id in chunk {
                 query = query.bind(session_id);
             }
@@ -1672,11 +1672,11 @@ impl<'a> FsSnapshotStore<'a> {
     pub async fn insert(&self, record: &FsSnapshotRecord) -> crate::Result<i64> {
         let row = sqlx::query(
             r#"
-            INSERT INTO fs_snapshots (tenant_id, session_id, ts, provider, ref, path, parent_id, metadata)
+            INSERT INTO fs_snapshots (org_id, session_id, ts, provider, ref, path, parent_id, metadata)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&record.session_id)
         .bind(&record.ts)
         .bind(&record.provider)
@@ -1698,12 +1698,12 @@ impl<'a> FsSnapshotStore<'a> {
             r#"
             SELECT id, session_id, ts, provider, ref, path, parent_id, metadata
             FROM fs_snapshots
-            WHERE session_id = ? AND tenant_id = ?
+            WHERE session_id = ? AND org_id = ?
             ORDER BY ts ASC
             "#,
         )
         .bind(session_id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(self.pool)
         .await?;
 
@@ -1744,11 +1744,11 @@ impl<'a> KvStore<'a> {
     pub async fn set(&self, scope: &str, key: &str, value: Option<&str>) -> crate::Result<()> {
         sqlx::query(
             r#"
-            INSERT OR REPLACE INTO kv (tenant_id, scope, k, v)
+            INSERT OR REPLACE INTO kv (org_id, scope, k, v)
             VALUES (?, ?, ?, ?)
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(scope)
         .bind(key)
         .bind(value)
@@ -1763,12 +1763,12 @@ impl<'a> KvStore<'a> {
     pub async fn get(&self, scope: &str, key: &str) -> crate::Result<Option<String>> {
         let row = sqlx::query(
             r#"
-            SELECT v FROM kv WHERE scope = ? AND k = ? AND tenant_id = ?
+            SELECT v FROM kv WHERE scope = ? AND k = ? AND org_id = ?
             "#,
         )
         .bind(scope)
         .bind(key)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -1799,11 +1799,11 @@ impl<'a> DraftStore<'a> {
     pub async fn insert(&self, record: &DraftRecord) -> crate::Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO drafts (tenant_id, id, description, repository, branch, models, created_at, updated_at, repository_id)
+            INSERT INTO drafts (org_id, id, description, repository, branch, models, created_at, updated_at, repository_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&record.id)
         .bind(&record.description)
         .bind(&record.repository)
@@ -1824,11 +1824,11 @@ impl<'a> DraftStore<'a> {
         let row = sqlx::query(
             r#"
             SELECT id, description, repository, branch, models, created_at, updated_at, repository_id
-            FROM drafts WHERE id = ? AND tenant_id = ?
+            FROM drafts WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -1852,10 +1852,10 @@ impl<'a> DraftStore<'a> {
         let rows = sqlx::query(
             r#"
             SELECT id, description, repository, branch, models, created_at, updated_at, repository_id
-            FROM drafts WHERE tenant_id = ? ORDER BY updated_at DESC
+            FROM drafts WHERE org_id = ? ORDER BY updated_at DESC
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(self.pool)
         .await?;
 
@@ -1882,7 +1882,7 @@ impl<'a> DraftStore<'a> {
         sqlx::query(
             r#"
             UPDATE drafts SET description = ?, repository = ?, branch = ?, models = ?, updated_at = ?, repository_id = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(&record.description)
@@ -1892,7 +1892,7 @@ impl<'a> DraftStore<'a> {
         .bind(&record.updated_at)
         .bind(&record.repository_id)
         .bind(&record.id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(self.pool)
         .await?;
         Ok(())
@@ -1902,9 +1902,9 @@ impl<'a> DraftStore<'a> {
     ///
     /// Only deletes the draft if it belongs to the current tenant.
     pub async fn delete(&self, id: &str) -> crate::Result<()> {
-        sqlx::query("DELETE FROM drafts WHERE id = ? AND tenant_id = ?")
+        sqlx::query("DELETE FROM drafts WHERE id = ? AND org_id = ?")
             .bind(id)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(self.pool)
             .await?;
         Ok(())
@@ -2167,7 +2167,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let row = sqlx::query(
             r#"
             INSERT INTO feedback_requests (
-                tenant_id, task_id, feedback_type, question, options,
+                org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at
             )
@@ -2178,7 +2178,7 @@ impl<'a> FeedbackRequestStore<'a> {
                       responder_user_id
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&params.task_id)
         .bind(params.feedback_type.to_string())
         .bind(&params.question)
@@ -2207,11 +2207,11 @@ impl<'a> FeedbackRequestStore<'a> {
                    attachments, context, session_id, content_dir, timeout,
                    status, response, response_comment, created_at, updated_at, expires_at,
                    responder_user_id
-            FROM feedback_requests WHERE id = ? AND tenant_id = ?
+            FROM feedback_requests WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(id.0)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -2255,7 +2255,7 @@ impl<'a> FeedbackRequestStore<'a> {
             r#"
             UPDATE feedback_requests
             SET status = ?, response = ?, response_comment = ?, updated_at = ?, responder_user_id = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(status.to_string())
@@ -2264,7 +2264,7 @@ impl<'a> FeedbackRequestStore<'a> {
         .bind(&now)
         .bind(&responder_user_id)
         .bind(id.0)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(self.pool)
         .await?;
 
@@ -2284,12 +2284,12 @@ impl<'a> FeedbackRequestStore<'a> {
                    status, response, response_comment, created_at, updated_at, expires_at,
                    responder_user_id
             FROM feedback_requests
-            WHERE task_id = ? AND tenant_id = ?
+            WHERE task_id = ? AND org_id = ?
             ORDER BY created_at DESC
             "#,
         )
         .bind(task_id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(self.pool)
         .await?;
 
@@ -2308,13 +2308,13 @@ impl<'a> FeedbackRequestStore<'a> {
         filter: &FeedbackRequestFilter,
     ) -> crate::Result<Vec<FeedbackRequestRecord>> {
         // Build the query dynamically based on filter options
-        // Always include tenant_id filter for security
+        // Always include org_id filter for security
         let mut sql = String::from(
             "SELECT id, task_id, feedback_type, question, options, \
              attachments, context, session_id, content_dir, timeout, \
              status, response, response_comment, created_at, updated_at, expires_at, \
              responder_user_id \
-             FROM feedback_requests WHERE tenant_id = ?",
+             FROM feedback_requests WHERE org_id = ?",
         );
 
         if filter.task_id.is_some() {
@@ -2353,8 +2353,8 @@ impl<'a> FeedbackRequestStore<'a> {
 
         let mut query = sqlx::query(&sql);
 
-        // Bind tenant_id first
-        query = query.bind(self.tenant.tenant_id().as_str());
+        // Bind org_id first
+        query = query.bind(self.tenant.org_id().as_str());
 
         if let Some(ref task_id) = filter.task_id {
             query = query.bind(task_id);
@@ -2395,12 +2395,12 @@ impl<'a> FeedbackRequestStore<'a> {
                    status, response, response_comment, created_at, updated_at, expires_at,
                    responder_user_id
             FROM feedback_requests
-            WHERE task_id = ? AND status = 'pending' AND tenant_id = ?
+            WHERE task_id = ? AND status = 'pending' AND org_id = ?
             ORDER BY created_at ASC
             "#,
         )
         .bind(task_id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(self.pool)
         .await?;
 
@@ -2415,9 +2415,9 @@ impl<'a> FeedbackRequestStore<'a> {
     ///
     /// Only deletes the feedback request if it belongs to the current tenant.
     pub async fn delete(&self, id: FeedbackRequestId) -> crate::Result<()> {
-        sqlx::query("DELETE FROM feedback_requests WHERE id = ? AND tenant_id = ?")
+        sqlx::query("DELETE FROM feedback_requests WHERE id = ? AND org_id = ?")
             .bind(id.0)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(self.pool)
             .await?;
         Ok(())
@@ -2484,12 +2484,12 @@ impl<'a> FeedbackRequestStore<'a> {
             r#"
             UPDATE feedback_requests
             SET status = 'expired', updated_at = ?
-            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ? AND tenant_id = ?
+            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ? AND org_id = ?
             "#,
         )
         .bind(&now)
         .bind(&now)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(self.pool)
         .await?;
 
@@ -2707,7 +2707,7 @@ impl<'a> LoginRequestStore<'a> {
         let row = sqlx::query(
             r#"
             INSERT INTO login_requests (
-                tenant_id, provider, status, task_id, session_id,
+                org_id, provider, status, task_id, session_id,
                 owner, surface, profile_path, created_at, completed_at, expires_at
             )
             VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, NULL, ?)
@@ -2715,7 +2715,7 @@ impl<'a> LoginRequestStore<'a> {
                       owner, surface, profile_path, created_at, completed_at, expires_at
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&params.provider)
         .bind(&params.task_id)
         .bind(&params.session_id)
@@ -2736,11 +2736,11 @@ impl<'a> LoginRequestStore<'a> {
             r#"
             SELECT id, provider, status, task_id, session_id,
                    owner, surface, profile_path, created_at, completed_at, expires_at
-            FROM login_requests WHERE id = ? AND tenant_id = ?
+            FROM login_requests WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(id.0)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -2755,11 +2755,11 @@ impl<'a> LoginRequestStore<'a> {
         &self,
         filter: &LoginRequestFilter,
     ) -> crate::Result<Vec<LoginRequestRecord>> {
-        // Always include the tenant_id filter for security.
+        // Always include the org_id filter for security.
         let mut sql = String::from(
             "SELECT id, provider, status, task_id, session_id, \
              owner, surface, profile_path, created_at, completed_at, expires_at \
-             FROM login_requests WHERE tenant_id = ?",
+             FROM login_requests WHERE org_id = ?",
         );
 
         if filter.task_id.is_some() {
@@ -2793,7 +2793,7 @@ impl<'a> LoginRequestStore<'a> {
         }
 
         let mut query = sqlx::query(&sql);
-        query = query.bind(self.tenant.tenant_id().as_str());
+        query = query.bind(self.tenant.org_id().as_str());
         if let Some(ref task_id) = filter.task_id {
             query = query.bind(task_id);
         }
@@ -2855,13 +2855,13 @@ impl<'a> LoginRequestStore<'a> {
             r#"
             UPDATE login_requests
             SET status = ?, completed_at = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(next.to_string())
         .bind(&now)
         .bind(id.0)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(self.pool)
         .await?;
 
@@ -2891,12 +2891,12 @@ impl<'a> LoginRequestStore<'a> {
             r#"
             UPDATE login_requests
             SET status = 'expired', completed_at = ?
-            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ? AND tenant_id = ?
+            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ? AND org_id = ?
             "#,
         )
         .bind(&now)
         .bind(&now)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(self.pool)
         .await?;
 
@@ -3220,14 +3220,14 @@ impl<'a> AuditEventStore<'a> {
         let row = sqlx::query(
             r#"
             INSERT INTO audit_events (
-                tenant_id, session_id, timestamp, event_type, path, operation, pid,
+                org_id, session_id, timestamp, event_type, path, operation, pid,
                 allowed, reason, details
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&params.session_id)
         .bind(params.timestamp)
         .bind(params.event_type.to_string())
@@ -3257,13 +3257,13 @@ impl<'a> AuditEventStore<'a> {
             sqlx::query(
                 r#"
                 INSERT INTO audit_events (
-                    tenant_id, session_id, timestamp, event_type, path, operation, pid,
+                    org_id, session_id, timestamp, event_type, path, operation, pid,
                     allowed, reason, details
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .bind(&params.session_id)
             .bind(params.timestamp)
             .bind(params.event_type.to_string())
@@ -3289,11 +3289,11 @@ impl<'a> AuditEventStore<'a> {
             r#"
             SELECT id, session_id, timestamp, event_type, path, operation, pid,
                    allowed, reason, details, created_at
-            FROM audit_events WHERE id = ? AND tenant_id = ?
+            FROM audit_events WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(id.0)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -3312,12 +3312,12 @@ impl<'a> AuditEventStore<'a> {
             SELECT id, session_id, timestamp, event_type, path, operation, pid,
                    allowed, reason, details, created_at
             FROM audit_events
-            WHERE session_id = ? AND tenant_id = ?
+            WHERE session_id = ? AND org_id = ?
             ORDER BY timestamp DESC
             "#,
         )
         .bind(session_id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(self.pool)
         .await?;
 
@@ -3335,7 +3335,7 @@ impl<'a> AuditEventStore<'a> {
         let mut sql = String::from(
             "SELECT id, session_id, timestamp, event_type, path, operation, pid, \
              allowed, reason, details, created_at \
-             FROM audit_events WHERE tenant_id = ?",
+             FROM audit_events WHERE org_id = ?",
         );
 
         if filter.session_id.is_some() {
@@ -3386,8 +3386,8 @@ impl<'a> AuditEventStore<'a> {
 
         let mut query = sqlx::query(&sql);
 
-        // Bind tenant_id first
-        query = query.bind(self.tenant.tenant_id().as_str());
+        // Bind org_id first
+        query = query.bind(self.tenant.org_id().as_str());
 
         if let Some(ref session_id) = filter.session_id {
             query = query.bind(session_id);
@@ -3436,11 +3436,11 @@ impl<'a> AuditEventStore<'a> {
                 SUM(CASE WHEN allowed = 1 THEN 1 ELSE 0 END) as allowed,
                 SUM(CASE WHEN allowed = 0 THEN 1 ELSE 0 END) as denied
             FROM audit_events
-            WHERE session_id = ? AND tenant_id = ?
+            WHERE session_id = ? AND org_id = ?
             "#,
         )
         .bind(session_id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_one(self.pool)
         .await?;
 
@@ -3453,14 +3453,14 @@ impl<'a> AuditEventStore<'a> {
             r#"
             SELECT path, COUNT(*) as cnt
             FROM audit_events
-            WHERE session_id = ? AND allowed = 0 AND tenant_id = ?
+            WHERE session_id = ? AND allowed = 0 AND org_id = ?
             GROUP BY path
             ORDER BY cnt DESC
             LIMIT 10
             "#,
         )
         .bind(session_id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(self.pool)
         .await?;
 
@@ -3485,10 +3485,10 @@ impl<'a> AuditEventStore<'a> {
                 SUM(CASE WHEN allowed = 1 THEN 1 ELSE 0 END) as allowed,
                 SUM(CASE WHEN allowed = 0 THEN 1 ELSE 0 END) as denied
             FROM audit_events
-            WHERE tenant_id = ?
+            WHERE org_id = ?
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_one(self.pool)
         .await?;
 
@@ -3501,13 +3501,13 @@ impl<'a> AuditEventStore<'a> {
             r#"
             SELECT path, COUNT(*) as cnt
             FROM audit_events
-            WHERE allowed = 0 AND tenant_id = ?
+            WHERE allowed = 0 AND org_id = ?
             GROUP BY path
             ORDER BY cnt DESC
             LIMIT 10
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(self.pool)
         .await?;
 
@@ -3522,9 +3522,9 @@ impl<'a> AuditEventStore<'a> {
     ///
     /// Only deletes audit events that belong to the current tenant.
     pub async fn delete_by_session(&self, session_id: &str) -> crate::Result<usize> {
-        let result = sqlx::query("DELETE FROM audit_events WHERE session_id = ? AND tenant_id = ?")
+        let result = sqlx::query("DELETE FROM audit_events WHERE session_id = ? AND org_id = ?")
             .bind(session_id)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(self.pool)
             .await?;
         Ok(result.rows_affected() as usize)
@@ -3535,9 +3535,9 @@ impl<'a> AuditEventStore<'a> {
     /// This is useful for implementing retention policies.
     /// Only deletes audit events that belong to the current tenant.
     pub async fn delete_older_than(&self, timestamp: i64) -> crate::Result<usize> {
-        let result = sqlx::query("DELETE FROM audit_events WHERE timestamp < ? AND tenant_id = ?")
+        let result = sqlx::query("DELETE FROM audit_events WHERE timestamp < ? AND org_id = ?")
             .bind(timestamp)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(self.pool)
             .await?;
         Ok(result.rows_affected() as usize)
@@ -3647,10 +3647,10 @@ mod tests {
             TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap());
         let store_a = TaskLaunchParamsStore::new(db.pool(), &tenant_a);
         let store_b = TaskLaunchParamsStore::new(db.pool(), &tenant_b);
-        test_insert_minimal_session_row(db.pool(), "session-a", tenant_a.tenant_id().as_str())
+        test_insert_minimal_session_row(db.pool(), "session-a", tenant_a.org_id().as_str())
             .await
             .expect("insert tenant a session");
-        test_insert_minimal_session_row(db.pool(), "session-b", tenant_b.tenant_id().as_str())
+        test_insert_minimal_session_row(db.pool(), "session-b", tenant_b.org_id().as_str())
             .await
             .expect("insert tenant b session");
 
@@ -3717,18 +3717,18 @@ mod tests {
                 .expect("create task");
         }
 
-        for (session_id, tenant_id, task_id) in [
-            ("session-a-2", tenant_a.tenant_id().as_str(), Some("task-a")),
-            ("session-a-1", tenant_a.tenant_id().as_str(), Some("task-a")),
+        for (session_id, org_id, task_id) in [
+            ("session-a-2", tenant_a.org_id().as_str(), Some("task-a")),
+            ("session-a-1", tenant_a.org_id().as_str(), Some("task-a")),
             (
                 "session-a-secondary",
-                tenant_a.tenant_id().as_str(),
+                tenant_a.org_id().as_str(),
                 Some("task-a-secondary"),
             ),
-            ("session-a-unlinked", tenant_a.tenant_id().as_str(), None),
-            ("session-b-1", tenant_b.tenant_id().as_str(), Some("task-b")),
+            ("session-a-unlinked", tenant_a.org_id().as_str(), None),
+            ("session-b-1", tenant_b.org_id().as_str(), Some("task-b")),
         ] {
-            test_insert_minimal_session_row(db.pool(), session_id, tenant_id)
+            test_insert_minimal_session_row(db.pool(), session_id, org_id)
                 .await
                 .expect("insert session row");
             if let Some(task_id) = task_id {
@@ -3773,12 +3773,12 @@ mod tests {
         let db = setup_test_db().await;
         let tenant_ctx = TenantContext::default();
         let session_store = SessionStore::new(db.pool(), &tenant_ctx);
-        let tenant_id = tenant_ctx.tenant_id().as_str();
+        let org_id = tenant_ctx.org_id().as_str();
 
-        test_insert_minimal_session_row(db.pool(), "stale-running-session", tenant_id)
+        test_insert_minimal_session_row(db.pool(), "stale-running-session", org_id)
             .await
             .expect("insert stale running session");
-        test_insert_minimal_session_row(db.pool(), "already-stopped-session", tenant_id)
+        test_insert_minimal_session_row(db.pool(), "already-stopped-session", org_id)
             .await
             .expect("insert already stopped session");
         session_store
@@ -3826,23 +3826,23 @@ mod tests {
         let store_a = SessionStore::new(db.pool(), &tenant_a);
         let store_b = SessionStore::new(db.pool(), &tenant_b);
 
-        for (session_id, tenant_id) in [
+        for (session_id, org_id) in [
             (
                 "vm-session-tenant-a-provisioning",
-                tenant_a.tenant_id().as_str(),
+                tenant_a.org_id().as_str(),
             ),
-            ("vm-session-tenant-a-running", tenant_a.tenant_id().as_str()),
+            ("vm-session-tenant-a-running", tenant_a.org_id().as_str()),
             (
                 "vm-session-tenant-a-completed",
-                tenant_a.tenant_id().as_str(),
+                tenant_a.org_id().as_str(),
             ),
             (
                 "host-session-tenant-a-running",
-                tenant_a.tenant_id().as_str(),
+                tenant_a.org_id().as_str(),
             ),
-            ("vm-session-tenant-b-running", tenant_b.tenant_id().as_str()),
+            ("vm-session-tenant-b-running", tenant_b.org_id().as_str()),
         ] {
-            test_insert_minimal_session_row(db.pool(), session_id, tenant_id)
+            test_insert_minimal_session_row(db.pool(), session_id, org_id)
                 .await
                 .expect("insert session row");
         }
@@ -3917,21 +3917,21 @@ mod tests {
         test_insert_minimal_session_row(
             db.pool(),
             "tenant-a-running",
-            tenant_a.tenant_id().as_str(),
+            tenant_a.org_id().as_str(),
         )
         .await
         .expect("insert tenant a running session");
         test_insert_minimal_session_row(
             db.pool(),
             "tenant-a-stopped",
-            tenant_a.tenant_id().as_str(),
+            tenant_a.org_id().as_str(),
         )
         .await
         .expect("insert tenant a stopped session");
         test_insert_minimal_session_row(
             db.pool(),
             "tenant-b-running",
-            tenant_b.tenant_id().as_str(),
+            tenant_b.org_id().as_str(),
         )
         .await
         .expect("insert tenant b running session");
@@ -3969,7 +3969,7 @@ mod tests {
         test_insert_minimal_session_row(
             db.pool(),
             "tenant-a-running-image",
-            tenant_a.tenant_id().as_str(),
+            tenant_a.org_id().as_str(),
         )
         .await
         .expect("insert tenant a running image session");
@@ -3986,7 +3986,7 @@ mod tests {
         test_insert_minimal_session_row(
             db.pool(),
             "tenant-a-paused-image",
-            tenant_a.tenant_id().as_str(),
+            tenant_a.org_id().as_str(),
         )
         .await
         .expect("insert tenant a paused image session");
@@ -4003,7 +4003,7 @@ mod tests {
         test_insert_minimal_session_row(
             db.pool(),
             "tenant-a-completed-image",
-            tenant_a.tenant_id().as_str(),
+            tenant_a.org_id().as_str(),
         )
         .await
         .expect("insert completed image session");
@@ -4020,7 +4020,7 @@ mod tests {
         test_insert_minimal_session_row(
             db.pool(),
             "tenant-b-paused-image",
-            tenant_b.tenant_id().as_str(),
+            tenant_b.org_id().as_str(),
         )
         .await
         .expect("insert tenant b paused image session");
@@ -5425,23 +5425,23 @@ mod tests {
     // =========================================================================
 
     /// M2 Integration Test: Unified schema applies correctly to SQLite
-    /// Verifies that all 11 tables are created with tenant_id columns and correct constraints.
+    /// Verifies that all 11 tables are created with org_id columns and correct constraints.
     #[tokio::test]
     async fn test_unified_schema_sqlite() {
         let db = setup_test_db().await;
         let pool = db.pool();
 
         // Verify tenants table exists with all columns
-        let row = sqlx::query("SELECT id, name, slug, status FROM tenants WHERE id = ?")
+        let row = sqlx::query("SELECT id, name, slug, status FROM orgs WHERE id = ?")
             .bind("00000000-0000-0000-0000-000000000000")
             .fetch_one(pool)
             .await
             .expect("Failed to query tenants table");
 
-        let tenant_id: String = row.try_get(0).unwrap();
-        assert_eq!(tenant_id, "00000000-0000-0000-0000-000000000000");
+        let org_id: String = row.try_get(0).unwrap();
+        assert_eq!(org_id, "00000000-0000-0000-0000-000000000000");
 
-        // Verify all tables have tenant_id column by querying their schemas
+        // Verify all tables have org_id column by querying their schemas
         let tables_with_tenant_id = vec![
             "repos",
             "workspaces",
@@ -5457,7 +5457,7 @@ mod tests {
         ];
 
         for table_name in tables_with_tenant_id {
-            // SQLite: query sqlite_master to check for tenant_id column
+            // SQLite: query sqlite_master to check for org_id column
             let result = sqlx::query(&format!(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='{}'",
                 table_name
@@ -5468,18 +5468,18 @@ mod tests {
 
             let sql: String = result.try_get(0).unwrap();
             assert!(
-                sql.contains("tenant_id"),
-                "Table {} should have tenant_id column",
+                sql.contains("org_id"),
+                "Table {} should have org_id column",
                 table_name
             );
         }
     }
 
-    /// M2 Integration Test: All tenant_id columns reference tenants(id)
+    /// M2 Integration Test: All org_id columns reference tenants(id)
     /// Verifies foreign key constraints are properly defined.
     ///
     /// Note: Due to SQLite limitations, REFERENCES constraints cannot be added via
-    /// ALTER TABLE with DEFAULT values. This test verifies that tenant_id columns
+    /// ALTER TABLE with DEFAULT values. This test verifies that org_id columns
     /// exist and can be queried, but does not enforce FK constraints at the DB level
     /// for migrated tables. New tables created from scratch will have FK constraints.
     #[tokio::test]
@@ -5487,9 +5487,9 @@ mod tests {
         let db = setup_test_db().await;
         let pool = db.pool();
 
-        // Verify that we can insert a task with a valid tenant_id (the default tenant)
+        // Verify that we can insert a task with a valid org_id (the default tenant)
         let result = sqlx::query(
-            "INSERT INTO tasks (id, tenant_id, prompt, status, created_at, updated_at)
+            "INSERT INTO tasks (id, org_id, prompt, status, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind("test-task-valid-tenant")
@@ -5503,7 +5503,7 @@ mod tests {
 
         assert!(
             result.is_ok(),
-            "Inserting a task with valid tenant_id should succeed"
+            "Inserting a task with valid org_id should succeed"
         );
 
         // Note: We cannot test FK constraint violations in migrated tables due to
@@ -5511,17 +5511,17 @@ mod tests {
         // application-level validation via TenantContext.
     }
 
-    /// M2 Integration Test: Inserting rows without tenant_id fails
-    /// Verifies NOT NULL constraint is enforced on tenant_id columns.
+    /// M2 Integration Test: Inserting rows without org_id fails
+    /// Verifies NOT NULL constraint is enforced on org_id columns.
     #[tokio::test]
     async fn test_tenant_id_not_null_enforced() {
         let db = setup_test_db().await;
         let pool = db.pool();
 
-        // Try to insert a task without tenant_id (should fail due to NOT NULL constraint)
+        // Try to insert a task without org_id (should fail due to NOT NULL constraint)
         // Note: We can't actually omit the column in a raw INSERT, so we try NULL
         let result = sqlx::query(
-            "INSERT INTO tasks (id, tenant_id, prompt, status, created_at, updated_at)
+            "INSERT INTO tasks (id, org_id, prompt, status, created_at, updated_at)
              VALUES (?, NULL, ?, ?, ?, ?)",
         )
         .bind("test-task-null-tenant")
@@ -5534,7 +5534,7 @@ mod tests {
 
         assert!(
             result.is_err(),
-            "Inserting a task with NULL tenant_id should fail due to NOT NULL constraint"
+            "Inserting a task with NULL org_id should fail due to NOT NULL constraint"
         );
 
         let err_msg = result.unwrap_err().to_string().to_lowercase();
@@ -5545,7 +5545,7 @@ mod tests {
         );
     }
 
-    /// M2 Integration Test: Composite indexes on tenant_id exist
+    /// M2 Integration Test: Composite indexes on org_id exist
     /// Verifies performance indexes for tenant-scoped queries are created.
     #[tokio::test]
     async fn test_tenant_id_indexes_exist() {
@@ -5598,7 +5598,7 @@ mod tests {
         let pool = db.pool();
 
         // Query for the default tenant
-        let row = sqlx::query("SELECT id, name, slug, status FROM tenants WHERE id = ?")
+        let row = sqlx::query("SELECT id, name, slug, status FROM orgs WHERE id = ?")
             .bind("00000000-0000-0000-0000-000000000000")
             .fetch_optional(pool)
             .await
@@ -5630,17 +5630,17 @@ mod tests {
             .await
             .expect("Should be able to create task with default tenant");
 
-        // Verify the task was created with the default tenant_id
-        let row = sqlx::query("SELECT tenant_id FROM tasks WHERE id = ?")
+        // Verify the task was created with the default org_id
+        let row = sqlx::query("SELECT org_id FROM tasks WHERE id = ?")
             .bind("test-task-default-tenant")
             .fetch_one(pool)
             .await
-            .expect("Failed to query task tenant_id");
+            .expect("Failed to query task org_id");
 
-        let tenant_id: String = row.try_get(0).unwrap();
+        let org_id: String = row.try_get(0).unwrap();
         assert_eq!(
-            tenant_id, "00000000-0000-0000-0000-000000000000",
-            "Task should be created with default tenant_id"
+            org_id, "00000000-0000-0000-0000-000000000000",
+            "Task should be created with default org_id"
         );
     }
 }
@@ -5745,13 +5745,13 @@ impl<'a> RepositoryCatalogStore<'a> {
         sqlx::query(
             r#"
             INSERT INTO repository_catalog (
-                id, tenant_id, name, path, remote_url, current_branch, vcs_type,
+                id, org_id, name, path, remote_url, current_branch, vcs_type,
                 last_accessed, state, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&record.id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&record.name)
         .bind(&record.path)
         .bind(&record.remote_url)
@@ -5773,7 +5773,7 @@ impl<'a> RepositoryCatalogStore<'a> {
             UPDATE repository_catalog
             SET name = ?, path = ?, remote_url = ?, current_branch = ?,
                 vcs_type = ?, last_accessed = ?, state = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(&record.name)
@@ -5785,7 +5785,7 @@ impl<'a> RepositoryCatalogStore<'a> {
         .bind(&record.state)
         .bind(record.updated_at)
         .bind(&record.id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(self.pool)
         .await?;
         Ok(())
@@ -5798,11 +5798,11 @@ impl<'a> RepositoryCatalogStore<'a> {
             SELECT id, name, path, remote_url, current_branch, vcs_type,
                    last_accessed, state, created_at, updated_at
             FROM repository_catalog
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -5819,11 +5819,11 @@ impl<'a> RepositoryCatalogStore<'a> {
             SELECT id, name, path, remote_url, current_branch, vcs_type,
                    last_accessed, state, created_at, updated_at
             FROM repository_catalog
-            WHERE path = ? AND tenant_id = ?
+            WHERE path = ? AND org_id = ?
             "#,
         )
         .bind(path)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -5843,11 +5843,11 @@ impl<'a> RepositoryCatalogStore<'a> {
             SELECT id, name, path, remote_url, current_branch, vcs_type,
                    last_accessed, state, created_at, updated_at
             FROM repository_catalog
-            WHERE name = ? AND tenant_id = ?
+            WHERE name = ? AND org_id = ?
             "#,
         )
         .bind(name)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -5864,11 +5864,11 @@ impl<'a> RepositoryCatalogStore<'a> {
             SELECT id, name, path, remote_url, current_branch, vcs_type,
                    last_accessed, state, created_at, updated_at
             FROM repository_catalog
-            WHERE tenant_id = ?
+            WHERE org_id = ?
             ORDER BY last_accessed DESC
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(self.pool)
         .await?;
 
@@ -5883,11 +5883,11 @@ impl<'a> RepositoryCatalogStore<'a> {
             SELECT id, name, path, remote_url, current_branch, vcs_type,
                    last_accessed, state, created_at, updated_at
             FROM repository_catalog
-            WHERE tenant_id = ? AND (name LIKE ? OR path LIKE ? OR remote_url LIKE ?)
+            WHERE org_id = ? AND (name LIKE ? OR path LIKE ? OR remote_url LIKE ?)
             ORDER BY last_accessed DESC
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&pattern)
         .bind(&pattern)
         .bind(&pattern)
@@ -5901,9 +5901,9 @@ impl<'a> RepositoryCatalogStore<'a> {
     ///
     /// This will cascade delete all associated metadata entries.
     pub async fn delete(&self, id: &str) -> crate::Result<()> {
-        sqlx::query("DELETE FROM repository_catalog WHERE id = ? AND tenant_id = ?")
+        sqlx::query("DELETE FROM repository_catalog WHERE id = ? AND org_id = ?")
             .bind(id)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(self.pool)
             .await?;
         Ok(())
@@ -5912,12 +5912,12 @@ impl<'a> RepositoryCatalogStore<'a> {
     /// Update the last_accessed timestamp for a repository.
     pub async fn touch(&self, id: &str, timestamp: i64) -> crate::Result<()> {
         sqlx::query(
-            "UPDATE repository_catalog SET last_accessed = ?, updated_at = ? WHERE id = ? AND tenant_id = ?",
+            "UPDATE repository_catalog SET last_accessed = ?, updated_at = ? WHERE id = ? AND org_id = ?",
         )
         .bind(timestamp)
         .bind(timestamp)
         .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(self.pool)
         .await?;
         Ok(())
@@ -5926,9 +5926,9 @@ impl<'a> RepositoryCatalogStore<'a> {
     /// Set metadata for a repository.
     pub async fn set_metadata(&self, repo_id: &str, key: &str, value: &str) -> crate::Result<()> {
         // First verify the repository belongs to this tenant
-        let exists = sqlx::query("SELECT 1 FROM repository_catalog WHERE id = ? AND tenant_id = ?")
+        let exists = sqlx::query("SELECT 1 FROM repository_catalog WHERE id = ? AND org_id = ?")
             .bind(repo_id)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .fetch_optional(self.pool)
             .await?;
 
@@ -5959,12 +5959,12 @@ impl<'a> RepositoryCatalogStore<'a> {
             r#"
             SELECT m.value FROM repository_metadata m
             JOIN repository_catalog r ON m.repo_id = r.id
-            WHERE m.repo_id = ? AND m.key = ? AND r.tenant_id = ?
+            WHERE m.repo_id = ? AND m.key = ? AND r.org_id = ?
             "#,
         )
         .bind(repo_id)
         .bind(key)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(self.pool)
         .await?;
 
@@ -5983,11 +5983,11 @@ impl<'a> RepositoryCatalogStore<'a> {
             r#"
             SELECT m.key, m.value FROM repository_metadata m
             JOIN repository_catalog r ON m.repo_id = r.id
-            WHERE m.repo_id = ? AND r.tenant_id = ?
+            WHERE m.repo_id = ? AND r.org_id = ?
             "#,
         )
         .bind(repo_id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(self.pool)
         .await?;
 
@@ -6006,12 +6006,12 @@ impl<'a> RepositoryCatalogStore<'a> {
             r#"
             DELETE FROM repository_metadata
             WHERE repo_id = ? AND key = ?
-            AND repo_id IN (SELECT id FROM repository_catalog WHERE tenant_id = ?)
+            AND repo_id IN (SELECT id FROM repository_catalog WHERE org_id = ?)
             "#,
         )
         .bind(repo_id)
         .bind(key)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(self.pool)
         .await?;
         Ok(())
@@ -6023,11 +6023,11 @@ impl<'a> RepositoryCatalogStore<'a> {
             r#"
             DELETE FROM repository_metadata
             WHERE repo_id = ?
-            AND repo_id IN (SELECT id FROM repository_catalog WHERE tenant_id = ?)
+            AND repo_id IN (SELECT id FROM repository_catalog WHERE org_id = ?)
             "#,
         )
         .bind(repo_id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(self.pool)
         .await?;
         Ok(())
@@ -7003,11 +7003,11 @@ impl StartingPointStore {
                    artifact_build_duration_ms, artifact_created_at,
                    artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
-            WHERE artifact_identity = ? AND tenant_id = ?
+            WHERE artifact_identity = ? AND org_id = ?
             "#,
         )
         .bind(artifact_identity)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(&self.pool)
         .await?;
 
@@ -7051,7 +7051,7 @@ impl StartingPointStore {
         sqlx::query(
             r#"
             INSERT INTO starting_points
-                (id, tenant_id, kind, repo_url, base_commit, working_copy_patch,
+                (id, org_id, kind, repo_url, base_commit, working_copy_patch,
                  storage_json, created_at, disk_usage_bytes, creation_duration_ms,
                  status, tombstoned_at, updated_at, artifact_json, artifact_kind,
                  artifact_identity, parent_artifact_identity, recipe_cache_key,
@@ -7063,7 +7063,7 @@ impl StartingPointStore {
             "#,
         )
         .bind(&id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&params.kind)
         .bind(&params.repo_url)
         .bind(&params.base_commit)
@@ -7159,11 +7159,11 @@ impl StartingPointStore {
                    artifact_build_duration_ms, artifact_created_at,
                    artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
-            WHERE id = ? AND tenant_id = ? AND status = 'active'
+            WHERE id = ? AND org_id = ? AND status = 'active'
             "#,
         )
         .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(&self.pool)
         .await?;
 
@@ -7192,11 +7192,11 @@ impl StartingPointStore {
                    artifact_build_duration_ms, artifact_created_at,
                    artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_optional(&self.pool)
         .await?;
 
@@ -7226,7 +7226,7 @@ impl StartingPointStore {
                     artifact_build_duration_ms, artifact_created_at, \
                     artifact_last_used_at, artifact_use_count, retention_class \
              FROM starting_points \
-             WHERE tenant_id = ? AND repo_url = ? AND base_commit = ? AND status = 'active'",
+             WHERE org_id = ? AND repo_url = ? AND base_commit = ? AND status = 'active'",
         );
 
         if filter.kind.is_some() {
@@ -7243,7 +7243,7 @@ impl StartingPointStore {
         }
 
         let mut query = sqlx::query(&sql);
-        query = query.bind(self.tenant.tenant_id().as_str());
+        query = query.bind(self.tenant.org_id().as_str());
         query = query.bind(repo_url);
         query = query.bind(base_commit);
 
@@ -7276,11 +7276,11 @@ impl StartingPointStore {
                    artifact_build_duration_ms, artifact_created_at,
                    artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
-            WHERE tenant_id = ? AND repo_url = ? AND status = 'active'
+            WHERE org_id = ? AND repo_url = ? AND status = 'active'
             ORDER BY created_at DESC
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(repo_url)
         .fetch_all(&self.pool)
         .await?;
@@ -7309,11 +7309,11 @@ impl StartingPointStore {
                    artifact_build_duration_ms, artifact_created_at,
                    artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
-            WHERE tenant_id = ? AND status = 'active'
+            WHERE org_id = ? AND status = 'active'
             ORDER BY created_at DESC
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(&self.pool)
         .await?;
 
@@ -7344,11 +7344,11 @@ impl StartingPointStore {
                    artifact_build_duration_ms, artifact_created_at,
                    artifact_last_used_at, artifact_use_count, retention_class
             FROM starting_points
-            WHERE tenant_id = ?
+            WHERE org_id = ?
             ORDER BY created_at DESC
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .fetch_all(&self.pool)
         .await?;
 
@@ -7364,9 +7364,9 @@ impl StartingPointStore {
     /// Only deletes the record if it belongs to the current tenant. Silently succeeds
     /// (0 rows affected) if the record does not exist or belongs to a different tenant.
     pub async fn delete(&self, id: &str) -> crate::Result<()> {
-        sqlx::query("DELETE FROM starting_points WHERE id = ? AND tenant_id = ?")
+        sqlx::query("DELETE FROM starting_points WHERE id = ? AND org_id = ?")
             .bind(id)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -7385,13 +7385,13 @@ impl StartingPointStore {
             r#"
             UPDATE starting_points
             SET status = 'tombstone', tombstoned_at = ?, updated_at = ?
-            WHERE id = ? AND tenant_id = ?
+            WHERE id = ? AND org_id = ?
             "#,
         )
         .bind(&now)
         .bind(&now)
         .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -7417,10 +7417,10 @@ impl StartingPointStore {
         let result = sqlx::query(
             r#"
             DELETE FROM starting_points
-            WHERE tenant_id = ? AND status = 'tombstone' AND tombstoned_at <= ?
+            WHERE org_id = ? AND status = 'tombstone' AND tombstoned_at <= ?
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&cutoff)
         .execute(&self.pool)
         .await?;
@@ -7483,12 +7483,12 @@ impl StartingPointStore {
     pub async fn update_created_at(&self, id: &str, created_at: &str) -> crate::Result<()> {
         sqlx::query(
             "UPDATE starting_points SET created_at = ?, updated_at = ? \
-             WHERE id = ? AND tenant_id = ?",
+             WHERE id = ? AND org_id = ?",
         )
         .bind(created_at)
         .bind(created_at)
         .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -7501,12 +7501,12 @@ impl StartingPointStore {
     pub async fn update_tombstoned_at(&self, id: &str, tombstoned_at: &str) -> crate::Result<()> {
         sqlx::query(
             "UPDATE starting_points SET tombstoned_at = ?, updated_at = ? \
-             WHERE id = ? AND tenant_id = ? AND status = 'tombstone'",
+             WHERE id = ? AND org_id = ? AND status = 'tombstone'",
         )
         .bind(tombstoned_at)
         .bind(tombstoned_at)
         .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -7537,13 +7537,13 @@ impl StartingPointStore {
                      ELSE ? \
                  END, \
                  updated_at = ? \
-             WHERE id = ? AND tenant_id = ? AND status = 'active'",
+             WHERE id = ? AND org_id = ? AND status = 'active'",
         )
         .bind(&now)
         .bind(&now)
         .bind(&now)
         .bind(id)
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .execute(&self.pool)
         .await?;
 
@@ -7762,14 +7762,14 @@ impl<'a> ChannelMessageStore<'a> {
         let row = sqlx::query(
             r#"
             INSERT INTO channel_messages (
-                tenant_id, channel_type, conversation_id, external_message_id,
+                org_id, channel_type, conversation_id, external_message_id,
                 timestamp, direction, sender, content, session_id, created_at
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(&record.channel_type)
         .bind(&record.conversation_id)
         .bind(&record.external_message_id)
@@ -7796,7 +7796,7 @@ impl<'a> ChannelMessageStore<'a> {
             SELECT id, channel_type, conversation_id, external_message_id,
                    timestamp, direction, sender, content, session_id, created_at
             FROM channel_messages
-            WHERE tenant_id = ?
+            WHERE org_id = ?
             "#,
         );
         if filter.channel_type.is_some() {
@@ -7816,7 +7816,7 @@ impl<'a> ChannelMessageStore<'a> {
             sql.push_str(" LIMIT ?");
         }
 
-        let mut query = sqlx::query(&sql).bind(self.tenant.tenant_id().as_str());
+        let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
         if let Some(ref ct) = filter.channel_type {
             query = query.bind(ct);
         }
@@ -7849,12 +7849,12 @@ impl<'a> ChannelMessageStore<'a> {
             SELECT id, channel_type, conversation_id, external_message_id,
                    timestamp, direction, sender, content, session_id, created_at
             FROM channel_messages
-            WHERE tenant_id = ? AND channel_type = ? AND conversation_id = ?
+            WHERE org_id = ? AND channel_type = ? AND conversation_id = ?
             ORDER BY timestamp DESC, id DESC
             LIMIT 1
             "#,
         )
-        .bind(self.tenant.tenant_id().as_str())
+        .bind(self.tenant.org_id().as_str())
         .bind(channel_type)
         .bind(conversation_id)
         .fetch_optional(self.pool)

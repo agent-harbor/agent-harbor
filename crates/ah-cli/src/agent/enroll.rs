@@ -338,16 +338,16 @@ impl EnrollArgs {
         let host = host_from_config(&follower_cfg);
 
         // Create enrollment record
-        // TODO(M5): In multi-tenant mode, extract tenant_id from enrollment token (JWT)
+        // TODO(M5): In multi-tenant mode, extract org_id from enrollment token (JWT)
         // For now, use the default tenant for single-user mode compatibility.
-        let tenant_id = ah_followerd::DEFAULT_TENANT_ID.to_string();
-        let record = enroll(host.clone(), tenant_id.clone());
+        let org_id = ah_followerd::DEFAULT_TENANT_ID.to_string();
+        let record = enroll(host.clone(), org_id.clone());
 
         info!(
             component = "ah-cli",
             fleet = %fleet,
             host = %host.name,
-            tenant_id = %tenant_id,
+            org_id = %org_id,
             mock_exec = runtime.mock_exec,
             non_interactive = runtime.non_interactive,
             "enrollment record generated"
@@ -420,7 +420,7 @@ impl EnrollArgs {
         );
 
         // Create authorization context for control messages
-        let authz = AuthzContext::new(&tenant_id);
+        let authz = AuthzContext::new(&org_id);
 
         // Build Hello message with executor capabilities
         let mut hello = Hello::new(&host.name, authz.clone())
@@ -447,7 +447,7 @@ impl EnrollArgs {
         info!(
             component = "ah-cli",
             executor_id = %hello.executor_id,
-            tenant_id = %hello.authz_context.tenant_id,
+            org_id = %hello.authz_context.org_id,
             labels = ?hello.labels,
             "sending Hello to access point"
         );

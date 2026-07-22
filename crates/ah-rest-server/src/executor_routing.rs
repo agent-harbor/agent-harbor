@@ -137,7 +137,7 @@ pub trait ExecutorSessionRouter: Send + Sync {
         route_session_id: &str,
         executor_session_id: &str,
         executor_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         client: Arc<dyn ExecutorPullClient>,
     ) {
         self.register_executor_route_alias(
@@ -147,7 +147,7 @@ pub trait ExecutorSessionRouter: Send + Sync {
             client,
         )
         .await;
-        self.bind_route_tenant(route_session_id, tenant_id).await;
+        self.bind_route_tenant(route_session_id, org_id).await;
     }
 
     /// SC9: drop any registered route for `session_id`. Companion to
@@ -203,7 +203,7 @@ pub trait ExecutorSessionRouter: Send + Sync {
         }
     }
 
-    /// Look up the tenant_id that owns the executor route for `id`.
+    /// Look up the org_id that owns the executor route for `id`.
     /// Returns `None` when the router does not track tenant bindings
     /// or the id is not registered.
     ///
@@ -218,10 +218,10 @@ pub trait ExecutorSessionRouter: Send + Sync {
         None
     }
 
-    /// Record the tenant_id that owns the executor route for `id`.
+    /// Record the org_id that owns the executor route for `id`.
     /// Default is a no-op so DB-backed read-only routers can ignore
     /// the call. Routers that maintain tenant scope must persist
-    /// `(id, tenant_id)` so subsequent [`route_tenant_id`] calls
+    /// `(id, org_id)` so subsequent [`route_tenant_id`] calls
     /// surface it.
     async fn bind_route_tenant(&self, _id: &str, _tenant_id: &str) {}
 }
@@ -337,11 +337,11 @@ impl ExecutorPullClient for DurableExecutorPullClient {
                 executor_id: self.assignment.executor_id.clone(),
                 cell_id: DEFAULT_CELL_ID.to_string(),
                 shard_id: shard_id_for(
-                    &self.assignment.tenant_id,
+                    &self.assignment.org_id,
                     "session",
                     &self.assignment.session_id,
                 ),
-                org_id: self.assignment.tenant_id.clone(),
+                org_id: self.assignment.org_id.clone(),
                 // A session id is immutable and receives exactly one workflow
                 // owner in this first BYO release. The executor persists the
                 // accepted epoch and therefore fences any older redelivery.
@@ -435,7 +435,7 @@ impl ExecutorSessionRouter for DurableExecutorRouter {
             .await
             .ok()
             .flatten()
-            .map(|assignment| assignment.tenant_id)
+            .map(|assignment| assignment.org_id)
     }
 }
 
@@ -679,7 +679,7 @@ struct RouteEntry {
     /// "no tenant binding recorded"; consumers in multi-tenant mode
     /// must refuse to dispatch when this is `None` because they
     /// cannot prove the caller owns the route.
-    tenant_id: Option<String>,
+    org_id: Option<String>,
 }
 
 impl StaticExecutorRouter {
@@ -716,14 +716,14 @@ impl StaticExecutorRouter {
         let executor_id = executor_id.into();
         let mut routes = self.routes.write().await;
         let previous_tenant =
-            routes.get(&route_session_id).and_then(|entry| entry.tenant_id.clone());
+            routes.get(&route_session_id).and_then(|entry| entry.org_id.clone());
         routes.insert(
             route_session_id,
             RouteEntry {
                 executor_id: Some(executor_id),
                 executor_session_id: Some(executor_session_id),
                 client: Some(client),
-                tenant_id: previous_tenant,
+                org_id: previous_tenant,
             },
         );
     }
@@ -735,7 +735,7 @@ impl StaticExecutorRouter {
         route_session_id: impl Into<String>,
         executor_session_id: impl Into<String>,
         executor_id: impl Into<String>,
-        tenant_id: impl Into<String>,
+        org_id: impl Into<String>,
         client: Arc<dyn ExecutorPullClient>,
     ) {
         self.routes.write().await.insert(
@@ -744,7 +744,7 @@ impl StaticExecutorRouter {
                 executor_id: Some(executor_id.into()),
                 executor_session_id: Some(executor_session_id.into()),
                 client: Some(client),
-                tenant_id: Some(tenant_id.into()),
+                org_id: Some(org_id.into()),
             },
         );
     }
@@ -758,7 +758,7 @@ impl StaticExecutorRouter {
         &self,
         session_id: impl Into<String>,
         executor_id: impl Into<String>,
-        tenant_id: impl Into<String>,
+        org_id: impl Into<String>,
         client: Arc<dyn ExecutorPullClient>,
     ) {
         let session_id = session_id.into();
@@ -766,7 +766,7 @@ impl StaticExecutorRouter {
             session_id.clone(),
             session_id,
             executor_id,
-            tenant_id,
+            org_id,
             client,
         )
         .await;
@@ -780,7 +780,7 @@ impl StaticExecutorRouter {
                 executor_id: None,
                 executor_session_id: None,
                 client: None,
-                tenant_id: None,
+                org_id: None,
             },
         );
     }
@@ -896,14 +896,14 @@ impl ExecutorSessionRouter for StaticExecutorRouter {
         route_session_id: &str,
         executor_session_id: &str,
         executor_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         client: Arc<dyn ExecutorPullClient>,
     ) {
         self.set_executor_route_alias_with_tenant(
             route_session_id.to_string(),
             executor_session_id.to_string(),
             executor_id.to_string(),
-            tenant_id.to_string(),
+            org_id.to_string(),
             client,
         )
         .await;
@@ -937,13 +937,13 @@ impl ExecutorSessionRouter for StaticExecutorRouter {
     }
 
     async fn route_tenant_id(&self, id: &str) -> Option<String> {
-        self.routes.read().await.get(id).and_then(|entry| entry.tenant_id.clone())
+        self.routes.read().await.get(id).and_then(|entry| entry.org_id.clone())
     }
 
-    async fn bind_route_tenant(&self, id: &str, tenant_id: &str) {
+    async fn bind_route_tenant(&self, id: &str, org_id: &str) {
         let mut routes = self.routes.write().await;
         if let Some(entry) = routes.get_mut(id) {
-            entry.tenant_id = Some(tenant_id.to_string());
+            entry.org_id = Some(org_id.to_string());
         } else {
             routes.insert(
                 id.to_string(),
@@ -951,7 +951,7 @@ impl ExecutorSessionRouter for StaticExecutorRouter {
                     executor_id: None,
                     executor_session_id: None,
                     client: None,
-                    tenant_id: Some(tenant_id.to_string()),
+                    org_id: Some(org_id.to_string()),
                 },
             );
         }
@@ -1232,7 +1232,7 @@ mod tests {
         HostedExecutorAssignmentStore::new(db.pool())
             .assign(
                 "hosted-session",
-                tenant.tenant_id().as_ref(),
+                tenant.org_id().as_ref(),
                 "executor-a",
                 "hosted-session",
                 "stable-execute-command",

@@ -43,7 +43,7 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Deserialize)]
 pub struct InstallRequest {
     /// Tenant the install is being created under.
-    pub tenant_id: String,
+    pub org_id: String,
     /// IRC server hostname (e.g. `irc.libera.chat`).
     pub server_host: String,
     /// IRC server port (typically 6667 plain, 6697 TLS).
@@ -82,8 +82,8 @@ pub async fn install(
     Json(req): Json<InstallRequest>,
 ) -> Result<Json<InstallResponse>, ServerError> {
     // 1. Validate request shape.
-    if req.tenant_id.trim().is_empty() {
-        return Err(ServerError::BadRequest("tenant_id is required".to_string()));
+    if req.org_id.trim().is_empty() {
+        return Err(ServerError::BadRequest("org_id is required".to_string()));
     }
     if req.server_host.trim().is_empty() {
         return Err(ServerError::BadRequest(
@@ -145,7 +145,7 @@ pub async fn install(
         id: "install-probe".to_string(),
         channel_type: IRC_CHANNEL_TYPE.to_string(),
         bot_handle: req.bot_nick.clone(),
-        tenant_id: req.tenant_id.clone(),
+        org_id: req.org_id.clone(),
         extra,
     };
 
@@ -180,9 +180,9 @@ pub async fn install(
 
     // 3. Encrypt the SASL password (and username, for completeness)
     //    under the tenant's DEK.
-    let tenant_id = TenantId::new(&req.tenant_id)
-        .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id: {e}")))?;
-    let tenant_ctx = TenantContext::new(tenant_id);
+    let org_id = TenantId::new(&req.org_id)
+        .map_err(|e| ServerError::BadRequest(format!("invalid org_id: {e}")))?;
+    let tenant_ctx = TenantContext::new(org_id);
 
     let sasl_password_wrapped = state
         .data_key_manager
@@ -250,8 +250,8 @@ pub async fn install(
             // live in install_metadata.  Marker bytes so the column is
             // non-empty (NOT NULL in the schema).
             access_token_enc: b"irc-install".to_vec(),
-            tenant_id: req.tenant_id.clone(),
-            installed_by_ah_user_id: req.tenant_id.clone(),
+            org_id: req.org_id.clone(),
+            installed_by_ah_user_id: req.org_id.clone(),
             install_metadata: Some(metadata),
             enterprise_id: None,
         })

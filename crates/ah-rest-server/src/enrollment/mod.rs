@@ -90,7 +90,7 @@ pub struct EnrollmentService {
 #[derive(Clone, Debug)]
 pub struct IssuedSvidRecord {
     pub vm_id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub project_id: Option<String>,
     pub spiffe_id: String,
     pub issued_at_unix: i64,
@@ -221,7 +221,7 @@ mod hosted_tests {
             .token_issuer
             .mint(BootstrapTokenScope {
                 vm_id: "executor-1".to_string(),
-                tenant_id: "tenant-1".to_string(),
+                org_id: "tenant-1".to_string(),
                 project_id: None,
                 feature_set_hint: Vec::new(),
                 expires_at: None,
@@ -232,7 +232,7 @@ mod hosted_tests {
             .validate(&minted.token)
             .expect("validate token on replica b");
         assert_eq!(claims.vm_id, "executor-1");
-        assert_eq!(claims.tenant_id, "tenant-1");
+        assert_eq!(claims.org_id, "tenant-1");
 
         let leaf_a = replica_a
             .svid_issuer

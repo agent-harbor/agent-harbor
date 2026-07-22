@@ -174,7 +174,7 @@ async fn create_task(
         .context("Failed to parse workspace as URL")?;
 
     let request = CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "Create greeting.txt and run echo to make status.txt".to_string(),
         repo: RepoConfig {
@@ -381,7 +381,7 @@ async fn create_task_with_parent(
         .context("Failed to parse workspace as URL")?;
 
     let request = CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: prompt.to_string(),
         repo: RepoConfig {
@@ -1012,7 +1012,7 @@ async fn create_agent_harbor_task(
     };
 
     let request = CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "Create a greeting.py file with a greet function".to_string(),
         repo: RepoConfig {

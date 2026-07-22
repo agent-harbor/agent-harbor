@@ -134,7 +134,7 @@ pub fn install_to_org(install: &ChatOrgInstall) -> ah_bot_manager::OrgInstall {
         id: install.id.to_string(),
         channel_type: install.channel_type.clone(),
         bot_handle,
-        tenant_id: install.tenant_id.clone(),
+        org_id: install.org_id.clone(),
         extra,
     }
 }
@@ -1189,7 +1189,7 @@ impl ProductionMatrixDispatcher {
                         MATRIX_CHANNEL_TYPE,
                         &key,
                         &event.sender,
-                        &claims.tenant_id,
+                        &claims.org_id,
                         &claims.ah_user_id,
                     )
                     .await
@@ -1278,7 +1278,7 @@ impl ProductionMatrixDispatcher {
             .upsert(
                 MATRIX_CHANNEL_TYPE,
                 &event.room_id,
-                &claims.tenant_id,
+                &claims.org_id,
                 &workspace_id,
                 &claims.ah_user_id,
             )
@@ -1347,7 +1347,7 @@ impl ProductionMatrixDispatcher {
             &event.room_id,
             &key,
             &binding.ah_user_id,
-            &binding.tenant_id,
+            &binding.org_id,
             choices.clone(),
         );
 
@@ -1385,7 +1385,7 @@ impl ProductionMatrixDispatcher {
             .upsert(
                 MATRIX_CHANNEL_TYPE,
                 &platform_chat_id,
-                &consumed.pick.tenant_id,
+                &consumed.pick.org_id,
                 &consumed.pick.choice.workspace_id,
                 &consumed.pick.ah_user_id,
             )

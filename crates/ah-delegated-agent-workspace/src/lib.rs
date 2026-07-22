@@ -690,7 +690,7 @@ mod tests {
         let now = Utc::now();
         WorkspaceTemplate {
             id: "tpl-test".into(),
-            tenant_id: "tenant-test".into(),
+            org_id: "tenant-test".into(),
             name: "test".into(),
             description: None,
             components,

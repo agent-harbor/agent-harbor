@@ -85,7 +85,7 @@ fn sample_spec(orchestrator: &str) -> VmLaunchSpec {
         server_url: "https://127.0.0.1:4111".to_string(),
         fleet_url: Some("https://127.0.0.1:4433".to_string()),
         server_ca_pin_sha256: String::new(),
-        tenant_id: "ah-local".to_string(),
+        org_id: "ah-local".to_string(),
         project_id: Some("ah-local-default".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
     }
@@ -175,7 +175,7 @@ fn bi1_payload_round_trips_through_sc10_env_carrier() {
 
     // Same fields the VM-side TartVmSessionLauncher would produce.
     assert_eq!(payload.vm_id, spec.vm_name);
-    assert_eq!(payload.tenant_id, spec.tenant_id);
+    assert_eq!(payload.org_id, spec.org_id);
     assert_eq!(payload.project_id, "ah-local-default");
     assert_eq!(
         payload.enrollment.token.as_deref(),

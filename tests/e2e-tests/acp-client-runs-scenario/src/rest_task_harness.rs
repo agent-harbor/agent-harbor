@@ -218,13 +218,13 @@ pub struct ParticipantIdentity {
 }
 
 /// Mint an HS256 JWT the REAL tenant middleware will validate, carrying the
-/// participant's `sub`, `tenant_id`, and `roles` claims. Mirrors the server's
+/// participant's `sub`, `org_id`, and `roles` claims. Mirrors the server's
 /// `create_test_token` HS256 encode (`ah-rest-server/src/auth.rs`).
 fn mint_participant_jwt(
     secret: &str,
     sub: &str,
     roles: &[String],
-    tenant_id: &str,
+    org_id: &str,
 ) -> Result<String> {
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     let now = std::time::SystemTime::now()
@@ -234,7 +234,7 @@ fn mint_participant_jwt(
     let claims = serde_json::json!({
         "sub": sub,
         "exp": now + 3600,
-        "tenant_id": tenant_id,
+        "org_id": org_id,
         "project_id": serde_json::Value::Null,
         "roles": roles,
     });
@@ -370,9 +370,9 @@ pub struct RestTaskHarness {
     jwt_secret: Option<String>,
 
     /// The REAL (non-default) tenant UUID the session runs in when multi-participant
-    /// mode is enabled. Threaded into every participant JWT's `tenant_id` claim
+    /// mode is enabled. Threaded into every participant JWT's `org_id` claim
     /// and the `x-tenant-id` header.
-    tenant_id: Option<String>,
+    org_id: Option<String>,
 
     /// The registered participant used for the harness's internal client
     /// (task creation, `get_session`, `stop_session`, SSE). Owner by convention.
@@ -556,7 +556,7 @@ impl RestTaskHarness {
             last_stop_reason: None,
             _isolated_agent_harbor: None,
             jwt_secret: None,
-            tenant_id: None,
+            org_id: None,
             owner_participant_id: None,
             participants: HashMap::new(),
             app_state: None,
@@ -602,7 +602,7 @@ impl RestTaskHarness {
             last_stop_reason: None,
             _isolated_agent_harbor: None,
             jwt_secret: None,
-            tenant_id: None,
+            org_id: None,
             owner_participant_id: None,
             participants: HashMap::new(),
             app_state: None,
@@ -855,7 +855,7 @@ impl RestTaskHarness {
             .context("Failed to parse working directory as URL")?;
 
         let request = CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: self.prompt.clone(),
             repo: RepoConfig {
@@ -1494,7 +1494,7 @@ impl RestTaskHarness {
     /// Build the auth config for the harness's internal client. Owner-authed in
     /// multi-participant mode; auth-off (default) in single-user mode.
     fn internal_auth_config(&self) -> Result<AuthConfig> {
-        match (&self.jwt_secret, &self.tenant_id) {
+        match (&self.jwt_secret, &self.org_id) {
             (Some(secret), Some(tenant)) => {
                 let owner_id = self.owner_participant_id.as_deref().context(
                     "multi-participant mode requires an owner participant \
@@ -1512,7 +1512,7 @@ impl RestTaskHarness {
     }
 
     /// Mint a fresh, per-participant [`RestClient`] carrying that participant's
-    /// HS256 JWT (`sub`/`tenant_id`/`roles`) + `x-tenant-id`. One client per
+    /// HS256 JWT (`sub`/`org_id`/`roles`) + `x-tenant-id`. One client per
     /// participant — the server derives their authority from the REAL resolver +
     /// org.toml, never from a client header.
     pub fn participant_client(&self, participant_id: &str) -> Result<RestClient> {
@@ -1520,7 +1520,7 @@ impl RestTaskHarness {
             "participant_client requires multi-participant auth (set multi_participant_auth)",
         )?;
         let tenant =
-            self.tenant_id.as_deref().context("participant_client requires a tenant_id")?;
+            self.org_id.as_deref().context("participant_client requires a org_id")?;
         let ident = self
             .participants
             .get(participant_id)
@@ -1572,7 +1572,7 @@ impl RestTaskHarness {
 
     /// The tenant context for in-process store reads (multi-participant mode).
     fn tenant_context(&self) -> Result<ah_local_db::TenantContext> {
-        let tid = self.tenant_id.as_deref().context("no tenant_id set")?;
+        let tid = self.org_id.as_deref().context("no org_id set")?;
         Ok(ah_local_db::TenantContext::new(
             ah_local_db::TenantId::new(tid).context("invalid tenant UUID")?,
         ))
@@ -1678,7 +1678,7 @@ pub struct RestTaskHarnessBuilder {
     jwt_secret: Option<String>,
 
     /// The REAL (non-default) tenant UUID the session runs in (multi-participant).
-    tenant_id: Option<String>,
+    org_id: Option<String>,
 }
 
 impl RestTaskHarnessBuilder {
@@ -1699,7 +1699,7 @@ impl RestTaskHarnessBuilder {
             log_dir: None,
             llm_provider: None,
             jwt_secret: None,
-            tenant_id: None,
+            org_id: None,
         }
     }
 
@@ -1736,7 +1736,7 @@ impl RestTaskHarnessBuilder {
             log_dir: None,
             llm_provider: None,
             jwt_secret: None,
-            tenant_id: None,
+            org_id: None,
         }
     }
 
@@ -1755,7 +1755,7 @@ impl RestTaskHarnessBuilder {
             log_dir: None,
             llm_provider: None,
             jwt_secret: None,
-            tenant_id: None,
+            org_id: None,
         }
     }
 
@@ -1919,10 +1919,10 @@ impl RestTaskHarnessBuilder {
     pub fn multi_participant_auth(
         mut self,
         jwt_secret: impl Into<String>,
-        tenant_id: impl Into<String>,
+        org_id: impl Into<String>,
     ) -> Self {
         self.jwt_secret = Some(jwt_secret.into());
-        self.tenant_id = Some(tenant_id.into());
+        self.org_id = Some(org_id.into());
         self
     }
 
@@ -2014,7 +2014,7 @@ impl RestTaskHarnessBuilder {
                     last_stop_reason: None,
                     _isolated_agent_harbor: None,
                     jwt_secret: self.jwt_secret.clone(),
-                    tenant_id: self.tenant_id.clone(),
+                    org_id: self.org_id.clone(),
                     owner_participant_id: None,
                     participants: HashMap::new(),
                     app_state: None,
@@ -2058,7 +2058,7 @@ impl RestTaskHarnessBuilder {
                     last_stop_reason: None,
                     _isolated_agent_harbor: None,
                     jwt_secret: self.jwt_secret.clone(),
-                    tenant_id: self.tenant_id.clone(),
+                    org_id: self.org_id.clone(),
                     owner_participant_id: None,
                     participants: HashMap::new(),
                     app_state: None,

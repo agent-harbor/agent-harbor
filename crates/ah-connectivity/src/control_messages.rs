@@ -9,7 +9,7 @@
 //!
 //! # Security
 //!
-//! The tenant_id in these messages MUST match the tenant_id from the executor's
+//! The org_id in these messages MUST match the org_id from the executor's
 //! SPIFFE certificate or enrollment token. The access point validates this binding
 //! before accepting any control messages.
 
@@ -28,17 +28,17 @@ use std::collections::HashMap;
 ///
 /// # Security Properties
 ///
-/// - tenant_id is immutable after connection establishment
-/// - MUST match the tenant_id in the executor's SPIFFE certificate SAN URI
-/// - MUST match the tenant_id in the executor's enrollment token (JWT)
+/// - org_id is immutable after connection establishment
+/// - MUST match the org_id in the executor's SPIFFE certificate SAN URI
+/// - MUST match the org_id in the executor's enrollment token (JWT)
 /// - Validated on every control message to prevent tenant spoofing
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuthzContext {
     /// The tenant this executor is bound to (UUID string).
     ///
-    /// This MUST be the same tenant_id that was specified during executor
+    /// This MUST be the same org_id that was specified during executor
     /// enrollment. Cross-tenant task assignment is prohibited.
-    pub tenant_id: String,
+    pub org_id: String,
 
     /// Optional project scope within the tenant.
     ///
@@ -56,15 +56,15 @@ impl AuthzContext {
     ///
     /// # Arguments
     ///
-    /// * `tenant_id` - The tenant UUID this executor belongs to
+    /// * `org_id` - The tenant UUID this executor belongs to
     ///
     /// # Security
     ///
-    /// The tenant_id MUST come from a validated source (enrollment token JWT
+    /// The org_id MUST come from a validated source (enrollment token JWT
     /// or SPIFFE certificate SAN). Do not allow arbitrary tenant IDs.
-    pub fn new(tenant_id: impl Into<String>) -> Self {
+    pub fn new(org_id: impl Into<String>) -> Self {
         Self {
-            tenant_id: tenant_id.into(),
+            org_id: org_id.into(),
             project_id: None,
             role: None,
         }
@@ -84,14 +84,14 @@ impl AuthzContext {
 
     /// Validate that this context matches the expected tenant.
     ///
-    /// Returns true if the tenant_id matches, false otherwise.
+    /// Returns true if the org_id matches, false otherwise.
     ///
     /// # Security
     ///
     /// This is used by the access point to verify that control messages
     /// come from the expected tenant and prevent cross-tenant spoofing.
     pub fn matches_tenant(&self, expected_tenant_id: &str) -> bool {
-        self.tenant_id == expected_tenant_id
+        self.org_id == expected_tenant_id
     }
 }
 
@@ -106,7 +106,7 @@ impl AuthzContext {
 /// 2. Executor opens control stream and sends Hello
 /// 3. Access point validates:
 ///    - SPIFFE certificate matches executor_id
-///    - authz_context.tenant_id matches SPIFFE SAN or JWT claim
+///    - authz_context.org_id matches SPIFFE SAN or JWT claim
 ///    - Executor is enrolled and authorized
 /// 4. Access point responds with HelloAck or rejects connection
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,7 +119,7 @@ pub struct Hello {
 
     /// Authorization context binding this executor to a tenant.
     ///
-    /// This MUST match the tenant_id from the executor's enrollment token
+    /// This MUST match the org_id from the executor's enrollment token
     /// and SPIFFE certificate. The access point validates this binding.
     pub authz_context: AuthzContext,
 
@@ -166,7 +166,7 @@ impl Hello {
     /// # Arguments
     ///
     /// * `executor_id` - Unique identifier for this executor
-    /// * `authz_context` - Authorization context with validated tenant_id
+    /// * `authz_context` - Authorization context with validated org_id
     ///
     /// # Security
     ///
@@ -216,12 +216,12 @@ impl Hello {
     /// # Security
     ///
     /// The access point MUST call this to validate that the Hello message's
-    /// tenant_id matches the tenant_id from the SPIFFE certificate or JWT.
+    /// org_id matches the org_id from the SPIFFE certificate or JWT.
     pub fn validate_tenant(&self, expected_tenant_id: &str) -> Result<(), TenantValidationError> {
         if !self.authz_context.matches_tenant(expected_tenant_id) {
             return Err(TenantValidationError::Mismatch {
                 expected: expected_tenant_id.to_string(),
-                actual: self.authz_context.tenant_id.clone(),
+                actual: self.authz_context.org_id.clone(),
             });
         }
         Ok(())
@@ -231,12 +231,12 @@ impl Hello {
 /// Error returned when tenant validation fails.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum TenantValidationError {
-    /// The tenant_id in the control message doesn't match the expected value.
+    /// The org_id in the control message doesn't match the expected value.
     #[error("tenant mismatch: expected {expected}, got {actual}")]
     Mismatch { expected: String, actual: String },
 
-    /// The tenant_id is missing from the control message.
-    #[error("tenant_id missing from control message")]
+    /// The org_id is missing from the control message.
+    #[error("org_id missing from control message")]
     Missing,
 }
 
@@ -246,10 +246,10 @@ pub enum TenantValidationError {
 /// Confirms that the executor is enrolled and authorized.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HelloAck {
-    /// The validated tenant_id that this connection is bound to.
+    /// The validated org_id that this connection is bound to.
     ///
-    /// This MUST match the tenant_id from the Hello message.
-    pub tenant_id: String,
+    /// This MUST match the org_id from the Hello message.
+    pub org_id: String,
 
     /// Whether the executor is authorized to connect.
     pub authorized: bool,
@@ -367,7 +367,7 @@ impl Heartbeat {
         if !self.authz_context.matches_tenant(expected_tenant_id) {
             return Err(TenantValidationError::Mismatch {
                 expected: expected_tenant_id.to_string(),
-                actual: self.authz_context.tenant_id.clone(),
+                actual: self.authz_context.org_id.clone(),
             });
         }
         Ok(())
@@ -654,25 +654,25 @@ pub enum ControlMessage {
 }
 
 impl ControlMessage {
-    /// Extract the tenant_id from this control message, if present.
+    /// Extract the org_id from this control message, if present.
     ///
     /// Used by the access point to validate tenant binding.
     ///
     /// Note: Tunnel messages (OpenTunnel, TunnelReady, TunnelError) do not carry
-    /// tenant_id as they are sent on streams that are already authenticated by
+    /// org_id as they are sent on streams that are already authenticated by
     /// the connection-level tenant binding.
-    pub fn tenant_id(&self) -> Option<&str> {
+    pub fn org_id(&self) -> Option<&str> {
         match self {
-            ControlMessage::Hello(h) => Some(&h.authz_context.tenant_id),
-            ControlMessage::HelloAck(ack) => Some(&ack.tenant_id),
-            ControlMessage::Heartbeat(hb) => Some(&hb.authz_context.tenant_id),
-            ControlMessage::Goodbye(g) => Some(&g.authz_context.tenant_id),
-            // Tunnel messages don't carry tenant_id - the connection itself is tenant-bound
+            ControlMessage::Hello(h) => Some(&h.authz_context.org_id),
+            ControlMessage::HelloAck(ack) => Some(&ack.org_id),
+            ControlMessage::Heartbeat(hb) => Some(&hb.authz_context.org_id),
+            ControlMessage::Goodbye(g) => Some(&g.authz_context.org_id),
+            // Tunnel messages don't carry org_id - the connection itself is tenant-bound
             ControlMessage::OpenTunnel(_) => None,
             ControlMessage::TunnelReady(_) => None,
             ControlMessage::TunnelError(_) => None,
             // FeaturesReannounce messages ride the already-authenticated
-            // control stream and don't carry tenant_id (M8.e).
+            // control stream and don't carry org_id (M8.e).
             ControlMessage::FeaturesReannounceRequest(_) => None,
             ControlMessage::FeaturesReannounceResponse(_) => None,
         }
@@ -685,16 +685,16 @@ impl ControlMessage {
     /// The access point MUST call this on every received control message
     /// to prevent tenant spoofing attacks.
     ///
-    /// Note: Tunnel messages always pass validation as they don't carry tenant_id.
+    /// Note: Tunnel messages always pass validation as they don't carry org_id.
     /// The tenant is validated at the connection level when the Hello message is received.
     pub fn validate_tenant(&self, expected_tenant_id: &str) -> Result<(), TenantValidationError> {
         match self {
             ControlMessage::Hello(h) => h.validate_tenant(expected_tenant_id),
             ControlMessage::HelloAck(ack) => {
-                if ack.tenant_id != expected_tenant_id {
+                if ack.org_id != expected_tenant_id {
                     return Err(TenantValidationError::Mismatch {
                         expected: expected_tenant_id.to_string(),
-                        actual: ack.tenant_id.clone(),
+                        actual: ack.org_id.clone(),
                     });
                 }
                 Ok(())
@@ -704,7 +704,7 @@ impl ControlMessage {
                 if !g.authz_context.matches_tenant(expected_tenant_id) {
                     return Err(TenantValidationError::Mismatch {
                         expected: expected_tenant_id.to_string(),
-                        actual: g.authz_context.tenant_id.clone(),
+                        actual: g.authz_context.org_id.clone(),
                     });
                 }
                 Ok(())
@@ -731,7 +731,7 @@ mod tests {
             .with_project("project-456")
             .with_role("executor");
 
-        assert_eq!(ctx.tenant_id, "tenant-123");
+        assert_eq!(ctx.org_id, "tenant-123");
         assert_eq!(ctx.project_id, Some("project-456".to_string()));
         assert_eq!(ctx.role, Some("executor".to_string()));
     }
@@ -751,7 +751,7 @@ mod tests {
             .with_label("os", "linux");
 
         assert_eq!(hello.executor_id, "executor-1");
-        assert_eq!(hello.authz_context.tenant_id, "tenant-123");
+        assert_eq!(hello.authz_context.org_id, "tenant-123");
         assert_eq!(hello.resources.get("cpu"), Some(&"4".to_string()));
         assert_eq!(hello.labels.get("os"), Some(&"linux".to_string()));
     }
@@ -784,9 +784,9 @@ mod tests {
         let heartbeat = ControlMessage::Heartbeat(Heartbeat::new(authz.clone(), 0, 10));
         let goodbye = ControlMessage::Goodbye(Goodbye::new(authz, "shutdown"));
 
-        assert_eq!(hello.tenant_id(), Some("tenant-123"));
-        assert_eq!(heartbeat.tenant_id(), Some("tenant-123"));
-        assert_eq!(goodbye.tenant_id(), Some("tenant-123"));
+        assert_eq!(hello.org_id(), Some("tenant-123"));
+        assert_eq!(heartbeat.org_id(), Some("tenant-123"));
+        assert_eq!(goodbye.org_id(), Some("tenant-123"));
     }
 
     #[test]
@@ -909,15 +909,15 @@ mod tests {
 
     #[test]
     fn test_tunnel_messages_no_tenant_id() {
-        // Tunnel messages should return None for tenant_id
+        // Tunnel messages should return None for org_id
         let open = ControlMessage::OpenTunnel(OpenTunnel::ssh());
-        assert_eq!(open.tenant_id(), None);
+        assert_eq!(open.org_id(), None);
 
         let ready = ControlMessage::TunnelReady(TunnelReady::new("127.0.0.1:22"));
-        assert_eq!(ready.tenant_id(), None);
+        assert_eq!(ready.org_id(), None);
 
         let error = ControlMessage::TunnelError(TunnelError::new("error"));
-        assert_eq!(error.tenant_id(), None);
+        assert_eq!(error.org_id(), None);
     }
 
     #[test]
@@ -986,7 +986,7 @@ mod tests {
             "executor_id": "executor-legacy",
             "version": "1.0.0",
             "authz_context": {
-                "tenant_id": "tenant-123",
+                "org_id": "tenant-123",
                 "project_id": null,
                 "role": null
             },
@@ -998,7 +998,7 @@ mod tests {
         let hello: Hello = serde_json::from_str(legacy_json)
             .expect("legacy Hello (no features / no feature_set_hash) must still deserialize");
         assert_eq!(hello.executor_id, "executor-legacy");
-        assert_eq!(hello.authz_context.tenant_id, "tenant-123");
+        assert_eq!(hello.authz_context.org_id, "tenant-123");
         assert!(
             hello.features.is_empty(),
             "missing `features` must default to an empty Vec"
@@ -1013,7 +1013,7 @@ mod tests {
             "type": "hello",
             "executor_id": "executor-legacy",
             "version": "1.0.0",
-            "authz_context": {"tenant_id": "tenant-123", "project_id": null, "role": null},
+            "authz_context": {"org_id": "tenant-123", "project_id": null, "role": null},
             "resources": {},
             "labels": {},
             "connected_at": "2026-06-08T12:00:00Z"
@@ -1119,7 +1119,7 @@ mod tests {
     fn heartbeat_pre_m8e_json_still_deserializes() {
         let legacy_json = r#"{
             "authz_context": {
-                "tenant_id": "tenant-123",
+                "org_id": "tenant-123",
                 "project_id": null,
                 "role": null
             },
@@ -1147,7 +1147,7 @@ mod tests {
         // Same property must hold inside the ControlMessage envelope.
         let envelope_json = r#"{
             "type": "heartbeat",
-            "authz_context": {"tenant_id": "tenant-123", "project_id": null, "role": null},
+            "authz_context": {"org_id": "tenant-123", "project_id": null, "role": null},
             "running_tasks": 0,
             "load": null,
             "free_slots": 4,
@@ -1259,8 +1259,8 @@ mod tests {
         assert_eq!(env_resp_back, env_resp);
     }
 
-    /// FeaturesReannounce messages do not carry a tenant_id (they ride
-    /// on the already-authenticated control connection). `tenant_id()`
+    /// FeaturesReannounce messages do not carry a org_id (they ride
+    /// on the already-authenticated control connection). `org_id()`
     /// returns `None`, and `validate_tenant` always succeeds —
     /// mirroring the OpenTunnel/TunnelReady/TunnelError contract.
     #[test]
@@ -1268,13 +1268,13 @@ mod tests {
         let req = ControlMessage::FeaturesReannounceRequest(
             FeaturesReannounceRequest::hash_mismatch("executor-1"),
         );
-        assert_eq!(req.tenant_id(), None);
+        assert_eq!(req.org_id(), None);
         assert!(req.validate_tenant("any-tenant").is_ok());
 
         let resp = ControlMessage::FeaturesReannounceResponse(
             FeaturesReannounceResponse::from_features(sample_features()),
         );
-        assert_eq!(resp.tenant_id(), None);
+        assert_eq!(resp.org_id(), None);
         assert!(resp.validate_tenant("any-tenant").is_ok());
     }
 }

@@ -5,7 +5,7 @@
 //!
 //! Persistent records that pin a group chat room (Telegram group/super,
 //! Slack channel, Discord channel, Teams channel, Zulip stream/topic, ...)
-//! to a single Agent Harbor `(tenant_id, workspace_id)` pair.  Created by
+//! to a single Agent Harbor `(org_id, workspace_id)` pair.  Created by
 //! the per-network `/connect <token>` (Flow A) handler when someone in
 //! the room consumes a WebUI-minted room-token, or by an in-room picker
 //! (Flow B, M7 Slice 2) where a privately-bound user selects a workspace
@@ -17,7 +17,7 @@
 //!
 //! Crucially, the uniqueness constraint is on
 //! `(channel_type, platform_chat_id)` **only** (not including
-//! `tenant_id`) per the spec: a chat room is pinned to exactly one
+//! `org_id`) per the spec: a chat room is pinned to exactly one
 //! workspace.  This is the structural difference from
 //! [`crate::ChatBindingStore`] (per-user bindings), which allows the
 //! same platform user to bind to multiple tenants.
@@ -40,7 +40,7 @@ pub struct ChatRoomBinding {
     /// channel id (`C…`/`G…`/`D…`); for Discord the channel snowflake; etc.
     pub platform_chat_id: String,
     /// UUID of the tenant the workspace lives in.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Workspace this room is pinned to.
     pub workspace_id: String,
     /// AH user id who authorized the binding.  Flow A: the WebUI-minted
@@ -85,7 +85,7 @@ pub enum ChatRoomBindingError {
 ///
 /// All fields are optional.  When all are `None`, every binding is
 /// returned — callers that care about access control filter beforehand
-/// (typically by `tenant_id` from the request's [`ah_local_db::TenantContext`]).
+/// (typically by `org_id` from the request's [`ah_local_db::TenantContext`]).
 #[derive(Debug, Clone, Default)]
 pub struct ListFilter {
     /// Restrict to bindings where `bound_by_ah_user_id == this`.
@@ -93,7 +93,7 @@ pub struct ListFilter {
     /// Restrict to bindings of one chat platform (`"telegram"`, …).
     pub channel_type: Option<String>,
     /// Restrict to one tenant.
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     /// Restrict to one workspace.
     pub workspace_id: Option<String>,
 }
@@ -116,7 +116,7 @@ impl ChatRoomBindingStore {
     ///
     /// If a row already exists for the same
     /// `(channel_type, platform_chat_id)` — active OR revoked — it is
-    /// updated in place: `workspace_id`, `tenant_id`, and
+    /// updated in place: `workspace_id`, `org_id`, and
     /// `bound_by_ah_user_id` are overwritten, `bound_at` is refreshed,
     /// and `revoked_at` is cleared.  This matches the unique-when-active
     /// index — at most one row per room can be active at any time.
@@ -124,7 +124,7 @@ impl ChatRoomBindingStore {
         &self,
         channel_type: &str,
         platform_chat_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         workspace_id: &str,
         bound_by_ah_user_id: &str,
     ) -> Result<ChatRoomBinding, ChatRoomBindingError> {
@@ -148,7 +148,7 @@ impl ChatRoomBindingStore {
             sqlx::query(
                 r#"
                 UPDATE chat_room_bindings
-                SET tenant_id = ?,
+                SET org_id = ?,
                     workspace_id = ?,
                     bound_by_ah_user_id = ?,
                     bound_at = ?,
@@ -156,7 +156,7 @@ impl ChatRoomBindingStore {
                 WHERE id = ?
                 "#,
             )
-            .bind(tenant_id)
+            .bind(org_id)
             .bind(workspace_id)
             .bind(bound_by_ah_user_id)
             .bind(&now)
@@ -169,14 +169,14 @@ impl ChatRoomBindingStore {
         sqlx::query(
             r#"
             INSERT INTO chat_room_bindings
-                (channel_type, platform_chat_id, tenant_id, workspace_id,
+                (channel_type, platform_chat_id, org_id, workspace_id,
                  bound_by_ah_user_id, bound_at, revoked_at)
             VALUES (?, ?, ?, ?, ?, ?, NULL)
             "#,
         )
         .bind(channel_type)
         .bind(platform_chat_id)
-        .bind(tenant_id)
+        .bind(org_id)
         .bind(workspace_id)
         .bind(bound_by_ah_user_id)
         .bind(&now)
@@ -198,7 +198,7 @@ impl ChatRoomBindingStore {
     ) -> Result<Option<ChatRoomBinding>, ChatRoomBindingError> {
         let row = sqlx::query(
             r#"
-            SELECT id, channel_type, platform_chat_id, tenant_id, workspace_id,
+            SELECT id, channel_type, platform_chat_id, org_id, workspace_id,
                    bound_by_ah_user_id, bound_at, revoked_at
             FROM chat_room_bindings
             WHERE id = ?
@@ -222,7 +222,7 @@ impl ChatRoomBindingStore {
     ) -> Result<Option<ChatRoomBinding>, ChatRoomBindingError> {
         let row = sqlx::query(
             r#"
-            SELECT id, channel_type, platform_chat_id, tenant_id, workspace_id,
+            SELECT id, channel_type, platform_chat_id, org_id, workspace_id,
                    bound_by_ah_user_id, bound_at, revoked_at
             FROM chat_room_bindings
             WHERE channel_type = ? AND platform_chat_id = ?
@@ -254,15 +254,15 @@ impl ChatRoomBindingStore {
         if filter.channel_type.is_some() {
             conditions.push("channel_type = ?");
         }
-        if filter.tenant_id.is_some() {
-            conditions.push("tenant_id = ?");
+        if filter.org_id.is_some() {
+            conditions.push("org_id = ?");
         }
         if filter.workspace_id.is_some() {
             conditions.push("workspace_id = ?");
         }
 
         let mut sql = String::from(
-            "SELECT id, channel_type, platform_chat_id, tenant_id, workspace_id, \
+            "SELECT id, channel_type, platform_chat_id, org_id, workspace_id, \
              bound_by_ah_user_id, bound_at, revoked_at FROM chat_room_bindings",
         );
         if !conditions.is_empty() {
@@ -278,7 +278,7 @@ impl ChatRoomBindingStore {
         if let Some(v) = filter.channel_type.as_deref() {
             query = query.bind(v);
         }
-        if let Some(v) = filter.tenant_id.as_deref() {
+        if let Some(v) = filter.org_id.as_deref() {
             query = query.bind(v);
         }
         if let Some(v) = filter.workspace_id.as_deref() {
@@ -350,7 +350,7 @@ fn row_to_binding(row: sqlx::any::AnyRow) -> ChatRoomBinding {
         id: row.try_get("id").unwrap_or(0),
         channel_type: row.try_get("channel_type").unwrap_or_default(),
         platform_chat_id: row.try_get("platform_chat_id").unwrap_or_default(),
-        tenant_id: row.try_get("tenant_id").unwrap_or_default(),
+        org_id: row.try_get("org_id").unwrap_or_default(),
         workspace_id: row.try_get("workspace_id").unwrap_or_default(),
         bound_by_ah_user_id: row.try_get("bound_by_ah_user_id").unwrap_or_default(),
         bound_at: row.try_get("bound_at").unwrap_or_default(),
@@ -386,7 +386,7 @@ mod tests {
             .expect("upsert");
         assert_eq!(binding.channel_type, "telegram");
         assert_eq!(binding.platform_chat_id, "-100200300");
-        assert_eq!(binding.tenant_id, TENANT_A);
+        assert_eq!(binding.org_id, TENANT_A);
         assert_eq!(binding.workspace_id, "ws-1");
         assert_eq!(binding.bound_by_ah_user_id, "user-a");
         assert!(binding.is_active());
@@ -414,7 +414,7 @@ mod tests {
         // Filter: by tenant.
         let by_tenant = store
             .list(ListFilter {
-                tenant_id: Some(TENANT_A.to_string()),
+                org_id: Some(TENANT_A.to_string()),
                 ..Default::default()
             })
             .await
@@ -473,7 +473,7 @@ mod tests {
             .await
             .expect("rebind");
         assert!(rebind.is_active());
-        assert_eq!(rebind.tenant_id, TENANT_B);
+        assert_eq!(rebind.org_id, TENANT_B);
         assert_eq!(rebind.workspace_id, "ws-2");
         assert_eq!(rebind.bound_by_ah_user_id, "user-b");
 
@@ -503,7 +503,7 @@ mod tests {
         let result = sqlx::query(
             r#"
             INSERT INTO chat_room_bindings
-                (channel_type, platform_chat_id, tenant_id, workspace_id,
+                (channel_type, platform_chat_id, org_id, workspace_id,
                  bound_by_ah_user_id, bound_at, revoked_at)
             VALUES (?, ?, ?, ?, ?, ?, NULL)
             "#,
@@ -528,7 +528,7 @@ mod tests {
         let result = sqlx::query(
             r#"
             INSERT INTO chat_room_bindings
-                (channel_type, platform_chat_id, tenant_id, workspace_id,
+                (channel_type, platform_chat_id, org_id, workspace_id,
                  bound_by_ah_user_id, bound_at, revoked_at)
             VALUES (?, ?, ?, ?, ?, ?, NULL)
             "#,

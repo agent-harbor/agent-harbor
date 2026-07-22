@@ -57,7 +57,7 @@ async fn slack_post_message_roundtrip() {
         id: "1".to_string(),
         channel_type: SLACK_CHANNEL_TYPE.to_string(),
         bot_handle: "agent-harbor".to_string(),
-        tenant_id: "default".to_string(),
+        org_id: "default".to_string(),
         extra,
     };
 

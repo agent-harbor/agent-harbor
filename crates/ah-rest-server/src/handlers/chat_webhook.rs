@@ -512,7 +512,7 @@ async fn handle_slack_block_actions(
                 "slack",
                 &user_id,
                 &im_channel_id,
-                &claims.tenant_id,
+                &claims.org_id,
                 &claims.ah_user_id,
             )
             .await
@@ -528,7 +528,7 @@ async fn handle_slack_block_actions(
             install_id = install.id,
             slack_user_id = %user_id,
             ah_user_id = %claims.ah_user_id,
-            tenant_id = %claims.tenant_id,
+            org_id = %claims.org_id,
             "chat_webhook/slack: ah_connect_bind binding created"
         );
     }
@@ -572,7 +572,7 @@ async fn handle_slack_ah_room_bind(
     // matching workspace_id manually so the button click survives
     // re-orderings of the underlying choices vector.
     //
-    // We need the captured ah_user_id + tenant_id from the picker
+    // We need the captured ah_user_id + org_id from the picker
     // entry to write the binding row.  Drain the user's picker via
     // PickerState's internal API:
     let pick = match state.chat_picker_state.consume_by_workspace(
@@ -611,7 +611,7 @@ async fn handle_slack_ah_room_bind(
         .clone()
         .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
     let allowed = match access_checker
-        .has_access(&pick.tenant_id, &workspace_id, &pick.ah_user_id)
+        .has_access(&pick.org_id, &workspace_id, &pick.ah_user_id)
         .await
     {
         Ok(b) => b,
@@ -644,7 +644,7 @@ async fn handle_slack_ah_room_bind(
         .upsert(
             "slack",
             channel_id,
-            &pick.tenant_id,
+            &pick.org_id,
             &workspace_id,
             &pick.ah_user_id,
         )
@@ -1269,7 +1269,7 @@ async fn handle_github_flow_a_token(
         .clone()
         .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
     let allowed = match access_checker
-        .has_access(&claims.tenant_id, &workspace_id, &claims.ah_user_id)
+        .has_access(&claims.org_id, &workspace_id, &claims.ah_user_id)
         .await
     {
         Ok(b) => b,
@@ -1309,7 +1309,7 @@ async fn handle_github_flow_a_token(
             channel_type: "github".to_string(),
             platform_project_id: event.repo_id.clone(),
             platform_project_path: Some(path),
-            tenant_id: claims.tenant_id.clone(),
+            org_id: claims.org_id.clone(),
             workspace_id: workspace_id.clone(),
             bound_by_ah_user_id: claims.ah_user_id.clone(),
         })
@@ -1350,7 +1350,7 @@ async fn handle_github_flow_b_open_picker(
             // Also try matching on `platform_chat_id == commenter`
             // (where the OAuth path stored the login).  Look up by
             // scanning the listing for the channel_type — the install's
-            // tenant_id is the authoritative scope here.
+            // org_id is the authoritative scope here.
             None
         }
         Err(err) => {
@@ -1412,7 +1412,7 @@ async fn handle_github_flow_b_open_picker(
         &event.repo_id,
         &event.commenter,
         &binding.ah_user_id,
-        &binding.tenant_id,
+        &binding.org_id,
         choices.clone(),
     );
 
@@ -1452,7 +1452,7 @@ async fn handle_github_picker_select(
         .clone()
         .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
     let allowed = match access_checker
-        .has_access(&pick.tenant_id, &pick.choice.workspace_id, &pick.ah_user_id)
+        .has_access(&pick.org_id, &pick.choice.workspace_id, &pick.ah_user_id)
         .await
     {
         Ok(b) => b,
@@ -1485,7 +1485,7 @@ async fn handle_github_picker_select(
             channel_type: "github".to_string(),
             platform_project_id: event.repo_id.clone(),
             platform_project_path: Some(path),
-            tenant_id: pick.tenant_id.clone(),
+            org_id: pick.org_id.clone(),
             workspace_id: pick.choice.workspace_id.clone(),
             bound_by_ah_user_id: pick.ah_user_id.clone(),
         })
@@ -1566,15 +1566,15 @@ fn resolve_github_client(state: &AppState, install: &ChatOrgInstall) -> Arc<dyn 
 /// re-populated under the tenant DEK).  Used by the GitLab + Linear
 /// dispatch paths so the outbound API client sees usable bearer tokens
 /// while the persisted row keeps ciphertext only.  Best-effort: a row
-/// with an invalid `tenant_id` is returned unchanged.
+/// with an invalid `org_id` is returned unchanged.
 async fn install_with_decrypted_tokens(
     state: &AppState,
     install: &ChatOrgInstall,
 ) -> ChatOrgInstall {
-    let Ok(tenant_id) = ah_local_db::TenantId::new(&install.tenant_id) else {
+    let Ok(org_id) = ah_local_db::TenantId::new(&install.org_id) else {
         return install.clone();
     };
-    let tenant = ah_local_db::TenantContext::new(tenant_id);
+    let tenant = ah_local_db::TenantContext::new(org_id);
     let decrypted = crate::oauth_token_crypto::decrypt_metadata_tokens(
         state,
         &tenant,
@@ -2055,7 +2055,7 @@ async fn handle_gitlab_flow_a_token(
         .clone()
         .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
     let allowed = match access_checker
-        .has_access(&claims.tenant_id, &workspace_id, &claims.ah_user_id)
+        .has_access(&claims.org_id, &workspace_id, &claims.ah_user_id)
         .await
     {
         Ok(b) => b,
@@ -2093,7 +2093,7 @@ async fn handle_gitlab_flow_a_token(
             channel_type: "gitlab".to_string(),
             platform_project_id: project_id_str,
             platform_project_path: Some(event.project_path.clone()),
-            tenant_id: claims.tenant_id.clone(),
+            org_id: claims.org_id.clone(),
             workspace_id: workspace_id.clone(),
             bound_by_ah_user_id: claims.ah_user_id.clone(),
         })
@@ -2186,7 +2186,7 @@ async fn handle_gitlab_flow_b_open_picker(
         &project_id_str,
         &commenter_id_str,
         &binding.ah_user_id,
-        &binding.tenant_id,
+        &binding.org_id,
         choices.clone(),
     );
 
@@ -2228,7 +2228,7 @@ async fn handle_gitlab_picker_select(
         .clone()
         .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
     let allowed = match access_checker
-        .has_access(&pick.tenant_id, &pick.choice.workspace_id, &pick.ah_user_id)
+        .has_access(&pick.org_id, &pick.choice.workspace_id, &pick.ah_user_id)
         .await
     {
         Ok(b) => b,
@@ -2259,7 +2259,7 @@ async fn handle_gitlab_picker_select(
             channel_type: "gitlab".to_string(),
             platform_project_id: project_id_str,
             platform_project_path: Some(event.project_path.clone()),
-            tenant_id: pick.tenant_id.clone(),
+            org_id: pick.org_id.clone(),
             workspace_id: pick.choice.workspace_id.clone(),
             bound_by_ah_user_id: pick.ah_user_id.clone(),
         })
@@ -2627,7 +2627,7 @@ async fn handle_linear_flow_a_token(
         .clone()
         .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
     let allowed = match access_checker
-        .has_access(&claims.tenant_id, &workspace_id, &claims.ah_user_id)
+        .has_access(&claims.org_id, &workspace_id, &claims.ah_user_id)
         .await
     {
         Ok(b) => b,
@@ -2666,7 +2666,7 @@ async fn handle_linear_flow_a_token(
             channel_type: "linear".to_string(),
             platform_project_id: team_id.clone(),
             platform_project_path: None,
-            tenant_id: claims.tenant_id.clone(),
+            org_id: claims.org_id.clone(),
             workspace_id: workspace_id.clone(),
             bound_by_ah_user_id: claims.ah_user_id.clone(),
         })
@@ -2766,7 +2766,7 @@ async fn handle_linear_flow_b_open_picker(
         &picker_key,
         &event.actor_id,
         &binding.ah_user_id,
-        &binding.tenant_id,
+        &binding.org_id,
         choices.clone(),
     );
 
@@ -2811,7 +2811,7 @@ async fn handle_linear_picker_select(
         .clone()
         .unwrap_or_else(|| Arc::new(crate::channel_inbound::AllowAllAccess));
     let allowed = match access_checker
-        .has_access(&pick.tenant_id, &pick.choice.workspace_id, &pick.ah_user_id)
+        .has_access(&pick.org_id, &pick.choice.workspace_id, &pick.ah_user_id)
         .await
     {
         Ok(b) => b,
@@ -2847,7 +2847,7 @@ async fn handle_linear_picker_select(
             channel_type: "linear".to_string(),
             platform_project_id: team_id.clone(),
             platform_project_path: None,
-            tenant_id: pick.tenant_id.clone(),
+            org_id: pick.org_id.clone(),
             workspace_id: pick.choice.workspace_id.clone(),
             bound_by_ah_user_id: pick.ah_user_id.clone(),
         })

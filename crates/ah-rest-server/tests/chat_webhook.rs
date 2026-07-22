@@ -150,7 +150,7 @@ async fn chat_webhook_routes_by_network_segment() {
     let _ = notifier
         .publish(ah_bot_manager::ChannelChangeEvent::Inserted {
             channel_id: row_id.clone(),
-            tenant_id: tenant.tenant_id().as_str().to_string(),
+            org_id: tenant.org_id().as_str().to_string(),
         })
         .await;
 

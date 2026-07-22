@@ -290,7 +290,7 @@ async fn agent_tool_chat_get_user_and_list_room_members() {
     assert_eq!(user["username"], "alice");
     assert_eq!(user["display_name"], "Alice Anderson");
     let ah = &body["ah_binding_status"];
-    assert_eq!(ah["tenant_id"], DEFAULT_TENANT_ID);
+    assert_eq!(ah["org_id"], DEFAULT_TENANT_ID);
 
     // chat_get_user(bob) → UNBOUND (no binding row).
     let resp = client
@@ -330,7 +330,7 @@ async fn agent_tool_chat_get_user_and_list_room_members() {
     // Alice is enriched; bob + carol are not.
     let alice = members.iter().find(|m| m["username"] == "alice").expect("alice present");
     assert_eq!(alice["status"], "creator");
-    assert_eq!(alice["ah_binding_status"]["tenant_id"], DEFAULT_TENANT_ID);
+    assert_eq!(alice["ah_binding_status"]["org_id"], DEFAULT_TENANT_ID);
     let bob = members.iter().find(|m| m["username"] == "bob").expect("bob present");
     assert_eq!(bob["status"], "administrator");
     assert!(

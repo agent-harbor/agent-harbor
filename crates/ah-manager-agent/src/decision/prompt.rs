@@ -157,18 +157,18 @@ impl PromptAssembler {
         // Routing-dependent variables. The workspace-pinned path fills the
         // single-workspace pin; the personal-assistant path fills the
         // reachable-workspaces set + the (possibly empty) DM pin.
-        let (tenant_id, workspace_id, workspace_summary, user_tenants_workspaces, pinned_workspace) =
+        let (org_id, workspace_id, workspace_summary, user_tenants_workspaces, pinned_workspace) =
             match &c.routing {
                 ChannelRouting::WorkspacePinned {
-                    tenant_id,
+                    org_id,
                     workspace_id,
                     workspace_project_summary,
                 } => (
-                    tenant_id.clone(),
+                    org_id.clone(),
                     workspace_id.clone(),
                     workspace_project_summary.clone().unwrap_or_else(|| empty.clone()),
                     "(workspace-pinned — not applicable)".to_string(),
-                    format!("{tenant_id}/{workspace_id}"),
+                    format!("{org_id}/{workspace_id}"),
                 ),
                 ChannelRouting::PersonalAssistantDm {
                     reachable_workspaces,
@@ -185,14 +185,14 @@ impl PromptAssembler {
                                     .as_deref()
                                     .map(|a| format!(" ({a})"))
                                     .unwrap_or_default();
-                                format!("- {}/{}{}", w.tenant_id, w.workspace_id, activity)
+                                format!("- {}/{}{}", w.org_id, w.workspace_id, activity)
                             })
                             .collect::<Vec<_>>()
                             .join("\n")
                     };
                     let pin = pinned_workspace
                         .as_ref()
-                        .map(|p| format!("{}/{}", p.tenant_id, p.workspace_id))
+                        .map(|p| format!("{}/{}", p.org_id, p.workspace_id))
                         .unwrap_or_else(|| "(none — disambiguate)".to_string());
                     (String::new(), String::new(), empty.clone(), list, pin)
                 }
@@ -209,7 +209,7 @@ impl PromptAssembler {
                 "AUTHORIZATION_SCOPE",
                 c.authorization_scope.tag().to_string(),
             ),
-            ("TENANT_ID", tenant_id),
+            ("TENANT_ID", org_id),
             ("WORKSPACE_ID", workspace_id),
             ("WORKSPACE_PROJECT_SUMMARY", workspace_summary),
             ("RELATED_TASKS_SESSIONS", related),

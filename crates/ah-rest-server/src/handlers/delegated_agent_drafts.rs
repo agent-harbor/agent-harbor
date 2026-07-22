@@ -106,7 +106,7 @@ async fn require_agent_in_tenant(
     tenant_ctx: &TenantContext,
     agent_id: &str,
 ) -> Result<(), axum::response::Response> {
-    match store(state).get_agent(agent_id, tenant_ctx.tenant_id().as_str()).await {
+    match store(state).get_agent(agent_id, tenant_ctx.org_id().as_str()).await {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(not_found_for("delegated_agent", agent_id)),
         Err(e) => Err(db_error(e)),
@@ -123,7 +123,7 @@ async fn load_draft_for_tenant(
     draft_id: &str,
 ) -> Result<ah_local_db::PendingDraft, axum::response::Response> {
     require_agent_in_tenant(state, tenant_ctx, agent_id).await?;
-    match store(state).get_draft(draft_id, tenant_ctx.tenant_id().as_str()).await {
+    match store(state).get_draft(draft_id, tenant_ctx.org_id().as_str()).await {
         Ok(Some(d)) if d.delegated_agent_id == agent_id => Ok(d),
         Ok(_) => Err(not_found_for("delegated_agent_draft", draft_id)),
         Err(e) => Err(db_error(e)),
@@ -236,7 +236,7 @@ async fn send_via_transport_if_wired(
     // Resolve the agent snapshot for the dispatcher.
     let store = store(state);
     let agent = match store
-        .get_agent(&decided.delegated_agent_id, tenant_ctx.tenant_id().as_str())
+        .get_agent(&decided.delegated_agent_id, tenant_ctx.org_id().as_str())
         .await
     {
         Ok(Some(a)) => a,
@@ -268,7 +268,7 @@ async fn send_via_transport_if_wired(
             match store
                 .mark_draft_sent(
                     &decided.id,
-                    tenant_ctx.tenant_id().as_str(),
+                    tenant_ctx.org_id().as_str(),
                     receipt.sent_at,
                     &receipt.platform_message_id,
                     &receipt.adapter_extras,
@@ -384,7 +384,7 @@ pub async fn list_drafts(
     };
     let filter = ListDraftsFilter {
         delegated_agent_id: agent_id.clone(),
-        tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
+        org_id: tenant_ctx.org_id().as_str().to_string(),
         status,
         limit: query.limit.unwrap_or(0),
     };
@@ -446,7 +446,7 @@ pub async fn approve_draft(
     match store(&state)
         .record_decision(
             &draft_id,
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             DbDraftDecision::Approve,
             &approver,
             None,
@@ -498,7 +498,7 @@ pub async fn reject_draft(
     match store(&state)
         .record_decision(
             &draft_id,
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             DbDraftDecision::Reject,
             &approver,
             None,
@@ -571,7 +571,7 @@ pub async fn edit_then_send_draft(
     match store(&state)
         .record_decision(
             &draft_id,
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             DbDraftDecision::EditAndApprove,
             &approver,
             Some(&body.edited_body),

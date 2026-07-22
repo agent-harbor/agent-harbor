@@ -91,7 +91,7 @@ pub async fn create_snapshot(
         session_id: request.session_id,
         branch_id: request.branch_id,
         name: request.name,
-        tenant_id: Some(tenant_id_string(&tenant_ctx)),
+        org_id: Some(tenant_id_string(&tenant_ctx)),
     })?;
 
     Ok((StatusCode::CREATED, Json(snapshot)))
@@ -250,7 +250,7 @@ async fn tenant_owns_snapshot_workspace(
         return Ok(true);
     }
 
-    let tenant_id = tenant_id_string(tenant_ctx);
+    let org_id = tenant_id_string(tenant_ctx);
     let sessions = state
         .session_store
         .list_sessions_for_tenant(
@@ -258,11 +258,11 @@ async fn tenant_owns_snapshot_workspace(
                 status: None,
                 agent: None,
                 project_id: None,
-                tenant_id: None,
+                org_id: None,
                 task_id: None,
                 ..FilterQuery::default()
             },
-            &tenant_id,
+            &org_id,
             false,
         )
         .await

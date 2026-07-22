@@ -206,8 +206,8 @@ fn bearer_for(user_id: &str, email: &str) -> String {
     let claims = AccessTokenClaims {
         sub: user_id.to_string(),
         email: email.to_string(),
-        org_id: None,
         tenant_id: None,
+        org_id: None,
         role: None,
         iss: config.issuer.clone(),
         aud: config.audience.clone(),
@@ -233,7 +233,7 @@ async fn create_user(pool: &AnyPool, email: &str) -> String {
 async fn create_org(pool: &AnyPool, slug: &str, owner_id: &str) -> String {
     let org_id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO tenants (id, name, slug, status, plan) \
+        "INSERT INTO orgs (id, name, slug, status, plan) \
          VALUES ($1::uuid, $2, $3, 'active', 'team')",
     )
     .bind(&org_id)

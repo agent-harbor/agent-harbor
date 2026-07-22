@@ -463,7 +463,7 @@ fn remote_rest_create_task_request_for_session(
     };
 
     Ok(CreateTaskRequest {
-        tenant_id: session.tenant_id.clone(),
+        org_id: session.org_id.clone(),
         project_id: session.project_id.clone(),
         prompt: session.task.prompt.clone(),
         repo: RepoConfig {
@@ -1949,7 +1949,7 @@ impl TaskExecutor {
             status: Some(SessionStatus::Completed.to_string()),
             agent: None,
             project_id: None,
-            tenant_id: None,
+            org_id: None,
             task_id: None,
             ..Default::default()
         };
@@ -2239,7 +2239,7 @@ impl TaskExecutor {
             status: None,
             agent: None,
             project_id: None,
-            tenant_id: None,
+            org_id: None,
             task_id: None,
             ..Default::default()
         };
@@ -4176,8 +4176,8 @@ impl TaskExecutor {
     }
 
     async fn reconcile_parent_task_after_session_terminal(&self, session_id: &str) -> Result<()> {
-        let tenant_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
-        let tenant = tenant_id
+        let org_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
+        let tenant = org_id
             .as_deref()
             .and_then(|id| TenantId::new(id).ok())
             .map(TenantContext::new)
@@ -7056,9 +7056,9 @@ fn launch_layer4_environment(
 }
 
 fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
-    match session.tenant_id.as_deref() {
-        Some(tenant_id) => Ok(TenantContext::new(
-            TenantId::new(tenant_id)
+    match session.org_id.as_deref() {
+        Some(org_id) => Ok(TenantContext::new(
+            TenantId::new(org_id)
                 .map_err(|err| anyhow::anyhow!("invalid session tenant id: {err}"))?,
         )),
         None => Ok(TenantContext::default()),
@@ -8170,7 +8170,7 @@ mod tests {
     async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result<()> {
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: "verify recorder events".into(),
             repo: RepoConfig {
@@ -8289,7 +8289,7 @@ mod tests {
 
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: "verify thought linkification".into(),
             repo: RepoConfig {
@@ -8473,7 +8473,7 @@ mod tests {
 
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: "verify terminal linkification".into(),
             repo: RepoConfig {
@@ -8667,7 +8667,7 @@ mod tests {
     async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Result<()> {
         let store = Arc::new(InMemorySessionStore::new());
         let request = CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: "verify runner registration".into(),
             repo: RepoConfig {
@@ -8771,7 +8771,7 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let request = CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: "verify stop task".into(),
             repo: RepoConfig {
@@ -9253,7 +9253,7 @@ mod tests {
 
     fn make_request() -> CreateTaskRequest {
         CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: "hello".into(),
             repo: RepoConfig {
@@ -11007,7 +11007,7 @@ mod tests {
 
         // Build a CreateTaskRequest similar to what the REST handler receives.
         let request = CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: "e2e starting point integration test".into(),
             repo: RepoConfig {
@@ -11213,7 +11213,7 @@ mod tests {
         runtime_type: RuntimeType,
     ) -> CreateTaskRequest {
         CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: "m64 image-backed starting point launch".into(),
             repo: RepoConfig {
@@ -12432,7 +12432,7 @@ mod tests {
 
         let repo_url = "https://example.test/m64-clean-remote-rest-start-task.git";
         let commit = "abc123m64cleanremotestarttask";
-        let tenant_id = "00000000-0000-0000-0000-000000000000";
+        let org_id = "00000000-0000-0000-0000-000000000000";
         let tenant = TenantContext::default();
         let source_dir = tempfile::tempdir()?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -12473,7 +12473,7 @@ mod tests {
             Some("clean".to_string()),
             RuntimeType::Devcontainer,
         );
-        request.tenant_id = Some(tenant_id.to_string());
+        request.org_id = Some(org_id.to_string());
         request.project_id = Some("project-m64".to_string());
         request.labels.insert("purpose".to_string(), "remote-rest-dispatch".to_string());
         request.llm_provider = Some(test_llm_provider(Some("remote-model")));
@@ -12568,7 +12568,7 @@ mod tests {
         );
         assert_eq!(delegated.working_copy_mode.as_deref(), Some("in_place"));
         assert_eq!(delegated.from_snapshot, None);
-        assert_eq!(delegated.tenant_id.as_deref(), Some(tenant_id));
+        assert_eq!(delegated.org_id.as_deref(), Some(org_id));
         assert_eq!(delegated.project_id.as_deref(), Some("project-m64"));
         assert_eq!(delegated.prompt, request.prompt);
         assert_eq!(

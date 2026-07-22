@@ -32,7 +32,7 @@ pub struct SessionSuggestionRecord {
     /// The session the proposal targets.
     pub session_id: String,
     /// The owning tenant.
-    pub tenant_id: String,
+    pub org_id: String,
     /// The share grant the suggester came through, when via a share token.
     pub grant_id: Option<String>,
     /// The suggester's roster participant id.
@@ -82,7 +82,7 @@ pub struct NewSessionSuggestion {
     /// Target session.
     pub session_id: String,
     /// Owning tenant.
-    pub tenant_id: String,
+    pub org_id: String,
     /// The share grant the suggester came through, when via a share token.
     pub grant_id: Option<String>,
     /// The suggester's roster participant id.
@@ -111,7 +111,7 @@ pub struct SessionSuggestionStore<'a> {
     pool: &'a AnyPool,
 }
 
-const SELECT_COLS: &str = "id, session_id, tenant_id, grant_id, suggester_id, suggester_kind, \
+const SELECT_COLS: &str = "id, session_id, org_id, grant_id, suggester_id, suggester_kind, \
      suggester_display, suggester_trust, category, body, status, hold_reason, edited_body, \
      decided_by, decided_at, reason, correlated_notification_id, created_at";
 
@@ -125,7 +125,7 @@ impl<'a> SessionSuggestionStore<'a> {
         Ok(SessionSuggestionRecord {
             id: row.try_get("id")?,
             session_id: row.try_get("session_id")?,
-            tenant_id: row.try_get("tenant_id")?,
+            org_id: row.try_get("org_id")?,
             grant_id: row.try_get("grant_id")?,
             suggester_id: row.try_get("suggester_id")?,
             suggester_kind: row.try_get("suggester_kind")?,
@@ -149,7 +149,7 @@ impl<'a> SessionSuggestionStore<'a> {
         let sql = portable(
             self.pool,
             "INSERT INTO session_suggestions \
-                (id, session_id, tenant_id, grant_id, suggester_id, suggester_kind, \
+                (id, session_id, org_id, grant_id, suggester_id, suggester_kind, \
                  suggester_display, suggester_trust, category, body, status, hold_reason, \
                  edited_body, decided_by, decided_at, reason, correlated_notification_id, \
                  created_at) \
@@ -159,7 +159,7 @@ impl<'a> SessionSuggestionStore<'a> {
         sqlx::query(&sql)
             .bind(&s.id)
             .bind(&s.session_id)
-            .bind(&s.tenant_id)
+            .bind(&s.org_id)
             .bind(&s.grant_id)
             .bind(&s.suggester_id)
             .bind(&s.suggester_kind)
@@ -172,23 +172,23 @@ impl<'a> SessionSuggestionStore<'a> {
             .bind(s.created_at)
             .execute(self.pool)
             .await?;
-        self.get(&s.id, &s.tenant_id)
+        self.get(&s.id, &s.org_id)
             .await?
             .ok_or_else(|| Error::generic("session suggestion missing right after insert"))
     }
 
     /// Fetch a proposal by id, scoped to a tenant. Returns `None` when the row
     /// does not exist or belongs to a different tenant.
-    pub async fn get(&self, id: &str, tenant_id: &str) -> Result<Option<SessionSuggestionRecord>> {
+    pub async fn get(&self, id: &str, org_id: &str) -> Result<Option<SessionSuggestionRecord>> {
         let sql = portable(
             self.pool,
             &format!(
                 "SELECT {SELECT_COLS} FROM session_suggestions \
-                 WHERE id = ? AND tenant_id = ? LIMIT 1"
+                 WHERE id = ? AND org_id = ? LIMIT 1"
             ),
         )
         .await?;
-        let row = sqlx::query(&sql).bind(id).bind(tenant_id).fetch_optional(self.pool).await?;
+        let row = sqlx::query(&sql).bind(id).bind(org_id).fetch_optional(self.pool).await?;
         row.map(|r| Self::row_to_record(&r)).transpose()
     }
 
@@ -197,23 +197,23 @@ impl<'a> SessionSuggestionStore<'a> {
     pub async fn list_for_session(
         &self,
         session_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         status: Option<&str>,
     ) -> Result<Vec<SessionSuggestionRecord>> {
         let base = match status {
             Some(_) => format!(
                 "SELECT {SELECT_COLS} FROM session_suggestions \
-                 WHERE session_id = ? AND tenant_id = ? AND status = ? \
+                 WHERE session_id = ? AND org_id = ? AND status = ? \
                  ORDER BY created_at ASC, id ASC"
             ),
             None => format!(
                 "SELECT {SELECT_COLS} FROM session_suggestions \
-                 WHERE session_id = ? AND tenant_id = ? \
+                 WHERE session_id = ? AND org_id = ? \
                  ORDER BY created_at ASC, id ASC"
             ),
         };
         let sql = portable(self.pool, &base).await?;
-        let mut q = sqlx::query(&sql).bind(session_id).bind(tenant_id);
+        let mut q = sqlx::query(&sql).bind(session_id).bind(org_id);
         if let Some(st) = status {
             q = q.bind(st);
         }
@@ -229,7 +229,7 @@ impl<'a> SessionSuggestionStore<'a> {
     pub async fn resolve(
         &self,
         id: &str,
-        tenant_id: &str,
+        org_id: &str,
         status: &str,
         decided_by: &str,
         edited_body: Option<&str>,
@@ -237,7 +237,7 @@ impl<'a> SessionSuggestionStore<'a> {
         decided_at: i64,
     ) -> Result<SessionSuggestionRecord> {
         // Tenant + existence + pending guard.
-        let existing = self.get(id, tenant_id).await?.ok_or_else(|| {
+        let existing = self.get(id, org_id).await?.ok_or_else(|| {
             Error::generic(format!("session suggestion {id} not found in tenant"))
         })?;
         if existing.status != "pending" {
@@ -251,7 +251,7 @@ impl<'a> SessionSuggestionStore<'a> {
             self.pool,
             "UPDATE session_suggestions \
              SET status = ?, decided_by = ?, edited_body = ?, reason = ?, decided_at = ? \
-             WHERE id = ? AND tenant_id = ? AND status = 'pending'",
+             WHERE id = ? AND org_id = ? AND status = 'pending'",
         )
         .await?;
         let result = sqlx::query(&sql)
@@ -261,7 +261,7 @@ impl<'a> SessionSuggestionStore<'a> {
             .bind(reason)
             .bind(decided_at)
             .bind(id)
-            .bind(tenant_id)
+            .bind(org_id)
             .execute(self.pool)
             .await?;
         if result.rows_affected() == 0 {
@@ -269,7 +269,7 @@ impl<'a> SessionSuggestionStore<'a> {
                 "session suggestion {id} concurrent decision lost the race"
             )));
         }
-        self.get(id, tenant_id)
+        self.get(id, org_id)
             .await?
             .ok_or_else(|| Error::generic("session suggestion disappeared mid-decision"))
     }
@@ -282,7 +282,7 @@ impl<'a> SessionSuggestionStore<'a> {
     ///
     /// This is a server-internal sweep and is deliberately **cross-tenant** (the
     /// reaper runs above any one tenant); each returned row carries its own
-    /// `tenant_id` / `session_id`, and the approval that follows is re-scoped to
+    /// `org_id` / `session_id`, and the approval that follows is re-scoped to
     /// that tenant. Rows are returned oldest-first so the longest-waiting
     /// proposals are approved first.
     pub async fn list_pending_due_auto_after_delay(
@@ -304,14 +304,14 @@ impl<'a> SessionSuggestionStore<'a> {
     }
 
     /// Count a session's pending proposals (the approver presence-strip badge).
-    pub async fn count_pending(&self, session_id: &str, tenant_id: &str) -> Result<i64> {
+    pub async fn count_pending(&self, session_id: &str, org_id: &str) -> Result<i64> {
         let sql = portable(
             self.pool,
             "SELECT COUNT(*) AS n FROM session_suggestions \
-             WHERE session_id = ? AND tenant_id = ? AND status = 'pending'",
+             WHERE session_id = ? AND org_id = ? AND status = 'pending'",
         )
         .await?;
-        let row = sqlx::query(&sql).bind(session_id).bind(tenant_id).fetch_one(self.pool).await?;
+        let row = sqlx::query(&sql).bind(session_id).bind(org_id).fetch_one(self.pool).await?;
         Ok(row.try_get::<i64, _>("n")?)
     }
 }
@@ -326,7 +326,7 @@ mod tests {
         NewSessionSuggestion {
             id: id.to_string(),
             session_id: session.to_string(),
-            tenant_id: tenant.to_string(),
+            org_id: tenant.to_string(),
             grant_id: Some("g1".to_string()),
             suggester_id: "carol".to_string(),
             suggester_kind: "collaborator".to_string(),

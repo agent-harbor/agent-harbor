@@ -493,7 +493,7 @@ async fn create_notification(
 /// hit the same `Arc`.
 pub(crate) fn build_router(
     state: &NotificationApiState,
-    tenant_id: &str,
+    org_id: &str,
 ) -> BasicNotificationRouter {
     match state.resolver.as_ref() {
         Some(resolver) => BasicNotificationRouter::with_resolver_and_awaiters(
@@ -501,7 +501,7 @@ pub(crate) fn build_router(
             state.registry.clone(),
             resolver.clone(),
             state.awaiters.clone(),
-            tenant_id.to_string(),
+            org_id.to_string(),
         ),
         None => {
             let resolver = Arc::new(RouteResolver::new(state.store.clone()));
@@ -510,7 +510,7 @@ pub(crate) fn build_router(
                 state.registry.clone(),
                 resolver,
                 state.awaiters.clone(),
-                tenant_id.to_string(),
+                org_id.to_string(),
             )
         }
     }

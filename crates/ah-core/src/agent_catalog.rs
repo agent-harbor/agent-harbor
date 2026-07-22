@@ -259,7 +259,7 @@ impl RemoteAgentCatalog {
             url,
             ah_rest_client::AuthConfig {
                 method: ah_rest_client::AuthMethod::None,
-                tenant_id: None,
+                org_id: None,
             },
         );
 

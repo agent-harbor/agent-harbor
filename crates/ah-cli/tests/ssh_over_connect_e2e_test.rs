@@ -85,7 +85,7 @@ const TEST_TENANT_ID: &str = "00000000-0000-0000-0000-000000000000";
 struct TestEnrolledExecutor {
     executor_id: String,
     #[allow(dead_code)]
-    tenant_id: String,
+    org_id: String,
     #[allow(dead_code)]
     labels: HashMap<String, String>,
     connection: quinn::Connection,
@@ -285,9 +285,9 @@ async fn handle_test_executor_connection(
     };
 
     // Validate tenant
-    if hello.authz_context.tenant_id != expected_tenant_id {
+    if hello.authz_context.org_id != expected_tenant_id {
         let nack = ControlMessage::HelloAck(ah_connectivity::control_messages::HelloAck {
-            tenant_id: hello.authz_context.tenant_id.clone(),
+            org_id: hello.authz_context.org_id.clone(),
             authorized: false,
             message: Some("tenant mismatch".to_string()),
             authorized_at: Utc::now(),
@@ -301,14 +301,14 @@ async fn handle_test_executor_connection(
     // Create enrolled executor entry
     let executor = TestEnrolledExecutor {
         executor_id: hello.executor_id.clone(),
-        tenant_id: hello.authz_context.tenant_id.clone(),
+        org_id: hello.authz_context.org_id.clone(),
         labels: hello.labels.clone(),
         connection: connection.clone(),
     };
 
     // Send HelloAck
     let ack = ControlMessage::HelloAck(ah_connectivity::control_messages::HelloAck {
-        tenant_id: expected_tenant_id.to_string(),
+        org_id: expected_tenant_id.to_string(),
         authorized: true,
         message: Some("Welcome to the test fleet".to_string()),
         authorized_at: Utc::now(),
@@ -539,7 +539,7 @@ async fn bridge_test_streams(
 /// Configuration for a test executor.
 struct ExecutorConfig {
     executor_id: String,
-    tenant_id: String,
+    org_id: String,
     /// Simulated exit code for commands (0 = success, non-zero = failure)
     simulated_exit_code: Arc<AtomicI32>,
     /// Custom response prefix for identifying executor in output
@@ -555,7 +555,7 @@ struct TestExecutor {
 impl TestExecutor {
     fn new(
         executor_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         server_cert: CertificateDer<'static>,
         simulated_exit_code: i32,
     ) -> Result<Self> {
@@ -569,7 +569,7 @@ impl TestExecutor {
             endpoint,
             config: ExecutorConfig {
                 executor_id: executor_id.to_string(),
-                tenant_id: tenant_id.to_string(),
+                org_id: org_id.to_string(),
                 simulated_exit_code: Arc::new(AtomicI32::new(simulated_exit_code)),
                 response_prefix: executor_id.to_string(),
             },
@@ -598,7 +598,7 @@ impl TestExecutor {
         // Open control stream and send Hello
         let (mut send, mut recv) = connection.open_bi().await?;
 
-        let authz = AuthzContext::new(&self.config.tenant_id);
+        let authz = AuthzContext::new(&self.config.org_id);
         let hello = Hello::new(&self.config.executor_id, authz)
             .with_label("os", "linux")
             .with_label("fleet", "test");

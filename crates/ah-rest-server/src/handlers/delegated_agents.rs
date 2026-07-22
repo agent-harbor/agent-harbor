@@ -80,7 +80,7 @@ fn not_found_for(kind: &str, id: &str) -> axum::response::Response {
 // Delegated-agents CRUD
 // ---------------------------------------------------------------------
 
-/// Body shape for `POST /api/v1/delegated-agents`. The `tenant_id` is
+/// Body shape for `POST /api/v1/delegated-agents`. The `org_id` is
 /// always overwritten with the calling tenant's id — anything the
 /// client sends is ignored.
 #[derive(Debug, Clone, Deserialize)]
@@ -139,9 +139,9 @@ pub struct CreateDelegatedAgentBody {
 }
 
 impl CreateDelegatedAgentBody {
-    fn into_new(self, tenant_id: String) -> NewDelegatedAgent {
+    fn into_new(self, org_id: String) -> NewDelegatedAgent {
         NewDelegatedAgent {
-            tenant_id,
+            org_id,
             workspace_id: self.workspace_id,
             name: self.name,
             purpose: self.purpose,
@@ -202,7 +202,7 @@ pub async fn create_delegated_agent(
     State(state): State<AppState>,
     Json(body): Json<CreateDelegatedAgentBody>,
 ) -> impl IntoResponse {
-    let new_agent = body.into_new(tenant_ctx.tenant_id().as_str().to_string());
+    let new_agent = body.into_new(tenant_ctx.org_id().as_str().to_string());
     match store(&state).create_agent(&new_agent).await {
         Ok(agent) => (
             StatusCode::CREATED,
@@ -220,7 +220,7 @@ pub async fn list_delegated_agents(
     Query(query): Query<ListDelegatedAgentsQuery>,
 ) -> impl IntoResponse {
     let filter = ListAgentsFilter {
-        tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
+        org_id: tenant_ctx.org_id().as_str().to_string(),
         workspace_id: query.workspace_id,
         status: query.status,
         include_revoked: query.include_revoked.unwrap_or(false),
@@ -247,7 +247,7 @@ pub async fn get_delegated_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match store(&state).get_agent(&id, tenant_ctx.tenant_id().as_str()).await {
+    match store(&state).get_agent(&id, tenant_ctx.org_id().as_str()).await {
         Ok(Some(agent)) => {
             (StatusCode::OK, Json(serde_json::to_value(agent).unwrap())).into_response()
         }
@@ -265,12 +265,12 @@ pub async fn update_delegated_agent(
 ) -> impl IntoResponse {
     // Look up first so we can return a clean 404 instead of the store's
     // "not found in tenant" generic error.
-    match store(&state).get_agent(&id, tenant_ctx.tenant_id().as_str()).await {
+    match store(&state).get_agent(&id, tenant_ctx.org_id().as_str()).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found_for("delegated_agent", &id),
         Err(e) => return db_error(e),
     }
-    match store(&state).update_agent(&id, tenant_ctx.tenant_id().as_str(), &patch).await {
+    match store(&state).update_agent(&id, tenant_ctx.org_id().as_str(), &patch).await {
         Ok(agent) => (StatusCode::OK, Json(serde_json::to_value(agent).unwrap())).into_response(),
         Err(e) => db_error(e),
     }
@@ -285,12 +285,12 @@ pub async fn delete_delegated_agent(
 ) -> impl IntoResponse {
     // Look up first so an unknown id returns 404 rather than the
     // store's generic "not found in tenant" 500.
-    match store(&state).get_agent(&id, tenant_ctx.tenant_id().as_str()).await {
+    match store(&state).get_agent(&id, tenant_ctx.org_id().as_str()).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found_for("delegated_agent", &id),
         Err(e) => return db_error(e),
     }
-    match store(&state).delete_agent(&id, tenant_ctx.tenant_id().as_str()).await {
+    match store(&state).delete_agent(&id, tenant_ctx.org_id().as_str()).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => db_error(e),
     }
@@ -313,9 +313,9 @@ pub struct CreateWorkspaceTemplateBody {
 }
 
 impl CreateWorkspaceTemplateBody {
-    fn into_new(self, tenant_id: String) -> NewWorkspaceTemplate {
+    fn into_new(self, org_id: String) -> NewWorkspaceTemplate {
         NewWorkspaceTemplate {
-            tenant_id,
+            org_id,
             name: self.name,
             description: self.description,
             components: self.components,
@@ -331,7 +331,7 @@ pub async fn create_workspace_template(
     State(state): State<AppState>,
     Json(body): Json<CreateWorkspaceTemplateBody>,
 ) -> impl IntoResponse {
-    let new_template = body.into_new(tenant_ctx.tenant_id().as_str().to_string());
+    let new_template = body.into_new(tenant_ctx.org_id().as_str().to_string());
     match store(&state).create_template(&new_template).await {
         Ok(template) => (
             StatusCode::CREATED,
@@ -347,7 +347,7 @@ pub async fn list_workspace_templates(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    match store(&state).list_templates(tenant_ctx.tenant_id().as_str()).await {
+    match store(&state).list_templates(tenant_ctx.org_id().as_str()).await {
         Ok(items) => {
             #[derive(Serialize)]
             struct Body {
@@ -369,7 +369,7 @@ pub async fn get_workspace_template(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match store(&state).get_template(&id, tenant_ctx.tenant_id().as_str()).await {
+    match store(&state).get_template(&id, tenant_ctx.org_id().as_str()).await {
         Ok(Some(template)) => (
             StatusCode::OK,
             Json(serde_json::to_value(template).unwrap()),
@@ -387,13 +387,13 @@ pub async fn update_workspace_template(
     Path(id): Path<String>,
     Json(patch): Json<WorkspaceTemplatePatch>,
 ) -> impl IntoResponse {
-    match store(&state).get_template(&id, tenant_ctx.tenant_id().as_str()).await {
+    match store(&state).get_template(&id, tenant_ctx.org_id().as_str()).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found_for("workspace_template", &id),
         Err(e) => return db_error(e),
     }
     match store(&state)
-        .update_template(&id, tenant_ctx.tenant_id().as_str(), &patch)
+        .update_template(&id, tenant_ctx.org_id().as_str(), &patch)
         .await
     {
         Ok(template) => (
@@ -415,12 +415,12 @@ pub async fn delete_workspace_template(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match store(&state).get_template(&id, tenant_ctx.tenant_id().as_str()).await {
+    match store(&state).get_template(&id, tenant_ctx.org_id().as_str()).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found_for("workspace_template", &id),
         Err(e) => return db_error(e),
     }
-    match store(&state).delete_template(&id, tenant_ctx.tenant_id().as_str()).await {
+    match store(&state).delete_template(&id, tenant_ctx.org_id().as_str()).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => db_error(e),
     }

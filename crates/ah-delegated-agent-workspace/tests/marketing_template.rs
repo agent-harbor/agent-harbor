@@ -25,7 +25,7 @@ fn marketing_template() -> WorkspaceTemplate {
     let now = Utc::now();
     WorkspaceTemplate {
         id: "tpl-marketing".into(),
-        tenant_id: "tenant-acme".into(),
+        org_id: "tenant-acme".into(),
         name: "acme-mastodon-marketing".into(),
         description: Some("Promotes Acme product docs on Mastodon".into()),
         components: vec![

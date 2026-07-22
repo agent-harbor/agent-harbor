@@ -19,10 +19,10 @@ pub type ClientApiResult<T> = Result<T, ClientApiError>;
 
 #[async_trait]
 pub trait ClientApi: Send + Sync {
-    async fn list_projects(&self, tenant_id: Option<&str>) -> ClientApiResult<Vec<Project>>;
+    async fn list_projects(&self, org_id: Option<&str>) -> ClientApiResult<Vec<Project>>;
     async fn list_repositories(
         &self,
-        tenant_id: Option<&str>,
+        org_id: Option<&str>,
         project_id: Option<&str>,
     ) -> ClientApiResult<Vec<Repository>>;
     async fn list_agents(&self) -> ClientApiResult<Vec<AgentCapability>>;

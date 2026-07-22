@@ -46,7 +46,7 @@ fn sample_install() -> OrgInstall {
         id: "install-1".to_string(),
         channel_type: ZULIP_CHANNEL_TYPE.to_string(),
         bot_handle: "Agent Harbor".to_string(),
-        tenant_id: "11111111-1111-1111-1111-111111111111".to_string(),
+        org_id: "11111111-1111-1111-1111-111111111111".to_string(),
         extra,
     }
 }

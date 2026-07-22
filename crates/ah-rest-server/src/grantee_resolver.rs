@@ -92,7 +92,7 @@ impl DefaultGranteeResolver {
     /// empty set (fail-closed: no binding match rather than an error).
     async fn binding_pairs(&self, sub: &str, tenant: &TenantContext) -> Vec<(String, String)> {
         let store = ah_bot_manager::ChatBindingStore::new(self.db.clone());
-        match store.list_for_user(sub, None, Some(tenant.tenant_id().as_str())).await {
+        match store.list_for_user(sub, None, Some(tenant.org_id().as_str())).await {
             Ok(rows) => rows
                 .into_iter()
                 .filter(|b| b.is_active())
@@ -161,7 +161,7 @@ impl GranteeResolver for DefaultGranteeResolver {
         // 1. Solo / out-of-box OSS default: the single-user default tenant with no
         //    authenticated principal owns its own sessions and holds every grant
         //    (`Organizational-Context.md` — solo developer). Preserves drive+mint.
-        if tenant.tenant_id().as_str() == DEFAULT_TENANT_ID && principal.is_none() {
+        if tenant.org_id().as_str() == DEFAULT_TENANT_ID && principal.is_none() {
             let auth = OrgContextAuthority2::unrestricted();
             return (auth.workspace_role, auth);
         }
@@ -318,7 +318,7 @@ mod tests {
             exp: 9_999_999_999,
             iss: None,
             aud: None,
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             roles: roles.iter().map(|r| r.to_string()).collect(),
         }
@@ -429,9 +429,9 @@ ah_user_ids = ["acct-rita"]
         let dir = tempfile::tempdir().unwrap();
         write_org(dir.path(), ORG);
         let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
-        let tenant_id = "22222222-2222-2222-2222-222222222222";
+        let org_id = "22222222-2222-2222-2222-222222222222";
         ah_bot_manager::ChatBindingStore::new(db.clone())
-            .upsert("slack", "U0SAM", "C0SAM", tenant_id, "acct-sam")
+            .upsert("slack", "U0SAM", "C0SAM", org_id, "acct-sam")
             .await
             .expect("seed slack binding");
         let r = DefaultGranteeResolver::new(db);
@@ -441,7 +441,7 @@ ah_user_ids = ["acct-rita"]
         let (role, auth) = r
             .resolve(
                 Some(&claims("acct-sam", &[])),
-                &tenant(tenant_id),
+                &tenant(org_id),
                 None,
                 Some(dir.path()),
             )

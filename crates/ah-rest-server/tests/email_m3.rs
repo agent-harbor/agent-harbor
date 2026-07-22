@@ -318,7 +318,7 @@ async fn seed_install(
             platform_org_id: bot_email.to_string(),
             platform_base_url: None,
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::Value::Object(metadata_map)),
             enterprise_id: None,
@@ -959,7 +959,7 @@ async fn email_dmarc_quarantine_buffers_to_spam() {
 
     // Admin REST endpoint lists the entries.
     let url = format!(
-        "http://{addr}/api/v1/chat/email/quarantine?tenant_id={}",
+        "http://{addr}/api/v1/chat/email/quarantine?org_id={}",
         DEFAULT_TENANT_ID
     );
     let resp = reqwest::get(&url).await.expect("GET quarantine");

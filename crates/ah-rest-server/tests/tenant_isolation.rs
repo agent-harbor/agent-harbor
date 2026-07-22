@@ -65,7 +65,7 @@ struct Claims {
     iss: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     aud: Option<String>,
-    tenant_id: Option<String>,
+    org_id: Option<String>,
     project_id: Option<String>,
     roles: Vec<String>,
 }
@@ -339,12 +339,12 @@ async fn read_first_sse_frame(
     Ok(result)
 }
 
-fn create_jwt_token(tenant_id: Option<&str>) -> String {
-    create_jwt_token_with_claims(tenant_id, None, None)
+fn create_jwt_token(org_id: Option<&str>) -> String {
+    create_jwt_token_with_claims(org_id, None, None)
 }
 
 fn create_jwt_token_with_claims(
-    tenant_id: Option<&str>,
+    org_id: Option<&str>,
     issuer: Option<&str>,
     audience: Option<&str>,
 ) -> String {
@@ -353,7 +353,7 @@ fn create_jwt_token_with_claims(
         exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
         iss: issuer.map(String::from),
         aud: audience.map(String::from),
-        tenant_id: tenant_id.map(String::from),
+        org_id: org_id.map(String::from),
         project_id: None,
         roles: vec!["user".to_string()],
     };
@@ -379,9 +379,9 @@ async fn get_sessions_with_token(
         .expect("request")
 }
 
-fn sample_task_request(tenant_id: &str, prompt: &str) -> CreateTaskRequest {
+fn sample_task_request(org_id: &str, prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: Some(tenant_id.to_string()),
+        org_id: Some(org_id.to_string()),
         project_id: None,
         prompt: prompt.to_string(),
         repo: RepoConfig {
@@ -434,14 +434,14 @@ fn sample_task_request(tenant_id: &str, prompt: &str) -> CreateTaskRequest {
 async fn create_tenant_session(
     client: &Client,
     base_url: &str,
-    tenant_id: &str,
+    org_id: &str,
     prompt: &str,
 ) -> (String, String) {
-    let token = create_jwt_token(Some(tenant_id));
+    let token = create_jwt_token(Some(org_id));
     let response = client
         .post(format!("{}/api/v1/tasks", base_url))
         .header("Authorization", format!("Bearer {}", token))
-        .json(&sample_task_request(tenant_id, prompt))
+        .json(&sample_task_request(org_id, prompt))
         .send()
         .await
         .expect("create tenant task");
@@ -470,12 +470,12 @@ async fn create_tenant_session(
 async fn create_tenant_session_with_workspace(
     client: &Client,
     base_url: &str,
-    tenant_id: &str,
+    org_id: &str,
     prompt: &str,
     workspace_path: &std::path::Path,
 ) -> (String, String) {
-    let token = create_jwt_token(Some(tenant_id));
-    let mut request = sample_task_request(tenant_id, prompt);
+    let token = create_jwt_token(Some(org_id));
+    let mut request = sample_task_request(org_id, prompt);
     request.workspace_path = Some(workspace_path.to_string_lossy().to_string());
     let response = client
         .post(format!("{}/api/v1/tasks", base_url))
@@ -620,13 +620,13 @@ kind = "fixture"
     )
 }
 
-async fn insert_poisoned_task_session(state: &AppState, tenant_id: &str, task_id: &str) -> String {
-    insert_poisoned_task_session_with_branch(state, tenant_id, task_id, None).await
+async fn insert_poisoned_task_session(state: &AppState, org_id: &str, task_id: &str) -> String {
+    insert_poisoned_task_session_with_branch(state, org_id, task_id, None).await
 }
 
 async fn insert_poisoned_task_session_with_branch(
     state: &AppState,
-    tenant_id: &str,
+    org_id: &str,
     task_id: &str,
     agentfs_branch_id: Option<String>,
 ) -> String {
@@ -634,7 +634,7 @@ async fn insert_poisoned_task_session_with_branch(
     let now = chrono::Utc::now();
     let session = Session {
         id: session_id.clone(),
-        tenant_id: Some(tenant_id.to_string()),
+        org_id: Some(org_id.to_string()),
         project_id: None,
         task: TaskInfo {
             prompt: "poisoned cross-tenant lifecycle session".to_string(),
@@ -938,7 +938,7 @@ async fn test_semantic_search_workspace_path_is_scoped_to_authenticated_tenant()
 #[tokio::test]
 async fn test_multi_tenant_rejects_tenant_supplied_acp_launch_command() {
     let mut log = TestLog::new("tenant-supplied-acp-launch-command");
-    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let org_id = "123e4567-e89b-12d3-a456-426614174000";
     let temp = tempfile::tempdir().expect("real agent tempdir");
     let marker = temp.path().join("tenant-command-executed");
     let config = ServerConfig {
@@ -950,10 +950,10 @@ async fn test_multi_tenant_rejects_tenant_supplied_acp_launch_command() {
     let (base_url, handle) =
         spawn_real_agent_server_with_config(config, temp.path().to_path_buf()).await;
     let client = Client::new();
-    let token = create_jwt_token(Some(tenant_id));
+    let token = create_jwt_token(Some(org_id));
 
     let mut request = sample_task_request(
-        tenant_id,
+        org_id,
         "attempt to run a tenant-controlled ACP command on the server host",
     );
     request.agents[0].acp_stdio_launch_command = Some(AcpLaunchCommand {
@@ -991,7 +991,7 @@ async fn test_multi_tenant_rejects_tenant_supplied_acp_launch_command() {
 #[tokio::test]
 async fn test_multi_tenant_rejects_tenant_supplied_starting_point_build_command() {
     let mut log = TestLog::new("tenant-supplied-starting-point-build-command");
-    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let org_id = "123e4567-e89b-12d3-a456-426614174000";
     let temp = tempfile::tempdir().expect("starting point attack tempdir");
     let marker = temp.path().join("tenant-starting-point-command-executed");
     let (repo_dir, commit) = create_starting_point_test_repo();
@@ -1012,7 +1012,7 @@ async fn test_multi_tenant_rejects_tenant_supplied_starting_point_build_command(
     };
     let (base_url, handle) = spawn_server_with_starting_point_provider(config, provider).await;
     let client = Client::new();
-    let token = create_jwt_token(Some(tenant_id));
+    let token = create_jwt_token(Some(org_id));
 
     let response = client
         .post(format!("{}/api/v1/starting-points", base_url))
@@ -1061,7 +1061,7 @@ async fn test_multi_tenant_rejects_tenant_supplied_starting_point_server_local_r
     // and asserts that the cross-tenant exfil path is closed at the REST
     // boundary before the provider ever sees the request.
     let mut log = TestLog::new("tenant-supplied-starting-point-server-local-repo-url");
-    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let org_id = "123e4567-e89b-12d3-a456-426614174000";
     let (victim_repo_dir, victim_commit) = create_starting_point_test_repo();
     let victim_repo_url = victim_repo_dir.path().to_string_lossy().to_string();
     let work_dir = tempfile::tempdir().expect("starting point provider work dir");
@@ -1080,7 +1080,7 @@ async fn test_multi_tenant_rejects_tenant_supplied_starting_point_server_local_r
     };
     let (base_url, handle) = spawn_server_with_starting_point_provider(config, provider).await;
     let client = Client::new();
-    let token = create_jwt_token(Some(tenant_id));
+    let token = create_jwt_token(Some(org_id));
 
     let cases = [
         (
@@ -1136,7 +1136,7 @@ async fn test_multi_tenant_rejects_tenant_supplied_starting_point_server_local_r
 #[tokio::test]
 async fn test_multi_tenant_rejects_server_local_browser_profile_onboarding() {
     let mut log = TestLog::new("server-local-browser-profile-onboarding");
-    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let org_id = "123e4567-e89b-12d3-a456-426614174000";
     let config = ServerConfig {
         deployment_mode: DeploymentMode::MultiTenant,
         jwt_secret: Some(TEST_JWT_SECRET.to_string()),
@@ -1145,7 +1145,7 @@ async fn test_multi_tenant_rejects_server_local_browser_profile_onboarding() {
     };
     let (base_url, handle) = spawn_server_with_config(config).await;
     let client = Client::new();
-    let token = create_jwt_token(Some(tenant_id));
+    let token = create_jwt_token(Some(org_id));
     let auth = format!("Bearer {}", token);
 
     let list_response = client
@@ -1955,8 +1955,8 @@ async fn test_jwt_tenant_extraction() {
     let client = Client::new();
 
     // Create a JWT with a specific tenant ID
-    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
-    let token = create_jwt_token(Some(tenant_id));
+    let org_id = "123e4567-e89b-12d3-a456-426614174000";
+    let token = create_jwt_token(Some(org_id));
 
     // Request with valid JWT should succeed
     let response = client
@@ -1979,7 +1979,7 @@ async fn test_jwt_tenant_extraction() {
 async fn test_jwt_issuer_and_audience_enforced_in_multi_tenant_mode() {
     let expected_issuer = "https://issuer.example.test";
     let expected_audience = "agent-harbor-api";
-    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let org_id = "123e4567-e89b-12d3-a456-426614174000";
     let config = ServerConfig {
         deployment_mode: DeploymentMode::MultiTenant,
         jwt_secret: Some(TEST_JWT_SECRET.to_string()),
@@ -1993,7 +1993,7 @@ async fn test_jwt_issuer_and_audience_enforced_in_multi_tenant_mode() {
     let client = Client::new();
 
     let missing_issuer_token =
-        create_jwt_token_with_claims(Some(tenant_id), None, Some(expected_audience));
+        create_jwt_token_with_claims(Some(org_id), None, Some(expected_audience));
     let missing_issuer_response =
         get_sessions_with_token(&client, &base_url, &missing_issuer_token).await;
     assert_eq!(
@@ -2003,7 +2003,7 @@ async fn test_jwt_issuer_and_audience_enforced_in_multi_tenant_mode() {
     );
 
     let missing_audience_token =
-        create_jwt_token_with_claims(Some(tenant_id), Some(expected_issuer), None);
+        create_jwt_token_with_claims(Some(org_id), Some(expected_issuer), None);
     let missing_audience_response =
         get_sessions_with_token(&client, &base_url, &missing_audience_token).await;
     assert_eq!(
@@ -2013,7 +2013,7 @@ async fn test_jwt_issuer_and_audience_enforced_in_multi_tenant_mode() {
     );
 
     let wrong_issuer_token = create_jwt_token_with_claims(
-        Some(tenant_id),
+        Some(org_id),
         Some("https://wrong-issuer.example.test"),
         Some(expected_audience),
     );
@@ -2026,7 +2026,7 @@ async fn test_jwt_issuer_and_audience_enforced_in_multi_tenant_mode() {
     );
 
     let wrong_audience_token = create_jwt_token_with_claims(
-        Some(tenant_id),
+        Some(org_id),
         Some(expected_issuer),
         Some("other-service"),
     );
@@ -2039,7 +2039,7 @@ async fn test_jwt_issuer_and_audience_enforced_in_multi_tenant_mode() {
     );
 
     let correct_token = create_jwt_token_with_claims(
-        Some(tenant_id),
+        Some(org_id),
         Some(expected_issuer),
         Some(expected_audience),
     );
@@ -2055,7 +2055,7 @@ async fn test_jwt_issuer_and_audience_enforced_in_multi_tenant_mode() {
 
 /// M4-T3b: test_jwt_missing_tenant_id_returns_403
 ///
-/// Verifies that JWT tokens without tenant_id claim are rejected with 403 Forbidden.
+/// Verifies that JWT tokens without org_id claim are rejected with 403 Forbidden.
 #[tokio::test]
 async fn test_jwt_missing_tenant_id_returns_403() {
     let config = ServerConfig {
@@ -2068,10 +2068,10 @@ async fn test_jwt_missing_tenant_id_returns_403() {
     let (base_url, handle) = spawn_server_with_config(config).await;
     let client = Client::new();
 
-    // Create a JWT WITHOUT tenant_id
+    // Create a JWT WITHOUT org_id
     let token = create_jwt_token(None);
 
-    // Request with JWT missing tenant_id should be rejected
+    // Request with JWT missing org_id should be rejected
     let response = client
         .get(format!("{}/api/v1/sessions", base_url))
         .header("Authorization", format!("Bearer {}", token))
@@ -2082,15 +2082,15 @@ async fn test_jwt_missing_tenant_id_returns_403() {
     assert_eq!(
         response.status().as_u16(),
         403,
-        "JWT without tenant_id should be rejected with 403 Forbidden"
+        "JWT without org_id should be rejected with 403 Forbidden"
     );
 
-    // Verify error message mentions tenant_id
+    // Verify error message mentions org_id
     let body: serde_json::Value = response.json().await.expect("json");
     let message = body.get("message").and_then(|v| v.as_str()).unwrap_or("");
     assert!(
-        message.contains("tenant_id"),
-        "Error message should mention missing tenant_id: {}",
+        message.contains("org_id"),
+        "Error message should mention missing org_id: {}",
         message
     );
 
@@ -2099,7 +2099,7 @@ async fn test_jwt_missing_tenant_id_returns_403() {
 
 /// M4-T4: test_jwt_invalid_tenant_id_returns_403
 ///
-/// Verifies that JWT tokens with invalid tenant_id format are rejected.
+/// Verifies that JWT tokens with invalid org_id format are rejected.
 #[tokio::test]
 async fn test_jwt_invalid_tenant_id_returns_403() {
     let config = ServerConfig {
@@ -2112,10 +2112,10 @@ async fn test_jwt_invalid_tenant_id_returns_403() {
     let (base_url, handle) = spawn_server_with_config(config).await;
     let client = Client::new();
 
-    // Create a JWT with an invalid tenant_id (not a valid UUID)
+    // Create a JWT with an invalid org_id (not a valid UUID)
     let token = create_jwt_token(Some("not-a-valid-uuid"));
 
-    // Request with invalid tenant_id should be rejected
+    // Request with invalid org_id should be rejected
     let response = client
         .get(format!("{}/api/v1/sessions", base_url))
         .header("Authorization", format!("Bearer {}", token))
@@ -2126,7 +2126,7 @@ async fn test_jwt_invalid_tenant_id_returns_403() {
     assert_eq!(
         response.status().as_u16(),
         403,
-        "Invalid tenant_id format should be rejected with 403 Forbidden"
+        "Invalid org_id format should be rejected with 403 Forbidden"
     );
 
     handle.abort();
@@ -2159,7 +2159,7 @@ async fn test_session_routes_are_isolated_by_authenticated_tenant() {
 
     let list = client
         .get(format!(
-            "{}/api/v1/sessions?tenant_id={}",
+            "{}/api/v1/sessions?org_id={}",
             base_url, tenant_a
         ))
         .header("Authorization", format!("Bearer {}", token_b))
@@ -2177,7 +2177,7 @@ async fn test_session_routes_are_isolated_by_authenticated_tenant() {
         !items
             .iter()
             .any(|item| item.get("id").and_then(|value| value.as_str()) == Some(&session_a)),
-        "tenant B list must not include tenant A session even with tenant_id query"
+        "tenant B list must not include tenant A session even with org_id query"
     );
     assert!(
         items
@@ -3139,7 +3139,7 @@ async fn test_task_lifecycle_fanout_is_scoped_to_authenticated_tenant() {
     let tenant_a_child_read: serde_json::Value =
         tenant_a_child_read.json().await.expect("tenant A child json");
     assert_eq!(
-        tenant_a_child_read.get("tenant_id").and_then(|value| value.as_str()),
+        tenant_a_child_read.get("org_id").and_then(|value| value.as_str()),
         Some(tenant_a),
         "SDK-created child session must be owned by the authenticated tenant"
     );
@@ -3864,7 +3864,7 @@ async fn test_agentfs_rest_resources_are_isolated_by_authenticated_tenant() {
             session_id: Some(tenant_b_session_id.clone()),
             name: Some("tenant-a-branch-poisoned-onto-tenant-b-session".to_string()),
             workspace_path: Some(tenant_b_workspace.to_string_lossy().to_string()),
-            tenant_id: Some(tenant_a.to_string()),
+            org_id: Some(tenant_a.to_string()),
         })
         .expect("insert poisoned cross-tenant branch metadata");
     let tenant_b_session_file = client
@@ -4766,7 +4766,7 @@ async fn test_api_list_only_shows_tenant_tasks() {
         create_tenant_session(&client, &base_url, tenant_a, "tenant A visible task").await;
 
     let mut spoofed_request = sample_task_request(tenant_a, "tenant B spoofed tenant task");
-    spoofed_request.tenant_id = Some(tenant_a.to_string());
+    spoofed_request.org_id = Some(tenant_a.to_string());
     let spoofed_response = client
         .post(format!("{}/api/v1/tasks", base_url))
         .header("Authorization", format!("Bearer {}", token_b))
@@ -4813,7 +4813,7 @@ async fn test_api_list_only_shows_tenant_tasks() {
     );
     assert!(
         !tenant_a_task_ids.contains(&task_b),
-        "tenant A must not see tenant B's task, even when tenant B spoofed tenant_id in the body"
+        "tenant A must not see tenant B's task, even when tenant B spoofed org_id in the body"
     );
 
     let list_b = client
@@ -4843,7 +4843,7 @@ async fn test_api_list_only_shows_tenant_tasks() {
         .header("Authorization", format!("Bearer {}", token_a))
         .send()
         .await
-        .expect("tenant A list sessions after tenant_id spoof");
+        .expect("tenant A list sessions after org_id spoof");
     assert_eq!(tenant_a_sessions.status().as_u16(), 200);
     let tenant_a_sessions: serde_json::Value =
         tenant_a_sessions.json().await.expect("tenant A sessions json");
@@ -4856,7 +4856,7 @@ async fn test_api_list_only_shows_tenant_tasks() {
         !tenant_a_session_items.iter().any(|item| {
             item.get("id").and_then(|value| value.as_str()) == Some(session_b_spoofed.as_str())
         }),
-        "tenant A must not list tenant B's session even when tenant B spoofed tenant_id in the body"
+        "tenant A must not list tenant B's session even when tenant B spoofed org_id in the body"
     );
 
     let tenant_b_sessions = client
@@ -4864,7 +4864,7 @@ async fn test_api_list_only_shows_tenant_tasks() {
         .header("Authorization", format!("Bearer {}", token_b))
         .send()
         .await
-        .expect("tenant B list sessions after tenant_id spoof");
+        .expect("tenant B list sessions after org_id spoof");
     assert_eq!(tenant_b_sessions.status().as_u16(), 200);
     let tenant_b_sessions: serde_json::Value =
         tenant_b_sessions.json().await.expect("tenant B sessions json");
@@ -4925,9 +4925,9 @@ async fn test_api_list_only_shows_tenant_tasks() {
     let tenant_b_session: serde_json::Value =
         tenant_b_session.json().await.expect("tenant B session json");
     assert_eq!(
-        tenant_b_session.get("tenant_id").and_then(|value| value.as_str()),
+        tenant_b_session.get("org_id").and_then(|value| value.as_str()),
         Some(tenant_b),
-        "spoof-attempt session must be stored under the authenticated tenant, not the body tenant_id"
+        "spoof-attempt session must be stored under the authenticated tenant, not the body org_id"
     );
 
     handle.abort();
@@ -4946,9 +4946,9 @@ use ah_rest_server::middleware::tenant_validation::{
 
 /// M5-T1: test_executor_enrollment_requires_tenant
 ///
-/// Verifies that executor enrollment fails without tenant_id in credentials.
+/// Verifies that executor enrollment fails without org_id in credentials.
 /// In the current implementation, enrollment is done via the `enroll` function
-/// which requires a tenant_id parameter. This test verifies the validation
+/// which requires a org_id parameter. This test verifies the validation
 /// at the API/middleware layer.
 #[tokio::test]
 async fn test_executor_enrollment_requires_tenant() {
@@ -5002,8 +5002,8 @@ async fn test_executor_rejects_wrong_tenant_task() {
 /// M5-T3: test_fleet_tenant_homogeneity
 ///
 /// Verifies that fleet members must belong to the same tenant.
-/// An executor cannot be added to a fleet if its tenant_id doesn't match
-/// the fleet's tenant_id.
+/// An executor cannot be added to a fleet if its org_id doesn't match
+/// the fleet's org_id.
 #[tokio::test]
 async fn test_fleet_tenant_homogeneity() {
     let fleet_tenant = "123e4567-e89b-12d3-a456-426614174000";
@@ -5031,7 +5031,7 @@ async fn test_fleet_tenant_homogeneity() {
 
 /// M5-T4: test_executor_list_returns_tenant_id
 ///
-/// Verifies that the executor list endpoint includes tenant_id in the response.
+/// Verifies that the executor list endpoint includes org_id in the response.
 #[tokio::test]
 async fn test_executor_list_returns_tenant_id() {
     let config = ServerConfig {
@@ -5059,9 +5059,9 @@ async fn test_executor_list_returns_tenant_id() {
 
     // Each executor should have a tenantId field
     for executor in items {
-        let tenant_id = executor.get("tenantId");
-        // In single-user mode, tenant_id should be the default tenant
-        if let Some(tid) = tenant_id {
+        let org_id = executor.get("tenantId");
+        // In single-user mode, org_id should be the default tenant
+        if let Some(tid) = org_id {
             assert!(tid.is_string(), "tenantId should be a string when present");
         }
     }
@@ -5222,7 +5222,7 @@ async fn test_task_creation_rejects_cross_tenant_required_host() {
 
 /// M5-T5: test_enrollment_record_includes_tenant
 ///
-/// Verifies that enrollment records include the tenant_id.
+/// Verifies that enrollment records include the org_id.
 #[test]
 fn test_enrollment_record_includes_tenant() {
     use ah_domain_types::{FleetHost, OperatingSystem, TransportMethod};
@@ -5237,36 +5237,36 @@ fn test_enrollment_record_includes_tenant() {
     };
 
     // Test with explicit tenant
-    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
-    let record = enroll(host.clone(), tenant_id.to_string());
-    assert_eq!(record.tenant_id, tenant_id);
+    let org_id = "123e4567-e89b-12d3-a456-426614174000";
+    let record = enroll(host.clone(), org_id.to_string());
+    assert_eq!(record.org_id, org_id);
 
     // Test with default tenant
     let record = enroll_default_tenant(host);
-    assert_eq!(record.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(record.org_id, DEFAULT_TENANT_ID);
 }
 
 /// M5-T6: test_fleet_inventory_includes_tenant
 ///
-/// Verifies that fleet inventory includes the tenant_id from configuration.
+/// Verifies that fleet inventory includes the org_id from configuration.
 #[test]
 fn test_fleet_inventory_includes_tenant() {
     use ah_access_pointd::inventory_snapshot;
     use ah_config_types::fleetctl::FleetFollowers;
 
-    let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+    let org_id = "123e4567-e89b-12d3-a456-426614174000";
     let fleet_name = "test-fleet";
 
     let followers = vec![FleetFollowers {
         fleet: fleet_name.to_string(),
         followers: vec![],
-        tenant_id: tenant_id.to_string(),
+        org_id: org_id.to_string(),
     }];
 
     let inventory = inventory_snapshot(fleet_name, &followers);
 
     assert_eq!(inventory.fleet, fleet_name);
-    assert_eq!(inventory.tenant_id, tenant_id);
+    assert_eq!(inventory.org_id, org_id);
 }
 
 /// M5-T7: test_fleet_inventory_uses_default_tenant_when_not_configured
@@ -5282,21 +5282,21 @@ fn test_fleet_inventory_uses_default_tenant_when_not_configured() {
     let inventory = inventory_snapshot(fleet_name, &[]);
 
     assert_eq!(inventory.fleet, fleet_name);
-    assert_eq!(inventory.tenant_id, "00000000-0000-0000-0000-000000000000");
+    assert_eq!(inventory.org_id, "00000000-0000-0000-0000-000000000000");
 }
 
 /// M5-T8: test_fleet_followers_default_tenant_id
 ///
-/// Verifies that FleetFollowers defaults to the nil UUID for tenant_id.
+/// Verifies that FleetFollowers defaults to the nil UUID for org_id.
 #[test]
 fn test_fleet_followers_default_tenant_id() {
     use ah_config_types::fleetctl::FleetFollowers;
 
-    // Deserialize JSON without tenant_id - should use default
+    // Deserialize JSON without org_id - should use default
     let json = r#"{"fleet": "test-fleet", "followers": []}"#;
     let parsed: FleetFollowers = serde_json::from_str(json).expect("parse");
 
-    assert_eq!(parsed.tenant_id, "00000000-0000-0000-0000-000000000000");
+    assert_eq!(parsed.org_id, "00000000-0000-0000-0000-000000000000");
 }
 
 // =============================================================================
@@ -5320,7 +5320,7 @@ fn test_fleet_followers_default_tenant_id() {
 /// 1. SQL injection in task prompts
 /// 2. SQL injection in path parameters (task IDs, session IDs)
 /// 3. SQL injection in query parameters (filters)
-/// 4. SQL injection in tenant_id claims
+/// 4. SQL injection in org_id claims
 #[tokio::test]
 async fn test_sql_injection_resistance() {
     let config = ServerConfig {
@@ -5340,7 +5340,7 @@ async fn test_sql_injection_resistance() {
         "1; DELETE FROM sessions WHERE 1=1; --",
         // Union-based injection
         "' UNION SELECT * FROM tasks --",
-        "1 UNION SELECT id,tenant_id,prompt FROM tasks--",
+        "1 UNION SELECT id,org_id,prompt FROM tasks--",
         // Time-based blind injection
         "1' AND SLEEP(5)--",
         "1' WAITFOR DELAY '0:0:5'--",
@@ -5427,7 +5427,7 @@ async fn test_sql_injection_resistance() {
 /// tenant isolation cannot be bypassed.
 ///
 /// Attack vectors tested:
-/// 1. Forged tenant_id in JWT claims
+/// 1. Forged org_id in JWT claims
 /// 2. Tenant ID manipulation in request headers
 /// 3. Tenant ID manipulation in request body
 /// 4. UUID format edge cases
@@ -5485,13 +5485,13 @@ async fn test_cross_tenant_api_fuzzing() {
     ];
 
     for (malicious_tenant, description) in &tenant_fuzzing_payloads {
-        // Create JWT with malicious tenant_id
+        // Create JWT with malicious org_id
         let claims = Claims {
             sub: "attacker".to_string(),
             exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
             iss: None,
             aud: None,
-            tenant_id: Some(malicious_tenant.to_string()),
+            org_id: Some(malicious_tenant.to_string()),
             project_id: None,
             roles: vec!["user".to_string()],
         };

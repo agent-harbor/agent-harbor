@@ -69,9 +69,9 @@ async fn boot_server() -> BootHarness {
     }
 }
 
-fn make_new_agent(tenant_id: &str, template_id: &str) -> NewDelegatedAgent {
+fn make_new_agent(org_id: &str, template_id: &str) -> NewDelegatedAgent {
     NewDelegatedAgent {
-        tenant_id: tenant_id.into(),
+        org_id: org_id.into(),
         workspace_id: "ws-1".into(),
         name: "agent-q".into(),
         purpose: "F.13 REST".into(),
@@ -112,11 +112,11 @@ fn make_new_agent(tenant_id: &str, template_id: &str) -> NewDelegatedAgent {
     }
 }
 
-async fn seed_agent(pool: &sqlx::AnyPool, tenant_id: &str) -> String {
+async fn seed_agent(pool: &sqlx::AnyPool, org_id: &str) -> String {
     let store = DelegatedAgentsStore::new(pool);
     let template = store
         .create_template(&NewWorkspaceTemplate {
-            tenant_id: tenant_id.into(),
+            org_id: org_id.into(),
             name: "tpl".into(),
             description: None,
             components: vec![
@@ -132,7 +132,7 @@ async fn seed_agent(pool: &sqlx::AnyPool, tenant_id: &str) -> String {
         })
         .await
         .unwrap();
-    let agent = store.create_agent(&make_new_agent(tenant_id, &template.id)).await.unwrap();
+    let agent = store.create_agent(&make_new_agent(org_id, &template.id)).await.unwrap();
     agent.id
 }
 

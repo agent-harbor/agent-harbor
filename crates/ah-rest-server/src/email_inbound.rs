@@ -133,7 +133,7 @@ impl DmarcPolicyResolver for StaticDmarcResolver {
 #[derive(Debug, Clone)]
 pub struct QuarantinedEmail {
     /// Tenant the install belongs to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// `chat_org_installs.id` the message came in through.
     pub install_id: i64,
     /// Sender address.
@@ -167,11 +167,11 @@ impl QuarantineStore {
         self.inner.lock().await.push(msg);
     }
 
-    /// List quarantined messages for `tenant_id`.  Returns most-recent
+    /// List quarantined messages for `org_id`.  Returns most-recent
     /// first.
-    pub async fn list_for_tenant(&self, tenant_id: &str) -> Vec<QuarantinedEmail> {
+    pub async fn list_for_tenant(&self, org_id: &str) -> Vec<QuarantinedEmail> {
         let guard = self.inner.lock().await;
-        guard.iter().rev().filter(|m| m.tenant_id == tenant_id).cloned().collect()
+        guard.iter().rev().filter(|m| m.org_id == org_id).cloned().collect()
     }
 
     /// Total entries currently held.
@@ -230,7 +230,7 @@ pub fn install_to_org(install: &ChatOrgInstall) -> OrgInstall {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
-        tenant_id: install.tenant_id.clone(),
+        org_id: install.org_id.clone(),
         extra,
     }
 }
@@ -617,7 +617,7 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
                     );
                     self.quarantine
                         .push(QuarantinedEmail {
-                            tenant_id: install.tenant_id.clone(),
+                            org_id: install.org_id.clone(),
                             install_id: install.id,
                             from: event.parsed.from.clone(),
                             to: event.parsed.to.join(","),
@@ -802,7 +802,7 @@ impl ProductionEmailDispatcher {
                         EMAIL_CHANNEL_TYPE,
                         sender,
                         sender,
-                        &claims.tenant_id,
+                        &claims.org_id,
                         &claims.ah_user_id,
                     )
                     .await
@@ -870,7 +870,7 @@ impl ProductionEmailDispatcher {
                         channel_type: EMAIL_CHANNEL_TYPE.to_string(),
                         platform_project_id: sender.to_string(),
                         platform_project_path: Some(sender.to_string()),
-                        tenant_id: claims.tenant_id.clone(),
+                        org_id: claims.org_id.clone(),
                         workspace_id: workspace_id.clone(),
                         bound_by_ah_user_id: claims.ah_user_id.clone(),
                     })

@@ -84,7 +84,7 @@ async fn seed_install(
             platform_org_id: platform_org_id.to_string(),
             platform_base_url: None,
             access_token_enc: format!("xoxb-{platform_org_id}").into_bytes(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": webhook_secret,
@@ -262,7 +262,7 @@ async fn slack_socket_mode_transport() {
         id: "install-socket-mode".to_string(),
         channel_type: "slack".to_string(),
         bot_handle: String::new(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         extra: {
             let mut m = HashMap::new();
             m.insert(

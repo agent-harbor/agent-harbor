@@ -7,7 +7,7 @@
 //!
 //! ## How it works (high level)
 //!
-//! 1. Resolve the recipient → `(tenant_id, user_id)`.
+//! 1. Resolve the recipient → `(org_id, user_id)`.
 //! 2. Ask the configured [`ChatSessionDispatch`] for the user's active
 //!    manager-agent chat session.  If none is available, return
 //!    [`SinkError::Unavailable`] so the router falls through to the next
@@ -117,7 +117,7 @@ impl Sink for ChatSessionSink {
         // active session via the dispatch (no per-route knobs at the
         // sink layer for A.6).
         //
-        // 1. Resolve the recipient to (tenant_id, user_id).  The chat-
+        // 1. Resolve the recipient to (org_id, user_id).  The chat-
         //    session sink only supports User-style recipients — Role
         //    and Service recipients have no natural "active session"
         //    mapping, so we treat them as not-applicable and return
@@ -138,12 +138,12 @@ impl Sink for ChatSessionSink {
         //    no active manager-agent chat session right now; surface
         //    that as `Unavailable` so the router moves on to the next
         //    sink.
-        let session = match self.dispatch.active_session(&notif.tenant_id, &user_id).await {
+        let session = match self.dispatch.active_session(&notif.org_id, &user_id).await {
             Ok(Some(session)) => session,
             Ok(None) => {
                 return Err(SinkError::Unavailable(format!(
                     "no active manager-agent chat session for tenant={} user={}",
-                    notif.tenant_id, user_id
+                    notif.org_id, user_id
                 )));
             }
             Err(DispatchError::Unavailable(msg)) => {
@@ -383,7 +383,7 @@ mod tests {
     fn sample_notification(kind: NotificationKind, extras: serde_json::Value) -> Notification {
         Notification {
             id: Uuid::now_v7(),
-            tenant_id: "tenant-1".to_string(),
+            org_id: "tenant-1".to_string(),
             recipient: NotificationRecipient::User("user-1".to_string()),
             kind,
             urgency: Urgency::Medium,
@@ -452,7 +452,7 @@ mod tests {
             "user-1",
             Some(ActiveSession {
                 session_id: "session-abc".to_string(),
-                tenant_id: "tenant-1".to_string(),
+                org_id: "tenant-1".to_string(),
                 user_id: "user-1".to_string(),
             }),
         );
@@ -491,7 +491,7 @@ mod tests {
             "user-1",
             Some(ActiveSession {
                 session_id: "session-abc".to_string(),
-                tenant_id: "tenant-1".to_string(),
+                org_id: "tenant-1".to_string(),
                 user_id: "user-1".to_string(),
             }),
         );
@@ -534,7 +534,7 @@ mod tests {
             "user-1",
             Some(ActiveSession {
                 session_id: "session-abc".to_string(),
-                tenant_id: "tenant-1".to_string(),
+                org_id: "tenant-1".to_string(),
                 user_id: "user-1".to_string(),
             }),
         );
@@ -591,7 +591,7 @@ mod tests {
         let sink = ChatSessionSink::new(dispatch.clone());
         let mut notif = sample_notification(NotificationKind::General, serde_json::Value::Null);
         notif.recipient = NotificationRecipient::Role {
-            tenant_id: "tenant-1".to_string(),
+            org_id: "tenant-1".to_string(),
             role: "ops".to_string(),
         };
         let delivery = sample_delivery(&notif);

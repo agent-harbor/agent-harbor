@@ -937,7 +937,7 @@ impl TaskCreateArgs {
         labels: &[(String, String)],
     ) -> CreateTaskRequest {
         CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: prompt.to_string(),
             repo: RepoConfig {

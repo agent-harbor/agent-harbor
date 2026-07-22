@@ -73,14 +73,14 @@ fn admin_request() -> axum::http::request::Builder {
 }
 
 async fn seed_test_tenant(db: &Database, slug: &str) -> String {
-    let tenant_id = uuid::Uuid::new_v4().to_string();
+    let org_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
     sqlx::query(
-        "INSERT INTO tenants (id, name, slug, status, created_at, updated_at)
+        "INSERT INTO orgs (id, name, slug, status, created_at, updated_at)
          VALUES (?, ?, ?, 'active', ?, ?)",
     )
-    .bind(&tenant_id)
+    .bind(&org_id)
     .bind(format!("Tenant {}", slug))
     .bind(slug)
     .bind(&now)
@@ -89,14 +89,14 @@ async fn seed_test_tenant(db: &Database, slug: &str) -> String {
     .await
     .unwrap();
 
-    tenant_id
+    org_id
 }
 
-async fn seed_test_api_key(db: &Database, tenant_id: &str) -> String {
+async fn seed_test_api_key(db: &Database, org_id: &str) -> String {
     let key_id = uuid::Uuid::new_v4().to_string();
     let key_data = serde_json::json!({
         "id": key_id,
-        "tenant_id": tenant_id,
+        "org_id": org_id,
         "description": "seeded test key",
         "key_prefix": "ah_seeded...",
         "key_hash": "$argon2id$v=19$m=19456,t=2,p=1$seed$hash",
@@ -108,7 +108,7 @@ async fn seed_test_api_key(db: &Database, tenant_id: &str) -> String {
 
     sqlx::query("INSERT INTO kv (scope, k, v) VALUES (?, ?, ?)")
         .bind("api_keys")
-        .bind(format!("api_key:{}:{}", tenant_id, key_id))
+        .bind(format!("api_key:{}:{}", org_id, key_id))
         .bind(key_data.to_string())
         .execute(db.pool())
         .await
@@ -169,11 +169,11 @@ async fn test_admin_sensitive_operations_emit_redacted_audit_events() {
         ))
         .unwrap();
     let tenant = json_response(&app, create_tenant_req, &mut log).await;
-    let tenant_id = tenant["id"].as_str().unwrap();
+    let org_id = tenant["id"].as_str().unwrap();
 
     let quota_req = admin_request()
         .method("PUT")
-        .uri(format!("/admin/tenants/{tenant_id}/quotas"))
+        .uri(format!("/admin/tenants/{org_id}/quotas"))
         .header("content-type", "application/json")
         .body(Body::from(
             json!({
@@ -187,7 +187,7 @@ async fn test_admin_sensitive_operations_emit_redacted_audit_events() {
 
     let create_key_req = admin_request()
         .method("POST")
-        .uri(format!("/admin/tenants/{tenant_id}/api-keys"))
+        .uri(format!("/admin/tenants/{org_id}/api-keys"))
         .header("content-type", "application/json")
         .body(Body::from(
             json!({
@@ -202,7 +202,7 @@ async fn test_admin_sensitive_operations_emit_redacted_audit_events() {
 
     let revoke_key_req = admin_request()
         .method("DELETE")
-        .uri(format!("/admin/tenants/{tenant_id}/api-keys/{key_id}"))
+        .uri(format!("/admin/tenants/{org_id}/api-keys/{key_id}"))
         .body(Body::empty())
         .unwrap();
     let revoke_response = app.clone().oneshot(revoke_key_req).await.unwrap();
@@ -211,7 +211,7 @@ async fn test_admin_sensitive_operations_emit_redacted_audit_events() {
 
     let delete_tenant_req = admin_request()
         .method("DELETE")
-        .uri(format!("/admin/tenants/{tenant_id}"))
+        .uri(format!("/admin/tenants/{org_id}"))
         .body(Body::empty())
         .unwrap();
     let delete_response = app.clone().oneshot(delete_tenant_req).await.unwrap();
@@ -221,7 +221,7 @@ async fn test_admin_sensitive_operations_emit_redacted_audit_events() {
     let audit_req = admin_request()
         .method("GET")
         .uri(format!(
-            "/admin/audit-logs?tenant_id={tenant_id}&event_type=api_access&limit=20&offset=0"
+            "/admin/audit-logs?org_id={org_id}&event_type=api_access&limit=20&offset=0"
         ))
         .body(Body::empty())
         .unwrap();
@@ -280,8 +280,8 @@ async fn test_admin_sensitive_operations_emit_redacted_audit_events() {
 #[tokio::test]
 async fn test_admin_routes_require_valid_bearer_auth() {
     let (app, db) = create_test_app().await;
-    let tenant_id = seed_test_tenant(&db, "auth-required").await;
-    let key_id = seed_test_api_key(&db, &tenant_id).await;
+    let org_id = seed_test_tenant(&db, "auth-required").await;
+    let key_id = seed_test_api_key(&db, &org_id).await;
 
     let unauthorized_requests = vec![
         Request::builder()
@@ -308,7 +308,7 @@ async fn test_admin_routes_require_valid_bearer_auth() {
             .unwrap(),
         Request::builder()
             .method("PUT")
-            .uri(format!("/admin/tenants/{}", tenant_id))
+            .uri(format!("/admin/tenants/{}", org_id))
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
@@ -319,12 +319,12 @@ async fn test_admin_routes_require_valid_bearer_auth() {
             .unwrap(),
         Request::builder()
             .method("DELETE")
-            .uri(format!("/admin/tenants/{}", tenant_id))
+            .uri(format!("/admin/tenants/{}", org_id))
             .body(Body::empty())
             .unwrap(),
         Request::builder()
             .method("PUT")
-            .uri(format!("/admin/tenants/{}/quotas", tenant_id))
+            .uri(format!("/admin/tenants/{}/quotas", org_id))
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
@@ -335,7 +335,7 @@ async fn test_admin_routes_require_valid_bearer_auth() {
             .unwrap(),
         Request::builder()
             .method("GET")
-            .uri(format!("/admin/tenants/{}/usage", tenant_id))
+            .uri(format!("/admin/tenants/{}/usage", org_id))
             .body(Body::empty())
             .unwrap(),
         Request::builder()
@@ -345,12 +345,12 @@ async fn test_admin_routes_require_valid_bearer_auth() {
             .unwrap(),
         Request::builder()
             .method("GET")
-            .uri(format!("/admin/tenants/{}/api-keys", tenant_id))
+            .uri(format!("/admin/tenants/{}/api-keys", org_id))
             .body(Body::empty())
             .unwrap(),
         Request::builder()
             .method("POST")
-            .uri(format!("/admin/tenants/{}/api-keys", tenant_id))
+            .uri(format!("/admin/tenants/{}/api-keys", org_id))
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
@@ -361,7 +361,7 @@ async fn test_admin_routes_require_valid_bearer_auth() {
             .unwrap(),
         Request::builder()
             .method("DELETE")
-            .uri(format!("/admin/tenants/{}/api-keys/{}", tenant_id, key_id))
+            .uri(format!("/admin/tenants/{}/api-keys/{}", org_id, key_id))
             .body(Body::empty())
             .unwrap(),
     ];
@@ -392,7 +392,7 @@ async fn test_admin_routes_require_valid_bearer_auth() {
             .unwrap(),
         Request::builder()
             .method("PUT")
-            .uri(format!("/admin/tenants/{}/quotas", tenant_id))
+            .uri(format!("/admin/tenants/{}/quotas", org_id))
             .header("authorization", "Bearer")
             .header("content-type", "application/json")
             .body(Body::from(
@@ -404,13 +404,13 @@ async fn test_admin_routes_require_valid_bearer_auth() {
             .unwrap(),
         Request::builder()
             .method("GET")
-            .uri(format!("/admin/tenants/{}/api-keys", tenant_id))
+            .uri(format!("/admin/tenants/{}/api-keys", org_id))
             .header("authorization", "Bearer wrong-admin-token")
             .body(Body::empty())
             .unwrap(),
         Request::builder()
             .method("POST")
-            .uri(format!("/admin/tenants/{}/api-keys", tenant_id))
+            .uri(format!("/admin/tenants/{}/api-keys", org_id))
             .header("authorization", "Basic test-admin-token")
             .header("content-type", "application/json")
             .body(Body::from(
@@ -422,7 +422,7 @@ async fn test_admin_routes_require_valid_bearer_auth() {
             .unwrap(),
         Request::builder()
             .method("DELETE")
-            .uri(format!("/admin/tenants/{}/api-keys/{}", tenant_id, key_id))
+            .uri(format!("/admin/tenants/{}/api-keys/{}", org_id, key_id))
             .header("authorization", "Bearer wrong-admin-token")
             .body(Body::empty())
             .unwrap(),
@@ -432,15 +432,15 @@ async fn test_admin_routes_require_valid_bearer_auth() {
         assert_admin_request_rejected(&app, request).await;
     }
 
-    let tenant_status: String = sqlx::query_scalar("SELECT status FROM tenants WHERE id = ?")
-        .bind(&tenant_id)
+    let tenant_status: String = sqlx::query_scalar("SELECT status FROM orgs WHERE id = ?")
+        .bind(&org_id)
         .fetch_one(db.pool())
         .await
         .unwrap();
     assert_eq!(tenant_status, "active");
 
     let created_unauthorized_tenant: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE slug IN (?, ?)")
+        sqlx::query_scalar("SELECT COUNT(*) FROM orgs WHERE slug IN (?, ?)")
             .bind("unauthorized-tenant")
             .bind("malformed-auth-tenant")
             .fetch_one(db.pool())
@@ -448,8 +448,8 @@ async fn test_admin_routes_require_valid_bearer_auth() {
             .unwrap();
     assert_eq!(created_unauthorized_tenant, 0);
 
-    let settings: Option<String> = sqlx::query_scalar("SELECT settings FROM tenants WHERE id = ?")
-        .bind(&tenant_id)
+    let settings: Option<String> = sqlx::query_scalar("SELECT settings FROM orgs WHERE id = ?")
+        .bind(&org_id)
         .fetch_one(db.pool())
         .await
         .unwrap();
@@ -457,7 +457,7 @@ async fn test_admin_routes_require_valid_bearer_auth() {
 
     let key_data: String = sqlx::query_scalar("SELECT v FROM kv WHERE scope = ? AND k = ?")
         .bind("api_keys")
-        .bind(format!("api_key:{}:{}", tenant_id, key_id))
+        .bind(format!("api_key:{}:{}", org_id, key_id))
         .fetch_one(db.pool())
         .await
         .unwrap();
@@ -469,7 +469,7 @@ async fn test_admin_routes_require_valid_bearer_auth() {
     let created_key_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM kv WHERE scope = ? AND k LIKE ?")
             .bind("api_keys")
-            .bind(format!("api_key:{}:%", tenant_id))
+            .bind(format!("api_key:{}:%", org_id))
             .fetch_one(db.pool())
             .await
             .unwrap();
@@ -593,12 +593,12 @@ async fn test_quota_enforcement_accuracy() {
 
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let tenant: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let tenant_id = tenant["id"].as_str().unwrap();
+    let org_id = tenant["id"].as_str().unwrap();
 
     // Set quotas
     let set_quotas_req = admin_request()
         .method("PUT")
-        .uri(format!("/admin/tenants/{}/quotas", tenant_id))
+        .uri(format!("/admin/tenants/{}/quotas", org_id))
         .header("content-type", "application/json")
         .body(Body::from(
             json!({
@@ -626,7 +626,7 @@ async fn test_quota_enforcement_accuracy() {
     // Get quotas and verify they persisted
     let get_quotas_req = admin_request()
         .method("GET")
-        .uri(format!("/admin/tenants/{}/quotas", tenant_id))
+        .uri(format!("/admin/tenants/{}/quotas", org_id))
         .body(Body::empty())
         .unwrap();
 
@@ -672,7 +672,7 @@ async fn test_api_key_generation_entropy() {
     let response = app.clone().oneshot(create_req).await.unwrap();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let tenant: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let tenant_id = tenant["id"].as_str().unwrap();
+    let org_id = tenant["id"].as_str().unwrap();
 
     // Generate multiple API keys and verify uniqueness
     let mut generated_keys = std::collections::HashSet::new();
@@ -680,7 +680,7 @@ async fn test_api_key_generation_entropy() {
     for i in 0..5 {
         let create_key_req = admin_request()
             .method("POST")
-            .uri(format!("/admin/tenants/{}/api-keys", tenant_id))
+            .uri(format!("/admin/tenants/{}/api-keys", org_id))
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
@@ -806,11 +806,11 @@ async fn test_soft_delete_preserves_audit_trail() {
 
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let tenant: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let tenant_id = tenant["id"].as_str().unwrap();
+    let org_id = tenant["id"].as_str().unwrap();
 
     // Verify tenant exists in database
-    let exists_before = sqlx::query("SELECT id, status FROM tenants WHERE id = ?")
-        .bind(tenant_id)
+    let exists_before = sqlx::query("SELECT id, status FROM orgs WHERE id = ?")
+        .bind(org_id)
         .fetch_optional(db.pool())
         .await
         .unwrap();
@@ -821,7 +821,7 @@ async fn test_soft_delete_preserves_audit_trail() {
     // Soft delete the tenant
     let delete_req = admin_request()
         .method("DELETE")
-        .uri(format!("/admin/tenants/{}", tenant_id))
+        .uri(format!("/admin/tenants/{}", org_id))
         .body(Body::empty())
         .unwrap();
 
@@ -829,8 +829,8 @@ async fn test_soft_delete_preserves_audit_trail() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
     // Verify tenant still exists in database but is marked deleted
-    let exists_after = sqlx::query("SELECT id, status FROM tenants WHERE id = ?")
-        .bind(tenant_id)
+    let exists_after = sqlx::query("SELECT id, status FROM orgs WHERE id = ?")
+        .bind(org_id)
         .fetch_optional(db.pool())
         .await
         .unwrap();
@@ -850,7 +850,7 @@ async fn test_soft_delete_preserves_audit_trail() {
     let list_response: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
     let tenants = list_response["tenants"].as_array().unwrap();
-    let deleted_in_list = tenants.iter().any(|t| t["id"] == tenant_id);
+    let deleted_in_list = tenants.iter().any(|t| t["id"] == org_id);
     assert!(
         !deleted_in_list,
         "Deleted tenant should not appear in listings"
@@ -859,7 +859,7 @@ async fn test_soft_delete_preserves_audit_trail() {
     // Verify we can still retrieve the tenant directly (for audit purposes)
     let get_req = admin_request()
         .method("GET")
-        .uri(format!("/admin/tenants/{}", tenant_id))
+        .uri(format!("/admin/tenants/{}", org_id))
         .body(Body::empty())
         .unwrap();
 
@@ -902,12 +902,12 @@ async fn test_usage_statistics_calculation() {
     let response = app.clone().oneshot(create_req).await.unwrap();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let tenant: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let tenant_id = tenant["id"].as_str().unwrap();
+    let org_id = tenant["id"].as_str().unwrap();
 
     // Get usage statistics
     let stats_req = admin_request()
         .method("GET")
-        .uri(format!("/admin/tenants/{}/usage", tenant_id))
+        .uri(format!("/admin/tenants/{}/usage", org_id))
         .body(Body::empty())
         .unwrap();
 

@@ -338,7 +338,7 @@ pub struct OrgInstall {
     /// Bot handle as the platform reports it (no `@`).
     pub bot_handle: String,
     /// Tenant the install belongs to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Free-form per-network state (workspace_id, oauth tokens,
     /// installation_id, ...).  Stored as a JSON object so M6's skeleton
     /// doesn't have to name them all.
@@ -489,7 +489,7 @@ pub type HeaderMap = HashMap<String, String>;
 ///     id: "ch-1".to_string(),
 ///     channel_type: "telegram".to_string(),
 ///     bot_handle: "AgentHarborBot".to_string(),
-///     tenant_id: "11111111-1111-1111-1111-111111111111".to_string(),
+///     org_id: "11111111-1111-1111-1111-111111111111".to_string(),
 ///     extra: HashMap::new(),
 /// };
 ///

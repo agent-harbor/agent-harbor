@@ -275,8 +275,8 @@ async fn attention_buffer_persists_unaddressed_messages() {
         "agent must see the @bot question; got: {:?}",
         inbound.content
     );
-    let tenant_id = ctx.tenant.tenant_id().as_str().to_string();
-    assert_eq!(tenant_id, DEFAULT_TENANT_ID);
+    let org_id = ctx.tenant.org_id().as_str().to_string();
+    assert_eq!(org_id, DEFAULT_TENANT_ID);
 
     // Assert ALL 6 inbound rows landed in channel_messages for the
     // bound tenant.  Poll because the dispatcher path is async.

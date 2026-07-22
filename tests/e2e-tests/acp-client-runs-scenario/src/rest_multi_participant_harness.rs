@@ -67,7 +67,7 @@ pub struct MultiParticipantScenarioRunner {
     /// The tenant every participant's JWT is scoped to (retained for parity with
     /// the harness config; the per-request tenant is resolved server-side).
     #[allow(dead_code)]
-    tenant_id: String,
+    org_id: String,
     /// shareCreate `id` handle → minted grant.
     shares: HashMap<String, ShareHandle>,
     /// participant id → the share token they joined with (for suggest submits).
@@ -114,7 +114,7 @@ impl MultiParticipantScenarioRunner {
         write_org_toml(repo_dir.path(), &org_toml)?;
         init_git_repo(repo_dir.path()).context("seed git repo")?;
 
-        let tenant_id = uuid::Uuid::new_v4().to_string();
+        let org_id = uuid::Uuid::new_v4().to_string();
         let jwt_secret = "multi-participant-e2e-hs256-secret-key-32bytes-min-0123456789";
 
         let prompt_log = repo_dir.path().join(".mock-agent-prompt.log");
@@ -130,7 +130,7 @@ impl MultiParticipantScenarioRunner {
             .working_copy_mode("in_place")
             .timeout(timeout)
             .prompt(initial_prompt)
-            .multi_participant_auth(jwt_secret, tenant_id.clone())
+            .multi_participant_auth(jwt_secret, org_id.clone())
             .build()
             .await
             .context("build multi-participant harness")?;
@@ -154,7 +154,7 @@ impl MultiParticipantScenarioRunner {
         Ok(Self {
             scenario,
             harness,
-            tenant_id,
+            org_id,
             shares: HashMap::new(),
             participant_tokens: HashMap::new(),
             proposals: HashMap::new(),

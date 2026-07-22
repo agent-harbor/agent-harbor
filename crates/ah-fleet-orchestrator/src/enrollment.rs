@@ -125,7 +125,7 @@ pub fn vm_to_fleet_host(vm: &VmConfig) -> FleetHost {
 /// let record = enroll_vm_default_tenant(&vm);
 ///
 /// assert_eq!(record.host.name, "linux-vm");
-/// assert_eq!(record.tenant_id, "00000000-0000-0000-0000-000000000000");
+/// assert_eq!(record.org_id, "00000000-0000-0000-0000-000000000000");
 /// ```
 pub fn enroll_vm_default_tenant(vm: &VmConfig) -> EnrollmentRecord {
     let host = vm_to_fleet_host(vm);
@@ -135,13 +135,13 @@ pub fn enroll_vm_default_tenant(vm: &VmConfig) -> EnrollmentRecord {
 /// Create an enrollment record for a VM with a specific tenant.
 ///
 /// This function is used in multi-tenant deployments where VMs must be bound
-/// to specific tenants. The tenant_id should be validated from an enrollment
+/// to specific tenants. The org_id should be validated from an enrollment
 /// token (JWT) before being passed here.
 ///
 /// # Arguments
 ///
 /// * `vm` - The VM configuration to enroll
-/// * `tenant_id` - The tenant UUID to bind the VM to
+/// * `org_id` - The tenant UUID to bind the VM to
 ///
 /// # Returns
 ///
@@ -149,11 +149,11 @@ pub fn enroll_vm_default_tenant(vm: &VmConfig) -> EnrollmentRecord {
 ///
 /// # Security
 ///
-/// The caller is responsible for validating the tenant_id. In production,
+/// The caller is responsible for validating the org_id. In production,
 /// this should come from a validated JWT claim, not user input.
-pub fn enroll_vm(vm: &VmConfig, tenant_id: impl Into<String>) -> EnrollmentRecord {
+pub fn enroll_vm(vm: &VmConfig, org_id: impl Into<String>) -> EnrollmentRecord {
     let host = vm_to_fleet_host(vm);
-    enroll(host, tenant_id.into())
+    enroll(host, org_id.into())
 }
 
 /// Batch enroll multiple VMs with the default tenant.
@@ -177,13 +177,13 @@ pub fn enroll_fleet_default_tenant(vms: &[VmConfig]) -> Vec<EnrollmentRecord> {
 /// # Arguments
 ///
 /// * `vms` - Slice of VM configurations to enroll
-/// * `tenant_id` - The tenant UUID to bind all VMs to
+/// * `org_id` - The tenant UUID to bind all VMs to
 ///
 /// # Returns
 ///
 /// A vector of [`EnrollmentRecord`]s, one for each VM.
-pub fn enroll_fleet(vms: &[VmConfig], tenant_id: &str) -> Vec<EnrollmentRecord> {
-    vms.iter().map(|vm| enroll_vm(vm, tenant_id)).collect()
+pub fn enroll_fleet(vms: &[VmConfig], org_id: &str) -> Vec<EnrollmentRecord> {
+    vms.iter().map(|vm| enroll_vm(vm, org_id)).collect()
 }
 
 #[cfg(test)]
@@ -283,17 +283,17 @@ mod tests {
         let record = enroll_vm_default_tenant(&vm);
 
         assert_eq!(record.host.name, "linux-vm");
-        assert_eq!(record.tenant_id, "00000000-0000-0000-0000-000000000000");
+        assert_eq!(record.org_id, "00000000-0000-0000-0000-000000000000");
     }
 
     #[test]
     fn test_enroll_vm_with_tenant() {
         let vm = test_vm("linux-vm", OperatingSystem::Linux);
-        let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
-        let record = enroll_vm(&vm, tenant_id);
+        let org_id = "123e4567-e89b-12d3-a456-426614174000";
+        let record = enroll_vm(&vm, org_id);
 
         assert_eq!(record.host.name, "linux-vm");
-        assert_eq!(record.tenant_id, tenant_id);
+        assert_eq!(record.org_id, org_id);
     }
 
     #[test]
@@ -308,7 +308,7 @@ mod tests {
 
         assert_eq!(records.len(), 3);
         for record in &records {
-            assert_eq!(record.tenant_id, "00000000-0000-0000-0000-000000000000");
+            assert_eq!(record.org_id, "00000000-0000-0000-0000-000000000000");
         }
 
         // Verify each VM was enrolled
@@ -325,12 +325,12 @@ mod tests {
             test_vm("vm2", OperatingSystem::Linux),
         ];
 
-        let tenant_id = "tenant-123";
-        let records = enroll_fleet(&vms, tenant_id);
+        let org_id = "tenant-123";
+        let records = enroll_fleet(&vms, org_id);
 
         assert_eq!(records.len(), 2);
         for record in &records {
-            assert_eq!(record.tenant_id, tenant_id);
+            assert_eq!(record.org_id, org_id);
         }
     }
 

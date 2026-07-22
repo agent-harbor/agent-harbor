@@ -6,7 +6,7 @@
 //!
 //! Endpoints:
 //!
-//! - `GET  /api/v1/chat/slack/install?tenant_id=<uuid>` — mint a `state`
+//! - `GET  /api/v1/chat/slack/install?org_id=<uuid>` — mint a `state`
 //!   JTI and redirect to `slack.com/oauth/v2/authorize`.
 //! - `GET  /api/v1/chat/slack/oauth-callback?code=...&state=...` —
 //!   exchange `code` at `oauth.v2.access`, insert a `chat_org_installs`
@@ -81,10 +81,10 @@ pub struct InstallQuery {
     /// Tenant the install is being created under.  Required so the
     /// callback handler can route the resulting `chat_org_installs` row
     /// without trusting a Slack-returned identifier.
-    pub tenant_id: String,
+    pub org_id: String,
 }
 
-/// `GET /api/v1/chat/slack/install?tenant_id=...` — redirect to Slack's
+/// `GET /api/v1/chat/slack/install?org_id=...` — redirect to Slack's
 /// OAuth authorize endpoint.  The `state` parameter is a fresh JTI that
 /// is also recorded in `start_token_uses` so a replayed callback can be
 /// rejected.
@@ -99,11 +99,11 @@ pub async fn install_redirect(
     };
 
     // Mint the JTI and record it via the seen-set so a later callback
-    // replay can be rejected.  Encode the tenant_id into the state for
+    // replay can be rejected.  Encode the org_id into the state for
     // the callback to recover (the JTI itself is opaque, so we use a
     // synthesized `"jti:tenant"` form and split on the colon).
     let jti = fresh_jti();
-    let state_token = format!("{jti}:{}", query.tenant_id);
+    let state_token = format!("{jti}:{}", query.org_id);
     state
         .start_token_seen
         .mark_used(&jti)
@@ -136,7 +136,7 @@ pub struct InstallCallbackQuery {
     /// token at `oauth.v2.access`.
     pub code: String,
     /// The `state` JTI minted by [`install_redirect`].  Form:
-    /// `"<jti>:<tenant_id>"`.  The bare JTI half is what's recorded in
+    /// `"<jti>:<org_id>"`.  The bare JTI half is what's recorded in
     /// `start_token_uses`.
     pub state: String,
 }
@@ -190,7 +190,7 @@ pub async fn install_callback(
     State(state): State<AppState>,
     Query(query): Query<InstallCallbackQuery>,
 ) -> Result<Response, ServerError> {
-    // Parse the state into (jti, tenant_id) and validate against the
+    // Parse the state into (jti, org_id) and validate against the
     // seen-set: the JTI MUST already be present (issued by `install_redirect`)
     // AND must not have been consumed by an earlier callback.  We treat
     // "issued but not consumed" as a single bit by trying to mark it
@@ -203,7 +203,7 @@ pub async fn install_callback(
     // At callback time we re-insert a *consume* marker keyed by the JTI
     // plus a tag.  Both attempts share the same DB-level uniqueness, so
     // a second callback hits the constraint and surfaces as Replayed.
-    let (jti, tenant_id) = parse_install_state(&query.state)?;
+    let (jti, org_id) = parse_install_state(&query.state)?;
     let consume_marker = format!("slack-install-consume:{jti}");
     let fresh = state
         .start_token_seen
@@ -268,8 +268,8 @@ pub async fn install_callback(
     // `access_token_enc` column then carries a length-prefixed
     // `nonce || ciphertext` blob.
     let tenant_ctx =
-        TenantContext::new(ah_local_db::TenantId::new(&tenant_id).map_err(|e| {
-            ServerError::BadRequest(format!("invalid tenant_id in OAuth state: {e}"))
+        TenantContext::new(ah_local_db::TenantId::new(&org_id).map_err(|e| {
+            ServerError::BadRequest(format!("invalid org_id in OAuth state: {e}"))
         })?);
     let access_token_enc = encrypt_token_for_tenant(&state, &tenant_ctx, &access_token).await?;
 
@@ -322,7 +322,7 @@ pub async fn install_callback(
             platform_org_id: team.id.clone(),
             platform_base_url: None,
             access_token_enc,
-            tenant_id: tenant_id.clone(),
+            org_id: org_id.clone(),
             installed_by_ah_user_id: installed_by_user_oauth_id.clone(),
             install_metadata: Some(install_metadata),
             enterprise_id,
@@ -335,7 +335,7 @@ pub async fn install_callback(
          <p>Workspace <code>{}</code> is now linked to tenant <code>{}</code>. \
          You can close this window.</p></body></html>",
         html_escape(&team.id),
-        html_escape(&tenant_id),
+        html_escape(&org_id),
     );
     Ok((
         StatusCode::OK,
@@ -355,7 +355,7 @@ pub struct UserOauthCallbackQuery {
     /// Authorization code from Slack's OIDC authorize step.
     pub code: String,
     /// The start-token JWT minted by `POST /api/v1/chat/start-tokens`.
-    /// Carries the tenant_id and ah_user_id in its claims; the JTI is
+    /// Carries the org_id and ah_user_id in its claims; the JTI is
     /// consumed via the seen-set at this step.
     pub state: String,
 }
@@ -467,7 +467,7 @@ pub async fn user_oauth_callback(
     // to using the `slack_user_id` as the platform_chat_id; the binding
     // row is still useful for the dispatcher's user lookup but the
     // dispatcher will refresh the IM id on the first inbound event.
-    let im_channel_id = resolve_im_channel(&state, &claims.tenant_id, &slack_user_id)
+    let im_channel_id = resolve_im_channel(&state, &claims.org_id, &slack_user_id)
         .await
         .unwrap_or_else(|| {
             // M2 fallback: synthesize a placeholder so the binding row
@@ -482,7 +482,7 @@ pub async fn user_oauth_callback(
             SLACK_CHANNEL_TYPE,
             &slack_user_id,
             &im_channel_id,
-            &claims.tenant_id,
+            &claims.org_id,
             &claims.ah_user_id,
         )
         .await
@@ -511,7 +511,7 @@ pub async fn user_oauth_callback(
 #[derive(Debug, Clone, Deserialize)]
 pub struct InviteDmRequest {
     /// Tenant the invitee is being bound to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Slack user id (`U…`) to DM with the bind button.
     pub slack_user_id: String,
 }
@@ -534,15 +534,15 @@ pub async fn invite_dm(
     Json(req): Json<InviteDmRequest>,
 ) -> Result<Json<InviteDmResponse>, ServerError> {
     // Look up the install for this tenant.  We do NOT require the
-    // request body's tenant_id to match the caller's TenantContext —
-    // the dispatch handler uses `req.tenant_id` for the eventual
+    // request body's org_id to match the caller's TenantContext —
+    // the dispatch handler uses `req.org_id` for the eventual
     // binding, so a tenant admin (running in a privileged context)
     // can drive invitations for arbitrary tenants.  Production layers
     // a permission check on top; M2 leaves it to the surrounding tenant
     // middleware.
     let install = state
         .chat_org_installs
-        .list_active_for_tenant(SLACK_CHANNEL_TYPE, &req.tenant_id)
+        .list_active_for_tenant(SLACK_CHANNEL_TYPE, &req.org_id)
         .await
         .map_err(|e| ServerError::Internal(format!("chat_org_installs.list: {e}")))?
         .into_iter()
@@ -550,7 +550,7 @@ pub async fn invite_dm(
         .ok_or_else(|| {
             ServerError::BadRequest(format!(
                 "no active Slack install for tenant '{}'",
-                req.tenant_id
+                req.org_id
             ))
         })?;
 
@@ -559,8 +559,8 @@ pub async fn invite_dm(
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: SLACK_CHANNEL_TYPE.to_string(),
-        tenant_id: req.tenant_id.clone(),
-        ah_user_id: tenant.tenant_id().as_str().to_string(),
+        org_id: req.org_id.clone(),
+        ah_user_id: tenant.org_id().as_str().to_string(),
         scope: ah_bot_manager::CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + SLACK_USER_BIND_TTL_SECS,
         iat: now,
@@ -614,13 +614,13 @@ pub async fn invite_dm(
 // ---------------------------------------------------------------------------
 
 fn parse_install_state(raw: &str) -> Result<(String, String), ServerError> {
-    let (jti, tenant_id) = raw
+    let (jti, org_id) = raw
         .split_once(':')
         .ok_or_else(|| ServerError::BadRequest("malformed OAuth state".to_string()))?;
-    if jti.is_empty() || tenant_id.is_empty() {
+    if jti.is_empty() || org_id.is_empty() {
         return Err(ServerError::BadRequest("malformed OAuth state".to_string()));
     }
-    Ok((jti.to_string(), tenant_id.to_string()))
+    Ok((jti.to_string(), org_id.to_string()))
 }
 
 async fn encrypt_token_for_tenant(
@@ -684,12 +684,12 @@ fn decode_id_token_sub(id_token: &str) -> Result<String, ServerError> {
 
 async fn resolve_im_channel(
     state: &AppState,
-    tenant_id: &str,
+    org_id: &str,
     slack_user_id: &str,
 ) -> Option<String> {
     let install = state
         .chat_org_installs
-        .list_active_for_tenant(SLACK_CHANNEL_TYPE, tenant_id)
+        .list_active_for_tenant(SLACK_CHANNEL_TYPE, org_id)
         .await
         .ok()?
         .into_iter()

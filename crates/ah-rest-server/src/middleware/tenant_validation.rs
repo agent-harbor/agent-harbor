@@ -181,8 +181,8 @@ mod tests {
 
     #[test]
     fn test_task_executor_tenant_match_succeeds() {
-        let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
-        let result = validate_task_executor_tenant(tenant_id, tenant_id);
+        let org_id = "123e4567-e89b-12d3-a456-426614174000";
+        let result = validate_task_executor_tenant(org_id, org_id);
         assert!(result.is_ok());
     }
 
@@ -219,8 +219,8 @@ mod tests {
 
     #[test]
     fn test_fleet_homogeneity_match_succeeds() {
-        let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
-        let result = validate_fleet_homogeneity(tenant_id, tenant_id);
+        let org_id = "123e4567-e89b-12d3-a456-426614174000";
+        let result = validate_fleet_homogeneity(org_id, org_id);
         assert!(result.is_ok());
     }
 
@@ -250,10 +250,10 @@ mod tests {
 
     #[test]
     fn test_require_executor_tenant_present() {
-        let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
-        let result = require_executor_tenant("executor-1", Some(tenant_id));
+        let org_id = "123e4567-e89b-12d3-a456-426614174000";
+        let result = require_executor_tenant("executor-1", Some(org_id));
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), tenant_id);
+        assert_eq!(result.unwrap(), org_id);
     }
 
     #[test]
@@ -271,10 +271,10 @@ mod tests {
 
     #[test]
     fn test_require_task_tenant_present() {
-        let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
-        let result = require_task_tenant("task-1", Some(tenant_id));
+        let org_id = "123e4567-e89b-12d3-a456-426614174000";
+        let result = require_task_tenant("task-1", Some(org_id));
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), tenant_id);
+        assert_eq!(result.unwrap(), org_id);
     }
 
     #[test]

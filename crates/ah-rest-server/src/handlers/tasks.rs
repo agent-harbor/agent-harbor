@@ -136,7 +136,7 @@ async fn create_hosted_byo_session(
     let internal_session = InternalSession {
         session: Session {
             id: session_id.clone(),
-            tenant_id: request.tenant_id.clone(),
+            org_id: request.org_id.clone(),
             project_id: request.project_id.clone(),
             task: TaskInfo {
                 prompt: request.prompt.clone(),
@@ -382,19 +382,19 @@ pub(crate) async fn recover_hosted_byo_jobs(state: AppState) {
     let mut groups: BTreeMap<(String, String), (TenantContext, Vec<HostedByoExecutionJob>)> =
         BTreeMap::new();
     for assignment in assignments {
-        let tenant_id = match TenantId::new(&assignment.tenant_id) {
-            Ok(tenant_id) => tenant_id,
+        let org_id = match TenantId::new(&assignment.org_id) {
+            Ok(org_id) => org_id,
             Err(err) => {
                 tracing::error!(
                     session_id = %assignment.session_id,
-                    tenant_id = %assignment.tenant_id,
+                    org_id = %assignment.org_id,
                     error = %err,
                     "hosted BYO assignment has invalid tenant identity"
                 );
                 continue;
             }
         };
-        let tenant_ctx = TenantContext::new(tenant_id);
+        let tenant_ctx = TenantContext::new(org_id);
         let session = match ah_local_db::SessionStore::new(state.db.pool(), &tenant_ctx)
             .get(&assignment.session_id)
             .await
@@ -436,7 +436,7 @@ pub(crate) async fn recover_hosted_byo_jobs(state: AppState) {
             }
         };
         groups
-            .entry((assignment.tenant_id.clone(), task_id))
+            .entry((assignment.org_id.clone(), task_id))
             .or_insert_with(|| (tenant_ctx.clone(), Vec::new()))
             .1
             .push(HostedByoExecutionJob {
@@ -485,7 +485,7 @@ async fn create_executor_startup_anchor_session(
     let internal_session = InternalSession {
         session: Session {
             id: session_id.clone(),
-            tenant_id: request.tenant_id.clone(),
+            org_id: request.org_id.clone(),
             project_id: request.project_id.clone(),
             task: TaskInfo {
                 prompt: request.prompt.clone(),
@@ -680,7 +680,7 @@ async fn require_tenant_parent_session(
         .session_store
         .get_session_for_tenant(
             parent_session_id,
-            tenant_ctx.tenant_id().as_ref(),
+            tenant_ctx.org_id().as_ref(),
             allow_unscoped,
         )
         .await
@@ -720,7 +720,7 @@ fn get_host_registry(state: &AppState) -> &dyn HostRegistry {
 
 fn tenant_visible_host(host: &AvailableHost, state: &AppState, tenant_ctx: &TenantContext) -> bool {
     state.config.deployment_mode == DeploymentMode::SingleUser
-        || host.tenant_id.as_deref() == Some(tenant_ctx.tenant_id().as_str())
+        || host.org_id.as_deref() == Some(tenant_ctx.org_id().as_str())
 }
 
 // =============================================================================
@@ -789,7 +789,7 @@ pub async fn create_task(
 
     // Inject default LLM provider if not specified in request
     let mut request = request;
-    request.tenant_id = Some(tenant_ctx.tenant_id().as_ref().to_string());
+    request.org_id = Some(tenant_ctx.org_id().as_ref().to_string());
 
     // Apply the operator-provisioned ACP launch command (server-side, multi-
     // tenant-safe). The anti-RCE guard above forbids TENANT-supplied stdio
@@ -953,14 +953,14 @@ pub async fn create_task(
         let active = ExecutorGatewayStore::new(state.db.pool())
             .active_for_tenant(
                 DEFAULT_CELL_ID,
-                tenant_ctx.tenant_id().as_ref(),
+                tenant_ctx.org_id().as_ref(),
                 chrono::Utc::now().timestamp(),
                 requested_executor_id,
             )
             .await
             .map_err(|err| {
                 tracing::error!(
-                    tenant_id = %tenant_ctx.tenant_id(),
+                    org_id = %tenant_ctx.org_id(),
                     error = %err,
                     "hosted BYO placement authority is unavailable"
                 );
@@ -1237,7 +1237,7 @@ pub async fn create_task(
                 executor_config.env_vars(crate::sdk_auth::manager_sdk_environment_for_tenant(
                     &state.sdk_tokens,
                     &task_id,
-                    Some(tenant_ctx.tenant_id().as_ref()),
+                    Some(tenant_ctx.org_id().as_ref()),
                     &sdk_base_url,
                 )?);
 
@@ -1459,7 +1459,7 @@ pub async fn create_task(
                 executor_config.env_vars(crate::sdk_auth::manager_sdk_environment_for_tenant(
                     &state.sdk_tokens,
                     &task_id,
-                    Some(tenant_ctx.tenant_id().as_ref()),
+                    Some(tenant_ctx.org_id().as_ref()),
                     &sdk_base_url,
                 )?);
 
@@ -1633,7 +1633,7 @@ pub async fn create_task(
             HostedExecutorAssignmentStore::new(state.db.pool())
                 .assign(
                     session_id,
-                    tenant_ctx.tenant_id().as_ref(),
+                    tenant_ctx.org_id().as_ref(),
                     executor_id,
                     session_id,
                     &job.command_id,
@@ -2121,13 +2121,13 @@ async fn task_sessions_for_task_events(
         status: None,
         agent: None,
         project_id: None,
-        tenant_id: Some(tenant_ctx.tenant_id().as_ref().to_string()),
+        org_id: Some(tenant_ctx.org_id().as_ref().to_string()),
         task_id: Some(task_id.to_string()),
         ..FilterQuery::default()
     };
     let mut sessions = state
         .session_store
-        .list_sessions_for_tenant(&filters, tenant_ctx.tenant_id().as_ref(), false)
+        .list_sessions_for_tenant(&filters, tenant_ctx.org_id().as_ref(), false)
         .await
         .map_err(|err| ServerError::Internal(format!("Failed to list task sessions: {err}")))?;
     reconcile_task_sessions(state, tenant_ctx, &mut sessions).await?;
@@ -3046,13 +3046,13 @@ async fn task_lifecycle_fanout(
         status: None,
         agent: None,
         project_id: None,
-        tenant_id: None,
+        org_id: None,
         task_id: Some(task_id.clone()),
         ..Default::default()
     };
     let sessions = state
         .session_store
-        .list_sessions_for_tenant(&filters, tenant_ctx.tenant_id().as_ref(), false)
+        .list_sessions_for_tenant(&filters, tenant_ctx.org_id().as_ref(), false)
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list task sessions: {e}")))?;
 
@@ -3210,7 +3210,7 @@ pub async fn get_task_sessions(
     let Some(task) = task else {
         let session = state
             .session_store
-            .get_session_for_tenant(&task_id, tenant_ctx.tenant_id().as_ref(), false)
+            .get_session_for_tenant(&task_id, tenant_ctx.org_id().as_ref(), false)
             .await
             .map_err(|err| {
                 ServerError::Internal(format!("Failed to look up standalone session: {err}"))
@@ -3232,14 +3232,14 @@ pub async fn get_task_sessions(
         status: None,
         agent: None,
         project_id: None,
-        tenant_id: Some(tenant_ctx.tenant_id().as_ref().to_string()),
+        org_id: Some(tenant_ctx.org_id().as_ref().to_string()),
         task_id: Some(task_id.clone()),
         ..FilterQuery::default()
     };
 
     let mut sessions = state
         .session_store
-        .list_sessions_for_tenant(&filters, tenant_ctx.tenant_id().as_ref(), false)
+        .list_sessions_for_tenant(&filters, tenant_ctx.org_id().as_ref(), false)
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list sessions: {}", e)))?;
     reconcile_task_sessions(&state, &tenant_ctx, &mut sessions).await?;
@@ -3637,14 +3637,14 @@ async fn agentfs_task_branch_diff(
         status: None,
         agent: None,
         project_id: None,
-        tenant_id: Some(tenant_ctx.tenant_id().as_ref().to_string()),
+        org_id: Some(tenant_ctx.org_id().as_ref().to_string()),
         task_id: Some(task_id.to_string()),
         ..FilterQuery::default()
     };
 
     let sessions = state
         .session_store
-        .list_sessions_for_tenant(&filters, tenant_ctx.tenant_id().as_ref(), false)
+        .list_sessions_for_tenant(&filters, tenant_ctx.org_id().as_ref(), false)
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list sessions: {e}")))?;
 
@@ -3659,7 +3659,7 @@ async fn agentfs_task_branch_diff(
                 workspace_path: None,
                 session_id: Some(session.id.clone()),
             },
-            tenant_ctx.tenant_id().as_ref(),
+            tenant_ctx.org_id().as_ref(),
             false,
         )?;
         branch_ids.extend(branches.branches.into_iter().map(|branch| branch.id));

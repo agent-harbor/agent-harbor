@@ -191,7 +191,7 @@ fn to_share_scope(s: ShareGrantScope) -> ShareScope {
 
 fn make_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "share-roster lifecycle".into(),
         repo: RepoConfig {

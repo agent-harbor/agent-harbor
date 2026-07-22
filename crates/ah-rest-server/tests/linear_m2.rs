@@ -89,7 +89,7 @@ async fn seed_linear_install(
             platform_org_id: workspace_id.to_string(),
             platform_base_url: None,
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": webhook_secret,
@@ -226,7 +226,7 @@ async fn linear_oauth_install_with_actor_app() {
 
     // (1) Install redirect — extract state JTI from Location header.
     let install_url = format!(
-        "http://{addr}/api/v1/chat/linear/install?tenant_id={tenant}",
+        "http://{addr}/api/v1/chat/linear/install?org_id={tenant}",
         tenant = DEFAULT_TENANT_ID,
     );
     let resp = http.get(&install_url).send().await.expect("GET install");
@@ -393,7 +393,7 @@ async fn linear_oauth_install_without_actor_app_rejected() {
 
     // (1) Install redirect.
     let install_url = format!(
-        "http://{addr}/api/v1/chat/linear/install?tenant_id={tenant}",
+        "http://{addr}/api/v1/chat/linear/install?org_id={tenant}",
         tenant = DEFAULT_TENANT_ID,
     );
     let resp = http.get(&install_url).send().await.expect("GET install");
@@ -542,7 +542,7 @@ async fn linear_team_flow_a_token_bind() {
     }
     let binding = binding.expect("project binding inserted");
     assert_eq!(binding.workspace_id, "W-linear-test");
-    assert_eq!(binding.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(binding.org_id, DEFAULT_TENANT_ID);
     assert_eq!(binding.platform_project_id, TEAM_ID);
 
     // The bot posts a confirmation comment.
@@ -624,12 +624,12 @@ async fn linear_team_flow_b_workspace_picker() {
 
     let choices = vec![
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-eng".to_string(),
             display_name: "acme/eng".to_string(),
         },
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-ops".to_string(),
             display_name: "acme/ops".to_string(),
         },
@@ -819,7 +819,7 @@ async fn linear_cycle_project_context_in_fetch_thread() {
         id: "fixture-install".to_string(),
         channel_type: "linear".to_string(),
         bot_handle: "ah-bot".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         extra,
     };
     let live_thread = client.fetch_issue(&install, ISSUE_UUID).await.expect("fetch_issue");
@@ -914,7 +914,7 @@ async fn linear_app_webhook_subscription_on_install() {
 
     // (1) Install redirect.
     let install_url = format!(
-        "http://{addr}/api/v1/chat/linear/install?tenant_id={tenant}",
+        "http://{addr}/api/v1/chat/linear/install?org_id={tenant}",
         tenant = DEFAULT_TENANT_ID,
     );
     let resp = http.get(&install_url).send().await.expect("GET install");

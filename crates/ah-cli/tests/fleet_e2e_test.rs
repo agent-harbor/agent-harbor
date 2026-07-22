@@ -83,7 +83,7 @@ const TEST_TENANT_ID: &str = "00000000-0000-0000-0000-000000000000";
 #[derive(Debug, Clone)]
 struct TestEnrolledExecutor {
     executor_id: String,
-    tenant_id: String,
+    org_id: String,
     labels: HashMap<String, String>,
     connection: quinn::Connection,
 }
@@ -285,9 +285,9 @@ async fn handle_test_executor_connection(
     };
 
     // Validate tenant
-    if hello.authz_context.tenant_id != expected_tenant_id {
+    if hello.authz_context.org_id != expected_tenant_id {
         let nack = ControlMessage::HelloAck(ah_connectivity::control_messages::HelloAck {
-            tenant_id: hello.authz_context.tenant_id.clone(),
+            org_id: hello.authz_context.org_id.clone(),
             authorized: false,
             message: Some("tenant mismatch".to_string()),
             authorized_at: Utc::now(),
@@ -303,14 +303,14 @@ async fn handle_test_executor_connection(
     // Create enrolled executor entry
     let executor = TestEnrolledExecutor {
         executor_id: hello.executor_id.clone(),
-        tenant_id: hello.authz_context.tenant_id.clone(),
+        org_id: hello.authz_context.org_id.clone(),
         labels: hello.labels.clone(),
         connection: connection.clone(),
     };
 
     // Send HelloAck
     let ack = ControlMessage::HelloAck(ah_connectivity::control_messages::HelloAck {
-        tenant_id: expected_tenant_id.to_string(),
+        org_id: expected_tenant_id.to_string(),
         authorized: true,
         message: Some("Welcome to the test fleet".to_string()),
         authorized_at: Utc::now(),
@@ -555,14 +555,14 @@ async fn bridge_test_streams(
 struct TestExecutor {
     endpoint: Endpoint,
     executor_id: String,
-    tenant_id: String,
+    org_id: String,
 }
 
 impl TestExecutor {
     /// Create a new test executor.
     fn new(
         executor_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         server_cert: CertificateDer<'static>,
     ) -> Result<Self> {
         let client_config = gen_test_client_config(server_cert);
@@ -574,7 +574,7 @@ impl TestExecutor {
         Ok(Self {
             endpoint,
             executor_id: executor_id.to_string(),
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
         })
     }
 
@@ -594,7 +594,7 @@ impl TestExecutor {
         // Open control stream and send Hello
         let (mut send, mut recv) = connection.open_bi().await?;
 
-        let authz = AuthzContext::new(&self.tenant_id);
+        let authz = AuthzContext::new(&self.org_id);
         let hello = Hello::new(&self.executor_id, authz)
             .with_label("os", "linux")
             .with_label("fleet", "test");
@@ -902,7 +902,7 @@ async fn test_executor_enrollment_and_registry() {
             match ack_msg {
                 ControlMessage::HelloAck(ack) => {
                     assert!(ack.authorized, "executor should be authorized");
-                    assert_eq!(ack.tenant_id, TEST_TENANT_ID);
+                    assert_eq!(ack.org_id, TEST_TENANT_ID);
                 }
                 other => panic!(
                     "expected HelloAck, got {:?}",
@@ -938,7 +938,7 @@ async fn test_executor_enrollment_and_registry() {
     // Verify executor metadata
     let enrolled = registry.get(&executor_id).await.expect("get executor from registry");
     assert_eq!(enrolled.executor_id, executor_id);
-    assert_eq!(enrolled.tenant_id, TEST_TENANT_ID);
+    assert_eq!(enrolled.org_id, TEST_TENANT_ID);
     assert_eq!(enrolled.labels.get("os"), Some(&"linux".to_string()));
     assert_eq!(enrolled.labels.get("fleet"), Some(&"test".to_string()));
 

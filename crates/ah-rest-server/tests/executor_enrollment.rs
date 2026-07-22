@@ -115,7 +115,7 @@ async fn wait_for_health(base: &str) {
 fn scope(vm: &str, tenant: &str) -> BootstrapTokenScope {
     BootstrapTokenScope {
         vm_id: vm.to_string(),
-        tenant_id: tenant.to_string(),
+        org_id: tenant.to_string(),
         project_id: Some("proj".to_string()),
         feature_set_hint: vec![],
         expires_at: None,
@@ -204,7 +204,7 @@ async fn enroll_jwt_happy_path_issues_svid() {
         "cert TTL must be within configured budget"
     );
 
-    assert_eq!(body["tenant_id"].as_str(), Some("bar"));
+    assert_eq!(body["org_id"].as_str(), Some("bar"));
     assert_eq!(body["vm_id"].as_str(), Some("foo"));
 
     handle.abort();
@@ -324,7 +324,7 @@ async fn enroll_aws_iid_validates_against_signing_keys() {
         instance_id: "i-0a1b2c3d".to_string(),
         region: "us-east-1".to_string(),
         account_id: "123456789012".to_string(),
-        tenant_id: "tenant-iid".to_string(),
+        org_id: "tenant-iid".to_string(),
         project_id: Some("proj".to_string()),
         pending_time: Some(chrono::Utc::now().timestamp()),
     };
@@ -358,7 +358,7 @@ async fn enroll_aws_iid_validates_against_signing_keys() {
 
     let spiffe_id = body["spiffe_id"].as_str().expect("spiffe_id present");
     assert_eq!(spiffe_id, "spiffe://ah.local/ah/executor/i-0a1b2c3d");
-    assert_eq!(body["tenant_id"].as_str(), Some("tenant-iid"));
+    assert_eq!(body["org_id"].as_str(), Some("tenant-iid"));
 
     let cert_pem = body["cert_pem"].as_str().expect("cert_pem present");
     let san = extract_spiffe_uri_from_pem(cert_pem).expect("cert has SPIFFE SAN");
@@ -383,7 +383,7 @@ async fn bootstrap_pickup_token_single_use() {
     let payload = serde_json::to_vec(&json!({
         "schema_version": 1,
         "vm_id": "vm-pickup-1",
-        "tenant_id": "tenant-pickup",
+        "org_id": "tenant-pickup",
         "creator": null,
         "enrollment": {
             "server_url": "https://ap.example.com",
@@ -418,7 +418,7 @@ async fn bootstrap_pickup_token_single_use() {
     assert_eq!(r1.status().as_u16(), 200);
     let returned: serde_json::Value = r1.json().await.expect("payload json");
     assert_eq!(returned["vm_id"].as_str(), Some("vm-pickup-1"));
-    assert_eq!(returned["tenant_id"].as_str(), Some("tenant-pickup"));
+    assert_eq!(returned["org_id"].as_str(), Some("tenant-pickup"));
 
     // Second redemption: 409 token_already_used.
     let r2 = client
@@ -514,7 +514,7 @@ async fn enroll_gcp_iid_validates_against_signing_keys() {
         instance_id: "gce-9876543210".to_string(),
         zone: "us-central1-a".to_string(),
         project_number: "1234567890".to_string(),
-        tenant_id: "tenant-gcp".to_string(),
+        org_id: "tenant-gcp".to_string(),
         project_id: Some("ah-prod".to_string()),
         freshness: fresh_claims(),
     };
@@ -545,7 +545,7 @@ async fn enroll_gcp_iid_validates_against_signing_keys() {
         body["spiffe_id"].as_str(),
         Some("spiffe://ah.local/ah/executor/gce-9876543210")
     );
-    assert_eq!(body["tenant_id"].as_str(), Some("tenant-gcp"));
+    assert_eq!(body["org_id"].as_str(), Some("tenant-gcp"));
 
     handle.abort();
 }
@@ -590,7 +590,7 @@ async fn enroll_workload_identity_methods_validate_and_issue_svids() {
         let key_id = verifier.add_trusted_key(sk.verifying_key());
         let doc = WorkloadIdentityDocument {
             instance_id: instance.to_string(),
-            tenant_id: "tenant-wi".to_string(),
+            org_id: "tenant-wi".to_string(),
             project_id: Some("ah-prod".to_string()),
             freshness: fresh_claims(),
         };
@@ -619,14 +619,14 @@ async fn enroll_workload_identity_methods_validate_and_issue_svids() {
             body["spiffe_id"].as_str(),
             Some(format!("spiffe://ah.local/ah/executor/{instance}").as_str()),
         );
-        assert_eq!(body["tenant_id"].as_str(), Some("tenant-wi"));
+        assert_eq!(body["org_id"].as_str(), Some("tenant-wi"));
     }
 
     // An untrusted signer fails closed (401), not a 200.
     let sk = SigningKey::generate(&mut OsRng);
     let doc = WorkloadIdentityDocument {
         instance_id: "x".into(),
-        tenant_id: "t".into(),
+        org_id: "t".into(),
         project_id: None,
         freshness: fresh_claims(),
     };
@@ -670,7 +670,7 @@ async fn enroll_azure_iid_validates_against_signing_keys() {
         vm_id: "ah-vm-azure-01".to_string(),
         subscription_id: "00000000-0000-0000-0000-000000000000".to_string(),
         resource_group_name: "rg-ah".to_string(),
-        tenant_id: "tenant-azure".to_string(),
+        org_id: "tenant-azure".to_string(),
         project_id: Some("ah-prod".to_string()),
         freshness: fresh_claims(),
     };
@@ -701,7 +701,7 @@ async fn enroll_azure_iid_validates_against_signing_keys() {
         body["spiffe_id"].as_str(),
         Some("spiffe://ah.local/ah/executor/ah-vm-azure-01")
     );
-    assert_eq!(body["tenant_id"].as_str(), Some("tenant-azure"));
+    assert_eq!(body["org_id"].as_str(), Some("tenant-azure"));
 
     handle.abort();
 }
@@ -729,7 +729,7 @@ fn signed_wi_proof(
     let key_id = verifier.add_trusted_key(sk.verifying_key());
     let doc = WorkloadIdentityDocument {
         instance_id: instance.to_string(),
-        tenant_id: "tenant-replay".to_string(),
+        org_id: "tenant-replay".to_string(),
         project_id: None,
         freshness,
     };
@@ -869,7 +869,7 @@ async fn enroll_aws_iid_replay_and_stale_rejected() {
             instance_id: instance.to_string(),
             region: "us-east-1".to_string(),
             account_id: "123456789012".to_string(),
-            tenant_id: "tenant-aws-replay".to_string(),
+            org_id: "tenant-aws-replay".to_string(),
             project_id: None,
             pending_time: Some(pending),
         };

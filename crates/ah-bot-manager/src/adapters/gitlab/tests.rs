@@ -41,7 +41,7 @@ fn install_with(base_url: &str, extra: HashMap<String, serde_json::Value>) -> Or
         id: "gitlab-install-1".to_string(),
         channel_type: "gitlab".to_string(),
         bot_handle: "ah-bot".to_string(),
-        tenant_id: "tenant-1".to_string(),
+        org_id: "tenant-1".to_string(),
         extra: {
             let mut m = extra;
             m.insert(

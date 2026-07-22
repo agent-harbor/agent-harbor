@@ -1638,11 +1638,11 @@ impl RestClient {
     }
 
     /// List projects
-    pub async fn list_projects(&self, tenant_id: Option<&str>) -> RestClientResult<Vec<Project>> {
+    pub async fn list_projects(&self, org_id: Option<&str>) -> RestClientResult<Vec<Project>> {
         let mut url = "/api/v1/projects".to_string();
-        if let Some(tenant_id) = tenant_id {
+        if let Some(org_id) = org_id {
             url.push('?');
-            url.push_str(&format!("tenantId={}", tenant_id));
+            url.push_str(&format!("tenantId={}", org_id));
         }
         self.get(&url).await
     }
@@ -1650,14 +1650,14 @@ impl RestClient {
     /// List repositories
     pub async fn list_repositories(
         &self,
-        tenant_id: Option<&str>,
+        org_id: Option<&str>,
         project_id: Option<&str>,
     ) -> RestClientResult<Vec<ah_rest_api_contract::Repository>> {
         let mut url = "/api/v1/repositories".to_string();
         let mut params = Vec::new();
 
-        if let Some(tenant_id) = tenant_id {
-            params.push(format!("tenantId={}", tenant_id));
+        if let Some(org_id) = org_id {
+            params.push(format!("tenantId={}", org_id));
         }
         if let Some(project_id) = project_id {
             params.push(format!("projectId={}", project_id));
@@ -1760,7 +1760,7 @@ impl RestClient {
 
         // Create the draft request
         let draft_request = CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: description.to_string(),
             repo,
@@ -2212,7 +2212,7 @@ mod tests {
             status: Some("running".to_string()),
             agent: Some("claude-code".to_string()),
             project_id: None,
-            tenant_id: None,
+            org_id: None,
             task_id: None,
             page: Some(2),
             per_page: Some(25),

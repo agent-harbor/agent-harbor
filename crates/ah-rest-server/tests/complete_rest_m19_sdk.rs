@@ -201,7 +201,7 @@ fn create_workspace(temp: &Path, name: &str) -> anyhow::Result<PathBuf> {
 
 fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: prompt.to_string(),
         repo: RepoConfig {

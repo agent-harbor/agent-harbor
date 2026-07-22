@@ -100,7 +100,7 @@ async fn tenant_owns_workspace_path(
         return Ok(true);
     }
 
-    let tenant_id = tenant_ctx.tenant_id().as_ref();
+    let org_id = tenant_ctx.org_id().as_ref();
     let sessions = state
         .session_store
         .list_sessions_for_tenant(
@@ -108,11 +108,11 @@ async fn tenant_owns_workspace_path(
                 status: None,
                 agent: None,
                 project_id: None,
-                tenant_id: None,
+                org_id: None,
                 task_id: None,
                 ..FilterQuery::default()
             },
-            tenant_id,
+            org_id,
             false,
         )
         .await

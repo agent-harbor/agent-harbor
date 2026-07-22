@@ -33,7 +33,7 @@ pub struct RbacMappingView {
     /// Auto-increment primary key.
     pub id: i64,
     /// Owning tenant.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Workspace scope; `null` means tenant-wide.
     pub workspace_id: Option<String>,
     /// Network identifier (`"telegram"`, ...).
@@ -50,7 +50,7 @@ impl From<RbacMapping> for RbacMappingView {
     fn from(m: RbacMapping) -> Self {
         Self {
             id: m.id,
-            tenant_id: m.tenant_id,
+            org_id: m.org_id,
             workspace_id: m.workspace_id,
             channel_type: m.channel_type,
             platform_role: m.platform_role,
@@ -73,7 +73,7 @@ pub struct ListMappingsQuery {
     /// Optional tenant filter.  Defaults to the authed tenant.  When
     /// set, must equal the authed tenant id (otherwise 403).
     #[serde(default)]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
 }
 
 /// Response from `GET /api/v1/chat/rbac/mappings`.
@@ -89,8 +89,8 @@ pub async fn list_mappings(
     Extension(tenant): Extension<TenantContext>,
     Query(query): Query<ListMappingsQuery>,
 ) -> Result<Json<ListMappingsResponse>, ServerError> {
-    let authed_tenant_id = tenant.tenant_id().as_str().to_string();
-    if let Some(other) = query.tenant_id.as_deref() {
+    let authed_tenant_id = tenant.org_id().as_str().to_string();
+    if let Some(other) = query.org_id.as_deref() {
         if other != authed_tenant_id {
             return Err(ServerError::Forbidden(format!(
                 "cannot list rbac mappings for tenant '{other}' from authed tenant '{authed_tenant_id}'"
@@ -117,7 +117,7 @@ pub async fn list_mappings(
 pub struct CreateMappingRequest {
     /// Tenant scope.  Defaults to the authed tenant; when set, must equal it.
     #[serde(default)]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     /// Workspace scope.  `null` = tenant-wide.
     #[serde(default)]
     pub workspace_id: Option<String>,
@@ -135,11 +135,11 @@ pub async fn create_mapping(
     Extension(tenant): Extension<TenantContext>,
     Json(req): Json<CreateMappingRequest>,
 ) -> Result<(StatusCode, Json<RbacMappingView>), ServerError> {
-    let authed_tenant_id = tenant.tenant_id().as_str().to_string();
-    let tenant_id = req.tenant_id.unwrap_or_else(|| authed_tenant_id.clone());
-    if tenant_id != authed_tenant_id {
+    let authed_tenant_id = tenant.org_id().as_str().to_string();
+    let org_id = req.org_id.unwrap_or_else(|| authed_tenant_id.clone());
+    if org_id != authed_tenant_id {
         return Err(ServerError::Forbidden(format!(
-            "cannot create rbac mapping for tenant '{tenant_id}' from authed tenant '{authed_tenant_id}'"
+            "cannot create rbac mapping for tenant '{org_id}' from authed tenant '{authed_tenant_id}'"
         )));
     }
 
@@ -163,7 +163,7 @@ pub async fn create_mapping(
     let inserted = state
         .chat_rbac_store
         .insert(NewRbacMapping {
-            tenant_id,
+            org_id,
             workspace_id: req.workspace_id,
             channel_type: req.channel_type,
             platform_role: req.platform_role,
@@ -191,7 +191,7 @@ pub async fn delete_mapping(
     let Some(existing) = existing else {
         return Err(ServerError::NotFound("rbac mapping not found".to_string()));
     };
-    if existing.tenant_id != tenant.tenant_id().as_str() {
+    if existing.org_id != tenant.org_id().as_str() {
         return Err(ServerError::NotFound("rbac mapping not found".to_string()));
     }
 

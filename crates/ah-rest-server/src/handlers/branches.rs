@@ -81,7 +81,7 @@ pub async fn create_branch(
         session_id: request.session_id,
         name: request.name,
         workspace_path: None,
-        tenant_id: Some(tenant_id_string(&tenant_ctx)),
+        org_id: Some(tenant_id_string(&tenant_ctx)),
     };
 
     // Transport parity (Task-Resource-Management M13 R1+R2, M16 sound bucket):
@@ -290,9 +290,9 @@ async fn require_branch_file_route_access(
             if router.route_branch(branch_id).await.is_none() {
                 return Err(local_error);
             }
-            let tenant_id = tenant_id_string(tenant_ctx);
+            let org_id = tenant_id_string(tenant_ctx);
             if let Some(owner) = router.route_tenant_id(branch_id).await {
-                return if owner == tenant_id {
+                return if owner == org_id {
                     Ok(())
                 } else {
                     Err(local_error)

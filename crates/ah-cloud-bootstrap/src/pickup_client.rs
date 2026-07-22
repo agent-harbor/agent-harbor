@@ -244,9 +244,9 @@ fn validate_payload(payload: &BootstrapPayload) -> Result<(), PickupError> {
     if payload.vm_id.trim().is_empty() {
         return Err(PickupError::MalformedPayload("vm_id is empty".to_string()));
     }
-    if payload.tenant_id.trim().is_empty() {
+    if payload.org_id.trim().is_empty() {
         return Err(PickupError::MalformedPayload(
-            "tenant_id is empty".to_string(),
+            "org_id is empty".to_string(),
         ));
     }
     if payload.project_id.trim().is_empty() {

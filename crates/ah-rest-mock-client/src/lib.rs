@@ -1023,7 +1023,7 @@ impl ah_core::RestApiClient for MockRestClient {
             .into_iter()
             .map(|task| ah_rest_api_contract::Session {
                 id: task.id.clone(),
-                tenant_id: None,
+                org_id: None,
                 project_id: None,
                 task: ah_rest_api_contract::TaskInfo {
                     prompt: task.id.clone(), // Use id as prompt since we don't have separate title field

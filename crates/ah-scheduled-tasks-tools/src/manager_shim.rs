@@ -111,7 +111,7 @@ fn to_value<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, MaToolE
 /// Build a [`ScheduledTaskTools`] scoped to the [`ToolContext`]'s pool
 /// + tenant.  Tools call this at the top of every `execute`.
 fn build_tools<'a>(ctx: &'a ToolContext<'_>) -> ScheduledTaskTools<'a> {
-    ScheduledTaskTools::new(ctx.pool, ctx.tenant_id.clone())
+    ScheduledTaskTools::new(ctx.pool, ctx.org_id.clone())
 }
 
 // =====================================================================

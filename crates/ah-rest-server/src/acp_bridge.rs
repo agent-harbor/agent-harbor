@@ -1405,7 +1405,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
 
         let request = CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: "Test prompt".into(),
             repo: RepoConfig {

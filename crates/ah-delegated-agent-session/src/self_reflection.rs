@@ -37,7 +37,7 @@
 //! Tenant isolation is enforced at the SQL layer by
 //! [`DelegatedAgentsStore::read_audit_log_for_self_reflection`] and
 //! [`DelegatedAgentsStore::read_audit_log_for_thread`] — every WHERE
-//! clause joins on `delegated_agents` and requires `tenant_id = ?`.
+//! clause joins on `delegated_agents` and requires `org_id = ?`.
 //!
 //! # Architecture
 //!
@@ -95,7 +95,7 @@ pub trait AuditReader: Send + Sync {
     /// the visibility contract.
     async fn read_audit_log_for_self_reflection(
         &self,
-        tenant_id: &TenantId,
+        org_id: &TenantId,
         agent_id: &DelegatedAgentId,
         scope: SelfReflectionScope,
         current_session_id: Option<&DelegatedAgentSessionId>,
@@ -110,7 +110,7 @@ pub trait AuditReader: Send + Sync {
     /// visibility contract.
     async fn read_audit_log_for_thread(
         &self,
-        tenant_id: &TenantId,
+        org_id: &TenantId,
         agent_id: &DelegatedAgentId,
         scope: SelfReflectionScope,
         current_session_id: Option<&DelegatedAgentSessionId>,
@@ -142,7 +142,7 @@ impl StoreBackedAuditReader {
 impl AuditReader for StoreBackedAuditReader {
     async fn read_audit_log_for_self_reflection(
         &self,
-        tenant_id: &TenantId,
+        org_id: &TenantId,
         agent_id: &DelegatedAgentId,
         scope: SelfReflectionScope,
         current_session_id: Option<&DelegatedAgentSessionId>,
@@ -152,7 +152,7 @@ impl AuditReader for StoreBackedAuditReader {
         let store = DelegatedAgentsStore::new(self.pool.as_ref());
         store
             .read_audit_log_for_self_reflection(
-                tenant_id.as_str(),
+                org_id.as_str(),
                 agent_id.as_str(),
                 scope,
                 current_session_id.map(|s| s.as_str()),
@@ -165,7 +165,7 @@ impl AuditReader for StoreBackedAuditReader {
 
     async fn read_audit_log_for_thread(
         &self,
-        tenant_id: &TenantId,
+        org_id: &TenantId,
         agent_id: &DelegatedAgentId,
         scope: SelfReflectionScope,
         current_session_id: Option<&DelegatedAgentSessionId>,
@@ -176,7 +176,7 @@ impl AuditReader for StoreBackedAuditReader {
         let store = DelegatedAgentsStore::new(self.pool.as_ref());
         store
             .read_audit_log_for_thread(
-                tenant_id.as_str(),
+                org_id.as_str(),
                 agent_id.as_str(),
                 scope,
                 current_session_id.map(|s| s.as_str()),
@@ -211,7 +211,7 @@ impl AuditReader for StoreBackedAuditReader {
 /// spec verification point 33.
 pub struct SelfReflectionTool<R: AuditReader> {
     reader: R,
-    tenant_id: TenantId,
+    org_id: TenantId,
     agent_id: DelegatedAgentId,
     scope: SelfReflectionScope,
     current_session_id: Option<DelegatedAgentSessionId>,
@@ -228,7 +228,7 @@ impl<R: AuditReader> SelfReflectionTool<R> {
     /// that wants to render the audit log).
     pub fn new(
         reader: R,
-        tenant_id: TenantId,
+        org_id: TenantId,
         agent_id: DelegatedAgentId,
         scope: SelfReflectionScope,
         current_session_id: Option<DelegatedAgentSessionId>,
@@ -236,7 +236,7 @@ impl<R: AuditReader> SelfReflectionTool<R> {
     ) -> Self {
         Self {
             reader,
-            tenant_id,
+            org_id,
             agent_id,
             scope,
             current_session_id,
@@ -256,7 +256,7 @@ impl<R: AuditReader> SelfReflectionTool<R> {
     ) -> Result<Vec<AuditLogEntry>, SelfReflectionError> {
         self.reader
             .read_audit_log_for_self_reflection(
-                &self.tenant_id,
+                &self.org_id,
                 &self.agent_id,
                 self.scope,
                 self.current_session_id.as_ref(),
@@ -277,7 +277,7 @@ impl<R: AuditReader> SelfReflectionTool<R> {
     ) -> Result<Vec<AuditLogEntry>, SelfReflectionError> {
         self.reader
             .read_audit_log_for_thread(
-                &self.tenant_id,
+                &self.org_id,
                 &self.agent_id,
                 self.scope,
                 self.current_session_id.as_ref(),
@@ -310,7 +310,7 @@ mod tests {
     impl AuditReader for FixtureReader {
         async fn read_audit_log_for_self_reflection(
             &self,
-            tenant_id: &TenantId,
+            org_id: &TenantId,
             agent_id: &DelegatedAgentId,
             scope: SelfReflectionScope,
             _current_session_id: Option<&DelegatedAgentSessionId>,
@@ -319,14 +319,14 @@ mod tests {
         ) -> Result<Vec<AuditLogEntry>, SelfReflectionError> {
             self.calls.lock().unwrap().push(format!(
                 "recent({},{},{:?},{})",
-                tenant_id, agent_id, scope, limit
+                org_id, agent_id, scope, limit
             ));
             Ok(Vec::new())
         }
 
         async fn read_audit_log_for_thread(
             &self,
-            tenant_id: &TenantId,
+            org_id: &TenantId,
             agent_id: &DelegatedAgentId,
             scope: SelfReflectionScope,
             _current_session_id: Option<&DelegatedAgentSessionId>,
@@ -336,7 +336,7 @@ mod tests {
         ) -> Result<Vec<AuditLogEntry>, SelfReflectionError> {
             self.calls.lock().unwrap().push(format!(
                 "thread({},{},{:?},{},{})",
-                tenant_id, agent_id, scope, target_scope_key, limit
+                org_id, agent_id, scope, target_scope_key, limit
             ));
             Ok(Vec::new())
         }

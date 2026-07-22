@@ -160,7 +160,7 @@ async fn create_m18_server(temp: &Path) -> Result<RunningServer> {
 
 fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: prompt.to_string(),
         repo: RepoConfig {
@@ -493,7 +493,7 @@ async fn e2e_complete_rest_m18_cli_blackbox_against_server() -> Result<()> {
             status: Some("running".to_string()),
             agent: None,
             project_id: None,
-            tenant_id: None,
+            org_id: None,
             task_id: None,
             ..FilterQuery::default()
         }))

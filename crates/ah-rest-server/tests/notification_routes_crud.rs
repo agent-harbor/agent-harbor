@@ -117,7 +117,7 @@ async fn notification_routes_crud_round_trip() {
     let id = created.get("id").and_then(|v| v.as_str()).expect("id present").to_string();
     // Server-assigned tenant id should equal the default (single-user mode).
     assert_eq!(
-        created.get("tenant_id").and_then(|v| v.as_str()),
+        created.get("org_id").and_then(|v| v.as_str()),
         Some(DEFAULT_TENANT_ID),
     );
 
@@ -132,7 +132,7 @@ async fn notification_routes_crud_round_trip() {
         obj.remove("created_at");
         obj.remove("updated_at");
         obj.remove("id");
-        obj.remove("tenant_id");
+        obj.remove("org_id");
         v
     };
     assert_eq!(
@@ -277,12 +277,12 @@ async fn notification_routes_tenant_scoped() {
     serve.abort();
     // sanity: the row visible via HTTP is the one created under the default tenant.
     assert_eq!(
-        rows[0].get("tenant_id").and_then(|v| v.as_str()),
+        rows[0].get("org_id").and_then(|v| v.as_str()),
         Some(DEFAULT_TENANT_ID),
     );
     // Belt-and-braces: also confirm tenant context default matches.
     assert_eq!(
-        TenantContext::default().tenant_id().as_str(),
+        TenantContext::default().org_id().as_str(),
         DEFAULT_TENANT_ID
     );
 }

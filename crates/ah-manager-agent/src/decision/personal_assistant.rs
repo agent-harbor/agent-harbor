@@ -40,10 +40,10 @@ pub enum PersonalAssistantError {
     NoReachableWorkspaces,
     /// The requested workspace is not one the user can reach (tenant isolation
     /// invariant: never act in a workspace the user cannot reach).
-    #[error("workspace {tenant_id}/{workspace_id} is not reachable by this user")]
+    #[error("workspace {org_id}/{workspace_id} is not reachable by this user")]
     WorkspaceNotReachable {
         /// Owning tenant id.
-        tenant_id: String,
+        org_id: String,
         /// Workspace id.
         workspace_id: String,
     },
@@ -185,7 +185,7 @@ impl PersonalAssistantRole {
         if reachable.len() == 1 {
             let only = &reachable[0];
             let pin = WorkspacePin {
-                tenant_id: only.tenant_id.clone(),
+                org_id: only.org_id.clone(),
                 workspace_id: only.workspace_id.clone(),
             };
             self.pins.set_pin(dm_session_id, &pin).await?;
@@ -206,21 +206,21 @@ impl PersonalAssistantRole {
         &self,
         dm_session_id: &str,
         ah_user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         workspace_id: &str,
     ) -> Result<WorkspacePin, PersonalAssistantError> {
         let reachable = self.directory.list_workspaces(ah_user_id).await?;
         let ok = reachable
             .iter()
-            .any(|w| w.tenant_id == tenant_id && w.workspace_id == workspace_id);
+            .any(|w| w.org_id == org_id && w.workspace_id == workspace_id);
         if !ok {
             return Err(PersonalAssistantError::WorkspaceNotReachable {
-                tenant_id: tenant_id.to_string(),
+                org_id: org_id.to_string(),
                 workspace_id: workspace_id.to_string(),
             });
         }
         let pin = WorkspacePin {
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             workspace_id: workspace_id.to_string(),
         };
         self.pins.set_pin(dm_session_id, &pin).await?;
@@ -329,7 +329,7 @@ impl SubPromptDispatcher for RecordingSubPromptDispatcher {
         self.calls.lock().unwrap().push((workspace.clone(), prompt.to_string()));
         Ok(format!(
             "dispatched to {}/{}",
-            workspace.tenant_id, workspace.workspace_id
+            workspace.org_id, workspace.workspace_id
         ))
     }
 }
@@ -341,7 +341,7 @@ mod tests {
 
     fn ws(tenant: &str, id: &str) -> ReachableWorkspace {
         ReachableWorkspace {
-            tenant_id: tenant.into(),
+            org_id: tenant.into(),
             workspace_id: id.into(),
             display_name: id.into(),
             recent_activity: None,

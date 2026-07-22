@@ -116,21 +116,21 @@ impl TokenRateAggregator {
     /// another tenant's token activity.
     pub fn record_event_for_tenant(
         &self,
-        tenant_id: impl AsRef<str>,
+        org_id: impl AsRef<str>,
         session_id: &str,
         event: &SessionEvent,
     ) {
-        self.record_event_inner(Some(tenant_id.as_ref()), session_id, event);
+        self.record_event_inner(Some(org_id.as_ref()), session_id, event);
     }
 
-    fn record_event_inner(&self, tenant_id: Option<&str>, session_id: &str, event: &SessionEvent) {
+    fn record_event_inner(&self, org_id: Option<&str>, session_id: &str, event: &SessionEvent) {
         let now_ms = current_unix_ms();
         let (delta, is_activity) = classify(event);
         if delta == 0 && !is_activity {
             return;
         }
         let mut guard = self.inner.per_session.lock().expect("per_session mutex");
-        let key = (tenant_id.map(str::to_owned), session_id.to_string());
+        let key = (org_id.map(str::to_owned), session_id.to_string());
         let state = guard.entry(key).or_insert_with(|| SessionTokenState {
             samples: VecDeque::new(),
             last_activity_ms: 0,
@@ -171,11 +171,11 @@ impl TokenRateAggregator {
     /// Build a fresh [`TrayActivity`] snapshot for one tenant. Unscoped
     /// single-user samples are intentionally excluded from tenant-scoped
     /// snapshots.
-    pub fn snapshot_for_tenant(&self, tenant_id: &str) -> TrayActivity {
-        self.snapshot_inner(Some(tenant_id))
+    pub fn snapshot_for_tenant(&self, org_id: &str) -> TrayActivity {
+        self.snapshot_inner(Some(org_id))
     }
 
-    fn snapshot_inner(&self, tenant_id: Option<&str>) -> TrayActivity {
+    fn snapshot_inner(&self, org_id: Option<&str>) -> TrayActivity {
         let now_ms = current_unix_ms();
         let mut guard = self.inner.per_session.lock().expect("per_session mutex");
 
@@ -191,8 +191,8 @@ impl TokenRateAggregator {
         let history_start_ms = now_ms.saturating_sub(history_span_ms);
 
         for ((state_tenant_id, _session_id), state) in guard.iter_mut() {
-            if let Some(tenant_id) = tenant_id {
-                if state_tenant_id.as_deref() != Some(tenant_id) {
+            if let Some(org_id) = org_id {
+                if state_tenant_id.as_deref() != Some(org_id) {
                     continue;
                 }
             }
@@ -221,7 +221,7 @@ impl TokenRateAggregator {
         drop(guard);
 
         let idle_since_ms =
-            self.idle_since_for_scope(tenant_id, active_agents, max_last_activity_ms, now_ms);
+            self.idle_since_for_scope(org_id, active_agents, max_last_activity_ms, now_ms);
 
         let secs_per_bucket = RATE_HISTORY_BUCKET.as_secs_f64();
         let rate_history: Vec<f64> =
@@ -238,7 +238,7 @@ impl TokenRateAggregator {
 
     fn idle_since_for_scope(
         &self,
-        tenant_id: Option<&str>,
+        org_id: Option<&str>,
         active_agents: u32,
         max_last_activity_ms: u64,
         now_ms: u64,
@@ -249,16 +249,16 @@ impl TokenRateAggregator {
             max_last_activity_ms
         };
 
-        if let Some(tenant_id) = tenant_id {
+        if let Some(org_id) = org_id {
             let mut guard = self
                 .inner
                 .tenant_idle_transition_ms
                 .lock()
                 .expect("tenant_idle_transition mutex");
             if active_agents == 0 {
-                Some(*guard.entry(tenant_id.to_string()).or_insert(stamp))
+                Some(*guard.entry(org_id.to_string()).or_insert(stamp))
             } else {
-                guard.remove(tenant_id);
+                guard.remove(org_id);
                 None
             }
         } else {

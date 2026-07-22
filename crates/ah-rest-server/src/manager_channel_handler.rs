@@ -231,7 +231,7 @@ impl<L: ManagerLlm> ManagerChannelHandler<L> {
             .map(str::to_string)
             .unwrap_or_else(|| "default".to_string());
         ChannelRouting::WorkspacePinned {
-            tenant_id: ctx.tenant.tenant_id().to_string(),
+            org_id: ctx.tenant.org_id().to_string(),
             workspace_id,
             workspace_project_summary: ctx.registration.model().map(str::to_string),
         }
@@ -340,14 +340,14 @@ impl<L: ManagerLlm> ManagerChannelHandler<L> {
             reachable_workspaces: reachable
                 .into_iter()
                 .map(|w| ReachableWorkspace {
-                    tenant_id: w.tenant_id,
+                    org_id: w.org_id,
                     workspace_id: w.workspace_id,
                     display_name: w.display_name,
                     recent_activity: w.recent_activity,
                 })
                 .collect(),
             pinned_workspace: pinned_workspace.map(|p| WorkspacePin {
-                tenant_id: p.tenant_id,
+                org_id: p.org_id,
                 workspace_id: p.workspace_id,
             }),
         })
@@ -472,7 +472,7 @@ mod tests {
         let directory = Arc::new(InMemoryWorkspaceDirectory::new().with_user(
             "u-1",
             vec![ReachableWorkspace {
-                tenant_id: "t-1".to_string(),
+                org_id: "t-1".to_string(),
                 workspace_id: "acme/web".to_string(),
                 display_name: "acme/web".to_string(),
                 recent_activity: None,

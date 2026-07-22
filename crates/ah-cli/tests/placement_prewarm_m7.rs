@@ -179,7 +179,7 @@ fn launch_spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
         server_url: "https://127.0.0.1:4111".to_string(),
         fleet_url: Some("https://127.0.0.1:4433".to_string()),
         server_ca_pin_sha256: String::new(),
-        tenant_id: "tenant-1".to_string(),
+        org_id: "tenant-1".to_string(),
         project_id: Some("proj-1".to_string()),
         runtime_env: BTreeMap::new(),
     }
@@ -188,7 +188,7 @@ fn launch_spec(orchestrator: &str, jti: &str) -> VmLaunchSpec {
 fn launcher_identity() -> LeaseIdentity {
     LeaseIdentity {
         deployment_id: "deploy-m7".to_string(),
-        tenant_id: "tenant-1".to_string(),
+        org_id: "tenant-1".to_string(),
         team_id: "org-1".to_string(),
         region: Some("us-east-1".to_string()),
         tenant_trust: ah_cli::agent::session_isolation::TenantTrust::MutuallyUntrusted,
@@ -406,7 +406,7 @@ impl RecordingWarmPool {
 
 #[async_trait]
 impl WarmPool for RecordingWarmPool {
-    async fn warm(&self, tenant_id: &str, warm_key: &str) -> Result<WarmOutcome, String> {
+    async fn warm(&self, org_id: &str, warm_key: &str) -> Result<WarmOutcome, String> {
         use ah_scheduled_tasks_runtime::Clock;
         let now = self.clock.now();
         let mut standing = self.standing_by.lock().unwrap();
@@ -415,7 +415,7 @@ impl WarmPool for RecordingWarmPool {
             self.warmed
                 .lock()
                 .unwrap()
-                .push((tenant_id.to_string(), warm_key.to_string(), now));
+                .push((org_id.to_string(), warm_key.to_string(), now));
         }
         Ok(WarmOutcome {
             vm_id: format!("warm-vm-{warm_key}"),
@@ -437,7 +437,7 @@ fn t0() -> DateTime<Utc> {
 fn enabled_task_firing_at(name: &str, fire_at: DateTime<Utc>) -> ScheduledTask {
     ScheduledTask {
         id: Uuid::now_v7().to_string(),
-        tenant_id: TENANT_A.to_string(),
+        org_id: TENANT_A.to_string(),
         name: name.to_string(),
         description: None,
         status: ScheduledTaskStatus::Enabled,

@@ -109,7 +109,7 @@ impl StartingPointOwnershipRegistry {
         let mut guard = self.inner.write().await;
         guard.insert(
             starting_point_id.to_string(),
-            tenant_ctx.tenant_id().as_str().to_string(),
+            tenant_ctx.org_id().as_str().to_string(),
         );
     }
 
@@ -134,10 +134,10 @@ impl StartingPointOwnershipRegistry {
     ) -> bool {
         let guard = self.inner.read().await;
         match guard.get(starting_point_id) {
-            Some(owner) => owner == tenant_ctx.tenant_id().as_str(),
+            Some(owner) => owner == tenant_ctx.org_id().as_str(),
             None => {
                 allow_unregistered_default_tenant
-                    && tenant_ctx.tenant_id().as_str() == DEFAULT_TENANT_ID
+                    && tenant_ctx.org_id().as_str() == DEFAULT_TENANT_ID
             }
         }
     }
@@ -168,7 +168,7 @@ impl EditorWindowRegistry {
     /// Register or refresh one editor window for a tenant.
     pub async fn register(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         window_id: &str,
         root_branch_path: &str,
         editor: &str,
@@ -195,7 +195,7 @@ impl EditorWindowRegistry {
 
         let now = Utc::now();
         let mut guard = self.inner.write().await;
-        let tenant_windows = guard.entry(tenant_id.to_string()).or_default();
+        let tenant_windows = guard.entry(org_id.to_string()).or_default();
         let (registered_at, focus_tx) = tenant_windows
             .get(window_id)
             .map(|existing| (existing.info.registered_at, existing.focus_tx.clone()))
@@ -223,10 +223,10 @@ impl EditorWindowRegistry {
     }
 
     /// List editor windows registered for a tenant.
-    pub async fn list(&self, tenant_id: &str) -> Vec<EditorWindowInfo> {
+    pub async fn list(&self, org_id: &str) -> Vec<EditorWindowInfo> {
         let guard = self.inner.read().await;
         let mut windows = guard
-            .get(tenant_id)
+            .get(org_id)
             .map(|windows| windows.values().map(|window| window.info.clone()).collect())
             .unwrap_or_else(Vec::new);
         windows.sort_by(|left: &EditorWindowInfo, right: &EditorWindowInfo| left.id.cmp(&right.id));
@@ -236,12 +236,12 @@ impl EditorWindowRegistry {
     /// Subscribe to focus events for one registered tenant/window pair.
     pub async fn subscribe(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         window_id: &str,
     ) -> Option<broadcast::Receiver<EditorWindowFocusEvent>> {
         let guard = self.inner.read().await;
         guard
-            .get(tenant_id)
+            .get(org_id)
             .and_then(|windows| windows.get(window_id))
             .map(|window| window.focus_tx.subscribe())
     }
@@ -249,11 +249,11 @@ impl EditorWindowRegistry {
     /// Publish a focus event to one registered window.
     pub async fn request_focus(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         window_id: &str,
     ) -> Option<(EditorWindowFocusEvent, bool)> {
         let guard = self.inner.read().await;
-        let window = guard.get(tenant_id).and_then(|windows| windows.get(window_id))?;
+        let window = guard.get(org_id).and_then(|windows| windows.get(window_id))?;
         let event = EditorWindowFocusEvent {
             type_: "editor-window-focus".to_string(),
             window_id: window.info.id.clone(),
@@ -283,7 +283,7 @@ impl VoiceAlwaysOnStore {
     /// Insert a new session. Returns an error when the bounded store is full.
     pub async fn insert(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         options: VoiceAlwaysOnOptions,
     ) -> Result<VoiceAlwaysOnSessionSnapshot, String> {
         let mut guard = self.inner.write().await;
@@ -294,7 +294,7 @@ impl VoiceAlwaysOnStore {
             ));
         }
         let stream_id = uuid::Uuid::new_v4().to_string();
-        let session = VoiceAlwaysOnSession::new(stream_id.clone(), tenant_id.to_string(), options);
+        let session = VoiceAlwaysOnSession::new(stream_id.clone(), org_id.to_string(), options);
         let snapshot = session.snapshot();
         guard.insert(stream_id, session);
         Ok(snapshot)
@@ -303,23 +303,23 @@ impl VoiceAlwaysOnStore {
     /// Apply a mutation to one tenant-owned session and return its result.
     pub async fn with_session_for_tenant<R>(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         stream_id: &str,
         update: impl FnOnce(&mut VoiceAlwaysOnSession) -> R,
     ) -> Option<R> {
         let mut guard = self.inner.write().await;
         let session = guard.get_mut(stream_id)?;
-        (session.tenant_id == tenant_id).then(|| update(session))
+        (session.org_id == org_id).then(|| update(session))
     }
 
     /// Remove and return one tenant-owned session.
     pub async fn remove_for_tenant(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         stream_id: &str,
     ) -> Option<VoiceAlwaysOnSession> {
         let mut guard = self.inner.write().await;
-        if guard.get(stream_id)?.tenant_id != tenant_id {
+        if guard.get(stream_id)?.org_id != org_id {
             return None;
         }
         guard.remove(stream_id)
@@ -353,7 +353,7 @@ impl Default for VoiceAlwaysOnOptions {
 /// Mutable per-stream VAD state.
 pub struct VoiceAlwaysOnSession {
     pub stream_id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub options: VoiceAlwaysOnOptions,
     pub sample_rate: Option<u32>,
     pub next_sequence: u64,
@@ -363,10 +363,10 @@ pub struct VoiceAlwaysOnSession {
 }
 
 impl VoiceAlwaysOnSession {
-    fn new(stream_id: String, tenant_id: String, options: VoiceAlwaysOnOptions) -> Self {
+    fn new(stream_id: String, org_id: String, options: VoiceAlwaysOnOptions) -> Self {
         Self {
             stream_id,
-            tenant_id,
+            org_id,
             options,
             sample_rate: None,
             next_sequence: 0,
@@ -430,7 +430,7 @@ pub struct VoiceCallBridgeSnapshot {
 
 #[derive(Clone)]
 struct VoiceCallRecord {
-    tenant_id: String,
+    org_id: String,
     session: SharedRestVoiceCallSession,
     metadata: VoiceCallContextMetadata,
     policy: VoiceCallTimeoutPolicy,
@@ -456,7 +456,7 @@ impl VoiceCallStore {
     /// Insert a new call session. Returns an error when the bounded store is full.
     pub(crate) async fn insert(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         call_id: String,
         session: RestVoiceCallSession,
         metadata: VoiceCallContextMetadata,
@@ -472,7 +472,7 @@ impl VoiceCallStore {
         guard.insert(
             call_id,
             VoiceCallRecord {
-                tenant_id: tenant_id.to_string(),
+                org_id: org_id.to_string(),
                 session: Arc::new(Mutex::new(session)),
                 metadata,
                 policy,
@@ -486,11 +486,11 @@ impl VoiceCallStore {
     /// Remove and return one tenant-owned call session.
     pub(crate) async fn remove(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         call_id: &str,
     ) -> Option<SharedRestVoiceCallSession> {
         let mut guard = self.inner.lock().await;
-        if guard.get(call_id)?.tenant_id != tenant_id {
+        if guard.get(call_id)?.org_id != org_id {
             return None;
         }
         guard.remove(call_id).map(|record| record.session)
@@ -499,24 +499,24 @@ impl VoiceCallStore {
     /// Return companion metadata for an active tenant-owned call.
     pub(crate) async fn metadata(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         call_id: &str,
     ) -> Option<VoiceCallContextMetadata> {
         let guard = self.inner.lock().await;
         let record = guard.get(call_id)?;
-        (record.tenant_id == tenant_id).then(|| record.metadata.clone())
+        (record.org_id == org_id).then(|| record.metadata.clone())
     }
 
     /// Return current tenant-owned call state and timeout metadata without mutating the call.
     pub(crate) async fn snapshot(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         call_id: &str,
     ) -> Option<VoiceCallBridgeSnapshot> {
         let (session, policy, started_at, last_activity_at) = {
             let guard = self.inner.lock().await;
             let record = guard.get(call_id)?;
-            if record.tenant_id != tenant_id {
+            if record.org_id != org_id {
                 return None;
             }
             (
@@ -539,13 +539,13 @@ impl VoiceCallStore {
     /// Return active state or close/remove the call if a lifetime policy fired.
     pub(crate) async fn reconnect(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         call_id: &str,
     ) -> Option<ah_voice::Result<(VoiceCallBridgeSnapshot, Vec<ah_voice::VoiceCallEvent>)>> {
-        let expired = self.expired_reason(tenant_id, call_id).await?;
+        let expired = self.expired_reason(org_id, call_id).await?;
         if let Some(reason) = expired {
-            let expired_snapshot = self.snapshot(tenant_id, call_id).await?;
-            let session = self.remove(tenant_id, call_id).await?;
+            let expired_snapshot = self.snapshot(org_id, call_id).await?;
+            let session = self.remove(org_id, call_id).await?;
             let mut session = session.lock().await;
             let events = session.terminate(reason);
             let snapshot = VoiceCallBridgeSnapshot {
@@ -557,23 +557,23 @@ impl VoiceCallStore {
             };
             return Some(Ok((snapshot, events)));
         }
-        Some(Ok((self.snapshot(tenant_id, call_id).await?, Vec::new())))
+        Some(Ok((self.snapshot(org_id, call_id).await?, Vec::new())))
     }
 
     /// Push one audio chunk into an active call.
     pub(crate) async fn push_chunk(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         call_id: &str,
         chunk: ah_voice::VoiceCallAudioChunk,
     ) -> Option<ah_voice::Result<(Vec<ah_voice::VoiceCallEvent>, ah_voice::VoiceCallState)>> {
-        if let Some(reason) = self.expired_reason(tenant_id, call_id).await? {
-            return self.terminate(tenant_id, call_id, reason).await;
+        if let Some(reason) = self.expired_reason(org_id, call_id).await? {
+            return self.terminate(org_id, call_id, reason).await;
         }
         let session = {
             let guard = self.inner.lock().await;
             let record = guard.get(call_id)?;
-            if record.tenant_id != tenant_id {
+            if record.org_id != org_id {
                 return None;
             }
             Arc::clone(&record.session)
@@ -587,7 +587,7 @@ impl VoiceCallStore {
         .await;
         drop(session);
         if result.as_ref().map(|(_, state)| !state.closed).unwrap_or(false) {
-            self.mark_activity(tenant_id, call_id).await;
+            self.mark_activity(org_id, call_id).await;
         }
         Some(result)
     }
@@ -595,11 +595,11 @@ impl VoiceCallStore {
     /// Remove and finish an active tenant-owned call.
     pub(crate) async fn finish(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         call_id: &str,
         reason: ah_voice::VoiceCallEndReason,
     ) -> Option<ah_voice::Result<(Vec<ah_voice::VoiceCallEvent>, ah_voice::VoiceCallState)>> {
-        let session = self.remove(tenant_id, call_id).await?;
+        let session = self.remove(org_id, call_id).await?;
         let mut session = session.lock().await;
         Some(session.finish(reason).await.map(|events| {
             let state = session.state();
@@ -610,21 +610,21 @@ impl VoiceCallStore {
     /// Remove and immediately terminate an active call without flushing open audio.
     async fn terminate(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         call_id: &str,
         reason: ah_voice::VoiceCallEndReason,
     ) -> Option<ah_voice::Result<(Vec<ah_voice::VoiceCallEvent>, ah_voice::VoiceCallState)>> {
-        let session = self.remove(tenant_id, call_id).await?;
+        let session = self.remove(org_id, call_id).await?;
         let mut session = session.lock().await;
         let events = session.terminate(reason);
         let state = session.state();
         Some(Ok((events, state)))
     }
 
-    async fn mark_activity(&self, tenant_id: &str, call_id: &str) {
+    async fn mark_activity(&self, org_id: &str, call_id: &str) {
         let mut guard = self.inner.lock().await;
         if let Some(record) = guard.get_mut(call_id) {
-            if record.tenant_id == tenant_id {
+            if record.org_id == org_id {
                 record.last_activity_at = Instant::now();
             }
         }
@@ -632,12 +632,12 @@ impl VoiceCallStore {
 
     async fn expired_reason(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         call_id: &str,
     ) -> Option<Option<ah_voice::VoiceCallEndReason>> {
         let guard = self.inner.lock().await;
         let record = guard.get(call_id)?;
-        if record.tenant_id != tenant_id {
+        if record.org_id != org_id {
             return None;
         }
         let duration_ms = millis_since(record.started_at);
@@ -691,24 +691,24 @@ impl ManagerThinkingAssistantStore {
 
     pub async fn get_for_tenant(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         assistant_id: &str,
     ) -> Option<ManagerThinkingAssistant> {
         let guard = self.inner.read().await;
         let assistant = guard.get(assistant_id)?;
-        (assistant.tenant_id == tenant_id).then(|| assistant.clone())
+        (assistant.org_id == org_id).then(|| assistant.clone())
     }
 
     pub async fn append_report_for_tenant(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         assistant_id: &str,
         report: ManagerThinkingReport,
         now_ms: i64,
     ) -> Option<ManagerThinkingAssistant> {
         let mut guard = self.inner.write().await;
         let assistant = guard.get_mut(assistant_id)?;
-        if assistant.tenant_id != tenant_id {
+        if assistant.org_id != org_id {
             return None;
         }
         assistant.status = report.status.clone();
@@ -720,14 +720,14 @@ impl ManagerThinkingAssistantStore {
 
     pub async fn append_intervention_for_tenant(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         assistant_id: &str,
         intervention: ManagerThinkingIntervention,
         now_ms: i64,
     ) -> Option<ManagerThinkingAssistant> {
         let mut guard = self.inner.write().await;
         let assistant = guard.get_mut(assistant_id)?;
-        if assistant.tenant_id != tenant_id {
+        if assistant.org_id != org_id {
             return None;
         }
         assistant.updated_at_ms = now_ms;
@@ -739,7 +739,7 @@ impl ManagerThinkingAssistantStore {
 #[derive(Clone, Debug)]
 pub struct ManagerThinkingAssistant {
     pub assistant_id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub call_id: String,
     pub task_id: Option<String>,
     pub source: String,
@@ -845,7 +845,7 @@ struct HostedPlatformState {
 struct HostedWebauthnChallenge {
     challenge: String,
     user_id: String,
-    tenant_id: String,
+    org_id: String,
     kind: HostedWebauthnCeremony,
 }
 
@@ -860,7 +860,7 @@ enum HostedWebauthnCeremony {
 #[derive(Clone, Debug)]
 pub struct HostedTotpApp {
     pub user_id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub secret_base32: String,
     pub verified: bool,
     /// SHA-256 hashes of the as-yet-unused recovery codes.
@@ -878,7 +878,7 @@ pub struct HostedAuditEvent {
 #[derive(Clone, Debug)]
 pub struct HostedUser {
     pub id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub email: String,
     pub name: Option<String>,
     pub role: String,
@@ -896,7 +896,7 @@ impl HostedUser {
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct HostedOrganization {
     pub id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub name: String,
     pub slug: String,
 }
@@ -905,7 +905,7 @@ pub struct HostedOrganization {
 pub struct HostedPasskey {
     pub id: String,
     pub user_id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub credential: String,
     pub display_name: Option<String>,
 }
@@ -914,7 +914,7 @@ pub struct HostedPasskey {
 pub struct HostedChallenge {
     pub id: String,
     pub user_id: Option<String>,
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     pub kind: HostedChallengeKind,
 }
 
@@ -922,7 +922,7 @@ pub struct HostedChallenge {
 pub struct HostedBrowserSession {
     pub id: String,
     pub user_id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub csrf_token: String,
     expires_at: Instant,
 }
@@ -978,7 +978,7 @@ const HOSTED_RECOVERY_CODE_COUNT: usize = 10;
 #[derive(Clone, Debug)]
 pub struct HostedTotpEnrollment {
     pub user_id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub secret: String,
     pub verified: bool,
 }
@@ -1023,11 +1023,11 @@ impl HostedPlatformStore {
         }
 
         let user_id = uuid::Uuid::new_v4().to_string();
-        let tenant_id = uuid::Uuid::new_v4().to_string();
+        let org_id = uuid::Uuid::new_v4().to_string();
         let password_hash = hash_hosted_password(password)?;
         let user = HostedUser {
             id: user_id.clone(),
-            tenant_id,
+            org_id,
             email: normalized_email.clone(),
             name,
             role: "member".to_string(),
@@ -1098,7 +1098,7 @@ impl HostedPlatformStore {
         let session = HostedBrowserSession {
             id: uuid::Uuid::new_v4().to_string(),
             user_id: user.id.clone(),
-            tenant_id: user.tenant_id.clone(),
+            org_id: user.org_id.clone(),
             csrf_token: uuid::Uuid::new_v4().to_string(),
             expires_at: Instant::now() + hosted_browser_session_ttl(),
         };
@@ -1127,7 +1127,7 @@ impl HostedPlatformStore {
             return None;
         }
         let user = guard.users_by_id.get(&session.user_id)?;
-        if user.tenant_id != session.tenant_id {
+        if user.org_id != session.org_id {
             return None;
         }
         Some((session.clone(), user.clone()))
@@ -1143,7 +1143,7 @@ impl HostedPlatformStore {
 
     pub async fn create_org(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         name: String,
         slug: String,
     ) -> Result<HostedOrganization, String> {
@@ -1157,13 +1157,13 @@ impl HostedPlatformStore {
         }
 
         let mut guard = self.inner.lock().await;
-        let orgs = guard.orgs_by_tenant.entry(tenant_id.to_string()).or_default();
+        let orgs = guard.orgs_by_tenant.entry(org_id.to_string()).or_default();
         if orgs.values().any(|org| org.slug == slug) {
             return Err("organization slug already exists".to_string());
         }
         let org = HostedOrganization {
             id: uuid::Uuid::new_v4().to_string(),
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             name,
             slug,
         };
@@ -1171,25 +1171,25 @@ impl HostedPlatformStore {
         Ok(org)
     }
 
-    pub async fn get_org(&self, tenant_id: &str, org_id: &str) -> Option<HostedOrganization> {
+    pub async fn get_org(&self, org_id: &str, id: &str) -> Option<HostedOrganization> {
         self.inner
             .lock()
             .await
             .orgs_by_tenant
-            .get(tenant_id)
-            .and_then(|orgs| orgs.get(org_id))
+            .get(org_id)
+            .and_then(|orgs| orgs.get(id))
             .cloned()
     }
 
     pub async fn create_passkey_registration_challenge(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
     ) -> HostedChallenge {
         let challenge = HostedChallenge {
             id: uuid::Uuid::new_v4().to_string(),
             user_id: Some(user_id.to_string()),
-            tenant_id: Some(tenant_id.to_string()),
+            org_id: Some(org_id.to_string()),
             kind: HostedChallengeKind::PasskeyRegistration,
         };
         self.inner
@@ -1203,7 +1203,7 @@ impl HostedPlatformStore {
     pub async fn verify_passkey_registration(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         challenge_id: &str,
         credential: String,
         display_name: Option<String>,
@@ -1218,7 +1218,7 @@ impl HostedPlatformStore {
             .remove(challenge_id)
             .ok_or_else(|| "passkey registration challenge is required".to_string())?;
         if challenge.user_id.as_deref() != Some(user_id)
-            || challenge.tenant_id.as_deref() != Some(tenant_id)
+            || challenge.org_id.as_deref() != Some(org_id)
             || challenge.kind != HostedChallengeKind::PasskeyRegistration
         {
             return Err("passkey registration challenge is not valid for this user".to_string());
@@ -1227,7 +1227,7 @@ impl HostedPlatformStore {
         let passkey = HostedPasskey {
             id: uuid::Uuid::new_v4().to_string(),
             user_id: user_id.to_string(),
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             credential,
             display_name,
         };
@@ -1265,7 +1265,7 @@ impl HostedPlatformStore {
         let challenge = HostedChallenge {
             id: uuid::Uuid::new_v4().to_string(),
             user_id: matched_user.as_ref().map(|user| user.id.clone()),
-            tenant_id: matched_user.as_ref().map(|user| user.tenant_id.clone()),
+            org_id: matched_user.as_ref().map(|user| user.org_id.clone()),
             kind: HostedChallengeKind::PasskeyAuthentication,
         };
         guard
@@ -1314,12 +1314,12 @@ impl HostedPlatformStore {
     pub async fn create_second_factor_challenge(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
     ) -> HostedChallenge {
         let challenge = HostedChallenge {
             id: uuid::Uuid::new_v4().to_string(),
             user_id: Some(user_id.to_string()),
-            tenant_id: Some(tenant_id.to_string()),
+            org_id: Some(org_id.to_string()),
             kind: HostedChallengeKind::PasskeySecondFactor,
         };
         self.inner
@@ -1333,7 +1333,7 @@ impl HostedPlatformStore {
     pub async fn verify_second_factor(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         challenge_id: &str,
         credential: String,
     ) -> Result<(), String> {
@@ -1346,7 +1346,7 @@ impl HostedPlatformStore {
             .remove(challenge_id)
             .ok_or_else(|| "2fa challenge is required".to_string())?;
         if challenge.user_id.as_deref() != Some(user_id)
-            || challenge.tenant_id.as_deref() != Some(tenant_id)
+            || challenge.org_id.as_deref() != Some(org_id)
             || challenge.kind != HostedChallengeKind::PasskeySecondFactor
         {
             return Err("2fa challenge is not valid for this user".to_string());
@@ -1354,7 +1354,7 @@ impl HostedPlatformStore {
         let has_passkey = guard.passkeys_by_user.get(user_id).is_some_and(|passkeys| {
             passkeys
                 .iter()
-                .any(|passkey| passkey.credential == credential && passkey.tenant_id == tenant_id)
+                .any(|passkey| passkey.credential == credential && passkey.org_id == org_id)
         });
         if !has_passkey {
             return Err("passkey second factor is not enrolled".to_string());
@@ -1362,10 +1362,10 @@ impl HostedPlatformStore {
         Ok(())
     }
 
-    pub async fn enroll_totp(&self, user_id: &str, tenant_id: &str) -> HostedTotpEnrollment {
+    pub async fn enroll_totp(&self, user_id: &str, org_id: &str) -> HostedTotpEnrollment {
         let enrollment = HostedTotpEnrollment {
             user_id: user_id.to_string(),
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             secret: format!("AH{}", uuid::Uuid::new_v4().simple()),
             verified: false,
         };
@@ -1380,7 +1380,7 @@ impl HostedPlatformStore {
     pub async fn verify_totp(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         code: &str,
         expected_code: &str,
     ) -> Result<(), String> {
@@ -1392,7 +1392,7 @@ impl HostedPlatformStore {
             .totp_enrollments
             .get_mut(user_id)
             .ok_or_else(|| "totp enrollment is required".to_string())?;
-        if enrollment.tenant_id != tenant_id {
+        if enrollment.org_id != org_id {
             return Err("totp enrollment belongs to a different tenant".to_string());
         }
         enrollment.verified = true;
@@ -1498,7 +1498,7 @@ impl HostedPlatformStore {
     pub async fn begin_webauthn_registration(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
     ) -> (String, String, String) {
         let challenge_id = uuid::Uuid::new_v4().to_string();
         let challenge = ah_auth::generate_challenge();
@@ -1508,7 +1508,7 @@ impl HostedPlatformStore {
             HostedWebauthnChallenge {
                 challenge: challenge.clone(),
                 user_id: user_id.to_string(),
-                tenant_id: tenant_id.to_string(),
+                org_id: org_id.to_string(),
                 kind: HostedWebauthnCeremony::Registration,
             },
         );
@@ -1520,7 +1520,7 @@ impl HostedPlatformStore {
     pub async fn finish_webauthn_registration(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         challenge_id: &str,
         credential: ah_auth::RegisteredCredential,
     ) -> Result<(), String> {
@@ -1530,7 +1530,7 @@ impl HostedPlatformStore {
             .remove(challenge_id)
             .ok_or_else(|| "webauthn registration challenge is required".to_string())?;
         if challenge.user_id != user_id
-            || challenge.tenant_id != tenant_id
+            || challenge.org_id != org_id
             || challenge.kind != HostedWebauthnCeremony::Registration
         {
             return Err("webauthn registration challenge is not valid for this user".to_string());
@@ -1563,7 +1563,7 @@ impl HostedPlatformStore {
     pub async fn begin_webauthn_authentication(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         second_factor: bool,
     ) -> Result<(String, String), String> {
         let challenge_id = uuid::Uuid::new_v4().to_string();
@@ -1577,7 +1577,7 @@ impl HostedPlatformStore {
             HostedWebauthnChallenge {
                 challenge: challenge.clone(),
                 user_id: user_id.to_string(),
-                tenant_id: tenant_id.to_string(),
+                org_id: org_id.to_string(),
                 kind: if second_factor {
                     HostedWebauthnCeremony::SecondFactor
                 } else {
@@ -1648,7 +1648,7 @@ impl HostedPlatformStore {
     pub async fn enroll_totp_app(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         account_label: &str,
     ) -> (String, String, Vec<String>) {
         let secret = ah_auth::TotpSecret::generate();
@@ -1659,7 +1659,7 @@ impl HostedPlatformStore {
             user_id.to_string(),
             HostedTotpApp {
                 user_id: user_id.to_string(),
-                tenant_id: tenant_id.to_string(),
+                org_id: org_id.to_string(),
                 secret_base32: secret.base32.clone(),
                 verified: false,
                 recovery_hashes: recovery.hashes.clone(),
@@ -1678,7 +1678,7 @@ impl HostedPlatformStore {
     pub async fn verify_totp_app(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         code: &str,
     ) -> Result<(), String> {
         let mut guard = self.inner.lock().await;
@@ -1686,7 +1686,7 @@ impl HostedPlatformStore {
             .totp_apps
             .get_mut(user_id)
             .ok_or_else(|| "totp enrollment is required".to_string())?;
-        if app.tenant_id != tenant_id {
+        if app.org_id != org_id {
             return Err("totp enrollment belongs to a different tenant".to_string());
         }
         let secret =
@@ -1719,7 +1719,7 @@ impl HostedPlatformStore {
     pub async fn consume_recovery_code(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         code: &str,
     ) -> Result<(), String> {
         let hash = ah_auth::hash_recovery_code(code);
@@ -1728,7 +1728,7 @@ impl HostedPlatformStore {
             .totp_apps
             .get_mut(user_id)
             .ok_or_else(|| "totp enrollment is required".to_string())?;
-        if app.tenant_id != tenant_id {
+        if app.org_id != org_id {
             return Err("totp enrollment belongs to a different tenant".to_string());
         }
         let pos = app
@@ -1747,13 +1747,13 @@ impl HostedPlatformStore {
 
     /// Disable authenticator-app TOTP for a user (requires the enrollment to
     /// exist). Audit-logged.
-    pub async fn disable_totp_app(&self, user_id: &str, tenant_id: &str) -> Result<(), String> {
+    pub async fn disable_totp_app(&self, user_id: &str, org_id: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().await;
         let app = guard
             .totp_apps
             .get(user_id)
             .ok_or_else(|| "totp enrollment is required".to_string())?;
-        if app.tenant_id != tenant_id {
+        if app.org_id != org_id {
             return Err("totp enrollment belongs to a different tenant".to_string());
         }
         guard.totp_apps.remove(user_id);
@@ -1770,7 +1770,7 @@ impl HostedPlatformStore {
     pub async fn rotate_recovery_codes(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
     ) -> Result<Vec<String>, String> {
         let recovery = ah_auth::generate_recovery_codes(HOSTED_RECOVERY_CODE_COUNT);
         let mut guard = self.inner.lock().await;
@@ -1778,7 +1778,7 @@ impl HostedPlatformStore {
             .totp_apps
             .get_mut(user_id)
             .ok_or_else(|| "totp enrollment is required".to_string())?;
-        if app.tenant_id != tenant_id {
+        if app.org_id != org_id {
             return Err("totp enrollment belongs to a different tenant".to_string());
         }
         app.recovery_hashes = recovery.hashes.clone();
@@ -1851,10 +1851,10 @@ impl HostedPlatformStore {
             )),
             ah_auth::AccountLinkDecision::CreateNew => {
                 let user_id = uuid::Uuid::new_v4().to_string();
-                let tenant_id = uuid::Uuid::new_v4().to_string();
+                let org_id = uuid::Uuid::new_v4().to_string();
                 let user = HostedUser {
                     id: user_id.clone(),
-                    tenant_id,
+                    org_id,
                     email: normalized_email.clone(),
                     name,
                     role: "member".to_string(),
@@ -1924,7 +1924,7 @@ impl HostedPlatformStore {
         let session = HostedBrowserSession {
             id: uuid::Uuid::new_v4().to_string(),
             user_id: old.user_id,
-            tenant_id: old.tenant_id,
+            org_id: old.org_id,
             csrf_token: uuid::Uuid::new_v4().to_string(),
             expires_at: Instant::now() + hosted_browser_session_ttl(),
         };
@@ -2527,7 +2527,7 @@ pub struct AppState {
     /// GitLab-Channel M2: in-memory store of pending OAuth install
     /// states keyed by the `state` JTI minted in
     /// `POST /chat/gitlab/install`.  Each entry carries the
-    /// `(tenant_id, platform_base_url, client_id, client_secret)` the
+    /// `(org_id, platform_base_url, client_id, client_secret)` the
     /// callback handler needs to complete the `code` exchange.
     /// Entries expire after 1 hour.  Always populated by
     /// `DefaultServerDependencies`.
@@ -2568,7 +2568,7 @@ pub struct AppState {
     /// Linear-Channel M2: in-memory store of pending OAuth install
     /// states keyed by the `state` JTI minted in
     /// `GET /chat/linear/install`.  Each entry carries the
-    /// `tenant_id` the callback handler attaches to the resulting
+    /// `org_id` the callback handler attaches to the resulting
     /// `chat_org_installs` row.  Entries expire after 1 hour.  Always
     /// populated by `DefaultServerDependencies`.
     pub linear_install_states: crate::handlers::linear_oauth::LinearInstallStateStore,

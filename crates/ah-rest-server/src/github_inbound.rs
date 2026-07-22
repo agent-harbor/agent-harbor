@@ -346,7 +346,7 @@ pub fn install_to_org(install: &ChatOrgInstall) -> ah_bot_manager::OrgInstall {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
-        tenant_id: install.tenant_id.clone(),
+        org_id: install.org_id.clone(),
         extra,
     }
 }

@@ -112,7 +112,7 @@ async fn seed_zulip_install(
             platform_org_id: realm_base_url.to_string(),
             platform_base_url: Some(realm_base_url.to_string()),
             access_token_enc: BOT_API_KEY.as_bytes().to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": "wh-matrix-zulip",

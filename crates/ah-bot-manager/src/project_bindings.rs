@@ -5,7 +5,7 @@
 //!
 //! Pinned: a single network "project" (GitHub repo, GitLab project, JIRA
 //! project, Linear team, Zulip stream, ...) is bound to exactly one
-//! `(tenant_id, workspace_id)` pair while active.  See
+//! `(org_id, workspace_id)` pair while active.  See
 //! `specs/Public/External-Conversation-Routing.md` §"chat_project_bindings"
 //! for the full design.
 //!
@@ -35,7 +35,7 @@ pub struct ChatProjectBinding {
     /// GitHub).
     pub platform_project_path: Option<String>,
     /// Tenant the binding belongs to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Workspace the project routes to.
     pub workspace_id: String,
     /// AH user who established the binding (audit).
@@ -63,7 +63,7 @@ pub struct CreateProjectBindingParams {
     /// Optional display-friendly path.
     pub platform_project_path: Option<String>,
     /// Tenant id.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Workspace id.
     pub workspace_id: String,
     /// AH user id of the binder.
@@ -103,14 +103,14 @@ impl ChatProjectBindingStore {
             r#"
             INSERT INTO chat_project_bindings
                 (channel_type, platform_project_id, platform_project_path,
-                 tenant_id, workspace_id, bound_by_ah_user_id, bound_at, revoked_at)
+                 org_id, workspace_id, bound_by_ah_user_id, bound_at, revoked_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
             "#,
         )
         .bind(&params.channel_type)
         .bind(&params.platform_project_id)
         .bind(params.platform_project_path.as_deref())
-        .bind(&params.tenant_id)
+        .bind(&params.org_id)
         .bind(&params.workspace_id)
         .bind(&params.bound_by_ah_user_id)
         .bind(&now)
@@ -132,7 +132,7 @@ impl ChatProjectBindingStore {
         let row = sqlx::query(
             r#"
             SELECT id, channel_type, platform_project_id, platform_project_path,
-                   tenant_id, workspace_id, bound_by_ah_user_id, bound_at, revoked_at
+                   org_id, workspace_id, bound_by_ah_user_id, bound_at, revoked_at
             FROM chat_project_bindings
             WHERE channel_type = ? AND platform_project_id = ?
               AND revoked_at IS NULL
@@ -217,7 +217,7 @@ fn row_to_binding(row: sqlx::any::AnyRow) -> ChatProjectBinding {
         channel_type: row.try_get("channel_type").unwrap_or_default(),
         platform_project_id: row.try_get("platform_project_id").unwrap_or_default(),
         platform_project_path: row.try_get("platform_project_path").ok(),
-        tenant_id: row.try_get("tenant_id").unwrap_or_default(),
+        org_id: row.try_get("org_id").unwrap_or_default(),
         workspace_id: row.try_get("workspace_id").unwrap_or_default(),
         bound_by_ah_user_id: row.try_get("bound_by_ah_user_id").unwrap_or_default(),
         bound_at: row.try_get("bound_at").unwrap_or_default(),

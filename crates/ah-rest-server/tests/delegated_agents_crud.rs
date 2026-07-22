@@ -195,9 +195,9 @@ async fn delegated_agent_crud_round_trip() {
     let created: Value = serde_json::from_slice(&bytes).expect("POST response body should be JSON");
     let id = created.get("id").and_then(|v| v.as_str()).expect("id present").to_string();
     assert_eq!(
-        created.get("tenant_id").and_then(|v| v.as_str()),
+        created.get("org_id").and_then(|v| v.as_str()),
         Some(DEFAULT_TENANT_ID),
-        "tenant_id should be the default in single-user mode",
+        "org_id should be the default in single-user mode",
     );
     assert_eq!(
         created.get("status").and_then(|v| v.as_str()),
@@ -427,7 +427,7 @@ async fn tenant_isolation_on_rest() {
 
     let tpl_a = store
         .create_template(&NewWorkspaceTemplate {
-            tenant_id: TENANT_A.into(),
+            org_id: TENANT_A.into(),
             name: "tpl-a".into(),
             description: None,
             components: vec![WorkspaceTemplateComponent::LiteralFile {
@@ -443,7 +443,7 @@ async fn tenant_isolation_on_rest() {
         .expect("create template A");
 
     let make_agent = |tenant: &str, ws: &str, tpl_id: &str| NewDelegatedAgent {
-        tenant_id: tenant.into(),
+        org_id: tenant.into(),
         workspace_id: ws.into(),
         name: "agent".into(),
         purpose: "p".into(),
@@ -490,7 +490,7 @@ async fn tenant_isolation_on_rest() {
     use ah_local_db::ListAgentsFilter;
     let listed_a = store
         .list_agents(&ListAgentsFilter {
-            tenant_id: TENANT_A.into(),
+            org_id: TENANT_A.into(),
             ..Default::default()
         })
         .await
@@ -542,7 +542,7 @@ async fn tenant_isolation_on_rest() {
         "HTTP list under default tenant must NOT surface tenant-A / -B rows; got {items:?}",
     );
     assert_eq!(
-        items[0].get("tenant_id").and_then(|v| v.as_str()),
+        items[0].get("org_id").and_then(|v| v.as_str()),
         Some(DEFAULT_TENANT_ID),
     );
     serve.abort();

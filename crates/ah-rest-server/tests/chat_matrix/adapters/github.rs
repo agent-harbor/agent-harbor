@@ -95,7 +95,7 @@ async fn seed_github_install_and_binding(
             platform_org_id: ORG_LOGIN.to_string(),
             platform_base_url: None,
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": webhook_secret,
@@ -113,7 +113,7 @@ async fn seed_github_install_and_binding(
             channel_type: "github".to_string(),
             platform_project_id: REPO_ID.to_string(),
             platform_project_path: Some(format!("{ORG_LOGIN}/{REPO_NAME}")),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: workspace_id.to_string(),
             bound_by_ah_user_id: "installer".to_string(),
         })
@@ -275,7 +275,7 @@ impl ChatMatrixAdapter for GitHubMatrixAdapter {
             platform_org_id: ORG_LOGIN.to_string(),
             platform_base_url: None,
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             installed_at: chrono::Utc::now().to_rfc3339(),
             revoked_at: None,

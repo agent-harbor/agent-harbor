@@ -46,11 +46,11 @@ fn t0() -> DateTime<Utc> {
 /// A fully-populated ScheduledTask exercising every branch of the
 /// configuration model so the DB round-trip covers each variant we
 /// persist.
-fn sample_task(tenant_id: &str, name: &str) -> ScheduledTask {
+fn sample_task(org_id: &str, name: &str) -> ScheduledTask {
     let now = t0();
     ScheduledTask {
         id: Uuid::now_v7().to_string(),
-        tenant_id: tenant_id.to_string(),
+        org_id: org_id.to_string(),
         name: name.to_string(),
         description: Some("daily marketing scan".into()),
         status: ScheduledTaskStatus::Enabled,
@@ -95,7 +95,7 @@ fn sample_run(task: &ScheduledTask, fire_at: DateTime<Utc>, state: RunState) -> 
     ScheduledTaskRun {
         id: Uuid::now_v7().to_string(),
         scheduled_task_id: task.id.clone(),
-        tenant_id: task.tenant_id.clone(),
+        org_id: task.org_id.clone(),
         fire_at,
         started_at: None,
         ended_at: None,
@@ -136,7 +136,7 @@ async fn scheduled_task_db_round_trip() {
 
     // Configuration fields equal (the verification point's focus).
     assert_eq!(fetched.id, task.id);
-    assert_eq!(fetched.tenant_id, task.tenant_id);
+    assert_eq!(fetched.org_id, task.org_id);
     assert_eq!(fetched.name, task.name);
     assert_eq!(fetched.description, task.description);
     assert_eq!(fetched.status, task.status);
@@ -226,7 +226,7 @@ async fn tenant_scoped_queries_isolate() {
     // Cross-tenant update is a not-found error.  We mutate A's row but
     // ship it with tenant B so the WHERE clause filters it out.
     let mut a_under_b = a.clone();
-    a_under_b.tenant_id = TENANT_B.into();
+    a_under_b.org_id = TENANT_B.into();
     a_under_b.name = "renamed-by-attacker".into();
     let err = store.update_task(&a_under_b).await.unwrap_err();
     assert!(

@@ -189,7 +189,7 @@ async fn github_installation_token_minting() {
         id: "install-1".to_string(),
         channel_type: "github".to_string(),
         bot_handle: "agent-harbor".to_string(),
-        tenant_id: "tenant-1".to_string(),
+        org_id: "tenant-1".to_string(),
         extra,
     };
     let _ = client2; // exercise type; full resolve goes via fetch_issue in the integration tests.
@@ -289,7 +289,7 @@ async fn github_fetch_thread_graphql() {
         id: "install-1".to_string(),
         channel_type: "github".to_string(),
         bot_handle: "agent-harbor".to_string(),
-        tenant_id: "tenant-1".to_string(),
+        org_id: "tenant-1".to_string(),
         extra,
     };
     let client = RealGitHubApiClient::new().with_base_url(server.uri());

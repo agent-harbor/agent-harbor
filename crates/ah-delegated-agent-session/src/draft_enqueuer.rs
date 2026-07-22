@@ -54,23 +54,23 @@ pub struct StoreBackedDraftEnqueuer<R: NotificationRouter> {
     router: Arc<R>,
     /// Owning tenant id.  Carried on the enqueuer so the publish
     /// call inherits the tenant scope of the dispatcher's session.
-    tenant_id: String,
+    org_id: String,
 }
 
 impl<R: NotificationRouter> StoreBackedDraftEnqueuer<R> {
     /// Build the enqueuer.
-    pub fn new(pool: Arc<AnyPool>, router: Arc<R>, tenant_id: String) -> Self {
+    pub fn new(pool: Arc<AnyPool>, router: Arc<R>, org_id: String) -> Self {
         Self {
             pool,
             router,
-            tenant_id,
+            org_id,
         }
     }
 
     /// Borrow the tenant id (informational; the router pins its own
     /// at construction).
-    pub fn tenant_id(&self) -> &str {
-        &self.tenant_id
+    pub fn org_id(&self) -> &str {
+        &self.org_id
     }
 }
 

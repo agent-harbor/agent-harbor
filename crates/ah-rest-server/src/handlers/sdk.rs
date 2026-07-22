@@ -249,7 +249,7 @@ pub async fn spawn_sub_session(
 
     let session = Session {
         id: session_id.clone(),
-        tenant_id: Some(tenant_ctx.tenant_id().as_ref().to_string()),
+        org_id: Some(tenant_ctx.org_id().as_ref().to_string()),
         project_id: template.and_then(|session| session.project_id.clone()),
         task: TaskInfo {
             prompt: prompt.clone(),
@@ -701,7 +701,7 @@ async fn require_tenant_parent_sessions(
             .session_store
             .get_session_for_tenant(
                 parent_session_id,
-                tenant_ctx.tenant_id().as_ref(),
+                tenant_ctx.org_id().as_ref(),
                 allow_unscoped,
             )
             .await
@@ -755,11 +755,11 @@ async fn task_sessions(
                 status: None,
                 agent: None,
                 project_id: None,
-                tenant_id: None,
+                org_id: None,
                 task_id: Some(task_id.to_string()),
                 ..FilterQuery::default()
             },
-            tenant_ctx.tenant_id().as_ref(),
+            tenant_ctx.org_id().as_ref(),
             false,
         )
         .await

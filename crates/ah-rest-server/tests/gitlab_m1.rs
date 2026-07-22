@@ -107,7 +107,7 @@ async fn seed_install_and_binding_with_org(
             platform_org_id: platform_org_id.to_string(),
             platform_base_url: Some(platform_base_url.to_string()),
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": webhook_secret,
@@ -126,7 +126,7 @@ async fn seed_install_and_binding_with_org(
             channel_type: "gitlab".to_string(),
             platform_project_id: project_id.to_string(),
             platform_project_path: Some(format!("{platform_org_id}/demo")),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: workspace_id.to_string(),
             bound_by_ah_user_id: "installer".to_string(),
         })

@@ -76,7 +76,7 @@ fn room_id_pointer(room_id: &str) -> String {
 
 /// Seed a `chat_org_installs` row that points the supervisor at the
 /// dendrite fixture using the freshly-minted bot credentials.  Mirrors
-/// the M1 helper but takes a tenant_id parameter so the start-token
+/// the M1 helper but takes a org_id parameter so the start-token
 /// claims line up with the seeded row.
 async fn seed_matrix_install(
     channel_store: &dyn ChannelStore,
@@ -114,7 +114,7 @@ async fn seed_matrix_install(
             platform_org_id: bot_mxid.to_string(),
             platform_base_url: Some(homeserver_url.to_string()),
             access_token_enc: bot_access_token.as_bytes().to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "bot_mxid": bot_mxid,
@@ -392,7 +392,7 @@ async fn matrix_install_validates_login() {
 
     // 1) Good credentials → 200 + row.
     let good = serde_json::json!({
-        "tenant_id": DEFAULT_TENANT_ID,
+        "org_id": DEFAULT_TENANT_ID,
         "homeserver_url": homeserver_url,
         "bot_localpart": "ahbot",
         "bot_password": "secret-password",
@@ -443,7 +443,7 @@ async fn matrix_install_validates_login() {
 
     // 2) Wrong password → 400 + no new row.
     let bad = serde_json::json!({
-        "tenant_id": DEFAULT_TENANT_ID,
+        "org_id": DEFAULT_TENANT_ID,
         "homeserver_url": homeserver_url,
         "bot_localpart": "ahbot",
         "bot_password": "wrong-password",
@@ -541,7 +541,7 @@ async fn matrix_user_bind_via_dm_token() {
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "matrix".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         ah_user_id: "ah-user-alice".to_string(),
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + 600,
@@ -610,7 +610,7 @@ async fn matrix_user_bind_via_dm_token() {
         .await
         .expect("get_active")
         .expect("binding row must exist for alice");
-    assert_eq!(binding.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(binding.org_id, DEFAULT_TENANT_ID);
     assert_eq!(binding.ah_user_id, "ah-user-alice");
     assert_eq!(binding.platform_user_id, alice_mxid);
 
@@ -654,7 +654,7 @@ async fn matrix_room_flow_a_token_bind() {
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "matrix".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         ah_user_id: "ah-user-alice".to_string(),
         scope: CHAT_PROJECT_BIND_SCOPE.to_string(),
         exp: now + 600,
@@ -732,7 +732,7 @@ async fn matrix_room_flow_a_token_bind() {
         .expect("get_active")
         .expect("room binding must exist");
     assert_eq!(binding.workspace_id, workspace_id);
-    assert_eq!(binding.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(binding.org_id, DEFAULT_TENANT_ID);
     assert_eq!(binding.platform_chat_id, room_id);
 
     serve.abort();
@@ -786,12 +786,12 @@ async fn matrix_room_flow_b_workspace_picker() {
     // Two workspace choices.
     let choices = vec![
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-acme-web".to_string(),
             display_name: "acme/web".to_string(),
         },
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-acme-infra".to_string(),
             display_name: "acme/infra".to_string(),
         },
@@ -998,7 +998,7 @@ async fn matrix_cross_homeserver_user() {
     let now = chrono::Utc::now().timestamp();
     let alice_claims = StartTokenClaims {
         network: "matrix".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         ah_user_id: "ah-user-alice".to_string(),
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + 600,
@@ -1009,7 +1009,7 @@ async fn matrix_cross_homeserver_user() {
     };
     let bob_claims = StartTokenClaims {
         network: "matrix".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         ah_user_id: "ah-user-bob".to_string(),
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + 600,

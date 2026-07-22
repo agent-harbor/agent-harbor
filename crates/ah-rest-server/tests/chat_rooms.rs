@@ -51,7 +51,7 @@ fn mint_room_token(
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "telegram".to_string(),
-        tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
         ah_user_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
         scope: CHAT_ROOM_BIND_SCOPE.to_string(),
         exp: now + ttl_secs,
@@ -213,7 +213,7 @@ async fn room_token_flow_a_round_trip() {
         .expect("binding present");
     assert_eq!(binding.channel_type, "telegram");
     assert_eq!(binding.workspace_id, workspace_id);
-    assert_eq!(binding.tenant_id, claims.tenant_id);
+    assert_eq!(binding.org_id, claims.org_id);
     assert_eq!(binding.bound_by_ah_user_id, claims.ah_user_id);
     assert!(binding.is_active(), "binding is active");
 
@@ -241,7 +241,7 @@ async fn room_token_flow_a_round_trip() {
     let seen = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv()).await;
     let (inbound, ctx) = seen.expect("handler observed inbound within timeout").expect("recv");
     assert_eq!(inbound.content, "/ask hello agent");
-    assert_eq!(ctx.tenant.tenant_id().as_str(), claims.tenant_id);
+    assert_eq!(ctx.tenant.org_id().as_str(), claims.org_id);
 
     // The agent reply also went out.
     poll_until("agent reply in mock outbox", Duration::from_secs(5), || {
@@ -469,12 +469,12 @@ async fn room_flow_b_in_room_workspace_picker() {
         "ah-user-1".to_string(),
         vec![
             WorkspaceChoice {
-                tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
                 workspace_id: "ws-a".to_string(),
                 display_name: "acme/web".to_string(),
             },
             WorkspaceChoice {
-                tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
                 workspace_id: "ws-b".to_string(),
                 display_name: "acme/infra".to_string(),
             },
@@ -483,7 +483,7 @@ async fn room_flow_b_in_room_workspace_picker() {
     by_user.insert(
         "ah-user-2".to_string(),
         vec![WorkspaceChoice {
-            tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+            org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-c".to_string(),
             display_name: "beta-corp/api".to_string(),
         }],
@@ -597,7 +597,7 @@ async fn room_flow_b_in_room_workspace_picker() {
         .expect("present");
     assert_eq!(binding_a.workspace_id, "ws-b");
     assert_eq!(binding_a.bound_by_ah_user_id, "ah-user-1");
-    assert_eq!(binding_a.tenant_id, ah_local_db::DEFAULT_TENANT_ID);
+    assert_eq!(binding_a.org_id, ah_local_db::DEFAULT_TENANT_ID);
 
     // ---- User 2 runs /connect in a DIFFERENT group ----
     push_group_message_with_user(&mock, 3, 13, group_b, 2002, "bob", "/connect");

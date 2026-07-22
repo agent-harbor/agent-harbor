@@ -92,7 +92,7 @@ async fn create_scheduled_task(
     capture.create_calls.lock().expect("mu").push(payload.clone());
     let body = json!({
         "id": format!("stk-{}", Uuid::new_v4()),
-        "tenant_id": "00000000-0000-0000-0000-000000000001",
+        "org_id": "00000000-0000-0000-0000-000000000001",
         "name": payload.get("name").cloned().unwrap_or(Value::Null),
         "schedule": payload.get("schedule").cloned().unwrap_or(Value::Null),
         "target": payload.get("target").cloned().unwrap_or(Value::Null),
@@ -129,7 +129,7 @@ async fn list_scheduled_task_runs(
         items.push(json!({
             "id": format!("stkrun-{i}"),
             "scheduled_task_id": id,
-            "tenant_id": "00000000-0000-0000-0000-000000000001",
+            "org_id": "00000000-0000-0000-0000-000000000001",
             "fire_at": "2026-06-11T01:00:00Z",
             "started_at": "2026-06-11T01:00:01Z",
             "ended_at": "2026-06-11T01:01:00Z",

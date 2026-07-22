@@ -64,7 +64,7 @@ impl SystemTaskHandler for AuditLogReapHandler {
         }
         let retention_days = audit_log_reap_payload_retention_days(task_payload_json);
         let now = Utc::now();
-        match audit_log_reap_run_for_tenant(&self.pool, &task.tenant_id, retention_days, now).await
+        match audit_log_reap_run_for_tenant(&self.pool, &task.org_id, retention_days, now).await
         {
             Ok(stats) => {
                 let metadata = serde_json::json!({
@@ -103,14 +103,14 @@ pub async fn ensure_audit_log_reap_seeded(
 /// Tenant-aware variant of [`ensure_audit_log_reap_seeded`].
 pub async fn ensure_audit_log_reap_seeded_for_tenant(
     pool: &AnyPool,
-    tenant_id: &str,
+    org_id: &str,
     retention_days: u32,
 ) -> Result<bool, String> {
     let store = ScheduledTasksStore::new(pool);
     // Check for an existing row keyed on the canonical id.  We swallow
     // get_task errors as "not found" because a fresh database may not
     // have the table yet during early-boot ordering.
-    match store.get_task(tenant_id, AUDIT_LOG_REAP_TASK_ID).await {
+    match store.get_task(org_id, AUDIT_LOG_REAP_TASK_ID).await {
         Ok(Some(_)) => return Ok(false),
         Ok(None) => {}
         Err(err) => {
@@ -124,7 +124,7 @@ pub async fn ensure_audit_log_reap_seeded_for_tenant(
     let now = Utc::now();
     let task = ScheduledTask {
         id: AUDIT_LOG_REAP_TASK_ID.to_string(),
-        tenant_id: tenant_id.to_string(),
+        org_id: org_id.to_string(),
         name: AUDIT_LOG_REAP_TASK_NAME.to_string(),
         description: Some(
             "F.13 cost-budget daily reaper: prunes per-agent audit-log rows past audit_retention_days."
@@ -228,7 +228,7 @@ mod tests {
         let handler = AuditLogReapHandler::new(pool.clone());
         let task = ScheduledTask {
             id: "stk".into(),
-            tenant_id: DEFAULT_TENANT_ID.into(),
+            org_id: DEFAULT_TENANT_ID.into(),
             name: "test".into(),
             description: None,
             status: ScheduledTaskStatus::Enabled,
@@ -259,7 +259,7 @@ mod tests {
         let run = ScheduledTaskRun {
             id: "run".into(),
             scheduled_task_id: "stk".into(),
-            tenant_id: DEFAULT_TENANT_ID.into(),
+            org_id: DEFAULT_TENANT_ID.into(),
             fire_at: Utc::now(),
             started_at: None,
             ended_at: None,
@@ -292,7 +292,7 @@ mod tests {
         let handler = AuditLogReapHandler::new(pool.clone());
         let task = ScheduledTask {
             id: "stk".into(),
-            tenant_id: DEFAULT_TENANT_ID.into(),
+            org_id: DEFAULT_TENANT_ID.into(),
             name: "user".into(),
             description: None,
             status: ScheduledTaskStatus::Enabled,
@@ -323,7 +323,7 @@ mod tests {
         let run = ScheduledTaskRun {
             id: "run".into(),
             scheduled_task_id: "stk".into(),
-            tenant_id: DEFAULT_TENANT_ID.into(),
+            org_id: DEFAULT_TENANT_ID.into(),
             fire_at: Utc::now(),
             started_at: None,
             ended_at: None,

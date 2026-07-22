@@ -51,7 +51,7 @@ pub const SCHEDULED_TASK_NAME: &str = "system.audit_log_reap.daily";
 /// Stable id for the seeded scheduled-task row.  Using a fixed,
 /// reserved id (rather than a freshly-allocated UUID on every boot)
 /// keeps the row identifiable across restarts even when the
-/// `(tenant_id, name)` uniqueness check is bypassed (e.g. integration
+/// `(org_id, name)` uniqueness check is bypassed (e.g. integration
 /// tests that wipe the table between runs).
 pub const SCHEDULED_TASK_ID: &str = "system-audit-log-reap-daily";
 
@@ -110,7 +110,7 @@ pub struct ReaperSweepStats {
     pub errors: usize,
 }
 
-/// Run a single retention sweep for every agent owned by `tenant_id`.
+/// Run a single retention sweep for every agent owned by `org_id`.
 ///
 /// The `_retention_days` argument is plumbed through from the
 /// scheduled-task payload for forward-compatibility but is not used
@@ -125,13 +125,13 @@ pub struct ReaperSweepStats {
 /// agent set itself) surfaces as [`SessionError::Storage`].
 pub async fn run_for_tenant(
     pool: &AnyPool,
-    tenant_id: &str,
+    org_id: &str,
     _retention_days: u32,
     now: DateTime<Utc>,
 ) -> Result<ReaperSweepStats, SessionError> {
     let store = DelegatedAgentsStore::new(pool);
     let filter = ListAgentsFilter {
-        tenant_id: tenant_id.to_string(),
+        org_id: org_id.to_string(),
         workspace_id: None,
         status: None,
         include_revoked: true,
@@ -145,14 +145,14 @@ pub async fn run_for_tenant(
         ..Default::default()
     };
     for agent in agents {
-        match store.prune_audit_log_for_retention(&agent.id, tenant_id, now).await {
+        match store.prune_audit_log_for_retention(&agent.id, org_id, now).await {
             Ok((deleted, redacted)) => {
                 stats.rows_deleted += deleted;
                 stats.rows_redacted += redacted;
             }
             Err(err) => {
                 tracing::warn!(
-                    tenant = %tenant_id,
+                    tenant = %org_id,
                     agent = %agent.id,
                     error = %err,
                     "audit-log reaper: per-agent prune failed; continuing"
@@ -162,7 +162,7 @@ pub async fn run_for_tenant(
         }
     }
     tracing::debug!(
-        tenant = %tenant_id,
+        tenant = %org_id,
         visited = stats.agents_visited,
         deleted = stats.rows_deleted,
         redacted = stats.rows_redacted,

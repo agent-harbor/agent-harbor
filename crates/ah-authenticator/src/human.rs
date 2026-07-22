@@ -35,7 +35,7 @@ const PROVIDER_ID: &str = "human-attention";
 pub struct HumanAttentionAuthenticator<R: NotificationRouter> {
     router: R,
     recipient: NotificationRecipient,
-    tenant_id: String,
+    org_id: String,
     session_id: String,
     script: String,
     /// How long to wait for the human to respond, in seconds.
@@ -46,19 +46,19 @@ pub struct HumanAttentionAuthenticator<R: NotificationRouter> {
 
 impl<R: NotificationRouter> HumanAttentionAuthenticator<R> {
     /// Build a human-attention authenticator that publishes to `router` for
-    /// `recipient` within `tenant_id`, attributing requests to the given
+    /// `recipient` within `org_id`, attributing requests to the given
     /// automation `session_id` / `script` audit fields.
     pub fn new(
         router: R,
         recipient: NotificationRecipient,
-        tenant_id: impl Into<String>,
+        org_id: impl Into<String>,
         session_id: impl Into<String>,
         script: impl Into<String>,
     ) -> Self {
         Self {
             router,
             recipient,
-            tenant_id: tenant_id.into(),
+            org_id: org_id.into(),
             session_id: session_id.into(),
             script: script.into(),
             expires_in_secs: 300,
@@ -164,7 +164,7 @@ impl<R: NotificationRouter> AuthenticatorService for HumanAttentionAuthenticator
         let resp = request_human_attention(
             &self.router,
             self.recipient.clone(),
-            self.tenant_id.clone(),
+            self.org_id.clone(),
             opts,
             None,
         )

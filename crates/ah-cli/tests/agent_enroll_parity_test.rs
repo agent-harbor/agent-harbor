@@ -998,11 +998,11 @@ fn test_parity_enrollment_record_generation() {
 
     // Test default tenant enrollment
     let record = enroll_default_tenant(host.clone());
-    assert_eq!(record.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(record.org_id, DEFAULT_TENANT_ID);
     assert_eq!(record.host.name, "test-node");
 
     // Test explicit tenant enrollment
     let custom_tenant = "123e4567-e89b-12d3-a456-426614174000";
     let record = enroll(host, custom_tenant.to_string());
-    assert_eq!(record.tenant_id, custom_tenant);
+    assert_eq!(record.org_id, custom_tenant);
 }

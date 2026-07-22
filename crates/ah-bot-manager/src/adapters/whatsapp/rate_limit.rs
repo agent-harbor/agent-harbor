@@ -204,7 +204,7 @@ mod tests {
             platform_org_id: "p".into(),
             platform_base_url: None,
             access_token_enc: vec![],
-            tenant_id: "t".into(),
+            org_id: "t".into(),
             installed_by_ah_user_id: "u".into(),
             installed_at: "2026-01-01T00:00:00Z".into(),
             revoked_at: None,

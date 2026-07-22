@@ -289,7 +289,7 @@ async fn insert_vm_session(
     let now = Utc::now();
     let session = Session {
         id: session_id.to_string(),
-        tenant_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
+        org_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
         project_id: Some("ah-local-default".to_string()),
         task: TaskInfo {
             prompt: "vm session diff routing regression".to_string(),

@@ -46,7 +46,7 @@ pub struct ExecutorGateway {
     pub epoch: i64,
     pub lease_deadline: Option<String>,
     /// Tenant authorized by the exact SVID on the current hosted connection.
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     /// Exact issued-SVID serial on the current hosted connection.
     pub svid_serial: Option<String>,
 }
@@ -231,7 +231,7 @@ impl<'a> ExecutorGatewayStore<'a> {
         executor_id: &str,
         node_id: &str,
         ttl_secs: i64,
-        tenant_id: &str,
+        org_id: &str,
         svid_serial: &str,
     ) -> GatewayResult<GatewayClaim> {
         let claim = self.claim(cell_id, executor_id, node_id, ttl_secs).await?;
@@ -240,14 +240,14 @@ impl<'a> ExecutorGatewayStore<'a> {
                 self.pool,
                 r#"
                 UPDATE executor_gateways
-                   SET tenant_id = ?, svid_serial = ?
+                   SET org_id = ?, svid_serial = ?
                  WHERE cell_id = ? AND executor_id = ?
                    AND owner_node = ? AND epoch = ?
                 "#,
             )
             .await?;
             let affected = sqlx::query(&sql)
-                .bind(tenant_id)
+                .bind(org_id)
                 .bind(svid_serial)
                 .bind(cell_id)
                 .bind(executor_id)
@@ -312,7 +312,7 @@ impl<'a> ExecutorGatewayStore<'a> {
             r#"
             UPDATE executor_gateways
                SET owner_node = NULL, lease_deadline = NULL,
-                   tenant_id = NULL, svid_serial = NULL
+                   org_id = NULL, svid_serial = NULL
              WHERE cell_id = ? AND executor_id = ?
                AND owner_node = ? AND epoch = ?
             "#,
@@ -339,7 +339,7 @@ impl<'a> ExecutorGatewayStore<'a> {
             self.pool,
             r#"
             SELECT cell_id, executor_id, owner_node, epoch, lease_deadline,
-                   tenant_id, svid_serial
+                   org_id, svid_serial
               FROM executor_gateways
              WHERE cell_id = ? AND executor_id = ?
             "#,
@@ -366,7 +366,7 @@ impl<'a> ExecutorGatewayStore<'a> {
         Ok(self.get(cell_id, executor_id).await?.and_then(|g| g.owner_node))
     }
 
-    /// Select one live, non-revoked executor authorized for `tenant_id`.
+    /// Select one live, non-revoked executor authorized for `org_id`.
     ///
     /// Placement is derived entirely from durable authority: a current
     /// DB-time gateway lease plus at least one unexpired, non-revoked issuance
@@ -376,7 +376,7 @@ impl<'a> ExecutorGatewayStore<'a> {
     pub async fn active_for_tenant(
         &self,
         cell_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         now_unix: i64,
         requested_executor_id: Option<&str>,
     ) -> GatewayResult<Option<ExecutorGateway>> {
@@ -391,19 +391,19 @@ impl<'a> ExecutorGatewayStore<'a> {
             &format!(
                 r#"
                 SELECT g.cell_id, g.executor_id, g.owner_node, g.epoch, g.lease_deadline,
-                       g.tenant_id, g.svid_serial
+                       g.org_id, g.svid_serial
                   FROM executor_gateways g
                  WHERE g.cell_id = ?
                    AND g.owner_node IS NOT NULL
                    AND g.lease_deadline IS NOT NULL
                    AND g.lease_deadline > ?
-                   AND g.tenant_id = ?
+                   AND g.org_id = ?
                    AND g.svid_serial IS NOT NULL
                    AND EXISTS (
                        SELECT 1
                          FROM issued_svids s
                         WHERE s.vm_id = g.executor_id
-                          AND s.tenant = g.tenant_id
+                          AND s.tenant = g.org_id
                           AND s.serial_hex = g.svid_serial
                           AND s.revoked_at IS NULL
                           AND s.expires_at > ?
@@ -415,7 +415,7 @@ impl<'a> ExecutorGatewayStore<'a> {
             ),
         )
         .await?;
-        let mut query = sqlx::query(&sql).bind(cell_id).bind(&now).bind(tenant_id).bind(now_unix);
+        let mut query = sqlx::query(&sql).bind(cell_id).bind(&now).bind(org_id).bind(now_unix);
         if let Some(executor_id) = requested_executor_id {
             query = query.bind(executor_id);
         }
@@ -428,7 +428,7 @@ impl<'a> ExecutorGatewayStore<'a> {
             self.pool,
             r#"
             SELECT cell_id, executor_id, owner_node, epoch, lease_deadline,
-                   tenant_id, svid_serial
+                   org_id, svid_serial
               FROM executor_gateways
              WHERE owner_node = ?
              ORDER BY executor_id
@@ -471,7 +471,7 @@ fn row_to_gateway(row: &sqlx::any::AnyRow) -> GatewayResult<ExecutorGateway> {
         owner_node: row.try_get("owner_node")?,
         epoch: row.try_get("epoch")?,
         lease_deadline: row.try_get("lease_deadline")?,
-        tenant_id: row.try_get("tenant_id")?,
+        org_id: row.try_get("org_id")?,
         svid_serial: row.try_get("svid_serial")?,
     })
 }
@@ -580,7 +580,7 @@ mod tests {
             .unwrap()
             .expect("active tenant executor");
         assert_eq!(selected.executor_id, "exec-a");
-        assert_eq!(selected.tenant_id.as_deref(), Some("tenant-a"));
+        assert_eq!(selected.org_id.as_deref(), Some("tenant-a"));
         assert_eq!(selected.svid_serial.as_deref(), Some("01"));
         assert!(
             gateways

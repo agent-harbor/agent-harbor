@@ -374,7 +374,7 @@ fn seed_workspace(workspace: &Path) -> Result<()> {
 fn sample_task_request(workspace: &Path) -> Result<CreateTaskRequest> {
     let context_path = workspace.join(".ah/context.md");
     Ok(CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "M16 final surface Task Details journey".to_string(),
         repo: RepoConfig {

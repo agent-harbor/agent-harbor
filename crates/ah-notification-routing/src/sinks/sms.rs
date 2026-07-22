@@ -370,7 +370,7 @@ mod tests {
     fn sample_notification(title: &str, body: Option<&str>) -> Notification {
         Notification {
             id: Uuid::now_v7(),
-            tenant_id: "tenant-1".to_string(),
+            org_id: "tenant-1".to_string(),
             recipient: NotificationRecipient::User("u".to_string()),
             kind: NotificationKind::General,
             urgency: Urgency::Medium,

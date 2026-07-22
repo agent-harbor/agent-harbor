@@ -101,13 +101,13 @@ impl Drop for BootHarness {
 }
 
 fn make_new_agent(
-    tenant_id: &str,
+    org_id: &str,
     workspace_template_id: &str,
     engagement_filter: EngagementFilter,
     rate_inbound_per_hour: u32,
 ) -> NewDelegatedAgent {
     NewDelegatedAgent {
-        tenant_id: tenant_id.into(),
+        org_id: org_id.into(),
         workspace_id: "ws-1".into(),
         name: "test-agent".into(),
         purpose: "p".into(),
@@ -148,9 +148,9 @@ fn make_new_agent(
     }
 }
 
-fn make_new_template(tenant_id: &str) -> NewWorkspaceTemplate {
+fn make_new_template(org_id: &str) -> NewWorkspaceTemplate {
     NewWorkspaceTemplate {
-        tenant_id: tenant_id.into(),
+        org_id: org_id.into(),
         name: "tpl".into(),
         description: None,
         components: vec![WorkspaceTemplateComponent::LiteralFile {
@@ -166,15 +166,15 @@ fn make_new_template(tenant_id: &str) -> NewWorkspaceTemplate {
 
 async fn seed_agent_with_filter(
     pool: &sqlx::AnyPool,
-    tenant_id: &str,
+    org_id: &str,
     engagement_filter: EngagementFilter,
     rate_inbound_per_hour: u32,
 ) -> String {
     let store = DelegatedAgentsStore::new(pool);
-    let template = store.create_template(&make_new_template(tenant_id)).await.expect("tpl");
+    let template = store.create_template(&make_new_template(org_id)).await.expect("tpl");
     let agent = store
         .create_agent(&make_new_agent(
-            tenant_id,
+            org_id,
             &template.id,
             engagement_filter,
             rate_inbound_per_hour,
@@ -184,8 +184,8 @@ async fn seed_agent_with_filter(
     agent.id
 }
 
-async fn seed_agent(pool: &sqlx::AnyPool, tenant_id: &str) -> String {
-    seed_agent_with_filter(pool, tenant_id, EngagementFilter::default(), 100).await
+async fn seed_agent(pool: &sqlx::AnyPool, org_id: &str) -> String {
+    seed_agent_with_filter(pool, org_id, EngagementFilter::default(), 100).await
 }
 
 // =====================================================================
@@ -429,5 +429,5 @@ async fn synthesize_inbound_404_on_cross_tenant_agent() {
         .await
         .unwrap()
         .expect("present in tenant_a");
-    assert_eq!(row.tenant_id, tenant_a);
+    assert_eq!(row.org_id, tenant_a);
 }

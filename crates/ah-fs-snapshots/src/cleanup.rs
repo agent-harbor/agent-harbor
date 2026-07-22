@@ -854,7 +854,7 @@ pub async fn publish_cleanup_level_triggered(
     let correlation_id = cleanup_correlation_id(scope);
     let live = router
         .store()
-        .find_live_by_correlation(router.tenant_id(), &correlation_id)
+        .find_live_by_correlation(router.org_id(), &correlation_id)
         .await?
         .is_some();
     let action = decide_level_triggered(!candidates.is_empty(), live);
@@ -951,12 +951,12 @@ pub async fn run_cleanup_publish_pass(
 /// `None` when no response is pending. Read-only against the store.
 pub async fn pending_cleanup_selection(
     store: &NotificationStore,
-    tenant_id: &str,
+    org_id: &str,
     scope: &str,
 ) -> anyhow::Result<Option<serde_json::Value>> {
     let correlation_id = cleanup_correlation_id(scope);
     let Some(notif) = store
-        .find_live_by_correlation(tenant_id, &correlation_id)
+        .find_live_by_correlation(org_id, &correlation_id)
         .await
         .map_err(|e| anyhow::anyhow!("find_live_by_correlation: {e}"))?
     else {
@@ -1048,7 +1048,7 @@ pub async fn run_cleanup_reconcile_pass(
     now: SystemTime,
 ) -> anyhow::Result<LevelTriggeredAction> {
     if let Some(selection) =
-        pending_cleanup_selection(router.store(), router.tenant_id(), scope).await?
+        pending_cleanup_selection(router.store(), router.org_id(), scope).await?
     {
         let outcome = consume_cleanup_response(
             router, recipient, scope, pool, providers, cfg, now, &selection,

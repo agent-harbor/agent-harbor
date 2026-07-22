@@ -704,7 +704,7 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
     };
 
     let request = CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "Test cross-client capture for Claude-to-Codex resume".to_string(),
         repo: RepoConfig {
@@ -1079,7 +1079,7 @@ async fn cross_client_resume_claude_to_grok() -> Result<()> {
     };
 
     let request = CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "Test cross-client capture for Claude-to-Grok resume".to_string(),
         repo: RepoConfig {

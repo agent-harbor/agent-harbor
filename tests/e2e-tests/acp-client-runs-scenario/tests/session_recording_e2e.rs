@@ -192,7 +192,7 @@ async fn create_task_with_scenario(
         .context("Failed to parse working dir as URL")?;
 
     let request = CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "Session recording E2E test".to_string(),
         repo: RepoConfig {

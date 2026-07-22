@@ -60,7 +60,7 @@ pub enum NotificationRecipient {
     /// A specific AH user.
     User(String),
     /// Any user matching a role in the tenant (first-to-respond wins).
-    Role { tenant_id: String, role: String },
+    Role { org_id: String, role: String },
     /// Programmatic recipient (e.g. webhook-only).
     Service { service_id: String },
 }
@@ -81,7 +81,7 @@ impl NotificationRecipient {
     pub fn id_str(&self) -> String {
         match self {
             Self::User(id) => id.clone(),
-            Self::Role { tenant_id, role } => format!("{tenant_id}/{role}"),
+            Self::Role { org_id, role } => format!("{org_id}/{role}"),
             Self::Service { service_id } => service_id.clone(),
         }
     }
@@ -288,7 +288,7 @@ pub struct NotificationPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notification {
     pub id: NotificationId,
-    pub tenant_id: String,
+    pub org_id: String,
     pub recipient: NotificationRecipient,
     pub kind: NotificationKind,
     pub urgency: Urgency,
@@ -734,7 +734,7 @@ pub struct NotificationRoute {
     /// Tenant the route belongs to.  Required for all scopes —
     /// `BuiltInDefault` routes ship per-tenant copies so the resolver
     /// can join without a special case.
-    pub tenant_id: String,
+    pub org_id: String,
     pub owner_scope: OwnerScope,
     pub owner_id: OwnerId,
     /// Human label for UI.
@@ -758,7 +758,7 @@ pub struct NotificationRoute {
 /// Request body for `POST /api/v1/notification-routes`.
 ///
 /// All server-assigned columns (`id`, `created_at`, `updated_at`,
-/// `tenant_id`) are filled in by the handler.
+/// `org_id`) are filled in by the handler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewNotificationRoute {
     pub owner_scope: OwnerScope,
@@ -785,7 +785,7 @@ const fn default_true() -> bool {
 /// and for the Rust `NotificationRouter::publish` API.
 ///
 /// Server-assigned fields (`id`, `state`, `created_at`, `completed_at`)
-/// are filled in by the router; `tenant_id` comes from the auth context
+/// are filled in by the router; `org_id` comes from the auth context
 /// rather than the body so untrusted callers can't cross-tenant publish.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewNotification {
@@ -926,7 +926,7 @@ mod tests {
     ) -> NotificationRoute {
         NotificationRoute {
             id: Uuid::now_v7(),
-            tenant_id: "tenant-A".to_string(),
+            org_id: "tenant-A".to_string(),
             owner_scope: OwnerScope::User,
             owner_id: "user-1".to_string(),
             name: Some("rule".to_string()),

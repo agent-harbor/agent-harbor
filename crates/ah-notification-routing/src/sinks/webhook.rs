@@ -583,7 +583,7 @@ mod tests {
         let notif_id = Uuid::now_v7();
         let notif = Notification {
             id: notif_id,
-            tenant_id: "t".to_string(),
+            org_id: "t".to_string(),
             recipient: NotificationRecipient::User("u".to_string()),
             kind: NotificationKind::General,
             urgency: Urgency::Low,

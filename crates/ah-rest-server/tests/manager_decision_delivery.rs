@@ -75,7 +75,7 @@ impl RecordingController {
 fn make_request() -> CreateTaskRequest {
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "do the work".into(),
         repo: RepoConfig {

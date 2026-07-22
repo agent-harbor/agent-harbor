@@ -111,7 +111,7 @@ async fn populate_org_in_cell(
     leases
         .intend(&IntendParams {
             lease_id: lease_id.clone(),
-            tenant_id: "tenant-m9".into(),
+            org_id: "tenant-m9".into(),
             team_id: org.clone(),
             orchestrator: "aws-ec2".into(),
             lease_kind: LeaseKind::SessionInstance,

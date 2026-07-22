@@ -136,8 +136,8 @@ async fn dispatch_command(
         return;
     };
 
-    if let Some(tenant_id) = presence.connection_tenant(&cmd.executor_id).await {
-        if tenant_id != cmd.org_id {
+    if let Some(org_id) = presence.connection_tenant(&cmd.executor_id).await {
+        if org_id != cmd.org_id {
             // The durable queue can outlive an executor disconnect/re-enrollment.
             // Never deliver an old tenant's command over a same-id connection that
             // authenticated with another tenant's SVID.
@@ -145,7 +145,7 @@ async fn dispatch_command(
                 command_id = %cmd.command_id,
                 executor_id = %cmd.executor_id,
                 command_tenant = %cmd.org_id,
-                connection_tenant = %tenant_id,
+                connection_tenant = %org_id,
                 "M7: refusing cross-tenant executor command dispatch"
             );
             let _ = store

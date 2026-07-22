@@ -94,7 +94,7 @@ pub async fn list_tenants(
 
     let rows = sqlx::query(
         "SELECT id, name, slug, status, settings, created_at, updated_at
-         FROM tenants
+         FROM orgs
          WHERE status != 'deleted'
          ORDER BY created_at DESC
          LIMIT ? OFFSET ?",
@@ -128,7 +128,7 @@ pub async fn list_tenants(
         .collect();
 
     // Get total count
-    let total_row = sqlx::query("SELECT COUNT(*) as count FROM tenants WHERE status != 'deleted'")
+    let total_row = sqlx::query("SELECT COUNT(*) as count FROM orgs WHERE status != 'deleted'")
         .fetch_one(state.db.pool())
         .await?;
     let total: i64 = total_row.get("count");
@@ -175,7 +175,7 @@ pub async fn get_tenant(
 
     let row = sqlx::query(
         "SELECT id, name, slug, status, settings, created_at, updated_at
-         FROM tenants WHERE id = ?",
+         FROM orgs WHERE id = ?",
     )
     .bind(&id)
     .fetch_optional(state.db.pool())
@@ -237,7 +237,7 @@ pub async fn create_tenant(
     );
 
     // Check if slug already exists
-    let existing = sqlx::query("SELECT id FROM tenants WHERE slug = ?")
+    let existing = sqlx::query("SELECT id FROM orgs WHERE slug = ?")
         .bind(&request.slug)
         .fetch_optional(state.db.pool())
         .await?;
@@ -250,17 +250,17 @@ pub async fn create_tenant(
     }
 
     // Generate new UUID for tenant
-    let tenant_id = uuid::Uuid::new_v4().to_string();
+    let org_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
     let settings_json = request.settings.as_ref().map(serde_json::to_string).transpose()?;
 
     // Insert tenant
     sqlx::query(
-        "INSERT INTO tenants (id, name, slug, status, settings, created_at, updated_at)
+        "INSERT INTO orgs (id, name, slug, status, settings, created_at, updated_at)
          VALUES (?, ?, ?, 'active', ?, ?, ?)",
     )
-    .bind(&tenant_id)
+    .bind(&org_id)
     .bind(&request.name)
     .bind(&request.slug)
     .bind(&settings_json)
@@ -269,21 +269,21 @@ pub async fn create_tenant(
     .execute(state.db.pool())
     .await?;
 
-    info!("Created tenant {} ({})", tenant_id, request.slug);
+    info!("Created tenant {} ({})", org_id, request.slug);
 
     record_admin_audit_event(
         &state,
-        &tenant_id,
+        &org_id,
         &actor,
         "create_tenant",
-        format!("admin:tenant:{}", tenant_id),
+        format!("admin:tenant:{}", org_id),
         serde_json::json!({}),
     )
     .await?;
 
     // Return created tenant
     let tenant = TenantResponse {
-        id: tenant_id,
+        id: org_id,
         name: request.name,
         slug: request.slug,
         status: TenantStatus::Active,
@@ -334,7 +334,7 @@ pub async fn update_tenant(
     info!("Updating tenant: {}", id);
 
     // Check if tenant exists
-    let existing = sqlx::query("SELECT id FROM tenants WHERE id = ?")
+    let existing = sqlx::query("SELECT id FROM orgs WHERE id = ?")
         .bind(&id)
         .fetch_optional(state.db.pool())
         .await?;
@@ -374,7 +374,7 @@ pub async fn update_tenant(
     updates.push("updated_at = ?");
     query_params.push(now.clone());
 
-    let update_query = format!("UPDATE tenants SET {} WHERE id = ?", updates.join(", "));
+    let update_query = format!("UPDATE orgs SET {} WHERE id = ?", updates.join(", "));
 
     let mut query = sqlx::query(&update_query);
     for param in &query_params {
@@ -399,7 +399,7 @@ pub async fn update_tenant(
     // Fetch and return updated tenant
     let row = sqlx::query(
         "SELECT id, name, slug, status, settings, created_at, updated_at
-         FROM tenants WHERE id = ?",
+         FROM orgs WHERE id = ?",
     )
     .bind(&id)
     .fetch_one(state.db.pool())
@@ -457,7 +457,7 @@ pub async fn delete_tenant(
     info!("Soft-deleting tenant: {}", id);
 
     // Check if tenant exists
-    let existing = sqlx::query("SELECT id, status FROM tenants WHERE id = ?")
+    let existing = sqlx::query("SELECT id, status FROM orgs WHERE id = ?")
         .bind(&id)
         .fetch_optional(state.db.pool())
         .await?;
@@ -474,7 +474,7 @@ pub async fn delete_tenant(
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
     // Soft delete by updating status
-    sqlx::query("UPDATE tenants SET status = 'deleted', updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE orgs SET status = 'deleted', updated_at = ? WHERE id = ?")
         .bind(&now)
         .bind(&id)
         .execute(state.db.pool())

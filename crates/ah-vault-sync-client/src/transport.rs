@@ -36,7 +36,7 @@ pub struct VaultSyncTransport {
     http: Client,
     base_url: Url,
     bearer: String,
-    tenant_id: Option<String>,
+    org_id: Option<String>,
 }
 
 // Manual `Debug` impl: `bearer` is a live platform JWT that grants access to
@@ -51,7 +51,7 @@ impl std::fmt::Debug for VaultSyncTransport {
         f.debug_struct("VaultSyncTransport")
             .field("base_url", &self.base_url)
             .field("bearer", &"[REDACTED]")
-            .field("tenant_id", &self.tenant_id)
+            .field("org_id", &self.org_id)
             .finish()
     }
 }
@@ -64,7 +64,7 @@ impl VaultSyncTransport {
             http: Client::new(),
             base_url,
             bearer: bearer.into(),
-            tenant_id: None,
+            org_id: None,
         }
     }
 
@@ -74,15 +74,15 @@ impl VaultSyncTransport {
     }
 
     /// Attach a tenant id (sent as `X-Tenant-Id`), matching multi-tenant scoping.
-    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
-        self.tenant_id = Some(tenant_id.into());
+    pub fn with_tenant_id(mut self, org_id: impl Into<String>) -> Self {
+        self.org_id = Some(org_id.into());
         self
     }
 
     /// Inject the bearer (+ optional tenant) headers onto a request builder.
     fn authed(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let rb = rb.bearer_auth(&self.bearer);
-        match &self.tenant_id {
+        match &self.org_id {
             Some(t) => rb.header("x-tenant-id", t),
             None => rb,
         }
@@ -158,8 +158,8 @@ impl VaultSyncTransport {
 
     /// The configured tenant id, if any (used by the SSE subscriber to send the
     /// same `X-Tenant-Id` header the object endpoints receive).
-    pub fn tenant_id(&self) -> Option<&str> {
-        self.tenant_id.as_deref()
+    pub fn org_id(&self) -> Option<&str> {
+        self.org_id.as_deref()
     }
 }
 

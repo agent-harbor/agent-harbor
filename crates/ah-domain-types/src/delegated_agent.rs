@@ -78,7 +78,7 @@ pub type SecretId = String;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DelegatedAgent {
     pub id: DelegatedAgentId,
-    pub tenant_id: TenantId,
+    pub org_id: TenantId,
     pub workspace_id: WorkspaceId,
     pub name: String,
     pub purpose: String,
@@ -444,7 +444,7 @@ pub enum FilterAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceTemplate {
     pub id: WorkspaceTemplateId,
-    pub tenant_id: TenantId,
+    pub org_id: TenantId,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -747,7 +747,7 @@ mod tests {
         );
         DelegatedAgent {
             id: "01900000-0000-7000-8000-000000000001".into(),
-            tenant_id: "00000000-0000-0000-0000-000000000000".into(),
+            org_id: "00000000-0000-0000-0000-000000000000".into(),
             workspace_id: "ws-1".into(),
             name: "acme-mastodon-growth".into(),
             purpose: "Promote Acme's devops tooling".into(),
@@ -852,7 +852,7 @@ mod tests {
         let now = Utc::now();
         WorkspaceTemplate {
             id: "tpl-1".into(),
-            tenant_id: "00000000-0000-0000-0000-000000000000".into(),
+            org_id: "00000000-0000-0000-0000-000000000000".into(),
             name: "acme-mastodon-marketing".into(),
             description: Some("Promotes Acme product docs".into()),
             components: vec![

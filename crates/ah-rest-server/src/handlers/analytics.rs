@@ -33,7 +33,7 @@ use axum::{
 };
 
 fn tenant_id_string(tenant_ctx: &TenantContext) -> String {
-    tenant_ctx.tenant_id().as_ref().to_string()
+    tenant_ctx.org_id().as_ref().to_string()
 }
 
 fn allow_unscoped_sessions(state: &AppState) -> bool {

@@ -224,7 +224,7 @@ async fn read_routing_strong_reads_go_to_primary() {
         replica_store
             .intend(&ah_local_db::IntendParams {
                 lease_id: "replica-only-lease".to_string(),
-                tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
                 team_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
                 orchestrator: "aws-ec2".to_string(),
                 lease_kind: ah_local_db::LeaseKind::SessionInstance,

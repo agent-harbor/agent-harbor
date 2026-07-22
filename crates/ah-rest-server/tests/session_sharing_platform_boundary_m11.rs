@@ -145,7 +145,7 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
 
     let session = Session {
         id: session_id.clone(),
-        tenant_id: Some(DEFAULT_TENANT_ID.to_string()),
+        org_id: Some(DEFAULT_TENANT_ID.to_string()),
         project_id: None,
         task: TaskInfo {
             prompt: prompt.to_string(),
@@ -445,7 +445,7 @@ impl ConcurrentShareMeter for RecordingMeter {
 
 fn make_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "platform boundary".into(),
         repo: RepoConfig {

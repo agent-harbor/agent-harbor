@@ -50,7 +50,7 @@ pub async fn get_usage_stats(
     info!("Getting usage statistics for tenant: {}", id);
 
     // Check if tenant exists
-    let tenant = sqlx::query("SELECT id FROM tenants WHERE id = ?")
+    let tenant = sqlx::query("SELECT id FROM orgs WHERE id = ?")
         .bind(&id)
         .fetch_optional(state.db.pool())
         .await?;
@@ -79,7 +79,7 @@ pub async fn get_usage_stats(
     let computed_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
     Ok(Json(UsageStatsResponse {
-        tenant_id: id,
+        org_id: id,
         requests_today,
         storage_bytes_used,
         active_sessions,
@@ -99,7 +99,7 @@ async fn calculate_requests_today(
     // TODO: Implement request logging and counting
     // This would query something like:
     // SELECT COUNT(*) FROM request_log
-    // WHERE tenant_id = ? AND timestamp >= ?
+    // WHERE org_id = ? AND timestamp >= ?
     // (start of current day in UTC)
 
     Ok(0)
@@ -111,7 +111,7 @@ async fn calculate_requests_today(
 /// A more accurate implementation would sum actual data sizes.
 async fn calculate_storage_usage(
     state: &Arc<AdminApiState>,
-    tenant_id: &str,
+    org_id: &str,
 ) -> Result<u64, AdminApiError> {
     // Estimate storage by counting records and applying average sizes
     // This is a rough estimate - a better approach would be to track
@@ -120,31 +120,31 @@ async fn calculate_storage_usage(
     let mut total_bytes = 0u64;
 
     // Count tasks (estimate 1KB per task)
-    let task_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE tenant_id = ?")
-        .bind(tenant_id)
+    let task_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE org_id = ?")
+        .bind(org_id)
         .fetch_one(state.db.pool())
         .await?;
     total_bytes += (task_count as u64) * 1024;
 
     // Count sessions (estimate 2KB per session)
     let session_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE tenant_id = ?")
-            .bind(tenant_id)
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE org_id = ?")
+            .bind(org_id)
             .fetch_one(state.db.pool())
             .await?;
     total_bytes += (session_count as u64) * 2048;
 
     // Count events (estimate 512 bytes per event)
-    let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE tenant_id = ?")
-        .bind(tenant_id)
+    let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE org_id = ?")
+        .bind(org_id)
         .fetch_one(state.db.pool())
         .await?;
     total_bytes += (event_count as u64) * 512;
 
     // Count audit events (estimate 512 bytes per event)
     let audit_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE tenant_id = ?")
-            .bind(tenant_id)
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE org_id = ?")
+            .bind(org_id)
             .fetch_one(state.db.pool())
             .await?;
     total_bytes += (audit_count as u64) * 512;
@@ -157,13 +157,13 @@ async fn calculate_storage_usage(
 /// Active sessions are those with status 'running' or 'paused'.
 async fn count_active_sessions(
     state: &Arc<AdminApiState>,
-    tenant_id: &str,
+    org_id: &str,
 ) -> Result<u32, AdminApiError> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sessions
-         WHERE tenant_id = ? AND status IN ('running', 'paused')",
+         WHERE org_id = ? AND status IN ('running', 'paused')",
     )
-    .bind(tenant_id)
+    .bind(org_id)
     .fetch_one(state.db.pool())
     .await?;
 

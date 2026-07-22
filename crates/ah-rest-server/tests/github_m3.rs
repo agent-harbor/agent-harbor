@@ -86,7 +86,7 @@ async fn seed_github_install_and_binding(
             platform_org_id: ORG_LOGIN.to_string(),
             platform_base_url,
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": WEBHOOK_SECRET,
@@ -104,7 +104,7 @@ async fn seed_github_install_and_binding(
             channel_type: "github".to_string(),
             platform_project_id: REPO_ID.to_string(),
             platform_project_path: Some(format!("{ORG_LOGIN}/{REPO_NAME}")),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: WORKSPACE_ID.to_string(),
             bound_by_ah_user_id: "installer".to_string(),
         })
@@ -684,7 +684,7 @@ async fn github_fetch_thread_long_pagination() {
         id: "1".to_string(),
         channel_type: "github".to_string(),
         bot_handle: "agent-harbor[bot]".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         extra,
     };
 

@@ -535,7 +535,7 @@ mod tests {
     fn make_task(payload: serde_json::Value) -> ScheduledTask {
         ScheduledTask {
             id: "stk-test".into(),
-            tenant_id: "t-test".into(),
+            org_id: "t-test".into(),
             name: "test".into(),
             description: None,
             status: ScheduledTaskStatus::Enabled,
@@ -570,7 +570,7 @@ mod tests {
         ScheduledTaskRun {
             id: "run-test".into(),
             scheduled_task_id: "stk-test".into(),
-            tenant_id: "t-test".into(),
+            org_id: "t-test".into(),
             fire_at: Utc::now(),
             started_at: None,
             ended_at: None,

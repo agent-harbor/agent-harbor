@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn test_validate_create_task_request_valid() {
         let request = CreateTaskRequest {
-            tenant_id: Some("acme".to_string()),
+            org_id: Some("acme".to_string()),
             project_id: Some("storefront".to_string()),
             prompt: "Fix the bug".to_string(),
             repo: RepoConfig {
@@ -191,7 +191,7 @@ mod tests {
     #[test]
     fn test_validate_create_task_request_empty_prompt() {
         let request = CreateTaskRequest {
-            tenant_id: Some("acme".to_string()),
+            org_id: Some("acme".to_string()),
             project_id: Some("storefront".to_string()),
             prompt: "".to_string(), // Invalid: empty prompt
             repo: RepoConfig {
@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn test_serialization_roundtrip_create_task_request() {
         let original = CreateTaskRequest {
-            tenant_id: Some("acme".to_string()),
+            org_id: Some("acme".to_string()),
             project_id: Some("storefront".to_string()),
             prompt: "Fix the bug".to_string(),
             repo: RepoConfig {
@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn test_create_task_request_with_task_executor() {
         let request = CreateTaskRequest {
-            tenant_id: Some("acme".to_string()),
+            org_id: Some("acme".to_string()),
             project_id: Some("storefront".to_string()),
             prompt: "Fix the bug".to_string(),
             repo: RepoConfig {

@@ -189,7 +189,7 @@ pub type LeaseResult<T> = std::result::Result<T, LeaseError>;
 pub struct IntendParams {
     /// ULID/UUID; also the `lease_id` tag stamped into the substrate (I2).
     pub lease_id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub team_id: String,
     pub orchestrator: String,
     pub lease_kind: LeaseKind,
@@ -205,7 +205,7 @@ pub struct IntendParams {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceLease {
     pub lease_id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub session_id: Option<String>,
     pub session_group_id: Option<String>,
     pub orchestrator: String,
@@ -292,7 +292,7 @@ impl<'a> LeaseStore<'a> {
             self.pool,
             r#"
             INSERT INTO instance_leases
-                (lease_id, tenant_id, session_id, session_group_id,
+                (lease_id, org_id, session_id, session_group_id,
                  orchestrator, lease_kind, state, desired,
                  region, team_id, shard_id, attributes,
                  created_at, updated_at)
@@ -303,7 +303,7 @@ impl<'a> LeaseStore<'a> {
         .await?;
         sqlx::query(&sql)
             .bind(&params.lease_id)
-            .bind(&params.tenant_id)
+            .bind(&params.org_id)
             .bind(&params.session_id)
             .bind(&params.session_group_id)
             .bind(&params.orchestrator)
@@ -714,7 +714,7 @@ impl<'a> LeaseStore<'a> {
 /// can back both the single-row [`LeaseStore::get`] and the reconciler's
 /// list queries.
 const SELECT_LIST_COLUMNS: &str = r#"
-    SELECT lease_id, tenant_id, session_id, session_group_id, orchestrator,
+    SELECT lease_id, org_id, session_id, session_group_id, orchestrator,
            lease_kind, state, desired, cloud_resource_uri, vm_id, executor_id,
            region, team_id, shard_id, last_seen_at, attributes,
            created_at, updated_at
@@ -722,7 +722,7 @@ const SELECT_LIST_COLUMNS: &str = r#"
 "#;
 
 const SELECT_COLUMNS: &str = r#"
-    SELECT lease_id, tenant_id, session_id, session_group_id, orchestrator,
+    SELECT lease_id, org_id, session_id, session_group_id, orchestrator,
            lease_kind, state, desired, cloud_resource_uri, vm_id, executor_id,
            region, team_id, shard_id, last_seen_at, attributes,
            created_at, updated_at
@@ -751,7 +751,7 @@ fn row_to_lease(row: &sqlx::any::AnyRow) -> LeaseResult<InstanceLease> {
     })?;
     Ok(InstanceLease {
         lease_id: row.try_get("lease_id")?,
-        tenant_id: row.try_get("tenant_id")?,
+        org_id: row.try_get("org_id")?,
         session_id: row.try_get("session_id")?,
         session_group_id: row.try_get("session_group_id")?,
         orchestrator: row.try_get("orchestrator")?,
@@ -799,7 +799,7 @@ mod tests {
     fn intend_params(lease_id: &str, kind: LeaseKind) -> IntendParams {
         IntendParams {
             lease_id: lease_id.to_string(),
-            tenant_id: "tenant-1".to_string(),
+            org_id: "tenant-1".to_string(),
             team_id: "org-1".to_string(),
             orchestrator: "aws-ec2".to_string(),
             lease_kind: kind,

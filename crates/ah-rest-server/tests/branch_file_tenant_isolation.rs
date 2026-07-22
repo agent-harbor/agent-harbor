@@ -45,16 +45,16 @@ const TENANT_B: &str = "22222222-2222-2222-2222-222222222222";
 struct Claims {
     sub: String,
     exp: usize,
-    tenant_id: Option<String>,
+    org_id: Option<String>,
     project_id: Option<String>,
     roles: Vec<String>,
 }
 
-fn mint_jwt(tenant_id: &str) -> String {
+fn mint_jwt(org_id: &str) -> String {
     let claims = Claims {
-        sub: format!("user-{tenant_id}"),
+        sub: format!("user-{org_id}"),
         exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
-        tenant_id: Some(tenant_id.to_string()),
+        org_id: Some(org_id.to_string()),
         project_id: None,
         roles: vec!["user".to_string()],
     };

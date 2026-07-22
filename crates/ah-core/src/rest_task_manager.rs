@@ -69,7 +69,7 @@ pub trait RestApiClient: Send + Sync {
     /// List repositories
     async fn list_repositories(
         &self,
-        tenant_id: Option<&str>,
+        org_id: Option<&str>,
         project_id: Option<&str>,
     ) -> Result<Vec<ah_rest_api_contract::Repository>, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -724,7 +724,7 @@ where
         };
 
         let request = ah_rest_api_contract::CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: params.description().to_string(),
             repo,
@@ -962,11 +962,11 @@ impl RestApiClient for ah_rest_client::RestClient {
 
     async fn list_repositories(
         &self,
-        tenant_id: Option<&str>,
+        org_id: Option<&str>,
         project_id: Option<&str>,
     ) -> Result<Vec<ah_rest_api_contract::Repository>, Box<dyn std::error::Error + Send + Sync>>
     {
-        self.list_repositories(tenant_id, project_id)
+        self.list_repositories(org_id, project_id)
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
     }

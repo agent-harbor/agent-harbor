@@ -126,7 +126,7 @@ async fn raw_http_get_status(base_url: &str, path: &str) -> anyhow::Result<Statu
 
 fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: prompt.to_string(),
         repo: RepoConfig {

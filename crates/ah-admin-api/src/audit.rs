@@ -30,13 +30,13 @@ use validator::Validate;
 /// customer-provided free-form values.
 pub async fn record_admin_audit_event(
     state: &AdminApiState,
-    tenant_id: &str,
+    org_id: &str,
     actor: &AdminActor,
     operation: &str,
     resource_path: String,
     extra_details: serde_json::Value,
 ) -> Result<(), AdminApiError> {
-    let tenant_ctx = TenantContext::new(TenantId::new(tenant_id)?);
+    let tenant_ctx = TenantContext::new(TenantId::new(org_id)?);
     let store = AuditEventStore::new(state.db.pool(), &tenant_ctx);
 
     let mut details = serde_json::Map::new();
@@ -49,8 +49,8 @@ pub async fn record_admin_audit_event(
         serde_json::Value::String(operation.to_string()),
     );
     details.insert(
-        "tenant_id".to_string(),
-        serde_json::Value::String(tenant_id.to_string()),
+        "org_id".to_string(),
+        serde_json::Value::String(org_id.to_string()),
     );
 
     if let serde_json::Value::Object(extra) = extra_details {
@@ -81,7 +81,7 @@ pub async fn record_admin_audit_event(
 ///
 /// # Filtering
 /// The following filters are supported:
-/// - tenant_id: Filter by tenant UUID
+/// - org_id: Filter by tenant UUID
 /// - session_id: Filter by session ID
 /// - event_type: Filter by event type (e.g., "fs_access_decision")
 /// - path: Filter by path (contains match)
@@ -117,9 +117,9 @@ pub async fn query_audit_logs(
     let mut conditions = Vec::new();
     let mut params: Vec<String> = Vec::new();
 
-    if let Some(tenant_id) = &query.tenant_id {
-        conditions.push("tenant_id = ?");
-        params.push(tenant_id.clone());
+    if let Some(org_id) = &query.org_id {
+        conditions.push("org_id = ?");
+        params.push(org_id.clone());
     }
 
     if let Some(session_id) = &query.session_id {
@@ -174,7 +174,7 @@ pub async fn query_audit_logs(
     // Security note: Using parameterized queries to prevent SQL injection.
     // The limit and offset are added as bound parameters, not string interpolation.
     let select_query = format!(
-        "SELECT id, tenant_id, session_id, timestamp, event_type, path, operation,
+        "SELECT id, org_id, session_id, timestamp, event_type, path, operation,
                 pid, allowed, reason, details, created_at
          FROM audit_events
          {}
@@ -201,7 +201,7 @@ pub async fn query_audit_logs(
 
             AuditLogEntry {
                 id: row.get::<i64, _>("id") as u64,
-                tenant_id: row.get("tenant_id"),
+                org_id: row.get("org_id"),
                 session_id: row.try_get("session_id").ok().flatten(),
                 timestamp: row.get::<i64, _>("timestamp"),
                 event_type: row.get("event_type"),

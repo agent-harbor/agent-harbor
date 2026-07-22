@@ -107,9 +107,9 @@ impl Drop for BootHarness {
     }
 }
 
-fn make_new_agent(tenant_id: &str, workspace_template_id: &str) -> NewDelegatedAgent {
+fn make_new_agent(org_id: &str, workspace_template_id: &str) -> NewDelegatedAgent {
     NewDelegatedAgent {
-        tenant_id: tenant_id.into(),
+        org_id: org_id.into(),
         workspace_id: "ws-1".into(),
         name: "test-agent".into(),
         purpose: "p".into(),
@@ -150,9 +150,9 @@ fn make_new_agent(tenant_id: &str, workspace_template_id: &str) -> NewDelegatedA
     }
 }
 
-fn make_new_template(tenant_id: &str) -> NewWorkspaceTemplate {
+fn make_new_template(org_id: &str) -> NewWorkspaceTemplate {
     NewWorkspaceTemplate {
-        tenant_id: tenant_id.into(),
+        org_id: org_id.into(),
         name: "tpl".into(),
         description: None,
         components: vec![WorkspaceTemplateComponent::LiteralFile {
@@ -166,11 +166,11 @@ fn make_new_template(tenant_id: &str) -> NewWorkspaceTemplate {
     }
 }
 
-async fn seed_agent(pool: &sqlx::AnyPool, tenant_id: &str) -> String {
+async fn seed_agent(pool: &sqlx::AnyPool, org_id: &str) -> String {
     let store = DelegatedAgentsStore::new(pool);
-    let template = store.create_template(&make_new_template(tenant_id)).await.expect("tpl");
+    let template = store.create_template(&make_new_template(org_id)).await.expect("tpl");
     let agent = store
-        .create_agent(&make_new_agent(tenant_id, &template.id))
+        .create_agent(&make_new_agent(org_id, &template.id))
         .await
         .expect("agent");
     agent.id
@@ -180,7 +180,7 @@ fn make_scheduled_task(agent_id: &str, scope_key: &str) -> ScheduledTask {
     let now = Utc::now();
     ScheduledTask {
         id: uuid::Uuid::now_v7().to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         name: "scheduled-inbound".to_string(),
         description: None,
         status: ScheduledTaskStatus::Enabled,
@@ -221,7 +221,7 @@ fn make_scheduled_task_run(task: &ScheduledTask) -> ScheduledTaskRun {
     ScheduledTaskRun {
         id: uuid::Uuid::now_v7().to_string(),
         scheduled_task_id: task.id.clone(),
-        tenant_id: task.tenant_id.clone(),
+        org_id: task.org_id.clone(),
         fire_at: now,
         started_at: Some(now),
         ended_at: None,

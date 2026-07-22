@@ -166,13 +166,13 @@ async fn list_executors_legacy(
     state: AppState,
     pagination: PaginationQuery,
 ) -> ServerResult<Json<ExecutorsListResponse>> {
-    let tenant_id = tenant_ctx.tenant_id().as_str();
+    let org_id = tenant_ctx.org_id().as_str();
     let hosts = state.host_registry.get_available_hosts();
     let all_executors: Vec<Executor> = hosts
         .into_iter()
         .filter(|host| {
             state.config.deployment_mode == DeploymentMode::SingleUser
-                || host.tenant_id.as_deref() == Some(tenant_id)
+                || host.org_id.as_deref() == Some(org_id)
         })
         .map(|h| Executor {
             id: h.name.clone(),
@@ -181,7 +181,7 @@ async fn list_executors_legacy(
             snapshot_capabilities: vec![],
             health: "healthy".to_string(),
             overlay: None,
-            tenant_id: h.tenant_id.clone(),
+            org_id: h.org_id.clone(),
         })
         .collect();
 

@@ -76,7 +76,7 @@ async fn seed_slack_install(channel_store: &dyn ChannelStore, install_store: &Ch
             platform_org_id: TEAM_ID.to_string(),
             platform_base_url: None,
             access_token_enc: b"xoxb-test-token".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": WEBHOOK_SECRET,
@@ -230,7 +230,7 @@ fn mint_slack_room_token(
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "slack".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         ah_user_id: DEFAULT_TENANT_ID.to_string(),
         scope: CHAT_ROOM_BIND_SCOPE.to_string(),
         exp: now + ttl_secs,
@@ -318,7 +318,7 @@ async fn slack_room_flow_a_token_bind() {
     assert_eq!(binding.channel_type, "slack");
     assert_eq!(binding.platform_chat_id, channel_id);
     assert_eq!(binding.workspace_id, workspace_id);
-    assert_eq!(binding.tenant_id, claims.tenant_id);
+    assert_eq!(binding.org_id, claims.org_id);
     assert_eq!(binding.bound_by_ah_user_id, claims.ah_user_id);
 
     // The dispatcher posted a "Connected to workspace ws-A." reply.
@@ -360,7 +360,7 @@ async fn slack_room_flow_a_token_bind() {
         .expect("handler observed inbound within timeout")
         .expect("recv");
     assert_eq!(inbound.content, "/ask hello");
-    assert_eq!(ctx.tenant.tenant_id().as_str(), claims.tenant_id);
+    assert_eq!(ctx.tenant.org_id().as_str(), claims.org_id);
 
     // The agent's reply also went out.
     poll_until("agent reply in mock outbox", Duration::from_secs(5), || {
@@ -432,12 +432,12 @@ async fn slack_room_flow_b_workspace_picker() {
     // Inject the workspace list.
     let choices = vec![
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-1".to_string(),
             display_name: "acme/web".to_string(),
         },
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-2".to_string(),
             display_name: "acme/infra".to_string(),
         },
@@ -589,7 +589,7 @@ async fn slack_room_flow_b_workspace_picker() {
 
     let binding = room_store.get_active("slack", channel_id).await.expect("get").expect("present");
     assert_eq!(binding.workspace_id, "ws-1");
-    assert_eq!(binding.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(binding.org_id, DEFAULT_TENANT_ID);
     assert_eq!(binding.bound_by_ah_user_id, "ah-user-flowb");
 
     serve.abort();

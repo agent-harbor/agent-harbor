@@ -744,7 +744,7 @@ fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
     if let Some(key) = args.api_key.clone().or_else(|| env_nonempty("AH_API_KEY")) {
         AuthConfig {
             method: AuthMethod::api_key(key),
-            tenant_id: None,
+            org_id: None,
         }
     } else if let Some(token) = args
         .bearer_token
@@ -754,17 +754,17 @@ fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
     {
         AuthConfig {
             method: AuthMethod::bearer(token),
-            tenant_id: None,
+            org_id: None,
         }
     } else if let Some(key) = env_nonempty("AH_REST_TOKEN") {
         AuthConfig {
             method: AuthMethod::api_key(key),
-            tenant_id: None,
+            org_id: None,
         }
     } else if let Some(token) = env_nonempty("AH_REST_BEARER") {
         AuthConfig {
             method: AuthMethod::bearer(token),
-            tenant_id: None,
+            org_id: None,
         }
     } else {
         AuthConfig::default()

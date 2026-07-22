@@ -213,7 +213,7 @@ async fn answer_hello(conn: &Connection) {
 
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    let mut tenant_id = String::new();
+    let mut org_id = String::new();
     loop {
         match recv.read(&mut chunk).await {
             Ok(Some(0)) | Ok(None) => break,
@@ -227,11 +227,11 @@ async fn answer_hello(conn: &Connection) {
         }
     }
     if let Ok(ControlMessage::Hello(hello)) = serde_json::from_slice::<ControlMessage>(&buf) {
-        tenant_id = hello.authz_context.tenant_id.clone();
+        org_id = hello.authz_context.org_id.clone();
     }
 
     let ack = HelloAck {
-        tenant_id,
+        org_id,
         authorized: true,
         message: Some("mock access point: welcome".to_string()),
         authorized_at: chrono::Utc::now(),

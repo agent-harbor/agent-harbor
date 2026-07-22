@@ -101,7 +101,7 @@ async fn seed_agent(
     let store = DelegatedAgentsStore::new(pool);
     let template = store
         .create_template(&NewWorkspaceTemplate {
-            tenant_id: TENANT.into(),
+            org_id: TENANT.into(),
             name: "tpl".into(),
             description: None,
             components: vec![WorkspaceTemplateComponent::LiteralFile {
@@ -125,14 +125,14 @@ async fn seed_agent(
     agent.id
 }
 
-fn sample_new_agent(tenant_id: &str, template_id: &str) -> NewDelegatedAgent {
+fn sample_new_agent(org_id: &str, template_id: &str) -> NewDelegatedAgent {
     use ah_domain_types::delegated_agent::{
         AuditLogLevel, DelegatedAgentStatus, EngagementFilter, OutboundPolicy, SelfReflectionScope,
         SessionScope,
     };
     use std::collections::BTreeMap;
     NewDelegatedAgent {
-        tenant_id: tenant_id.to_string(),
+        org_id: org_id.to_string(),
         workspace_id: "ws-1".into(),
         name: "agent-1".into(),
         purpose: "test".into(),
@@ -221,7 +221,7 @@ async fn get_or_create_creates_when_none_exists() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-1")),
             },
@@ -266,7 +266,7 @@ async fn get_or_create_finds_existing_active_session() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-1")),
             },
@@ -282,7 +282,7 @@ async fn get_or_create_finds_existing_active_session() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-1")),
             },
@@ -331,7 +331,7 @@ async fn session_resolver_stable_scope_key_reuses_session() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &key_a,
                 provision_inputs: Some(inbound_a),
             },
@@ -344,7 +344,7 @@ async fn session_resolver_stable_scope_key_reuses_session() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &key_b,
                 provision_inputs: Some(inbound_b),
             },
@@ -368,7 +368,7 @@ async fn get_or_create_rejects_at_max_concurrent() {
                 &agent,
                 SessionLookupKey {
                     delegated_agent_id: &agent.id,
-                    tenant_id: TENANT,
+                    org_id: TENANT,
                     scope_key: &key,
                     provision_inputs: Some(inputs(&format!("th-{i}"))),
                 },
@@ -384,7 +384,7 @@ async fn get_or_create_rejects_at_max_concurrent() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: "thread:mastodon:install-1:th-overflow",
                 provision_inputs: Some(inputs("th-overflow")),
             },
@@ -418,7 +418,7 @@ async fn await_response_pauses_ttl() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-1")),
             },
@@ -466,7 +466,7 @@ async fn resume_transitions_back_to_active() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-1")),
             },
@@ -502,7 +502,7 @@ async fn awaiting_state_pauses_ttl() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-1")),
             },
@@ -558,7 +558,7 @@ async fn session_reaper_terminates_expired_sessions() {
                 &agent,
                 SessionLookupKey {
                     delegated_agent_id: &agent.id,
-                    tenant_id: TENANT,
+                    org_id: TENANT,
                     scope_key: &key,
                     provision_inputs: Some(inputs(&format!("th-{i}"))),
                 },
@@ -597,7 +597,7 @@ async fn reap_expired_calls_sandbox_teardown() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-only")),
             },
@@ -629,7 +629,7 @@ async fn terminate_records_termination_reason() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-1")),
             },
@@ -682,7 +682,7 @@ async fn full_happy_path_session_workspace_and_sandbox() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-happy")),
             },
@@ -738,7 +738,7 @@ async fn agent_not_found_when_template_missing_from_store() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-1")),
             },
@@ -908,7 +908,7 @@ async fn bootstrap_runtime_writes_audit_log() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-bootstrap")),
             },
@@ -976,7 +976,7 @@ async fn bootstrap_runtime_environment_includes_session_identity() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-env")),
             },
@@ -1023,7 +1023,7 @@ async fn bootstrap_end_to_end_with_materialized_agents_md() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-e2e")),
             },
@@ -1122,7 +1122,7 @@ async fn tool_gateway_audit_log_persists_through_store() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-gateway")),
             },
@@ -1274,7 +1274,7 @@ async fn prompt_injection_via_tool_call_blocked_at_gateway() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-pi")),
             },
@@ -1374,7 +1374,7 @@ async fn handle_inbound_accepts_runs_session_resolver() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-engage-accept")),
             },
@@ -1435,7 +1435,7 @@ async fn handle_inbound_rejects_skips_session_creation() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-engage-reject")),
             },
@@ -1504,7 +1504,7 @@ async fn handle_inbound_rejects_skips_session_creation() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-engage-reject")),
             },
@@ -1562,7 +1562,7 @@ async fn outbound_dispatcher_e2e_autonomous_dispatch() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-outbound-e2e")),
             },
@@ -1678,7 +1678,7 @@ impl ah_notification_routing::NotificationRouter for MockNotificationRouter {
         let now = Utc::now();
         let response = ah_notification_routing::Notification {
             id: uuid::Uuid::now_v7(),
-            tenant_id: "test-tenant".to_string(),
+            org_id: "test-tenant".to_string(),
             recipient: notif.recipient.clone(),
             kind: notif.kind,
             urgency: notif.urgency,
@@ -1742,7 +1742,7 @@ async fn outbound_dispatcher_draft_flow_e2e() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-f9-e2e")),
             },
@@ -1902,7 +1902,7 @@ async fn outbound_dispatcher_blocks_pii_block_mode() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-f11-block")),
             },
@@ -2024,7 +2024,7 @@ async fn outbound_dispatcher_mutates_pii_redact_mode() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-f11-redact")),
             },

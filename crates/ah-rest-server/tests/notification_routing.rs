@@ -412,7 +412,7 @@ async fn builtin_critical_fans_out() {
     let ts = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let critical_webui = NotificationRoute {
         id: Uuid::from_u128(0xc1a1_c1a1_c1a1_c1a1_c1a1_c1a1_c1a1_c1a1),
-        tenant_id: "builtin".to_string(),
+        org_id: "builtin".to_string(),
         owner_scope: OwnerScope::BuiltInDefault,
         owner_id: "builtin".to_string(),
         name: Some("test: critical → webui_inbox".to_string()),
@@ -431,7 +431,7 @@ async fn builtin_critical_fans_out() {
     };
     let critical_webhook = NotificationRoute {
         id: Uuid::from_u128(0xc2a2_c2a2_c2a2_c2a2_c2a2_c2a2_c2a2_c2a2),
-        tenant_id: "builtin".to_string(),
+        org_id: "builtin".to_string(),
         owner_scope: OwnerScope::BuiltInDefault,
         owner_id: "builtin".to_string(),
         name: Some("test: critical → webhook".to_string()),

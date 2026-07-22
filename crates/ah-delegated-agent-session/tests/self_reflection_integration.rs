@@ -51,14 +51,14 @@ async fn build_harness() -> Harness {
 /// Insert an agent + its template; return the agent id.
 async fn seed_agent_with_id(
     pool: &sqlx::AnyPool,
-    tenant_id: &str,
+    org_id: &str,
     name: &str,
     scope: SelfReflectionScope,
 ) -> String {
     let store = DelegatedAgentsStore::new(pool);
     let template = store
         .create_template(&NewWorkspaceTemplate {
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             name: format!("tpl-{name}"),
             description: None,
             components: vec![WorkspaceTemplateComponent::LiteralFile {
@@ -74,13 +74,13 @@ async fn seed_agent_with_id(
         .expect("create template");
 
     let mut sample = sample_agent_with_scope(SessionScope::Thread);
-    sample.tenant_id = tenant_id.to_string();
+    sample.org_id = org_id.to_string();
     sample.name = name.to_string();
     sample.workspace_template_id = template.id.clone();
     sample.self_reflection_scope = scope;
 
     let new_agent = NewDelegatedAgent {
-        tenant_id: sample.tenant_id,
+        org_id: sample.org_id,
         workspace_id: sample.workspace_id,
         name: sample.name,
         purpose: sample.purpose,
@@ -170,7 +170,7 @@ async fn insert_audit(
 
 fn build_tool(
     pool: &sqlx::AnyPool,
-    tenant_id: &str,
+    org_id: &str,
     agent_id: &str,
     scope: SelfReflectionScope,
     current_session_id: Option<String>,
@@ -178,7 +178,7 @@ fn build_tool(
 ) -> SelfReflectionTool<StoreBackedAuditReader> {
     SelfReflectionTool::new(
         StoreBackedAuditReader::new(Arc::new(pool.clone())),
-        tenant_id.to_string(),
+        org_id.to_string(),
         agent_id.to_string(),
         scope,
         current_session_id,
@@ -592,7 +592,7 @@ async fn tenant_isolation_prevents_cross_tenant_read() {
     assert_eq!(note, "tenant-a-1");
 
     // Even when we try to ask for tenant B's agent_id from tenant A's
-    // scope, the SQL must reject (the JOIN tenant_id won't match).
+    // scope, the SQL must reject (the JOIN org_id won't match).
     let tool_cross = build_tool(
         &h.pool,
         TENANT_A,

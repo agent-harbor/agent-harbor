@@ -280,10 +280,10 @@ impl Drop for TtlPauseGuard<'_> {
 ///     window elapsed without a response.
 ///   * `Err(other RouterError)` on transport / store / sink errors.
 ///
-/// `recipient` and `tenant_id` are passed by the caller to make the
+/// `recipient` and `org_id` are passed by the caller to make the
 /// bridge work with any [`NotificationRouter`] implementation; the
 /// in-tree [`crate::router::BasicNotificationRouter`] already carries
-/// its own `tenant_id` and ignores the argument here — we accept it
+/// its own `org_id` and ignores the argument here — we accept it
 /// at the signature level so a future router that doesn't pin
 /// tenancy at construction time can use the same surface.
 ///
@@ -292,7 +292,7 @@ impl Drop for TtlPauseGuard<'_> {
 /// automation session's idle reaper around the await.  See
 /// [`SessionTtlGuard`] for the contract.
 ///
-/// ### Note on the `tenant_id` argument
+/// ### Note on the `org_id` argument
 ///
 /// The argument is currently informational: the trait-based router
 /// holds the tenant context.  We keep the argument for parity with the
@@ -303,15 +303,15 @@ impl Drop for TtlPauseGuard<'_> {
 pub async fn request_human_attention(
     router: &impl NotificationRouter,
     recipient: NotificationRecipient,
-    tenant_id: String,
+    org_id: String,
     opts: RequestHumanAttentionOpts,
     session_ttl_guard: Option<&dyn SessionTtlGuard>,
 ) -> Result<Option<ResponsePayload>, RouterError> {
-    // `tenant_id` is currently informational; the trait-based router
+    // `org_id` is currently informational; the trait-based router
     // pins it at construction.  Touch the binding so clippy doesn't
     // flag the unused-parameter warning, and keep the doc comment
     // above honest.
-    let _ = tenant_id;
+    let _ = org_id;
 
     let body = build_new_notification(&recipient, &opts);
     let expect_response = opts.expect_response;
@@ -478,7 +478,7 @@ pub trait DesktopHandoffUrlResolver: Send + Sync {
 pub async fn desktop_request_human_attention(
     router: &impl NotificationRouter,
     recipient: NotificationRecipient,
-    tenant_id: String,
+    org_id: String,
     opts: DesktopAttentionOpts,
     handoff_resolver: Option<&dyn DesktopHandoffUrlResolver>,
     session_ttl_guard: Option<&dyn SessionTtlGuard>,
@@ -502,7 +502,7 @@ pub async fn desktop_request_human_attention(
         visual_handoff_url,
     };
 
-    request_human_attention(router, recipient, tenant_id, inner, session_ttl_guard).await
+    request_human_attention(router, recipient, org_id, inner, session_ttl_guard).await
 }
 
 // ---------------------------------------------------------------------------
@@ -692,14 +692,14 @@ pub fn build_ampa_new_notification(
 pub async fn ampa_request_human_attention<R: NotificationRouter>(
     router: &R,
     recipient: NotificationRecipient,
-    tenant_id: String,
+    org_id: String,
     opts: AmpaAttentionOpts,
 ) -> Result<Option<ResponsePayload>, RouterError> {
-    // `tenant_id` is currently informational; the trait-based router
+    // `org_id` is currently informational; the trait-based router
     // pins it at construction.  Touch the binding so clippy doesn't
     // flag the unused-parameter warning, keeping the surface
     // forward-compatible with multi-tenant routers.
-    let _ = tenant_id;
+    let _ = org_id;
 
     let body = build_ampa_new_notification(&recipient, &opts);
     let expect_response = opts.expect_response;
@@ -798,11 +798,11 @@ pub fn build_ampa_rate_limit_notification(
 pub async fn ampa_publish_rate_limit<R: NotificationRouter>(
     router: &R,
     recipient: NotificationRecipient,
-    tenant_id: String,
+    org_id: String,
     opts: AmpaRateLimitOpts,
 ) -> Result<(), RouterError> {
-    // `tenant_id` informational; see [`ampa_request_human_attention`].
-    let _ = tenant_id;
+    // `org_id` informational; see [`ampa_request_human_attention`].
+    let _ = org_id;
 
     let body = build_ampa_rate_limit_notification(&recipient, &opts);
     let _ = router.publish(body).await?;
@@ -857,7 +857,7 @@ mod tests {
             // `ResolvedNotification` in `publish_and_await`.
             Notification {
                 id: Uuid::now_v7(),
-                tenant_id: "tenant-A".to_string(),
+                org_id: "tenant-A".to_string(),
                 recipient: body.recipient.clone(),
                 kind: body.kind,
                 urgency: body.urgency,

@@ -122,7 +122,7 @@ async fn create_login_request_inner(
         // surface is never reachable by another. The surface descriptor itself is
         // attached viewer-centrically when the Inbox item is opened (the
         // `/login-requests/{id}/surface` endpoint), not at raise time.
-        owner: Some(tenant_ctx.tenant_id().as_str().to_string()),
+        owner: Some(tenant_ctx.org_id().as_str().to_string()),
         surface: None,
         profile_path: request.profile_path.clone(),
         expires_at: request.expires_at.clone(),

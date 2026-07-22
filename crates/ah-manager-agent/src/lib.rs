@@ -10,7 +10,7 @@
 //!
 //! Tools are stateless wrappers around the underlying Rust API
 //! (e.g. `ah-scheduled-tasks-tools::ScheduledTaskTools`).  Per-call
-//! context (tenant_id, current_user, etc.) flows in via the
+//! context (org_id, current_user, etc.) flows in via the
 //! [`ToolContext`] argument so the same [`ManagerAgentToolRegistry`]
 //! instance can be reused across tenants.
 //!
@@ -114,7 +114,7 @@ pub struct ToolContext<'a> {
     /// The tenant the call is scoped to.  Every tool that touches the
     /// database is expected to filter by this id; cross-tenant calls
     /// are a security bug.
-    pub tenant_id: &'a TenantId,
+    pub org_id: &'a TenantId,
     /// Optional acting user id.  Useful for audit-log records; tools
     /// that need the user to be present should return
     /// [`ToolError::PermissionDenied`] when this is `None`.
@@ -130,9 +130,9 @@ pub struct ToolContext<'a> {
 impl<'a> ToolContext<'a> {
     /// Constructor used by both production wiring + tests.  The
     /// shorter form avoids fiddly struct literals at call sites.
-    pub fn new(tenant_id: &'a TenantId, pool: &'a AnyPool) -> Self {
+    pub fn new(org_id: &'a TenantId, pool: &'a AnyPool) -> Self {
         Self {
-            tenant_id,
+            org_id,
             user_id: None,
             pool,
             notification_router: None,

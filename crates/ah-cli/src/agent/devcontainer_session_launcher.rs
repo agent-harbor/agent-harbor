@@ -128,7 +128,7 @@ impl DevcontainerSessionLauncher {
         let project_id = spec.project_id.clone().unwrap_or_else(|| "ah-local-default".to_string());
         BootstrapPayload::new(
             &spec.vm_name,
-            &spec.tenant_id,
+            &spec.org_id,
             &project_id,
             creator,
             enrollment,
@@ -591,7 +591,7 @@ mod tests {
             server_url: "https://127.0.0.1:4111".to_string(),
             fleet_url: Some("https://127.0.0.1:4433".to_string()),
             server_ca_pin_sha256: String::new(),
-            tenant_id: "ah-local".to_string(),
+            org_id: "ah-local".to_string(),
             project_id: Some("project-x".to_string()),
             runtime_env: std::collections::BTreeMap::new(),
         }
@@ -620,7 +620,7 @@ mod tests {
         let payload = DevcontainerSessionLauncher::build_bootstrap_payload(&spec);
         assert_eq!(payload.schema_version, SCHEMA_VERSION);
         assert_eq!(payload.vm_id, spec.vm_name);
-        assert_eq!(payload.tenant_id, spec.tenant_id);
+        assert_eq!(payload.org_id, spec.org_id);
         assert_eq!(payload.project_id, "project-x");
         assert_eq!(payload.enrollment.token.as_deref(), Some("test-jwt"));
         assert_eq!(

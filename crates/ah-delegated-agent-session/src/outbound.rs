@@ -364,7 +364,7 @@ pub enum InstallResolverError {
         /// Install id that failed to resolve.
         install_id: ChatOrgInstallId,
         /// Tenant id the lookup was scoped to.
-        tenant_id: String,
+        org_id: String,
     },
     /// The resolver hit a transient backend error (DB down, etc.).
     /// Carried verbatim so the dispatcher can surface it to the agent
@@ -380,10 +380,10 @@ impl std::fmt::Display for InstallResolverError {
         match self {
             InstallResolverError::Unknown {
                 install_id,
-                tenant_id,
+                org_id,
             } => write!(
                 f,
-                "unknown AMPA install {install_id:?} in tenant {tenant_id:?}"
+                "unknown AMPA install {install_id:?} in tenant {org_id:?}"
             ),
             InstallResolverError::Backend { message } => f.write_str(message),
         }
@@ -434,11 +434,11 @@ pub enum InstallEndpoint {
 /// endpoint directly.
 #[async_trait::async_trait]
 pub trait InstallResolver: Send + Sync {
-    /// Look up the [`InstallEndpoint`] for `(install_id, tenant_id)`.
+    /// Look up the [`InstallEndpoint`] for `(install_id, org_id)`.
     async fn resolve(
         &self,
         install_id: &ChatOrgInstallId,
-        tenant_id: &str,
+        org_id: &str,
     ) -> Result<InstallEndpoint, InstallResolverError>;
 }
 
@@ -479,24 +479,24 @@ pub trait UiAutomationSender: Send + Sync {
 /// outcome in the audit log via the existing F.8 path.
 pub struct ProductionOutboundTransport {
     resolver: Arc<dyn InstallResolver>,
-    tenant_id: String,
+    org_id: String,
 }
 
 impl ProductionOutboundTransport {
-    /// Build a transport over `resolver`, scoped to `tenant_id`. The
+    /// Build a transport over `resolver`, scoped to `org_id`. The
     /// tenant scoping is required so cross-tenant lookups surface as
     /// [`InstallResolverError::Unknown`] rather than leaking install
     /// metadata across tenant boundaries.
-    pub fn new(resolver: Arc<dyn InstallResolver>, tenant_id: impl Into<String>) -> Self {
+    pub fn new(resolver: Arc<dyn InstallResolver>, org_id: impl Into<String>) -> Self {
         Self {
             resolver,
-            tenant_id: tenant_id.into(),
+            org_id: org_id.into(),
         }
     }
 
     /// Borrow the tenant id this transport is scoped to.
-    pub fn tenant_id(&self) -> &str {
-        &self.tenant_id
+    pub fn org_id(&self) -> &str {
+        &self.org_id
     }
 }
 
@@ -507,7 +507,7 @@ impl OutboundTransport for ProductionOutboundTransport {
         install_id: &ChatOrgInstallId,
         outbound: &PendingOutbound,
     ) -> Result<OutboundReceipt, TransportError> {
-        let endpoint = self.resolver.resolve(install_id, &self.tenant_id).await.map_err(|e| {
+        let endpoint = self.resolver.resolve(install_id, &self.org_id).await.map_err(|e| {
             TransportError {
                 message: format!("install resolver: {e}"),
             }
@@ -547,7 +547,7 @@ impl TestInstallResolver {
     }
 
     /// Snapshot of every recorded `resolve` call as `(install_id,
-    /// tenant_id)` pairs.
+    /// org_id)` pairs.
     pub fn calls(&self) -> Vec<(ChatOrgInstallId, String)> {
         self.calls.lock().expect("test install resolver mutex").clone()
     }
@@ -558,12 +558,12 @@ impl InstallResolver for TestInstallResolver {
     async fn resolve(
         &self,
         install_id: &ChatOrgInstallId,
-        tenant_id: &str,
+        org_id: &str,
     ) -> Result<InstallEndpoint, InstallResolverError> {
         self.calls
             .lock()
             .expect("test install resolver mutex")
-            .push((install_id.clone(), tenant_id.to_string()));
+            .push((install_id.clone(), org_id.to_string()));
         self.result.lock().expect("test install resolver mutex").clone()
     }
 }
@@ -1579,7 +1579,7 @@ pub trait QuotaGateLike: Send + Sync {
     async fn check_inbound(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         now: DateTime<Utc>,
     ) -> Result<QuotaDecision, QuotaError>;
 
@@ -1587,7 +1587,7 @@ pub trait QuotaGateLike: Send + Sync {
     async fn check_outbound(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         target_key: &str,
         now: DateTime<Utc>,
     ) -> Result<QuotaDecision, QuotaError>;
@@ -1596,7 +1596,7 @@ pub trait QuotaGateLike: Send + Sync {
     async fn record_outbound_dispatched(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         target_key: &str,
         now: DateTime<Utc>,
     ) -> Result<(), QuotaError>;
@@ -1605,7 +1605,7 @@ pub trait QuotaGateLike: Send + Sync {
     async fn record_inbound_accepted(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         now: DateTime<Utc>,
     ) -> Result<(), QuotaError>;
 }
@@ -1615,39 +1615,39 @@ impl<S: QuotaStore + 'static> QuotaGateLike for QuotaGate<S> {
     async fn check_inbound(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         now: DateTime<Utc>,
     ) -> Result<QuotaDecision, QuotaError> {
-        QuotaGate::check_inbound(self, agent, tenant_id, now).await
+        QuotaGate::check_inbound(self, agent, org_id, now).await
     }
 
     async fn check_outbound(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         target_key: &str,
         now: DateTime<Utc>,
     ) -> Result<QuotaDecision, QuotaError> {
-        QuotaGate::check_outbound(self, agent, tenant_id, target_key, now).await
+        QuotaGate::check_outbound(self, agent, org_id, target_key, now).await
     }
 
     async fn record_outbound_dispatched(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         target_key: &str,
         now: DateTime<Utc>,
     ) -> Result<(), QuotaError> {
-        QuotaGate::record_outbound_dispatched(self, agent, tenant_id, target_key, now).await
+        QuotaGate::record_outbound_dispatched(self, agent, org_id, target_key, now).await
     }
 
     async fn record_inbound_accepted(
         &self,
         agent: &DelegatedAgent,
-        tenant_id: &str,
+        org_id: &str,
         now: DateTime<Utc>,
     ) -> Result<(), QuotaError> {
-        QuotaGate::record_inbound_accepted(self, agent, tenant_id, now).await
+        QuotaGate::record_inbound_accepted(self, agent, org_id, now).await
     }
 }
 
@@ -1762,7 +1762,7 @@ impl OutboundDispatcher {
             match gate
                 .check_outbound(
                     self.delegated_agent.as_ref(),
-                    &self.delegated_agent.tenant_id,
+                    &self.delegated_agent.org_id,
                     &target_key,
                     Utc::now(),
                 )
@@ -1956,7 +1956,7 @@ impl OutboundDispatcher {
         if let Err(err) = gate
             .record_outbound_dispatched(
                 self.delegated_agent.as_ref(),
-                &self.delegated_agent.tenant_id,
+                &self.delegated_agent.org_id,
                 &target_key,
                 Utc::now(),
             )
@@ -2770,7 +2770,7 @@ mod tests {
         let resolver = Arc::new(TestInstallResolver::with_error(
             InstallResolverError::Unknown {
                 install_id: "install-ghost".into(),
-                tenant_id: "tenant-A".into(),
+                org_id: "tenant-A".into(),
             },
         ));
         let transport = ProductionOutboundTransport::new(resolver, "tenant-A");

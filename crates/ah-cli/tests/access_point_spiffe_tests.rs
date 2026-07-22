@@ -1227,7 +1227,7 @@ async fn e2e_mutual_spiffe_auth() -> Result<()> {
     let _trust_domain = "example.org";
     let access_point_spiffe_id = "spiffe://example.org/ah/access-point";
     let executor_spiffe_id = "spiffe://example.org/ah/agent/executor-1";
-    let tenant_id = "tenant-test-123";
+    let org_id = "tenant-test-123";
 
     log_line(
         &log,
@@ -1476,7 +1476,7 @@ async fn e2e_mutual_spiffe_auth() -> Result<()> {
 
     let hello = ControlMessage::Hello(Hello::new(
         executor_spiffe_id.to_string(),
-        AuthzContext::new(tenant_id),
+        AuthzContext::new(org_id),
     ));
     send_control_message(&mut executor_send, &hello)
         .await
@@ -1506,7 +1506,7 @@ async fn e2e_mutual_spiffe_auth() -> Result<()> {
         "Hello should contain executor SPIFFE ID"
     );
     assert_eq!(
-        hello_data.authz_context.tenant_id, tenant_id,
+        hello_data.authz_context.org_id, org_id,
         "Hello should contain correct tenant ID"
     );
     log_line(
@@ -1519,7 +1519,7 @@ async fn e2e_mutual_spiffe_auth() -> Result<()> {
 
     // Access point sends HelloAck
     let hello_ack = ControlMessage::HelloAck(HelloAck {
-        tenant_id: tenant_id.to_string(),
+        org_id: org_id.to_string(),
         authorized: true,
         message: Some("SPIFFE mutual authentication successful".to_string()),
         authorized_at: Utc::now(),
@@ -1540,7 +1540,7 @@ async fn e2e_mutual_spiffe_auth() -> Result<()> {
     };
     assert!(ack_data.authorized, "executor should be authorized");
     assert_eq!(
-        ack_data.tenant_id, tenant_id,
+        ack_data.org_id, org_id,
         "HelloAck should confirm tenant ID"
     );
     log_line(
@@ -1712,11 +1712,11 @@ async fn access_point_handshake_accepts_bootstrap_jwt() -> Result<()> {
     // Step 2: mint a bootstrap JWT against the same token issuer.
     // -----------------------------------------------------------------
     let vm_id = "vm-handshake-1";
-    let tenant_id = "tenant-handshake";
+    let org_id = "tenant-handshake";
     let minted = token_issuer
         .mint(BootstrapTokenScope {
             vm_id: vm_id.to_string(),
-            tenant_id: tenant_id.to_string(),
+            org_id: org_id.to_string(),
             project_id: None,
             feature_set_hint: vec![],
             expires_at: None,

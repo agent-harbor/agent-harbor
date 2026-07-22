@@ -208,12 +208,12 @@ impl Sink for EmailSink {
         //    message, just without threading headers — but we surface
         //    them in tracing so misconfiguration is visible.
         let (in_reply_to, references) = match notif.correlation_id.as_deref() {
-            Some(corr) => match self.dispatch.lookup_thread_root(&notif.tenant_id, corr).await {
+            Some(corr) => match self.dispatch.lookup_thread_root(&notif.org_id, corr).await {
                 Ok(Some(prior)) => (Some(prior.clone()), vec![prior]),
                 Ok(None) => (None, Vec::new()),
                 Err(err) => {
                     tracing::warn!(
-                        tenant_id = %notif.tenant_id,
+                        org_id = %notif.org_id,
                         correlation_id = corr,
                         error = %err,
                         "email sink: lookup_thread_root failed; sending as thread-root",
@@ -241,7 +241,7 @@ impl Sink for EmailSink {
             references,
             notification_id: notif.id.to_string(),
             delivery_id: delivery.id.to_string(),
-            tenant_id: notif.tenant_id.clone(),
+            org_id: notif.org_id.clone(),
             correlation_id: notif.correlation_id.clone(),
         };
 
@@ -499,7 +499,7 @@ mod tests {
     ) -> Notification {
         Notification {
             id: Uuid::now_v7(),
-            tenant_id: "tenant-1".to_string(),
+            org_id: "tenant-1".to_string(),
             recipient: NotificationRecipient::User("alice@example.com".to_string()),
             kind,
             urgency: Urgency::Medium,
@@ -634,7 +634,7 @@ mod tests {
         let mut notif =
             sample_notification(NotificationKind::General, serde_json::Value::Null, None);
         notif.recipient = NotificationRecipient::Role {
-            tenant_id: "tenant-1".to_string(),
+            org_id: "tenant-1".to_string(),
             role: "ops".to_string(),
         };
         let delivery = sample_delivery(&notif);

@@ -65,7 +65,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Deserialize)]
 pub struct InstallRequest {
     /// UUID of the tenant the install is being created under.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Homeserver base URL (`https://matrix.org`,
     /// `https://chat.example.com`, `http://127.0.0.1:<port>` in tests).
     /// Stored on the install row as `platform_base_url` and consumed by
@@ -96,8 +96,8 @@ pub async fn install(
     Json(req): Json<InstallRequest>,
 ) -> Result<Json<InstallResponse>, ServerError> {
     // 1. Validate request shape.
-    if req.tenant_id.trim().is_empty() {
-        return Err(ServerError::BadRequest("tenant_id is required".to_string()));
+    if req.org_id.trim().is_empty() {
+        return Err(ServerError::BadRequest("org_id is required".to_string()));
     }
     if req.homeserver_url.trim().is_empty() {
         return Err(ServerError::BadRequest(
@@ -130,7 +130,7 @@ pub async fn install(
         id: "install-probe".to_string(),
         channel_type: MATRIX_CHANNEL_TYPE.to_string(),
         bot_handle: req.bot_localpart.clone(),
-        tenant_id: req.tenant_id.clone(),
+        org_id: req.org_id.clone(),
         extra: probe_extra,
     };
 
@@ -159,8 +159,8 @@ pub async fn install(
     }
 
     // 3. Envelope-encrypt the access token under the tenant's DEK.
-    let tenant_id_obj = TenantId::new(&req.tenant_id)
-        .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id: {e}")))?;
+    let tenant_id_obj = TenantId::new(&req.org_id)
+        .map_err(|e| ServerError::BadRequest(format!("invalid org_id: {e}")))?;
     let tenant_ctx = TenantContext::new(tenant_id_obj);
 
     let access_token_wrapped = state
@@ -214,8 +214,8 @@ pub async fn install(
             platform_org_id: bot_mxid.clone(),
             platform_base_url: Some(homeserver_url.clone()),
             access_token_enc: access_token.as_bytes().to_vec(),
-            tenant_id: req.tenant_id.clone(),
-            installed_by_ah_user_id: req.tenant_id.clone(),
+            org_id: req.org_id.clone(),
+            installed_by_ah_user_id: req.org_id.clone(),
             install_metadata: Some(metadata),
             enterprise_id: None,
         })
@@ -275,7 +275,7 @@ pub async fn revoke(
             id: install.id.to_string(),
             channel_type: install.channel_type.clone(),
             bot_handle: install.platform_org_id.clone(),
-            tenant_id: install.tenant_id.clone(),
+            org_id: install.org_id.clone(),
             extra,
         };
         // Direct HTTP /logout — the trait doesn't carry a /logout
@@ -344,7 +344,7 @@ fn matrix_validation_error(err: MatrixError) -> ServerError {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppserviceInstallRequest {
     /// UUID of the tenant the install is being created under.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Homeserver base URL.  Same shape as the client-mode install.
     pub homeserver_url: String,
     /// Appservice identifier.  Matches the registration file's `id`.
@@ -386,8 +386,8 @@ pub async fn install_appservice(
     State(state): State<AppState>,
     Json(req): Json<AppserviceInstallRequest>,
 ) -> Result<Json<AppserviceInstallResponse>, ServerError> {
-    if req.tenant_id.trim().is_empty() {
-        return Err(ServerError::BadRequest("tenant_id is required".to_string()));
+    if req.org_id.trim().is_empty() {
+        return Err(ServerError::BadRequest("org_id is required".to_string()));
     }
     if req.homeserver_url.trim().is_empty() {
         return Err(ServerError::BadRequest(
@@ -418,8 +418,8 @@ pub async fn install_appservice(
     let homeserver_url = req.homeserver_url.trim_end_matches('/').to_string();
 
     // Envelope-encrypt the appservice token under the tenant's DEK.
-    let tenant_id_obj = TenantId::new(&req.tenant_id)
-        .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id: {e}")))?;
+    let tenant_id_obj = TenantId::new(&req.org_id)
+        .map_err(|e| ServerError::BadRequest(format!("invalid org_id: {e}")))?;
     let tenant_ctx = TenantContext::new(tenant_id_obj);
 
     let token_wrapped = state
@@ -471,8 +471,8 @@ pub async fn install_appservice(
             platform_org_id: req.appservice_id.clone(),
             platform_base_url: Some(homeserver_url.clone()),
             access_token_enc: req.appservice_token.as_bytes().to_vec(),
-            tenant_id: req.tenant_id.clone(),
-            installed_by_ah_user_id: req.tenant_id.clone(),
+            org_id: req.org_id.clone(),
+            installed_by_ah_user_id: req.org_id.clone(),
             install_metadata: Some(metadata),
             enterprise_id: None,
         })

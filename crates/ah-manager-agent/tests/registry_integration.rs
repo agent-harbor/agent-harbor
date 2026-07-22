@@ -206,7 +206,7 @@ impl Tool for ContextProbeTool {
     ) -> Result<serde_json::Value, ToolError> {
         Ok(json!({
             "user": ctx.user_id.unwrap_or(""),
-            "tenant": ctx.tenant_id.clone(),
+            "tenant": ctx.org_id.clone(),
             "has_router": ctx.notification_router.is_some(),
         }))
     }

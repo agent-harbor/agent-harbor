@@ -151,7 +151,7 @@ mod tests {
     fn dummy_notification(id: NotificationId) -> Notification {
         Notification {
             id,
-            tenant_id: "t".to_string(),
+            org_id: "t".to_string(),
             recipient: NotificationRecipient::User("u".to_string()),
             kind: NotificationKind::General,
             urgency: Urgency::Low,

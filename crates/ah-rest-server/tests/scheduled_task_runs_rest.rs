@@ -76,7 +76,7 @@ fn make_task(tenant: &str, name: &str) -> ScheduledTask {
     let now = Utc::now();
     ScheduledTask {
         id: uuid::Uuid::now_v7().to_string(),
-        tenant_id: tenant.to_string(),
+        org_id: tenant.to_string(),
         name: name.to_string(),
         description: None,
         status: ScheduledTaskStatus::Enabled,
@@ -111,7 +111,7 @@ fn make_run(task: &ScheduledTask, offset_secs: i64, state: RunState) -> Schedule
     ScheduledTaskRun {
         id: uuid::Uuid::now_v7().to_string(),
         scheduled_task_id: task.id.clone(),
-        tenant_id: task.tenant_id.clone(),
+        org_id: task.org_id.clone(),
         fire_at: when,
         started_at: Some(when),
         ended_at: if state.is_terminal() {

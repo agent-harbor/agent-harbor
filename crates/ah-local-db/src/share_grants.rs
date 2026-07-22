@@ -13,7 +13,7 @@
 //!
 //! # Tenancy
 //!
-//! Mint / list / revoke are tenant-scoped: they carry an explicit `tenant_id`
+//! Mint / list / revoke are tenant-scoped: they carry an explicit `org_id`
 //! and never cross it. **Token resolution deliberately does not** — a capability
 //! token is precisely the mechanism by which someone outside the owning tenant
 //! may reach one session at the granted scope, so [`ShareGrantStore::get_by_token`]
@@ -34,7 +34,7 @@ pub struct ShareGrantRecord {
     /// The session this grant authorizes reaching.
     pub session_id: String,
     /// The owning tenant.
-    pub tenant_id: String,
+    pub org_id: String,
     /// The owner who minted the share (`ah_user_id`), when known.
     pub created_by: Option<String>,
     /// Capability mode tag: `view` | `suggest` | `drive`.
@@ -63,7 +63,7 @@ pub struct NewShareGrant {
     /// Target session.
     pub session_id: String,
     /// Owning tenant.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Minting owner (`ah_user_id`), when known.
     pub created_by: Option<String>,
     /// Capability mode tag.
@@ -98,7 +98,7 @@ impl<'a> ShareGrantStore<'a> {
         Ok(ShareGrantRecord {
             id: row.try_get("id")?,
             session_id: row.try_get("session_id")?,
-            tenant_id: row.try_get("tenant_id")?,
+            org_id: row.try_get("org_id")?,
             created_by: row.try_get("created_by")?,
             mode: row.try_get("mode")?,
             scope: row.try_get("scope")?,
@@ -111,7 +111,7 @@ impl<'a> ShareGrantStore<'a> {
         })
     }
 
-    const SELECT_COLS: &'static str = "id, session_id, tenant_id, created_by, mode, scope, token, \
+    const SELECT_COLS: &'static str = "id, session_id, org_id, created_by, mode, scope, token, \
          expires_at, revoked_at, max_drivers, approval_policy, created_at";
 
     /// Mint (persist) a new grant.
@@ -119,7 +119,7 @@ impl<'a> ShareGrantStore<'a> {
         let sql = portable(
             self.pool,
             "INSERT INTO share_grants \
-                (id, session_id, tenant_id, created_by, mode, scope, token, \
+                (id, session_id, org_id, created_by, mode, scope, token, \
                  expires_at, revoked_at, max_drivers, approval_policy, created_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
         )
@@ -127,7 +127,7 @@ impl<'a> ShareGrantStore<'a> {
         sqlx::query(&sql)
             .bind(&grant.id)
             .bind(&grant.session_id)
-            .bind(&grant.tenant_id)
+            .bind(&grant.org_id)
             .bind(&grant.created_by)
             .bind(&grant.mode)
             .bind(&grant.scope)
@@ -160,17 +160,17 @@ impl<'a> ShareGrantStore<'a> {
     pub async fn get_for_tenant(
         &self,
         id: &str,
-        tenant_id: &str,
+        org_id: &str,
     ) -> Result<Option<ShareGrantRecord>> {
         let sql = portable(
             self.pool,
             &format!(
-                "SELECT {} FROM share_grants WHERE id = ? AND tenant_id = ? LIMIT 1",
+                "SELECT {} FROM share_grants WHERE id = ? AND org_id = ? LIMIT 1",
                 Self::SELECT_COLS
             ),
         )
         .await?;
-        let row = sqlx::query(&sql).bind(id).bind(tenant_id).fetch_optional(self.pool).await?;
+        let row = sqlx::query(&sql).bind(id).bind(org_id).fetch_optional(self.pool).await?;
         row.map(|r| Self::row_to_record(&r)).transpose()
     }
 
@@ -178,36 +178,36 @@ impl<'a> ShareGrantStore<'a> {
     pub async fn list_for_session(
         &self,
         session_id: &str,
-        tenant_id: &str,
+        org_id: &str,
     ) -> Result<Vec<ShareGrantRecord>> {
         let sql = portable(
             self.pool,
             &format!(
                 "SELECT {} FROM share_grants \
-                 WHERE session_id = ? AND tenant_id = ? \
+                 WHERE session_id = ? AND org_id = ? \
                  ORDER BY created_at DESC, id DESC",
                 Self::SELECT_COLS
             ),
         )
         .await?;
-        let rows = sqlx::query(&sql).bind(session_id).bind(tenant_id).fetch_all(self.pool).await?;
+        let rows = sqlx::query(&sql).bind(session_id).bind(org_id).fetch_all(self.pool).await?;
         rows.iter().map(Self::row_to_record).collect()
     }
 
     /// Revoke a grant (set `revoked_at`), scoped to a tenant. Returns `true`
     /// when a matching, not-already-revoked grant was revoked. Idempotent: a
     /// second revoke returns `false`.
-    pub async fn revoke(&self, id: &str, tenant_id: &str, revoked_at: i64) -> Result<bool> {
+    pub async fn revoke(&self, id: &str, org_id: &str, revoked_at: i64) -> Result<bool> {
         let sql = portable(
             self.pool,
             "UPDATE share_grants SET revoked_at = ? \
-             WHERE id = ? AND tenant_id = ? AND revoked_at IS NULL",
+             WHERE id = ? AND org_id = ? AND revoked_at IS NULL",
         )
         .await?;
         let result = sqlx::query(&sql)
             .bind(revoked_at)
             .bind(id)
-            .bind(tenant_id)
+            .bind(org_id)
             .execute(self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
@@ -224,7 +224,7 @@ mod tests {
         NewShareGrant {
             id: id.to_string(),
             session_id: session.to_string(),
-            tenant_id: tenant.to_string(),
+            org_id: tenant.to_string(),
             created_by: Some("owner-1".to_string()),
             mode: "view".to_string(),
             scope: "anyone_with_link".to_string(),
@@ -290,6 +290,6 @@ mod tests {
 
         let listed = store.list_for_session("S1", "t1").await.unwrap();
         assert_eq!(listed.len(), 2);
-        assert!(listed.iter().all(|g| g.session_id == "S1" && g.tenant_id == "t1"));
+        assert!(listed.iter().all(|g| g.session_id == "S1" && g.org_id == "t1"));
     }
 }

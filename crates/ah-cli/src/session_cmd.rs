@@ -152,7 +152,7 @@ pub struct SessionListArgs {
     #[arg(long = "project-id")]
     pub project_id: Option<String>,
     #[arg(long = "tenant-id")]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     #[arg(long = "task")]
     pub task_id: Option<String>,
     #[arg(long, default_value_t = DEFAULT_SESSION_LIST_PAGE)]
@@ -2495,7 +2495,7 @@ fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
         status: args.status.clone(),
         agent: args.agent.clone(),
         project_id: args.project_id.clone(),
-        tenant_id: args.tenant_id.clone(),
+        org_id: args.org_id.clone(),
         task_id: args.task_id.clone(),
         page,
         per_page,
@@ -2525,7 +2525,7 @@ fn format_session_detail(session: &Session) -> String {
     let mut out = String::new();
     out.push_str(&format!("ID:        {}\n", session.id));
     out.push_str(&format!("Status:    {}\n", session.status));
-    if let Some(tenant) = &session.tenant_id {
+    if let Some(tenant) = &session.org_id {
         out.push_str(&format!("Tenant:    {}\n", tenant));
     }
     if let Some(project) = &session.project_id {
@@ -2694,7 +2694,7 @@ mod tests {
             status: Some("running".to_string()),
             agent: Some("codex".to_string()),
             project_id: Some("project-1".to_string()),
-            tenant_id: Some("tenant-1".to_string()),
+            org_id: Some("tenant-1".to_string()),
             task_id: Some("task-1".to_string()),
             page: DEFAULT_SESSION_LIST_PAGE,
             per_page: DEFAULT_SESSION_LIST_PER_PAGE,
@@ -2710,7 +2710,7 @@ mod tests {
         assert_eq!(filters.status.as_deref(), Some("running"));
         assert_eq!(filters.agent.as_deref(), Some("codex"));
         assert_eq!(filters.project_id.as_deref(), Some("project-1"));
-        assert_eq!(filters.tenant_id.as_deref(), Some("tenant-1"));
+        assert_eq!(filters.org_id.as_deref(), Some("tenant-1"));
         assert_eq!(filters.task_id.as_deref(), Some("task-1"));
         assert_eq!(filters.page, Some(1));
         assert_eq!(filters.per_page, Some(50));
@@ -2734,7 +2734,7 @@ mod tests {
     fn sample_session() -> Session {
         Session {
             id: "demo-repo/feature".to_string(),
-            tenant_id: Some("tenant-alpha".to_string()),
+            org_id: Some("tenant-alpha".to_string()),
             project_id: Some("proj-1".to_string()),
             task: TaskInfo {
                 prompt: "refactor the parser".to_string(),

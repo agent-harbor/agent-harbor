@@ -641,7 +641,7 @@ pub async fn start_always_on(
     let snapshot = state
         .voice_always_on
         .insert(
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             VoiceAlwaysOnOptions {
                 threshold,
                 silence_ms,
@@ -712,7 +712,7 @@ pub async fn push_always_on_chunk(
             last,
         }
     };
-    process_always_on_chunk(&state, tenant_ctx.tenant_id().as_str(), &stream_id, chunk)
+    process_always_on_chunk(&state, tenant_ctx.org_id().as_str(), &stream_id, chunk)
         .await
         .map(Json)
 }
@@ -724,7 +724,7 @@ pub async fn finalize_always_on(
 ) -> ServerResult<Json<AlwaysOnFinalizeResponse>> {
     let session = state
         .voice_always_on
-        .remove_for_tenant(tenant_ctx.tenant_id().as_str(), &stream_id)
+        .remove_for_tenant(tenant_ctx.org_id().as_str(), &stream_id)
         .await
         .ok_or_else(|| ServerError::NotFound(format!("voice stream {stream_id} was not found")))?;
     Ok(Json(AlwaysOnFinalizeResponse {
@@ -803,7 +803,7 @@ pub async fn start_voice_call(
     state
         .voice_calls
         .insert(
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             call_id.clone(),
             session,
             VoiceCallContextMetadata { prompt_context },
@@ -831,7 +831,7 @@ pub async fn reconnect_voice_call(
 ) -> ServerResult<Json<VoiceCallReconnectResponse>> {
     let (snapshot, events) = state
         .voice_calls
-        .reconnect(tenant_ctx.tenant_id().as_str(), &call_id)
+        .reconnect(tenant_ctx.org_id().as_str(), &call_id)
         .await
         .ok_or_else(|| ServerError::NotFound(format!("voice call {call_id} was not found")))?
         .map_err(voice_pipeline_error)?;
@@ -856,13 +856,13 @@ pub async fn push_voice_call_chunk(
     let last = chunk.end_of_input;
     let result = state
         .voice_calls
-        .push_chunk(tenant_ctx.tenant_id().as_str(), &call_id, chunk)
+        .push_chunk(tenant_ctx.org_id().as_str(), &call_id, chunk)
         .await
         .ok_or_else(|| ServerError::NotFound(format!("voice call {call_id} was not found")))?
         .map_err(voice_pipeline_error)?;
     let (events, call_state) = result;
     if call_state.closed {
-        let _ = state.voice_calls.remove(tenant_ctx.tenant_id().as_str(), &call_id).await;
+        let _ = state.voice_calls.remove(tenant_ctx.org_id().as_str(), &call_id).await;
     }
     Ok(Json(VoiceCallChunkResponse {
         call_id,
@@ -884,7 +884,7 @@ pub async fn finalize_voice_call(
     let (events, final_state) = state
         .voice_calls
         .finish(
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             &call_id,
             VoiceCallEndReason::ClientClosed,
         )
@@ -911,7 +911,7 @@ pub async fn get_voice_call_context(
 ) -> ServerResult<Json<ManagerContextSnapshotResponse>> {
     let metadata = state
         .voice_calls
-        .metadata(tenant_ctx.tenant_id().as_str(), &call_id)
+        .metadata(tenant_ctx.org_id().as_str(), &call_id)
         .await
         .ok_or_else(|| ServerError::NotFound(format!("voice call {call_id} was not found")))?;
     build_context_snapshot(&state, &tenant_ctx, metadata.prompt_context, Some(call_id))
@@ -1033,11 +1033,11 @@ async fn build_context_snapshot(
                         status: None,
                         agent: None,
                         project_id: None,
-                        tenant_id: None,
+                        org_id: None,
                         task_id: Some(task_id.to_string()),
                         ..FilterQuery::default()
                     },
-                    tenant_ctx.tenant_id().as_ref(),
+                    tenant_ctx.org_id().as_ref(),
                     false,
                 )
                 .await
@@ -2632,7 +2632,7 @@ struct AlwaysOnChunk {
 
 async fn process_always_on_chunk(
     state: &AppState,
-    tenant_id: &str,
+    org_id: &str,
     stream_id: &str,
     chunk: AlwaysOnChunk,
 ) -> ServerResult<AlwaysOnChunkResponse> {
@@ -2642,7 +2642,7 @@ async fn process_always_on_chunk(
     let audio_bytes = chunk.audio.len();
     let result = state
         .voice_always_on
-        .with_session_for_tenant(tenant_id, stream_id, |session| {
+        .with_session_for_tenant(org_id, stream_id, |session| {
             apply_vad_chunk(session, &samples, sample_rate, chunk.sequence, chunk.last)
         })
         .await
@@ -2845,7 +2845,7 @@ mod tests {
     fn always_on_vad_closes_after_silence() {
         let mut session = VoiceAlwaysOnSession {
             stream_id: "stream".to_string(),
-            tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+            org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
             options: VoiceAlwaysOnOptions {
                 threshold: 0.02,
                 silence_ms: 1,

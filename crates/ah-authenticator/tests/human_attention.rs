@@ -42,7 +42,7 @@ impl FakeBridge {
     fn into_notification(body: &NewNotification) -> Notification {
         Notification {
             id: Uuid::now_v7(),
-            tenant_id: "tenant-A".to_string(),
+            org_id: "tenant-A".to_string(),
             recipient: body.recipient.clone(),
             kind: body.kind,
             urgency: body.urgency,

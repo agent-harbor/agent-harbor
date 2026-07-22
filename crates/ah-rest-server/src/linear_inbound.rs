@@ -275,7 +275,7 @@ pub(crate) fn install_to_org_with_metadata(
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
-        tenant_id: install.tenant_id.clone(),
+        org_id: install.org_id.clone(),
         extra,
     }
 }

@@ -555,7 +555,7 @@ mod tests {
             let grant = ShareGrant {
                 id: id.clone(),
                 session_id: session_id.to_string(),
-                tenant_id: "t".to_string(),
+                org_id: "t".to_string(),
                 created_by: None,
                 mode: req.mode,
                 scope: req.scope,
@@ -697,7 +697,7 @@ mod tests {
             grant: ShareGrant {
                 id: "grant-x".to_string(),
                 session_id: "S1".to_string(),
-                tenant_id: "t".to_string(),
+                org_id: "t".to_string(),
                 created_by: None,
                 mode: ShareMode::View,
                 scope: ShareScope::OrgMembers,

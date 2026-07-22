@@ -220,15 +220,15 @@ impl MockControlState {
 /// Tenant key for isolation
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TenantKey {
-    pub tenant_id: String,
+    pub org_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
 }
 
 impl TenantKey {
-    pub fn new(tenant_id: String, project_id: Option<String>) -> Self {
+    pub fn new(org_id: String, project_id: Option<String>) -> Self {
         Self {
-            tenant_id,
+            org_id,
             project_id,
         }
     }
@@ -398,7 +398,7 @@ pub struct CapturedRequest {
 
 #[derive(Deserialize)]
 pub struct ExpectRequestBody {
-    pub tenant_id: String,
+    pub org_id: String,
     pub project_id: Option<String>,
     pub method: Option<String>,
     pub url_pattern: String,
@@ -421,7 +421,7 @@ pub struct ExpectResponse {
 
 #[derive(Deserialize)]
 pub struct StateRequestBody {
-    pub tenant_id: String,
+    pub org_id: String,
     pub project_id: Option<String>,
     #[serde(default)]
     pub sessions: Vec<Session>,
@@ -444,7 +444,7 @@ pub struct StateResponse {
 /// the WebUI receives a server-produced source map (not a hand-authored one).
 #[derive(Deserialize)]
 pub struct EmitLinkSpansBody {
-    pub tenant_id: String,
+    pub org_id: String,
     pub project_id: Option<String>,
     pub session_id: String,
     /// A real directory containing the cited files (the workspace the resolver
@@ -472,7 +472,7 @@ pub struct EmitLinkSpansResponse {
 
 #[derive(Deserialize)]
 pub struct ResetQuery {
-    pub tenant_id: String,
+    pub org_id: String,
     pub project_id: Option<String>,
 }
 
@@ -485,7 +485,7 @@ pub struct ResetResponse {
 
 #[derive(Deserialize)]
 pub struct RequestsQuery {
-    pub tenant_id: String,
+    pub org_id: String,
     pub project_id: Option<String>,
     #[serde(default)]
     pub url_pattern: Option<String>,
@@ -668,20 +668,20 @@ fn uri_path_and_query(uri: &Uri) -> String {
 }
 
 fn tenant_key_candidates_from_uri(uri: &Uri) -> Vec<TenantKey> {
-    let mut tenant_id = None;
+    let mut org_id = None;
     let mut project_id = None;
     if let Some(query) = uri.query() {
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
             match key.as_ref() {
-                "tenant_id" if !value.is_empty() => tenant_id = Some(value.into_owned()),
+                "org_id" if !value.is_empty() => org_id = Some(value.into_owned()),
                 "project_id" if !value.is_empty() => project_id = Some(value.into_owned()),
                 _ => {}
             }
         }
     }
 
-    if let Some(tenant_id) = tenant_id {
-        return vec![TenantKey::new(tenant_id, project_id)];
+    if let Some(org_id) = org_id {
+        return vec![TenantKey::new(org_id, project_id)];
     }
 
     vec![
@@ -698,7 +698,7 @@ async fn expect_request(
     State(state): State<MockControlState>,
     Json(body): Json<ExpectRequestBody>,
 ) -> Result<Json<ExpectResponse>, (StatusCode, String)> {
-    let key = TenantKey::new(body.tenant_id, body.project_id);
+    let key = TenantKey::new(body.org_id, body.project_id);
     let expectation_id = Uuid::new_v4().to_string();
 
     // DashMap provides per-entry locking, no global lock needed
@@ -718,7 +718,7 @@ async fn expect_request(
         times_matched: 0,
     });
 
-    info!(tenant_id = %key.tenant_id, expectation_id = %expectation_id, "Created mock expectation");
+    info!(org_id = %key.org_id, expectation_id = %expectation_id, "Created mock expectation");
 
     Ok(Json(ExpectResponse {
         expectation_id,
@@ -732,7 +732,7 @@ async fn set_state(
     State(state): State<MockControlState>,
     Json(body): Json<StateRequestBody>,
 ) -> Result<Json<StateResponse>, (StatusCode, String)> {
-    let key = TenantKey::new(body.tenant_id, body.project_id);
+    let key = TenantKey::new(body.org_id, body.project_id);
     let sessions_count = body.sessions.len();
     let drafts_count = body.drafts.len();
 
@@ -751,7 +751,7 @@ async fn set_state(
         state.register_session(session_id, key.clone());
     }
 
-    info!(tenant_id = %key.tenant_id, sessions = sessions_count, drafts = drafts_count, "Initialized mock state");
+    info!(org_id = %key.org_id, sessions = sessions_count, drafts = drafts_count, "Initialized mock state");
 
     Ok(Json(StateResponse {
         sessions_created: sessions_count,
@@ -769,7 +769,7 @@ async fn emit_link_spans(
     State(state): State<MockControlState>,
     Json(body): Json<EmitLinkSpansBody>,
 ) -> Result<Json<EmitLinkSpansResponse>, (StatusCode, String)> {
-    let key = TenantKey::new(body.tenant_id, body.project_id);
+    let key = TenantKey::new(body.org_id, body.project_id);
 
     let index = ah_recorder::link_resolver::WorkspaceIndex::build(std::path::Path::new(
         &body.workspace_dir,
@@ -797,7 +797,7 @@ async fn emit_link_spans(
         let Some(mut tenant) = state.get_tenant_mut(&key) else {
             return Err((
                 StatusCode::NOT_FOUND,
-                format!("tenant not found: {}", key.tenant_id),
+                format!("tenant not found: {}", key.org_id),
             ));
         };
         // Ensure a live broadcaster exists so an active SSE subscriber receives
@@ -810,7 +810,7 @@ async fn emit_link_spans(
     }
 
     info!(
-        tenant_id = %key.tenant_id,
+        org_id = %key.org_id,
         session_id = %body.session_id,
         spans_emitted,
         "Emitted resolver-produced link spans for session"
@@ -900,7 +900,7 @@ async fn reset_tenant(
     State(state): State<MockControlState>,
     Query(query): Query<ResetQuery>,
 ) -> Result<Json<ResetResponse>, (StatusCode, String)> {
-    let key = TenantKey::new(query.tenant_id, query.project_id);
+    let key = TenantKey::new(query.org_id, query.project_id);
 
     if let Some(tenant_state) = state.remove_tenant(&key) {
         // Unregister all sessions from the global index
@@ -912,10 +912,10 @@ async fn reset_tenant(
             drafts_removed: tenant_state.drafts.len(),
         };
 
-        info!(tenant_id = %key.tenant_id, "Reset tenant mock state");
+        info!(org_id = %key.org_id, "Reset tenant mock state");
         Ok(Json(response))
     } else {
-        debug!(tenant_id = %key.tenant_id, "Tenant not found for reset");
+        debug!(org_id = %key.org_id, "Tenant not found for reset");
         Ok(Json(ResetResponse {
             expectations_removed: 0,
             sessions_removed: 0,
@@ -929,7 +929,7 @@ async fn get_requests(
     State(state): State<MockControlState>,
     Query(query): Query<RequestsQuery>,
 ) -> Result<Json<RequestsResponse>, (StatusCode, String)> {
-    let key = TenantKey::new(query.tenant_id, query.project_id);
+    let key = TenantKey::new(query.org_id, query.project_id);
 
     if let Some(tenant) = state.get_tenant(&key) {
         let mut requests = tenant.captured_requests.clone();
@@ -941,7 +941,7 @@ async fn get_requests(
             requests.retain(|r| r.method.eq_ignore_ascii_case(&method));
         }
 
-        debug!(tenant_id = %key.tenant_id, count = requests.len(), "Retrieved captured requests");
+        debug!(org_id = %key.org_id, count = requests.len(), "Retrieved captured requests");
         Ok(Json(RequestsResponse { requests }))
     } else {
         Ok(Json(RequestsResponse {
@@ -991,12 +991,12 @@ mod tests {
     /// Helper to create a test Session with minimal required fields.
     fn make_test_session(
         session_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         project_id: Option<&str>,
     ) -> ah_rest_api_contract::Session {
         ah_rest_api_contract::Session {
             id: session_id.to_string(),
-            tenant_id: Some(tenant_id.to_string()),
+            org_id: Some(org_id.to_string()),
             project_id: project_id.map(String::from),
             task: ah_rest_api_contract::TaskInfo {
                 prompt: "Test prompt".to_string(),
@@ -1160,7 +1160,7 @@ mod tests {
         fs::write(dir.join("src").join("foo.rs"), "fn main() {}").unwrap();
 
         let body = EmitLinkSpansBody {
-            tenant_id: "t".to_string(),
+            org_id: "t".to_string(),
             project_id: Some("p".to_string()),
             session_id: session_id.to_string(),
             workspace_dir: dir.to_string_lossy().into_owned(),
@@ -1215,7 +1215,7 @@ mod tests {
         let result = state.get_session_by_id("session-5-3");
         assert!(result.is_some());
         let (tenant_key, session) = result.unwrap();
-        assert_eq!(tenant_key.tenant_id, "tenant-5");
+        assert_eq!(tenant_key.org_id, "tenant-5");
         assert_eq!(session.id, "session-5-3");
 
         // Verify non-existent session returns None

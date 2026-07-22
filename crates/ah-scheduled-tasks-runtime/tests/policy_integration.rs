@@ -46,7 +46,7 @@ fn t0() -> DateTime<Utc> {
 fn task_with(name: &str, policy: ConcurrencyPolicy, next_fire_at: DateTime<Utc>) -> ScheduledTask {
     ScheduledTask {
         id: Uuid::now_v7().to_string(),
-        tenant_id: TENANT_A.to_string(),
+        org_id: TENANT_A.to_string(),
         name: name.to_string(),
         description: None,
         status: ScheduledTaskStatus::Enabled,
@@ -202,7 +202,7 @@ async fn concurrency_forbid_skips_when_previous_inflight() {
     let stub_run = ScheduledTaskRun {
         id: Uuid::now_v7().to_string(),
         scheduled_task_id: task.id.clone(),
-        tenant_id: TENANT_A.to_string(),
+        org_id: TENANT_A.to_string(),
         fire_at: t0() - ChronoDuration::seconds(10),
         started_at: Some(t0() - ChronoDuration::seconds(10)),
         ended_at: None,
@@ -291,7 +291,7 @@ async fn concurrency_replace_cancels_inflight() {
     let in_flight = ScheduledTaskRun {
         id: in_flight_id.clone(),
         scheduled_task_id: task.id.clone(),
-        tenant_id: TENANT_A.to_string(),
+        org_id: TENANT_A.to_string(),
         fire_at: t0() - ChronoDuration::seconds(30),
         started_at: Some(t0() - ChronoDuration::seconds(30)),
         ended_at: None,
@@ -615,7 +615,7 @@ async fn history_retention_prunes_old_succeeded() {
         let run = ScheduledTaskRun {
             id: Uuid::now_v7().to_string(),
             scheduled_task_id: task.id.clone(),
-            tenant_id: TENANT_A.to_string(),
+            org_id: TENANT_A.to_string(),
             fire_at: at,
             started_at: Some(at),
             ended_at: Some(at + ChronoDuration::seconds(1)),
@@ -685,7 +685,7 @@ async fn history_retention_preserves_inflight() {
     let fresh_succeeded = ScheduledTaskRun {
         id: Uuid::now_v7().to_string(),
         scheduled_task_id: task.id.clone(),
-        tenant_id: TENANT_A.to_string(),
+        org_id: TENANT_A.to_string(),
         fire_at: now,
         started_at: Some(now),
         ended_at: Some(now),
@@ -701,7 +701,7 @@ async fn history_retention_preserves_inflight() {
     let old_succeeded = ScheduledTaskRun {
         id: Uuid::now_v7().to_string(),
         scheduled_task_id: task.id.clone(),
-        tenant_id: TENANT_A.to_string(),
+        org_id: TENANT_A.to_string(),
         fire_at: now - ChronoDuration::days(10),
         started_at: Some(now - ChronoDuration::days(10)),
         ended_at: Some(now - ChronoDuration::days(10)),
@@ -717,7 +717,7 @@ async fn history_retention_preserves_inflight() {
     let old_running = ScheduledTaskRun {
         id: Uuid::now_v7().to_string(),
         scheduled_task_id: task.id.clone(),
-        tenant_id: TENANT_A.to_string(),
+        org_id: TENANT_A.to_string(),
         fire_at: now - ChronoDuration::days(10) - ChronoDuration::seconds(1),
         started_at: Some(now - ChronoDuration::days(10) - ChronoDuration::seconds(1)),
         ended_at: None,
@@ -789,7 +789,7 @@ async fn history_retention_does_not_delete_task_records() {
         let run = ScheduledTaskRun {
             id: Uuid::now_v7().to_string(),
             scheduled_task_id: task.id.clone(),
-            tenant_id: TENANT_A.to_string(),
+            org_id: TENANT_A.to_string(),
             fire_at: at,
             started_at: Some(at),
             ended_at: Some(at),

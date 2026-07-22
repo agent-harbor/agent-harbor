@@ -45,7 +45,7 @@ const TENANT_B: &str = "00000000-0000-0000-0000-00000000000b";
 
 async fn seed_agent(
     pool: &sqlx::AnyPool,
-    tenant_id: &str,
+    org_id: &str,
     rate_outbound_per_hour: u32,
     rate_outbound_per_day: u32,
     rate_outbound_per_target_per_day: u32,
@@ -55,7 +55,7 @@ async fn seed_agent(
     let store = DelegatedAgentsStore::new(pool);
     let template = store
         .create_template(&NewWorkspaceTemplate {
-            tenant_id: tenant_id.into(),
+            org_id: org_id.into(),
             name: "tpl".into(),
             description: None,
             components: vec![WorkspaceTemplateComponent::LiteralFile {
@@ -70,7 +70,7 @@ async fn seed_agent(
         .await
         .expect("template");
     let new_agent = NewDelegatedAgent {
-        tenant_id: tenant_id.into(),
+        org_id: org_id.into(),
         workspace_id: "ws-1".into(),
         name: "agent-q".into(),
         purpose: "F.13 test".into(),
@@ -277,10 +277,10 @@ async fn cost_budget_exhausted_pauses_agent() {
     let period = ah_delegated_agent_session::month_bucket_key(now);
     // Add 100 cents to reach the budget.
     store
-        .add_cost_cents(&agent.tenant_id, &agent.id, &period, 100, now)
+        .add_cost_cents(&agent.org_id, &agent.id, &period, 100, now)
         .await
         .unwrap();
-    let d = gate.check_inbound(&agent, &agent.tenant_id, now).await.unwrap();
+    let d = gate.check_inbound(&agent, &agent.org_id, now).await.unwrap();
     match d {
         QuotaDecision::Reject {
             reason: QuotaRejectReason::MonthlyCostBudgetExhausted { .. },
@@ -290,7 +290,7 @@ async fn cost_budget_exhausted_pauses_agent() {
 
     // The persistent pause flag should have been flipped.
     let store_native = DelegatedAgentsStore::new(db.pool());
-    let post = store_native.get_agent(&agent.id, &agent.tenant_id).await.unwrap().expect("row");
+    let post = store_native.get_agent(&agent.id, &agent.org_id).await.unwrap().expect("row");
     assert!(
         post.paused_due_to_cost_budget,
         "cost-budget exhaustion must flip paused_due_to_cost_budget; got {}",
@@ -313,7 +313,7 @@ async fn cost_budget_check_fails_closed_on_storage_error() {
     let agent =
         ah_delegated_agent_session::test_support::sample_agent_with_scope(SessionScope::Thread);
     let err = gate
-        .check_inbound(&agent, &agent.tenant_id, Utc::now())
+        .check_inbound(&agent, &agent.org_id, Utc::now())
         .await
         .expect_err("must error not allow");
     match err {
@@ -398,11 +398,11 @@ async fn tenant_isolation_quota_counters() {
         .unwrap();
 
     // tenant A's next check rejects.
-    let d1 = gate.check_outbound(&a1, &a1.tenant_id, "x", now).await.unwrap();
+    let d1 = gate.check_outbound(&a1, &a1.org_id, "x", now).await.unwrap();
     assert!(!d1.is_allowed(), "tenant A should be capped");
 
     // tenant B's counter is independent.
-    let d2 = gate.check_outbound(&a2, &a2.tenant_id, "x", now).await.unwrap();
+    let d2 = gate.check_outbound(&a2, &a2.org_id, "x", now).await.unwrap();
     assert!(
         d2.is_allowed(),
         "tenant B must not observe tenant A's counters"
@@ -419,7 +419,7 @@ async fn audit_log_retention_reaped_full_trace_drops_old_rows() {
     let store = DelegatedAgentsStore::new(db.pool());
     let template = store
         .create_template(&NewWorkspaceTemplate {
-            tenant_id: TENANT_A.into(),
+            org_id: TENANT_A.into(),
             name: "tpl".into(),
             description: None,
             components: vec![WorkspaceTemplateComponent::LiteralFile {
@@ -482,7 +482,7 @@ async fn audit_log_retention_reaped_summary_redacts_old_payload() {
     let store = DelegatedAgentsStore::new(db.pool());
     let template = store
         .create_template(&NewWorkspaceTemplate {
-            tenant_id: TENANT_A.into(),
+            org_id: TENANT_A.into(),
             name: "tpl".into(),
             description: None,
             components: vec![WorkspaceTemplateComponent::LiteralFile {
@@ -561,9 +561,9 @@ async fn audit_log_retention_reaped_summary_redacts_old_payload() {
     );
 }
 
-fn sample_new_agent(tenant_id: &str, template_id: &str) -> NewDelegatedAgent {
+fn sample_new_agent(org_id: &str, template_id: &str) -> NewDelegatedAgent {
     NewDelegatedAgent {
-        tenant_id: tenant_id.into(),
+        org_id: org_id.into(),
         workspace_id: "ws-1".into(),
         name: "agent-q".into(),
         purpose: "F.13 test".into(),

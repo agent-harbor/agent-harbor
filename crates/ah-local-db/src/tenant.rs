@@ -15,9 +15,9 @@
 //! queries are automatically scoped to the tenant. This provides defense in depth:
 //!
 //! 1. Store constructors require TenantContext (compile-time enforcement)
-//! 2. All SELECT queries include `WHERE tenant_id = ?` clause
-//! 3. All INSERT queries automatically set tenant_id from context
-//! 4. UPDATE/DELETE operations validate tenant_id to prevent cross-tenant modification
+//! 2. All SELECT queries include `WHERE org_id = ?` clause
+//! 3. All INSERT queries automatically set org_id from context
+//! 4. UPDATE/DELETE operations validate org_id to prevent cross-tenant modification
 //!
 //! # Single-User Mode
 //!
@@ -44,8 +44,8 @@ pub const DEFAULT_TENANT_ID: &str = "00000000-0000-0000-0000-000000000000";
 /// use ah_local_db::TenantId;
 ///
 /// // Create from valid UUID string
-/// let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
-/// assert_eq!(tenant_id.as_str(), "123e4567-e89b-12d3-a456-426614174000");
+/// let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
+/// assert_eq!(org_id.as_str(), "123e4567-e89b-12d3-a456-426614174000");
 ///
 /// // Invalid UUID is rejected
 /// assert!(TenantId::new("not-a-uuid").is_err());
@@ -130,8 +130,8 @@ impl From<TenantId> for String {
 /// let db = Database::open_in_memory().await?;
 ///
 /// // Create a tenant context for a specific tenant
-/// let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000")?;
-/// let tenant_ctx = TenantContext::new(tenant_id);
+/// let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000")?;
+/// let tenant_ctx = TenantContext::new(org_id);
 ///
 /// // All store operations require the tenant context
 /// let task_store = TaskStore::new(db.pool(), &tenant_ctx);
@@ -160,18 +160,18 @@ impl From<TenantId> for String {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantContext {
-    tenant_id: TenantId,
+    org_id: TenantId,
 }
 
 impl TenantContext {
     /// Create a new TenantContext for the given tenant ID.
-    pub fn new(tenant_id: TenantId) -> Self {
-        Self { tenant_id }
+    pub fn new(org_id: TenantId) -> Self {
+        Self { org_id }
     }
 
     /// Get the tenant ID from this context.
-    pub fn tenant_id(&self) -> &TenantId {
-        &self.tenant_id
+    pub fn org_id(&self) -> &TenantId {
+        &self.org_id
     }
 }
 
@@ -181,7 +181,7 @@ impl Default for TenantContext {
     /// This is used in single-user mode where no JWT authentication is required.
     fn default() -> Self {
         Self {
-            tenant_id: TenantId::default(),
+            org_id: TenantId::default(),
         }
     }
 }
@@ -253,9 +253,9 @@ mod tests {
         ];
 
         for uuid in valid_uuids {
-            let tenant_id = TenantId::new(uuid).unwrap();
-            assert_eq!(tenant_id.as_str(), uuid);
-            assert_eq!(tenant_id.to_string(), uuid);
+            let org_id = TenantId::new(uuid).unwrap();
+            assert_eq!(org_id.as_str(), uuid);
+            assert_eq!(org_id.to_string(), uuid);
         }
     }
 
@@ -311,12 +311,12 @@ mod tests {
 
     #[test]
     fn test_tenant_context_new() {
-        let tenant_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
-        let context = TenantContext::new(tenant_id.clone());
+        let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let context = TenantContext::new(org_id.clone());
 
-        assert_eq!(context.tenant_id(), &tenant_id);
+        assert_eq!(context.org_id(), &org_id);
         assert_eq!(
-            context.tenant_id().as_str(),
+            context.org_id().as_str(),
             "123e4567-e89b-12d3-a456-426614174000"
         );
     }
@@ -324,9 +324,9 @@ mod tests {
     #[test]
     fn test_tenant_context_default() {
         let context = TenantContext::default();
-        assert_eq!(context.tenant_id().as_str(), DEFAULT_TENANT_ID);
+        assert_eq!(context.org_id().as_str(), DEFAULT_TENANT_ID);
         assert_eq!(
-            context.tenant_id().as_str(),
+            context.org_id().as_str(),
             "00000000-0000-0000-0000-000000000000"
         );
     }

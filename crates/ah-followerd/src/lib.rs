@@ -214,7 +214,7 @@ pub fn run(args: Args) -> Result<()> {
         });
 
     let host = host_from_config(&follower_cfg);
-    // TODO(M5): In multi-tenant mode, extract tenant_id from enrollment token (JWT)
+    // TODO(M5): In multi-tenant mode, extract org_id from enrollment token (JWT)
     // For now, use the default tenant for single-user mode compatibility.
     let record = enroll_default_tenant(host.clone());
     info!(
@@ -344,7 +344,7 @@ pub const DEFAULT_TENANT_ID: &str = "00000000-0000-0000-0000-000000000000";
 
 /// Enrollment acknowledgment emitted by a follower.
 ///
-/// This record binds a follower host to a specific tenant. The `tenant_id`
+/// This record binds a follower host to a specific tenant. The `org_id`
 /// is immutable after enrollment and is used to:
 /// 1. Validate that tasks can only be assigned to executors of the same tenant
 /// 2. Scope the executor catalog to prevent cross-tenant visibility
@@ -352,9 +352,9 @@ pub const DEFAULT_TENANT_ID: &str = "00000000-0000-0000-0000-000000000000";
 ///
 /// # Security
 ///
-/// The tenant_id is cryptographically bound in enrollment tokens (JWTs) and
+/// The org_id is cryptographically bound in enrollment tokens (JWTs) and
 /// cannot be modified after enrollment. Attempts to enroll without a valid
-/// tenant_id will be rejected.
+/// org_id will be rejected.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub struct EnrollmentRecord {
@@ -362,10 +362,10 @@ pub struct EnrollmentRecord {
     pub enrolled_at: DateTime<Utc>,
     /// The tenant this executor is bound to.
     ///
-    /// This is a UUID string extracted from the enrollment token's `tenant_id` claim.
+    /// This is a UUID string extracted from the enrollment token's `org_id` claim.
     /// It is immutable after enrollment and determines which tenant's tasks this
     /// executor can run.
-    pub tenant_id: String,
+    pub org_id: String,
 }
 
 /// Runtime options that influence follower behavior.
@@ -404,18 +404,18 @@ pub fn host_from_config(cfg: &FollowerConfig) -> FleetHost {
 /// # Arguments
 ///
 /// * `host` - The fleet host descriptor for the follower
-/// * `tenant_id` - The tenant UUID that this executor will be bound to
+/// * `org_id` - The tenant UUID that this executor will be bound to
 ///
 /// # Security
 ///
-/// The tenant_id should be extracted from a validated enrollment token (JWT)
+/// The org_id should be extracted from a validated enrollment token (JWT)
 /// to ensure the binding is cryptographically authenticated. Do not allow
 /// callers to specify arbitrary tenant IDs.
-pub fn enroll(host: FleetHost, tenant_id: String) -> EnrollmentRecord {
+pub fn enroll(host: FleetHost, org_id: String) -> EnrollmentRecord {
     EnrollmentRecord {
         host,
         enrolled_at: SystemTime::now().into(),
-        tenant_id,
+        org_id,
     }
 }
 
@@ -427,7 +427,7 @@ pub fn enroll(host: FleetHost, tenant_id: String) -> EnrollmentRecord {
 /// # Security
 ///
 /// Only use this function when operating in single-user mode. In multi-tenant
-/// deployments, always use [`enroll`] with a validated tenant_id from the
+/// deployments, always use [`enroll`] with a validated org_id from the
 /// enrollment token.
 pub fn enroll_default_tenant(host: FleetHost) -> EnrollmentRecord {
     enroll(host, DEFAULT_TENANT_ID.to_string())
@@ -536,9 +536,9 @@ mod tests {
     // Unit Tests for Enrollment Token Tenant Handling (M5 Deliverable)
     // ==========================================================================
 
-    /// test_enrollment_token_includes_tenant: Enrollment token generation includes tenant_id claim
+    /// test_enrollment_token_includes_tenant: Enrollment token generation includes org_id claim
     ///
-    /// This test verifies that when an enrollment record is created, the tenant_id
+    /// This test verifies that when an enrollment record is created, the org_id
     /// is properly included and matches the provided value.
     #[test]
     fn test_enrollment_token_includes_tenant() {
@@ -549,21 +549,21 @@ mod tests {
             transports: TransportMethod::preference_order(),
             workspace_dir: None,
         };
-        let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+        let org_id = "123e4567-e89b-12d3-a456-426614174000";
 
-        let record = enroll(host.clone(), tenant_id.to_string());
+        let record = enroll(host.clone(), org_id.to_string());
 
-        // Verify the enrollment record contains the tenant_id
-        assert_eq!(record.tenant_id, tenant_id);
+        // Verify the enrollment record contains the org_id
+        assert_eq!(record.org_id, org_id);
         assert_eq!(record.host.name, "test-executor");
     }
 
-    /// test_enrollment_token_tenant_immutable: Enrollment token cannot be modified to change tenant_id
+    /// test_enrollment_token_tenant_immutable: Enrollment token cannot be modified to change org_id
     ///
-    /// This test verifies that the tenant_id in an enrollment record is the value
+    /// This test verifies that the org_id in an enrollment record is the value
     /// provided at enrollment time. The actual immutability is enforced by the
     /// fact that EnrollmentRecord is a data structure without mutable setters,
-    /// and in production, the tenant_id comes from a validated JWT claim.
+    /// and in production, the org_id comes from a validated JWT claim.
     ///
     /// Note: Full cryptographic immutability is enforced via JWT signing in the
     /// actual enrollment flow. This test verifies the structural invariant.
@@ -581,15 +581,15 @@ mod tests {
 
         let record = enroll(host.clone(), original_tenant.to_string());
 
-        // The record has the original tenant_id
-        assert_eq!(record.tenant_id, original_tenant);
-        // It does NOT have a different tenant_id
-        assert_ne!(record.tenant_id, different_tenant);
+        // The record has the original org_id
+        assert_eq!(record.org_id, original_tenant);
+        // It does NOT have a different org_id
+        assert_ne!(record.org_id, different_tenant);
 
         // Creating a new enrollment with a different tenant results in a different record
         let record2 = enroll(host, different_tenant.to_string());
-        assert_eq!(record2.tenant_id, different_tenant);
-        assert_ne!(record.tenant_id, record2.tenant_id);
+        assert_eq!(record2.org_id, different_tenant);
+        assert_ne!(record.org_id, record2.org_id);
     }
 
     /// Test that enroll_default_tenant uses the correct default tenant ID
@@ -606,8 +606,8 @@ mod tests {
         let record = enroll_default_tenant(host);
 
         // Verify it uses the default tenant (nil UUID)
-        assert_eq!(record.tenant_id, DEFAULT_TENANT_ID);
-        assert_eq!(record.tenant_id, "00000000-0000-0000-0000-000000000000");
+        assert_eq!(record.org_id, DEFAULT_TENANT_ID);
+        assert_eq!(record.org_id, "00000000-0000-0000-0000-000000000000");
     }
 
     /// Test that enrollment preserves all host properties
@@ -629,16 +629,16 @@ mod tests {
             transports: vec![TransportMethod::Connect, TransportMethod::Relay],
             workspace_dir: None,
         };
-        let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+        let org_id = "123e4567-e89b-12d3-a456-426614174000";
 
-        let record = enroll(host.clone(), tenant_id.to_string());
+        let record = enroll(host.clone(), org_id.to_string());
 
         // Verify all host properties are preserved
         assert_eq!(record.host.name, "complex-executor");
         assert_eq!(record.host.os, OperatingSystem::Macos);
         assert_eq!(record.host.tags.len(), 2);
         assert_eq!(record.host.transports.len(), 2);
-        assert_eq!(record.tenant_id, tenant_id);
+        assert_eq!(record.org_id, org_id);
     }
 
     /// Test that enrollment sets a valid enrolled_at timestamp

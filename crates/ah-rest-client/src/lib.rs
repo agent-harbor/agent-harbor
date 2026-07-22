@@ -30,18 +30,18 @@ use async_trait::async_trait;
 
 #[async_trait]
 impl ClientApi for client::RestClient {
-    async fn list_projects(&self, tenant_id: Option<&str>) -> ClientApiResult<Vec<Project>> {
-        self.list_projects(tenant_id)
+    async fn list_projects(&self, org_id: Option<&str>) -> ClientApiResult<Vec<Project>> {
+        self.list_projects(org_id)
             .await
             .map_err(|e| ClientApiError::Server(e.to_string()))
     }
 
     async fn list_repositories(
         &self,
-        tenant_id: Option<&str>,
+        org_id: Option<&str>,
         project_id: Option<&str>,
     ) -> ClientApiResult<Vec<Repository>> {
-        self.list_repositories(tenant_id, project_id)
+        self.list_repositories(org_id, project_id)
             .await
             .map_err(|e| ClientApiError::Server(e.to_string()))
     }

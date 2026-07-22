@@ -23,7 +23,7 @@
 //! * The reaper holds an `Arc<NotificationStore>` plus an
 //!   `Arc<PendingAwaitRegistry>` so it can cancel awaiters in the same
 //!   transaction window.
-//! * `tenant_id` scoping: the reaper sweeps every tenant on every
+//! * `org_id` scoping: the reaper sweeps every tenant on every
 //!   pass (no per-tenant scheduling).  At A.6's scale this is fine;
 //!   a future iteration may bucket per tenant to keep the latency
 //!   bounded under load.
@@ -69,7 +69,7 @@ impl TtlReaper {
         // a lock open while we process each one.
         let rows = sqlx::query(
             r#"
-            SELECT id, tenant_id, state
+            SELECT id, org_id, state
             FROM notifications
             WHERE expires_at IS NOT NULL
               AND expires_at < ?
@@ -86,12 +86,12 @@ impl TtlReaper {
             let Ok(id) = uuid::Uuid::parse_str(&id_str) else {
                 continue;
             };
-            let tenant_id: String = row.get("tenant_id");
+            let org_id: String = row.get("org_id");
             // Transition the parent to Expired.  Use the store's
             // helper so completed_at gets populated atomically.
             if let Err(err) = self
                 .store
-                .update_notification_state(&tenant_id, id, NotificationState::Expired)
+                .update_notification_state(&org_id, id, NotificationState::Expired)
                 .await
             {
                 tracing::warn!(
@@ -119,7 +119,7 @@ impl TtlReaper {
             self.awaiters.cancel(id, AwaitCancellation::Expired);
             tracing::info!(
                 notification_id = %id,
-                tenant_id = %tenant_id,
+                org_id = %org_id,
                 "ttl reaper: notification expired",
             );
             reaped += 1;

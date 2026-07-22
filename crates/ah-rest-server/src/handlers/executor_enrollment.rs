@@ -85,7 +85,7 @@ pub struct EnrollResponse {
     pub ca_cert_pem: String,
     pub serial_hex: String,
     pub not_after_unix: i64,
-    pub tenant_id: String,
+    pub org_id: String,
     pub project_id: Option<String>,
     pub vm_id: String,
 }
@@ -140,12 +140,12 @@ fn principal_can_manage_executors(principal: &AuthenticatedTenantPrincipal) -> b
     })
 }
 
-fn tenant_scoped_executor_id(tenant_id: &str, display_id: &str) -> String {
+fn tenant_scoped_executor_id(org_id: &str, display_id: &str) -> String {
     use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
     hasher.update(b"agent-harbor/byo-executor-tenant-namespace/v1\0");
-    hasher.update(tenant_id.as_bytes());
+    hasher.update(org_id.as_bytes());
     let digest = hex::encode(hasher.finalize());
     format!("byo-{}-{display_id}", &digest[..16])
 }
@@ -199,7 +199,7 @@ pub async fn mint_bootstrap_token(
             "executor_id must be 1-96 ASCII letters, digits, '.', '_' or '-'",
         );
     }
-    let executor_id = tenant_scoped_executor_id(tenant_ctx.tenant_id().as_ref(), executor_id);
+    let executor_id = tenant_scoped_executor_id(tenant_ctx.org_id().as_ref(), executor_id);
     let ttl = req.expires_in_seconds.unwrap_or(600);
     if !(60..=900).contains(&ttl) {
         return err(
@@ -211,7 +211,7 @@ pub async fn mint_bootstrap_token(
     let expires_at = chrono::Utc::now() + chrono::Duration::seconds(ttl as i64);
     let minted = match service.token_issuer.mint(BootstrapTokenScope {
         vm_id: executor_id.clone(),
-        tenant_id: tenant_ctx.tenant_id().as_ref().to_string(),
+        org_id: tenant_ctx.org_id().as_ref().to_string(),
         project_id: req.project_id,
         feature_set_hint: Vec::new(),
         expires_at: Some(expires_at),
@@ -274,10 +274,10 @@ pub async fn revoke_executor(
             "enrollment service is not configured on this server",
         );
     };
-    let tenant_id = tenant_ctx.tenant_id().as_ref();
+    let org_id = tenant_ctx.org_id().as_ref();
     let revoked_at = chrono::Utc::now().timestamp();
     let revoked = match IssuedSvidStore::new(service.db.pool())
-        .revoke_by_tenant_and_vm(tenant_id, &executor_id, revoked_at)
+        .revoke_by_tenant_and_vm(org_id, &executor_id, revoked_at)
         .await
     {
         Ok(revoked) => revoked,
@@ -300,7 +300,7 @@ pub async fn revoke_executor(
     info!(
         target: "ah_audit",
         event = "byo_executor_revoked",
-        tenant_id,
+        org_id,
         executor_id,
         revoked_svids = revoked,
         user_id = principal.user_id.as_deref().unwrap_or("unknown"),
@@ -454,7 +454,7 @@ async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::res
     issue_svid_for(
         service,
         &claims.vm_id,
-        &claims.tenant_id,
+        &claims.org_id,
         claims.project_id.as_deref(),
     )
     .await
@@ -514,7 +514,7 @@ async fn handle_gcp_iid(
     issue_svid_for(
         service,
         &doc.instance_id,
-        &doc.tenant_id,
+        &doc.org_id,
         doc.project_id.as_deref(),
     )
     .await
@@ -574,7 +574,7 @@ async fn handle_azure_iid(
     issue_svid_for(
         service,
         &doc.vm_id,
-        &doc.tenant_id,
+        &doc.org_id,
         doc.project_id.as_deref(),
     )
     .await
@@ -638,7 +638,7 @@ async fn handle_workload_identity(
     issue_svid_for(
         service,
         &doc.instance_id,
-        &doc.tenant_id,
+        &doc.org_id,
         doc.project_id.as_deref(),
     )
     .await
@@ -706,7 +706,7 @@ async fn handle_aws_iid(
     issue_svid_for(
         service,
         &doc.instance_id,
-        &doc.tenant_id,
+        &doc.org_id,
         doc.project_id.as_deref(),
     )
     .await
@@ -811,7 +811,7 @@ async fn bind_aws_proof(
 async fn issue_svid_for(
     service: EnrollmentService,
     vm_id: &str,
-    tenant_id: &str,
+    org_id: &str,
     project_id: Option<&str>,
 ) -> axum::response::Response {
     let spiffe_id = service.spiffe_id_for_vm(vm_id);
@@ -831,7 +831,7 @@ async fn issue_svid_for(
     let svid_store = IssuedSvidStore::new(service.db.pool());
     let row = IssuedSvidRow {
         serial_hex: issued.serial_hex.clone(),
-        tenant: tenant_id.to_string(),
+        tenant: org_id.to_string(),
         project: project_id.map(str::to_string),
         vm_id: vm_id.to_string(),
         spiffe_id: spiffe_id.clone(),
@@ -850,7 +850,7 @@ async fn issue_svid_for(
 
     debug!(
         vm_id = %vm_id,
-        tenant_id = %tenant_id,
+        org_id = %org_id,
         spiffe_id = %spiffe_id,
         serial = %issued.serial_hex,
         "issued SVID for cloud-VM enrollment"
@@ -863,7 +863,7 @@ async fn issue_svid_for(
         ca_cert_pem: issued.ca_cert_pem,
         serial_hex: issued.serial_hex,
         not_after_unix: issued.not_after_unix,
-        tenant_id: tenant_id.to_string(),
+        org_id: org_id.to_string(),
         project_id: project_id.map(str::to_string),
         vm_id: vm_id.to_string(),
     };
@@ -1012,7 +1012,7 @@ pub struct EnrollResponseSchema {
     pub ca_cert_pem: String,
     pub serial_hex: String,
     pub not_after_unix: i64,
-    pub tenant_id: String,
+    pub org_id: String,
     pub project_id: Option<String>,
     pub vm_id: String,
 }
@@ -1192,7 +1192,7 @@ mod byo_tests {
             .token_issuer
             .clone();
         let tenant = TenantContext::default();
-        let expected_tenant = tenant.tenant_id().as_ref().to_string();
+        let expected_tenant = tenant.org_id().as_ref().to_string();
         let request = MintBootstrapTokenRequest {
             executor_id: "operator-workstation".to_string(),
             project_id: Some("project-a".to_string()),
@@ -1231,7 +1231,7 @@ mod byo_tests {
         assert!(minted.executor_id.ends_with("-operator-workstation"));
 
         let claims = issuer.validate(&minted.bootstrap_token).expect("valid token");
-        assert_eq!(claims.tenant_id, expected_tenant);
+        assert_eq!(claims.org_id, expected_tenant);
         assert_eq!(claims.vm_id, minted.executor_id);
         assert_eq!(claims.project_id.as_deref(), Some("project-a"));
     }
@@ -1243,12 +1243,12 @@ mod byo_tests {
         let deps = MockServerDependencies::new(config).await.expect("mock deps");
         let state = deps.into_state();
         let tenant = TenantContext::default();
-        let tenant_id = tenant.tenant_id().as_ref().to_string();
-        let executor_id = tenant_scoped_executor_id(&tenant_id, "operator-workstation");
+        let org_id = tenant.org_id().as_ref().to_string();
+        let executor_id = tenant_scoped_executor_id(&org_id, "operator-workstation");
         let other_executor_id = tenant_scoped_executor_id("other-tenant", "operator-workstation");
         let store = IssuedSvidStore::new(state.db.pool());
         for (serial, row_tenant, vm_id) in [
-            ("01", tenant_id.as_str(), executor_id.as_str()),
+            ("01", org_id.as_str(), executor_id.as_str()),
             ("02", "other-tenant", other_executor_id.as_str()),
         ] {
             store

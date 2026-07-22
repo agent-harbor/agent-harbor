@@ -44,8 +44,8 @@ fn test_openapi_spec_includes_security_scheme() {
 
             let description = http.description.as_ref().unwrap();
             assert!(
-                description.contains("tenant_id"),
-                "Description should mention tenant_id claim"
+                description.contains("org_id"),
+                "Description should mention org_id claim"
             );
             assert!(
                 description.contains("multi-tenant"),
@@ -95,8 +95,8 @@ fn test_openapi_spec_includes_tenant_documentation() {
         "Description should document multi-tenant mode"
     );
     assert!(
-        description.contains("tenant_id"),
-        "Description should explain tenant_id claim"
+        description.contains("org_id"),
+        "Description should explain org_id claim"
     );
     assert!(
         description.contains("401 Unauthorized"),

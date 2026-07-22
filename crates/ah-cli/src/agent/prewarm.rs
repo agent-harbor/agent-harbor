@@ -72,7 +72,7 @@ pub struct WarmRequest {
     /// The scheduled task whose imminent fire drove this warm.
     pub scheduled_task_id: String,
     /// The tenant the task (and therefore the warm capacity) belongs to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// The substrate the capacity was warmed on.
     pub cloud_id: String,
     /// When the task is due to fire (`next_fire_at`).
@@ -116,11 +116,11 @@ pub struct WarmOutcome {
 /// task rather than aborting the whole tick.
 #[async_trait]
 pub trait WarmPool: Send + Sync {
-    /// Make warm capacity available for `tenant_id` on this substrate, keyed
+    /// Make warm capacity available for `org_id` on this substrate, keyed
     /// by `warm_key`. Idempotent: a second call with the same key while a warm
     /// instance is still standing by must not create a second (and reports
     /// `newly_warmed: false`).
-    async fn warm(&self, tenant_id: &str, warm_key: &str) -> Result<WarmOutcome, String>;
+    async fn warm(&self, org_id: &str, warm_key: &str) -> Result<WarmOutcome, String>;
 
     /// The cloud id this warm pool targets (recorded on the [`WarmRequest`]).
     fn cloud_id(&self) -> String;
@@ -169,13 +169,13 @@ impl CloudWarmPool {
 
 #[async_trait]
 impl WarmPool for CloudWarmPool {
-    async fn warm(&self, tenant_id: &str, warm_key: &str) -> Result<WarmOutcome, String> {
+    async fn warm(&self, org_id: &str, warm_key: &str) -> Result<WarmOutcome, String> {
         let orchestrator = self.orchestrator.clone();
         let tags = self.warm_tags(warm_key);
         let vm_name = ah_cloud_vm::deterministic_vm_name(&format!("warm-{warm_key}"));
         let server_url = self.server_url.clone();
         let ca_pin = self.server_ca_pin_sha256.clone();
-        let tenant = tenant_id.to_string();
+        let tenant = org_id.to_string();
         let warm_key = warm_key.to_string();
 
         // The cloud adapters' create/list calls are synchronous blocking HTTP,
@@ -350,7 +350,7 @@ impl<C: Clock> PreWarmer<C> {
             }
             // Stable warm key per (task, fire) so repeated ticks coalesce.
             let warm_key = format!("{}-{}", task.id, fire_at.timestamp());
-            match self.warm_pool.warm(&task.tenant_id, &warm_key).await {
+            match self.warm_pool.warm(&task.org_id, &warm_key).await {
                 Ok(outcome) => {
                     if !outcome.newly_warmed {
                         // Capacity was already standing by for this (task, fire)
@@ -365,7 +365,7 @@ impl<C: Clock> PreWarmer<C> {
                     }
                     info!(
                         scheduled_task_id = %task.id,
-                        tenant_id = %task.tenant_id,
+                        org_id = %task.org_id,
                         fire_at = %fire_at,
                         now = %now,
                         warm_vm = %outcome.vm_id,
@@ -373,7 +373,7 @@ impl<C: Clock> PreWarmer<C> {
                     );
                     warmed.push(WarmRequest {
                         scheduled_task_id: task.id.clone(),
-                        tenant_id: task.tenant_id.clone(),
+                        org_id: task.org_id.clone(),
                         cloud_id: self.warm_pool.cloud_id(),
                         fire_at,
                         warmed_at: now,
@@ -384,7 +384,7 @@ impl<C: Clock> PreWarmer<C> {
                     // launched on demand when the task fires; just log + move on.
                     warn!(
                         scheduled_task_id = %task.id,
-                        tenant_id = %task.tenant_id,
+                        org_id = %task.org_id,
                         error = %e,
                         "M7: pre-warm failed; the task will fall back to on-demand launch"
                     );

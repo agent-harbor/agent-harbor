@@ -6,7 +6,7 @@
 //!
 //! Endpoints:
 //!
-//! - `GET /api/v1/chat/github/install?tenant_id=<uuid>` — mint a `state`
+//! - `GET /api/v1/chat/github/install?org_id=<uuid>` — mint a `state`
 //!   JTI and redirect to
 //!   `https://github.com/apps/<app-slug>/installations/new?state=<jti>`.
 //!   The user lands on GitHub, picks an organization, and authorizes
@@ -67,10 +67,10 @@ pub struct InstallQuery {
     /// Tenant the install is being created under.  Required so the
     /// callback handler can route the resulting `chat_org_installs` row
     /// without trusting a GitHub-returned identifier.
-    pub tenant_id: String,
+    pub org_id: String,
 }
 
-/// `GET /api/v1/chat/github/install?tenant_id=...` — redirect to the
+/// `GET /api/v1/chat/github/install?org_id=...` — redirect to the
 /// GitHub App's installation page.  The `state` parameter is a fresh
 /// JTI recorded in `start_token_uses` so a replayed callback can be
 /// rejected.
@@ -84,11 +84,11 @@ pub async fn install_redirect(
         ));
     };
 
-    // Encode the tenant_id into the state for the callback to recover
+    // Encode the org_id into the state for the callback to recover
     // (mirrors the Slack install flow's synthesized `<jti>:<tenant>`
     // form so the same JTI-seen-set codepath catches replays).
     let jti = fresh_jti();
-    let state_token = format!("{jti}:{}", query.tenant_id);
+    let state_token = format!("{jti}:{}", query.org_id);
     state
         .start_token_seen
         .mark_used(&jti)
@@ -117,7 +117,7 @@ pub struct InstallCallbackQuery {
     /// Numeric installation id GitHub assigned to this install.
     pub installation_id: u64,
     /// `state` round-tripped from [`install_redirect`].  Form:
-    /// `"<jti>:<tenant_id>"`.
+    /// `"<jti>:<org_id>"`.
     pub state: String,
     /// `install` for fresh installs, `update` for permission updates.
     /// Optional on the type; absent for some legacy redirect paths.
@@ -133,7 +133,7 @@ pub async fn install_callback(
     // Validate the state by consuming a sentinel JTI keyed by the bare
     // jti half: mark_used returns true on first consume, false on
     // replay.  This mirrors the Slack install handler's pattern.
-    let (jti, tenant_id) = parse_install_state(&query.state)?;
+    let (jti, org_id) = parse_install_state(&query.state)?;
     let consume_marker = format!("github-install-consume:{jti}");
     let fresh = state
         .start_token_seen
@@ -205,8 +205,8 @@ pub async fn install_callback(
     // install to roll up under a row even when the install carries no
     // bot token of its own.
     let tenant_ctx = TenantContext::new(
-        TenantId::new(&tenant_id)
-            .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id in state: {e}")))?,
+        TenantId::new(&org_id)
+            .map_err(|e| ServerError::BadRequest(format!("invalid org_id in state: {e}")))?,
     );
     let channel = state
         .channel_store
@@ -237,7 +237,7 @@ pub async fn install_callback(
             platform_org_id: meta.account_login.clone(),
             platform_base_url: None,
             access_token_enc: b"installation-token-minted-on-demand".to_vec(),
-            tenant_id: tenant_id.clone(),
+            org_id: org_id.clone(),
             installed_by_ah_user_id: meta.account_login.clone(),
             install_metadata: Some(install_metadata),
             enterprise_id: None,
@@ -251,7 +251,7 @@ pub async fn install_callback(
          You can close this window.</p></body></html>",
         query.installation_id,
         html_escape(&meta.account_login),
-        html_escape(&tenant_id),
+        html_escape(&org_id),
     );
     Ok((
         StatusCode::OK,
@@ -394,7 +394,7 @@ pub async fn user_oauth_callback(
             GITHUB_CHANNEL_TYPE,
             &user.id.to_string(),
             &user.login,
-            &claims.tenant_id,
+            &claims.org_id,
             &claims.ah_user_id,
         )
         .await
@@ -425,13 +425,13 @@ pub async fn user_oauth_callback(
 // ---------------------------------------------------------------------------
 
 fn parse_install_state(raw: &str) -> Result<(String, String), ServerError> {
-    let (jti, tenant_id) = raw
+    let (jti, org_id) = raw
         .split_once(':')
         .ok_or_else(|| ServerError::BadRequest("malformed OAuth state".to_string()))?;
-    if jti.is_empty() || tenant_id.is_empty() {
+    if jti.is_empty() || org_id.is_empty() {
         return Err(ServerError::BadRequest("malformed OAuth state".to_string()));
     }
-    Ok((jti.to_string(), tenant_id.to_string()))
+    Ok((jti.to_string(), org_id.to_string()))
 }
 
 fn html_escape(s: &str) -> String {

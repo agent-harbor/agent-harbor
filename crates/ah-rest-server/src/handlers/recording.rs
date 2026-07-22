@@ -71,7 +71,7 @@ async fn require_recording_session(
             .is_some(),
         DeploymentMode::MultiTenant => state
             .session_store
-            .get_session_for_tenant(session_id, tenant_ctx.tenant_id().as_ref(), false)
+            .get_session_for_tenant(session_id, tenant_ctx.org_id().as_ref(), false)
             .await
             .map_err(|e| ServerError::Internal(format!("failed to look up session: {e}")))?
             .is_some(),

@@ -59,7 +59,7 @@ pub struct ActiveSession {
     /// Tenant id the session belongs to.  Carried for downstream audit
     /// logging; the dispatch implementation is responsible for ensuring
     /// the lookup honored the tenant scope.
-    pub tenant_id: String,
+    pub org_id: String,
     /// User id the session belongs to.  Carried for symmetry with
     /// [`ChatSessionDispatch::active_session`]'s `user_id` argument.
     pub user_id: String,
@@ -121,7 +121,7 @@ pub trait ChatSessionDispatch: Send + Sync {
     /// so the router can fall through to the next sink in the chain.
     async fn active_session(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         user_id: &str,
     ) -> Result<Option<ActiveSession>, DispatchError>;
 

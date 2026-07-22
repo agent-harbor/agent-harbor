@@ -76,7 +76,7 @@ impl AuthMethod {
 #[derive(Clone, Default)]
 pub struct AuthConfig {
     pub method: AuthMethod,
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
 }
 
 // Manual `Debug` impl: `AuthConfig` composes an [`AuthMethod`] that must
@@ -88,7 +88,7 @@ impl std::fmt::Debug for AuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthConfig")
             .field("method", &self.method)
-            .field("tenant_id", &self.tenant_id)
+            .field("org_id", &self.org_id)
             .finish()
     }
 }
@@ -98,7 +98,7 @@ impl AuthConfig {
     pub fn with_api_key(token: impl Into<String>) -> Self {
         Self {
             method: AuthMethod::api_key(token),
-            tenant_id: None,
+            org_id: None,
         }
     }
 
@@ -106,13 +106,13 @@ impl AuthConfig {
     pub fn with_bearer(token: impl Into<String>) -> Self {
         Self {
             method: AuthMethod::bearer(token),
-            tenant_id: None,
+            org_id: None,
         }
     }
 
     /// Set the tenant ID for multi-tenant requests
-    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
-        self.tenant_id = Some(tenant_id.into());
+    pub fn with_tenant_id(mut self, org_id: impl Into<String>) -> Self {
+        self.org_id = Some(org_id.into());
         self
     }
 
@@ -124,10 +124,10 @@ impl AuthConfig {
         self.method.apply_to_headers(&mut headers)?;
 
         // Add tenant header if specified
-        if let Some(tenant_id) = &self.tenant_id {
+        if let Some(org_id) = &self.org_id {
             headers.insert(
                 HeaderName::from_static("x-tenant-id"),
-                HeaderValue::from_str(tenant_id)?,
+                HeaderValue::from_str(org_id)?,
             );
         }
 

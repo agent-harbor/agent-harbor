@@ -110,8 +110,8 @@ fn now_millis() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
-fn tenant_ctx_for(tenant_id: &str) -> TenantContext {
-    match TenantId::new(tenant_id.to_string()) {
+fn tenant_ctx_for(org_id: &str) -> TenantContext {
+    match TenantId::new(org_id.to_string()) {
         Ok(id) => TenantContext::new(id),
         Err(_) => TenantContext::default(),
     }
@@ -297,7 +297,7 @@ async fn resolve_suggester(
         // suggest). Suggesting is never anonymous.
         let rec = resolve_suggest_token(state, session_id, token).await?;
         let granted_mode = ShareMode::parse(&rec.mode).unwrap_or(ShareMode::View);
-        let grant_tenant = tenant_ctx_for(&rec.tenant_id);
+        let grant_tenant = tenant_ctx_for(&rec.org_id);
 
         // Resolve the grantee's org-context authority against the session's
         // workspace root (the same seam S2 used in `sharing.rs`).
@@ -506,7 +506,7 @@ async fn publish_pending_notification(
         // dispatch to widen through. Absent an org escalation chain the fixed
         // `session_approver` scope is used (solo / OSS default).
         recipient: NotificationRecipient::Role {
-            tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
+            org_id: tenant_ctx.org_id().as_str().to_string(),
             role: approver_role,
         },
         kind: NotificationKind::DraftApproval,
@@ -598,13 +598,13 @@ fn resume_awaiting_requester(
         return;
     }
     let now = chrono::Utc::now();
-    let tenant = tenant_ctx.tenant_id().as_str().to_string();
+    let tenant = tenant_ctx.org_id().as_str().to_string();
     let resolved = ResolvedNotification {
         notification: Notification {
             id,
-            tenant_id: tenant.clone(),
+            org_id: tenant.clone(),
             recipient: NotificationRecipient::Role {
-                tenant_id: tenant,
+                org_id: tenant,
                 role: FALLBACK_APPROVER_ROLE.to_string(),
             },
             kind: NotificationKind::DraftApproval,
@@ -778,7 +778,7 @@ pub async fn submit_suggestion(
         .create(&NewSessionSuggestion {
             id: id.clone(),
             session_id: session_id.clone(),
-            tenant_id: suggester.grant_tenant.tenant_id().as_str().to_string(),
+            org_id: suggester.grant_tenant.org_id().as_str().to_string(),
             grant_id: suggester.grant_id.clone(),
             suggester_id: suggester.id.clone(),
             suggester_kind: suggester.kind.wire_tag().to_string(),
@@ -834,7 +834,7 @@ pub async fn submit_suggestion(
         let decided = store
             .resolve(
                 &created.id,
-                suggester.grant_tenant.tenant_id().as_str(),
+                suggester.grant_tenant.org_id().as_str(),
                 "approved",
                 approver_name,
                 None,
@@ -897,7 +897,7 @@ pub async fn list_suggestions(
     };
     let store = SessionSuggestionStore::new(state.db.pool());
     let rows = store
-        .list_for_session(&session_id, tenant_ctx.tenant_id().as_str(), status)
+        .list_for_session(&session_id, tenant_ctx.org_id().as_str(), status)
         .await
         .map_err(|e| ServerError::Internal(format!("failed to list suggestions: {e}")))?;
     Ok(Json(ListSuggestionsResponse {
@@ -917,7 +917,7 @@ async fn approve_one(
 ) -> ServerResult<(SessionSuggestionRecord, String)> {
     let store = SessionSuggestionStore::new(state.db.pool());
     let pending = store
-        .get(suggestion_id, tenant_ctx.tenant_id().as_str())
+        .get(suggestion_id, tenant_ctx.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("failed to load suggestion: {e}")))?
         .filter(|s| s.session_id == session_id)
@@ -928,7 +928,7 @@ async fn approve_one(
     let decided = store
         .resolve(
             suggestion_id,
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             "approved",
             approver_id,
             edited_body,
@@ -1045,7 +1045,7 @@ pub async fn run_auto_approval_sweep_at(state: &AppState, now: i64, delay_secs: 
         }
     };
     for rec in due {
-        let tenant_ctx = tenant_ctx_for(&rec.tenant_id);
+        let tenant_ctx = tenant_ctx_for(&rec.org_id);
         match approve_one(
             state,
             &tenant_ctx,
@@ -1111,7 +1111,7 @@ async fn dismiss_one(
 ) -> ServerResult<SessionSuggestionRecord> {
     let store = SessionSuggestionStore::new(state.db.pool());
     let existing = store
-        .get(suggestion_id, tenant_ctx.tenant_id().as_str())
+        .get(suggestion_id, tenant_ctx.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("failed to load suggestion: {e}")))?
         .filter(|s| s.session_id == session_id)
@@ -1120,7 +1120,7 @@ async fn dismiss_one(
     let decided = store
         .resolve(
             suggestion_id,
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             "dismissed",
             approver_id,
             None,
@@ -1463,7 +1463,7 @@ pub async fn post_agent_message(
                 .create(&NewSessionSuggestion {
                     id: id.clone(),
                     session_id: session_id.clone(),
-                    tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
+                    org_id: tenant_ctx.org_id().as_str().to_string(),
                     grant_id: None,
                     suggester_id: req.from.clone(),
                     suggester_kind: ParticipantKind::PeerAgent.wire_tag().to_string(),

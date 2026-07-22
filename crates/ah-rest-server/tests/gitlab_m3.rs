@@ -115,7 +115,7 @@ async fn seed_gitlab_install(
             platform_org_id: platform_org_id.to_string(),
             platform_base_url: Some(platform_base_url.to_string()),
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(metadata),
             enterprise_id: None,
@@ -132,7 +132,7 @@ async fn seed_project_binding(state: &ah_rest_server::state::AppState) {
             channel_type: "gitlab".to_string(),
             platform_project_id: PROJECT_ID.to_string(),
             platform_project_path: Some(PROJECT_PATH.to_string()),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: WORKSPACE_ID.to_string(),
             bound_by_ah_user_id: "installer".to_string(),
         })
@@ -798,7 +798,7 @@ async fn gitlab_gat_tier_gating_message() {
             id: "i".to_string(),
             channel_type: "gitlab".to_string(),
             bot_handle: "ah-bot".to_string(),
-            tenant_id: "t".to_string(),
+            org_id: "t".to_string(),
             extra,
         };
         let group = real.get_group(&install, "acme-free").await.expect("get_group");

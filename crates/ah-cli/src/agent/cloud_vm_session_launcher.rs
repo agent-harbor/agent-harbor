@@ -140,7 +140,7 @@ pub struct LeaseIdentity {
     /// everything this deployment owns.
     pub deployment_id: String,
     /// Tenant the session belongs to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Team / org id (the `team_id` lease column).
     pub team_id: String,
     /// Region hint persisted on the lease, when known.
@@ -493,7 +493,7 @@ impl CloudVmSessionLauncher {
     async fn decide_and_warn(&self, spec: &VmLaunchSpec) -> IsolationDecision {
         // The disks/snapshots/instances are labelled with the tenant id so a
         // co-tenant cannot mistake another tenant's resources for its own.
-        let tenant_label = &self.identity.tenant_id;
+        let tenant_label = &self.identity.org_id;
         let decision = session_isolation::decide_isolation(
             &self.isolation,
             self.identity.tenant_trust,
@@ -605,7 +605,7 @@ impl CloudVmSessionLauncher {
         let project_id = spec.project_id.clone().unwrap_or_else(|| "ah-local-default".to_string());
         BootstrapPayload::new(
             &spec.vm_name,
-            &spec.tenant_id,
+            &spec.org_id,
             &project_id,
             creator,
             enrollment,
@@ -658,7 +658,7 @@ impl CloudVmSessionLauncher {
         store
             .intend(&IntendParams {
                 lease_id: lease_id.clone(),
-                tenant_id: self.identity.tenant_id.clone(),
+                org_id: self.identity.org_id.clone(),
                 team_id: self.identity.team_id.clone(),
                 orchestrator: self.cloud_id().to_string(),
                 lease_kind: LeaseKind::SessionInstance,
@@ -786,7 +786,7 @@ impl CloudVmSessionLauncher {
 
         let params = IntendParams {
             lease_id: lease_id.clone(),
-            tenant_id: self.identity.tenant_id.clone(),
+            org_id: self.identity.org_id.clone(),
             team_id: self.identity.team_id.clone(),
             orchestrator: self.cloud_id().to_string(),
             lease_kind: LeaseKind::SessionInstance,
@@ -883,7 +883,7 @@ impl CloudVmSessionLauncher {
         session_isolation::record_credential_teardown(
             &self.pool,
             &handle.lease_id,
-            &self.identity.tenant_id,
+            &self.identity.org_id,
         )
         .await;
         info!(
@@ -979,7 +979,7 @@ impl CloudVmSessionLauncher {
         session_isolation::record_credential_teardown(
             &self.pool,
             &handle.lease_id,
-            &self.identity.tenant_id,
+            &self.identity.org_id,
         )
         .await;
         info!(

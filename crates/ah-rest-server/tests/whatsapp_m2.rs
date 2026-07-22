@@ -123,7 +123,7 @@ async fn seed_whatsapp_install(
             platform_org_id: PHONE_NUMBER_ID.to_string(),
             platform_base_url: None,
             access_token_enc: ACCESS_TOKEN.as_bytes().to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(metadata),
             enterprise_id: None,
@@ -245,7 +245,7 @@ async fn whatsapp_install_validates_access_token() {
 
     // Happy path: valid access_token → 200 + row inserted.
     let body = serde_json::json!({
-        "tenant_id": DEFAULT_TENANT_ID,
+        "org_id": DEFAULT_TENANT_ID,
         "phone_number_id": PHONE_NUMBER_ID,
         "business_account_id": BUSINESS_ACCOUNT_ID,
         "access_token": ACCESS_TOKEN,
@@ -338,7 +338,7 @@ async fn whatsapp_install_validates_access_token() {
     });
 
     let bad_body = serde_json::json!({
-        "tenant_id": DEFAULT_TENANT_ID,
+        "org_id": DEFAULT_TENANT_ID,
         "phone_number_id": PHONE_NUMBER_ID,
         "business_account_id": BUSINESS_ACCOUNT_ID,
         "access_token": "WRONG_TOKEN",
@@ -609,7 +609,7 @@ async fn whatsapp_user_bind_rejects_replayed_token() {
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "whatsapp".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         ah_user_id: "user-alice".to_string(),
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + 600,

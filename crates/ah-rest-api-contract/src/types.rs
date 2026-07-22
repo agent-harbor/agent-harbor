@@ -1741,7 +1741,7 @@ pub struct AppendContextFileRequest {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateTaskRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[validate(length(min = 1, message = "Prompt cannot be empty"))]
@@ -2228,7 +2228,7 @@ pub struct TaskLinks {
 pub struct Session {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     pub task: TaskInfo,
@@ -4871,7 +4871,7 @@ pub struct RuntimeCapability {
 
 /// Executor information
 ///
-/// Executors are bound to tenants via the `tenant_id` field. This binding is
+/// Executors are bound to tenants via the `org_id` field. This binding is
 /// established during enrollment and is immutable. Only tasks from the same
 /// tenant can be assigned to an executor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4888,16 +4888,16 @@ pub struct Executor {
     /// The tenant this executor is bound to.
     ///
     /// This is set during enrollment and cannot be changed. Task assignments
-    /// are rejected if the task's tenant_id does not match this value.
+    /// are rejected if the task's org_id does not match this value.
     ///
     /// # Security
     ///
     /// This field enforces tenant isolation at the executor level:
     /// - Tasks can only run on executors of the same tenant
     /// - Cross-tenant access attempts return 403 Forbidden
-    /// - The value is derived from the enrollment token's tenant_id claim
+    /// - The value is derived from the enrollment token's org_id claim
     #[serde(rename = "tenantId", skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
 }
 
 /// Overlay information for executors
@@ -5220,7 +5220,7 @@ pub struct FilterQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     /// Filter sessions by task ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,

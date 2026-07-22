@@ -987,7 +987,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     let identity = crate::agent::cloud_vm_session_launcher::LeaseIdentity {
                         deployment_id: std::env::var("AH_DEPLOYMENT_ID")
                             .unwrap_or_else(|_| "ah-local".to_string()),
-                        tenant_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                        org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
                         team_id: "default".to_string(),
                         region: std::env::var("AH_CLOUD_REGION").ok(),
                         // M10: tenants are mutually untrusted by default — the

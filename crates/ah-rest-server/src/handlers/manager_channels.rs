@@ -558,7 +558,7 @@ fn supervisor_row_from_record(
 ) -> SupervisorChannelRow {
     SupervisorChannelRow {
         id: channel_id.to_string(),
-        tenant_id: String::new(), // resolver is not allowed to leak across tenants in tests; the row id is what indexes the per-row map
+        org_id: String::new(), // resolver is not allowed to leak across tenants in tests; the row id is what indexes the per-row map
         channel_type: rec.channel_type.clone(),
         chat_id: rec.chat_id.clone(),
         purpose: rec.purpose.clone(),

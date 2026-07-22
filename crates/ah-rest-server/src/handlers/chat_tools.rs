@@ -160,7 +160,7 @@ pub struct ChatUserView {
 #[derive(Debug, Clone, Serialize)]
 pub struct AhBindingStatus {
     /// Owning tenant id.
-    pub tenant_id: String,
+    pub org_id: String,
 }
 
 /// Response from `POST /api/v1/chat/tools/get-user`.
@@ -214,7 +214,7 @@ pub async fn get_user(
         .map_err(|e| ServerError::Internal(format!("chat_bindings lookup: {e}")))?
         .filter(|b| b.is_active());
     let ah_binding_status = binding.map(|b| AhBindingStatus {
-        tenant_id: b.tenant_id,
+        org_id: b.org_id,
     });
 
     Ok(Json(GetUserResponse {
@@ -312,7 +312,7 @@ pub async fn list_room_members(
             .map_err(|e| ServerError::Internal(format!("chat_bindings lookup: {e}")))?
             .filter(|b| b.is_active());
         let ah_binding_status = binding.map(|b| AhBindingStatus {
-            tenant_id: b.tenant_id,
+            org_id: b.org_id,
         });
         members.push(RoomMemberView {
             platform_user_id,
@@ -417,7 +417,7 @@ async fn try_slack_conversations_history_fallback(
     // configured Slack API base URL.
     let install = match state
         .chat_org_installs
-        .list_active_for_tenant("slack", tenant.tenant_id().as_str())
+        .list_active_for_tenant("slack", tenant.org_id().as_str())
         .await
     {
         Ok(mut rows) if !rows.is_empty() => rows.remove(0),

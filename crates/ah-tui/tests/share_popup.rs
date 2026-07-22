@@ -65,7 +65,7 @@ impl SessionShareApi for FakeShareApi {
         let grant = ShareGrant {
             id: "grant-1".to_string(),
             session_id: session_id.to_string(),
-            tenant_id: "t".to_string(),
+            org_id: "t".to_string(),
             created_by: None,
             mode: req.mode,
             scope: req.scope,

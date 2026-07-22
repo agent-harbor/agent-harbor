@@ -206,7 +206,7 @@ impl BackstopPoller {
             let _ = notifier
                 .publish(ChannelChangeEvent::Inserted {
                     channel_id: row.id.clone(),
-                    tenant_id: row.tenant_id.clone(),
+                    org_id: row.org_id.clone(),
                 })
                 .await;
         }
@@ -215,7 +215,7 @@ impl BackstopPoller {
             let _ = notifier
                 .publish(ChannelChangeEvent::Deleted {
                     channel_id: id.clone(),
-                    tenant_id: String::new(),
+                    org_id: String::new(),
                 })
                 .await;
         }
@@ -543,7 +543,7 @@ mod tests {
         notifier
             .publish(ChannelChangeEvent::Inserted {
                 channel_id: created.record.id.clone(),
-                tenant_id: tenant_a.tenant_id().as_str().to_string(),
+                org_id: tenant_a.org_id().as_str().to_string(),
             })
             .await
             .expect("publish");
@@ -601,7 +601,7 @@ mod tests {
         notifier
             .publish(ChannelChangeEvent::Deleted {
                 channel_id: created.record.id.clone(),
-                tenant_id: tenant_a.tenant_id().as_str().to_string(),
+                org_id: tenant_a.org_id().as_str().to_string(),
             })
             .await
             .expect("publish");

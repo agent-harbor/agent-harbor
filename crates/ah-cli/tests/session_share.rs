@@ -124,7 +124,7 @@ async fn mint_share(
     let grant = ShareGrant {
         id: id.clone(),
         session_id: session_id.clone(),
-        tenant_id: "default".to_string(),
+        org_id: "default".to_string(),
         created_by: None,
         mode: req.mode,
         scope: req.scope,

@@ -572,7 +572,7 @@ impl Reconciler {
         let team = resource.tags.get("ah-team").cloned().unwrap_or_else(|| tenant.clone());
         let params = ah_local_db::IntendParams {
             lease_id: lease_id.to_string(),
-            tenant_id: tenant,
+            org_id: tenant,
             team_id: team,
             orchestrator: orchestrator_id.to_string(),
             lease_kind: LeaseKind::SessionInstance,

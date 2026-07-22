@@ -58,16 +58,16 @@ const TEST_JWT_SECRET: &str = "test-secret-key-for-jwt-signing-do-not-use-in-pro
 struct Claims {
     sub: String,
     exp: usize,
-    tenant_id: Option<String>,
+    org_id: Option<String>,
     project_id: Option<String>,
     roles: Vec<String>,
 }
 
-fn create_jwt_token(tenant_id: &str) -> String {
+fn create_jwt_token(org_id: &str) -> String {
     let claims = Claims {
         sub: "test-user".to_string(),
         exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
-        tenant_id: Some(tenant_id.to_string()),
+        org_id: Some(org_id.to_string()),
         project_id: None,
         roles: vec!["user".to_string()],
     };

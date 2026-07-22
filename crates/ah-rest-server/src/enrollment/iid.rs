@@ -52,7 +52,7 @@ pub struct AwsIidDocument {
     /// scope the issued SVID without trusting the request's
     /// outer body alone.
     #[serde(rename = "tenantId")]
-    pub tenant_id: String,
+    pub org_id: String,
     /// Optional project identifier.
     #[serde(rename = "projectId", skip_serializing_if = "Option::is_none", default)]
     pub project_id: Option<String>,
@@ -327,7 +327,7 @@ pub struct GcpIidDocument {
     pub project_number: String,
     /// Tenant identifier bound by the provisioner.
     #[serde(rename = "tenantId")]
-    pub tenant_id: String,
+    pub org_id: String,
     /// Optional project identifier.
     #[serde(rename = "projectId", skip_serializing_if = "Option::is_none", default)]
     pub project_id: Option<String>,
@@ -365,7 +365,7 @@ pub struct AzureIidDocument {
     pub resource_group_name: String,
     /// Tenant identifier bound by the provisioner.
     #[serde(rename = "tenantId")]
-    pub tenant_id: String,
+    pub org_id: String,
     /// Optional project identifier.
     #[serde(rename = "projectId", skip_serializing_if = "Option::is_none", default)]
     pub project_id: Option<String>,
@@ -401,7 +401,7 @@ pub struct WorkloadIdentityDocument {
     pub instance_id: String,
     /// Tenant identifier bound by the provisioner.
     #[serde(rename = "tenantId")]
-    pub tenant_id: String,
+    pub org_id: String,
     /// Optional project identifier.
     #[serde(rename = "projectId", skip_serializing_if = "Option::is_none", default)]
     pub project_id: Option<String>,
@@ -511,7 +511,7 @@ mod tests {
             instance_id: "i-deadbeef".to_string(),
             region: "us-east-1".to_string(),
             account_id: "123456789012".to_string(),
-            tenant_id: "tenant-1".to_string(),
+            org_id: "tenant-1".to_string(),
             project_id: None,
             pending_time: Some(0),
         })
@@ -538,7 +538,7 @@ mod tests {
 
         let parsed = verifier.verify(&proof).expect("verify ok");
         assert_eq!(parsed.instance_id, "i-deadbeef");
-        assert_eq!(parsed.tenant_id, "tenant-1");
+        assert_eq!(parsed.org_id, "tenant-1");
     }
 
     #[test]

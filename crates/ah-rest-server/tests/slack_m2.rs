@@ -101,7 +101,7 @@ async fn seed_slack_install(
             platform_org_id: TEAM_ID.to_string(),
             platform_base_url: None,
             access_token_enc: b"xoxb-test-token".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": WEBHOOK_SECRET_PRESEED,
@@ -168,7 +168,7 @@ async fn slack_oauth_install_roundtrip() {
     // (1) GET /install returns a 302 to slack.com/oauth/v2/authorize.
     let resp = http
         .get(format!(
-            "http://{addr}/api/v1/chat/slack/install?tenant_id={DEFAULT_TENANT_ID}"
+            "http://{addr}/api/v1/chat/slack/install?org_id={DEFAULT_TENANT_ID}"
         ))
         .send()
         .await
@@ -457,7 +457,7 @@ async fn slack_user_binding_via_dm_button() {
     let resp = http
         .post(format!("http://{addr}/api/v1/chat/slack/invite-dm"))
         .json(&serde_json::json!({
-            "tenant_id": DEFAULT_TENANT_ID,
+            "org_id": DEFAULT_TENANT_ID,
             "slack_user_id": "U_INVITEE",
         }))
         .send()
@@ -634,7 +634,7 @@ async fn slack_oauth_state_replay_rejected() {
     // (1) Trigger /install → /oauth-callback once.
     let resp = http
         .get(format!(
-            "http://{addr}/api/v1/chat/slack/install?tenant_id={DEFAULT_TENANT_ID}"
+            "http://{addr}/api/v1/chat/slack/install?org_id={DEFAULT_TENANT_ID}"
         ))
         .send()
         .await

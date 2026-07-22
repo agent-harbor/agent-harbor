@@ -52,7 +52,7 @@ use uuid::Uuid;
 /// Sentinel `owner_id` used by every built-in route.
 pub const BUILTIN_OWNER_ID: &str = "builtin";
 
-/// Sentinel `tenant_id` used by built-in routes — the resolver applies
+/// Sentinel `org_id` used by built-in routes — the resolver applies
 /// them uniformly across every tenant by treating the `BuiltInDefault`
 /// scope as in-memory rather than DB-backed, so the tenant id is purely
 /// cosmetic.  We use a fixed string so UI surfaces that group rows by
@@ -89,7 +89,7 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
         // path.
         NotificationRoute {
             id: BUILTIN_CRITICAL_ID,
-            tenant_id: BUILTIN_TENANT_ID.to_string(),
+            org_id: BUILTIN_TENANT_ID.to_string(),
             owner_scope: OwnerScope::BuiltInDefault,
             owner_id: BUILTIN_OWNER_ID.to_string(),
             name: Some("builtin: critical fan-out".to_string()),
@@ -114,7 +114,7 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
         //    them.
         NotificationRoute {
             id: BUILTIN_AUTOMATION_ID,
-            tenant_id: BUILTIN_TENANT_ID.to_string(),
+            org_id: BUILTIN_TENANT_ID.to_string(),
             owner_scope: OwnerScope::BuiltInDefault,
             owner_id: BUILTIN_OWNER_ID.to_string(),
             name: Some("builtin: automation attention".to_string()),
@@ -139,7 +139,7 @@ pub fn builtin_routes() -> Vec<NotificationRoute> {
         //    no notification ever falls through with zero deliveries.
         NotificationRoute {
             id: BUILTIN_CATCHALL_ID,
-            tenant_id: BUILTIN_TENANT_ID.to_string(),
+            org_id: BUILTIN_TENANT_ID.to_string(),
             owner_scope: OwnerScope::BuiltInDefault,
             owner_id: BUILTIN_OWNER_ID.to_string(),
             name: Some("builtin: catch-all to webui inbox".to_string()),

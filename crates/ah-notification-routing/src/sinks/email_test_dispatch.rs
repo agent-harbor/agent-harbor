@@ -37,7 +37,7 @@ use std::sync::Mutex;
 pub struct TestEmailDispatch {
     sent: Mutex<Vec<OutboundEmailMessage>>,
     counter: Mutex<u64>,
-    /// `(tenant_id, correlation_id) -> message_id`.
+    /// `(org_id, correlation_id) -> message_id`.
     thread_roots: Mutex<HashMap<(String, String), String>>,
     /// When set, `send_email` returns this error.
     forced_send_error: Mutex<Option<EmailDispatchError>>,
@@ -64,12 +64,12 @@ impl TestEmailDispatch {
         self.sent.lock().expect("sent lock").clone()
     }
 
-    /// Pre-seed the prior Message-ID for `(tenant_id, correlation_id)`.
+    /// Pre-seed the prior Message-ID for `(org_id, correlation_id)`.
     /// `send_email` later overwrites this entry with the freshly
     /// assigned id so a subsequent send sees the latest leaf.
-    pub fn set_thread_root(&self, tenant_id: &str, correlation_id: &str, message_id: &str) {
+    pub fn set_thread_root(&self, org_id: &str, correlation_id: &str, message_id: &str) {
         self.thread_roots.lock().expect("thread_roots lock").insert(
-            (tenant_id.to_string(), correlation_id.to_string()),
+            (org_id.to_string(), correlation_id.to_string()),
             message_id.to_string(),
         );
     }
@@ -109,7 +109,7 @@ impl EmailSendDispatch for TestEmailDispatch {
         // missing correlation_id ⇒ no thread root recorded.
         if let Some(corr) = message.correlation_id.as_deref() {
             self.thread_roots.lock().expect("thread_roots lock").insert(
-                (message.tenant_id.clone(), corr.to_string()),
+                (message.org_id.clone(), corr.to_string()),
                 message_id.clone(),
             );
         }
@@ -119,14 +119,14 @@ impl EmailSendDispatch for TestEmailDispatch {
 
     async fn lookup_thread_root(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         correlation_id: &str,
     ) -> Result<Option<String>, EmailDispatchError> {
         if let Some(err) = self.forced_lookup_error.lock().expect("forced lock").clone() {
             return Err(EmailDispatchError::Unavailable(err));
         }
         let g = self.thread_roots.lock().expect("thread_roots lock");
-        Ok(g.get(&(tenant_id.to_string(), correlation_id.to_string())).cloned())
+        Ok(g.get(&(org_id.to_string(), correlation_id.to_string())).cloned())
     }
 
     async fn is_available(&self) -> bool {

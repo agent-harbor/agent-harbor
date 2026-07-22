@@ -107,7 +107,7 @@ async fn seed_github_install(
             platform_org_id: ORG_LOGIN.to_string(),
             platform_base_url: None,
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": WEBHOOK_SECRET,
@@ -131,7 +131,7 @@ async fn seed_project_binding(project_store: &ChatProjectBindingStore) {
             channel_type: "github".to_string(),
             platform_project_id: REPO_ID.to_string(),
             platform_project_path: Some(format!("{ORG_LOGIN}/{REPO_NAME}")),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: WORKSPACE_ID.to_string(),
             bound_by_ah_user_id: "installer".to_string(),
         })
@@ -228,7 +228,7 @@ async fn github_app_install_callback() {
     // (1) GET /install — extract the state parameter.
     let resp = http
         .get(format!(
-            "http://{addr}/api/v1/chat/github/install?tenant_id={DEFAULT_TENANT_ID}"
+            "http://{addr}/api/v1/chat/github/install?org_id={DEFAULT_TENANT_ID}"
         ))
         .send()
         .await
@@ -434,7 +434,7 @@ async fn github_project_flow_a_token_bind() {
         DefaultServerDependencies::new(config.clone()).await.expect("deps").into_state();
 
     // Seed install + user binding (the binding isn't strictly required
-    // for Flow A — the token carries ah_user_id/tenant_id — but seeding
+    // for Flow A — the token carries ah_user_id/org_id — but seeding
     // mirrors the production state).
     seed_github_install(
         state.channel_store.as_ref(),
@@ -533,7 +533,7 @@ async fn github_project_flow_a_token_bind() {
     }
     let binding = binding.expect("project binding inserted");
     assert_eq!(binding.workspace_id, WORKSPACE_ID);
-    assert_eq!(binding.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(binding.org_id, DEFAULT_TENANT_ID);
     assert_eq!(binding.platform_project_id, REPO_ID);
 
     // (3) A subsequent inbound from any user routes through the
@@ -631,12 +631,12 @@ async fn github_project_flow_b_workspace_picker() {
 
     let choices = vec![
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-1".to_string(),
             display_name: "acme/web".to_string(),
         },
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-2".to_string(),
             display_name: "acme/infra".to_string(),
         },
@@ -731,7 +731,7 @@ async fn github_project_flow_b_workspace_picker() {
     }
     let binding = binding.expect("binding inserted after picker selection");
     assert_eq!(binding.workspace_id, "ws-1");
-    assert_eq!(binding.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(binding.org_id, DEFAULT_TENANT_ID);
 
     serve.abort();
 }

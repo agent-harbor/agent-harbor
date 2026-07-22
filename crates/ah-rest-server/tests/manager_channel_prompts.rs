@@ -353,13 +353,13 @@ async fn e2e_personal_assistant_dm_disambiguates_workspace() {
         "u-1",
         vec![
             ReachableWorkspace {
-                tenant_id: "t-1".to_string(),
+                org_id: "t-1".to_string(),
                 workspace_id: "acme/web".to_string(),
                 display_name: "acme/web".to_string(),
                 recent_activity: Some("active 5m ago".to_string()),
             },
             ReachableWorkspace {
-                tenant_id: "t-1".to_string(),
+                org_id: "t-1".to_string(),
                 workspace_id: "acme/infra".to_string(),
                 display_name: "acme/infra".to_string(),
                 recent_activity: None,

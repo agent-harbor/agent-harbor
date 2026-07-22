@@ -100,7 +100,7 @@ impl HistoryReaperStats {
 
 /// Per-tenant history reaper.  See module docstring.
 ///
-/// Walks every task in `tenant_id`, applies its
+/// Walks every task in `org_id`, applies its
 /// [`HistoryRetention`](ah_domain_types::scheduled_task::HistoryRetention),
 /// and DELETEs the matching terminal `scheduled_task_runs` rows.
 /// In-flight rows ([`RunState::is_in_flight`]) are always skipped --
@@ -115,19 +115,19 @@ impl HistoryReaperStats {
 /// propagate up.
 pub async fn reap_history(
     store: &ScheduledTasksStore<'_>,
-    tenant_id: &str,
+    org_id: &str,
     now: DateTime<Utc>,
 ) -> Result<HistoryReaperStats, ScheduledTasksDbError> {
     let mut stats = HistoryReaperStats::default();
     // Include disabled rows so soft-deleted tasks still get their
     // history reaped.  The store hides them from REST list by
     // default; the reaper sees them all.
-    let tasks = store.list_tasks(tenant_id, true).await?;
+    let tasks = store.list_tasks(org_id, true).await?;
     for task in tasks {
         if let Err(e) = reap_history_for_task(store, &task, now, &mut stats).await {
             warn!(
                 target: "ah_scheduled_tasks_runtime",
-                tenant_id = %tenant_id,
+                org_id = %org_id,
                 task_id = %task.id,
                 error = %e,
                 "reap_history_for_task failed; continuing with next task",
@@ -136,7 +136,7 @@ pub async fn reap_history(
     }
     debug!(
         target: "ah_scheduled_tasks_runtime",
-        tenant_id = %tenant_id,
+        org_id = %org_id,
         deleted = stats.total_deleted(),
         skipped_inflight = stats.skipped_inflight,
         "history reaper finished",
@@ -170,7 +170,7 @@ async fn reap_history_for_task(
     // O(hundreds) per task, so a 10_000-row cap is safely above what
     // any reasonable deployment will ever accumulate between reaper
     // runs.
-    let all_rows = store.list_runs_filtered(&task.tenant_id, &task.id, None, None, 10_000).await?;
+    let all_rows = store.list_runs_filtered(&task.org_id, &task.id, None, None, 10_000).await?;
 
     // Partition rows so the count-window logic operates only over
     // terminal rows; in-flight rows are recorded separately.
@@ -191,7 +191,7 @@ async fn reap_history_for_task(
         let beyond_count = retention.max_runs.is_some_and(|n| idx >= n as usize);
         let beyond_age = age_cutoff.is_some_and(|cutoff| run.created_at < cutoff);
         if beyond_count || beyond_age {
-            match store.delete_run(&task.tenant_id, &run.id).await {
+            match store.delete_run(&task.org_id, &run.id).await {
                 Ok(0) => {
                     // The row was already gone (race with another
                     // reaper / explicit delete).  Treat as a no-op.

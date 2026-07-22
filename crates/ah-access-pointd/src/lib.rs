@@ -194,7 +194,7 @@ pub struct FleetInventory {
     /// All hosts in this inventory are bound to this tenant. Requests from
     /// other tenants will not see this inventory or its hosts.
     #[serde(default = "default_tenant_id")]
-    pub tenant_id: String,
+    pub org_id: String,
 }
 
 /// Returns the default tenant ID (tenant zero) for single-user mode.
@@ -242,20 +242,20 @@ fn host_from_config(cfg: &FollowerConfig) -> FleetHost {
 
 /// Build an inventory snapshot from configuration.
 ///
-/// The returned inventory includes the tenant_id from the fleet configuration.
+/// The returned inventory includes the org_id from the fleet configuration.
 /// If the fleet is not found in the configuration, the default tenant ID is used.
 pub fn inventory_snapshot(fleet: &str, followers: &[FleetFollowers]) -> FleetInventory {
-    // Find the tenant_id from the fleet configuration, defaulting to tenant zero
-    let tenant_id = followers
+    // Find the org_id from the fleet configuration, defaulting to tenant zero
+    let org_id = followers
         .iter()
         .find(|f| f.fleet == fleet)
-        .map(|f| f.tenant_id.clone())
+        .map(|f| f.org_id.clone())
         .unwrap_or_else(default_tenant_id);
 
     FleetInventory {
         fleet: fleet.to_string(),
         hosts: hosts_from_followers(fleet, followers),
         generated_at: std::time::SystemTime::now().into(),
-        tenant_id,
+        org_id,
     }
 }

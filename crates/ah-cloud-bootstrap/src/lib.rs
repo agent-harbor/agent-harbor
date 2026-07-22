@@ -169,7 +169,7 @@ pub struct BootstrapPayload {
     /// Stable identifier of the VM being bootstrapped.
     pub vm_id: String,
     /// Tenant the VM belongs to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Project within the tenant.
     pub project_id: String,
     /// Per-VM ephemeral creator credential.
@@ -190,7 +190,7 @@ impl BootstrapPayload {
     /// [`SCHEMA_VERSION`].
     pub fn new(
         vm_id: impl Into<String>,
-        tenant_id: impl Into<String>,
+        org_id: impl Into<String>,
         project_id: impl Into<String>,
         creator: CreatorCredential,
         enrollment: EnrollmentDetails,
@@ -198,7 +198,7 @@ impl BootstrapPayload {
         Self {
             schema_version: SCHEMA_VERSION,
             vm_id: vm_id.into(),
-            tenant_id: tenant_id.into(),
+            org_id: org_id.into(),
             project_id: project_id.into(),
             creator,
             enrollment,

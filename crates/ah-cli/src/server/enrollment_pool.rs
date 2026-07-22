@@ -914,7 +914,7 @@ async fn run_enrollment_task(
 /// enrollment daemon opens a bidi control stream and sends a
 /// `ControlMessage::Hello`. The host-side
 /// `access_point::handle_executor_connection` expects this exact
-/// shape: tenant_id from the `AuthzContext`, executor_id derived from
+/// shape: org_id from the `AuthzContext`, executor_id derived from
 /// the bootstrap payload's `vm_id` (so the REST
 /// `/vm-sessions/launch` handler — which polls the presence registry
 /// keyed by `vm_id` — observes the row), and a `HelloAck` returned on
@@ -1004,7 +1004,7 @@ async fn drive_connection(
     activity: &Arc<Mutex<EnrollmentActivity>>,
 ) {
     // SC3 / LR4: derive the Hello payload from the bootstrap.json if
-    // present (vm_id, tenant_id, project_id are pinned there by the
+    // present (vm_id, org_id, project_id are pinned there by the
     // REST `/vm-sessions/launch` mint step). Falls back to the
     // enrollment entry's `name` for legacy operator-edited setups
     // that don't have a bootstrap payload on disk.
@@ -1024,7 +1024,7 @@ async fn drive_connection(
         component = "ah-enrollment-pool",
         enrollment = %name,
         executor_id = %hello_ident.executor_id,
-        tenant_id = %hello_ident.tenant_id,
+        org_id = %hello_ident.org_id,
         "Hello acknowledged; entering heartbeat loop"
     );
 
@@ -1166,7 +1166,7 @@ async fn drive_connection(
 #[derive(Debug, Clone)]
 struct HelloIdentity {
     executor_id: String,
-    tenant_id: String,
+    org_id: String,
     project_id: Option<String>,
 }
 
@@ -1202,14 +1202,14 @@ async fn derive_hello_identity(entry: &EnrollmentEntry) -> HelloIdentity {
             Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
                 Ok(v) => {
                     let vm_id = v.get("vm_id").and_then(|s| s.as_str()).map(|s| s.to_string());
-                    let tenant_id =
-                        v.get("tenant_id").and_then(|s| s.as_str()).map(|s| s.to_string());
+                    let org_id =
+                        v.get("org_id").and_then(|s| s.as_str()).map(|s| s.to_string());
                     let project_id =
                         v.get("project_id").and_then(|s| s.as_str()).map(|s| s.to_string());
-                    if let (Some(vm_id), Some(tenant_id)) = (vm_id, tenant_id) {
+                    if let (Some(vm_id), Some(org_id)) = (vm_id, org_id) {
                         return HelloIdentity {
                             executor_id: vm_id,
-                            tenant_id,
+                            org_id,
                             project_id,
                         };
                     }
@@ -1238,7 +1238,7 @@ async fn derive_hello_identity(entry: &EnrollmentEntry) -> HelloIdentity {
     // Fallback: operator-edited enrollments.toml without BI2 wiring.
     HelloIdentity {
         executor_id: entry.name.clone(),
-        tenant_id: entry.name.clone(),
+        org_id: entry.name.clone(),
         project_id: None,
     }
 }
@@ -1251,7 +1251,7 @@ async fn send_hello_and_await_ack(
     use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello};
     use anyhow::Context;
 
-    let mut authz = AuthzContext::new(ident.tenant_id.clone());
+    let mut authz = AuthzContext::new(ident.org_id.clone());
     if let Some(project) = ident.project_id.as_deref() {
         authz = authz.with_project(project);
     }
@@ -1292,7 +1292,7 @@ async fn send_hello_and_await_ack(
             info!(
                 component = "ah-enrollment-pool",
                 enrollment = %name,
-                tenant_id = %ack.tenant_id,
+                org_id = %ack.org_id,
                 "received HelloAck (authorized)"
             );
             Ok(())
@@ -1708,15 +1708,15 @@ pub mod production_connector {
     async fn persist_authoritative_bootstrap_identity(
         bootstrap_path: &std::path::Path,
         original: &serde_json::Value,
-        tenant_id: &str,
+        org_id: &str,
         project_id: Option<&str>,
         retain_token: bool,
     ) -> Result<()> {
         let mut updated = original.clone();
         let root = updated.as_object_mut().context("bootstrap.json root must be an object")?;
         root.insert(
-            "tenant_id".to_string(),
-            serde_json::Value::String(tenant_id.to_string()),
+            "org_id".to_string(),
+            serde_json::Value::String(org_id.to_string()),
         );
         match project_id {
             Some(project_id) => {
@@ -1767,8 +1767,8 @@ pub mod production_connector {
         if parsed.pointer("/enrollment/token").is_none() {
             return Ok(());
         }
-        let tenant_id = parsed
-            .get("tenant_id")
+        let org_id = parsed
+            .get("org_id")
             .and_then(serde_json::Value::as_str)
             .filter(|value| !value.is_empty())
             .context("cannot remove bootstrap token before authoritative tenant is persisted")?;
@@ -1776,7 +1776,7 @@ pub mod production_connector {
         persist_authoritative_bootstrap_identity(
             bootstrap_path,
             &parsed,
-            tenant_id,
+            org_id,
             project_id,
             false,
         )
@@ -1864,11 +1864,11 @@ pub mod production_connector {
             .get("ca_cert_pem")
             .and_then(|v| v.as_str())
             .context("enrollment response missing ca_cert_pem")?;
-        let tenant_id = body
-            .get("tenant_id")
+        let org_id = body
+            .get("org_id")
             .and_then(|v| v.as_str())
             .filter(|value| !value.is_empty())
-            .context("enrollment response missing tenant_id")?
+            .context("enrollment response missing org_id")?
             .to_string();
         let response_vm_id = body
             .get("vm_id")
@@ -1889,7 +1889,7 @@ pub mod production_connector {
         persist_authoritative_bootstrap_identity(
             bootstrap_path,
             &parsed,
-            &tenant_id,
+            &org_id,
             project_id.as_deref(),
             true,
         )
@@ -1932,7 +1932,7 @@ pub mod production_connector {
         persist_authoritative_bootstrap_identity(
             bootstrap_path,
             &parsed,
-            &tenant_id,
+            &org_id,
             project_id.as_deref(),
             false,
         )
@@ -1997,7 +1997,7 @@ pub mod production_connector {
                 &tokio::fs::read(&path).await.expect("read persisted bootstrap"),
             )
             .expect("parse persisted bootstrap");
-            assert_eq!(persisted["tenant_id"], "tenant-from-server");
+            assert_eq!(persisted["org_id"], "tenant-from-server");
             assert_eq!(persisted["project_id"], "project-from-server");
             assert!(persisted["enrollment"].get("token").is_none());
 

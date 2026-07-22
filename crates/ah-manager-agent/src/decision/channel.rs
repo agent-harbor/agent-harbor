@@ -146,7 +146,7 @@ impl OutboundAffordance {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReachableWorkspace {
     /// Owning tenant id.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Workspace id.
     pub workspace_id: String,
     /// Human-readable label (e.g. `"acme/web"`).
@@ -176,7 +176,7 @@ pub enum ChannelRouting {
     /// Workspace-pinned channel message → `Channel-Message.md`.
     WorkspacePinned {
         /// The pinned tenant.
-        tenant_id: String,
+        org_id: String,
         /// The pinned workspace.
         workspace_id: String,
         /// A short summary of the workspace/project.
@@ -197,7 +197,7 @@ pub enum ChannelRouting {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspacePin {
     /// Owning tenant id.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Workspace id.
     pub workspace_id: String,
 }
@@ -377,7 +377,7 @@ mod tests {
                 state: "running".into(),
             }],
             routing: ChannelRouting::WorkspacePinned {
-                tenant_id: "t-1".into(),
+                org_id: "t-1".into(),
                 workspace_id: "acme/web".into(),
                 workspace_project_summary: Some("The web frontend".into()),
             },
@@ -397,13 +397,13 @@ mod tests {
             routing: ChannelRouting::PersonalAssistantDm {
                 reachable_workspaces: vec![
                     ReachableWorkspace {
-                        tenant_id: "t-1".into(),
+                        org_id: "t-1".into(),
                         workspace_id: "acme/web".into(),
                         display_name: "acme/web".into(),
                         recent_activity: Some("active 5m ago".into()),
                     },
                     ReachableWorkspace {
-                        tenant_id: "t-1".into(),
+                        org_id: "t-1".into(),
                         workspace_id: "acme/infra".into(),
                         display_name: "acme/infra".into(),
                         recent_activity: None,
@@ -471,7 +471,7 @@ mod tests {
     #[tokio::test]
     async fn personal_assistant_prompt_shows_existing_pin() {
         let c = dm_classification(Some(WorkspacePin {
-            tenant_id: "t-1".into(),
+            org_id: "t-1".into(),
             workspace_id: "acme/web".into(),
         }));
         let shared = ChannelSharedContext::with_spec_root("/repo/specs/Public");

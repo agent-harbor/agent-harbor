@@ -166,15 +166,15 @@ fn create_test_token(claims: &Claims, secret: &str) -> String {
 }
 
 /// Create valid claims with 1 hour expiry.
-/// Note: tenant_id must be a valid UUID for multi-tenant mode.
+/// Note: org_id must be a valid UUID for multi-tenant mode.
 fn valid_claims() -> Claims {
     Claims {
         sub: "user-123".to_string(),
         exp: (Utc::now().timestamp() + 3600) as usize,
         iss: None,
         aud: None,
-        // Use a valid UUID format for tenant_id (required in multi-tenant mode)
-        tenant_id: Some("00000000-0000-0000-0000-000000000001".to_string()),
+        // Use a valid UUID format for org_id (required in multi-tenant mode)
+        org_id: Some("00000000-0000-0000-0000-000000000001".to_string()),
         project_id: None,
         roles: vec![],
     }
@@ -187,8 +187,8 @@ fn expired_claims() -> Claims {
         exp: (Utc::now().timestamp() - 7200) as usize,
         iss: None,
         aud: None,
-        // Use a valid UUID format for tenant_id
-        tenant_id: Some("00000000-0000-0000-0000-000000000001".to_string()),
+        // Use a valid UUID format for org_id
+        org_id: Some("00000000-0000-0000-0000-000000000001".to_string()),
         project_id: None,
         roles: vec![],
     }

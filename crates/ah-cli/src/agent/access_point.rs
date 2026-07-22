@@ -731,7 +731,7 @@ impl SessionEntry {
 ///
 /// # Security
 ///
-/// The executor's tenant_id MUST be validated against the SPIFFE certificate
+/// The executor's org_id MUST be validated against the SPIFFE certificate
 /// or enrollment token before an EnrolledExecutor entry is created.
 #[derive(Debug)]
 struct EnrolledExecutor {
@@ -742,7 +742,7 @@ struct EnrolledExecutor {
     ///
     /// Stored for future use in task dispatching and access control.
     #[allow(dead_code)]
-    tenant_id: String,
+    org_id: String,
 
     /// The QUIC connection handle for this executor
     ///
@@ -791,7 +791,7 @@ impl EnrolledExecutor {
     ///
     /// # Security
     ///
-    /// The caller MUST validate the Hello message's tenant_id against the
+    /// The caller MUST validate the Hello message's org_id against the
     /// connection's SPIFFE certificate or enrollment token before calling
     /// this, and MUST have bound `hello.executor_id` to the verified SVID
     /// `vm_id`. `authoritative_tenant_id` is the server-side authoritative
@@ -803,7 +803,7 @@ impl EnrolledExecutor {
     ) -> Self {
         Self {
             executor_id: hello.executor_id.clone(),
-            tenant_id: authoritative_tenant_id.to_string(),
+            org_id: authoritative_tenant_id.to_string(),
             connection,
             resources: hello.resources.clone(),
             labels: hello.labels.clone(),
@@ -843,7 +843,7 @@ impl EnrolledExecutor {
 ///
 /// # Security
 ///
-/// All operations that access executors should verify tenant_id to prevent
+/// All operations that access executors should verify org_id to prevent
 /// cross-tenant data leakage.
 #[derive(Clone, Default)]
 pub struct ExecutorRegistry {
@@ -1639,7 +1639,7 @@ impl AccessPointArgs {
                     .context("connect to already-migrated shared fleet database")?;
                 for statement in [
                     "SELECT node_id FROM server_nodes WHERE 1 = 0",
-                    "SELECT tenant_id, svid_serial FROM executor_gateways WHERE 1 = 0",
+                    "SELECT org_id, svid_serial FROM executor_gateways WHERE 1 = 0",
                     "SELECT serial_hex, tenant, revoked_at FROM issued_svids WHERE 1 = 0",
                     "SELECT command_id, org_id, state FROM commands WHERE 1 = 0",
                 ] {
@@ -2233,7 +2233,7 @@ impl AccessPointArgs {
     ///
     /// 1. Executor connects via QUIC (TLS handshake)
     /// 2. Executor opens control stream and sends Hello message
-    /// 3. Access point validates Hello (tenant_id, capabilities)
+    /// 3. Access point validates Hello (org_id, capabilities)
     /// 4. Access point sends HelloAck and adds executor to registry
     /// 5. Executor sends periodic Heartbeat messages
     /// 6. On disconnect, executor is removed from registry
@@ -2260,15 +2260,15 @@ impl AccessPointArgs {
         pid_file_path: PathBuf,
     ) -> Result<()> {
         // Log the fleet inventory on startup
-        let tenant_id = {
+        let org_id = {
             let inventory = fleet_inventory.read().await;
             debug!(
                 fleet = %inventory.fleet,
                 hosts = ?inventory.hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
-                tenant_id = %inventory.tenant_id,
+                org_id = %inventory.org_id,
                 "Fleet inventory available"
             );
-            inventory.tenant_id.clone()
+            inventory.org_id.clone()
         };
 
         // Parse the listen address
@@ -2335,7 +2335,7 @@ impl AccessPointArgs {
             let registry = executor_registry.clone();
             let presence = executor_presence.clone();
             let inventory = fleet_inventory.clone();
-            let expected_tenant_id = tenant_id.clone();
+            let expected_tenant_id = org_id.clone();
             let db_for_conn = database.clone();
             let router_for_conn = executor_router.clone();
 
@@ -3426,7 +3426,7 @@ async fn authoritative_executor_tenant(
 /// * `connection` - The established QUIC connection
 /// * `registry` - The executor registry to add the executor to
 /// * `inventory` - The fleet inventory (for reference)
-/// * `expected_tenant_id` - The tenant_id to validate against
+/// * `expected_tenant_id` - The org_id to validate against
 ///
 /// # Security
 ///
@@ -3503,7 +3503,7 @@ pub async fn handle_executor_connection(
         );
         // Mirror the existing rejection shape so the executor sees a NACK.
         let nack = HelloAck {
-            tenant_id: hello_data.authz_context.tenant_id.clone(),
+            org_id: hello_data.authz_context.org_id.clone(),
             authorized: false,
             message: Some(format!(
                 "executor_id '{}' does not match verified SVID identity '{}'",
@@ -3526,7 +3526,7 @@ pub async fn handle_executor_connection(
     )
     .await
     {
-        Ok(tenant_id) => tenant_id,
+        Ok(org_id) => org_id,
         Err(err) => {
             warn!(
                 remote = %remote_addr,
@@ -3536,7 +3536,7 @@ pub async fn handle_executor_connection(
                 "rejecting executor connection: SVID is not active in the hosted issuance store"
             );
             let nack = HelloAck {
-                tenant_id: hello_data.authz_context.tenant_id.clone(),
+                org_id: hello_data.authz_context.org_id.clone(),
                 authorized: false,
                 message: Some("executor SVID is unknown, expired, or revoked".to_string()),
                 authorized_at: Utc::now(),
@@ -3546,7 +3546,7 @@ pub async fn handle_executor_connection(
         }
     };
 
-    // Validate tenant_id (additional guard; the cert SAN is the primary
+    // Validate org_id (additional guard; the cert SAN is the primary
     // authority for *identity*, while the expected-tenant check binds the
     // connection to the fleet's tenant). The cert's trust domain governs
     // the tenant namespace.
@@ -3559,7 +3559,7 @@ pub async fn handle_executor_connection(
         );
         // Send rejection via HelloAck
         let nack = HelloAck {
-            tenant_id: hello_data.authz_context.tenant_id.clone(),
+            org_id: hello_data.authz_context.org_id.clone(),
             authorized: false,
             message: Some(format!("tenant validation failed: {}", err)),
             authorized_at: Utc::now(),
@@ -3577,7 +3577,7 @@ pub async fn handle_executor_connection(
     info!(
         executor_id = %executor_id,
         remote = %remote_addr,
-        tenant_id = %hello_data.authz_context.tenant_id,
+        org_id = %hello_data.authz_context.org_id,
         version = %hello_data.version,
         labels = ?hello_data.labels,
         feature_count = hello_data.features.len(),
@@ -3641,7 +3641,7 @@ pub async fn handle_executor_connection(
                 }
                 Ok(claim) => {
                     let nack = HelloAck {
-                        tenant_id: authoritative_tenant_id.clone(),
+                        org_id: authoritative_tenant_id.clone(),
                         authorized: false,
                         message: Some(
                             "executor connection is owned by another gateway".to_string(),
@@ -3657,7 +3657,7 @@ pub async fn handle_executor_connection(
                 }
                 Err(err) => {
                     let nack = HelloAck {
-                        tenant_id: authoritative_tenant_id.clone(),
+                        org_id: authoritative_tenant_id.clone(),
                         authorized: false,
                         message: Some("executor gateway ownership is unavailable".to_string()),
                         authorized_at: Utc::now(),
@@ -3672,7 +3672,7 @@ pub async fn handle_executor_connection(
 
     // Send HelloAck
     let ack = HelloAck {
-        tenant_id: authoritative_tenant_id.clone(),
+        org_id: authoritative_tenant_id.clone(),
         authorized: true,
         message: Some("Welcome to the fleet".to_string()),
         authorized_at: Utc::now(),
@@ -5271,7 +5271,7 @@ mod tests {
 
         // Verify Hello message is correctly structured
         assert_eq!(hello.executor_id, "my-executor");
-        assert_eq!(hello.authz_context.tenant_id, "tenant-abc");
+        assert_eq!(hello.authz_context.org_id, "tenant-abc");
         assert_eq!(
             hello.authz_context.project_id,
             Some("project-xyz".to_string())
@@ -5349,7 +5349,7 @@ mod tests {
         match parsed {
             ControlMessage::Hello(h) => {
                 assert_eq!(h.executor_id, "test-executor");
-                assert_eq!(h.authz_context.tenant_id, "tenant-test");
+                assert_eq!(h.authz_context.org_id, "tenant-test");
                 assert_eq!(h.labels.get("env"), Some(&"test".to_string()));
             }
             _ => panic!("expected Hello message"),
@@ -5360,7 +5360,7 @@ mod tests {
     fn test_hello_ack_serialization() {
         // Test HelloAck message serialization
         let ack = HelloAck {
-            tenant_id: "tenant-xyz".to_string(),
+            org_id: "tenant-xyz".to_string(),
             authorized: true,
             message: Some("Welcome".to_string()),
             authorized_at: Utc::now(),

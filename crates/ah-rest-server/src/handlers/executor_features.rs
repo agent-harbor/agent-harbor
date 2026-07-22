@@ -42,7 +42,7 @@
 //! `Extension<TenantContext>` extractor confirms presence), but the
 //! `executor_features` SQL table is **not tenant-scoped at the schema
 //! level**: executor IDs are globally unique, the M8.d migration
-//! deliberately omitted a `tenant_id` column, and the M8.f matcher does
+//! deliberately omitted a `org_id` column, and the M8.f matcher does
 //! not filter by tenant. The inventory endpoints below therefore
 //! return every advertising executor regardless of the caller's tenant.
 //!

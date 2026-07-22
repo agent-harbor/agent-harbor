@@ -263,7 +263,7 @@ impl<'a> MintAuthority<'a> {
     /// LIVE DB read (never a cached role), so a revoked member is denied at mint.
     async fn authorized(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         acting_org_id: &str,
         user_id: &str,
         permission: &str,
@@ -272,7 +272,7 @@ impl<'a> MintAuthority<'a> {
             return Err(SafetyError::DisallowedPermission(permission.to_string()));
         }
         let member = TeamMembershipStore::new(self.pool)
-            .is_member(tenant_id, acting_org_id, user_id)
+            .is_member(org_id, acting_org_id, user_id)
             .await?;
         Ok(member)
     }
@@ -287,7 +287,7 @@ impl<'a> MintAuthority<'a> {
 pub async fn mint_capability(
     signer: &CapabilitySigner,
     authority: &MintAuthority<'_>,
-    tenant_id: &str,
+    org_id: &str,
     acting_org_id: &str,
     user_id: &str,
     session_id: &str,
@@ -305,7 +305,7 @@ pub async fn mint_capability(
     // (1) The normal live-membership + named-permission check, for EACH granted
     //     verb — this happens BEFORE the capability is signed.
     for p in permissions {
-        if !authority.authorized(tenant_id, acting_org_id, user_id, p).await? {
+        if !authority.authorized(org_id, acting_org_id, user_id, p).await? {
             return Err(SafetyError::Unauthorized);
         }
     }
@@ -904,7 +904,7 @@ impl ah_rest_server::safety_fallback::SessionStopFallback for SafetyControllerFa
         let capability = mint_capability(
             self.controller.signer(),
             &authority,
-            &reg.tenant_id,
+            &reg.org_id,
             &reg.acting_org_id,
             &reg.user_id,
             &reg.session_id,

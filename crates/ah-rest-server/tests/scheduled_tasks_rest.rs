@@ -17,7 +17,7 @@
 //!     required field, unknown enum variant all surface as 4xx; GET /
 //!     PATCH / DELETE on an unknown id surface 404.
 //!   * `duplicate_name_returns_409` — POST with a colliding
-//!     `(tenant_id, name)` pair surfaces 409.
+//!     `(org_id, name)` pair surfaces 409.
 //!   * `patch_status_to_paused_persists` — flipping status via PATCH
 //!     lands in the DB.
 //!   * `patch_with_no_fields_is_noop` — empty PATCH body returns 200
@@ -149,7 +149,7 @@ async fn scheduled_task_crud_round_trip() {
     assert!(created["next_fire_at"].is_null());
     assert!(created["last_fire_at"].is_null());
     assert!(created["last_run_state"].is_null());
-    assert_eq!(created["tenant_id"].as_str(), Some(DEFAULT_TENANT_ID));
+    assert_eq!(created["org_id"].as_str(), Some(DEFAULT_TENANT_ID));
 
     // Server allocated id, created_at, updated_at — clients didn't
     // supply them.  Verify they exist and are non-null.
@@ -238,7 +238,7 @@ async fn tenant_isolation_on_rest() {
     let now = Utc::now();
     let make_task = |tenant: &str, name: &str| ScheduledTask {
         id: uuid::Uuid::now_v7().to_string(),
-        tenant_id: tenant.to_string(),
+        org_id: tenant.to_string(),
         name: name.to_string(),
         description: None,
         status: ScheduledTaskStatus::Enabled,
@@ -307,7 +307,7 @@ async fn tenant_isolation_on_rest() {
         "HTTP list under default tenant must NOT surface tenant-A / -B rows; got {items:?}",
     );
     assert_eq!(items[0]["name"].as_str(), Some("default-row"));
-    assert_eq!(items[0]["tenant_id"].as_str(), Some(DEFAULT_TENANT_ID));
+    assert_eq!(items[0]["org_id"].as_str(), Some(DEFAULT_TENANT_ID));
 }
 
 // ---------------------------------------------------------------------------
@@ -556,7 +556,7 @@ async fn cross_tenant_get_returns_404() {
     let now = Utc::now();
     let task_a = ScheduledTask {
         id: uuid::Uuid::now_v7().to_string(),
-        tenant_id: TENANT_A.to_string(),
+        org_id: TENANT_A.to_string(),
         name: "secret-task".to_string(),
         description: None,
         status: ScheduledTaskStatus::Enabled,

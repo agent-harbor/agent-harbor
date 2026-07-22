@@ -118,9 +118,9 @@ async fn boot_server_with_transport(
     }
 }
 
-fn make_new_agent(tenant_id: &str, workspace_template_id: &str) -> NewDelegatedAgent {
+fn make_new_agent(org_id: &str, workspace_template_id: &str) -> NewDelegatedAgent {
     NewDelegatedAgent {
-        tenant_id: tenant_id.into(),
+        org_id: org_id.into(),
         workspace_id: "ws-1".into(),
         name: "agent".into(),
         purpose: "p".into(),
@@ -164,9 +164,9 @@ fn make_new_agent(tenant_id: &str, workspace_template_id: &str) -> NewDelegatedA
     }
 }
 
-fn make_new_template(tenant_id: &str) -> NewWorkspaceTemplate {
+fn make_new_template(org_id: &str) -> NewWorkspaceTemplate {
     NewWorkspaceTemplate {
-        tenant_id: tenant_id.into(),
+        org_id: org_id.into(),
         name: "tpl".into(),
         description: None,
         components: vec![WorkspaceTemplateComponent::LiteralFile {
@@ -180,11 +180,11 @@ fn make_new_template(tenant_id: &str) -> NewWorkspaceTemplate {
     }
 }
 
-async fn seed_agent(pool: &sqlx::AnyPool, tenant_id: &str) -> String {
+async fn seed_agent(pool: &sqlx::AnyPool, org_id: &str) -> String {
     let store = DelegatedAgentsStore::new(pool);
-    let template = store.create_template(&make_new_template(tenant_id)).await.expect("tpl");
+    let template = store.create_template(&make_new_template(org_id)).await.expect("tpl");
     let agent = store
-        .create_agent(&make_new_agent(tenant_id, &template.id))
+        .create_agent(&make_new_agent(org_id, &template.id))
         .await
         .expect("agent");
     agent.id
@@ -546,7 +546,7 @@ async fn draft_decision_via_rest_tenant_isolated() {
     let tenant_b = "00000000-0000-0000-0000-00000000000b";
     // Boot wires a tenant middleware that injects DEFAULT_TENANT_ID;
     // we seed tenant_a's agent + draft, then assert a request for
-    // an agent whose tenant_id is OTHER than the request's tenant
+    // an agent whose org_id is OTHER than the request's tenant
     // surfaces 404.
     //
     // Because the REST middleware in this test deployment pins the
@@ -595,7 +595,7 @@ async fn draft_decision_via_rest_tenant_isolated() {
     // happy-path side of the isolation).
     let store = DelegatedAgentsStore::new(&h.pool);
     let row = store.get_draft(&draft, tenant_a).await.unwrap().expect("present in tenant_a");
-    assert_eq!(row.tenant_id, tenant_a);
+    assert_eq!(row.org_id, tenant_a);
     // And tenant_b can't see it.
     assert!(store.get_draft(&draft, tenant_b).await.unwrap().is_none());
 }

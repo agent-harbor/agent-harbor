@@ -1190,7 +1190,7 @@ async fn handle_authenticate_with_raw(
 
     Ok(json!({
         "authenticated": true,
-        "tenantId": claims.as_ref().and_then(|c| c.tenant_id.clone()),
+        "tenantId": claims.as_ref().and_then(|c| c.org_id.clone()),
         "projectId": claims.as_ref().and_then(|c| c.project_id.clone())
     }))
 }
@@ -1216,8 +1216,8 @@ async fn handle_session_new(
     }
 
     let mut request = translate_create_request(params)?;
-    if request.tenant_id.is_none() {
-        request.tenant_id = ctx.auth_claims.as_ref().and_then(|c| c.tenant_id.clone());
+    if request.org_id.is_none() {
+        request.org_id = ctx.auth_claims.as_ref().and_then(|c| c.org_id.clone());
     }
     if request.project_id.is_none() {
         request.project_id = ctx.auth_claims.as_ref().and_then(|c| c.project_id.clone());
@@ -1250,7 +1250,7 @@ async fn handle_session_new(
         let mut resp = json!({
             "sessionId": session_id,
             "status": session.session.status.to_string(),
-            "tenantId": session.session.tenant_id,
+            "tenantId": session.session.org_id,
             "projectId": session.session.project_id,
             "workspace": session.session.workspace.mount_path,
             "agent": session.session.agent.display_name.clone().unwrap_or_else(|| session.session.agent.model.clone()),
@@ -1294,8 +1294,8 @@ async fn handle_session_new_stdio(
     }
 
     let mut request = translate_create_request(params)?;
-    if request.tenant_id.is_none() {
-        request.tenant_id = ctx.auth_claims.as_ref().and_then(|c| c.tenant_id.clone());
+    if request.org_id.is_none() {
+        request.org_id = ctx.auth_claims.as_ref().and_then(|c| c.org_id.clone());
     }
     if request.project_id.is_none() {
         request.project_id = ctx.auth_claims.as_ref().and_then(|c| c.project_id.clone());
@@ -1328,7 +1328,7 @@ async fn handle_session_new_stdio(
         let mut resp = json!({
             "sessionId": session_id,
             "status": session.session.status.to_string(),
-            "tenantId": session.session.tenant_id,
+            "tenantId": session.session.org_id,
             "projectId": session.session.project_id,
             "workspace": session.session.workspace.mount_path,
             "agent": session.session.agent.display_name.clone().unwrap_or_else(|| session.session.agent.model.clone()),
@@ -1618,11 +1618,11 @@ async fn handle_session_list(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.project_id.clone())),
-        tenant_id: params
+        org_id: params
             .get("tenantId")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
-            .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.tenant_id.clone())),
+            .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.org_id.clone())),
         task_id: params.get("taskId").and_then(|v| v.as_str()).map(|s| s.to_string()),
         ..FilterQuery::default()
     };
@@ -2304,7 +2304,7 @@ fn session_to_json(session: &Session) -> Value {
     let read_only = matches!(session.status, SessionStatus::Paused);
     json!({
         "id": session.id,
-        "tenantId": session.tenant_id,
+        "tenantId": session.org_id,
         "projectId": session.project_id,
         "status": session.status.to_string(),
         "prompt": session.task.prompt,
@@ -2890,7 +2890,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         .unwrap_or_default();
 
     Ok(CreateTaskRequest {
-        tenant_id: params.get("tenantId").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        org_id: params.get("tenantId").and_then(|v| v.as_str()).map(|s| s.to_string()),
         project_id: params.get("projectId").and_then(|v| v.as_str()).map(|s| s.to_string()),
         prompt,
         repo,

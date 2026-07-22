@@ -467,7 +467,7 @@ async fn hello_features_persisted_and_cleared_via_access_point() {
     match ack {
         ControlMessage::HelloAck(a) => {
             assert!(a.authorized, "executor should be authorized");
-            assert_eq!(a.tenant_id, TEST_TENANT_ID);
+            assert_eq!(a.org_id, TEST_TENANT_ID);
         }
         other => panic!("expected HelloAck, got {other:?}"),
     }
@@ -692,7 +692,7 @@ async fn hello_matching_svid_identity_is_accepted_and_registered() {
     match ack {
         ControlMessage::HelloAck(a) => {
             assert!(a.authorized, "matching SVID identity must be authorized");
-            assert_eq!(a.tenant_id, TEST_TENANT_ID);
+            assert_eq!(a.org_id, TEST_TENANT_ID);
         }
         other => panic!("expected HelloAck, got {other:?}"),
     }

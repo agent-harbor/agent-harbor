@@ -94,7 +94,7 @@ async fn seed_linear_install(
             platform_org_id: workspace_id.to_string(),
             platform_base_url: None,
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": webhook_secret,
@@ -326,7 +326,7 @@ fn synthetic_install(platform_org_id: &str) -> ah_bot_manager::ChatOrgInstall {
         platform_org_id: platform_org_id.to_string(),
         platform_base_url: None,
         access_token_enc: b"placeholder".to_vec(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         installed_by_ah_user_id: "installer".to_string(),
         installed_at: chrono::Utc::now().to_rfc3339(),
         revoked_at: None,

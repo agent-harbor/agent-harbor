@@ -40,7 +40,7 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Deserialize)]
 pub struct InstallRequest {
     /// Tenant the install is being created under.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Realm base URL — `https://<org>.zulipchat.com` (Cloud) or the
     /// self-hosted realm's URL.  Stored on the install row as both
     /// `platform_org_id` (lookup key) and `platform_base_url` (per-call
@@ -96,8 +96,8 @@ pub async fn install(
     Json(req): Json<InstallRequest>,
 ) -> Result<Json<InstallResponse>, ServerError> {
     // 1. Validate request shape.
-    if req.tenant_id.trim().is_empty() {
-        return Err(ServerError::BadRequest("tenant_id is required".to_string()));
+    if req.org_id.trim().is_empty() {
+        return Err(ServerError::BadRequest("org_id is required".to_string()));
     }
     if req.base_url.trim().is_empty() {
         return Err(ServerError::BadRequest("base_url is required".to_string()));
@@ -144,8 +144,8 @@ pub async fn install(
     };
 
     // 3. Encrypt bot_api_key under the tenant's DEK.
-    let tenant_id_obj = TenantId::new(&req.tenant_id)
-        .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id: {e}")))?;
+    let tenant_id_obj = TenantId::new(&req.org_id)
+        .map_err(|e| ServerError::BadRequest(format!("invalid org_id: {e}")))?;
     let tenant_ctx = TenantContext::new(tenant_id_obj);
 
     let api_key_wrapped = state
@@ -207,8 +207,8 @@ pub async fn install(
             platform_org_id: base_url.clone(),
             platform_base_url: Some(base_url.clone()),
             access_token_enc: req.bot_api_key.as_bytes().to_vec(),
-            tenant_id: req.tenant_id.clone(),
-            installed_by_ah_user_id: req.tenant_id.clone(),
+            org_id: req.org_id.clone(),
+            installed_by_ah_user_id: req.org_id.clone(),
             install_metadata: Some(metadata),
             enterprise_id: None,
         })
@@ -260,7 +260,7 @@ fn build_probe_install(req: &InstallRequest, base_url: &str) -> OrgInstall {
         id: "install-probe".to_string(),
         channel_type: ZULIP_CHANNEL_TYPE.to_string(),
         bot_handle: req.bot_full_name.clone().unwrap_or_default(),
-        tenant_id: req.tenant_id.clone(),
+        org_id: req.org_id.clone(),
         extra,
     }
 }
@@ -278,8 +278,8 @@ fn stub_install_for_resolver(
         platform_org_id: base_url.to_string(),
         platform_base_url: Some(base_url.to_string()),
         access_token_enc: req.bot_api_key.as_bytes().to_vec(),
-        tenant_id: req.tenant_id.clone(),
-        installed_by_ah_user_id: req.tenant_id.clone(),
+        org_id: req.org_id.clone(),
+        installed_by_ah_user_id: req.org_id.clone(),
         installed_at: chrono::Utc::now().to_rfc3339(),
         revoked_at: None,
         install_metadata: Some(

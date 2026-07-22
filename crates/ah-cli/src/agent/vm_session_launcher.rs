@@ -392,7 +392,7 @@ fn build_bootstrap_payload(spec: &VmLaunchSpec, ssh_user: &str, purpose: &str) -
     let project_id = spec.project_id.clone().unwrap_or_else(|| "ah-local-default".to_string());
     BootstrapPayload::new(
         &spec.vm_name,
-        &spec.tenant_id,
+        &spec.org_id,
         &project_id,
         creator,
         enrollment,
@@ -813,7 +813,7 @@ mod tests {
             server_url: "http://127.0.0.1:41029".to_string(),
             fleet_url: Some("https://127.0.0.1:34160".to_string()),
             server_ca_pin_sha256: String::new(),
-            tenant_id: "00000000-0000-0000-0000-000000000000".to_string(),
+            org_id: "00000000-0000-0000-0000-000000000000".to_string(),
             project_id: Some("ah-local-default".to_string()),
             runtime_env: BTreeMap::new(),
         }

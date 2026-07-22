@@ -4,8 +4,8 @@
 //! Tests for M5: QUIC control connection tenant context propagation.
 //!
 //! These tests verify that:
-//! 1. Control messages include tenant_id from AuthzContext
-//! 2. Control messages can be validated against expected tenant_id
+//! 1. Control messages include org_id from AuthzContext
+//! 2. Control messages can be validated against expected org_id
 //! 3. Mismatched tenant_ids are detected and rejected
 //! 4. Control message serialization/deserialization works correctly
 
@@ -19,7 +19,7 @@ fn test_authz_context_creation_and_validation() {
         .with_project("project-456")
         .with_role("executor");
 
-    assert_eq!(ctx.tenant_id, "tenant-123");
+    assert_eq!(ctx.org_id, "tenant-123");
     assert_eq!(ctx.project_id, Some("project-456".to_string()));
     assert_eq!(ctx.role, Some("executor".to_string()));
 
@@ -28,7 +28,7 @@ fn test_authz_context_creation_and_validation() {
     assert!(!ctx.matches_tenant("tenant-456"));
 }
 
-/// Test that Hello messages include and validate tenant_id.
+/// Test that Hello messages include and validate org_id.
 #[test]
 fn test_hello_message_tenant_validation() {
     let authz = AuthzContext::new("tenant-123");
@@ -37,7 +37,7 @@ fn test_hello_message_tenant_validation() {
         .with_label("os", "linux");
 
     assert_eq!(hello.executor_id, "executor-1");
-    assert_eq!(hello.authz_context.tenant_id, "tenant-123");
+    assert_eq!(hello.authz_context.org_id, "tenant-123");
 
     // Validation should succeed for correct tenant
     assert!(hello.validate_tenant("tenant-123").is_ok());
@@ -53,27 +53,27 @@ fn test_hello_message_tenant_validation() {
     );
 }
 
-/// Test that HelloAck messages carry tenant_id.
+/// Test that HelloAck messages carry org_id.
 #[test]
 fn test_hello_ack_includes_tenant() {
     let ack = HelloAck {
-        tenant_id: "tenant-789".to_string(),
+        org_id: "tenant-789".to_string(),
         authorized: true,
         message: Some("Welcome".to_string()),
         authorized_at: chrono::Utc::now(),
     };
 
-    assert_eq!(ack.tenant_id, "tenant-789");
+    assert_eq!(ack.org_id, "tenant-789");
     assert!(ack.authorized);
 }
 
-/// Test that Heartbeat messages include and validate tenant_id.
+/// Test that Heartbeat messages include and validate org_id.
 #[test]
 fn test_heartbeat_tenant_validation() {
     let authz = AuthzContext::new("tenant-abc");
     let heartbeat = Heartbeat::new(authz, 2, 8).with_load(0.5);
 
-    assert_eq!(heartbeat.authz_context.tenant_id, "tenant-abc");
+    assert_eq!(heartbeat.authz_context.org_id, "tenant-abc");
     assert_eq!(heartbeat.running_tasks, 2);
     assert_eq!(heartbeat.free_slots, 8);
     assert_eq!(heartbeat.load, Some(0.5));
@@ -96,31 +96,31 @@ fn test_goodbye_includes_tenant() {
     let authz = AuthzContext::new("tenant-final");
     let goodbye = Goodbye::new(authz, "shutdown");
 
-    assert_eq!(goodbye.authz_context.tenant_id, "tenant-final");
+    assert_eq!(goodbye.authz_context.org_id, "tenant-final");
     assert_eq!(goodbye.reason, "shutdown");
 }
 
-/// Test ControlMessage enum tenant_id extraction.
+/// Test ControlMessage enum org_id extraction.
 #[test]
 fn test_control_message_tenant_extraction() {
     let authz = AuthzContext::new("tenant-test");
 
     let hello = ControlMessage::Hello(Hello::new("exec-1", authz.clone()));
-    assert_eq!(hello.tenant_id(), Some("tenant-test"));
+    assert_eq!(hello.org_id(), Some("tenant-test"));
 
     let ack = ControlMessage::HelloAck(HelloAck {
-        tenant_id: "tenant-test".to_string(),
+        org_id: "tenant-test".to_string(),
         authorized: true,
         message: None,
         authorized_at: chrono::Utc::now(),
     });
-    assert_eq!(ack.tenant_id(), Some("tenant-test"));
+    assert_eq!(ack.org_id(), Some("tenant-test"));
 
     let heartbeat = ControlMessage::Heartbeat(Heartbeat::new(authz.clone(), 0, 10));
-    assert_eq!(heartbeat.tenant_id(), Some("tenant-test"));
+    assert_eq!(heartbeat.org_id(), Some("tenant-test"));
 
     let goodbye = ControlMessage::Goodbye(Goodbye::new(authz, "done"));
-    assert_eq!(goodbye.tenant_id(), Some("tenant-test"));
+    assert_eq!(goodbye.org_id(), Some("tenant-test"));
 }
 
 /// Test ControlMessage tenant validation.
@@ -162,7 +162,7 @@ fn test_control_message_serialization() -> Result<()> {
     // Deserialize back
     let deserialized: ControlMessage = serde_json::from_str(&json)?;
     assert_eq!(deserialized, hello);
-    assert_eq!(deserialized.tenant_id(), Some("tenant-serial"));
+    assert_eq!(deserialized.org_id(), Some("tenant-serial"));
 
     // Verify tenant validation still works
     assert!(deserialized.validate_tenant("tenant-serial").is_ok());
@@ -183,7 +183,7 @@ fn test_heartbeat_serialization_with_load() -> Result<()> {
 
     let deserialized: ControlMessage = serde_json::from_str(&json)?;
     if let ControlMessage::Heartbeat(hb) = deserialized {
-        assert_eq!(hb.authz_context.tenant_id, "tenant-load");
+        assert_eq!(hb.authz_context.org_id, "tenant-load");
         assert_eq!(hb.load, Some(0.73));
         assert_eq!(hb.running_tasks, 5);
         assert_eq!(hb.free_slots, 10);
@@ -211,7 +211,7 @@ fn test_tenant_validation_errors() {
     let missing = TenantValidationError::Missing;
     assert_eq!(
         missing.to_string(),
-        "tenant_id missing from control message"
+        "org_id missing from control message"
     );
 }
 
@@ -226,8 +226,8 @@ fn test_hello_inequality_by_tenant() {
 
     assert_ne!(hello1, hello2);
     assert_ne!(
-        hello1.authz_context.tenant_id,
-        hello2.authz_context.tenant_id
+        hello1.authz_context.org_id,
+        hello2.authz_context.org_id
     );
 }
 
@@ -247,7 +247,7 @@ fn test_hello_with_full_metadata() {
         .with_label("zone", "us-central1-a");
 
     assert_eq!(hello.executor_id, "gpu-node-7");
-    assert_eq!(hello.authz_context.tenant_id, "tenant-complex");
+    assert_eq!(hello.authz_context.org_id, "tenant-complex");
     assert_eq!(
         hello.authz_context.project_id,
         Some("ml-training".to_string())
@@ -275,26 +275,26 @@ fn test_all_control_messages_round_trip() -> Result<()> {
 
     // Test HelloAck
     let ack = ControlMessage::HelloAck(HelloAck {
-        tenant_id: "tenant-round-trip".to_string(),
+        org_id: "tenant-round-trip".to_string(),
         authorized: true,
         message: Some("OK".to_string()),
         authorized_at: chrono::Utc::now(),
     });
     let json = serde_json::to_string(&ack)?;
     let deserialized: ControlMessage = serde_json::from_str(&json)?;
-    assert_eq!(deserialized.tenant_id(), Some("tenant-round-trip"));
+    assert_eq!(deserialized.org_id(), Some("tenant-round-trip"));
 
     // Test Heartbeat
     let heartbeat = ControlMessage::Heartbeat(Heartbeat::new(authz.clone(), 3, 7));
     let json = serde_json::to_string(&heartbeat)?;
     let deserialized: ControlMessage = serde_json::from_str(&json)?;
-    assert_eq!(deserialized.tenant_id(), Some("tenant-round-trip"));
+    assert_eq!(deserialized.org_id(), Some("tenant-round-trip"));
 
     // Test Goodbye
     let goodbye = ControlMessage::Goodbye(Goodbye::new(authz, "test complete"));
     let json = serde_json::to_string(&goodbye)?;
     let deserialized: ControlMessage = serde_json::from_str(&json)?;
-    assert_eq!(deserialized.tenant_id(), Some("tenant-round-trip"));
+    assert_eq!(deserialized.org_id(), Some("tenant-round-trip"));
 
     Ok(())
 }

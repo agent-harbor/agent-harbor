@@ -142,7 +142,7 @@ impl TaskController for RecordingController {
 
 fn make_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "moderated driving".into(),
         repo: RepoConfig {
@@ -1290,7 +1290,7 @@ fn principal(sub: &str) -> RequestPrincipal {
         exp: 9_999_999_999,
         iss: None,
         aud: None,
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         roles: vec![],
     }))
@@ -1611,13 +1611,13 @@ impl ah_notification_routing::NotificationRouter for RecordingNotifier {
         use ah_notification_routing::{Notification, NotificationRecipient, NotificationState};
         let snapshot = notif.clone();
         self.published.lock().unwrap().push(notif);
-        let tenant_id = match &snapshot.recipient {
-            NotificationRecipient::Role { tenant_id, .. } => tenant_id.clone(),
+        let org_id = match &snapshot.recipient {
+            NotificationRecipient::Role { org_id, .. } => org_id.clone(),
             _ => "tenant".to_string(),
         };
         Ok(Notification {
             id: uuid::Uuid::new_v4(),
-            tenant_id,
+            org_id,
             recipient: snapshot.recipient,
             kind: snapshot.kind,
             urgency: snapshot.urgency,

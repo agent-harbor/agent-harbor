@@ -274,7 +274,7 @@ mod tests {
         // We need a Notification too; build a minimal one.
         let notif = Notification {
             id: notif_id,
-            tenant_id: "t".to_string(),
+            org_id: "t".to_string(),
             recipient: crate::model::NotificationRecipient::User("u".to_string()),
             kind: crate::model::NotificationKind::General,
             urgency: crate::model::Urgency::Low,

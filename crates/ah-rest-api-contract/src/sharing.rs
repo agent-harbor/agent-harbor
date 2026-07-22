@@ -473,7 +473,7 @@ pub struct ShareGrant {
     /// The session this grant authorizes reaching.
     pub session_id: String,
     /// The owning tenant.
-    pub tenant_id: String,
+    pub org_id: String,
     /// The owner who minted the share (`ah_user_id`), when known. `None` in
     /// single-user OSS mode where there is no distinct user identity.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1294,7 +1294,7 @@ mod tests {
         let mut grant = ShareGrant {
             id: "g1".into(),
             session_id: "S1".into(),
-            tenant_id: "t".into(),
+            org_id: "t".into(),
             created_by: None,
             mode: ShareMode::View,
             scope: ShareScope::SignedIn,

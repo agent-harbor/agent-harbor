@@ -97,7 +97,7 @@ async fn wait_for_health(base_url: &str) {
 /// via a request field.
 fn task_request(prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: prompt.to_string(),
         repo: RepoConfig {

@@ -11,8 +11,8 @@
 //!   the default.
 //!
 //! - **Multi-Tenant Mode** (default for PostgreSQL): JWT required, tenant ID
-//!   is extracted from the `tenant_id` claim. Requests without valid JWT are
-//!   rejected with 401 Unauthorized. Requests with JWT but missing tenant_id
+//!   is extracted from the `org_id` claim. Requests without valid JWT are
+//!   rejected with 401 Unauthorized. Requests with JWT but missing org_id
 //!   claim are rejected with 403 Forbidden.
 //!
 //! # Security Model
@@ -199,7 +199,7 @@ pub async fn tenant_middleware(
                 client_ip = %client_ip,
                 method = %method_for_audit,
                 path = %path_for_audit,
-                tenant_id = %tenant_ctx.tenant_id().as_str(),
+                org_id = %tenant_ctx.org_id().as_str(),
                 auth_mode = ?auth_mode,
                 "authenticated request"
             );
@@ -573,7 +573,7 @@ async fn resolve_tenant_from_request_credentials(
             ah_platform_api::middleware::get_member_role(
                 pool,
                 &claims.sub,
-                tenant.tenant_id().as_str(),
+                tenant.org_id().as_str(),
             )
             .await
             .map_err(|error| TenantError::Forbidden(error.to_string()))?,
@@ -604,12 +604,12 @@ fn resolve_tenant_from_sdk_token(
     let claims = issuer
         .validate(token)
         .map_err(|err| TenantError::Unauthorized(format!("Invalid SDK token: {err}")))?;
-    let tenant_id = claims.tenant_id.ok_or_else(|| {
+    let org_id = claims.org_id.ok_or_else(|| {
         TenantError::Forbidden("SDK token is missing tenant scope in multi-tenant mode".to_string())
     })?;
-    let tenant_id = TenantId::new(tenant_id)
+    let org_id = TenantId::new(org_id)
         .map_err(|err| TenantError::Forbidden(format!("SDK token tenant is invalid: {err}")))?;
-    Ok(TenantContext::new(tenant_id))
+    Ok(TenantContext::new(org_id))
 }
 
 async fn resolve_tenant_from_hosted_fixture_session(
@@ -631,10 +631,10 @@ async fn resolve_tenant_from_hosted_fixture_session(
             return Err(TenantError::Forbidden("CSRF token is invalid".to_string()));
         }
     }
-    let tenant_id = TenantId::new(&session.tenant_id)
+    let org_id = TenantId::new(&session.org_id)
         .map_err(|err| TenantError::Forbidden(format!("Invalid hosted session tenant: {err}")))?;
     Ok((
-        TenantContext::new(tenant_id),
+        TenantContext::new(org_id),
         AuthenticatedTenantPrincipal {
             user_id: Some(user.id),
             role: Some(user.role),
@@ -698,10 +698,10 @@ async fn resolve_tenant_from_real_hosted_session(
     let (org_id, role) = binding.ok_or_else(|| {
         TenantError::Forbidden("User has no active organization membership".to_string())
     })?;
-    let tenant_id = TenantId::new(&org_id)
+    let org_id = TenantId::new(&org_id)
         .map_err(|error| TenantError::Forbidden(format!("Invalid hosted organization: {error}")))?;
     Ok((
-        TenantContext::new(tenant_id),
+        TenantContext::new(org_id),
         AuthenticatedTenantPrincipal {
             user_id: Some(session.user.user_id),
             role: Some(role),
@@ -722,18 +722,18 @@ fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
 
 /// Extract TenantContext from validated JWT claims.
 fn extract_tenant_from_claims(claims: &Claims) -> Result<TenantContext, TenantError> {
-    let tenant_id_str = claims.tenant_id.as_ref().ok_or_else(|| {
+    let tenant_id_str = claims.org_id.as_ref().ok_or_else(|| {
         TenantError::Forbidden(
-            "JWT token is missing tenant_id claim. Multi-tenant access requires tenant binding."
+            "JWT token is missing org_id claim. Multi-tenant access requires tenant binding."
                 .to_string(),
         )
     })?;
 
-    // Validate tenant_id format (must be valid UUID)
-    let tenant_id = TenantId::new(tenant_id_str)
-        .map_err(|e| TenantError::Forbidden(format!("Invalid tenant_id in JWT claims: {}", e)))?;
+    // Validate org_id format (must be valid UUID)
+    let org_id = TenantId::new(tenant_id_str)
+        .map_err(|e| TenantError::Forbidden(format!("Invalid org_id in JWT claims: {}", e)))?;
 
-    Ok(TenantContext::new(tenant_id))
+    Ok(TenantContext::new(org_id))
 }
 
 /// Error type for tenant resolution failures.
@@ -807,7 +807,7 @@ mod tests {
         assert!(result.is_ok());
         let tenant_ctx = result.unwrap();
         assert_eq!(
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             ah_local_db::DEFAULT_TENANT_ID
         );
     }
@@ -898,10 +898,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_multi_tenant_accepts_tenant_scoped_sdk_token() {
-        let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
+        let org_id = "123e4567-e89b-12d3-a456-426614174000";
         let issuer = Arc::new(SdkTokenIssuer::with_secret(b"tenant-sdk-secret".to_vec()));
         let token = issuer
-            .mint_manager_token_for_tenant("task-1", Some(tenant_id))
+            .mint_manager_token_for_tenant("task-1", Some(org_id))
             .expect("mint tenant SDK token");
         let config = TenantMiddlewareConfig {
             deployment_mode: DeploymentMode::MultiTenant,
@@ -926,7 +926,7 @@ mod tests {
         )
         .await
         .expect("tenant SDK token should resolve tenant context");
-        assert_eq!(tenant_ctx.tenant_id().as_str(), tenant_id);
+        assert_eq!(tenant_ctx.org_id().as_str(), org_id);
     }
 
     #[tokio::test]
@@ -962,7 +962,7 @@ mod tests {
             .await
             .expect("tenant context");
             assert_eq!(
-                tenant_ctx.tenant_id().as_str(),
+                tenant_ctx.org_id().as_str(),
                 ah_local_db::DEFAULT_TENANT_ID
             );
         }
@@ -1041,7 +1041,7 @@ mod tests {
             exp: 9999999999,
             iss: None,
             aud: None,
-            tenant_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
+            org_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
             project_id: None,
             roles: vec![],
         };
@@ -1050,7 +1050,7 @@ mod tests {
         assert!(result.is_ok());
         let tenant_ctx = result.unwrap();
         assert_eq!(
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             "123e4567-e89b-12d3-a456-426614174000"
         );
     }
@@ -1062,7 +1062,7 @@ mod tests {
             exp: 9999999999,
             iss: None,
             aud: None,
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             roles: vec![],
         };
@@ -1071,7 +1071,7 @@ mod tests {
         assert!(result.is_err());
         match result {
             Err(TenantError::Forbidden(msg)) => {
-                assert!(msg.contains("missing tenant_id"));
+                assert!(msg.contains("missing org_id"));
             }
             _ => panic!("Expected Forbidden error"),
         }
@@ -1084,7 +1084,7 @@ mod tests {
             exp: 9999999999,
             iss: None,
             aud: None,
-            tenant_id: Some("not-a-valid-uuid".to_string()),
+            org_id: Some("not-a-valid-uuid".to_string()),
             project_id: None,
             roles: vec![],
         };
@@ -1093,7 +1093,7 @@ mod tests {
         assert!(result.is_err());
         match result {
             Err(TenantError::Forbidden(msg)) => {
-                assert!(msg.contains("Invalid tenant_id"));
+                assert!(msg.contains("Invalid org_id"));
             }
             _ => panic!("Expected Forbidden error"),
         }

@@ -141,7 +141,7 @@ mod tests {
     fn sample_notification(tenant: &str) -> Notification {
         Notification {
             id: Uuid::now_v7(),
-            tenant_id: tenant.to_string(),
+            org_id: tenant.to_string(),
             recipient: NotificationRecipient::User("user-1".to_string()),
             kind: NotificationKind::TaskCompletion,
             urgency: Urgency::Medium,

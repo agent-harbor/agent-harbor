@@ -79,7 +79,7 @@ impl InvalidationStream {
             .map_err(|e| SyncError::Sse(e.to_string()))?
             .header("authorization", &format!("Bearer {}", transport.bearer()))
             .map_err(|e| SyncError::Sse(e.to_string()))?;
-        if let Some(tenant) = transport.tenant_id() {
+        if let Some(tenant) = transport.org_id() {
             builder = builder
                 .header("x-tenant-id", tenant)
                 .map_err(|e| SyncError::Sse(e.to_string()))?;

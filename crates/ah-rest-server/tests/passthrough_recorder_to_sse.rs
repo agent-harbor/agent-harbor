@@ -313,7 +313,7 @@ impl PassthroughRecorderTestHarness {
                 devcontainer_path: None,
                 resources: None,
             },
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             labels: std::collections::HashMap::new(),
             workspace: None,

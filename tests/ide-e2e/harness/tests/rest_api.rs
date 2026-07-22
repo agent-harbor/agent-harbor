@@ -116,7 +116,7 @@ async fn create_m3_server(temp: &Path) -> anyhow::Result<RunningServer> {
 
 fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: prompt.to_string(),
         repo: RepoConfig {

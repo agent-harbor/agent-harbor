@@ -51,7 +51,7 @@ pub struct ChatOrgInstall {
     /// Envelope-encrypted (M2+) or opaque (M1) access-token bytes.
     pub access_token_enc: Vec<u8>,
     /// Tenant the install belongs to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// AH user who initiated the install (audit).
     pub installed_by_ah_user_id: String,
     /// RFC3339 timestamp of install.
@@ -101,7 +101,7 @@ pub struct CreateOrgInstallParams {
     /// Access-token bytes (opaque for M1; encrypted in M2).
     pub access_token_enc: Vec<u8>,
     /// Tenant id.
-    pub tenant_id: String,
+    pub org_id: String,
     /// AH user id of the installer.
     pub installed_by_ah_user_id: String,
     /// Optional JSON metadata.
@@ -147,7 +147,7 @@ impl ChatOrgInstallStore {
             r#"
             INSERT INTO chat_org_installs
                 (channel_id, channel_type, platform_org_id, platform_base_url,
-                 access_token_enc, tenant_id, installed_by_ah_user_id,
+                 access_token_enc, org_id, installed_by_ah_user_id,
                  installed_at, revoked_at, install_metadata, enterprise_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
             "#,
@@ -157,7 +157,7 @@ impl ChatOrgInstallStore {
         .bind(&params.platform_org_id)
         .bind(params.platform_base_url.as_deref())
         .bind(&params.access_token_enc)
-        .bind(&params.tenant_id)
+        .bind(&params.org_id)
         .bind(&params.installed_by_ah_user_id)
         .bind(&now)
         .bind(metadata_text.as_deref())
@@ -168,7 +168,7 @@ impl ChatOrgInstallStore {
         self.get_active(
             &params.channel_type,
             &params.platform_org_id,
-            &params.tenant_id,
+            &params.org_id,
         )
         .await?
         .ok_or(ChatOrgInstallError::NotFound)
@@ -179,21 +179,21 @@ impl ChatOrgInstallStore {
         &self,
         channel_type: &str,
         platform_org_id: &str,
-        tenant_id: &str,
+        org_id: &str,
     ) -> Result<Option<ChatOrgInstall>, ChatOrgInstallError> {
         let row = sqlx::query(
             r#"
             SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
-                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   access_token_enc, org_id, installed_by_ah_user_id,
                    installed_at, revoked_at, install_metadata, enterprise_id
             FROM chat_org_installs
-            WHERE channel_type = ? AND platform_org_id = ? AND tenant_id = ?
+            WHERE channel_type = ? AND platform_org_id = ? AND org_id = ?
               AND revoked_at IS NULL
             "#,
         )
         .bind(channel_type)
         .bind(platform_org_id)
-        .bind(tenant_id)
+        .bind(org_id)
         .fetch_optional(self.db.pool())
         .await?;
         Ok(row.map(row_to_install))
@@ -211,7 +211,7 @@ impl ChatOrgInstallStore {
         let rows = sqlx::query(
             r#"
             SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
-                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   access_token_enc, org_id, installed_by_ah_user_id,
                    installed_at, revoked_at, install_metadata, enterprise_id
             FROM chat_org_installs
             WHERE channel_type = ? AND revoked_at IS NULL
@@ -224,26 +224,26 @@ impl ChatOrgInstallStore {
         Ok(rows.into_iter().map(row_to_install).collect())
     }
 
-    /// List every active install for `tenant_id` matching `channel_type`.
+    /// List every active install for `org_id` matching `channel_type`.
     /// Used by M2's `invite-dm` handler to resolve the workspace token
     /// when a tenant admin wants to message a Slack user.
     pub async fn list_active_for_tenant(
         &self,
         channel_type: &str,
-        tenant_id: &str,
+        org_id: &str,
     ) -> Result<Vec<ChatOrgInstall>, ChatOrgInstallError> {
         let rows = sqlx::query(
             r#"
             SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
-                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   access_token_enc, org_id, installed_by_ah_user_id,
                    installed_at, revoked_at, install_metadata, enterprise_id
             FROM chat_org_installs
-            WHERE channel_type = ? AND tenant_id = ? AND revoked_at IS NULL
+            WHERE channel_type = ? AND org_id = ? AND revoked_at IS NULL
             ORDER BY installed_at DESC
             "#,
         )
         .bind(channel_type)
-        .bind(tenant_id)
+        .bind(org_id)
         .fetch_all(self.db.pool())
         .await?;
         Ok(rows.into_iter().map(row_to_install).collect())
@@ -261,7 +261,7 @@ impl ChatOrgInstallStore {
         let row = sqlx::query(
             r#"
             SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
-                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   access_token_enc, org_id, installed_by_ah_user_id,
                    installed_at, revoked_at, install_metadata, enterprise_id
             FROM chat_org_installs
             WHERE channel_type = ? AND platform_org_id = ? AND revoked_at IS NULL
@@ -289,7 +289,7 @@ impl ChatOrgInstallStore {
         let row = sqlx::query(
             r#"
             SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
-                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   access_token_enc, org_id, installed_by_ah_user_id,
                    installed_at, revoked_at, install_metadata, enterprise_id
             FROM chat_org_installs
             WHERE channel_type = ? AND enterprise_id = ? AND revoked_at IS NULL
@@ -448,7 +448,7 @@ impl ChatOrgInstallStore {
         let row = sqlx::query(
             r#"
             SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
-                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   access_token_enc, org_id, installed_by_ah_user_id,
                    installed_at, revoked_at, install_metadata, enterprise_id
             FROM chat_org_installs
             WHERE id = ?
@@ -473,7 +473,7 @@ impl ChatOrgInstallStore {
         let rows = sqlx::query(
             r#"
             SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
-                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   access_token_enc, org_id, installed_by_ah_user_id,
                    installed_at, revoked_at, install_metadata, enterprise_id
             FROM chat_org_installs
             WHERE channel_type = ? AND revoked_at IS NULL
@@ -596,7 +596,7 @@ impl ChatOrgInstallStore {
         let rows = sqlx::query(
             r#"
             SELECT id, channel_id, channel_type, platform_org_id, platform_base_url,
-                   access_token_enc, tenant_id, installed_by_ah_user_id,
+                   access_token_enc, org_id, installed_by_ah_user_id,
                    installed_at, revoked_at, install_metadata, enterprise_id
             FROM chat_org_installs
             WHERE channel_type = ? AND revoked_at IS NULL
@@ -669,7 +669,7 @@ fn row_to_install(row: sqlx::any::AnyRow) -> ChatOrgInstall {
         platform_org_id: row.try_get("platform_org_id").unwrap_or_default(),
         platform_base_url: row.try_get("platform_base_url").ok(),
         access_token_enc: row.try_get::<Vec<u8>, _>("access_token_enc").unwrap_or_default(),
-        tenant_id: row.try_get("tenant_id").unwrap_or_default(),
+        org_id: row.try_get("org_id").unwrap_or_default(),
         installed_by_ah_user_id: row.try_get("installed_by_ah_user_id").unwrap_or_default(),
         installed_at: row.try_get("installed_at").unwrap_or_default(),
         revoked_at: row.try_get("revoked_at").ok(),

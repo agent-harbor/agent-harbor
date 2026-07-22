@@ -70,7 +70,7 @@ async fn require_agent_in_tenant(
     tenant_ctx: &TenantContext,
     agent_id: &str,
 ) -> Result<ah_domain_types::delegated_agent::DelegatedAgent, axum::response::Response> {
-    match store(state).get_agent(agent_id, tenant_ctx.tenant_id().as_str()).await {
+    match store(state).get_agent(agent_id, tenant_ctx.org_id().as_str()).await {
         Ok(Some(a)) => Ok(a),
         Ok(None) => Err(not_found_for("delegated_agent", agent_id)),
         Err(e) => Err(db_error(e)),
@@ -112,7 +112,7 @@ pub async fn update_rate_quotas(
         ..Default::default()
     };
     match store(&state)
-        .update_agent(&agent_id, tenant_ctx.tenant_id().as_str(), &patch)
+        .update_agent(&agent_id, tenant_ctx.org_id().as_str(), &patch)
         .await
     {
         Ok(updated) => {
@@ -153,19 +153,19 @@ pub async fn update_cost_budget(
         ..Default::default()
     };
     let store = store(&state);
-    if let Err(e) = store.update_agent(&agent_id, tenant_ctx.tenant_id().as_str(), &patch).await {
+    if let Err(e) = store.update_agent(&agent_id, tenant_ctx.org_id().as_str(), &patch).await {
         return db_error(e);
     }
     if body.clear_paused_due_to_cost_budget {
         if let Err(e) = store
-            .set_paused_due_to_cost_budget(&agent_id, tenant_ctx.tenant_id().as_str(), false)
+            .set_paused_due_to_cost_budget(&agent_id, tenant_ctx.org_id().as_str(), false)
             .await
         {
             return db_error(e);
         }
     }
     // Re-fetch so the response carries the latest pause flag.
-    match store.get_agent(&agent_id, tenant_ctx.tenant_id().as_str()).await {
+    match store.get_agent(&agent_id, tenant_ctx.org_id().as_str()).await {
         Ok(Some(a)) => (StatusCode::OK, Json(serde_json::to_value(a).unwrap())).into_response(),
         Ok(None) => not_found_for("delegated_agent", &agent_id),
         Err(e) => db_error(e),
@@ -179,7 +179,7 @@ pub async fn update_cost_budget(
 #[derive(Debug, Clone, Serialize)]
 pub struct QuotaStatusBody {
     pub agent_id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     /// Outbound hourly counter (current bucket).
     pub outbound_hour: QuotaBucket,
     /// Outbound daily counter (current bucket).
@@ -214,7 +214,7 @@ pub async fn quota_status(
     let hour_key = hour_bucket_key(now);
     let day_key = day_bucket_key(now);
     let store = store(&state);
-    let tenant = tenant_ctx.tenant_id().as_str().to_string();
+    let tenant = tenant_ctx.org_id().as_str().to_string();
     let outbound_hour_current = match store
         .read_outbound_counter(&tenant, &agent_id, BucketKind::Hour.as_db_str(), &hour_key)
         .await
@@ -243,7 +243,7 @@ pub async fn quota_status(
     };
     let body = QuotaStatusBody {
         agent_id: agent_id.clone(),
-        tenant_id: tenant.clone(),
+        org_id: tenant.clone(),
         outbound_hour: QuotaBucket {
             limit: agent.rate_outbound_per_hour,
             current: outbound_hour_current,
@@ -272,7 +272,7 @@ pub async fn quota_status(
 #[derive(Debug, Clone, Serialize)]
 pub struct CostStatusBody {
     pub agent_id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub period_month: String,
     pub budget_cents: i64,
     pub current_cents: i64,
@@ -293,7 +293,7 @@ pub async fn cost_status(
     let now = Utc::now();
     let period = month_bucket_key(now);
     let store = store(&state);
-    let tenant = tenant_ctx.tenant_id().as_str();
+    let tenant = tenant_ctx.org_id().as_str();
     let current_cents = match store.read_cost_total_cents(tenant, &agent_id, &period).await {
         Ok(c) => c,
         Err(e) => return db_error(e),
@@ -301,7 +301,7 @@ pub async fn cost_status(
     let budget_cents = (agent.cost_budget_per_month_usd * 100.0).round() as i64;
     let body = CostStatusBody {
         agent_id: agent_id.clone(),
-        tenant_id: tenant.to_string(),
+        org_id: tenant.to_string(),
         period_month: period,
         budget_cents,
         current_cents,
@@ -351,7 +351,7 @@ pub async fn health(
     let day_key = day_bucket_key(now);
     let period = month_bucket_key(now);
     let store = store(&state);
-    let tenant = tenant_ctx.tenant_id().as_str();
+    let tenant = tenant_ctx.org_id().as_str();
 
     // Quota + cost reads.  Single-shot per counter; the dashboard
     // can poll for more granular grains via the dedicated endpoints.
@@ -416,7 +416,7 @@ pub async fn health(
         paused_due_to_cost_budget: agent.paused_due_to_cost_budget,
         quota: QuotaStatusBody {
             agent_id: agent_id.clone(),
-            tenant_id: tenant.to_string(),
+            org_id: tenant.to_string(),
             outbound_hour: QuotaBucket {
                 limit: agent.rate_outbound_per_hour,
                 current: outbound_hour_current,
@@ -440,7 +440,7 @@ pub async fn health(
         },
         cost: CostStatusBody {
             agent_id: agent_id.clone(),
-            tenant_id: tenant.to_string(),
+            org_id: tenant.to_string(),
             period_month: period,
             budget_cents,
             current_cents,

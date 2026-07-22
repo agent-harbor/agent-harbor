@@ -152,8 +152,8 @@ async fn run_bot_worker(
     row: SupervisorChannelRow,
 ) -> anyhow::Result<()> {
     let tenant_ctx = TenantContext::new(
-        TenantId::new(&row.tenant_id)
-            .map_err(|e| anyhow::anyhow!("invalid tenant_id in row {}: {e}", row.id))?,
+        TenantId::new(&row.org_id)
+            .map_err(|e| anyhow::anyhow!("invalid org_id in row {}: {e}", row.id))?,
     );
 
     // M4 defense-in-depth: refuse to start a long-poll worker for a
@@ -259,7 +259,7 @@ async fn run_bot_worker(
     tracing::info!(
         channel_id = %row.id,
         channel_type = %row.channel_type,
-        tenant_id = %row.tenant_id,
+        org_id = %row.org_id,
         platform = is_platform_row,
         transport = %row.transport,
         "per-bot worker started"
@@ -464,9 +464,9 @@ pub fn supervisor_row_for_handler(
     SupervisorChannelRow {
         id: channel_id.to_string(),
         // The per-row resolver indexes by row id, not tenant id.  Leaving
-        // tenant_id empty matches the legacy `supervisor_row_from_record`
+        // org_id empty matches the legacy `supervisor_row_from_record`
         // helper inside manager_channels.rs (private peer to this fn).
-        tenant_id: String::new(),
+        org_id: String::new(),
         channel_type: rec.channel_type.clone(),
         chat_id: rec.chat_id.clone(),
         purpose: rec.purpose.clone(),

@@ -166,7 +166,7 @@ async fn chat_session_sink_injects_message() {
         "user-1",
         Some(ActiveSession {
             session_id: "session-active-1".to_string(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             user_id: "user-1".to_string(),
         }),
     );
@@ -409,7 +409,7 @@ async fn chat_session_sink_renders_draft_approval() {
         "user-1",
         Some(ActiveSession {
             session_id: "session-active-1".to_string(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             user_id: "user-1".to_string(),
         }),
     );

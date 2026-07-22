@@ -283,7 +283,7 @@ struct PersistedSessionRuntimeParts {
     runtime: Option<RuntimeConfig>,
     workspace: Option<WorkspaceInfo>,
     sandbox: Option<SandboxConfig>,
-    tenant_id: Option<String>,
+    org_id: Option<String>,
     project_id: Option<String>,
 }
 
@@ -313,8 +313,8 @@ fn persisted_runtime_config_json(session: &Session) -> String {
                 serde_json::to_value(sandbox).unwrap_or(serde_json::Value::Null),
             );
         }
-        if let Some(tenant_id) = session.tenant_id.as_ref() {
-            map.insert("tenant_id".to_string(), serde_json::json!(tenant_id));
+        if let Some(org_id) = session.org_id.as_ref() {
+            map.insert("org_id".to_string(), serde_json::json!(org_id));
         }
         if let Some(project_id) = session.project_id.as_ref() {
             map.insert("project_id".to_string(), serde_json::json!(project_id));
@@ -342,8 +342,8 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
     let sandbox = value
         .get("sandbox")
         .and_then(|sandbox| serde_json::from_value::<SandboxConfig>(sandbox.clone()).ok());
-    let tenant_id = value
-        .get("tenant_id")
+    let org_id = value
+        .get("org_id")
         .or_else(|| value.get("tenantId"))
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
@@ -357,7 +357,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         runtime,
         workspace,
         sandbox,
-        tenant_id,
+        org_id,
         project_id,
     }
 }
@@ -395,13 +395,13 @@ pub trait SessionStore: Send + Sync {
     async fn get_session_for_tenant(
         &self,
         session_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         allow_unscoped: bool,
     ) -> anyhow::Result<Option<InternalSession>> {
         Ok(self
             .get_session(session_id)
             .await?
-            .filter(|session| session_matches_tenant(&session.session, tenant_id, allow_unscoped)))
+            .filter(|session| session_matches_tenant(&session.session, org_id, allow_unscoped)))
     }
     async fn update_session(
         &self,
@@ -448,13 +448,13 @@ pub trait SessionStore: Send + Sync {
     async fn list_sessions_for_tenant(
         &self,
         filters: &FilterQuery,
-        tenant_id: &str,
+        org_id: &str,
         allow_unscoped: bool,
     ) -> anyhow::Result<Vec<Session>> {
         let mut filters = filters.clone();
-        filters.tenant_id = None;
+        filters.org_id = None;
         let mut sessions = self.list_sessions(&filters).await?;
-        sessions.retain(|session| session_matches_tenant(session, tenant_id, allow_unscoped));
+        sessions.retain(|session| session_matches_tenant(session, org_id, allow_unscoped));
         Ok(sessions)
     }
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()>;
@@ -530,22 +530,22 @@ pub trait SessionStore: Send + Sync {
 
 pub(crate) fn session_matches_tenant(
     session: &Session,
-    tenant_id: &str,
+    org_id: &str,
     allow_unscoped: bool,
 ) -> bool {
-    match session.tenant_id.as_deref() {
+    match session.org_id.as_deref() {
         Some(session_tenant_id)
             if allow_unscoped && is_legacy_unscoped_session_tenant(session_tenant_id) =>
         {
             true
         }
-        Some(session_tenant_id) => session_tenant_id == tenant_id,
+        Some(session_tenant_id) => session_tenant_id == org_id,
         None => allow_unscoped,
     }
 }
 
-fn is_legacy_unscoped_session_tenant(tenant_id: &str) -> bool {
-    tenant_id == "default" || TenantId::new(tenant_id).is_err()
+fn is_legacy_unscoped_session_tenant(org_id: &str) -> bool {
+    org_id == "default" || TenantId::new(org_id).is_err()
 }
 
 /// In-memory session store implementation (for development/testing)
@@ -617,7 +617,7 @@ impl SessionStore for InMemorySessionStore {
                     .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let session = Session {
                     id: session_id.clone(),
-                    tenant_id: request.tenant_id.clone(),
+                    org_id: request.org_id.clone(),
                     project_id: request.project_id.clone(),
                     task: TaskInfo {
                         prompt: request.prompt.clone(),
@@ -793,8 +793,8 @@ impl SessionStore for InMemorySessionStore {
                         return false;
                     }
                 }
-                if let Some(tenant_id) = &filters.tenant_id {
-                    if session.session.tenant_id.as_ref() != Some(tenant_id) {
+                if let Some(org_id) = &filters.org_id {
+                    if session.session.org_id.as_ref() != Some(org_id) {
                         return false;
                     }
                 }
@@ -1370,7 +1370,7 @@ impl DatabaseSessionStore {
         InternalSession {
             session: Session {
                 id: record.id,
-                tenant_id: persisted.tenant_id,
+                org_id: persisted.org_id,
                 project_id: record.project_id.clone().or(persisted.project_id),
                 task: task_info,
                 agent: record
@@ -1445,8 +1445,8 @@ impl DatabaseSessionStore {
         cached.session.started_at = persisted.session.started_at.or(cached.session.started_at);
         cached.session.ended_at = persisted.session.ended_at;
 
-        if persisted.session.tenant_id.is_some() {
-            cached.session.tenant_id = persisted.session.tenant_id;
+        if persisted.session.org_id.is_some() {
+            cached.session.org_id = persisted.session.org_id;
         }
         if persisted.session.project_id.is_some() {
             cached.session.project_id = persisted.session.project_id;
@@ -1500,7 +1500,7 @@ impl DatabaseSessionStore {
             let owner_tenant = self
                 .tenant_context_for_session_record(session_id, Some(&cached_session))
                 .await?;
-            if owner_tenant.tenant_id() == tenant.tenant_id() {
+            if owner_tenant.org_id() == tenant.org_id() {
                 return Ok(cached_session);
             }
             let Some(persisted) =
@@ -1520,7 +1520,7 @@ impl DatabaseSessionStore {
         &self,
         records: Vec<SessionRecord>,
         task_store: &DbTaskStore<'_>,
-        tenant_id: Option<&str>,
+        org_id: Option<&str>,
     ) -> anyhow::Result<HashMap<String, Session>> {
         let cached_sessions = self.sessions.read().await.clone();
         let session_ids = records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
@@ -1538,8 +1538,8 @@ impl DatabaseSessionStore {
                 persisted
             };
 
-            if let Some(tenant_id) = tenant_id {
-                internal.session.tenant_id = Some(tenant_id.to_string());
+            if let Some(org_id) = org_id {
+                internal.session.org_id = Some(org_id.to_string());
             }
 
             sessions_map.insert(session_id.clone(), internal.session.clone());
@@ -1564,8 +1564,8 @@ impl DatabaseSessionStore {
         if let Some(project_id) = &filters.project_id {
             sessions.retain(|session| session.project_id.as_ref() == Some(project_id));
         }
-        if let Some(tenant_id) = &filters.tenant_id {
-            sessions.retain(|session| session.tenant_id.as_ref() == Some(tenant_id));
+        if let Some(org_id) = &filters.org_id {
+            sessions.retain(|session| session.org_id.as_ref() == Some(org_id));
         }
     }
 
@@ -1573,7 +1573,7 @@ impl DatabaseSessionStore {
         sessions_map: &mut HashMap<String, Session>,
         cached_sessions: HashMap<String, InternalSession>,
         task_session_ids: Option<&std::collections::HashSet<String>>,
-        tenant_id: Option<&str>,
+        org_id: Option<&str>,
         allow_unscoped: bool,
     ) {
         for (id, internal) in cached_sessions {
@@ -1585,8 +1585,8 @@ impl DatabaseSessionStore {
                     continue;
                 }
             }
-            if let Some(tenant_id) = tenant_id {
-                if !session_matches_tenant(&internal.session, tenant_id, allow_unscoped) {
+            if let Some(org_id) = org_id {
+                if !session_matches_tenant(&internal.session, org_id, allow_unscoped) {
                     continue;
                 }
             }
@@ -1594,18 +1594,18 @@ impl DatabaseSessionStore {
         }
     }
 
-    fn tenant_context(tenant_id: &str) -> anyhow::Result<TenantContext> {
-        let tenant_id =
-            TenantId::new(tenant_id).map_err(|err| anyhow::anyhow!("invalid tenant id: {err}"))?;
-        Ok(TenantContext::new(tenant_id))
+    fn tenant_context(org_id: &str) -> anyhow::Result<TenantContext> {
+        let org_id =
+            TenantId::new(org_id).map_err(|err| anyhow::anyhow!("invalid tenant id: {err}"))?;
+        Ok(TenantContext::new(org_id))
     }
 
     fn tenant_context_for_optional_tenant_id(
-        tenant_id: Option<&str>,
+        org_id: Option<&str>,
     ) -> anyhow::Result<TenantContext> {
-        match tenant_id {
-            Some(tenant_id) if !is_legacy_unscoped_session_tenant(tenant_id) => {
-                Self::tenant_context(tenant_id)
+        match org_id {
+            Some(org_id) if !is_legacy_unscoped_session_tenant(org_id) => {
+                Self::tenant_context(org_id)
             }
             _ => Ok(TenantContext::default()),
         }
@@ -1616,12 +1616,12 @@ impl DatabaseSessionStore {
         session_id: &str,
         session: Option<&InternalSession>,
     ) -> anyhow::Result<TenantContext> {
-        if let Some(tenant_id) = session.and_then(|session| session.session.tenant_id.as_deref()) {
-            return Self::tenant_context_for_optional_tenant_id(Some(tenant_id));
+        if let Some(org_id) = session.and_then(|session| session.session.org_id.as_deref()) {
+            return Self::tenant_context_for_optional_tenant_id(Some(org_id));
         }
 
-        let tenant_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
-        Self::tenant_context_for_optional_tenant_id(tenant_id.as_deref())
+        let org_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
+        Self::tenant_context_for_optional_tenant_id(org_id.as_deref())
     }
 
     async fn event_append_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1851,7 +1851,7 @@ impl SessionStore for DatabaseSessionStore {
                 let internal_session = InternalSession {
                     session: Session {
                         id: session_id.clone(),
-                        tenant_id: request.tenant_id.clone(),
+                        org_id: request.org_id.clone(),
                         project_id: request.project_id.clone(),
                         task: TaskInfo {
                             prompt: request.prompt.clone(),
@@ -1933,7 +1933,7 @@ impl SessionStore for DatabaseSessionStore {
                 {
                     // DB writes scoped to avoid holding the connection across awaits
                     let tenant =
-                        Self::tenant_context_for_optional_tenant_id(request.tenant_id.as_deref())?;
+                        Self::tenant_context_for_optional_tenant_id(request.org_id.as_deref())?;
                     let session_store = DbSessionStore::new(self.db.pool(), &tenant);
                     let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
@@ -2034,7 +2034,7 @@ impl SessionStore for DatabaseSessionStore {
         self.events.write().await.insert(session_id.clone(), session.events.clone());
 
         let tenant =
-            Self::tenant_context_for_optional_tenant_id(session.session.tenant_id.as_deref())?;
+            Self::tenant_context_for_optional_tenant_id(session.session.org_id.as_deref())?;
         let session_store = DbSessionStore::new(self.db.pool(), &tenant);
         let task_store = DbTaskStore::new(self.db.pool(), &tenant);
         let mut record = Self::internal_session_to_record(&session);
@@ -2123,32 +2123,32 @@ impl SessionStore for DatabaseSessionStore {
     async fn get_session_for_tenant(
         &self,
         session_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         allow_unscoped: bool,
     ) -> anyhow::Result<Option<InternalSession>> {
         let cache = self.sessions.read().await;
         if let Some(cached_session) = cache.get(session_id).cloned() {
-            if session_matches_tenant(&cached_session.session, tenant_id, allow_unscoped) {
+            if session_matches_tenant(&cached_session.session, org_id, allow_unscoped) {
                 drop(cache);
-                let tenant = Self::tenant_context(tenant_id)?;
+                let tenant = Self::tenant_context(org_id)?;
                 let mut refreshed = self
                     .refresh_cached_session_from_db(session_id, cached_session, &tenant)
                     .await?;
                 if !allow_unscoped {
-                    refreshed.session.tenant_id = Some(tenant_id.to_string());
+                    refreshed.session.org_id = Some(org_id.to_string());
                 }
                 return Ok(Some(refreshed));
             }
         }
         drop(cache);
 
-        let tenant = Self::tenant_context(tenant_id)?;
+        let tenant = Self::tenant_context(org_id)?;
         let Some(mut internal_session) =
             self.load_persisted_session_from_db(session_id, &tenant).await?
         else {
             return Ok(None);
         };
-        internal_session.session.tenant_id = Some(tenant_id.to_string());
+        internal_session.session.org_id = Some(org_id.to_string());
         Ok(Some(internal_session))
     }
 
@@ -2300,10 +2300,10 @@ impl SessionStore for DatabaseSessionStore {
     async fn list_sessions_for_tenant(
         &self,
         filters: &FilterQuery,
-        tenant_id: &str,
+        org_id: &str,
         allow_unscoped: bool,
     ) -> anyhow::Result<Vec<Session>> {
-        let tenant = Self::tenant_context(tenant_id)?;
+        let tenant = Self::tenant_context(org_id)?;
         let session_store = DbSessionStore::new(self.db.pool(), &tenant);
         let task_store = DbTaskStore::new(self.db.pool(), &tenant);
         let cached_sessions = self.cached_sessions_by_id().await;
@@ -2324,13 +2324,13 @@ impl SessionStore for DatabaseSessionStore {
         });
 
         let mut sessions_map = self
-            .merge_persisted_records_over_cache(session_records, &task_store, Some(tenant_id))
+            .merge_persisted_records_over_cache(session_records, &task_store, Some(org_id))
             .await?;
         Self::add_cached_sessions_not_in_db(
             &mut sessions_map,
             cached_sessions,
             task_session_ids.as_ref(),
-            Some(tenant_id),
+            Some(org_id),
             allow_unscoped,
         );
 
@@ -2547,7 +2547,7 @@ mod tests {
 
     fn test_request(parent_session_id: Option<String>) -> CreateTaskRequest {
         CreateTaskRequest {
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             prompt: "verify event persistence".into(),
             repo: RepoConfig {
@@ -3017,7 +3017,7 @@ mod tests {
 
         let tenant = TenantContext::default();
         let loaded = store
-            .get_session_for_tenant(&session_id, tenant.tenant_id().as_str(), true)
+            .get_session_for_tenant(&session_id, tenant.org_id().as_str(), true)
             .await?
             .expect("single-user tenant lookup should read unscoped session");
         assert_eq!(loaded.session.status, SessionStatus::Completed);
@@ -3047,7 +3047,7 @@ mod tests {
             ..FilterQuery::default()
         };
         let running = store
-            .list_sessions_for_tenant(&running_filter, tenant.tenant_id().as_str(), true)
+            .list_sessions_for_tenant(&running_filter, tenant.org_id().as_str(), true)
             .await?;
         assert!(
             running.is_empty(),
@@ -3059,7 +3059,7 @@ mod tests {
             ..FilterQuery::default()
         };
         let completed = store
-            .list_sessions_for_tenant(&completed_filter, tenant.tenant_id().as_str(), true)
+            .list_sessions_for_tenant(&completed_filter, tenant.org_id().as_str(), true)
             .await?;
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].id, session_id);
@@ -3085,7 +3085,7 @@ mod tests {
         let internal = InternalSession {
             session: Session {
                 id: session_id.to_string(),
-                tenant_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
+                org_id: Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string()),
                 project_id: Some("project-devcontainer".to_string()),
                 task: TaskInfo {
                     prompt: prompt.to_string(),
@@ -3172,7 +3172,7 @@ mod tests {
 
         assert_eq!(loaded.session.task.prompt, prompt);
         assert_eq!(
-            loaded.session.tenant_id.as_deref(),
+            loaded.session.org_id.as_deref(),
             Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
         );
         assert_eq!(
@@ -3239,7 +3239,7 @@ mod tests {
         };
         let tenant = TenantContext::default();
         let sessions = fresh_store
-            .list_sessions_for_tenant(&filters, tenant.tenant_id().as_str(), false)
+            .list_sessions_for_tenant(&filters, tenant.org_id().as_str(), false)
             .await?;
 
         assert_eq!(sessions.len(), 1);
@@ -3575,17 +3575,17 @@ mod tests {
         let mut log = TestLog::new("delete-session-removes-cached-tenant-session")?;
         let db = Arc::new(Database::open_in_memory().await?);
         let store = DatabaseSessionStore::new(Arc::clone(&db));
-        let tenant_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let org_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 
         let mut request = test_request(None);
-        request.tenant_id = Some(tenant_id.to_string());
+        request.org_id = Some(org_id.to_string());
         let session_id = store.create_session(&request).await?.pop().expect("session id");
         log.record(format!("created tenant session {session_id}"))?;
 
         let cached = store.get_session(&session_id).await?.expect("session should be cached");
-        assert_eq!(cached.session.tenant_id.as_deref(), Some(tenant_id));
+        assert_eq!(cached.session.org_id.as_deref(), Some(org_id));
 
-        let tenant_ctx = TenantContext::new(TenantId::new(tenant_id)?);
+        let tenant_ctx = TenantContext::new(TenantId::new(org_id)?);
         let db_session_store = DbSessionStore::new(db.pool(), &tenant_ctx);
         assert!(
             db_session_store.get(&session_id).await?.is_some(),
@@ -3597,14 +3597,14 @@ mod tests {
             "tenant creation must not leak a durable row into the default tenant"
         );
         assert!(
-            store.get_session_for_tenant(&session_id, tenant_id, false).await?.is_some(),
+            store.get_session_for_tenant(&session_id, org_id, false).await?.is_some(),
             "tenant should be able to read the session before deletion"
         );
 
         store.delete_session(&session_id).await?;
 
         assert!(
-            store.get_session_for_tenant(&session_id, tenant_id, false).await?.is_none(),
+            store.get_session_for_tenant(&session_id, org_id, false).await?.is_none(),
             "deleted tenant session must not remain reachable from the in-memory cache"
         );
         assert!(

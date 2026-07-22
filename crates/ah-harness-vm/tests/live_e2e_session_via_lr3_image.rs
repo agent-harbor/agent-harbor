@@ -148,7 +148,7 @@ then mis-dialed for QUIC:
         \"agent\":\"codex\",
         \"server_url\":\"http://$BRIDGE_IP:4111\",
         \"fleet_url\":\"https://$BRIDGE_IP:4433\",
-        \"tenant_id\":\"local-dev\",
+        \"org_id\":\"local-dev\",
         \"project_id\":\"sc3\",
         \"enrollment_timeout_ms\":180000
       }" \
@@ -333,7 +333,7 @@ fn live_e2e_session_runs_in_new_vm() {
         "agent": "codex",
         "server_url": "http://192.168.64.1:4111",
         "fleet_url": "https://192.168.64.1:4433",
-        "tenant_id": "00000000-0000-0000-0000-000000000000",
+        "org_id": "00000000-0000-0000-0000-000000000000",
         "project_id": "sc3",
         "enrollment_timeout_ms": 180_000u64,
     })

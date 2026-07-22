@@ -8,7 +8,7 @@
 //! role or cached claim. This store is the live membership read it uses, over
 //! the `vault_team_members` directory (the platform's team-membership metadata
 //! authority): a user is an authorized member of a team iff a current row exists
-//! for `(tenant_id, team_id, member_id = user_id)`.
+//! for `(org_id, team_id, member_id = user_id)`.
 //!
 //! It is deliberately a tiny, dependency-free read so the routing layer (and any
 //! REST handler) can re-check membership without pulling in the larger vault
@@ -48,11 +48,11 @@ impl<'a> TeamMembershipStore<'a> {
     }
 
     /// `true` iff `member_id` is currently a member of `team_id` within
-    /// `tenant_id`. A LIVE DB read (never a cached role): the answer reflects the
+    /// `org_id`. A LIVE DB read (never a cached role): the answer reflects the
     /// directory at call time, so a revoked member is denied immediately.
     pub async fn is_member(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         team_id: &str,
         member_id: &str,
     ) -> MembershipResult<bool> {
@@ -60,12 +60,12 @@ impl<'a> TeamMembershipStore<'a> {
             self.pool,
             r#"
             SELECT COUNT(*) AS n FROM vault_team_members
-             WHERE tenant_id = ? AND team_id = ? AND member_id = ?
+             WHERE org_id = ? AND team_id = ? AND member_id = ?
             "#,
         )
         .await?;
         let row = sqlx::query(&sql)
-            .bind(tenant_id)
+            .bind(org_id)
             .bind(team_id)
             .bind(member_id)
             .fetch_one(self.pool)
@@ -80,7 +80,7 @@ impl<'a> TeamMembershipStore<'a> {
     pub async fn upsert_member_for_test(
         &self,
         user_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         team_id: &str,
         member_id: &str,
     ) -> MembershipResult<()> {
@@ -106,18 +106,18 @@ impl<'a> TeamMembershipStore<'a> {
             self.pool,
             r#"
             INSERT INTO vault_team_members
-                (id, user_id, tenant_id, team_id, member_id, x25519_public,
+                (id, user_id, org_id, team_id, member_id, x25519_public,
                  ed25519_public, is_refresher, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, '', '', 0, ?, ?)
             ON CONFLICT(user_id, team_id, member_id) DO UPDATE SET
-                tenant_id = excluded.tenant_id, updated_at = excluded.updated_at
+                org_id = excluded.org_id, updated_at = excluded.updated_at
             "#,
         )
         .await?;
         sqlx::query(&members_sql)
             .bind(&id)
             .bind(user_id)
-            .bind(tenant_id)
+            .bind(org_id)
             .bind(team_id)
             .bind(member_id)
             .bind(&now)

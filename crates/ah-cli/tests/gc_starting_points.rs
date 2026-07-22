@@ -2043,7 +2043,7 @@ async fn test_image_gc_session_store_checker_protects_active_and_resumable_artif
     test_insert_minimal_session_row(
         db.pool(),
         "session-store-running-image",
-        tenant.tenant_id().as_str(),
+        tenant.org_id().as_str(),
     )
     .await
     .unwrap();
@@ -2058,7 +2058,7 @@ async fn test_image_gc_session_store_checker_protects_active_and_resumable_artif
     test_insert_minimal_session_row(
         db.pool(),
         "session-store-paused-image",
-        tenant.tenant_id().as_str(),
+        tenant.org_id().as_str(),
     )
     .await
     .unwrap();

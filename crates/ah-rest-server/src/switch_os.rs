@@ -647,8 +647,8 @@ impl SwitchOsOrchestrator {
         store
             .intend(&IntendParams {
                 lease_id: lease_id.to_string(),
-                tenant_id: self.tenant.tenant_id().as_str().to_string(),
-                team_id: self.tenant.tenant_id().as_str().to_string(),
+                org_id: self.tenant.org_id().as_str().to_string(),
+                team_id: self.tenant.org_id().as_str().to_string(),
                 orchestrator: target.orchestrator.clone(),
                 lease_kind: LeaseKind::SessionInstance,
                 session_id: Some(request.session_id.clone()),

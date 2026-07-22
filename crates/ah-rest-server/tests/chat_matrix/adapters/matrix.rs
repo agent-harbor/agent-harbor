@@ -98,7 +98,7 @@ async fn seed_matrix_install(
             platform_org_id: bot_mxid.to_string(),
             platform_base_url: Some(homeserver_url.to_string()),
             access_token_enc: bot_access_token.as_bytes().to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "bot_mxid": bot_mxid,
@@ -305,7 +305,7 @@ impl ChatMatrixAdapter for MatrixMatrixAdapter {
         let choices: Vec<WorkspaceChoice> = workspaces
             .into_iter()
             .map(|(workspace_id, display_name)| WorkspaceChoice {
-                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                org_id: DEFAULT_TENANT_ID.to_string(),
                 workspace_id,
                 display_name,
             })

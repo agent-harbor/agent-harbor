@@ -115,7 +115,7 @@ async fn require_agent_in_tenant(
     tenant_ctx: &TenantContext,
     agent_id: &str,
 ) -> Result<(), axum::response::Response> {
-    match store(state).get_agent(agent_id, tenant_ctx.tenant_id().as_str()).await {
+    match store(state).get_agent(agent_id, tenant_ctx.org_id().as_str()).await {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(not_found_for("delegated_agent", agent_id)),
         Err(e) => Err(db_error(e)),

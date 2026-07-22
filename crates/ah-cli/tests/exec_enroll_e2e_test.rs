@@ -195,7 +195,7 @@ async fn handle_connection(
     };
 
     let ack = ControlMessage::HelloAck(HelloAck {
-        tenant_id: hello.authz_context.tenant_id.clone(),
+        org_id: hello.authz_context.org_id.clone(),
         authorized: true,
         message: Some("welcome".to_string()),
         authorized_at: Utc::now(),

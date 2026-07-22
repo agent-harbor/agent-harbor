@@ -1111,7 +1111,7 @@ pub async fn build_tenant_channel_router_from_store(
     };
     let mut registry = ChannelRegistry::default();
     for row in rows {
-        if row.tenant_id != tenant_ctx.tenant_id().as_str() {
+        if row.org_id != tenant_ctx.org_id().as_str() {
             continue;
         }
         match supervisor_row_to_registration(store, &row).await {
@@ -1159,8 +1159,8 @@ async fn supervisor_row_to_registration(
     // plaintext under the channel-specific key (`bot_token` for Telegram,
     // `webhook_url` etc.).
     let tenant_ctx = TenantContext::new(
-        TenantId::new(&row.tenant_id)
-            .map_err(|e| anyhow::anyhow!("invalid tenant_id in channels row {}: {e}", row.id))?,
+        TenantId::new(&row.org_id)
+            .map_err(|e| anyhow::anyhow!("invalid org_id in channels row {}: {e}", row.id))?,
     );
     if let Some(plaintext) = store
         .reveal_token(&tenant_ctx, &row.id)

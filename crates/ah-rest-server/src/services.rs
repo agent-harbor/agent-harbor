@@ -608,7 +608,7 @@ impl RepositoryService {
         repo_record: &RepoRecord,
         root_path: &std::path::Path,
     ) -> ServerResult<Arc<dyn WorkspaceTermsEnumerator>> {
-        let cache_key = format!("{}:{}", tenant_ctx.tenant_id().as_str(), repo_record.id);
+        let cache_key = format!("{}:{}", tenant_ctx.org_id().as_str(), repo_record.id);
         // First check if we already have a cached enumerator
         {
             let cache = self.workspace_terms_cache.read().unwrap();

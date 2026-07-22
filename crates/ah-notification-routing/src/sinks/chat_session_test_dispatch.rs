@@ -30,7 +30,7 @@ use std::sync::Mutex;
 /// to assert on what the sink would have done.
 #[derive(Default)]
 pub struct TestChatSessionDispatch {
-    /// `(tenant_id, user_id) -> ActiveSession`.  When the entry is
+    /// `(org_id, user_id) -> ActiveSession`.  When the entry is
     /// missing or `None`, `active_session` returns `Ok(None)`.
     sessions: Mutex<std::collections::HashMap<(String, String), Option<ActiveSession>>>,
     injected: Mutex<Vec<InjectedMessage>>,
@@ -60,16 +60,16 @@ impl TestChatSessionDispatch {
         }
     }
 
-    /// Pre-seed an active session for `(tenant_id, user_id)`.  Pass
+    /// Pre-seed an active session for `(org_id, user_id)`.  Pass
     /// `None` to explicitly model "no active session".
     pub fn set_active_session(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         user_id: &str,
         session: Option<ActiveSession>,
     ) {
         let mut g = self.sessions.lock().expect("sessions lock");
-        g.insert((tenant_id.to_string(), user_id.to_string()), session);
+        g.insert((org_id.to_string(), user_id.to_string()), session);
     }
 
     /// Snapshot the messages recorded so far via `inject_message`.
@@ -98,14 +98,14 @@ impl TestChatSessionDispatch {
 impl ChatSessionDispatch for TestChatSessionDispatch {
     async fn active_session(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         user_id: &str,
     ) -> Result<Option<ActiveSession>, DispatchError> {
         if let Some(err) = self.forced_active_error.lock().expect("forced lock").clone() {
             return Err(DispatchError::Unavailable(err));
         }
         let g = self.sessions.lock().expect("sessions lock");
-        Ok(g.get(&(tenant_id.to_string(), user_id.to_string())).cloned().flatten())
+        Ok(g.get(&(org_id.to_string(), user_id.to_string())).cloned().flatten())
     }
 
     async fn inject_message(

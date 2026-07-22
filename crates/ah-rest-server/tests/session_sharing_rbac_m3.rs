@@ -86,7 +86,7 @@ impl TaskController for RecordingController {
 
 fn make_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "org-context rbac".into(),
         repo: RepoConfig {
@@ -188,7 +188,7 @@ fn principal(sub: &str) -> RequestPrincipal {
         exp: 9_999_999_999,
         iss: None,
         aud: None,
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         roles: vec![],
     }))

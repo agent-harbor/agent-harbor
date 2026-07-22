@@ -103,7 +103,7 @@ async fn seed_matrix_install(
             // M1 carries the access token as plaintext UTF-8 bytes —
             // production envelope-encrypts via the per-tenant DEK.
             access_token_enc: bot_access_token.as_bytes().to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "bot_mxid": bot_mxid,

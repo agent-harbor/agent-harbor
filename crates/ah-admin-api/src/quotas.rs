@@ -50,7 +50,7 @@ pub async fn get_quotas(
     info!("Getting quotas for tenant: {}", id);
 
     // Check if tenant exists
-    let tenant = sqlx::query("SELECT id FROM tenants WHERE id = ?")
+    let tenant = sqlx::query("SELECT id FROM orgs WHERE id = ?")
         .bind(&id)
         .fetch_optional(state.db.pool())
         .await?;
@@ -61,7 +61,7 @@ pub async fn get_quotas(
 
     // Get quotas from tenant_quotas table (if it exists)
     // For now, we'll store quotas in the tenant settings JSON field
-    let row = sqlx::query("SELECT settings FROM tenants WHERE id = ?")
+    let row = sqlx::query("SELECT settings FROM orgs WHERE id = ?")
         .bind(&id)
         .fetch_one(state.db.pool())
         .await?;
@@ -73,7 +73,7 @@ pub async fn get_quotas(
 
     // Extract quota fields from settings
     let quotas = QuotasResponse {
-        tenant_id: id,
+        org_id: id,
         max_requests_per_day: settings.get("max_requests_per_day").and_then(|v| v.as_u64()),
         max_storage_bytes: settings.get("max_storage_bytes").and_then(|v| v.as_u64()),
         max_concurrent_sessions: settings
@@ -125,7 +125,7 @@ pub async fn update_quotas(
     info!("Updating quotas for tenant: {}", id);
 
     // Check if tenant exists
-    let tenant = sqlx::query("SELECT settings FROM tenants WHERE id = ?")
+    let tenant = sqlx::query("SELECT settings FROM orgs WHERE id = ?")
         .bind(&id)
         .fetch_optional(state.db.pool())
         .await?;
@@ -175,7 +175,7 @@ pub async fn update_quotas(
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
     // Update tenant settings
-    sqlx::query("UPDATE tenants SET settings = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE orgs SET settings = ?, updated_at = ? WHERE id = ?")
         .bind(&settings_json)
         .bind(&now)
         .bind(&id)
@@ -196,7 +196,7 @@ pub async fn update_quotas(
 
     // Return updated quotas
     let quotas = QuotasResponse {
-        tenant_id: id,
+        org_id: id,
         max_requests_per_day: request.max_requests_per_day,
         max_storage_bytes: request.max_storage_bytes,
         max_concurrent_sessions: request.max_concurrent_sessions,

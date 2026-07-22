@@ -54,7 +54,7 @@ fn multi_tenant_preferences_path(
             .join("user-preferences")
     };
 
-    Ok(storage_root.join(tenant_ctx.tenant_id().as_str()).join("preferences.json"))
+    Ok(storage_root.join(tenant_ctx.org_id().as_str()).join("preferences.json"))
 }
 
 fn preferences_path(

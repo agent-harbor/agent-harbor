@@ -121,7 +121,7 @@ pub fn install_to_org(install: &ChatOrgInstall) -> ah_bot_manager::OrgInstall {
         id: install.id.to_string(),
         channel_type: install.channel_type.clone(),
         bot_handle,
-        tenant_id: install.tenant_id.clone(),
+        org_id: install.org_id.clone(),
         extra,
     }
 }
@@ -409,7 +409,7 @@ impl ProductionZulipDispatcher {
                         ZULIP_CHANNEL_TYPE,
                         &key,
                         &event.sender_email,
-                        &claims.tenant_id,
+                        &claims.org_id,
                         &claims.ah_user_id,
                     )
                     .await
@@ -513,7 +513,7 @@ impl ProductionZulipDispatcher {
             .upsert(
                 ZULIP_CHANNEL_TYPE,
                 &platform_chat_id,
-                &claims.tenant_id,
+                &claims.org_id,
                 &workspace_id,
                 &claims.ah_user_id,
             )
@@ -584,7 +584,7 @@ impl ProductionZulipDispatcher {
             &pending_room_id,
             &key,
             &binding.ah_user_id,
-            &binding.tenant_id,
+            &binding.org_id,
             choices.clone(),
         );
 
@@ -621,7 +621,7 @@ impl ProductionZulipDispatcher {
             .upsert(
                 ZULIP_CHANNEL_TYPE,
                 &platform_chat_id,
-                &consumed.pick.tenant_id,
+                &consumed.pick.org_id,
                 &consumed.pick.choice.workspace_id,
                 &consumed.pick.ah_user_id,
             )
@@ -779,7 +779,7 @@ pub struct ZulipEventQueueWorker {
 /// [`DEFAULT_ZULIP_MAX_CONCURRENT_POLLS`]).
 ///
 /// Workers are independent — no shared state besides the dispatcher's
-/// in-memory routing tables, which key by `tenant_id`.  This is the
+/// in-memory routing tables, which key by `org_id`.  This is the
 /// multi-realm-isolation invariant: messages from realm A reach only
 /// realm A's tenant dispatcher path.
 pub struct ZulipEventQueueSupervisor {

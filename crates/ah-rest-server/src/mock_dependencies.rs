@@ -652,7 +652,7 @@ impl SessionStore for ScenarioSessionStore {
 
                 let session = Session {
                     id: session_id.clone(),
-                    tenant_id: request.tenant_id.clone(),
+                    org_id: request.org_id.clone(),
                     project_id: request.project_id.clone(),
                     task: TaskInfo {
                         prompt: request.prompt.clone(),

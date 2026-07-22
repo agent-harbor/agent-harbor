@@ -72,16 +72,16 @@ fn t0() -> DateTime<Utc> {
 }
 
 /// Build a ScheduledTask with the supplied trigger + next_fire_at +
-/// tenant_id.
+/// org_id.
 fn task_with(
     name: &str,
-    tenant_id: &str,
+    org_id: &str,
     trigger: ScheduleTrigger,
     next_fire_at: Option<DateTime<Utc>>,
 ) -> ScheduledTask {
     ScheduledTask {
         id: Uuid::now_v7().to_string(),
-        tenant_id: tenant_id.to_string(),
+        org_id: org_id.to_string(),
         name: name.to_string(),
         description: None,
         status: ScheduledTaskStatus::Enabled,
@@ -650,7 +650,7 @@ async fn tenant_scoped_drain_does_not_leak_across_tenants() {
         .await
         .expect("drain A");
     assert_eq!(drained_a.len(), 1);
-    assert_eq!(drained_a[0].tenant_id, TENANT_A);
+    assert_eq!(drained_a[0].org_id, TENANT_A);
 
     // Tenant B's row is still unconsumed.
     assert_eq!(

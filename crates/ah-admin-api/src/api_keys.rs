@@ -124,7 +124,7 @@ pub async fn list_api_keys(
     info!("Listing API keys for tenant: {}", id);
 
     // Check if tenant exists
-    let tenant = sqlx::query("SELECT id FROM tenants WHERE id = ?")
+    let tenant = sqlx::query("SELECT id FROM orgs WHERE id = ?")
         .bind(&id)
         .fetch_optional(state.db.pool())
         .await?;
@@ -134,7 +134,7 @@ pub async fn list_api_keys(
     }
 
     // Query API keys from kv store
-    // We use the kv table with keys like "api_key:<tenant_id>:<key_id>"
+    // We use the kv table with keys like "api_key:<org_id>:<key_id>"
     // For this implementation, we'll need to create a proper api_keys table
     // For now, return empty list as placeholder
     // TODO: Implement proper API key storage table in a future migration
@@ -190,7 +190,7 @@ pub async fn create_api_key(
     info!("Creating API key for tenant: {}", id);
 
     // Check if tenant exists
-    let tenant = sqlx::query("SELECT id FROM tenants WHERE id = ?")
+    let tenant = sqlx::query("SELECT id FROM orgs WHERE id = ?")
         .bind(&id)
         .fetch_optional(state.db.pool())
         .await?;
@@ -209,11 +209,11 @@ pub async fn create_api_key(
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
     // Store API key in kv table as a temporary solution
-    // Key format: "api_key:<tenant_id>:<key_id>"
+    // Key format: "api_key:<org_id>:<key_id>"
     // Value format: JSON with metadata and hash
     let key_data = serde_json::json!({
         "id": key_id,
-        "tenant_id": id,
+        "org_id": id,
         "description": request.description,
         "key_prefix": key_prefix,
         "key_hash": key_hash,

@@ -168,7 +168,7 @@ impl ChannelRowApiClientResolver for MapResolver {
 ///   (a) the mock captured `set_my_name` with the right name,
 ///   (b) `set_my_description` with the right description,
 ///   (c) a fresh start-token for that tenant carries the tenant's
-///       `tenant_id` and the row's `bot_channel_id`,
+///       `org_id` and the row's `bot_channel_id`,
 ///   (d) end-to-end message round-trip: push a `/start <token>` and a
 ///       normal message via the mock; assert the agent reply lands on
 ///       the mock outbox.
@@ -293,9 +293,9 @@ async fn branded_bot_setup_round_trip() {
 
     let claims = signer.verify(&token).expect("verify minted token");
     assert_eq!(
-        claims.tenant_id,
-        default_tenant.tenant_id().as_str(),
-        "start-token's tenant_id must match the issuing tenant"
+        claims.org_id,
+        default_tenant.org_id().as_str(),
+        "start-token's org_id must match the issuing tenant"
     );
     assert_eq!(
         claims.bot_channel_id.as_deref(),
@@ -346,7 +346,7 @@ async fn branded_bot_setup_round_trip() {
         .await
         .expect("get")
         .expect("binding present");
-    assert_eq!(stored.tenant_id, claims.tenant_id);
+    assert_eq!(stored.org_id, claims.org_id);
     assert!(stored.is_active());
 
     // Normal message routes via binding lookup and reaches the scripted
@@ -388,7 +388,7 @@ async fn branded_bot_setup_round_trip() {
 /// binding is NOT created and the error reply indicates the wrong
 /// tenant.
 ///
-/// The JWT signer's payload already carries `tenant_id` and
+/// The JWT signer's payload already carries `org_id` and
 /// `bot_channel_id`.  The branded-bot dispatcher's `start_token_scope_matches`
 /// check rejects tokens whose `bot_channel_id` claim does not equal
 /// the dispatcher's row id.  Tenant A's token therefore cannot be
@@ -411,7 +411,7 @@ async fn branded_bot_start_token_scoped_to_tenant() {
     let now = chrono::Utc::now().timestamp();
     let claims_a = StartTokenClaims {
         network: "telegram".to_string(),
-        tenant_id: tenant_a.tenant_id().as_str().to_string(),
+        org_id: tenant_a.org_id().as_str().to_string(),
         ah_user_id: "user-A".to_string(),
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + 300,
@@ -517,8 +517,8 @@ async fn branded_bot_start_token_scoped_to_tenant() {
     dispatcher_a.handle_one(msg).await.expect("dispatch via correct bot");
     let bound = bindings.get_active("telegram", "7007").await.unwrap().expect("binding present");
     assert_eq!(
-        bound.tenant_id,
-        tenant_a.tenant_id().as_str(),
+        bound.org_id,
+        tenant_a.org_id().as_str(),
         "redeemed token must bind under tenant A's id"
     );
     assert!(bound.is_active(), "redeemed binding must be active");

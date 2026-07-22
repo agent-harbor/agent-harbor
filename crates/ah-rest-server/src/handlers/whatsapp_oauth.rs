@@ -39,7 +39,7 @@ const WHATSAPP_CHANNEL_TYPE: &str = "whatsapp";
 #[derive(Debug, Clone, Deserialize)]
 pub struct InstallRequest {
     /// Tenant the install is being created under.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Meta's `phone_number_id` for the WhatsApp Business phone — used
     /// to construct outbound `POST /<phone_number_id>/messages` URLs
     /// and as the lookup key on the validation `GET`.
@@ -101,8 +101,8 @@ pub async fn install(
     Json(req): Json<InstallRequest>,
 ) -> Result<Json<InstallResponse>, ServerError> {
     // 1. Validate request shape.
-    if req.tenant_id.trim().is_empty() {
-        return Err(ServerError::BadRequest("tenant_id is required".to_string()));
+    if req.org_id.trim().is_empty() {
+        return Err(ServerError::BadRequest("org_id is required".to_string()));
     }
     if req.phone_number_id.trim().is_empty() {
         return Err(ServerError::BadRequest(
@@ -181,9 +181,9 @@ pub async fn install(
     }
 
     // 3. Encrypt access_token + app_secret under the tenant's DEK.
-    let tenant_id = TenantId::new(&req.tenant_id)
-        .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id: {e}")))?;
-    let tenant_ctx = TenantContext::new(tenant_id);
+    let org_id = TenantId::new(&req.org_id)
+        .map_err(|e| ServerError::BadRequest(format!("invalid org_id: {e}")))?;
+    let tenant_ctx = TenantContext::new(org_id);
 
     let access_token_wrapped = state
         .data_key_manager
@@ -264,8 +264,8 @@ pub async fn install(
             // path still resolves the bearer at outbound time.  The
             // encrypted nonce/ciphertext pair lives in install_metadata.
             access_token_enc: req.access_token.as_bytes().to_vec(),
-            tenant_id: req.tenant_id.clone(),
-            installed_by_ah_user_id: req.tenant_id.clone(),
+            org_id: req.org_id.clone(),
+            installed_by_ah_user_id: req.org_id.clone(),
             install_metadata: Some(metadata),
             enterprise_id: None,
         })
@@ -292,8 +292,8 @@ fn stub_install_for_resolver(req: &InstallRequest) -> ah_bot_manager::ChatOrgIns
         platform_org_id: req.phone_number_id.clone(),
         platform_base_url: None,
         access_token_enc: req.access_token.as_bytes().to_vec(),
-        tenant_id: req.tenant_id.clone(),
-        installed_by_ah_user_id: req.tenant_id.clone(),
+        org_id: req.org_id.clone(),
+        installed_by_ah_user_id: req.org_id.clone(),
         installed_at: chrono::Utc::now().to_rfc3339(),
         revoked_at: None,
         install_metadata: Some(
@@ -324,7 +324,7 @@ fn build_probe_install(req: &InstallRequest) -> OrgInstall {
         id: "install-probe".to_string(),
         channel_type: WHATSAPP_CHANNEL_TYPE.to_string(),
         bot_handle: String::new(),
-        tenant_id: req.tenant_id.clone(),
+        org_id: req.org_id.clone(),
         extra,
     }
 }

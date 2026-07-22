@@ -155,7 +155,7 @@ pub async fn decrypt_metadata_tokens(
                     target: "ah_audit",
                     event = "plaintext_oauth_field_rejected",
                     field,
-                    tenant_id = %tenant.tenant_id(),
+                    org_id = %tenant.org_id(),
                     "plaintext OAuth metadata field ignored because encrypted companion is absent"
                 );
             } else if has_plaintext {
@@ -163,7 +163,7 @@ pub async fn decrypt_metadata_tokens(
                     target: "ah_audit",
                     event = "plaintext_oauth_field_accepted",
                     field,
-                    tenant_id = %tenant.tenant_id(),
+                    org_id = %tenant.org_id(),
                     "legacy plaintext OAuth metadata field accepted by explicit compatibility setting"
                 );
             }

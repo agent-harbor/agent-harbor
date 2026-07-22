@@ -16,7 +16,7 @@
 //! → DMARC verdict → command parse → agent invocation.
 //!
 //! The handler also exposes
-//! `GET /api/v1/chat/email/quarantine?tenant_id=...` so an
+//! `GET /api/v1/chat/email/quarantine?org_id=...` so an
 //! admin-side WebUI (out of scope for M3) can list quarantined
 //! messages buffered by the DMARC enforcer.
 
@@ -217,10 +217,10 @@ pub async fn relay_webhook(
         .into_response()
 }
 
-/// `GET /api/v1/chat/email/quarantine?tenant_id=<id>`.
+/// `GET /api/v1/chat/email/quarantine?org_id=<id>`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuarantineQuery {
-    pub tenant_id: String,
+    pub org_id: String,
 }
 
 /// Quarantine list response (one entry per message).
@@ -235,13 +235,13 @@ pub struct QuarantinedEntry {
     pub quarantined_at: String,
 }
 
-/// `GET /api/v1/chat/email/quarantine?tenant_id=<id>`.
+/// `GET /api/v1/chat/email/quarantine?org_id=<id>`.
 pub async fn list_quarantine(
     State(state): State<AppState>,
     Query(q): Query<QuarantineQuery>,
 ) -> Json<Vec<QuarantinedEntry>> {
     let store = state.email_quarantine.clone();
-    let entries = store.list_for_tenant(&q.tenant_id).await;
+    let entries = store.list_for_tenant(&q.org_id).await;
     Json(
         entries
             .into_iter()

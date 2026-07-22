@@ -10,11 +10,11 @@
 //! link (e.g. `t.me/<bot>?start=<token>` for Telegram), the user taps
 //! it, the platform invokes `/start <token>` on the bot, and the
 //! dispatcher's `/start` handler validates the token and persists a
-//! `(channel_type, platform_user_id) → (tenant_id, ah_user_id)`
+//! `(channel_type, platform_user_id) → (org_id, ah_user_id)`
 //! binding.
 //!
 //! Algorithm: **EdDSA (Ed25519)** JWTs.  Payload carries
-//! `{network, tenant_id, ah_user_id, scope, exp, jti}` plus an optional
+//! `{network, org_id, ah_user_id, scope, exp, jti}` plus an optional
 //! `bot_channel_id` for branded-bot binding.
 //!
 //! M6: the `network` claim was promoted to a first-class field
@@ -56,7 +56,7 @@ pub struct StartTokenClaims {
     #[serde(default = "default_network")]
     pub network: String,
     /// UUID of the tenant the binding will be created under.
-    pub tenant_id: String,
+    pub org_id: String,
     /// UUID (or string ID) of the AH user the binding belongs to.
     pub ah_user_id: String,
     /// Capability scope.  M6: `"user-bind"` for per-user deep-link
@@ -360,7 +360,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         StartTokenClaims {
             network: "telegram".to_string(),
-            tenant_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            org_id: "11111111-1111-1111-1111-111111111111".to_string(),
             ah_user_id: "user-1".to_string(),
             scope: "user-bind".to_string(),
             exp: now + exp_offset_secs,
@@ -410,16 +410,16 @@ mod tests {
         // (tenant validation is the binding handler's responsibility,
         // but if a caller signs a different tenant payload it must not
         // mysteriously decode to the original — verify by changing the
-        // tenant_id and asserting we get the new value back, never the
+        // org_id and asserting we get the new value back, never the
         // old one).
         let other_claims = StartTokenClaims {
-            tenant_id: "22222222-2222-2222-2222-222222222222".to_string(),
+            org_id: "22222222-2222-2222-2222-222222222222".to_string(),
             ..claims.clone()
         };
         let other_token = signer.sign(&other_claims).expect("sign other");
         let decoded_other = signer.verify(&other_token).expect("verify other");
-        assert_eq!(decoded_other.tenant_id, other_claims.tenant_id);
-        assert_ne!(decoded_other.tenant_id, claims.tenant_id);
+        assert_eq!(decoded_other.org_id, other_claims.org_id);
+        assert_ne!(decoded_other.org_id, claims.org_id);
     }
 
     /// `start_command_rejects_replayed_token` — A start-token consumed
@@ -456,7 +456,7 @@ mod tests {
         // Happy path: room-bind + workspace_id populated.
         let claims = StartTokenClaims {
             network: "telegram".to_string(),
-            tenant_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            org_id: "11111111-1111-1111-1111-111111111111".to_string(),
             ah_user_id: "user-1".to_string(),
             scope: CHAT_ROOM_BIND_SCOPE.to_string(),
             exp: now + 300,

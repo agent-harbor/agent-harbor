@@ -120,7 +120,7 @@ pub struct StageExecutor {
     ssh_public_key: Option<String>,
 
     /// Tenant ID for enrollment (None = use default tenant).
-    tenant_id: Option<String>,
+    org_id: Option<String>,
 
     /// Last enrollment record (stored after successful enroll stage).
     last_enrollment: Option<EnrollmentRecord>,
@@ -133,7 +133,7 @@ impl StageExecutor {
             vm_config,
             settings,
             ssh_public_key: None,
-            tenant_id: None,
+            org_id: None,
             last_enrollment: None,
         }
     }
@@ -147,8 +147,8 @@ impl StageExecutor {
     /// Set the tenant ID for enrollment.
     ///
     /// If not set, the default tenant (nil UUID) is used for single-user mode.
-    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
-        self.tenant_id = Some(tenant_id.into());
+    pub fn with_tenant_id(mut self, org_id: impl Into<String>) -> Self {
+        self.org_id = Some(org_id.into());
         self
     }
 
@@ -433,13 +433,13 @@ impl StageExecutor {
         let start = std::time::Instant::now();
 
         // Create enrollment record based on tenant configuration
-        let record = match &self.tenant_id {
-            Some(tenant_id) => {
+        let record = match &self.org_id {
+            Some(org_id) => {
                 info!(
                     "Enrolling {} with tenant {}",
-                    self.vm_config.name, tenant_id
+                    self.vm_config.name, org_id
                 );
-                enroll_vm(&self.vm_config, tenant_id)
+                enroll_vm(&self.vm_config, org_id)
             }
             None => {
                 info!(
@@ -457,12 +457,12 @@ impl StageExecutor {
 
         info!(
             "Enrollment completed for {}: tenant={}, enrolled_at={}",
-            self.vm_config.name, record.tenant_id, record.enrolled_at
+            self.vm_config.name, record.org_id, record.enrolled_at
         );
 
         StageEvent::new(stage, StagePhase::Completed)
             .with_vm(&self.vm_config.name)
-            .with_message(format!("Enrolled with tenant {}", record.tenant_id))
+            .with_message(format!("Enrolled with tenant {}", record.org_id))
             .emit();
 
         StageResult::success(
@@ -470,7 +470,7 @@ impl StageExecutor {
             stage,
             format!(
                 "Enrolled {} as follower (tenant: {})",
-                record.host.name, record.tenant_id
+                record.host.name, record.org_id
             ),
             duration,
             started_at,
@@ -787,7 +787,7 @@ mod tests {
         // Verify enrollment record was stored
         let enrollment = executor.last_enrollment().expect("enrollment should be stored");
         assert_eq!(enrollment.host.name, "test-vm");
-        assert_eq!(enrollment.tenant_id, "00000000-0000-0000-0000-000000000000");
+        assert_eq!(enrollment.org_id, "00000000-0000-0000-0000-000000000000");
     }
 
     #[tokio::test]
@@ -808,6 +808,6 @@ mod tests {
         assert!(result.status.is_success());
 
         let enrollment = executor.last_enrollment().expect("enrollment should be stored");
-        assert_eq!(enrollment.tenant_id, "custom-tenant-123");
+        assert_eq!(enrollment.org_id, "custom-tenant-123");
     }
 }

@@ -23,7 +23,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct BootstrapTokenScope {
     pub vm_id: String,
-    pub tenant_id: String,
+    pub org_id: String,
     pub project_id: Option<String>,
     /// Hint about which capabilities the VM is expected to
     /// advertise once it comes up. The server treats it as
@@ -52,7 +52,7 @@ pub struct BootstrapTokenClaims {
     /// VM identifier the token is scoped to.
     pub vm_id: String,
     /// Tenant identifier the token is scoped to.
-    pub tenant_id: String,
+    pub org_id: String,
     /// Optional project identifier.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub project_id: Option<String>,
@@ -132,7 +132,7 @@ impl BootstrapTokenIssuer {
             exp,
             iat: now,
             vm_id: scope.vm_id,
-            tenant_id: scope.tenant_id,
+            org_id: scope.org_id,
             project_id: scope.project_id,
             feature_set_hint: scope.feature_set_hint,
         };
@@ -165,7 +165,7 @@ impl BootstrapTokenIssuer {
             exp: exp_unix,
             iat: now,
             vm_id: scope.vm_id,
-            tenant_id: scope.tenant_id,
+            org_id: scope.org_id,
             project_id: scope.project_id,
             feature_set_hint: scope.feature_set_hint,
         };
@@ -221,7 +221,7 @@ mod tests {
     fn scope() -> BootstrapTokenScope {
         BootstrapTokenScope {
             vm_id: "vm-foo".to_string(),
-            tenant_id: "tenant-bar".to_string(),
+            org_id: "tenant-bar".to_string(),
             project_id: Some("proj".to_string()),
             feature_set_hint: vec!["browser.automation".to_string()],
             expires_at: None,
@@ -235,7 +235,7 @@ mod tests {
         let claims = issuer.validate(&minted.token).expect("validate");
         assert_eq!(claims.jti, minted.jti);
         assert_eq!(claims.vm_id, "vm-foo");
-        assert_eq!(claims.tenant_id, "tenant-bar");
+        assert_eq!(claims.org_id, "tenant-bar");
         assert_eq!(claims.iss, ISS);
         assert_eq!(claims.aud, AUD);
     }

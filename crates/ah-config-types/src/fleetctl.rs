@@ -77,7 +77,7 @@ pub struct FleetFollowers {
     /// - Fleet inventory is scoped to the tenant
     /// - Cross-tenant access attempts are rejected
     #[serde(default = "default_tenant_id")]
-    pub tenant_id: String,
+    pub org_id: String,
 }
 
 /// Returns the default tenant ID (tenant zero) for single-user mode.

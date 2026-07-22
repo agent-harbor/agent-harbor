@@ -237,7 +237,7 @@ fn nomad_job_wire_shape_matches_sc14_bi1_contract() {
     let decoded = ah_cloud_bootstrap::base64_decode(b64).unwrap();
     let parsed: BootstrapPayload = serde_json::from_slice(&decoded).unwrap();
     assert_eq!(parsed.vm_id, "sc14-nomad-1");
-    assert_eq!(parsed.tenant_id, "ah-tenant");
+    assert_eq!(parsed.org_id, "ah-tenant");
     assert_eq!(parsed.enrollment.token.as_deref(), Some("sc14-token"));
 }
 

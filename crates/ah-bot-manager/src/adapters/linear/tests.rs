@@ -40,7 +40,7 @@ fn make_install() -> OrgInstall {
         id: "linear-install-1".to_string(),
         channel_type: LINEAR_CHANNEL_TYPE.to_string(),
         bot_handle: "ah-bot".to_string(),
-        tenant_id: "tenant-1".to_string(),
+        org_id: "tenant-1".to_string(),
         extra,
     }
 }

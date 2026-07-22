@@ -45,7 +45,7 @@ pub async fn list_editor_windows(
     State(state): State<AppState>,
 ) -> ServerResult<Json<EditorWindowListResponse>> {
     Ok(Json(EditorWindowListResponse {
-        windows: state.editor_windows.list(tenant_ctx.tenant_id().as_str()).await,
+        windows: state.editor_windows.list(tenant_ctx.org_id().as_str()).await,
     }))
 }
 
@@ -59,7 +59,7 @@ pub async fn register_editor_window(
     let info = state
         .editor_windows
         .register(
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             &id,
             &request.root_branch_path,
             &request.editor,
@@ -78,7 +78,7 @@ pub async fn focus_editor_window(
     AxumPath(id): AxumPath<String>,
 ) -> ServerResult<Json<EditorWindowFocusResponse>> {
     let Some((_event, delivered)) =
-        state.editor_windows.request_focus(tenant_ctx.tenant_id().as_str(), &id).await
+        state.editor_windows.request_focus(tenant_ctx.org_id().as_str(), &id).await
     else {
         return Err(ServerError::NotFound(format!(
             "editor window '{}' is not registered",
@@ -98,7 +98,7 @@ pub async fn stream_editor_window_events(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> ServerResult<Sse<EditorWindowSseStream>> {
-    let Some(receiver) = state.editor_windows.subscribe(tenant_ctx.tenant_id().as_str(), &id).await
+    let Some(receiver) = state.editor_windows.subscribe(tenant_ctx.org_id().as_str(), &id).await
     else {
         return Err(ServerError::NotFound(format!(
             "editor window '{}' is not registered",
@@ -284,11 +284,11 @@ async fn resolve_editor_scope(
                     status: None,
                     agent: None,
                     project_id: None,
-                    tenant_id: None,
+                    org_id: None,
                     task_id: Some(id.to_string()),
                     ..FilterQuery::default()
                 },
-                tenant_ctx.tenant_id().as_ref(),
+                tenant_ctx.org_id().as_ref(),
                 false,
             )
             .await
@@ -307,7 +307,7 @@ async fn resolve_editor_scope(
 
     let internal_session = state
         .session_store
-        .get_session_for_tenant(id, tenant_ctx.tenant_id().as_ref(), false)
+        .get_session_for_tenant(id, tenant_ctx.org_id().as_ref(), false)
         .await?;
     let db_session_store = DbSessionStore::new(state.db.pool(), tenant_ctx);
     let db_session = db_session_store.get(id).await?;

@@ -1151,7 +1151,7 @@ mod tests {
         let decoded: ah_cloud_bootstrap::BootstrapPayload =
             serde_json::from_slice(&inner).expect("parse round-tripped payload");
         assert_eq!(decoded.vm_id, "dc-session-1");
-        assert_eq!(decoded.tenant_id, "tenant-a");
+        assert_eq!(decoded.org_id, "tenant-a");
         assert_eq!(decoded.enrollment.token.as_deref(), Some("test-jwt"));
     }
 

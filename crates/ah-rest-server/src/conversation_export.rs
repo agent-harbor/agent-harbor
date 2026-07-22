@@ -384,7 +384,7 @@ mod tests {
     fn fixed_session() -> Session {
         Session {
             id: "session-m5-html".to_string(),
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             task: TaskInfo {
                 prompt: "Fix <export> & verify".to_string(),

@@ -450,7 +450,7 @@ async fn session_resume_claude_code_from_ahr() -> Result<()> {
     };
 
     let request = CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "Test session capture for AHR resume".to_string(),
         repo: RepoConfig {
@@ -859,7 +859,7 @@ async fn ahr_to_claude_session_file_structure() -> Result<()> {
     };
 
     let request = CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "Structural test".to_string(),
         repo: RepoConfig {

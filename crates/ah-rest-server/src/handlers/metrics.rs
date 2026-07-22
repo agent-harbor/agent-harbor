@@ -39,23 +39,23 @@ pub async fn tokens_stream(
         .clone()
         .ok_or_else(|| ServerError::NotImplemented("tray metrics not available".into()))?;
 
-    let tenant_id = match state.config.deployment_mode {
+    let org_id = match state.config.deployment_mode {
         DeploymentMode::SingleUser => None,
-        DeploymentMode::MultiTenant => Some(tenant_ctx.tenant_id().as_str().to_string()),
+        DeploymentMode::MultiTenant => Some(tenant_ctx.org_id().as_str().to_string()),
     };
-    let stream = build_stream(aggregator, tenant_id);
+    let stream = build_stream(aggregator, org_id);
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
 }
 
 fn build_stream(
     aggregator: Arc<TokenRateAggregator>,
-    tenant_id: Option<String>,
+    org_id: Option<String>,
 ) -> MetricsSseStream {
     let interval = tokio::time::interval(TRAY_FRAME_INTERVAL);
     let stream = IntervalStream::new(interval).map(move |_| {
-        let snap = match tenant_id.as_deref() {
-            Some(tenant_id) => aggregator.snapshot_for_tenant(tenant_id),
+        let snap = match org_id.as_deref() {
+            Some(org_id) => aggregator.snapshot_for_tenant(org_id),
             None => aggregator.snapshot(),
         };
         // Serialization of `TrayActivity` is infallible (plain numeric +

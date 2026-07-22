@@ -152,7 +152,7 @@ pub fn org_members_from_context(ctx: &OrgContext) -> Vec<OrgMember> {
 pub struct LiveDirectorySources {
     session_store: Arc<dyn SessionStore>,
     db: Arc<Database>,
-    tenant_id: String,
+    org_id: String,
     allow_unscoped: bool,
     workspace_root: Option<PathBuf>,
 }
@@ -162,14 +162,14 @@ impl LiveDirectorySources {
     pub fn new(
         session_store: Arc<dyn SessionStore>,
         db: Arc<Database>,
-        tenant_id: impl Into<String>,
+        org_id: impl Into<String>,
         allow_unscoped: bool,
         workspace_root: Option<PathBuf>,
     ) -> Self {
         Self {
             session_store,
             db,
-            tenant_id: tenant_id.into(),
+            org_id: org_id.into(),
             allow_unscoped,
             workspace_root,
         }
@@ -229,12 +229,12 @@ impl DirectorySources for LiveDirectorySources {
     async fn task_peers(&self, task_id: Option<&str>) -> Vec<TaskPeer> {
         let filters = FilterQuery {
             task_id: task_id.map(str::to_string),
-            tenant_id: Some(self.tenant_id.clone()),
+            org_id: Some(self.org_id.clone()),
             ..FilterQuery::default()
         };
         let sessions = self
             .session_store
-            .list_sessions_for_tenant(&filters, &self.tenant_id, self.allow_unscoped)
+            .list_sessions_for_tenant(&filters, &self.org_id, self.allow_unscoped)
             .await
             .unwrap_or_default();
         sessions

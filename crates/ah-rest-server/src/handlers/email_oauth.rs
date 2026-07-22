@@ -48,7 +48,7 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Deserialize)]
 pub struct InstallRequest {
     /// UUID of the tenant the install is being created under.
-    pub tenant_id: String,
+    pub org_id: String,
     /// The bot's mailbox address — the `From:` on outbound replies and
     /// the address users send `/bind <token>` to.
     pub bot_email_address: String,
@@ -103,8 +103,8 @@ pub async fn install(
     Json(req): Json<InstallRequest>,
 ) -> Result<Json<InstallResponse>, ServerError> {
     // Validate request body.
-    if req.tenant_id.trim().is_empty() {
-        return Err(ServerError::BadRequest("tenant_id is required".to_string()));
+    if req.org_id.trim().is_empty() {
+        return Err(ServerError::BadRequest("org_id is required".to_string()));
     }
     if req.bot_email_address.trim().is_empty() {
         return Err(ServerError::BadRequest(
@@ -142,9 +142,9 @@ pub async fn install(
         return Err(ServerError::BadRequest(format!("SMTP auth failed: {err}")));
     }
 
-    let tenant_id = TenantId::new(&req.tenant_id)
-        .map_err(|e| ServerError::BadRequest(format!("invalid tenant_id: {e}")))?;
-    let tenant_ctx = TenantContext::new(tenant_id);
+    let org_id = TenantId::new(&req.org_id)
+        .map_err(|e| ServerError::BadRequest(format!("invalid org_id: {e}")))?;
+    let tenant_ctx = TenantContext::new(org_id);
 
     // 3. Encrypt the passwords under the tenant's DEK.
     let imap_password_wrapped = state
@@ -217,8 +217,8 @@ pub async fn install(
             // We store a marker so the column is non-empty (it's NOT
             // NULL in the schema).
             access_token_enc: b"email-install".to_vec(),
-            tenant_id: req.tenant_id.clone(),
-            installed_by_ah_user_id: req.tenant_id.clone(),
+            org_id: req.org_id.clone(),
+            installed_by_ah_user_id: req.org_id.clone(),
             install_metadata: Some(metadata),
             enterprise_id: None,
         })

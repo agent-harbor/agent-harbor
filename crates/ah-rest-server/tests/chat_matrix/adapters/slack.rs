@@ -172,7 +172,7 @@ async fn seed_slack_install(
             platform_org_id: team_id.to_string(),
             platform_base_url: None,
             access_token_enc: b"xoxb-test-token".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": webhook_secret,
@@ -299,7 +299,7 @@ impl ChatMatrixAdapter for SlackMatrixAdapter {
         let choices: Vec<WorkspaceChoice> = workspaces
             .into_iter()
             .map(|(workspace_id, display_name)| WorkspaceChoice {
-                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                org_id: DEFAULT_TENANT_ID.to_string(),
                 workspace_id,
                 display_name,
             })

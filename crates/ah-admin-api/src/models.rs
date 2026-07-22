@@ -140,7 +140,7 @@ pub struct QuotasRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct QuotasResponse {
     /// Tenant ID
-    pub tenant_id: String,
+    pub org_id: String,
     /// Maximum requests per day
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_requests_per_day: Option<u64>,
@@ -199,7 +199,7 @@ pub struct ApiKeyResponse {
     /// API key ID
     pub id: String,
     /// Tenant ID this key belongs to
-    pub tenant_id: String,
+    pub org_id: String,
     /// Optional description
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -234,7 +234,7 @@ pub struct ApiKeyListResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct UsageStatsResponse {
     /// Tenant ID
-    pub tenant_id: String,
+    pub org_id: String,
     /// Number of API requests in the current day
     pub requests_today: u64,
     /// Total storage used in bytes
@@ -256,7 +256,7 @@ pub struct UsageStatsResponse {
 pub struct AuditLogQuery {
     /// Filter by tenant ID
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
 
     /// Filter by session ID
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -302,7 +302,7 @@ pub struct AuditLogEntry {
     /// Event ID
     pub id: u64,
     /// Tenant ID
-    pub tenant_id: String,
+    pub org_id: String,
     /// Session ID (if associated with a session)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,

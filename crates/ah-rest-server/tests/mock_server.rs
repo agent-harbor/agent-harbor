@@ -96,7 +96,7 @@ async fn rest_client_lists_mock_sessions() {
 
     // Must filter by the same tenant/project used in sample_task_request
     let filters = FilterQuery {
-        tenant_id: Some("tenant-demo".into()),
+        org_id: Some("tenant-demo".into()),
         project_id: Some("project-demo".into()),
         status: None,
         agent: None,
@@ -301,7 +301,7 @@ fn sample_agent_choice() -> AgentChoice {
 
 fn sample_task_request(prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: Some("tenant-demo".into()),
+        org_id: Some("tenant-demo".into()),
         project_id: Some("project-demo".into()),
         prompt: prompt.to_string(),
         repo: RepoConfig {

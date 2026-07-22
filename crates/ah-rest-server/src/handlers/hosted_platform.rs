@@ -141,7 +141,7 @@ pub struct HostedAuthResponse {
     csrf_token: String,
     #[serde(rename = "tenantId")]
     tenant_id_camel: String,
-    tenant_id: String,
+    org_id: String,
     user: HostedUserResponse,
 }
 
@@ -315,8 +315,8 @@ pub async fn signup(
         StatusCode::CREATED,
         Json(json!({
             "id": user.id,
-            "tenantId": user.tenant_id,
-            "tenant_id": user.tenant_id,
+            "tenantId": user.org_id,
+            "org_id": user.org_id,
             "email": user.email,
             "name": user.name,
         })),
@@ -374,7 +374,7 @@ pub async fn current_user(
 ) -> ServerResult<Json<Value>> {
     ensure_hosted_enabled(&state)?;
     let (_session, user) = hosted_session_user_from_headers(&state, &headers).await?;
-    if user.tenant_id != tenant_ctx.tenant_id().as_str() {
+    if user.org_id != tenant_ctx.org_id().as_str() {
         return Err(ServerError::Forbidden(
             "hosted session tenant does not match request tenant".to_string(),
         ));
@@ -699,7 +699,7 @@ pub async fn create_org(
     ensure_hosted_enabled(&state)?;
     let org = state
         .hosted_platform
-        .create_org(tenant_ctx.tenant_id().as_str(), request.name, request.slug)
+        .create_org(tenant_ctx.org_id().as_str(), request.name, request.slug)
         .await
         .map_err(ServerError::BadRequest)?;
     Ok((
@@ -716,7 +716,7 @@ pub async fn get_org(
     ensure_hosted_enabled(&state)?;
     let org = state
         .hosted_platform
-        .get_org(tenant_ctx.tenant_id().as_str(), &org_id)
+        .get_org(tenant_ctx.org_id().as_str(), &org_id)
         .await
         .ok_or_else(|| ServerError::NotFound(format!("organization '{}' not found", org_id)))?;
     Ok(Json(json!({ "org": org, "id": org.id })))
@@ -729,10 +729,10 @@ pub async fn passkey_registration_options(
 ) -> ServerResult<Json<Value>> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     let challenge = state
         .hosted_platform
-        .create_passkey_registration_challenge(&claims.sub, tenant_id)
+        .create_passkey_registration_challenge(&claims.sub, org_id)
         .await;
     Ok(Json(json!({
         "challenge": challenge.id,
@@ -754,12 +754,12 @@ pub async fn passkey_registration_verify(
 ) -> ServerResult<impl IntoResponse> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     let passkey = state
         .hosted_platform
         .verify_passkey_registration(
             &claims.sub,
-            tenant_id,
+            org_id,
             request
                 .challenge_id
                 .as_deref()
@@ -827,10 +827,10 @@ pub async fn two_factor_challenge(
         ));
     }
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     let challenge = state
         .hosted_platform
-        .create_second_factor_challenge(&claims.sub, tenant_id)
+        .create_second_factor_challenge(&claims.sub, org_id)
         .await;
     Ok(Json(json!({
         "challenge": challenge.id,
@@ -852,7 +852,7 @@ pub async fn two_factor_verify(
         ));
     }
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     let credential = request
         .credential
         .ok_or_else(|| ServerError::BadRequest("credential is required".to_string()))?;
@@ -861,7 +861,7 @@ pub async fn two_factor_verify(
         .ok_or_else(|| ServerError::BadRequest("challengeId is required".to_string()))?;
     state
         .hosted_platform
-        .verify_second_factor(&claims.sub, tenant_id, &challenge_id, credential)
+        .verify_second_factor(&claims.sub, org_id, &challenge_id, credential)
         .await
         .map_err(ServerError::BadRequest)?;
     Ok(Json(json!({ "ok": true, "method": "passkey" })))
@@ -873,8 +873,8 @@ pub async fn totp_enroll(
 ) -> ServerResult<Json<Value>> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
-    let enrollment = state.hosted_platform.enroll_totp(&claims.sub, tenant_id).await;
+    let org_id = require_claim_tenant(&claims)?;
+    let enrollment = state.hosted_platform.enroll_totp(&claims.sub, org_id).await;
     Ok(Json(json!({
         "secret": enrollment.secret,
         "otpauthUrl": format!(
@@ -898,12 +898,12 @@ pub async fn totp_verify(
 ) -> ServerResult<Json<Value>> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     let expected_code = std::env::var("AGENT_HARBOR_READINESS_TOTP_CODE")
         .unwrap_or_else(|_| DEFAULT_READINESS_TOTP_CODE.to_string());
     state
         .hosted_platform
-        .verify_totp(&claims.sub, tenant_id, &request.code, &expected_code)
+        .verify_totp(&claims.sub, org_id, &request.code, &expected_code)
         .await
         .map_err(ServerError::BadRequest)?;
     Ok(Json(json!({ "ok": true, "method": "totp" })))
@@ -976,9 +976,9 @@ pub async fn webauthn_registration_options(
 ) -> ServerResult<Json<Value>> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     let (challenge_id, challenge, rp_id) =
-        state.hosted_platform.begin_webauthn_registration(&claims.sub, tenant_id).await;
+        state.hosted_platform.begin_webauthn_registration(&claims.sub, org_id).await;
     Ok(Json(json!({
         "challengeId": challenge_id,
         "publicKey": {
@@ -1001,7 +1001,7 @@ pub async fn webauthn_registration_verify(
 ) -> ServerResult<impl IntoResponse> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     let credential = ah_auth::RegisteredCredential {
         credential_id: request.credential_id,
         public_key: request.public_key,
@@ -1009,7 +1009,7 @@ pub async fn webauthn_registration_verify(
     };
     state
         .hosted_platform
-        .finish_webauthn_registration(&claims.sub, tenant_id, &request.challenge_id, credential)
+        .finish_webauthn_registration(&claims.sub, org_id, &request.challenge_id, credential)
         .await
         .map_err(ServerError::BadRequest)?;
     Ok((StatusCode::CREATED, Json(json!({ "ok": true }))))
@@ -1024,10 +1024,10 @@ pub async fn webauthn_authentication_options(
 ) -> ServerResult<Json<Value>> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     let (challenge_id, challenge) = state
         .hosted_platform
-        .begin_webauthn_authentication(&claims.sub, tenant_id, false)
+        .begin_webauthn_authentication(&claims.sub, org_id, false)
         .await
         .map_err(ServerError::BadRequest)?;
     Ok(Json(json!({
@@ -1059,10 +1059,10 @@ pub async fn webauthn_second_factor_options(
 ) -> ServerResult<Json<Value>> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     let (challenge_id, challenge) = state
         .hosted_platform
-        .begin_webauthn_authentication(&claims.sub, tenant_id, true)
+        .begin_webauthn_authentication(&claims.sub, org_id, true)
         .await
         .map_err(ServerError::BadRequest)?;
     Ok(Json(json!({
@@ -1095,9 +1095,9 @@ pub async fn totp_app_enroll(
 ) -> ServerResult<Json<Value>> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     let (secret, otpauth_url, recovery_codes) =
-        state.hosted_platform.enroll_totp_app(&claims.sub, tenant_id, &claims.sub).await;
+        state.hosted_platform.enroll_totp_app(&claims.sub, org_id, &claims.sub).await;
     Ok(Json(json!({
         "secret": secret,
         "otpauthUrl": otpauth_url,
@@ -1113,10 +1113,10 @@ pub async fn totp_app_verify(
 ) -> ServerResult<Json<Value>> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     state
         .hosted_platform
-        .verify_totp_app(&claims.sub, tenant_id, &request.code)
+        .verify_totp_app(&claims.sub, org_id, &request.code)
         .await
         .map_err(ServerError::BadRequest)?;
     Ok(Json(json!({ "ok": true, "method": "totp" })))
@@ -1129,10 +1129,10 @@ pub async fn totp_app_disable(
 ) -> ServerResult<Json<Value>> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     state
         .hosted_platform
-        .disable_totp_app(&claims.sub, tenant_id)
+        .disable_totp_app(&claims.sub, org_id)
         .await
         .map_err(ServerError::BadRequest)?;
     Ok(Json(json!({ "ok": true })))
@@ -1151,10 +1151,10 @@ pub async fn totp_recovery_consume(
 ) -> ServerResult<Json<Value>> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     state
         .hosted_platform
-        .consume_recovery_code(&claims.sub, tenant_id, &request.code)
+        .consume_recovery_code(&claims.sub, org_id, &request.code)
         .await
         .map_err(ServerError::BadRequest)?;
     Ok(Json(json!({ "ok": true })))
@@ -1167,10 +1167,10 @@ pub async fn totp_recovery_rotate(
 ) -> ServerResult<Json<Value>> {
     ensure_hosted_enabled(&state)?;
     let claims = hosted_claims(&state, &headers).await?;
-    let tenant_id = require_claim_tenant(&claims)?;
+    let org_id = require_claim_tenant(&claims)?;
     let recovery_codes = state
         .hosted_platform
-        .rotate_recovery_codes(&claims.sub, tenant_id)
+        .rotate_recovery_codes(&claims.sub, org_id)
         .await
         .map_err(ServerError::BadRequest)?;
     Ok(Json(json!({ "ok": true, "recoveryCodes": recovery_codes })))
@@ -1331,8 +1331,8 @@ fn auth_response(user: &HostedUser, session: &HostedBrowserSession) -> HostedAut
     HostedAuthResponse {
         csrf_token_camel: session.csrf_token.clone(),
         csrf_token: session.csrf_token.clone(),
-        tenant_id_camel: user.tenant_id.clone(),
-        tenant_id: user.tenant_id.clone(),
+        tenant_id_camel: user.org_id.clone(),
+        org_id: user.org_id.clone(),
         user: HostedUserResponse {
             id: user.id.clone(),
             email: user.email.clone(),
@@ -1350,8 +1350,8 @@ fn current_user_response(user: &HostedUser) -> Value {
         "id": user.id.clone(),
         "email": user.email.clone(),
         "name": user.name.clone(),
-        "tenantId": user.tenant_id.clone(),
-        "tenant_id": user.tenant_id.clone(),
+        "tenantId": user.org_id.clone(),
+        "org_id": user.org_id.clone(),
         "role": user.role.clone(),
         "platformRole": user.role.clone(),
         "roles": user.roles.clone(),
@@ -1887,7 +1887,7 @@ async fn hosted_claims(state: &AppState, headers: &HeaderMap) -> ServerResult<Cl
         exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
         iss: Some("agent-harbor-local-session".to_string()),
         aud: None,
-        tenant_id: Some(session.tenant_id),
+        org_id: Some(session.org_id),
         project_id: None,
         roles: user.roles,
     })
@@ -1912,9 +1912,9 @@ async fn hosted_session_user_from_headers(
 
 fn require_claim_tenant(claims: &Claims) -> ServerResult<&str> {
     claims
-        .tenant_id
+        .org_id
         .as_deref()
-        .ok_or_else(|| ServerError::Forbidden("tenant_id claim is required".to_string()))
+        .ok_or_else(|| ServerError::Forbidden("org_id claim is required".to_string()))
 }
 
 fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {

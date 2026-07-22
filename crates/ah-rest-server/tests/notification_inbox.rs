@@ -102,7 +102,7 @@ async fn webui_inbox_publish_and_list() {
     let created: Value = serde_json::from_slice(&bytes).expect("POST response body should be JSON");
     let id = created.get("id").and_then(|v| v.as_str()).expect("id present").to_string();
     assert_eq!(
-        created.get("tenant_id").and_then(|v| v.as_str()),
+        created.get("org_id").and_then(|v| v.as_str()),
         Some(DEFAULT_TENANT_ID),
     );
     // Synchronous happy path: parent transitioned all the way to completed.

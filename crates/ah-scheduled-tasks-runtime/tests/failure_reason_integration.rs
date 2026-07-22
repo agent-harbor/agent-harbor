@@ -61,7 +61,7 @@ fn task_with(
 ) -> ScheduledTask {
     ScheduledTask {
         id: Uuid::now_v7().to_string(),
-        tenant_id: TENANT_A.to_string(),
+        org_id: TENANT_A.to_string(),
         name: name.to_string(),
         description: None,
         status: ScheduledTaskStatus::Enabled,
@@ -223,7 +223,7 @@ async fn scheduled_run_timeout_records_failure() {
     let running = ScheduledTaskRun {
         id: run_id.clone(),
         scheduled_task_id: task.id.clone(),
-        tenant_id: TENANT_A.to_string(),
+        org_id: TENANT_A.to_string(),
         fire_at: started_at,
         started_at: Some(started_at),
         ended_at: None,

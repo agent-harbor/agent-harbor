@@ -8052,7 +8052,7 @@ impl AgentStartArgs {
                 server_ca_pin_sha256: "",
                 task_id,
                 parent_session_id,
-                tenant_id: tenant_id_env.as_deref(),
+                org_id: tenant_id_env.as_deref(),
                 project_id: project_id_env.as_deref(),
                 enrollment_timeout_ms: None,
                 credential_files,

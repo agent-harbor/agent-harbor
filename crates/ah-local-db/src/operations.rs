@@ -209,7 +209,7 @@ impl<'a> OperationsStore<'a> {
             self.pool,
             r#"
             INSERT INTO instance_leases
-                (lease_id, tenant_id, session_id, session_group_id,
+                (lease_id, org_id, session_id, session_group_id,
                  orchestrator, lease_kind, state, desired,
                  region, team_id, shard_id, attributes,
                  created_at, updated_at)
@@ -221,7 +221,7 @@ impl<'a> OperationsStore<'a> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(&lease_sql)
             .bind(&params.lease_id)
-            .bind(&params.tenant_id)
+            .bind(&params.org_id)
             .bind(&params.session_id)
             .bind(&params.session_group_id)
             .bind(&params.orchestrator)

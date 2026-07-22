@@ -118,7 +118,7 @@ async fn seed_zulip_install(
             platform_org_id: realm_base_url.to_string(),
             platform_base_url: Some(realm_base_url.to_string()),
             access_token_enc: BOT_API_KEY.as_bytes().to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": WEBHOOK_SECRET,
@@ -279,7 +279,7 @@ async fn zulip_install_validates_api_key() {
 
     // Happy path: valid creds → 200 + row inserted.
     let body = serde_json::json!({
-        "tenant_id": DEFAULT_TENANT_ID,
+        "org_id": DEFAULT_TENANT_ID,
         "base_url": realm.uri(),
         "bot_email": BOT_EMAIL,
         "bot_api_key": BOT_API_KEY,
@@ -371,7 +371,7 @@ async fn zulip_install_validates_api_key() {
     });
 
     let bad_body = serde_json::json!({
-        "tenant_id": DEFAULT_TENANT_ID,
+        "org_id": DEFAULT_TENANT_ID,
         "base_url": bad_realm.uri(),
         "bot_email": BOT_EMAIL,
         "bot_api_key": "WRONG-KEY",
@@ -542,7 +542,7 @@ async fn zulip_user_bind_via_dm_token() {
         .await
         .expect("get_active")
         .expect("binding row");
-    assert_eq!(binding.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(binding.org_id, DEFAULT_TENANT_ID);
     assert_eq!(binding.platform_user_id, ALICE_ID.to_string());
     assert_eq!(binding.platform_chat_id, "alice@acme.zulipchat.com");
 
@@ -632,7 +632,7 @@ async fn zulip_stream_flow_a_token_bind() {
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "zulip".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         ah_user_id: "ah-user-alice".to_string(),
         scope: CHAT_PROJECT_BIND_SCOPE.to_string(),
         exp: now + 600,
@@ -705,7 +705,7 @@ async fn zulip_stream_flow_a_token_bind() {
         .expect("get_active")
         .expect("binding row");
     assert_eq!(binding.workspace_id, workspace_id);
-    assert_eq!(binding.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(binding.org_id, DEFAULT_TENANT_ID);
 
     // Subsequent message in the same stream (not a command) → routed
     // to inner.  The first message is a /connect command, so inner
@@ -806,12 +806,12 @@ async fn zulip_stream_flow_b_workspace_picker() {
 
     let choices = vec![
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-acme-web".to_string(),
             display_name: "acme/web".to_string(),
         },
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-acme-infra".to_string(),
             display_name: "acme/infra".to_string(),
         },

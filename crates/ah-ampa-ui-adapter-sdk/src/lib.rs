@@ -550,7 +550,7 @@ impl<P: Primitive> UiAdapter<P> {
         &self,
         router: &R,
         recipient: NotificationRecipient,
-        tenant_id: String,
+        org_id: String,
         opts: AmpaAttentionOpts,
     ) -> Result<Option<ResponsePayload>, SdkError> {
         if !self.manifest.capabilities.may_request_human_attention {
@@ -573,7 +573,7 @@ impl<P: Primitive> UiAdapter<P> {
             ..opts
         };
 
-        let response = ampa_request_human_attention(router, recipient, tenant_id, opts).await?;
+        let response = ampa_request_human_attention(router, recipient, org_id, opts).await?;
         Ok(response)
     }
 
@@ -815,7 +815,7 @@ mod tests {
         fn into_notification(body: &NewNotification) -> Notification {
             Notification {
                 id: uuid::Uuid::now_v7(),
-                tenant_id: "tenant-A".to_string(),
+                org_id: "tenant-A".to_string(),
                 recipient: body.recipient.clone(),
                 kind: body.kind,
                 urgency: body.urgency,

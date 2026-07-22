@@ -332,7 +332,7 @@ async fn email_sink_threading_via_correlation_id() {
     // dispatch's lookup key.
     assert_eq!(sent[0].correlation_id.as_deref(), Some(corr));
     assert_eq!(sent[1].correlation_id.as_deref(), Some(corr));
-    assert_eq!(sent[0].tenant_id, sent[1].tenant_id);
+    assert_eq!(sent[0].org_id, sent[1].org_id);
 }
 
 // ---------------------------------------------------------------------------

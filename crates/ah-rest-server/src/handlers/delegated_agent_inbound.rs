@@ -164,7 +164,7 @@ pub async fn synthesize_inbound(
     // Verify the agent belongs to the requesting tenant.  Use the
     // returned `DelegatedAgent` snapshot for the engagement filter
     // (avoids a second round-trip through the store).
-    let agent = match store(&state).get_agent(&agent_id, tenant_ctx.tenant_id().as_str()).await {
+    let agent = match store(&state).get_agent(&agent_id, tenant_ctx.org_id().as_str()).await {
         Ok(Some(a)) => a,
         Ok(None) => return not_found_for("delegated_agent", &agent_id),
         Err(e) => return db_error(e),
@@ -210,7 +210,7 @@ pub async fn synthesize_inbound(
             tracing::info!(
                 target: "ah_rest_server::delegated_agent_inbound",
                 delegated_agent_id = %agent.id,
-                tenant_id = %tenant_ctx.tenant_id().as_str(),
+                org_id = %tenant_ctx.org_id().as_str(),
                 scope_key = %payload.scope_key,
                 origin = %payload.origin,
                 reason = %reason.tag(),
@@ -247,7 +247,7 @@ pub async fn synthesize_inbound(
     };
     let lookup = SessionLookupKey {
         delegated_agent_id: &agent.id,
-        tenant_id: tenant_ctx.tenant_id().as_str(),
+        org_id: tenant_ctx.org_id().as_str(),
         scope_key: &payload.scope_key,
         // No ScopeKeyInputs needed -- the scope_key is supplied
         // directly so the manager doesn't need to recompute it.

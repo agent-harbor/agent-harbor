@@ -138,8 +138,8 @@ async fn inject_tenant_id(mut req: Request<Body>, next: Next) -> axum::response:
         // stack — fail closed.
         return (StatusCode::INTERNAL_SERVER_ERROR, "missing tenant context").into_response();
     };
-    let tenant_id = TenantId(ctx.tenant_id().as_str().to_string());
-    req.extensions_mut().insert(tenant_id);
+    let org_id = TenantId(ctx.org_id().as_str().to_string());
+    req.extensions_mut().insert(org_id);
     req.extensions_mut().insert(CallingUser::default());
     next.run(req).await
 }

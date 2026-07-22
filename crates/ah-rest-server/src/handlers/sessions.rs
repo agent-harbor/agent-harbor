@@ -668,7 +668,7 @@ fn recording_download_filename(session_id: &str) -> String {
 }
 
 fn tenant_id_string(tenant_ctx: &TenantContext) -> String {
-    tenant_ctx.tenant_id().as_ref().to_string()
+    tenant_ctx.org_id().as_ref().to_string()
 }
 
 fn allow_unscoped_sessions(state: &AppState) -> bool {
@@ -1589,7 +1589,7 @@ fn legacy_internal_session_from_summary(
     let mut internal = InternalSession {
         session: Session {
             id: session_id.to_string(),
-            tenant_id: Some(tenant_id_string(tenant_ctx)),
+            org_id: Some(tenant_id_string(tenant_ctx)),
             project_id: None,
             task: TaskInfo {
                 prompt: summary.task_prompt.unwrap_or_default(),
@@ -1947,7 +1947,7 @@ async fn build_timeline_data(
                 status: None,
                 agent: None,
                 project_id: None,
-                tenant_id: None,
+                org_id: None,
                 task_id: None,
                 ..FilterQuery::default()
             },
@@ -2498,7 +2498,7 @@ pub async fn create_session(
     let internal_session = InternalSession {
         session: Session {
             id: session_id.clone(),
-            tenant_id: Some(tenant_id_string(&tenant_ctx)),
+            org_id: Some(tenant_id_string(&tenant_ctx)),
             project_id: None,
             task: TaskInfo {
                 prompt: request.prompt.clone(),
@@ -2696,8 +2696,8 @@ fn session_list_page_window(
     if let Some(project_id) = &filters.project_id {
         serializer.append_pair("project_id", project_id);
     }
-    if let Some(tenant_id) = &filters.tenant_id {
-        serializer.append_pair("tenant_id", tenant_id);
+    if let Some(org_id) = &filters.org_id {
+        serializer.append_pair("org_id", org_id);
     }
     if let Some(task_id) = &filters.task_id {
         serializer.append_pair("task_id", task_id);
@@ -2750,11 +2750,11 @@ fn append_legacy_recording_sessions(
     if filters.project_id.is_some() || filters.task_id.is_some() || filters.agent.is_some() {
         return;
     }
-    let tenant_id = tenant_id_string(tenant_ctx);
+    let org_id = tenant_id_string(tenant_ctx);
     if filters
-        .tenant_id
+        .org_id
         .as_deref()
-        .is_some_and(|filter_tenant| filter_tenant != tenant_id)
+        .is_some_and(|filter_tenant| filter_tenant != org_id)
     {
         return;
     }
@@ -2935,7 +2935,7 @@ async fn create_session_branch_from_request(
         session_id: Some(child_session_id.clone()),
         name: Some(branch_name.clone()),
         workspace_path: Some(workspace_mount.clone()),
-        tenant_id: Some(tenant_id_string(tenant_ctx)),
+        org_id: Some(tenant_id_string(tenant_ctx)),
     })?;
 
     let now = chrono::Utc::now();
@@ -2964,7 +2964,7 @@ async fn create_session_branch_from_request(
 
     let child_session = Session {
         id: child_session_id.clone(),
-        tenant_id: parent.session.tenant_id.clone(),
+        org_id: parent.session.org_id.clone(),
         project_id: parent.session.project_id.clone(),
         task: TaskInfo {
             prompt: prompt.clone(),
@@ -3215,7 +3215,7 @@ pub async fn create_session_fs_snapshot(
         session_id: Some(session_id.clone()),
         branch_id: internal_session.session.agentfs_branch_id.clone(),
         name: Some(label.clone()),
-        tenant_id: Some(tenant_id_string(&tenant_ctx)),
+        org_id: Some(tenant_id_string(&tenant_ctx)),
     })?;
     let (event_index, event_timestamp) = event_anchor_for_session(&state, &session_id).await;
     persist_timeline_snapshot_record(
@@ -3273,7 +3273,7 @@ pub async fn create_session_moment(
         session_id: Some(session_id.clone()),
         branch_id: internal_session.session.agentfs_branch_id.clone(),
         name: Some(moment_id.clone()),
-        tenant_id: Some(tenant_id_string(&tenant_ctx)),
+        org_id: Some(tenant_id_string(&tenant_ctx)),
     })?;
     let (event_index, event_timestamp) = event_anchor_for_session(&state, &session_id).await;
     persist_timeline_snapshot_record(
@@ -3334,7 +3334,7 @@ pub async fn create_session_checkpoint(
         session_id: Some(session_id.clone()),
         branch_id: branch_id.clone(),
         name: Some(snapshot_name.clone()),
-        tenant_id: Some(tenant_id_string(&tenant_ctx)),
+        org_id: Some(tenant_id_string(&tenant_ctx)),
     })?;
 
     let snapshot_ref = snapshot_reference(&snapshot);
@@ -3502,7 +3502,7 @@ pub async fn list_session_branches(
                 status: None,
                 agent: None,
                 project_id: None,
-                tenant_id: None,
+                org_id: None,
                 task_id: None,
                 ..FilterQuery::default()
             },
@@ -6172,7 +6172,7 @@ async fn audit_participant_authority_change(
             "participant_id": participant_id,
             "actor": actor,
             "origin": origin,
-            "tenant_id": tenant_ctx.tenant_id().as_str(),
+            "org_id": tenant_ctx.org_id().as_str(),
         })),
     };
     if let Err(err) = store.create(&params).await {
@@ -8634,7 +8634,7 @@ mod tests {
     fn test_session(id: &str, status: SessionStatus, started_at: DateTime<Utc>) -> Session {
         Session {
             id: id.to_string(),
-            tenant_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
+            org_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
             project_id: Some("ah-local-default".to_string()),
             task: TaskInfo {
                 prompt: "timeline regression".to_string(),
@@ -9178,7 +9178,7 @@ mod tests {
             status: Some("running".to_string()),
             agent: Some("codex".to_string()),
             project_id: Some("project-1".to_string()),
-            tenant_id: Some("tenant-1".to_string()),
+            org_id: Some("tenant-1".to_string()),
             task_id: Some("task-1".to_string()),
             page: Some(2),
             per_page: Some(2),
@@ -9189,7 +9189,7 @@ mod tests {
         assert_eq!(
             next_page.as_deref(),
             Some(
-                "/api/v1/sessions?status=running&agent=codex&project_id=project-1&tenant_id=tenant-1&task_id=task-1&page=3&perPage=2"
+                "/api/v1/sessions?status=running&agent=codex&project_id=project-1&org_id=tenant-1&task_id=task-1&page=3&perPage=2"
             )
         );
     }

@@ -102,7 +102,7 @@ async fn seed_install_and_binding(
             platform_org_id: platform_org_id.to_string(),
             platform_base_url: Some(platform_base_url.to_string()),
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": webhook_secret,
@@ -121,7 +121,7 @@ async fn seed_install_and_binding(
             channel_type: "gitlab".to_string(),
             platform_project_id: project_id.to_string(),
             platform_project_path: Some(format!("{platform_org_id}/repo")),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: workspace_id.to_string(),
             bound_by_ah_user_id: "installer".to_string(),
         })
@@ -331,7 +331,7 @@ fn synthetic_install(
         platform_org_id: platform_org_id.to_string(),
         platform_base_url: Some(platform_base_url.to_string()),
         access_token_enc: b"placeholder".to_vec(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         installed_by_ah_user_id: "installer".to_string(),
         installed_at: chrono::Utc::now().to_rfc3339(),
         revoked_at: None,

@@ -87,7 +87,7 @@ pub struct ImageGcReconciliationCounters {
 /// One append-only image-GC reconciliation run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageGcReconciliationRun {
-    pub tenant_id: String,
+    pub org_id: String,
     pub run_id: String,
     pub source: ImageGcReconciliationSource,
     pub status: ImageGcReconciliationStatus,
@@ -192,20 +192,20 @@ impl ImageGcReconciliationStore {
         let sql = portable(
             &self.pool,
             r#"
-            SELECT tenant_id, run_id, source, status, started_at, finished_at,
+            SELECT org_id, run_id, source, status, started_at, finished_at,
                    dry_run, adopted_in_flight_builds, deleted_orphaned_cloud_images,
                    stale_locks_removed, partial_finalizations_removed,
                    stale_create_intents_removed, reclaimed_cloud_storage_cost_micros,
                    error_message
             FROM image_gc_reconciliation_runs
-            WHERE tenant_id = ?
+            WHERE org_id = ?
             ORDER BY finished_at DESC, run_id DESC
             LIMIT 1
             "#,
         )
         .await?;
         let row = sqlx::query(&sql)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .fetch_optional(&self.pool)
             .await?;
 
@@ -218,7 +218,7 @@ impl ImageGcReconciliationStore {
             &self.pool,
             r#"
             INSERT INTO image_gc_reconciliation_runs (
-                tenant_id, run_id, source, status, started_at, finished_at, dry_run,
+                org_id, run_id, source, status, started_at, finished_at, dry_run,
                 adopted_in_flight_builds, deleted_orphaned_cloud_images,
                 stale_locks_removed, partial_finalizations_removed,
                 stale_create_intents_removed, reclaimed_cloud_storage_cost_micros,
@@ -228,7 +228,7 @@ impl ImageGcReconciliationStore {
         )
         .await?;
         sqlx::query(&sql)
-            .bind(self.tenant.tenant_id().as_str())
+            .bind(self.tenant.org_id().as_str())
             .bind(&run_id)
             .bind(run.source.as_db_str())
             .bind(run.status.as_db_str())
@@ -276,7 +276,7 @@ fn map_run_row(row: &sqlx::any::AnyRow) -> Result<ImageGcReconciliationRun> {
     let dry_run: i64 = row.try_get("dry_run")?;
 
     Ok(ImageGcReconciliationRun {
-        tenant_id: row.try_get("tenant_id")?,
+        org_id: row.try_get("org_id")?,
         run_id: row.try_get("run_id")?,
         source: ImageGcReconciliationSource::from_db_str(&source)?,
         status: ImageGcReconciliationStatus::from_db_str(&status)?,
@@ -335,9 +335,9 @@ mod tests {
             TenantId::new("11111111-1111-4111-8111-111111111111").expect("tenant id"),
         );
         sqlx::query(
-            "INSERT INTO tenants (id, name, slug, status, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO orgs (id, name, slug, status, created_at) VALUES (?, ?, ?, ?, ?)",
         )
-        .bind(other_tenant.tenant_id().as_str())
+        .bind(other_tenant.org_id().as_str())
         .bind("other")
         .bind("other")
         .bind("active")
@@ -392,7 +392,7 @@ mod tests {
             .expect("record unavailable");
 
         let latest = store.latest().await.expect("latest").expect("tenant latest");
-        assert_eq!(latest.tenant_id, tenant.tenant_id().as_str());
+        assert_eq!(latest.org_id, tenant.org_id().as_str());
         assert_eq!(latest.status, ImageGcReconciliationStatus::Unavailable);
         assert_eq!(latest.error_message.as_deref(), Some("backend unavailable"));
         assert_eq!(
@@ -413,7 +413,7 @@ mod tests {
         sqlx::query(
             r#"
             INSERT INTO image_gc_reconciliation_runs (
-                tenant_id, run_id, source, status, started_at, finished_at, dry_run,
+                org_id, run_id, source, status, started_at, finished_at, dry_run,
                 adopted_in_flight_builds, deleted_orphaned_cloud_images,
                 stale_locks_removed, partial_finalizations_removed,
                 stale_create_intents_removed, reclaimed_cloud_storage_cost_micros,
@@ -421,7 +421,7 @@ mod tests {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
-        .bind(tenant.tenant_id().as_str())
+        .bind(tenant.org_id().as_str())
         .bind("unknown-source-run")
         .bind("manual-cli")
         .bind("succeeded")

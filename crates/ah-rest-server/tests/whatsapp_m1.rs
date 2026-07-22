@@ -81,7 +81,7 @@ async fn seed_whatsapp_install(
             platform_org_id: BUSINESS_ACCOUNT_ID.to_string(),
             platform_base_url: None,
             access_token_enc: ACCESS_TOKEN.as_bytes().to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "webhook_secret": WEBHOOK_SECRET,

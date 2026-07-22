@@ -7220,7 +7220,7 @@ mod tests {
     ) -> Session {
         Session {
             id: id.to_string(),
-            tenant_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
+            org_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
             project_id: Some("ah-local-default".to_string()),
             task: ah_rest_api_contract::TaskInfo {
                 prompt: review_recording_task_prompt(reviewer),

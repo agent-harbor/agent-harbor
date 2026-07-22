@@ -566,7 +566,7 @@ pub fn fleet_inventory(cfg: &EffectiveConfig) -> FleetInventory {
 /// Produce an enrollment record for the first follower in the configured fleet.
 ///
 /// In single-user mode (the default), enrollment uses the default tenant ID.
-/// In multi-tenant mode, the tenant_id would be extracted from an enrollment
+/// In multi-tenant mode, the org_id would be extracted from an enrollment
 /// token (JWT) provided via the CLI or environment.
 pub fn enrollment(cfg: &EffectiveConfig, enroll_args: &EnrollArgs) -> EnrollmentRecord {
     let mut follower = cfg
@@ -593,7 +593,7 @@ pub fn enrollment(cfg: &EffectiveConfig, enroll_args: &EnrollArgs) -> Enrollment
         follower.tags = enroll_args.tags.clone();
     }
 
-    // TODO(M5): In multi-tenant mode, extract tenant_id from enrollment token (JWT)
+    // TODO(M5): In multi-tenant mode, extract org_id from enrollment token (JWT)
     // For now, use the default tenant for single-user mode compatibility.
     ah_followerd::enroll_default_tenant(host_from_config(&follower))
 }

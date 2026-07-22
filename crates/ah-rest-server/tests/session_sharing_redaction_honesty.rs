@@ -97,18 +97,18 @@ struct Claims {
     iss: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     aud: Option<String>,
-    tenant_id: Option<String>,
+    org_id: Option<String>,
     project_id: Option<String>,
     roles: Vec<String>,
 }
 
-fn create_jwt_token(tenant_id: &str) -> String {
+fn create_jwt_token(org_id: &str) -> String {
     let claims = Claims {
         sub: "test-user".to_string(),
         exp: (Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
         iss: None,
         aud: None,
-        tenant_id: Some(tenant_id.to_string()),
+        org_id: Some(org_id.to_string()),
         project_id: None,
         roles: vec!["user".to_string()],
     };
@@ -198,15 +198,15 @@ async fn wait_for_health(base_url: &str) {
     }
 }
 
-/// Register a running mock session OWNED by `tenant_id`, with a live broadcaster
+/// Register a running mock session OWNED by `org_id`, with a live broadcaster
 /// so the permalink SSE path streams. Mirrors the other sharing e2e harnesses
 /// but parameterizes the owning tenant so multi-tenant isolation is genuine.
 fn create_owned_session(
     mock_control: &MockControlState,
-    tenant_id: &str,
+    org_id: &str,
     prompt: &str,
 ) -> (String, TenantKey) {
-    create_owned_session_at(mock_control, tenant_id, prompt, "/tmp")
+    create_owned_session_at(mock_control, org_id, prompt, "/tmp")
 }
 
 /// Like [`create_owned_session`] but pins the session's workspace `mount_path`,
@@ -214,16 +214,16 @@ fn create_owned_session(
 /// `/diff` / `/files` builders over actual content.
 fn create_owned_session_at(
     mock_control: &MockControlState,
-    tenant_id: &str,
+    org_id: &str,
     prompt: &str,
     mount_path: &str,
 ) -> (String, TenantKey) {
     let session_id = Uuid::new_v4().to_string();
-    let tenant_key = TenantKey::new(tenant_id.to_string(), None);
+    let tenant_key = TenantKey::new(org_id.to_string(), None);
 
     let session = Session {
         id: session_id.clone(),
-        tenant_id: Some(tenant_id.to_string()),
+        org_id: Some(org_id.to_string()),
         project_id: None,
         task: TaskInfo {
             prompt: prompt.to_string(),

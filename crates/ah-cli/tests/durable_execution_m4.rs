@@ -277,7 +277,7 @@ fn spec(orchestrator: &str, jti: &str, vm_name: &str) -> VmLaunchSpec {
         server_url: "https://127.0.0.1:4111".to_string(),
         fleet_url: Some("https://127.0.0.1:4433".to_string()),
         server_ca_pin_sha256: String::new(),
-        tenant_id: "tenant-1".to_string(),
+        org_id: "tenant-1".to_string(),
         project_id: Some("proj-1".to_string()),
         runtime_env: std::collections::BTreeMap::new(),
     }
@@ -286,7 +286,7 @@ fn spec(orchestrator: &str, jti: &str, vm_name: &str) -> VmLaunchSpec {
 fn identity() -> LeaseIdentity {
     LeaseIdentity {
         deployment_id: "deploy-test".to_string(),
-        tenant_id: "tenant-1".to_string(),
+        org_id: "tenant-1".to_string(),
         team_id: "org-1".to_string(),
         region: Some("us-east-1".to_string()),
         tenant_trust: ah_cli::agent::session_isolation::TenantTrust::MutuallyUntrusted,
@@ -427,7 +427,7 @@ async fn shard_split_cutover_fences_old_epoch() {
     store
         .intend(&ah_local_db::IntendParams {
             lease_id: lease_id.to_string(),
-            tenant_id: "tenant-1".to_string(),
+            org_id: "tenant-1".to_string(),
             team_id: ORG.to_string(),
             orchestrator: "aws-ec2".to_string(),
             lease_kind: ah_local_db::LeaseKind::SessionInstance,
@@ -504,7 +504,7 @@ async fn stale_owner_create_is_provider_noop() {
     store
         .intend(&ah_local_db::IntendParams {
             lease_id: lease_id.to_string(),
-            tenant_id: "tenant-1".to_string(),
+            org_id: "tenant-1".to_string(),
             team_id: ORG.to_string(),
             orchestrator: "aws-ec2".to_string(),
             lease_kind: ah_local_db::LeaseKind::SessionInstance,
@@ -610,7 +610,7 @@ async fn lost_provider_response_no_double_create() {
     store
         .intend(&ah_local_db::IntendParams {
             lease_id: lease_id.to_string(),
-            tenant_id: "tenant-1".to_string(),
+            org_id: "tenant-1".to_string(),
             team_id: ORG.to_string(),
             orchestrator: "aws-ec2".to_string(),
             lease_kind: ah_local_db::LeaseKind::SessionInstance,

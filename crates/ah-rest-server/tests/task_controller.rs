@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 fn make_request() -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "pause me".into(),
         repo: RepoConfig {

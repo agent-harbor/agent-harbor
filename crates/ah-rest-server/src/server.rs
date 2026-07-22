@@ -3072,7 +3072,7 @@ async fn build_default_chat_dispatcher(
     let dispatcher_tenant = match state.channel_store.list_for_supervisor().await {
         Ok(rows) => rows
             .first()
-            .and_then(|r| TenantId::new(&r.tenant_id).ok())
+            .and_then(|r| TenantId::new(&r.org_id).ok())
             .map(TenantContext::new)
             .unwrap_or_default(),
         Err(_) => TenantContext::default(),

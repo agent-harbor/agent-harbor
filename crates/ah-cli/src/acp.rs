@@ -765,7 +765,7 @@ mod tests {
     fn sample_session(id: &str) -> Session {
         Session {
             id: id.to_string(),
-            tenant_id: None,
+            org_id: None,
             project_id: None,
             task: ah_rest_api_contract::TaskInfo {
                 prompt: "hello".into(),
@@ -1374,12 +1374,12 @@ pub(crate) fn rest_auth_from_env() -> AuthConfig {
     if let Some(key) = api_key {
         AuthConfig {
             method: AuthMethod::api_key(key),
-            tenant_id: None,
+            org_id: None,
         }
     } else if let Some(token) = bearer {
         AuthConfig {
             method: AuthMethod::bearer(token),
-            tenant_id: None,
+            org_id: None,
         }
     } else {
         AuthConfig::default()
@@ -1752,7 +1752,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         .and_then(|s| Url::parse(s).ok());
 
     Ok(CreateTaskRequest {
-        tenant_id: params.get("tenantId").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        org_id: params.get("tenantId").and_then(|v| v.as_str()).map(|s| s.to_string()),
         project_id: params.get("projectId").and_then(|v| v.as_str()).map(|s| s.to_string()),
         prompt,
         repo: RepoConfig {

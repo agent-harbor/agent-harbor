@@ -263,7 +263,7 @@ async fn seed_irc_install(
             platform_org_id: format!("{ergo_host}:{ergo_port}"),
             platform_base_url: None,
             access_token_enc: b"placeholder".to_vec(),
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             installed_by_ah_user_id: "installer".to_string(),
             install_metadata: Some(serde_json::json!({
                 "server_host": ergo_host,
@@ -338,7 +338,7 @@ async fn irc_install_validates_sasl() {
 
     // Good credentials → 200 + row.
     let good = serde_json::json!({
-        "tenant_id": DEFAULT_TENANT_ID,
+        "org_id": DEFAULT_TENANT_ID,
         "server_host": host,
         "server_port": port,
         "use_tls": false,
@@ -377,7 +377,7 @@ async fn irc_install_validates_sasl() {
 
     // Bad credentials → 400 + no new row.
     let bad = serde_json::json!({
-        "tenant_id": DEFAULT_TENANT_ID,
+        "org_id": DEFAULT_TENANT_ID,
         "server_host": host,
         "server_port": port,
         "use_tls": false,
@@ -487,7 +487,7 @@ async fn irc_user_bind_via_pm_token() {
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "irc".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         ah_user_id: "ah-user-alice".to_string(),
         scope: CHAT_USER_BIND_SCOPE.to_string(),
         exp: now + 600,
@@ -560,7 +560,7 @@ async fn irc_user_bind_via_pm_token() {
     let binding = chat_bindings.get_active(IRC_CHANNEL_TYPE, "alice").await.expect("get_active");
     assert!(binding.is_some(), "binding row must exist for alice");
     let binding = binding.unwrap();
-    assert_eq!(binding.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(binding.org_id, DEFAULT_TENANT_ID);
     assert_eq!(binding.ah_user_id, "ah-user-alice");
 
     serve.abort();
@@ -606,7 +606,7 @@ async fn irc_channel_flow_a_token_bind() {
     let now = chrono::Utc::now().timestamp();
     let claims = StartTokenClaims {
         network: "irc".to_string(),
-        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
         ah_user_id: "ah-user-alice".to_string(),
         scope: CHAT_PROJECT_BIND_SCOPE.to_string(),
         exp: now + 600,
@@ -676,7 +676,7 @@ async fn irc_channel_flow_a_token_bind() {
     assert!(binding.is_some(), "room binding must exist");
     let binding = binding.unwrap();
     assert_eq!(binding.workspace_id, workspace_id);
-    assert_eq!(binding.tenant_id, DEFAULT_TENANT_ID);
+    assert_eq!(binding.org_id, DEFAULT_TENANT_ID);
 
     serve.abort();
 }
@@ -734,12 +734,12 @@ async fn irc_channel_flow_b_workspace_picker() {
     // Wire a workspace list with two choices.
     let choices = vec![
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-acme-web".to_string(),
             display_name: "acme/web".to_string(),
         },
         WorkspaceChoice {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             workspace_id: "ws-acme-infra".to_string(),
             display_name: "acme/infra".to_string(),
         },

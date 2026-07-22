@@ -115,9 +115,9 @@ impl Drop for BootHarness {
     }
 }
 
-fn make_new_agent(tenant_id: &str, workspace_template_id: &str) -> NewDelegatedAgent {
+fn make_new_agent(org_id: &str, workspace_template_id: &str) -> NewDelegatedAgent {
     NewDelegatedAgent {
-        tenant_id: tenant_id.into(),
+        org_id: org_id.into(),
         workspace_id: "ws-1".into(),
         name: "test-agent".into(),
         purpose: "p".into(),
@@ -158,9 +158,9 @@ fn make_new_agent(tenant_id: &str, workspace_template_id: &str) -> NewDelegatedA
     }
 }
 
-fn make_new_template(tenant_id: &str) -> NewWorkspaceTemplate {
+fn make_new_template(org_id: &str) -> NewWorkspaceTemplate {
     NewWorkspaceTemplate {
-        tenant_id: tenant_id.into(),
+        org_id: org_id.into(),
         name: "tpl".into(),
         description: None,
         components: vec![WorkspaceTemplateComponent::LiteralFile {
@@ -176,11 +176,11 @@ fn make_new_template(tenant_id: &str) -> NewWorkspaceTemplate {
 
 /// Seed an agent + a template under the given tenant.  Returns the
 /// agent id (the template id is reachable via the agent).
-async fn seed_agent(pool: &sqlx::AnyPool, tenant_id: &str) -> String {
+async fn seed_agent(pool: &sqlx::AnyPool, org_id: &str) -> String {
     let store = DelegatedAgentsStore::new(pool);
-    let template = store.create_template(&make_new_template(tenant_id)).await.expect("tpl");
+    let template = store.create_template(&make_new_template(org_id)).await.expect("tpl");
     let agent = store
-        .create_agent(&make_new_agent(tenant_id, &template.id))
+        .create_agent(&make_new_agent(org_id, &template.id))
         .await
         .expect("agent");
     agent.id

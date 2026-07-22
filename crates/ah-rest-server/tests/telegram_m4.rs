@@ -172,7 +172,7 @@ async fn webhook_endpoint_routes_to_dispatcher() {
     let _ = notifier
         .publish(ah_bot_manager::ChannelChangeEvent::Inserted {
             channel_id: row_id.clone(),
-            tenant_id: tenant.tenant_id().as_str().to_string(),
+            org_id: tenant.org_id().as_str().to_string(),
         })
         .await;
 
@@ -287,7 +287,7 @@ async fn webhook_secret_token_header_required() {
     let _ = notifier
         .publish(ah_bot_manager::ChannelChangeEvent::Inserted {
             channel_id: row_id.clone(),
-            tenant_id: tenant.tenant_id().as_str().to_string(),
+            org_id: tenant.org_id().as_str().to_string(),
         })
         .await;
 
@@ -492,7 +492,7 @@ async fn switch_transport_long_poll_to_webhook() {
     let _ = notifier
         .publish(ah_bot_manager::ChannelChangeEvent::Inserted {
             channel_id: row_id.clone(),
-            tenant_id: tenant.tenant_id().as_str().to_string(),
+            org_id: tenant.org_id().as_str().to_string(),
         })
         .await;
 
@@ -623,7 +623,7 @@ async fn switch_transport_webhook_to_long_poll() {
     let _ = notifier
         .publish(ah_bot_manager::ChannelChangeEvent::Inserted {
             channel_id: row_id.clone(),
-            tenant_id: tenant.tenant_id().as_str().to_string(),
+            org_id: tenant.org_id().as_str().to_string(),
         })
         .await;
 

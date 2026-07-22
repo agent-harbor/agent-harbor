@@ -276,7 +276,7 @@ impl AuthConfig {
 /// - `aud`: Audience (optional, validated if AuthConfig.jwt_audiences is set)
 ///
 /// # Custom Claims
-/// - `tenant_id`: Tenant identifier for multi-tenant isolation
+/// - `org_id`: Tenant identifier for multi-tenant isolation
 /// - `project_id`: Optional project scope within the tenant
 /// - `roles`: User roles for authorization
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,7 +292,7 @@ pub struct Claims {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aud: Option<String>,
     /// Tenant identifier for multi-tenant isolation
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     /// Optional project scope within the tenant
     pub project_id: Option<String>,
     /// User roles for authorization
@@ -442,7 +442,7 @@ mod tests {
             exp: (chrono::Utc::now().timestamp() + 3600) as usize, // 1 hour from now
             iss: None,
             aud: None,
-            tenant_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
+            org_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
             project_id: None,
             roles: vec![],
         }
@@ -557,7 +557,7 @@ mod tests {
         let decoded = result.unwrap();
         assert_eq!(decoded.sub, "user-123");
         assert_eq!(
-            decoded.tenant_id,
+            decoded.org_id,
             Some("123e4567-e89b-12d3-a456-426614174000".to_string())
         );
     }

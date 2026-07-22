@@ -434,7 +434,7 @@ struct ExecutorConnectionBinding {
     connection: quinn::Connection,
     /// `None` is retained only for local/single-user test and workstation
     /// paths. Hosted gateways always set the SVID-authorized tenant.
-    tenant_id: Option<String>,
+    org_id: Option<String>,
 }
 
 impl ExecutorPresenceRegistry {
@@ -520,7 +520,7 @@ impl ExecutorPresenceRegistry {
             executor_id.to_string(),
             ExecutorConnectionBinding {
                 connection: conn,
-                tenant_id: None,
+                org_id: None,
             },
         );
     }
@@ -530,14 +530,14 @@ impl ExecutorPresenceRegistry {
     pub async fn set_authorized_connection(
         &self,
         executor_id: &str,
-        tenant_id: &str,
+        org_id: &str,
         conn: quinn::Connection,
     ) {
         self.connections.write().await.insert(
             executor_id.to_string(),
             ExecutorConnectionBinding {
                 connection: conn,
-                tenant_id: Some(tenant_id.to_string()),
+                org_id: Some(org_id.to_string()),
             },
         );
     }
@@ -592,7 +592,7 @@ impl ExecutorPresenceRegistry {
             .read()
             .await
             .get(executor_id)
-            .and_then(|binding| binding.tenant_id.clone())
+            .and_then(|binding| binding.org_id.clone())
     }
 
     /// Durable-Execution-State-and-HA M5 (§4): the `executor_id`s whose live

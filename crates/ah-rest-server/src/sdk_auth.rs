@@ -32,7 +32,7 @@ const DEFAULT_TOKEN_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdkAuthContext {
     pub task_id: String,
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     pub subject: String,
     pub role: String,
 }
@@ -46,7 +46,7 @@ pub struct SdkTokenClaims {
     #[serde(rename = "taskId")]
     pub task_id: String,
     #[serde(rename = "tenantId", skip_serializing_if = "Option::is_none", default)]
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
     pub role: String,
 }
 
@@ -101,7 +101,7 @@ impl SdkTokenIssuer {
     pub fn mint_manager_token_for_tenant(
         &self,
         task_id: &str,
-        tenant_id: Option<&str>,
+        org_id: Option<&str>,
     ) -> Result<String, ServerError> {
         let exp = chrono::Utc::now().timestamp() + self.ttl_secs;
         let claims = SdkTokenClaims {
@@ -109,7 +109,7 @@ impl SdkTokenIssuer {
             exp: exp as usize,
             scope: SDK_SCOPE.to_string(),
             task_id: task_id.to_string(),
-            tenant_id: tenant_id.map(str::to_string),
+            org_id: org_id.map(str::to_string),
             role: "manager".to_string(),
         };
         encode(
@@ -161,13 +161,13 @@ pub fn manager_sdk_environment(
 pub fn manager_sdk_environment_for_tenant(
     issuer: &SdkTokenIssuer,
     task_id: &str,
-    tenant_id: Option<&str>,
+    org_id: Option<&str>,
     sdk_base_url: &str,
 ) -> Result<Vec<(String, String)>, ServerError> {
     Ok(vec![
         (
             "AH_SDK_TOKEN".to_string(),
-            issuer.mint_manager_token_for_tenant(task_id, tenant_id)?,
+            issuer.mint_manager_token_for_tenant(task_id, org_id)?,
         ),
         ("AH_SDK_BASE_URL".to_string(), sdk_base_url.to_string()),
     ])
@@ -205,7 +205,7 @@ pub async fn sdk_auth_middleware(
         Err(err) => return err.into_response(),
     };
     if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
-        && claims.tenant_id.is_none()
+        && claims.org_id.is_none()
     {
         return ServerError::Forbidden(
             "SDK token is missing tenant scope in multi-tenant mode".to_string(),
@@ -232,7 +232,7 @@ pub async fn sdk_auth_middleware(
     req.extensions_mut().insert(tenant_ctx);
     req.extensions_mut().insert(SdkAuthContext {
         task_id: claims.task_id,
-        tenant_id: claims.tenant_id,
+        org_id: claims.org_id,
         subject: claims.sub,
         role: claims.role,
     });
@@ -240,10 +240,10 @@ pub async fn sdk_auth_middleware(
 }
 
 fn sdk_tenant_context(claims: &SdkTokenClaims) -> Result<TenantContext, ServerError> {
-    if let Some(tenant_id) = claims.tenant_id.as_deref() {
-        let tenant_id = TenantId::new(tenant_id.to_string())
+    if let Some(org_id) = claims.org_id.as_deref() {
+        let org_id = TenantId::new(org_id.to_string())
             .map_err(|err| ServerError::Forbidden(format!("SDK token tenant is invalid: {err}")))?;
-        Ok(TenantContext::new(tenant_id))
+        Ok(TenantContext::new(org_id))
     } else {
         Ok(TenantContext::default())
     }
@@ -364,11 +364,11 @@ async fn session_belongs_to_task(
                 status: None,
                 agent: None,
                 project_id: None,
-                tenant_id: None,
+                org_id: None,
                 task_id: Some(task_id.to_string()),
                 ..FilterQuery::default()
             },
-            tenant_ctx.tenant_id().as_ref(),
+            tenant_ctx.org_id().as_ref(),
             false,
         )
         .await

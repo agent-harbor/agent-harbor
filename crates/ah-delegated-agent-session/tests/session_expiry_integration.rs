@@ -107,7 +107,7 @@ async fn seed_agent(
     let store = DelegatedAgentsStore::new(pool);
     let template = store
         .create_template(&NewWorkspaceTemplate {
-            tenant_id: TENANT.into(),
+            org_id: TENANT.into(),
             name: "tpl-f14".into(),
             description: None,
             components: vec![WorkspaceTemplateComponent::LiteralFile {
@@ -124,7 +124,7 @@ async fn seed_agent(
 
     let sample = sample_agent_with_scope(scope);
     let new_agent = NewDelegatedAgent {
-        tenant_id: TENANT.into(),
+        org_id: TENANT.into(),
         workspace_id: sample.workspace_id,
         name: "agent-f14".into(),
         purpose: sample.purpose,
@@ -254,7 +254,7 @@ async fn idle_session_reaped_to_expired() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-idle")),
             },
@@ -297,7 +297,7 @@ async fn idle_reaper_skips_active_sessions_within_ttl() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-active")),
             },
@@ -330,7 +330,7 @@ async fn idle_reaper_is_idempotent() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-idem")),
             },
@@ -379,7 +379,7 @@ async fn engagement_skips_expired_session_and_creates_fresh() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-expired")),
             },
@@ -409,7 +409,7 @@ async fn engagement_skips_expired_session_and_creates_fresh() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-expired")),
             },
@@ -465,7 +465,7 @@ async fn audit_records_session_recreated_after_expiry() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-audit")),
             },
@@ -484,7 +484,7 @@ async fn audit_records_session_recreated_after_expiry() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-audit")),
             },
@@ -550,7 +550,7 @@ async fn fresh_session_recovers_via_thread_history() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-recover")),
             },
@@ -590,7 +590,7 @@ async fn fresh_session_recovers_via_thread_history() {
             &agent,
             SessionLookupKey {
                 delegated_agent_id: &agent.id,
-                tenant_id: TENANT,
+                org_id: TENANT,
                 scope_key: &scope_key,
                 provision_inputs: Some(inputs("th-recover")),
             },

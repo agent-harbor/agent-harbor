@@ -100,7 +100,7 @@ pub struct AvailableHost {
     ///
     /// `None` is used for legacy single-user or unscoped test hosts. Multi-tenant
     /// API handlers must hide unscoped hosts rather than treating them as shared.
-    pub tenant_id: Option<String>,
+    pub org_id: Option<String>,
 }
 
 impl AvailableHost {
@@ -110,13 +110,13 @@ impl AvailableHost {
             name: name.into(),
             os,
             available: true,
-            tenant_id: None,
+            org_id: None,
         }
     }
 
     /// Bind this host to a tenant.
-    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
-        self.tenant_id = Some(tenant_id.into());
+    pub fn with_tenant_id(mut self, org_id: impl Into<String>) -> Self {
+        self.org_id = Some(org_id.into());
         self
     }
 
@@ -126,7 +126,7 @@ impl AvailableHost {
             name: host.name.clone(),
             os: host.os,
             available: true,
-            tenant_id: None,
+            org_id: None,
         }
     }
 }

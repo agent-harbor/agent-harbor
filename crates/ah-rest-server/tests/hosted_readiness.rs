@@ -527,7 +527,7 @@ async fn hosted_current_user_requires_session_and_reports_non_admin_role() {
     assert_eq!(me_status, StatusCode::OK);
     assert_eq!(me_body["id"], session.body["user"]["id"]);
     assert_eq!(me_body["tenantId"], session.body["tenantId"]);
-    assert_eq!(me_body["tenant_id"], session.body["tenant_id"]);
+    assert_eq!(me_body["org_id"], session.body["org_id"]);
     assert_eq!(me_body["role"], "member");
     assert_eq!(me_body["platformRole"], "member");
     assert_eq!(me_body["isPlatformAdmin"], false);

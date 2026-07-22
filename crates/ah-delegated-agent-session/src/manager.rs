@@ -64,7 +64,7 @@ pub struct SessionLookupKey<'a> {
     pub delegated_agent_id: &'a str,
     /// The agent's owning tenant.  Required so the workspace-template
     /// lookup is tenant-scoped.
-    pub tenant_id: &'a str,
+    pub org_id: &'a str,
     /// The pre-computed scope key.  Callers use
     /// [`crate::compute_scope_key`] to derive this from the
     /// inbound + the agent's `session_scope`.
@@ -275,7 +275,7 @@ impl SessionManager {
 
         // 3. Load the workspace template.
         let template = store
-            .get_template(&agent.workspace_template_id, key.tenant_id)
+            .get_template(&agent.workspace_template_id, key.org_id)
             .await
             .map_err(|e| SessionError::Store(e.to_string()))?
             .ok_or_else(|| SessionError::TemplateNotFound {
@@ -613,7 +613,7 @@ impl SessionManager {
             session.delegated_agent_id.clone(),
         );
         env.insert("AH_SESSION_ID".to_string(), session.id.clone());
-        // The session row does not carry tenant_id directly; the
+        // The session row does not carry org_id directly; the
         // agent's tenant is the source of truth and the caller knows
         // it from the parent agent lookup.  We still surface a slot
         // here so the runtime always sees the variable defined; the
@@ -640,7 +640,7 @@ impl SessionManager {
         agent: &DelegatedAgent,
     ) -> Result<SessionBootstrap, SessionError> {
         let mut boot = self.bootstrap_runtime(session).await?;
-        boot.env.insert("AH_TENANT_ID".to_string(), agent.tenant_id.clone());
+        boot.env.insert("AH_TENANT_ID".to_string(), agent.org_id.clone());
         Ok(boot)
     }
 

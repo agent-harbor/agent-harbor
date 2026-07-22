@@ -109,7 +109,7 @@ async fn test_message_to_human_routes_via_notification_and_reply_returns() {
     // production the DB-backed router does this) and deliver it through the sink.
     let notif = Notification {
         id: NotificationId::new_v4(),
-        tenant_id: "default".to_string(),
+        org_id: "default".to_string(),
         recipient: request.recipient.clone(),
         kind: request.kind,
         urgency: request.urgency,

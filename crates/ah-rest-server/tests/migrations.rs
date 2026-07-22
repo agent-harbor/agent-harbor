@@ -61,7 +61,7 @@ async fn schema_migration_preserves_m2_bindings() {
         assert_eq!(got.platform_user_id, plat_user_id);
         assert_eq!(got.platform_chat_id, plat_chat_id);
         assert_eq!(got.ah_user_id, user);
-        assert_eq!(got.tenant_id, tenant_a);
+        assert_eq!(got.org_id, tenant_a);
         assert!(got.is_active(), "fresh binding must be active");
 
         let listed = store.list_for_user(user, Some("telegram"), None).await.expect("list");
@@ -129,7 +129,7 @@ async fn schema_migration_preserves_m2_bindings() {
     );
     let alice_b_after = store.get_active("telegram", "111").await.expect("get").expect("present");
     assert_eq!(
-        alice_b_after.tenant_id, tenant_b,
+        alice_b_after.org_id, tenant_b,
         "after revoking the tenant_a row, the active-row lookup must surface the tenant_b row"
     );
     assert!(alice_b_after.is_active());

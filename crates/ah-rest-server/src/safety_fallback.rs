@@ -59,7 +59,7 @@ pub struct SafetyLaunchRegistration {
     /// The session the stop/terminate will target.
     pub session_id: String,
     /// Tenant + acting org + acting user for the live-membership check + mint.
-    pub tenant_id: String,
+    pub org_id: String,
     pub acting_org_id: String,
     pub user_id: String,
     /// The executor / resource id the descriptor binds to.

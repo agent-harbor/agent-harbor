@@ -83,7 +83,7 @@ fn vm_provisioning_mints_jwt_and_stages_share() {
         server_url,
         fleet_url: None,
         server_ca_pin_sha256: server_pin,
-        tenant_id: tenant,
+        org_id: tenant,
         project_id: Some(project),
         feature_set_hint: &features,
     };
@@ -94,7 +94,7 @@ fn vm_provisioning_mints_jwt_and_stages_share() {
     let claims =
         vm_provisioning::validate_minted_token(&issuer, &outcome.minted_token).expect("validate");
     assert_eq!(claims.vm_id, vm_id, "JWT must be scoped to vm_id");
-    assert_eq!(claims.tenant_id, tenant, "JWT must record tenant_id");
+    assert_eq!(claims.org_id, tenant, "JWT must record org_id");
     assert_eq!(claims.project_id.as_deref(), Some(project));
     assert_eq!(claims.feature_set_hint, features);
     assert_eq!(claims.jti, outcome.token_jti, "outcome must echo the JTI");
@@ -132,7 +132,7 @@ fn vm_provisioning_mints_jwt_and_stages_share() {
         Some(outcome.minted_token.as_str())
     );
     assert_eq!(parsed.vm_id, vm_id);
-    assert_eq!(parsed.tenant_id, tenant);
+    assert_eq!(parsed.org_id, tenant);
 }
 
 // ===========================================================================

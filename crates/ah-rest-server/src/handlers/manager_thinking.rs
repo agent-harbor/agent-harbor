@@ -492,7 +492,7 @@ pub async fn spawn_thinking_assistant(
     );
     let assistant = ManagerThinkingAssistant {
         assistant_id: uuid::Uuid::new_v4().to_string(),
-        tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
+        org_id: tenant_ctx.org_id().as_str().to_string(),
         call_id: call_id.to_string(),
         task_id,
         source: request.source.unwrap_or_else(|| "voice-call".to_string()),
@@ -529,7 +529,7 @@ pub async fn get_thinking_assistant(
 ) -> ServerResult<Json<ThinkingAssistantResponse>> {
     let assistant = state
         .manager_thinking_assistants
-        .get_for_tenant(tenant_ctx.tenant_id().as_str(), &assistant_id)
+        .get_for_tenant(tenant_ctx.org_id().as_str(), &assistant_id)
         .await
         .ok_or_else(|| {
             ServerError::NotFound(format!("thinking assistant {assistant_id} was not found"))
@@ -551,7 +551,7 @@ pub async fn post_thinking_report(
     }
     let assistant = state
         .manager_thinking_assistants
-        .get_for_tenant(tenant_ctx.tenant_id().as_str(), &assistant_id)
+        .get_for_tenant(tenant_ctx.org_id().as_str(), &assistant_id)
         .await
         .ok_or_else(|| {
             ServerError::NotFound(format!("thinking assistant {assistant_id} was not found"))
@@ -573,7 +573,7 @@ pub async fn post_thinking_report(
     let assistant = state
         .manager_thinking_assistants
         .append_report_for_tenant(
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             &assistant_id,
             report,
             now_ms,
@@ -593,7 +593,7 @@ pub async fn post_thinking_intervention(
 ) -> ServerResult<Json<InterventionAttemptResponse>> {
     let assistant = state
         .manager_thinking_assistants
-        .get_for_tenant(tenant_ctx.tenant_id().as_str(), &assistant_id)
+        .get_for_tenant(tenant_ctx.org_id().as_str(), &assistant_id)
         .await
         .ok_or_else(|| {
             ServerError::NotFound(format!("thinking assistant {assistant_id} was not found"))
@@ -657,7 +657,7 @@ pub async fn post_thinking_intervention(
     let assistant = state
         .manager_thinking_assistants
         .append_intervention_for_tenant(
-            tenant_ctx.tenant_id().as_str(),
+            tenant_ctx.org_id().as_str(),
             &assistant_id,
             intervention.clone(),
             now,

@@ -13,7 +13,7 @@
 //! ## Default policy
 //!
 //! When the workspace has **no rows** in `chat_rbac_mappings` for the
-//! relevant `(tenant_id, workspace_id, channel_type)`, the decision is
+//! relevant `(org_id, workspace_id, channel_type)`, the decision is
 //! [`RbacDecision::Allow("operator")`] — i.e. any member of the bound
 //! room can invoke the agent and the agent acts as the workspace's
 //! service account at the "operator" tier.  This matches the spec's
@@ -44,7 +44,7 @@
 //! — no cache.  Inserting or deleting a mapping is reflected on the
 //! very next inbound, with no bot restart.  If this proves too
 //! expensive in benchmarks (it shouldn't be, given the
-//! `(tenant_id, workspace_id, channel_type)` index landed in Slice 1),
+//! `(org_id, workspace_id, channel_type)` index landed in Slice 1),
 //! a TTL cache can be added later with invalidation hooked off the
 //! mapping-store mutations.
 
@@ -173,7 +173,7 @@ impl ChatRbacPolicy {
     }
 
     /// Decide whether `platform_user_id` may invoke the agent in the
-    /// given `(tenant_id, workspace_id, channel_type)`.
+    /// given `(org_id, workspace_id, channel_type)`.
     ///
     /// See the module-level docs for the full semantics: default policy
     /// (empty table) → [`RbacDecision::Allow("operator")`]; opt-in
@@ -181,7 +181,7 @@ impl ChatRbacPolicy {
     /// dominating; unrecognized roles → [`RbacDecision::Deny`].
     pub async fn decide(
         &self,
-        tenant_id: &str,
+        org_id: &str,
         workspace_id: &str,
         channel_type: &str,
         platform_user_id: &str,
@@ -190,14 +190,14 @@ impl ChatRbacPolicy {
     ) -> RbacDecision {
         let mappings = match self
             .store
-            .list_filtered(tenant_id, Some(workspace_id), Some(channel_type))
+            .list_filtered(org_id, Some(workspace_id), Some(channel_type))
             .await
         {
             Ok(rows) => rows,
             Err(e) => {
                 warn!(
                     error = %e,
-                    tenant_id, workspace_id, channel_type,
+                    org_id, workspace_id, channel_type,
                     "ChatRbacPolicy: mapping lookup failed; falling back to deny"
                 );
                 return RbacDecision::Deny;
@@ -432,7 +432,7 @@ mod tests {
         let store = fresh_store().await;
         store
             .insert(NewRbacMapping {
-                tenant_id: TENANT_A.to_string(),
+                org_id: TENANT_A.to_string(),
                 workspace_id: Some("ws-1".to_string()),
                 channel_type: "telegram".to_string(),
                 platform_role: "telegram:admin".to_string(),
@@ -442,7 +442,7 @@ mod tests {
             .expect("insert admin");
         store
             .insert(NewRbacMapping {
-                tenant_id: TENANT_A.to_string(),
+                org_id: TENANT_A.to_string(),
                 workspace_id: Some("ws-1".to_string()),
                 channel_type: "telegram".to_string(),
                 platform_role: "telegram:member".to_string(),
@@ -477,7 +477,7 @@ mod tests {
         let store = fresh_store().await;
         store
             .insert(NewRbacMapping {
-                tenant_id: TENANT_A.to_string(),
+                org_id: TENANT_A.to_string(),
                 workspace_id: Some("ws-1".to_string()),
                 channel_type: "telegram".to_string(),
                 platform_role: "telegram:admin".to_string(),
@@ -487,7 +487,7 @@ mod tests {
             .expect("insert admin");
         store
             .insert(NewRbacMapping {
-                tenant_id: TENANT_A.to_string(),
+                org_id: TENANT_A.to_string(),
                 workspace_id: Some("ws-1".to_string()),
                 channel_type: "telegram".to_string(),
                 platform_role: "telegram:restricted".to_string(),
@@ -516,7 +516,7 @@ mod tests {
         let store = fresh_store().await;
         store
             .insert(NewRbacMapping {
-                tenant_id: TENANT_A.to_string(),
+                org_id: TENANT_A.to_string(),
                 workspace_id: None, // tenant-wide
                 channel_type: "telegram".to_string(),
                 platform_role: "telegram:admin".to_string(),
@@ -544,7 +544,7 @@ mod tests {
         let store = fresh_store().await;
         store
             .insert(NewRbacMapping {
-                tenant_id: TENANT_A.to_string(),
+                org_id: TENANT_A.to_string(),
                 workspace_id: Some("ws-1".to_string()),
                 channel_type: "telegram".to_string(),
                 platform_role: "telegram:admin".to_string(),

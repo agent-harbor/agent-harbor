@@ -27,19 +27,19 @@ use utoipa::OpenApi;
             - Unauthenticated access is strictly limited to the default tenant\n\n\
             ### Multi-Tenant Mode (PostgreSQL)\n\n\
             - **JWT authentication required** for all tenant-scoped endpoints\n\
-            - Tenant ID is extracted from the `tenant_id` claim in the JWT token\n\
+            - Tenant ID is extracted from the `org_id` claim in the JWT token\n\
             - Requests without valid JWT receive `401 Unauthorized`\n\
-            - Requests with JWT but missing `tenant_id` claim receive `403 Forbidden`\n\n\
+            - Requests with JWT but missing `org_id` claim receive `403 Forbidden`\n\n\
             #### JWT Token Requirements\n\n\
             When operating in multi-tenant mode, JWT tokens must:\n\n\
             - Use HS256 algorithm (tokens with `alg: none` are rejected)\n\
             - Include a valid `exp` (expiration) claim\n\
-            - Include a `tenant_id` claim with a valid UUID\n\
+            - Include a `org_id` claim with a valid UUID\n\
             - Be provided in the `Authorization` header as: `Bearer <token>`\n\n\
             #### JWT Claims\n\n\
             - `sub`: Subject (user ID) - required\n\
             - `exp`: Expiration time (Unix timestamp) - required\n\
-            - `tenant_id`: Tenant identifier (UUID string) - required in multi-tenant mode\n\
+            - `org_id`: Tenant identifier (UUID string) - required in multi-tenant mode\n\
             - `iss`: Issuer - optional, validated if configured\n\
             - `aud`: Audience - optional, validated if configured\n\
             - `project_id`: Optional project scope within the tenant\n\
@@ -48,7 +48,7 @@ use utoipa::OpenApi;
             The API uses standard HTTP status codes and returns detailed error information:\n\n\
             - `400 Bad Request`: Invalid request parameters or validation failure\n\
             - `401 Unauthorized`: Missing or invalid JWT token (multi-tenant mode)\n\
-            - `403 Forbidden`: Missing tenant_id claim in JWT or insufficient permissions\n\
+            - `403 Forbidden`: Missing org_id claim in JWT or insufficient permissions\n\
             - `404 Not Found`: Resource not found (includes cross-tenant access attempts)\n\
             - `429 Too Many Requests`: Rate limit exceeded\n\
             - `500 Internal Server Error`: Server-side error\n\n\
@@ -127,7 +127,7 @@ impl utoipa::Modify for SecurityAddon {
                             Required claims:\n\
                             - `sub`: Subject (user ID)\n\
                             - `exp`: Expiration time (Unix timestamp)\n\
-                            - `tenant_id`: Tenant identifier (UUID)\n\n\
+                            - `org_id`: Tenant identifier (UUID)\n\n\
                             Optional claims:\n\
                             - `iss`: Issuer (validated if configured)\n\
                             - `aud`: Audience (validated if configured)\n\
@@ -192,13 +192,13 @@ pub struct UnauthorizedError {
 ///
 /// Returned when authentication succeeded but authorization failed.
 /// In multi-tenant mode, this typically indicates:
-/// - Missing tenant_id claim in JWT
-/// - Invalid tenant_id format (not a valid UUID)
+/// - Missing org_id claim in JWT
+/// - Invalid org_id format (not a valid UUID)
 /// - Insufficient permissions for the requested operation
 #[derive(serde::Serialize, utoipa::ToSchema)]
 #[schema(example = json!({
     "error": "forbidden",
-    "message": "JWT token is missing tenant_id claim. Multi-tenant access requires tenant binding."
+    "message": "JWT token is missing org_id claim. Multi-tenant access requires tenant binding."
 }))]
 pub struct ForbiddenError {
     /// Error type identifier

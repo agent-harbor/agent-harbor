@@ -60,7 +60,7 @@ use crate::state::AppState;
 /// that wants the placement service to inherit those deps.
 struct ChatOrgInstallChannelLookup {
     store: Arc<ah_bot_manager::ChatOrgInstallStore>,
-    tenant_id: String,
+    org_id: String,
 }
 
 #[async_trait::async_trait]
@@ -70,7 +70,7 @@ impl InstallChannelLookup for ChatOrgInstallChannelLookup {
         install_id: i64,
     ) -> Result<Option<String>, InstallPlacementError> {
         match self.store.get_by_id(install_id).await {
-            Ok(Some(install)) if install.tenant_id == self.tenant_id => {
+            Ok(Some(install)) if install.org_id == self.org_id => {
                 Ok(Some(install.channel_type))
             }
             Ok(Some(_)) => Ok(None),
@@ -91,7 +91,7 @@ pub async fn get_install_placement_info(
 ) -> impl IntoResponse {
     let lookup: Arc<dyn InstallChannelLookup> = Arc::new(ChatOrgInstallChannelLookup {
         store: Arc::clone(&state.chat_org_installs),
-        tenant_id: tenant_ctx.tenant_id().as_str().to_string(),
+        org_id: tenant_ctx.org_id().as_str().to_string(),
     });
     let service =
         InstallPlacementService::new(state.ampa_manifest_store.clone(), lookup, state.db.pool());
