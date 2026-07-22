@@ -2678,16 +2678,16 @@
       general config reload".
 
 *** Verification
-    - test_name: verify_admin_reload_marketplace_subsystem_rescans_and_diffs
-      file: crates/ah-rest-server/tests/admin_reload.rs
+    - test_name: verify_config_reload_marketplace_subsystem_rescans_and_diffs
+      file: crates/ah-rest-server/tests/config_reload.rs
       description: Publishing a signed Extra into the registry dir (or adding it to the offered set) and calling POST /api/v1/config/reload (default or --subsystem marketplace) returns the marketplace subsystem's updated catalog with the Extra in `added`; removing it and reloading returns it in `removed` — all without a server restart.
       status: pending
       notes: Drives the general reload endpoint over a hermetic local registry; asserts the marketplace subsystem's added/removed diff and that the catalog changes live.
-    - test_name: verify_admin_reload_requires_admin
-      file: crates/ah-rest-server/tests/admin_reload.rs
+    - test_name: verify_config_reload_requires_admin
+      file: crates/ah-rest-server/tests/config_reload.rs
       description: An unauthenticated or non-admin caller is refused (and audit-logged); only an admin-gated request re-runs the config reload / re-scans the registry + offered set.
       status: pending
-      notes: Mirrors the publication.approve gate posture for the admin-gated general reload.
+      notes: Mirrors the publication.approve gate posture for the admin-gated general config reload.
 
 *** Implementation Details
     The offered set is admin state layered over the signed registry the
