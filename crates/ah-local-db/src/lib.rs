@@ -9,6 +9,7 @@
 pub mod admission;
 pub mod command_journal;
 pub mod commands;
+pub mod config_fragments;
 pub mod connection;
 pub mod crash_recovery;
 pub mod db_time;
@@ -152,6 +153,13 @@ pub use resource_intents::{
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.
 pub use hook_consent::{HookConsentRecord, HookConsentStore, hash_command_text};
+/// CFG3 database configuration source: named-fragment store keyed by
+/// `(org_id, scope, scope_key, fragment_name)` that assembles a database
+/// configuration layer's effective document (the disjoint union of its
+/// fragments plus their pins) for injection into `config_core`.
+pub use config_fragments::{
+    ConfigFragment, ConfigFragmentsStore, FragmentScope, NewConfigFragment, assemble_documents,
+};
 pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };

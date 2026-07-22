@@ -863,6 +863,115 @@ pub enum AcpAuthPolicy {
     Anonymous,
 }
 
+// =============================================================================
+// CFG3: database-sourced session configuration resolution
+// =============================================================================
+//
+// The generic configuration engine (`config_core`) stays source-agnostic: it
+// merges pre-built JSON layers and knows nothing about databases. This is the
+// server-side IO half — it fetches the database configuration layers from the
+// `ah-local-db` fragments store and injects them into the merge at their CFG1
+// precedence positions, exactly as the `ah` client does for a local/remote
+// deployment. See Configuration.md §"Database Configuration Source" → "Merge
+// integration".
+
+use ah_local_db::{ConfigFragmentsStore, Database, FragmentScope};
+use config_core::{InjectedLayer, Scope};
+
+/// Selectors identifying which database configuration layers apply to a session:
+/// the owning org, plus the optional team / workspace / repository keys that
+/// select the entity within each scope. A `None` key means "no layer at this
+/// scope for this session" (e.g. a session not bound to a workspace). The org
+/// layer always applies (its `scope_key` is the empty string).
+#[derive(Debug, Clone)]
+pub struct DbLayerSelectors<'a> {
+    /// Owning tenant/organization id (the `org_id` column / RLS key).
+    pub org_id: &'a str,
+    /// The caller's team key, if a team fragment should be merged.
+    pub team_key: Option<&'a str>,
+    /// The session's workspace key, if a workspace fragment applies.
+    pub workspace_key: Option<&'a str>,
+    /// The session's repository key, if a database repo fragment applies.
+    pub repo_key: Option<&'a str>,
+}
+
+/// Map a database [`FragmentScope`] to the `config_core` precedence position it
+/// is injected at. Org and team fragments share the single org/team tier
+/// ([`Scope::DbOrgTeam`]); a team fragment merges over the org fragment within
+/// that tier (Configuration.md §"Organization/team layer").
+pub fn fragment_scope_to_config_scope(scope: FragmentScope) -> Scope {
+    match scope {
+        FragmentScope::Org | FragmentScope::Team => Scope::DbOrgTeam,
+        FragmentScope::Workspace => Scope::DbWorkspace,
+        FragmentScope::Repo => Scope::DbRepo,
+    }
+}
+
+/// Assemble the injected database configuration layers for a session from the
+/// fragments store.
+///
+/// Emits **one [`InjectedLayer`] per named fragment** (rather than a single
+/// pre-unioned layer per scope) so per-fragment provenance survives the merge
+/// and `ah config <key> --explain` can name the owning subsystem for each key.
+/// Fragments are namespace-disjoint by convention, so injecting them
+/// individually at the same scope yields the same effective document as the
+/// unioned layer, while preserving each fragment's `enforced` pins. Org
+/// fragments are pushed before team fragments so a team value merges over the
+/// org value within the shared org/team tier.
+pub async fn assemble_db_injected_layers(
+    db: &Database,
+    selectors: &DbLayerSelectors<'_>,
+) -> ah_local_db::Result<Vec<InjectedLayer>> {
+    let store = ConfigFragmentsStore::new(db.pool());
+    let mut layers = Vec::new();
+    // (scope, scope_key) in foundation-first order. The org layer always
+    // applies with the empty scope_key; the rest apply only when selected.
+    let plan = [
+        (FragmentScope::Org, Some("")),
+        (FragmentScope::Team, selectors.team_key),
+        (FragmentScope::Workspace, selectors.workspace_key),
+        (FragmentScope::Repo, selectors.repo_key),
+    ];
+    for (scope, key) in plan {
+        let Some(key) = key else { continue };
+        let cfg_scope = fragment_scope_to_config_scope(scope);
+        for frag in store.list_fragments(selectors.org_id, scope, key).await? {
+            layers.push(InjectedLayer::with_fragment_and_pins(
+                cfg_scope,
+                frag.document,
+                frag.fragment_name,
+                frag.enforced,
+            ));
+        }
+    }
+    Ok(layers)
+}
+
+/// Resolve a session's **effective configuration**: the file/env/CLI layers
+/// merged with the injected database layers at their CFG1 precedence positions.
+///
+/// This is the server-side counterpart to the client's
+/// `ah_cli::config::load_config_with_injected`. config-core performs the merge
+/// (it is IO-free); this function does the database fetch and hands the layers
+/// in. The returned [`config_core::Resolved`] carries the merged JSON,
+/// per-fragment provenance, and any database-repo vs in-tree-repo
+/// [`config_core::ConflictRecord`]s to surface as warnings.
+pub async fn resolve_session_config(
+    db: &Database,
+    selectors: &DbLayerSelectors<'_>,
+    paths: &config_core::paths::Paths,
+    cli_overrides: Option<&serde_json::Value>,
+) -> anyhow::Result<config_core::Resolved> {
+    let injected = assemble_db_injected_layers(db, selectors)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to assemble database config layers: {e}"))?;
+    Ok(config_core::load_all_with_injected(
+        paths,
+        cli_overrides,
+        &injected,
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1611,5 +1720,100 @@ mod toml_tests {
     fn test_deployment_mode_requires_jwt() {
         assert!(DeploymentMode::MultiTenant.requires_jwt());
         assert!(!DeploymentMode::SingleUser.requires_jwt());
+    }
+
+    /// CFG3 end-to-end: the server-side session config resolution fetches the
+    /// database fragments from the store and injects them at their CFG1
+    /// precedence positions, so an org/team + workspace + repo database layer
+    /// all reach the merged configuration, with a DbRepo value shadowing a
+    /// differing in-tree repo value reported as a conflict.
+    #[tokio::test]
+    async fn resolve_session_config_injects_db_layers_end_to_end() {
+        use ah_local_db::{NewConfigFragment, Database as Db};
+
+        let org = "22222222-2222-2222-2222-222222222222";
+        let db = Db::open_in_memory().await.expect("open in-memory db");
+        let store = ConfigFragmentsStore::new(db.pool());
+
+        // Org layer fragment (owns the `org` subtree) with a pin.
+        store
+            .upsert_fragment(
+                org,
+                &NewConfigFragment {
+                    scope: FragmentScope::Org,
+                    scope_key: String::new(),
+                    fragment_name: "org".to_string(),
+                    document: serde_json::json!({ "org": { "name": "Acme" } }),
+                    enforced: vec!["org.name".to_string()],
+                    updated_by: Some("admin".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        // Workspace layer fragment.
+        store
+            .upsert_fragment(
+                org,
+                &NewConfigFragment {
+                    scope: FragmentScope::Workspace,
+                    scope_key: "ws-1".to_string(),
+                    fragment_name: "workspace".to_string(),
+                    document: serde_json::json!({ "ui": "tui" }),
+                    enforced: vec![],
+                    updated_by: None,
+                },
+            )
+            .await
+            .unwrap();
+        // DB repo fragment overriding an in-tree repo value.
+        store
+            .upsert_fragment(
+                org,
+                &NewConfigFragment {
+                    scope: FragmentScope::Repo,
+                    scope_key: "repo-1".to_string(),
+                    fragment_name: "repo".to_string(),
+                    document: serde_json::json!({ "repo": { "task-runner": "just" } }),
+                    enforced: vec![],
+                    updated_by: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // In-tree repo file that disagrees with the DB repo layer.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_toml = tmp.path().join("repo.toml");
+        std::fs::write(&repo_toml, "[repo]\ntask-runner = \"make\"\n").unwrap();
+        let paths = config_core::paths::Paths {
+            system: tmp.path().join("system.toml"),
+            user: tmp.path().join("user.toml"),
+            repo: Some(repo_toml),
+            repo_user: None,
+            cli_config: None,
+        };
+
+        let selectors = DbLayerSelectors {
+            org_id: org,
+            team_key: None,
+            workspace_key: Some("ws-1"),
+            repo_key: Some("repo-1"),
+        };
+        let resolved = resolve_session_config(&db, &selectors, &paths, None).await.unwrap();
+
+        // Each database layer reached the merged configuration.
+        assert_eq!(resolved.json["org"]["name"], "Acme");
+        assert_eq!(resolved.json["ui"], "tui");
+        // DbRepo wins over the in-tree repo value...
+        assert_eq!(resolved.json["repo"]["task-runner"], "just");
+        // ...and the disagreement is reported as a conflict warning.
+        assert_eq!(resolved.conflicts.len(), 1);
+        assert_eq!(resolved.conflicts[0].key, "repo.task-runner");
+        assert_eq!(resolved.conflicts[0].in_tree_value, "make");
+        assert_eq!(resolved.conflicts[0].fragment.as_deref(), Some("repo"));
+        // The org pin is recorded.
+        assert!(resolved.provenance.enforced.contains("org.name"));
+
+        db.close().await;
     }
 }

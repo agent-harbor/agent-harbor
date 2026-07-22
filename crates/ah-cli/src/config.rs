@@ -25,7 +25,7 @@ use ah_logging::logging_config::LoggingConfig;
 use ah_rest_client::network_config::NetworkConfig;
 use ah_tui::tui_config::TuiConfig;
 use anyhow::Result;
-use config_core::{load_all, paths};
+use config_core::{InjectedLayer, load_all_with_injected, paths};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -295,6 +295,11 @@ pub struct ConfigResult {
     pub resolved_json: serde_json::Value,
     /// Resolved config file paths (system/user/repo...) to reconstruct base dirs
     pub paths: config_core::paths::Paths,
+    /// Cross-layer conflicts surfaced during resolution — currently a database
+    /// repo layer value shadowing a differing in-tree repo value (CFG3). Empty
+    /// for a purely local/OSS run with no injected database layers. Consumed by
+    /// the UI and `ah config <key> --explain`.
+    pub conflicts: Vec<config_core::ConflictRecord>,
 }
 
 /// Load and merge configuration from all sources (system, user, repo, repo-user, env, CLI)
@@ -302,6 +307,26 @@ pub fn load_config(
     repo_path: Option<&str>,
     cli_config: Option<&str>,
     cli_overrides: Option<&serde_json::Value>,
+) -> Result<ConfigResult> {
+    load_config_with_injected(repo_path, cli_config, cli_overrides, &[])
+}
+
+/// Load and merge configuration including caller-supplied **injected database
+/// layers** (CFG3).
+///
+/// config-core stays IO-free: the caller assembles the org/team, workspace, and
+/// repo database layers from the `ah-local-db` fragments store
+/// (`ConfigFragmentsStore::list_fragments` → one `InjectedLayer` per fragment,
+/// tagged with its `config_core::Scope` and carrying its `enforced` pins) and
+/// passes them here. They merge at their CFG1 precedence positions, and any
+/// database-repo vs in-tree-repo conflict is returned in
+/// [`ConfigResult::conflicts`]. `load_config` is the file/env/CLI-only case
+/// (`injected = &[]`), preserved for the many existing callers.
+pub fn load_config_with_injected(
+    repo_path: Option<&str>,
+    cli_config: Option<&str>,
+    cli_overrides: Option<&serde_json::Value>,
+    injected: &[InjectedLayer],
 ) -> Result<ConfigResult> {
     // Discover configuration file paths
     let repo_path_buf = repo_path.map(PathBuf::from);
@@ -313,8 +338,8 @@ pub fn load_config(
         paths.cli_config = Some(PathBuf::from(config_path));
     }
 
-    // Load and merge all configuration layers
-    let mut resolved = load_all(&paths, cli_overrides)?;
+    // Load and merge all configuration layers, including the injected DB layers.
+    let mut resolved = load_all_with_injected(&paths, cli_overrides, injected)?;
 
     // Reconcile the `auto-answer` knob's env/CLI surface with its config-file
     // surface. The env var is `AH_AUTO_ANSWER` (and the CLI overlay writes
@@ -332,6 +357,7 @@ pub fn load_config(
         provenance: resolved.provenance,
         resolved_json: resolved.json,
         paths,
+        conflicts: resolved.conflicts,
     })
 }
 

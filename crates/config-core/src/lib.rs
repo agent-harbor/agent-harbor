@@ -29,6 +29,40 @@ pub struct Resolved {
     pub json: J,
     /// Provenance tracking for all configuration values
     pub provenance: provenance::Provenance,
+    /// Cross-layer conflicts recorded during resolution (currently: a
+    /// database-repo layer value shadowing a differing in-tree repo value).
+    /// This is the data path consumed by the UI and `ah config <key> --explain`
+    /// to surface an out-of-tree override that is masking a committed value.
+    pub conflicts: Vec<ConflictRecord>,
+}
+
+/// A recorded configuration conflict surfaced as a **warning** during
+/// resolution (Configuration.md §"Conflict warnings (database repo vs in-tree
+/// repo)").
+///
+/// The database repo layer ([`Scope::DbRepo`]) sits directly above the in-tree
+/// repo scope ([`Scope::Repo`]); when both set the same dotted key to a
+/// *different* value, the database value wins the ordinary merge (higher
+/// precedence) but the disagreement is not silent — it is recorded here so an
+/// operator can see that an out-of-tree override is shadowing a committed value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConflictRecord {
+    /// The dotted key path both layers set to different values.
+    pub key: String,
+    /// The winning value from the higher-precedence database layer.
+    pub db_value: J,
+    /// The shadowed value committed in the in-tree repo scope.
+    pub in_tree_value: J,
+    /// The scope that won (currently always [`Scope::DbRepo`]).
+    pub winning_scope: Scope,
+    /// The scope that was shadowed (currently always [`Scope::Repo`]).
+    pub shadowed_scope: Scope,
+    /// The owning database fragment name for the winning value, when known, so
+    /// the warning can name the subsystem that introduced the override.
+    pub fragment: Option<String>,
+    /// Whether the winning key was pinned (non-overridable) by some layer, and
+    /// by which scope — reported so `--explain` can show the pin outcome.
+    pub pinned_by: Option<Scope>,
 }
 
 /// A pre-built configuration layer injected by a caller.
@@ -62,6 +96,52 @@ impl InjectedLayer {
 
     /// Convenience constructor for a database layer carrying a fragment label.
     pub fn with_fragment(scope: Scope, json: J, fragment: impl Into<String>) -> Self {
+        Self {
+            scope,
+            json,
+            fragment: Some(fragment.into()),
+        }
+    }
+
+    /// Constructor for a database fragment layer that also declares its
+    /// non-overridable pins. The pins are embedded into the layer's JSON as the
+    /// top-level `enforced` array — the same shape the file/System scopes use —
+    /// so the universal foundation-upward masking in [`load_all_with_injected`]
+    /// applies to database fragments with no special-casing. Existing `enforced`
+    /// entries already in `json` are preserved and de-duplicated with `enforced`.
+    ///
+    /// This is a pure, IO-free helper so a caller (e.g. the database fragments
+    /// store in `ah-local-db`) can turn one named fragment's `(document, pins)`
+    /// into a mergeable layer without config-core taking on any database
+    /// dependency.
+    pub fn with_fragment_and_pins(
+        scope: Scope,
+        mut json: J,
+        fragment: impl Into<String>,
+        enforced: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let mut pins: Vec<J> = Vec::new();
+        let mut seen: std::collections::BTreeSet<String> = Default::default();
+        // Preserve any pins already present on the document.
+        if let Some(existing) = json.get("enforced").and_then(|v| v.as_array()) {
+            for v in existing {
+                if let Some(s) = v.as_str() {
+                    if seen.insert(s.to_string()) {
+                        pins.push(J::String(s.to_string()));
+                    }
+                }
+            }
+        }
+        for key in enforced {
+            if seen.insert(key.clone()) {
+                pins.push(J::String(key));
+            }
+        }
+        if !pins.is_empty() {
+            if let Some(obj) = json.as_object_mut() {
+                obj.insert("enforced".to_string(), J::Array(pins));
+            }
+        }
         Self {
             scope,
             json,
@@ -166,6 +246,32 @@ pub fn load_all_with_injected(
     // order while preserving insertion order among same-scope layers.
     layers.sort_by_key(|(_, scope, _)| *scope);
 
+    // Conflict detection (Configuration.md §"Conflict warnings"): capture the
+    // leaf values of the in-tree repo scope and, per database-repo fragment, the
+    // leaves it sets. After the merge, any key both set to a *different* value is
+    // recorded as a shadowing conflict. Captured from the raw (pre-mask) layers
+    // so a pinned key is still reported (with its pin outcome).
+    let repo_leaves: std::collections::BTreeMap<String, J> = repo_layer
+        .as_ref()
+        .map(|l| {
+            let mut out = Default::default();
+            collect_leaves(&l.json, "", &mut out);
+            out
+        })
+        .unwrap_or_default();
+    // (db-repo leaf value, owning fragment) keyed by dotted path.
+    let mut db_repo_leaves: std::collections::BTreeMap<String, (J, Option<String>)> =
+        Default::default();
+    for inj in injected {
+        if inj.scope == DbRepo {
+            let mut leaves = Default::default();
+            collect_leaves(&inj.json, "", &mut leaves);
+            for (k, v) in leaves {
+                db_repo_leaves.entry(k).or_insert((v, inj.fragment.clone()));
+            }
+        }
+    }
+
     // Foundation-upward masking: `pinned` maps a dotted key to the *first*
     // (lowest-precedence) scope that pinned it. A key present in `pinned` is
     // masked out of every layer processed after the pin was recorded.
@@ -192,10 +298,57 @@ pub fn load_all_with_injected(
         }
     }
 
+    // Emit a conflict record for every key the database-repo layer and the
+    // in-tree repo scope both set to differing values. The database value wins
+    // (it merged last of the two), so we report the shadowed in-tree value.
+    let mut conflicts: Vec<ConflictRecord> = Vec::new();
+    for (key, (db_value, fragment)) in &db_repo_leaves {
+        // Skip the synthetic `enforced` pin array — it is not a config value.
+        if key == "enforced" {
+            continue;
+        }
+        if let Some(in_tree_value) = repo_leaves.get(key) {
+            if in_tree_value != db_value {
+                conflicts.push(ConflictRecord {
+                    key: key.clone(),
+                    db_value: db_value.clone(),
+                    in_tree_value: in_tree_value.clone(),
+                    winning_scope: DbRepo,
+                    shadowed_scope: Repo,
+                    fragment: fragment.clone(),
+                    pinned_by: prov.pinned_by.get(key).copied(),
+                });
+            }
+        }
+    }
+
     Ok(Resolved {
         json,
         provenance: prov,
+        conflicts,
     })
+}
+
+/// Collect all scalar/array **leaf** values of a JSON document into a flat map
+/// keyed by dotted path. Objects recurse; arrays and scalars are leaves (arrays
+/// merge wholesale, so they are compared as a unit). Used by conflict detection
+/// to compare what two layers each set for the same key.
+fn collect_leaves(v: &J, prefix: &str, out: &mut std::collections::BTreeMap<String, J>) {
+    match v {
+        J::Object(obj) => {
+            for (k, val) in obj {
+                let pfx = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                collect_leaves(val, &pfx, out);
+            }
+        }
+        _ => {
+            out.insert(prefix.to_string(), v.clone());
+        }
+    }
 }
 
 /// Record provenance for all values in a layer
@@ -738,6 +891,156 @@ plugins = true
         assert_eq!(presets[2]["api-key-env"], "ANTHROPIC_API_KEY");
         assert_eq!(presets[2]["api-style"], "anthropic");
         assert_eq!(presets[2]["model"], "claude-3-opus");
+    }
+
+    /// CFG3: injected org/team, workspace, and repo database layers merge at
+    /// their CFG1 precedence positions end to end through
+    /// [`load_all_with_injected`].
+    ///
+    /// Layer lattice (low → high):
+    /// `System < DbOrgTeam < User < DbWorkspace < Repo < DbRepo < RepoUser`.
+    /// Each injected layer sets a distinct key plus a shared `contested` key, so
+    /// the highest-precedence setter of `contested` (DbRepo here) must win, while
+    /// each layer's exclusive key survives.
+    #[test]
+    fn test_injected_db_layers_merge_at_correct_scopes() {
+        let temp_dir = TempDir::new().unwrap();
+
+        // In-tree user + repo file layers.
+        let user_config_path = temp_dir.path().join("user.toml");
+        std::fs::write(&user_config_path, "user-only = \"from-user\"\ncontested = \"user\"\n")
+            .unwrap();
+        let repo_config_path = temp_dir.path().join("repo.toml");
+        std::fs::write(&repo_config_path, "repo-only = \"from-repo\"\ncontested = \"repo\"\n")
+            .unwrap();
+
+        let paths = paths::Paths {
+            system: temp_dir.path().join("system.toml"), // absent
+            user: user_config_path,
+            repo: Some(repo_config_path),
+            repo_user: None,
+            cli_config: None,
+        };
+
+        let injected = vec![
+            InjectedLayer::with_fragment(
+                DbOrgTeam,
+                serde_json::json!({ "org-only": "from-org", "contested": "db-org" }),
+                "org",
+            ),
+            InjectedLayer::with_fragment(
+                DbWorkspace,
+                serde_json::json!({ "ws-only": "from-ws", "contested": "db-ws" }),
+                "workspace",
+            ),
+            InjectedLayer::with_fragment(
+                DbRepo,
+                serde_json::json!({ "dbrepo-only": "from-dbrepo", "contested": "db-repo" }),
+                "repo",
+            ),
+        ];
+
+        let resolved = load_all_with_injected(&paths, None, &injected).unwrap();
+
+        // Every layer's exclusive key survives.
+        assert_eq!(resolved.json["org-only"], "from-org");
+        assert_eq!(resolved.json["user-only"], "from-user");
+        assert_eq!(resolved.json["ws-only"], "from-ws");
+        assert_eq!(resolved.json["repo-only"], "from-repo");
+        assert_eq!(resolved.json["dbrepo-only"], "from-dbrepo");
+
+        // DbRepo is the highest-precedence setter of `contested`, so it wins.
+        assert_eq!(resolved.json["contested"], "db-repo");
+        assert_eq!(resolved.provenance.winner["contested"], DbRepo);
+
+        // Provenance names the owning fragment for a database-sourced key.
+        assert_eq!(resolved.provenance.winner["org-only"], DbOrgTeam);
+        assert_eq!(resolved.provenance.fragment["org-only"], "org");
+        assert_eq!(resolved.provenance.winner["ws-only"], DbWorkspace);
+        assert_eq!(resolved.provenance.fragment["dbrepo-only"], "repo");
+    }
+
+    /// CFG3: when the database repo layer and the in-tree repo scope set the
+    /// same key to *different* values, the database value wins the merge and the
+    /// disagreement is recorded as a conflict warning.
+    #[test]
+    fn test_db_repo_vs_in_tree_conflict_is_reported() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_config_path = temp_dir.path().join("repo.toml");
+        std::fs::write(
+            &repo_config_path,
+            "ui = \"tui\"\n[repo]\ntask-runner = \"make\"\n",
+        )
+        .unwrap();
+
+        let paths = paths::Paths {
+            system: temp_dir.path().join("system.toml"),
+            user: temp_dir.path().join("user.toml"),
+            repo: Some(repo_config_path),
+            repo_user: None,
+            cli_config: None,
+        };
+
+        // DB repo layer overrides `repo.task-runner` to a different value and
+        // also sets a key the in-tree repo does not (no conflict for that one).
+        let injected = vec![InjectedLayer::with_fragment(
+            DbRepo,
+            serde_json::json!({ "repo": { "task-runner": "just", "extra": "db" } }),
+            "repo",
+        )];
+
+        let resolved = load_all_with_injected(&paths, None, &injected).unwrap();
+
+        // Database value wins the merge (higher precedence).
+        assert_eq!(resolved.json["repo"]["task-runner"], "just");
+        assert_eq!(resolved.provenance.winner["repo.task-runner"], DbRepo);
+
+        // Exactly one conflict is reported for the contested key.
+        assert_eq!(resolved.conflicts.len(), 1, "one conflict expected");
+        let c = &resolved.conflicts[0];
+        assert_eq!(c.key, "repo.task-runner");
+        assert_eq!(c.db_value, "just");
+        assert_eq!(c.in_tree_value, "make");
+        assert_eq!(c.winning_scope, DbRepo);
+        assert_eq!(c.shadowed_scope, Repo);
+        assert_eq!(c.fragment.as_deref(), Some("repo"));
+        assert_eq!(c.pinned_by, None);
+    }
+
+    /// A DB-repo value that *agrees* with the in-tree repo value is not a
+    /// conflict; and a pinned DB-repo override reports its pin outcome.
+    #[test]
+    fn test_db_repo_conflict_pin_outcome_and_no_false_positive() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_config_path = temp_dir.path().join("repo.toml");
+        std::fs::write(
+            &repo_config_path,
+            "[repo]\ntask-runner = \"make\"\nagreed = \"same\"\n",
+        )
+        .unwrap();
+        let paths = paths::Paths {
+            system: temp_dir.path().join("system.toml"),
+            user: temp_dir.path().join("user.toml"),
+            repo: Some(repo_config_path),
+            repo_user: None,
+            cli_config: None,
+        };
+
+        // Pin `repo.task-runner` from the DB repo layer; `repo.agreed` matches.
+        let injected = vec![InjectedLayer::with_fragment_and_pins(
+            DbRepo,
+            serde_json::json!({ "repo": { "task-runner": "just", "agreed": "same" } }),
+            "repo",
+            ["repo.task-runner".to_string()],
+        )];
+        let resolved = load_all_with_injected(&paths, None, &injected).unwrap();
+
+        // Only the differing key conflicts; the agreeing key does not.
+        assert_eq!(resolved.conflicts.len(), 1);
+        let c = &resolved.conflicts[0];
+        assert_eq!(c.key, "repo.task-runner");
+        assert_eq!(c.pinned_by, Some(DbRepo));
+        assert!(resolved.provenance.enforced.contains("repo.task-runner"));
     }
 
     /// Verifies that LLM provider presets can be extracted into typed structs.

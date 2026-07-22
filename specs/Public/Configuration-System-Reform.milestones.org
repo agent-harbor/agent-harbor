@@ -148,43 +148,47 @@
 
 ** CFG3: Database configuration source — table, store, fragments, injection
    :PROPERTIES:
-   :status: planned
+   :status: passing
    :depends_on: CFG1
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Add a dual-authored `config_fragments` table (SQLite migrations and the
+    - [X] Add a dual-authored `config_fragments` table (SQLite migrations and the
       Postgres twin) keyed by
       `(org_id, scope, scope_key, fragment_name)` with
       a JSON `document`, an `enforced` pins array, and `version`/`updated_by`/
       `updated_at`; add a Postgres RLS policy for the hosted plane.
-    - [ ] Implement a fragments store in `ah-local-db` (CRUD a single named
+    - [X] Implement a fragments store in `ah-local-db` (CRUD a single named
       fragment; assemble a layer's effective document as the namespace-disjoint
       union of its fragments plus the union of their pins).
-    - [ ] Inject the database layers into configuration resolution from both the
+    - [X] Inject the database layers into configuration resolution from both the
       client (`ah`, for local/`remote-server`) and the REST server (session
       config resolution), at the scope positions from CFG1.
-    - [ ] Detect and record database-repo vs in-tree-repo conflicts during
+    - [X] Detect and record database-repo vs in-tree-repo conflicts during
       resolution and surface them as warnings (data path for the UI and
       `ah config --explain`).
 
 *** Verification
     - test_name: test_config_fragments_roundtrip_sqlite_and_postgres
       description: A named fragment writes and reads back with its document and pins on both SQLite and Postgres backends.
-      status: pending
+      status: passing
+      file: crates/ah-local-db/tests/config_fragments_cfg3.rs
 
     - test_name: test_layer_document_is_disjoint_union_of_fragments
       description: A layer's effective document is the union of its named fragments, with each fragment's pins preserved.
-      status: pending
+      status: passing
+      file: crates/ah-local-db/tests/config_fragments_cfg3.rs
 
     - test_name: test_injected_db_layers_merge_at_correct_scopes
       description: Injected org/team, workspace, and repo-database layers merge at their specified precedence positions end to end.
-      status: pending
+      status: passing
+      file: crates/config-core/src/lib.rs
 
     - test_name: test_db_repo_vs_in_tree_conflict_is_reported
       description: When the database repo layer and the in-tree repo scope set the same key differently, the database value wins and the conflict is reported as a warning.
-      status: pending
+      status: passing
+      file: crates/config-core/src/lib.rs
 
 ** CFG4: Resolver + hosted integration; remove standalone org.toml
    :PROPERTIES:
