@@ -23,7 +23,7 @@
  */
 
 import { expect, test, type Page } from '@playwright/test';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import { MockServerClient } from '../test-helpers/mock-server';
 
@@ -32,7 +32,13 @@ import { MockServerClient } from '../test-helpers/mock-server';
 // would flip this spec into native-ESM mode and break Playwright's transform.
 const e2eRoot = process.cwd();
 const repoRoot = resolve(e2eRoot, '../..');
-const tsxBin = resolve(repoRoot, 'node_modules/.bin/tsx');
+// Spawn `node` with tsx's own JS entry rather than the `node_modules/.bin/tsx`
+// shim: on Windows the shim is `tsx.cmd`, and `child_process.spawn` without
+// `shell: true` can neither PATHEXT-resolve the extension-less name (ENOENT)
+// nor execve a `.cmd` directly (post-CVE-2024-27980 Node throws EINVAL). Going
+// through node.exe + `tsx/dist/cli.mjs` is what the shim itself does and works
+// identically on every platform.
+const tsxCli = resolve(repoRoot, 'node_modules/tsx/dist/cli.mjs');
 const hostServer = resolve(e2eRoot, 'test-helpers/plugin-host-server.mts');
 
 const GLOBAL_ROLLUP = {
@@ -54,7 +60,9 @@ const GLOBAL_ROLLUP = {
 
 /** Launch the out-of-process plugin host; resolve once it announces its port. */
 async function startPluginHost(): Promise<{ base: string; stop: () => void }> {
-  const child: ChildProcessWithoutNullStreams = spawn(tsxBin, [hostServer], {
+  // stdin is `'ignore'`, so the inferred `ChildProcessByStdio<null, Readable,
+  // Readable>` correctly reflects that only stdout+stderr are piped streams.
+  const child = spawn(process.execPath, [tsxCli, hostServer], {
     cwd: repoRoot,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
