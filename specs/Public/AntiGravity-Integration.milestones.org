@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 — PoC Experimentation with LLM API Proxy & session artifact capture
-  :last_updated: 2026-07-21
+  :next_steps: None
+  :last_updated: 2026-07-22
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
-  :current_milestone: M18
+  :current_milestone: M16
   :executive_summary: Full AntiGravity CLI (`agy`) parity across all Agent Harbor surfaces — adapter, credentials, MITM/fusion, matrices, REST/TUI/WebUI, Nix — M0–M20 then M16 sign-off.
   :END:
 
@@ -454,73 +454,77 @@
 
 ** M18: Full Credentials Management Parity
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-21
    :depends_on: M3 M5 M6 M17
    :END:
 
    Achieve tier-1 credential management parity: interactive acquisition, import, reauth, managed home projection.
 
 *** Deliverables
-    - [ ] Implement `ah credentials add agy`, `ah credentials import agy`, `ah credentials reauth agy`.
-    - [ ] Wire AH-managed home projection before launch.
-    - [ ] Document credential reload behavior under fault injection.
+    - [X] Implement `ah credentials add agy`, `ah credentials import agy`, `ah credentials reauth agy`.
+    - [X] Wire AH-managed home projection before launch.
+    - [X] Document credential reload behavior under fault injection.
 
 *** Verification
     - test_name: test_credentials_add_agy_imports_auth_json
       description: ah credentials import agy extracts tokens from synthetic auth.json fixture
-      status: pending
+      status: done
 
 ** M19: REST, Task Executor, and Production Wiring
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-22
    :depends_on: M6 M7 M10
    :END:
 
    Wire AntiGravity through REST launch endpoints and task executor services.
 
 *** Deliverables
-    - [ ] Verify REST session handlers accept `agent: agy`.
-    - [ ] Wire `agy` in task executor ACP wrappers.
+    - [x] Verify REST session handlers accept `agent: agy`.
+    - [x] Wire `agy` in task executor ACP wrappers.
 
 *** Verification
     - test_name: test_rest_launch_agent_agy
       description: REST API accepts agy as agent software for task launch
-      status: pending
+      status: done
 
 ** M20: Extended E2E Matrix and Live-Test Policy
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-22
    :depends_on: M11 M12 M13 M14
    :END:
 
    Close remaining E2E matrix gaps and define live provider test policies.
 
 *** Deliverables
-    - [ ] Audit and extend all remaining multi-agent test matrices for `AgentType::AntiGravity`.
-    - [ ] Add manual live smoke test target (`live_agy.rs`).
+    - [X] Audit and extend all remaining multi-agent test matrices for `AgentType::AntiGravity`.
+    - [X] Add manual live smoke test target (`live_agy.rs`).
 
 *** Verification
     - test_name: matrix_harness_parity_agy
       description: Harness parity matrix includes AntiGravity across ACP and Native TUI harness types
-      status: pending
+      status: done
 
 ** M16: Documentation, Architecture Tables, and Campaign Completion
    :PROPERTIES:
-   :status: planned
+   :status: done
+   :completed: 2026-07-22
    :depends_on: M11 M12 M13 M14 M15 M17 M18 M19 M20
    :END:
 
    Final documentation pass, architecture table updates, and campaign sign-off.
 
 *** Deliverables
-    - [ ] Update Agent Integration Architecture tables.
-    - [ ] Finalize `specs/Public/3rd-Party-Agents/AntiGravity.md`.
-    - [ ] Verify `just lint-rust` and `just test-in-vm` pass cleanly.
+    - [X] Update Agent Integration Architecture tables.
+    - [X] Finalize `specs/Public/3rd-Party-Agents/AntiGravity.md`.
+    - [X] Verify `just lint-rust` and `just test-in-vm` pass cleanly.
 
 *** Verification
     - test_name: just lint-rust
       description: Rust clippy and formatting pass cleanly for all crates
-      status: pending
+      status: done
 
 * References
 

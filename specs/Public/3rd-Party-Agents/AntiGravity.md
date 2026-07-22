@@ -33,7 +33,7 @@ Surfaced conversations list historical turns in the side panel of the GUI. Stand
 
 ### Where are chat sessions stored?
 
-- macOS: `~/.gemini/antigravity/conversations/` (SQLite databases) and `~/.gemini/brain/`
+- `~/.antigravity/sessions/` (JSONL format session transcripts)
 
 ### How to run the agent with a set of MCP servers?
 
@@ -41,4 +41,4 @@ MCP configurations translate into the global `~/.gemini/config/mcp_config.json` 
 
 ### Credentials
 
-Authentication is managed via Google Account OAuth within the Antigravity desktop Electron shell. No local API keys are exposed or handled directly in the launcher.
+Authentication can be managed via Google Account OAuth within the Antigravity desktop Electron shell. For headless/CLI and Agent Harbor integrations, credentials are at `~/.antigravity/auth.json` or via the `AGY_API_KEY` environment variable.

@@ -61,6 +61,7 @@ fn credential_path(agent: &str, home: &Path) -> PathBuf {
     match agent {
         "claude" => home.join(".config/claude/auth.json"),
         "cursor" => home.join(".config/cursor/auth.json"),
+        "agy" | "antigravity" => home.join(".antigravity/auth.json"),
         _ => home.join(".codex/auth.json"),
     }
 }
@@ -97,6 +98,43 @@ async fn stores_acquired_credentials_and_account() {
     let registry_content = tokio::fs::read_to_string(fixture.accounts_file()).await.unwrap();
     assert!(
         registry_content.contains("codex-work"),
+        "account should be written to registry"
+    );
+    assert_eq!(stored.account.status, ah_credentials::AccountStatus::Active);
+}
+
+/// Tests credential acquisition stores credentials and registers account for AntiGravity (agy).
+#[tokio::test]
+async fn stores_acquired_credentials_and_account_agy() {
+    let _log = log_path("stores_acquired_credentials_and_account_agy");
+    let fixture = TestCredentialsFixture::new().await;
+    let service = AcquisitionService::new(fixture.config.clone());
+
+    let acquirer = FixtureAcquirer {
+        agent: "agy",
+        payload: serde_json::json!({"api_key": "agy-test-key-123"}),
+    };
+
+    let stored = service
+        .acquire_and_store(
+            &acquirer,
+            "agy-work",
+            false,
+            None,
+            Some(AcquisitionOptions::with_temp_root(fixture.temp_dir_path())),
+        )
+        .await
+        .expect("acquisition should succeed");
+
+    assert_eq!(stored.account.name, "agy-work");
+    assert!(stored.credential_file.exists());
+    let on_disk = tokio::fs::read_to_string(&stored.credential_file).await.unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
+    assert_eq!(parsed["api_key"], "agy-test-key-123");
+
+    let registry_content = tokio::fs::read_to_string(fixture.accounts_file()).await.unwrap();
+    assert!(
+        registry_content.contains("agy-work"),
         "account should be written to registry"
     );
     assert_eq!(stored.account.status, ah_credentials::AccountStatus::Active);

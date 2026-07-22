@@ -174,6 +174,7 @@ async fn matrix_file_edits() -> Result<()> {
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Grok,
+        AgentType::AntiGravity,
     ];
 
     info!(
@@ -303,6 +304,7 @@ async fn matrix_permissions() -> Result<()> {
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Grok,
+        AgentType::AntiGravity,
     ];
 
     info!(
@@ -416,6 +418,7 @@ async fn matrix_cancellation() -> Result<()> {
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Grok,
+        AgentType::AntiGravity,
     ];
 
     info!(
@@ -530,6 +533,7 @@ async fn matrix_mode_change() -> Result<()> {
         AgentType::Codex,
         AgentType::ClaudeCode,
         AgentType::Grok,
+        AgentType::AntiGravity,
     ];
 
     info!(
@@ -651,6 +655,7 @@ mod tests {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Grok,
+            AgentType::AntiGravity,
         ];
 
         // Verify we're testing the tool-call-compatible agent types
@@ -660,11 +665,8 @@ mod tests {
         assert!(agents.contains(&AgentType::Codex));
         assert!(agents.contains(&AgentType::ClaudeCode));
         assert!(agents.contains(&AgentType::Grok));
-        assert_eq!(
-            agents.len(),
-            4,
-            "Should test 4 agent types for advanced features"
-        );
+        assert!(agents.contains(&AgentType::AntiGravity));
+        assert_eq!(agents.len(), 5, "Should test exactly 5 agent types");
     }
 
     /// Documents coverage for M3 and M4a tests.

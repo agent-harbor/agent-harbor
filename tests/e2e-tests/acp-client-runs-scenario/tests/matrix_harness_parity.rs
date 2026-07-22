@@ -1221,6 +1221,83 @@ async fn matrix_harness_parity_grok_acp_and_native_tui() -> Result<()> {
     Ok(())
 }
 
+/// M20: AntiGravity CLI harness parity across ACP and Native TUI delivery.
+///
+/// Ensures both AntiGravity harnesses execute the same local-proxy scenario without
+/// skip/failure and both emit assistant text.
+#[tokio::test(flavor = "multi_thread")]
+async fn matrix_harness_parity_agy() -> Result<()> {
+    init_logging();
+    info!("Test: matrix_harness_parity_agy (M20)");
+
+    if !cfg!(unix) {
+        skip!("AntiGravity NativeTuiHarness parity requires Unix PTY support");
+    }
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy must be on PATH for agy harness parity"
+    );
+    assert!(
+        which::which("agy").is_ok(),
+        "agy must be on PATH for agy harness parity"
+    );
+
+    let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
+    assert!(
+        scenario_file.exists(),
+        "Test scenario file not found: {}",
+        scenario_file.display()
+    );
+
+    let harness_types = vec![HarnessType::AcpClient, HarnessType::NativeTui];
+    let results =
+        run_harness_matrix_test(AgentType::AntiGravity, &harness_types, &scenario_file).await?;
+
+    info!(
+        "AntiGravity M20 harness parity results: {}",
+        results.summary()
+    );
+    info!("{}", results.parity_report());
+
+    assert!(
+        !results.has_skips(),
+        "AntiGravity M20 harness parity must not pass via skipped cells: {:?}",
+        results.skipped
+    );
+    assert!(
+        !results.has_failures(),
+        "AntiGravity M20 harness parity had failed cells: {:?}",
+        results.failed
+    );
+    assert_eq!(
+        results.success_count(),
+        harness_types.len(),
+        "AntiGravity M20 harness parity must pass ACP and NativeTui cells"
+    );
+
+    for harness in harness_types {
+        let events = results
+            .harness_events
+            .iter()
+            .find(|(actual, _)| *actual == harness)
+            .map(|(_, events)| events)
+            .unwrap_or_else(|| panic!("missing successful AntiGravity {harness:?} events"));
+        let assistant_text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                TestEvent::Text { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            assistant_text.contains("The answer is 4"),
+            "AntiGravity {harness:?} harness did not emit the expected assistant text: {assistant_text:?}"
+        );
+    }
+
+    Ok(())
+}
+
 /// Run a scenario through the NativeTuiHarness and capture results.
 ///
 /// This function is used for direct harness comparison testing.
