@@ -90,13 +90,32 @@ async fn test_teams_and_team_members_schema_roundtrip() {
 
     // --- teams: modeled columns present ---
     let team_cols = columns(pool, "teams").await;
-    for c in ["id", "org_id", "name", "slug", "status", "created_at", "updated_at"] {
-        assert!(team_cols.contains(&c.to_string()), "teams missing column '{c}': {team_cols:?}");
+    for c in [
+        "id",
+        "org_id",
+        "name",
+        "slug",
+        "status",
+        "created_at",
+        "updated_at",
+    ] {
+        assert!(
+            team_cols.contains(&c.to_string()),
+            "teams missing column '{c}': {team_cols:?}"
+        );
     }
 
     // --- team_members: modeled columns present (mirrors org_members) ---
     let member_cols = columns(pool, "team_members").await;
-    for c in ["id", "team_id", "org_id", "user_id", "role", "status", "joined_at"] {
+    for c in [
+        "id",
+        "team_id",
+        "org_id",
+        "user_id",
+        "role",
+        "status",
+        "joined_at",
+    ] {
         assert!(
             member_cols.contains(&c.to_string()),
             "team_members missing column '{c}': {member_cols:?}"
@@ -181,7 +200,10 @@ async fn test_teams_and_team_members_schema_roundtrip() {
     )
     .execute(pool)
     .await;
-    assert!(dup.is_err(), "a second team with the same (org_id, slug) must be rejected");
+    assert!(
+        dup.is_err(),
+        "a second team with the same (org_id, slug) must be rejected"
+    );
 
     db.close().await;
 }
@@ -219,7 +241,10 @@ async fn test_org_stays_rls_boundary_team_is_subscope() {
     // (so they inherit org_id = current_org_id()), and defines NO team_id
     // predicate or current_team_id() GUC — team filtering is app-layer only.
     let rls = read_platform_rls_sql();
-    assert!(rls.contains("'teams'"), "rls.sql tenant_tables[] must include 'teams'");
+    assert!(
+        rls.contains("'teams'"),
+        "rls.sql tenant_tables[] must include 'teams'"
+    );
     assert!(
         rls.contains("'team_members'"),
         "rls.sql tenant_tables[] must include 'team_members'"
@@ -249,7 +274,10 @@ fn read_platform_rls_sql() -> String {
         .join("../../platform/crates/ah-platform-api/src/schema/rls.sql")
         .canonicalize()
         .unwrap_or_else(|e| {
-            panic!("platform rls.sql not resolvable from {}: {e}", manifest.display())
+            panic!(
+                "platform rls.sql not resolvable from {}: {e}",
+                manifest.display()
+            )
         });
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
@@ -325,7 +353,10 @@ async fn test_team_owned_tables_have_nullable_team_id() {
         // Guard against a false pass: the table must actually exist (else
         // PRAGMA table_info is empty and team_id would read as "absent" too).
         let cols = columns(pool, table).await;
-        assert!(!cols.is_empty(), "expected org-only table '{table}' to exist in the store");
+        assert!(
+            !cols.is_empty(),
+            "expected org-only table '{table}' to exist in the store"
+        );
         assert!(
             !cols.contains(&"team_id".to_string()),
             "org/billing/isolation table '{table}' must NOT carry team_id: {cols:?}"
