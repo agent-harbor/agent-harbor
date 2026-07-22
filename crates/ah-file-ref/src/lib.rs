@@ -169,12 +169,11 @@ impl FileRef {
     pub fn parse(value: &str) -> Result<FileRef, FileRefError> {
         if let Some(rest) = value.strip_prefix("ah-db://") {
             // rest = "$scope/<name…>"
-            let (selector_tok, name) = rest.split_once('/').ok_or_else(|| {
-                FileRefError::UnknownDbSelector {
+            let (selector_tok, name) =
+                rest.split_once('/').ok_or_else(|| FileRefError::UnknownDbSelector {
                     selector: rest.to_string(),
                     value: value.to_string(),
-                }
-            })?;
+                })?;
             let selector = DbScopeSelector::parse(selector_tok).ok_or_else(|| {
                 FileRefError::UnknownDbSelector {
                     selector: selector_tok.to_string(),
@@ -205,7 +204,10 @@ fn is_ah_scheme(value: &str) -> bool {
         return false;
     };
     match after.find("://") {
-        Some(idx) => !after[..idx].is_empty() && after[..idx].chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        Some(idx) => {
+            !after[..idx].is_empty()
+                && after[..idx].chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        }
         None => false,
     }
 }
@@ -612,8 +614,11 @@ mod tests {
             "ah-db://$org/a\\b.md",
         ] {
             assert!(
-                matches!(FileRef::parse(bad), Err(FileRefError::InvalidName { .. })
-                    | Err(FileRefError::UnknownDbSelector { .. })),
+                matches!(
+                    FileRef::parse(bad),
+                    Err(FileRefError::InvalidName { .. })
+                        | Err(FileRefError::UnknownDbSelector { .. })
+                ),
                 "expected {bad:?} to be rejected"
             );
         }
@@ -648,7 +653,14 @@ mod tests {
     async fn test_ah_db_scheme_resolves_org_and_team_virtual_files() {
         let db = Database::open_in_memory().await.unwrap();
         seed_virtual_file(&db, FileScope::Org, "", "people/zahary.md", "ORG PROSE").await;
-        seed_virtual_file(&db, FileScope::Team, "team-42", "reviewer.md", "TEAM PROMPT").await;
+        seed_virtual_file(
+            &db,
+            FileScope::Team,
+            "team-42",
+            "reviewer.md",
+            "TEAM PROMPT",
+        )
+        .await;
 
         let ah_lib = AhLib::embedded();
         let tmp = tempfile::tempdir().unwrap();
@@ -657,8 +669,7 @@ mod tests {
             team_key: Some("team-42".to_string()),
             ..Default::default()
         };
-        let resolver =
-            FileRefResolver::new(Some(db.pool()), scope, &ah_lib, tmp.path());
+        let resolver = FileRefResolver::new(Some(db.pool()), scope, &ah_lib, tmp.path());
 
         let org = resolver
             .resolve("ah-db://$org/people/zahary.md")
@@ -684,7 +695,10 @@ mod tests {
             &ah_lib2,
             tmp.path(),
         );
-        assert_eq!(no_team.resolve("ah-db://$team/reviewer.md").await.unwrap(), None);
+        assert_eq!(
+            no_team.resolve("ah-db://$team/reviewer.md").await.unwrap(),
+            None
+        );
     }
 
     // === CFG7 verification test ===
@@ -783,9 +797,7 @@ mod tests {
 
         // A HostPath key rejects an ah-db reference (host paths are never virtual).
         assert!(matches!(
-            resolver
-                .resolve_config_key("agent.output-dir", "ah-db://$org/logs")
-                .await,
+            resolver.resolve_config_key("agent.output-dir", "ah-db://$org/logs").await,
             Err(FileRefError::UnknownScheme { .. })
         ));
 

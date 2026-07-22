@@ -383,7 +383,9 @@ mod tests {
 
     /// A resolver over a fresh in-memory DB seeded with the standard org roster
     /// fragment for `org_id`, returned alongside the shared DB handle.
-    async fn resolver_with_org(org_id: &str) -> (DefaultGranteeResolver, Arc<ah_local_db::Database>) {
+    async fn resolver_with_org(
+        org_id: &str,
+    ) -> (DefaultGranteeResolver, Arc<ah_local_db::Database>) {
         let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
         // Pin `org` so the fragment is authoritative — hermetic against any stray
         // machine-level `[org]` config a higher-precedence layer might carry.
@@ -437,7 +439,12 @@ mod tests {
         let org_id = "11111111-1111-1111-1111-111111111111";
         let (r, _db) = resolver_with_org(org_id).await;
         let (role, auth) = r
-            .resolve(Some(&claims("acct-zahary", &["ignored"])), &tenant(org_id), None, None)
+            .resolve(
+                Some(&claims("acct-zahary", &["ignored"])),
+                &tenant(org_id),
+                None,
+                None,
+            )
             .await;
         assert_eq!(role, WorkspaceRole::Operator);
         assert!(auth.holds(RequestCategory::TaskSteer));
@@ -568,7 +575,12 @@ ah-user-ids = ["acct-zahary"]
         // (1) Real tenant + no authenticated principal ⇒ fail-closed viewer.
         let r = resolver().await;
         let (role, auth) = r
-            .resolve(None, &tenant("77777777-7777-7777-7777-777777777777"), None, None)
+            .resolve(
+                None,
+                &tenant("77777777-7777-7777-7777-777777777777"),
+                None,
+                None,
+            )
             .await;
         assert_eq!(role, WorkspaceRole::Viewer);
         assert!(!role.can_mint_share());
@@ -592,7 +604,12 @@ ah-user-ids = ["acct-zahary"]
         .await;
         let r = DefaultGranteeResolver::new(db);
         let (role, auth) = r
-            .resolve(Some(&claims("acct-any", &["*"])), &tenant(org_id), None, None)
+            .resolve(
+                Some(&claims("acct-any", &["*"])),
+                &tenant(org_id),
+                None,
+                None,
+            )
             .await;
         assert_eq!(
             role,

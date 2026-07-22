@@ -439,7 +439,11 @@ fn render_explain(key: &str, resolved: &config_core::Resolved) -> String {
         if !dropped.is_empty() {
             let _ = writeln!(out, "Dropped overrides (masked by a pin):");
             for (dscope, value) in dropped {
-                let _ = writeln!(out, "  {} requested {value} (dropped)", format_scope(*dscope));
+                let _ = writeln!(
+                    out,
+                    "  {} requested {value} (dropped)",
+                    format_scope(*dscope)
+                );
             }
         }
     }
@@ -983,8 +987,9 @@ mod tests {
         // The dropped override is captured in provenance.
         let dropped = resolved.provenance.dropped.get("sandbox.allow-network");
         assert!(
-            dropped.is_some_and(|d| d.iter().any(|(s, v)| *s == Scope::Repo
-                && v == &serde_json::Value::Bool(true))),
+            dropped.is_some_and(|d| d
+                .iter()
+                .any(|(s, v)| *s == Scope::Repo && v == &serde_json::Value::Bool(true))),
             "the repo relaxation must be recorded as a dropped override: {:?}",
             resolved.provenance.dropped
         );
@@ -1072,7 +1077,10 @@ mod tests {
         );
 
         // 2. Database-repo vs in-tree-repo conflict is recorded for task-runner.
-        assert_eq!(resolved.json.pointer("/repo/task-runner").and_then(|v| v.as_str()), Some("just"));
+        assert_eq!(
+            resolved.json.pointer("/repo/task-runner").and_then(|v| v.as_str()),
+            Some("just")
+        );
         let conflict = resolved
             .conflicts
             .iter()
@@ -1088,7 +1096,8 @@ mod tests {
         let explain = render_explain("repo.task-runner", &resolved);
         assert!(
             explain.contains("Winning scope: db-repo")
-                && explain.contains("WARNING: database-repo override shadows the in-tree repo value")
+                && explain
+                    .contains("WARNING: database-repo override shadows the in-tree repo value")
                 && explain.contains("from fragment: repo-overrides"),
             "explain must surface the db-repo conflict warning:\n{explain}"
         );

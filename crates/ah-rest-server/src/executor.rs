@@ -2802,12 +2802,8 @@ impl TaskExecutor {
                 .unwrap_or(ah_local_db::DEFAULT_TENANT_ID);
             let workspace_root =
                 std::path::Path::new(&internal_session.session.workspace.mount_path);
-            match crate::config::resolve_session_org_context(
-                &self.db,
-                org_id,
-                Some(workspace_root),
-            )
-            .await
+            match crate::config::resolve_session_org_context(&self.db, org_id, Some(workspace_root))
+                .await
             {
                 Ok(Some(ctx)) => match ctx.people_prose_preamble_from_config() {
                     Some(preamble) => format!("{preamble}\n\n{base}"),

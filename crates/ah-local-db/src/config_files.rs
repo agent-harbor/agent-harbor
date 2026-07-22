@@ -185,8 +185,7 @@ impl<'a> ConfigFilesStore<'a> {
     /// [`delete_file`]: ConfigFilesStore::delete_file
     pub async fn upsert_file(&self, org_id: &str, file: &NewConfigFile) -> Result<()> {
         let now = db_now(self.pool).await?;
-        let content_type =
-            file.content_type.clone().unwrap_or_else(|| "text/markdown".to_string());
+        let content_type = file.content_type.clone().unwrap_or_else(|| "text/markdown".to_string());
         let sql = portable(
             self.pool,
             "INSERT INTO config_files \
@@ -329,8 +328,11 @@ mod tests {
             )
             .await
             .unwrap();
-        let got =
-            store.get_file(ORG, FileScope::Org, "", "people/zahary.md").await.unwrap().unwrap();
+        let got = store
+            .get_file(ORG, FileScope::Org, "", "people/zahary.md")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(got.version, 2);
         assert_eq!(got.content, "Founder.");
         assert_eq!(got.content_type, "text/plain");
@@ -368,9 +370,7 @@ mod tests {
         assert_eq!(org_files.len(), 1);
 
         // Delete removes the row.
-        assert!(
-            store.delete_file(ORG, FileScope::Org, "", "people/zahary.md").await.unwrap()
-        );
+        assert!(store.delete_file(ORG, FileScope::Org, "", "people/zahary.md").await.unwrap());
         assert!(
             store
                 .get_file(ORG, FileScope::Org, "", "people/zahary.md")

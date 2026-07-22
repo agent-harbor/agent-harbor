@@ -697,8 +697,7 @@ impl OrgContext {
         struct Wrapper {
             org: cfg::OrgConfig,
         }
-        toml::to_string_pretty(&Wrapper { org })
-            .expect("OrgConfig always serializes to TOML")
+        toml::to_string_pretty(&Wrapper { org }).expect("OrgConfig always serializes to TOML")
     }
 }
 
@@ -1760,9 +1759,8 @@ marketer = { monthly_usd = 500 }
         struct Wrapper {
             org: ah_config_types::org::OrgConfig,
         }
-        let cfg: Wrapper = toml::from_str(&config_toml).unwrap_or_else(|e| {
-            panic!("migrated config does not parse: {e}\n---\n{config_toml}")
-        });
+        let cfg: Wrapper = toml::from_str(&config_toml)
+            .unwrap_or_else(|e| panic!("migrated config does not parse: {e}\n---\n{config_toml}"));
 
         // Kebab-case keys are emitted (config form, not the legacy snake_case).
         assert!(config_toml.contains("ah-user-ids"), "{config_toml}");
