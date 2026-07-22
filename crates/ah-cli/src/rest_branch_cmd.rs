@@ -536,8 +536,11 @@ struct ResolvedHook {
 fn scope_db_tag(scope: Scope) -> &'static str {
     match scope {
         Scope::System => "system",
+        Scope::DbOrgTeam => "db-org-team",
         Scope::User => "user",
+        Scope::DbWorkspace => "db-workspace",
         Scope::Repo => "repo",
+        Scope::DbRepo => "db-repo",
         Scope::RepoUser => "repo-user",
         Scope::Env => "environment",
         Scope::CliConfig => "cli-config",

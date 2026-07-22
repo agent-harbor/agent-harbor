@@ -21,7 +21,7 @@ pub fn mask_layer(layer: &mut J, enforcement: &Enforcement) {
 }
 
 /// Remove a dotted key path from JSON
-fn remove_dotted(v: &mut J, dotted: &str) {
+pub fn remove_dotted(v: &mut J, dotted: &str) {
     let parts: Vec<&str> = dotted.split('.').collect();
     fn rec(v: &mut J, parts: &[&str]) {
         if parts.is_empty() {

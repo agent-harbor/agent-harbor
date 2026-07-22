@@ -31,30 +31,88 @@ pub struct Resolved {
     pub provenance: provenance::Provenance,
 }
 
-/// Load and merge all configuration layers according to precedence rules
+/// A pre-built configuration layer injected by a caller.
 ///
-/// Precedence order: system < user < repo < repo-user < env < cli-config < flags
+/// The engine stays **source-agnostic**: callers assemble a layer's JSON
+/// document (for a database layer, the namespace-disjoint union of its named
+/// fragments) outside config-core and hand it in tagged with the [`Scope`] it
+/// occupies. This is how the database org/team, workspace, and repo layers reach
+/// the merge without config-core taking on any database/IO dependency.
+#[derive(Clone, Debug)]
+pub struct InjectedLayer {
+    /// The precedence position this layer occupies.
+    pub scope: Scope,
+    /// The already-assembled JSON document for this layer (may carry an
+    /// `enforced` array of dotted keys to declare its non-overridable pins).
+    pub json: J,
+    /// Optional owning fragment name, threaded into provenance for
+    /// database-sourced values so `ah config --explain` can report it.
+    pub fragment: Option<String>,
+}
+
+impl InjectedLayer {
+    /// Convenience constructor for a layer with no fragment label.
+    pub fn new(scope: Scope, json: J) -> Self {
+        Self {
+            scope,
+            json,
+            fragment: None,
+        }
+    }
+
+    /// Convenience constructor for a database layer carrying a fragment label.
+    pub fn with_fragment(scope: Scope, json: J, fragment: impl Into<String>) -> Self {
+        Self {
+            scope,
+            json,
+            fragment: Some(fragment.into()),
+        }
+    }
+}
+
+/// Load and merge all configuration layers according to precedence rules.
+///
+/// Precedence order (low → high):
+/// system < user < repo < repo-user < env < cli-config < flags.
+///
+/// This is the file/env/CLI-only entry point, preserved for existing callers.
+/// To also inject database layers, use [`load_all_with_injected`].
 pub fn load_all(paths: &paths::Paths, cli_layer: Option<&J>) -> Result<Resolved> {
+    load_all_with_injected(paths, cli_layer, &[])
+}
+
+/// Load and merge all configuration layers, including caller-injected layers.
+///
+/// `injected` layers are merged at their tagged [`Scope`] positions, exactly as
+/// the CLI/env layers are, so a caller can add the database org/team, workspace,
+/// and repo layers (or any other scope) without config-core knowing their
+/// source. Full precedence lattice (low → high):
+///
+/// system < db-org/team < user < db-workspace < repo < db-repo < repo-user <
+/// env < cli-config < flags.
+///
+/// **Generalized pins.** Any layer (file *or* injected) may declare an
+/// `enforced` array of dotted keys. Masking is applied **foundation-upward**:
+/// layers are processed lowest-precedence first, and once a key is pinned by a
+/// layer it is masked out of every higher-precedence layer, so it cannot be
+/// reintroduced. When two layers pin the same key, the more-foundational
+/// (lower-precedence) pin wins.
+pub fn load_all_with_injected(
+    paths: &paths::Paths,
+    cli_layer: Option<&J>,
+    injected: &[InjectedLayer],
+) -> Result<Resolved> {
     use Scope::*;
 
     let mut prov = provenance::Provenance::default();
     let mut json = serde_json::json!({});
 
-    // Load system layer (may contain enforcement rules)
-    let system_layer = if paths.system.exists() {
-        Some(loader::read_layer_from_file(&paths.system, System)?)
-    } else {
-        None
-    };
-
-    // Extract enforcement rules from system layer
-    let enforcement = if let Some(ref layer) = system_layer {
-        enforcement_from_layer(&layer.json)
-    } else {
-        enforcement::Enforcement::default()
-    };
-
-    // Load all layers, keeping them alive for the merge process
+    // Load file layers, keeping them alive for the merge process.
+    let system_layer = paths
+        .system
+        .exists()
+        .then(|| loader::read_layer_from_file(&paths.system, System).ok())
+        .flatten();
     let user_layer = paths
         .user
         .exists()
@@ -77,35 +135,62 @@ pub fn load_all(paths: &paths::Paths, cli_layer: Option<&J>) -> Result<Resolved>
         .and_then(|p| p.exists().then(|| loader::read_layer_from_file(p, CliConfig).ok()))
         .flatten();
 
-    // Define layers in precedence order
-    let layers = vec![
-        (system_layer.as_ref().map(|l| &l.json), System),
-        (user_layer.as_ref().map(|l| &l.json), User),
-        (repo_layer.as_ref().map(|l| &l.json), Repo),
-        (repo_user_layer.as_ref().map(|l| &l.json), RepoUser),
-        (Some(&env_layer), Env),
-        (cli_config_layer.as_ref().map(|l| &l.json), CliConfig),
-        (cli_layer, Flags),
-    ];
-
-    // Merge layers in precedence order
-    for (layer_opt, scope) in layers {
-        if let Some(layer) = layer_opt {
-            let mut masked_layer = layer.clone();
-
-            // Mask enforced keys for non-system scopes
-            if scope != System {
-                enforcement::mask_layer(&mut masked_layer, &enforcement);
-            }
-
-            merge::merge_two_json(&mut json, masked_layer.clone());
-            // Record provenance for the actual values that were set
-            record_layer_provenance(&masked_layer, scope, &mut prov, "");
-        }
+    // Assemble every layer as (json, scope, fragment). File/env/CLI layers carry
+    // no fragment; injected layers may. We then order them by scope (precedence)
+    // so masking can be applied foundation-upward regardless of insertion order.
+    let mut layers: Vec<(&J, Scope, Option<&str>)> = Vec::new();
+    if let Some(l) = system_layer.as_ref() {
+        layers.push((&l.json, System, None));
+    }
+    if let Some(l) = user_layer.as_ref() {
+        layers.push((&l.json, User, None));
+    }
+    if let Some(l) = repo_layer.as_ref() {
+        layers.push((&l.json, Repo, None));
+    }
+    if let Some(l) = repo_user_layer.as_ref() {
+        layers.push((&l.json, RepoUser, None));
+    }
+    layers.push((&env_layer, Env, None));
+    if let Some(l) = cli_config_layer.as_ref() {
+        layers.push((&l.json, CliConfig, None));
+    }
+    if let Some(l) = cli_layer {
+        layers.push((l, Flags, None));
+    }
+    for inj in injected {
+        layers.push((&inj.json, inj.scope, inj.fragment.as_deref()));
     }
 
-    // Mark enforced keys in provenance
-    prov.enforced.extend(enforcement.keys);
+    // Stable sort by scope: `Ord` == precedence, so this yields foundation-first
+    // order while preserving insertion order among same-scope layers.
+    layers.sort_by_key(|(_, scope, _)| *scope);
+
+    // Foundation-upward masking: `pinned` maps a dotted key to the *first*
+    // (lowest-precedence) scope that pinned it. A key present in `pinned` is
+    // masked out of every layer processed after the pin was recorded.
+    let mut pinned: std::collections::BTreeMap<String, Scope> = Default::default();
+
+    for (layer, scope, fragment) in layers {
+        // 1. Mask keys already pinned by more-foundational layers.
+        let mut masked_layer = layer.clone();
+        for key in pinned.keys() {
+            enforcement::remove_dotted(&mut masked_layer, key);
+        }
+
+        // 2. Merge and record provenance for what survived.
+        merge::merge_two_json(&mut json, masked_layer.clone());
+        record_layer_provenance(&masked_layer, scope, fragment, &mut prov, "");
+
+        // 3. Register this layer's own pins. The lowest pinner wins, so only
+        //    insert keys not already pinned by a foundation layer.
+        let enforcement = enforcement_from_layer(layer);
+        for key in enforcement.keys {
+            prov.enforced.insert(key.clone());
+            pinned.entry(key.clone()).or_insert(scope);
+            prov.pinned_by.entry(key).or_insert(scope);
+        }
+    }
 
     Ok(Resolved {
         json,
@@ -117,6 +202,7 @@ pub fn load_all(paths: &paths::Paths, cli_layer: Option<&J>) -> Result<Resolved>
 fn record_layer_provenance(
     layer: &J,
     scope: Scope,
+    fragment: Option<&str>,
     prov: &mut provenance::Provenance,
     prefix: &str,
 ) {
@@ -129,18 +215,23 @@ fn record_layer_provenance(
                 } else {
                     format!("{}.{}", prefix, k)
                 };
-                record_layer_provenance(v, scope, prov, &pfx);
+                record_layer_provenance(v, scope, fragment, prov, &pfx);
             }
         }
-        Array(_) => {
-            // Record the entire array
-            prov.winner.insert(prefix.to_string(), scope);
-            prov.changes.entry(prefix.to_string()).or_default().push((scope, layer.clone()));
-        }
         _ => {
-            // Record scalar/null values
+            // Record scalar/null/array values (arrays merge wholesale).
             prov.winner.insert(prefix.to_string(), scope);
             prov.changes.entry(prefix.to_string()).or_default().push((scope, layer.clone()));
+            // Track (or clear) the owning database fragment for this key so a
+            // later file layer that overrides a DB value drops the fragment.
+            match fragment {
+                Some(name) => {
+                    prov.fragment.insert(prefix.to_string(), name.to_string());
+                }
+                None => {
+                    prov.fragment.remove(prefix);
+                }
+            }
         }
     }
 }

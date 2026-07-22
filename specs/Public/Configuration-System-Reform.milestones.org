@@ -43,45 +43,54 @@
 
 ** CFG1: Unified layer model — scopes, precedence, generalized pins
    :PROPERTIES:
-   :status: planned
+   :status: in-progress
    :depends_on:
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Extend the config-core `Scope` enum with the database scopes
+    - [X] Extend the config-core `Scope` enum with the database scopes
       (org/team, workspace, repo-database) at the precedence positions
       defined in Configuration.md, keeping `Ord`-as-precedence.
-    - [ ] Keep the engine **source-agnostic**: `load_all` accepts injected,
+      (`DbOrgTeam`, `DbWorkspace`, `DbRepo` in `crates/config-core/src/provenance.rs`.)
+    - [X] Keep the engine **source-agnostic**: `load_all` accepts injected,
       pre-built JSON layers tagged with any `Scope` (including the DB scopes),
       exactly as the CLI/env layers are injected today.
-    - [ ] Generalize the System-only `enforced` mask into **universal pins**: any
+      (New `load_all_with_injected(paths, cli_layer, &[InjectedLayer])` in
+      `crates/config-core/src/lib.rs`; `load_all` delegates with no injected layers.)
+    - [X] Generalize the System-only `enforced` mask into **universal pins**: any
       layer may declare `enforced` dotted keys; masking is applied
       foundation-upward so a pinned key cannot be reintroduced by a
       higher-precedence layer.
-    - [ ] Implement pin-conflict resolution: when two layers pin the same key,
+    - [X] Implement pin-conflict resolution: when two layers pin the same key,
       the lower-precedence (more foundational) pin wins.
-    - [ ] Extend provenance to record, per key, the winning layer, whether it is
+    - [X] Extend provenance to record, per key, the winning layer, whether it is
       pinned and by which layer, and (for DB layers) the owning fragment.
-    - [ ] Update Configuration.md precedence table, the generalized-pins section,
+      (`Provenance.pinned_by` and `Provenance.fragment` in
+      `crates/config-core/src/provenance.rs`.)
+    - [X] Update Configuration.md precedence table, the generalized-pins section,
       and cross-references (done in this change set; keep in sync).
 
 *** Verification
     - test_name: test_precedence_db_scopes_order
       description: Ordinary merge honors the full precedence lattice including the org/team, workspace, and repo-database scopes at their specified positions.
-      status: pending
+      status: passing
+      file: crates/config-core/tests/cfg1_db_layers.rs
 
     - test_name: test_pin_masks_higher_precedence_layers
       description: A key pinned by a lower layer survives against a conflicting value set by any higher-precedence layer.
-      status: pending
+      status: passing
+      file: crates/config-core/tests/cfg1_db_layers.rs
 
     - test_name: test_pin_conflict_lower_scope_wins
       description: When two layers pin the same key, the more-foundational (lower-precedence) pin wins; e.g. a System pin binds the org/team layer.
-      status: pending
+      status: passing
+      file: crates/config-core/tests/cfg1_db_layers.rs
 
     - test_name: test_provenance_records_pin_and_fragment_origin
       description: Provenance reports the winning layer, the pinning layer, and the owning fragment for a database-sourced value.
-      status: pending
+      status: passing
+      file: crates/config-core/tests/cfg1_db_layers.rs
 
 ** CFG2: Org/people/grants as configuration sections
    :PROPERTIES:

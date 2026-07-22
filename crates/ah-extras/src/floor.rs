@@ -253,8 +253,11 @@ pub fn resolve_extras(
 fn format_scope(scope: Scope) -> &'static str {
     match scope {
         Scope::System => "system",
+        Scope::DbOrgTeam => "db-org-team",
         Scope::User => "user",
+        Scope::DbWorkspace => "db-workspace",
         Scope::Repo => "repo",
+        Scope::DbRepo => "db-repo",
         Scope::RepoUser => "repo-user",
         Scope::Env => "env",
         Scope::CliConfig => "cli-config",

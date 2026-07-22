@@ -571,8 +571,11 @@ fn print_json_with_provenance(
 fn format_scope(scope: config_core::Scope) -> &'static str {
     match scope {
         config_core::Scope::System => "system",
+        config_core::Scope::DbOrgTeam => "db-org-team",
         config_core::Scope::User => "user",
+        config_core::Scope::DbWorkspace => "db-workspace",
         config_core::Scope::Repo => "repo",
+        config_core::Scope::DbRepo => "db-repo",
         config_core::Scope::RepoUser => "repo-user",
         config_core::Scope::Env => "environment",
         config_core::Scope::CliConfig => "cli-config",

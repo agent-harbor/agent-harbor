@@ -6,16 +6,45 @@
 use serde_json::Value as J;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Configuration scope precedence order
+/// Configuration scope precedence order.
+///
+/// `Ord` **is** precedence: a variant that sorts *higher* wins the ordinary
+/// merge against a variant that sorts lower. The three `Db*` variants are the
+/// database configuration source (org/team, workspace, and repository), injected
+/// as pre-built JSON at the positions defined in Configuration.md
+/// (§"Configuration Layers and Precedence"):
+///
+/// `System < DbOrgTeam < User < DbWorkspace < Repo < DbRepo < RepoUser < Env <
+/// CliConfig < Flags`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Scope {
+    /// `/etc/agent-harbor/config.toml` (machine defaults, lowest precedence).
     System,
+    /// Database organization/team layer — higher than System, lower than User.
+    DbOrgTeam,
+    /// `~/.config/agent-harbor/config.toml`.
     User,
+    /// Database workspace layer — below the repository tier.
+    DbWorkspace,
+    /// `<repo>/.agents/config.toml` (in-tree repo scope).
     Repo,
+    /// Database repository layer — higher than the in-tree repo scope.
+    DbRepo,
+    /// `<repo>/.agents/config.user.toml`.
     RepoUser,
+    /// `AH_*` environment variables.
     Env,
+    /// Additional file specified via `--config`.
     CliConfig,
+    /// Command-line flags (highest precedence).
     Flags,
+}
+
+impl Scope {
+    /// Whether this scope is one of the database-sourced layers.
+    pub fn is_database(self) -> bool {
+        matches!(self, Scope::DbOrgTeam | Scope::DbWorkspace | Scope::DbRepo)
+    }
 }
 
 /// Provenance information for configuration values
@@ -25,8 +54,16 @@ pub struct Provenance {
     pub winner: BTreeMap<String, Scope>,
     /// Maps dotted key paths to change history [(scope, value)]
     pub changes: BTreeMap<String, Vec<(Scope, J)>>,
-    /// Set of dotted key paths that are enforced
+    /// Set of dotted key paths that are enforced (pinned by any layer)
     pub enforced: BTreeSet<String>,
+    /// Maps a pinned dotted key path to the scope whose pin bound it. Because
+    /// masking is applied foundation-upward, this is always the *lowest*
+    /// (most foundational) layer that pinned the key.
+    pub pinned_by: BTreeMap<String, Scope>,
+    /// Maps a dotted key path to the owning database fragment name, when the
+    /// winning value came from an injected database layer that carried a
+    /// fragment label. Consumed by `ah config <key> --explain`.
+    pub fragment: BTreeMap<String, String>,
 }
 
 /// Record provenance changes between two JSON configurations
