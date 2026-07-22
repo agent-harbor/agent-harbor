@@ -185,8 +185,14 @@ Plugin Host, agent skills/plugins into the agent adapter layer
 ([`ah-agents`](../../crates/ah-agents)). So one marketplace entry — say a
 `repo-stats` extra — can ship both the repo-stats UI plugin _and_ a companion
 agent skill that teaches a coding agent to query those stats. This spec covers
-the plugin part; the extra manifest that lists an extra's parts is a thin
-envelope over it (packaging format is a [proposed decision](#open-questions)).
+the plugin part; the extra manifest that lists an extra's parts is the unified
+`extra.toml` superset defined in [Extras](Extras.md), which references a UI
+plugin via a `[[ui_plugins]]` entry (`path = "<dir with ah-plugin.json>"`)
+alongside its `[[skills]]` / `[[mcp_servers]]` / `[[credentials]]`. The
+standalone `ah-extra.json` envelope is retired into that superset, so a plugin
+and its agent pieces install and enable under **one** path. Whether the extra
+_affects agent sessions_ is the `extra.toml` `affects_sessions` classification;
+a pure `[[ui_plugins]]` extra is workspace-surface-only.
 
 ## Architecture
 
@@ -406,14 +412,19 @@ the off-by-default `experimental.plugins` gate.
 over real `worker_threads`, per tenant:
 
 - **Per-`(tenant, plugin)` enablement.** Enabling a plugin is scoped to a tenant.
-  The server tracks which plugins are enabled for which tenants and serializes
-  that to the enablement file the supervised host reads on (re)spawn
-  (`AH_PLUGIN_HOST_ENABLEMENT_FILE`); absent ⇒ the single-tenant default (every
-  discovered plugin enabled for the default tenant `t1`). `POST
-/api/v1/plugin/enable` and `.../disable` (`{tenant, plugin}`) mutate it and
-  reload the running host, so a change goes live without a caller-seeded restart.
-  Enabling for tenant A never enables for tenant B — it is a distinct
-  `(tenant, plugin)` row.
+  The authoritative enablement lives in the **database** — the unified
+  `tenant_extras` table (and the per-scope `workspace_extra_defaults` /
+  `repo_extra_defaults`) specified in [Extras](Extras.md) "Database-Backed
+  Enablement" — not in an ephemeral, rewritten-on-change file. The enablement
+  file the supervised host reads on (re)spawn (`AH_PLUGIN_HOST_ENABLEMENT_FILE`)
+  is now a **read-only projection regenerated from the database** on reload, so
+  enablement **survives restart** rather than being lost to an in-memory map that
+  boot does not rehydrate; absent ⇒ the single-tenant default (every discovered
+  plugin enabled for the default tenant `t1`). `POST /api/v1/plugin/enable` and
+  `.../disable` (`{tenant, plugin}`) write the `tenant_extras` row and reload the
+  running host, so a change goes live without a caller-seeded restart. Enabling
+  for tenant A never enables for tenant B — it is a distinct `(tenant, plugin)`
+  row (a `tenant_extras` row keyed on `(tenant_id, extra_ref)`).
 - **Execution.** For each enabled plugin the host runs its **shared-scope**
   contributions in ONE shared worker (no tenant context) and its **tenant-scope**
   contributions in one worker **per enabled tenant**. Each emitted frame is
@@ -730,10 +741,15 @@ item is called out at the end.
    structured **cell buffer** is an equivalent wire alternative. Agent Harbor owns
    all layout — `Rect` allocation, tabs, the scope strip, focus — the plugin owns
    only its box's content.
-3. **Extra packaging / manifest location.** _Resolved:_ an AH-native extra
-   manifest (`ah-extra.json`) listing the extra's parts, with a per-plugin
-   `ah-plugin.json` — not a bare npm package, because an extra bundles more than a
-   plugin (agent skills/plugin files, assets).
+3. **Extra packaging / manifest location.** _Resolved (superseded):_ the extra
+   manifest is the unified `extra.toml` superset defined in [Extras](Extras.md),
+   which lists the extra's parts — `[[skills]]` / `[[mcp_servers]]` /
+   `[[credentials]]` / `[[plugins]]` and `[[ui_plugins]]` (each referencing a
+   per-plugin `ah-plugin.json` directory). The earlier standalone `ah-extra.json`
+   envelope is folded into that superset, so a plugin and its agent pieces share
+   ONE install/enable path; enablement is the database-backed model in
+   [Extras](Extras.md) (`tenant_extras` + per-scope defaults), not a bare npm
+   package and not a second manifest format.
 4. **Time-series store ownership.** _Resolved:_ the **unified `ah-analytics`
    substrate with plugin-namespaced series** — one retention policy, and panels
    can correlate plugin metrics with core metrics.
