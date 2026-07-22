@@ -65,7 +65,9 @@ timeline:
         timeout: 3000
       progress:
         - [100, 'Checking network configuration...']
-      result: 'Network check completed'
+      # Deliberately omit `result`: the real command output is profile-dependent
+      # (`NETWORK_BLOCKED` or `NETWORK_OK`). The matrix verifier asserts the
+      # expected marker for each profile after the scenario completes.
       status: 'ok'
 
   # LLM reports result

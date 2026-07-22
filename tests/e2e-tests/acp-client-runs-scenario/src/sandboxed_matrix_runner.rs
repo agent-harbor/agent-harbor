@@ -65,6 +65,7 @@
 //! ```
 
 use anyhow::{Context, Result};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -83,6 +84,26 @@ use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilitie
 use crate::test_harness::{TestEvent, TestHarness};
 
 use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
+
+/// Select a host address that a slirp-backed sandbox can reach. UDP `connect`
+/// only asks the kernel which local address it would route from; it sends no
+/// packet and therefore remains hermetic.
+#[cfg(target_os = "linux")]
+fn sandbox_reachable_host_ipv4() -> Result<Ipv4Addr> {
+    let socket =
+        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).context("bind route-probe UDP socket")?;
+    socket
+        .connect((Ipv4Addr::new(192, 0, 2, 1), 9))
+        .context("select host route for sandbox proxy")?;
+    let SocketAddr::V4(local) = socket.local_addr().context("read route-probe address")? else {
+        anyhow::bail!("route probe unexpectedly selected an IPv6 address");
+    };
+    let ip = *local.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        anyhow::bail!("route probe did not find a sandbox-reachable host IPv4 address: {ip}");
+    }
+    Ok(ip)
+}
 
 /// File bytes captured after a REST task reaches a terminal state but before
 /// its explicitly owned workspace is released.
@@ -1988,6 +2009,20 @@ async fn run_scenario_via_rest_api(
             .with_spawn_timeout(Duration::from_secs(30))
             .with_health_check_timeout(Duration::from_secs(10));
 
+        // Linux namespace loopback belongs to the guest, not the host. Bind the
+        // hermetic proxy on all host interfaces and advertise the host's routed
+        // IPv4 address whenever the real agent runs behind slirp. Disabled
+        // profiles retain loopback-only exposure.
+        #[cfg(target_os = "linux")]
+        let proxy_host = if sandbox_profile == SandboxProfile::Disabled {
+            "127.0.0.1".to_string()
+        } else {
+            orchestrator = orchestrator.with_proxy_bind_host("0.0.0.0");
+            sandbox_reachable_host_ipv4()?.to_string()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let proxy_host = "127.0.0.1".to_string();
+
         // Construct request log path if log_dir is provided
         let request_log_path = log_dir.map(|dir| dir.join("llm-api-proxy-requests.jsonl"));
 
@@ -2035,9 +2070,9 @@ async fn run_scenario_via_rest_api(
         let llm_provider_config = LlmProviderConfig {
             api_style: llm_api_style,
             base_url: if agent == AgentType::Grok {
-                format!("http://127.0.0.1:{}/v1", proxy_port)
+                format!("http://{proxy_host}:{proxy_port}/v1")
             } else {
-                format!("http://127.0.0.1:{}", proxy_port)
+                format!("http://{proxy_host}:{proxy_port}")
             }
             .parse()
             .expect("valid URL"),
@@ -2479,6 +2514,19 @@ impl acp::Client for SandboxTestClient {
 mod tests {
     use super::*;
 
+    fn unique_sandbox_matrix_test_log(test_name: &str) -> PathBuf {
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/acp-client-runs-scenario");
+        std::fs::create_dir_all(&log_dir).expect("create sandbox-matrix regression log directory");
+        log_dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()))
+    }
+
+    fn sandbox_matrix_log_hint(log_path: &Path) -> String {
+        let size = std::fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("{} ({size} bytes)", log_path.display())
+    }
+
     /// Test default configuration.
     #[test]
     fn test_default_config() {
@@ -2610,5 +2658,62 @@ mod tests {
         assert!(summary.contains("Passed:"));
         assert!(summary.contains("Failed:"));
         assert!(summary.contains("Skipped:"));
+    }
+
+    /// The network probe returns a different marker for isolated and connected
+    /// profiles, so its scenario must accept either successful real-tool output.
+    /// Pinning a generic `result` string makes the proxy reject both markers and
+    /// leaves real agents retrying empty model responses until timeout.
+    #[test]
+    fn network_check_scenario_does_not_pin_profile_dependent_tool_result() {
+        let log_path = unique_sandbox_matrix_test_log("network-check-profile-dependent-result");
+        let scenario_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("scenarios/sandbox_verification/network_check_fast.yaml");
+        let scenario =
+            ah_scenario_format::Scenario::from_file(&scenario_path).unwrap_or_else(|error| {
+                panic!(
+                    "load {}: {error:#}; log={}",
+                    scenario_path.display(),
+                    log_path.display()
+                )
+            });
+        let tool_use = scenario
+            .timeline
+            .iter()
+            .find_map(|tagged| match &tagged.event {
+                ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                    Some(agent_tool_use)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "network scenario has no agentToolUse; log={}",
+                    log_path.display()
+                )
+            });
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "scenario={}\ntool_name={}\nstatus={:?}\nresult={:?}\n",
+                scenario_path.display(),
+                tool_use.tool_name,
+                tool_use.status,
+                tool_use.result
+            ),
+        )
+        .unwrap_or_else(|error| panic!("write regression log {}: {error}", log_path.display()));
+        let log_hint = sandbox_matrix_log_hint(&log_path);
+
+        assert_eq!(
+            tool_use.status.as_deref(),
+            Some("ok"),
+            "network probe must still require successful execution; log={log_hint}"
+        );
+        assert!(
+            tool_use.result.is_none(),
+            "network probe result varies by sandbox profile; log={log_hint}"
+        );
     }
 }

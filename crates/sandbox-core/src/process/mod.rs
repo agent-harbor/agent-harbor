@@ -2726,8 +2726,11 @@ impl ProcessManager {
         );
 
         // 1. Install the deny-by-default nftables ruleset with dynamic sets.
-        let ruleset =
-            dns_filter::build_dynamic_egress_nft_ruleset(upstream, dns_filter::RESOLVER_FW_MARK);
+        let ruleset = dns_filter::build_dynamic_egress_nft_ruleset(
+            upstream,
+            dns_filter::RESOLVER_FW_MARK,
+            &self.config.egress_allowlist_ips,
+        );
         debug!("nftables dynamic egress ruleset:\n{}", ruleset);
         self.load_nft_ruleset(&ruleset)?;
 

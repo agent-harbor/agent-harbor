@@ -87,6 +87,11 @@ pub struct TestOrchestrator {
     /// through the proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion
     /// M4). Off by default so unrelated tests are unaffected.
     enable_notification_socket: bool,
+
+    /// Address passed to the proxy's `--host` flag. Loopback is the safe
+    /// default; sandbox matrix tests opt into a wildcard bind so slirp can
+    /// reach the hermetic proxy through a host non-loopback address.
+    proxy_bind_host: String,
 }
 
 impl TestOrchestrator {
@@ -99,6 +104,7 @@ impl TestOrchestrator {
             health_check_timeout: DEFAULT_HEALTH_CHECK_TIMEOUT,
             working_dir: std::env::temp_dir(),
             enable_notification_socket: false,
+            proxy_bind_host: "127.0.0.1".to_string(),
         }
     }
 
@@ -110,6 +116,12 @@ impl TestOrchestrator {
     /// [`ProxyHandle::notification_socket_path`].
     pub fn with_notification_socket(mut self) -> Self {
         self.enable_notification_socket = true;
+        self
+    }
+
+    /// Select the address used by subsequently spawned LLM test proxies.
+    pub fn with_proxy_bind_host(mut self, host: impl Into<String>) -> Self {
+        self.proxy_bind_host = host.into();
         self
     }
 
@@ -321,6 +333,8 @@ impl TestOrchestrator {
         cmd.arg("test-server")
             .arg("--port")
             .arg(port.to_string())
+            .arg("--host")
+            .arg(&self.proxy_bind_host)
             .arg("--scenario-file")
             .arg(scenario_file)
             .arg("--agent-type")

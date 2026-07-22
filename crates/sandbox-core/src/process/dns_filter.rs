@@ -667,7 +667,11 @@ pub fn run_filtering_resolver(cfg: &ResolverConfig, ready_fd: RawFd) -> std::io:
 /// destinations present in the dynamic timeout sets the resolver populates.
 ///
 /// Pure/string-only so it can be unit-tested without a namespace.
-pub fn build_dynamic_egress_nft_ruleset(upstream: SocketAddr, mark: u32) -> String {
+pub fn build_dynamic_egress_nft_ruleset(
+    upstream: SocketAddr,
+    mark: u32,
+    allow_ips: &[IpAddr],
+) -> String {
     let up_ip = upstream.ip();
     let up_port = upstream.port();
     let (daddr_kw, ip_str) = match up_ip {
@@ -694,6 +698,16 @@ pub fn build_dynamic_egress_nft_ruleset(upstream: SocketAddr, mark: u32) -> Stri
     r.push_str(&format!(
         "    meta mark 0x{mark:x} {daddr_kw} {ip_str} tcp dport {up_port} accept\n"
     ));
+    // IP-literal base URLs never issue a DNS query, so they cannot populate the
+    // dynamic sets. Admit those immutable launch-time destinations directly;
+    // this also preserves them when hostname rules or a runtime broker activate
+    // the dynamic resolver in the same session.
+    for ip in allow_ips {
+        match ip {
+            IpAddr::V4(ip) => r.push_str(&format!("    ip daddr {ip} accept\n")),
+            IpAddr::V6(ip) => r.push_str(&format!("    ip6 daddr {ip} accept\n")),
+        }
+    }
     // The dynamic, timeout-flagged sets the resolver populates on allowed
     // resolutions (CDN rotation is tracked because every re-resolution refreshes
     // these with the current IPs and a fresh timeout).
@@ -930,11 +944,15 @@ mod tests {
     #[test]
     fn ruleset_admits_marked_upstream_and_sets() {
         let up: SocketAddr = "10.0.2.3:53".parse().unwrap();
-        let r = build_dynamic_egress_nft_ruleset(up, RESOLVER_FW_MARK);
+        let allowed_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 44));
+        let allowed_v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 44));
+        let r = build_dynamic_egress_nft_ruleset(up, RESOLVER_FW_MARK, &[allowed_v4, allowed_v6]);
         assert!(r.contains("policy drop"));
         assert!(r.contains("oifname \"lo\" accept"));
         assert!(r.contains("meta mark 0x1 ip daddr 10.0.2.3 udp dport 53 accept"));
         assert!(r.contains("meta mark 0x1 ip daddr 10.0.2.3 tcp dport 53 accept"));
+        assert!(r.contains("ip daddr 192.0.2.44 accept"));
+        assert!(r.contains("ip6 daddr 2001:db8::2c accept"));
         assert!(r.contains("ip daddr @allowed_egress accept"));
         assert!(r.contains("ip6 daddr @allowed_egress6 accept"));
         assert!(r.contains("flags timeout"));

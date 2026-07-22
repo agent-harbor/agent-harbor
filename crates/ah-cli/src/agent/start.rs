@@ -827,6 +827,57 @@ fn assemble_base_egress_allowlist(
     hosts
 }
 
+/// Resolve the uplink and deny-by-default allowlists for a Linux agent sandbox.
+///
+/// A network-isolated coding agent still needs to reach its own model endpoint.
+/// Giving the namespace an unrestricted slirp uplink would also let agent tools
+/// reach arbitrary hosts, so restricted launches enable the uplink only together
+/// with an nftables allowlist. Hostnames use the DNS-informed dynamic allowlist;
+/// IP-literal endpoints (notably hermetic test proxies) use the static IP list
+/// because an IP-literal connection performs no DNS lookup that could populate
+/// the dynamic sets.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+struct SandboxEgressPlan {
+    allow_internet: bool,
+    allowlist_hosts: Vec<String>,
+    allowlist_ips: Vec<std::net::IpAddr>,
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_egress_plan(
+    unrestricted_network: bool,
+    resolver_control_active: bool,
+    extras_hosts: &[String],
+    llm_hosts: &[String],
+) -> SandboxEgressPlan {
+    let firewall_active =
+        !unrestricted_network || resolver_control_active || !extras_hosts.is_empty();
+    let combined = assemble_base_egress_allowlist(extras_hosts, llm_hosts, firewall_active);
+
+    let mut allowlist_hosts = Vec::new();
+    let mut allowlist_ips = Vec::new();
+    for host in combined {
+        match host.parse::<std::net::IpAddr>() {
+            Ok(ip) if !allowlist_ips.contains(&ip) => allowlist_ips.push(ip),
+            Ok(_) => {}
+            Err(_) => allowlist_hosts.push(host),
+        }
+    }
+
+    // A resolver control channel itself activates the dynamic firewall even
+    // before the first domain grant. Otherwise a restricted launch only gets a
+    // slirp uplink when at least one concrete destination can be enforced.
+    let enforceable_firewall =
+        resolver_control_active || !allowlist_hosts.is_empty() || !allowlist_ips.is_empty();
+
+    SandboxEgressPlan {
+        allow_internet: unrestricted_network || enforceable_firewall,
+        allowlist_hosts,
+        allowlist_ips,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ProxyCredentialSessionMaterials {
     primary_account_name: String,
@@ -3737,44 +3788,42 @@ impl AgentStartArgs {
                         }
                     });
 
-                // EG3: the base egress allowlist must ALWAYS include the agent's
-                // own LLM endpoint whenever the deny-by-default egress firewall is
-                // active — otherwise the sandboxed agent cannot reach its model and
-                // the confinement feature breaks the very agent it protects. The
-                // firewall is active when a resolver control channel is wired
-                // (`--allow-dynamic-domains`) or a third-party Extra already
-                // declared reachable MCP hosts; that mirrors the `dynamic` gate in
-                // `sandbox_core::process`. We seed the resolver's base allowlist
-                // with the LLM host(s) so the in-netns filtering resolver resolves
-                // them and admits their IPs exactly like a granted host — nothing
-                // else is widened, so every OTHER host still requires an Extra
-                // declaration or a runtime domain grant.
-                let egress_firewall_active =
-                    resolver_control_fd.is_some() || !extras_egress_allowlist_hosts.is_empty();
+                // EG3: a network-isolated agent still requires its model endpoint.
+                // Give the namespace a slirp uplink guarded by the existing
+                // deny-by-default firewall, admitting the LLM endpoint while all
+                // other agent/tool traffic stays blocked. A third-party Extra or
+                // runtime domain broker activates the same firewall for an
+                // otherwise open-network launch.
                 let llm_egress_hosts = llm_endpoint_egress_hosts(
                     config.api_server.as_deref(),
                     &env_vars,
                     agent_software,
                 );
-                if egress_firewall_active && llm_egress_hosts.is_empty() {
+                let egress_firewall_requested = !allow_network
+                    || resolver_control_fd.is_some()
+                    || !extras_egress_allowlist_hosts.is_empty();
+                if egress_firewall_requested && llm_egress_hosts.is_empty() {
                     // Fail closed loudly: we could not determine where the agent's
-                    // LLM lives, so we cannot open egress to it. The agent will be
-                    // unable to reach its model; surface it honestly rather than
-                    // opening the network.
+                    // LLM lives, so the planner leaves a restricted namespace
+                    // without an uplink unless another enforceable destination or
+                    // the runtime broker is present.
                     tracing::warn!(
                         "egress firewall active but the agent's LLM endpoint host could not be \
                          determined; the sandboxed agent may be unable to reach its model"
                     );
                 }
-                let egress_allowlist_hosts = assemble_base_egress_allowlist(
+                let egress_plan = sandbox_egress_plan(
+                    allow_network,
+                    resolver_control_fd.is_some(),
                     &extras_egress_allowlist_hosts,
                     &llm_egress_hosts,
-                    egress_firewall_active,
                 );
-                if egress_firewall_active {
+                if egress_firewall_requested {
                     tracing::info!(
                         llm_hosts = ?llm_egress_hosts,
                         extra_hosts = ?extras_egress_allowlist_hosts,
+                        allowlist_hosts = ?egress_plan.allowlist_hosts,
+                        allowlist_ips = ?egress_plan.allowlist_ips,
                         "EG3: base egress allowlist seeded with the agent's LLM endpoint"
                     );
                 }
@@ -3785,15 +3834,17 @@ impl AgentStartArgs {
                     env: env_vars,
                     tmpfs_size: None,    // Use default tmpfs size for /tmp isolation
                     net_isolation: true, // Network isolation enabled by default
-                    allow_internet: allow_network, // Internet access via slirp4netns if requested
+                    // Restricted sessions also use slirp, but only when an
+                    // enforceable deny-by-default LLM/broker policy is present.
+                    allow_internet: egress_plan.allow_internet,
                     agentfs_overlay: None, // AgentFS bind-mount not configured for agent start
                     agentfs_interpose_runtime_dir: None,
                     allow_containers: false, // Container workloads not configured for agent start
                     init_files: vec![],
-                    // EX8 static-IP fallback: unused on the EX8b path (the
-                    // dynamic host allowlist below supersedes it). Kept empty so
-                    // the sandbox takes the DNS-informed dynamic path.
-                    egress_allowlist_ips: Vec::new(),
+                    // IP-literal endpoints cannot populate the DNS-informed
+                    // dynamic sets, so the egress planner routes them through
+                    // the static launch-time allowlist.
+                    egress_allowlist_ips: egress_plan.allowlist_ips,
                     // EX8b/EG3: deny-by-default DNS-informed dynamic per-host
                     // egress allowlist. Assembled above from any third-party-Extra
                     // declared MCP hosts PLUS — whenever the egress firewall is
@@ -3803,7 +3854,7 @@ impl AgentStartArgs {
                     // dynamic-set nftables `output` chain + an in-netns filtering
                     // DNS resolver that admits only these hosts' resolved IPs
                     // (tracking CDN rotation on every re-resolution).
-                    egress_allowlist_hosts,
+                    egress_allowlist_hosts: egress_plan.allowlist_hosts,
                     dns_upstream: None,
                     dns_min_ttl_secs: None,
                     resolver_control_fd,
@@ -10344,6 +10395,38 @@ mod tests {
         let assembled =
             assemble_base_egress_allowlist(&[], &["api.anthropic.com".to_string()], true);
         assert_eq!(assembled, vec!["api.anthropic.com".to_string()]);
+    }
+
+    /// A network-isolated launch gets an uplink only behind a concrete LLM
+    /// allowlist. DNS names use the dynamic resolver, while a hermetic proxy's
+    /// IP literal uses the static nftables list and cannot accidentally widen
+    /// general egress.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn eg3_network_isolated_launch_allows_only_its_llm_endpoint() {
+        let _log = create_test_log("eg3-network-isolated-llm-uplink");
+
+        let hostname_plan =
+            sandbox_egress_plan(false, false, &[], &["proxy.internal.example".to_string()]);
+        assert!(hostname_plan.allow_internet);
+        assert_eq!(
+            hostname_plan.allowlist_hosts,
+            vec!["proxy.internal.example".to_string()]
+        );
+        assert!(hostname_plan.allowlist_ips.is_empty());
+
+        let ip_plan = sandbox_egress_plan(false, false, &[], &["192.0.2.44".to_string()]);
+        assert!(ip_plan.allow_internet);
+        assert!(ip_plan.allowlist_hosts.is_empty());
+        assert_eq!(
+            ip_plan.allowlist_ips,
+            vec!["192.0.2.44".parse::<std::net::IpAddr>().unwrap()]
+        );
+
+        let no_destination_plan = sandbox_egress_plan(false, false, &[], &[]);
+        assert!(!no_destination_plan.allow_internet);
+        assert!(no_destination_plan.allowlist_hosts.is_empty());
+        assert!(no_destination_plan.allowlist_ips.is_empty());
     }
 
     #[test]

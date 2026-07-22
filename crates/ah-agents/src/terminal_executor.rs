@@ -156,6 +156,24 @@ fn resolve_terminal_cwd(
     }
 }
 
+/// Interpret ACP's `terminal/create` command representation.
+///
+/// ACP agents may either provide a program plus an explicit argument vector or
+/// put a complete shell command line in `command` and leave `args` empty. The
+/// latter form must run through a shell: passing it directly to `execve` makes
+/// the whole line (including spaces and operators) look like an executable
+/// pathname and deterministically fails with `ENOENT`.
+fn terminal_command_argv(command: &str, args: &[String]) -> (String, Vec<String>) {
+    if args.is_empty() {
+        (
+            "sh".to_string(),
+            vec!["-c".to_string(), command.to_string()],
+        )
+    } else {
+        (command.to_string(), args.to_vec())
+    }
+}
+
 /// Configuration for the terminal command executor.
 #[derive(Debug, Clone)]
 pub struct TerminalExecConfig {
@@ -574,33 +592,16 @@ impl TerminalCommandExecutor {
         // Build the effective command and args. For LOCAL execution we may wrap
         // the command with `ah agent sandbox` (Linux). For REMOTE execution the
         // daemon's command-exec service owns process/filesystem isolation on the
-        // remote host, so we forward the ORIGINAL command unchanged (matching
-        // `record.rs`, which forwards `args.command` verbatim to the remote).
+        // remote host. Normalize ACP's command-line form before choosing either
+        // route so local and remote terminals implement the same semantics.
+        let (command, args) = terminal_command_argv(command, args);
         let (effective_command, effective_args) = if remote_cmd_socket.is_some() {
-            // ACP `terminal/create` models a terminal command *line*: agents such
-            // as goose put an entire POSIX shell command (pipes, redirections,
-            // `;`, `$VAR` expansion) in `command` and leave `args` empty,
-            // expecting the terminal to run it through a shell — exactly how a
-            // real interactive terminal behaves. The remote command-exec daemon,
-            // however, `exec()`s `program` with `args` directly (no shell); so
-            // forwarding such a command verbatim makes the daemon try to exec a
-            // binary literally *named* by the whole script and fail every time
-            // with "Failed to spawn command in PTY" (no retry can fix a
-            // deterministic ENOENT). Wrap an argv-less command in `sh -c` so the
-            // shell interprets it — matching the FS-write helpers and the Claude
-            // remote-bash hook, which already route through `sh -c`. When the
-            // agent supplied explicit `args` it followed the program+args
-            // convention (e.g. the mock/native cells), so forward verbatim.
-            if args.is_empty() {
-                (
-                    "sh".to_string(),
-                    vec!["-c".to_string(), command.to_string()],
-                )
-            } else {
-                (command.to_string(), args.to_vec())
-            }
+            // The command-exec daemon `exec()`s program+args directly, so the
+            // common ACP command-line normalization above is required remotely
+            // just as it is for a local PTY.
+            (command, args)
         } else {
-            self.build_sandboxed_command(command, args, cwd)
+            self.build_sandboxed_command(&command, &args, cwd)
         };
 
         let is_sandboxed = self.config.sandbox_config.is_some();
@@ -1025,6 +1026,19 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn unique_terminal_executor_test_log(test_name: &str) -> PathBuf {
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-agents");
+        std::fs::create_dir_all(&log_dir).expect("create ah-agents test log directory");
+        log_dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()))
+    }
+
+    fn terminal_executor_log_hint(log_path: &Path) -> String {
+        let size = std::fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("{} ({size} bytes)", log_path.display())
+    }
+
     // Only called from `#[cfg(unix)]` tests below (the sun_path length
     // constraint the fn asserts is unix-specific), so gate the whole helper
     // on unix and drop the never-reached non-unix branch that used to live
@@ -1307,6 +1321,68 @@ mod tests {
         );
 
         // Cleanup
+        executor.release(&execution_id).await;
+    }
+
+    /// ACP agents such as Grok put a complete shell line in `command` and send
+    /// an empty `args` array. It must be interpreted by a shell instead of being
+    /// passed to `execve` as one space-containing executable pathname.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_command_line_without_args_uses_shell_semantics() {
+        let log_path = unique_terminal_executor_test_log("terminal-command-line-shell");
+        let command = "printf 'alpha beta\\n' | tr ' ' '_'";
+        std::fs::write(&log_path, format!("command={command:?}\n"))
+            .unwrap_or_else(|error| panic!("write regression log {}: {error}", log_path.display()));
+
+        let temp_dir = test_socket_tempdir();
+        let config = TerminalExecConfig {
+            session_socket_dir: temp_dir.path().to_path_buf(),
+            sandbox_config: None,
+            session_socket_grace_period: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let mut executor = TerminalCommandExecutor::new(config);
+        let (execution_id, _) =
+            executor.create_terminal(command, &[], None, &[]).await.unwrap_or_else(|error| {
+                panic!(
+                    "start ACP command line: {error:#}; log={}",
+                    terminal_executor_log_hint(&log_path)
+                )
+            });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while executor.is_running(&execution_id).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "ACP command line did not exit: {error}; log={}",
+                terminal_executor_log_hint(&log_path)
+            )
+        });
+
+        let output = executor.get_output(&execution_id).await;
+        let exit_status = executor.get_exit_status(&execution_id).await;
+        std::fs::write(
+            &log_path,
+            format!("command={command:?}\noutput={output:?}\nexit_status={exit_status:?}\n"),
+        )
+        .unwrap_or_else(|error| panic!("write regression log {}: {error}", log_path.display()));
+        let log_hint = terminal_executor_log_hint(&log_path);
+
+        assert_eq!(
+            exit_status.and_then(|status| status.code),
+            Some(0),
+            "shell command line should exit successfully; log={log_hint}"
+        );
+        assert!(
+            output.replace('\r', "").contains("alpha_beta\n"),
+            "shell pipeline output missing; log={log_hint}"
+        );
+
         executor.release(&execution_id).await;
     }
 
