@@ -988,7 +988,10 @@ Flags and mapping:
 
 Pre-configured LLM provider settings for agent execution. Presets can define
 base URL, API key source, and optional model defaults. These are selectable
-from the TUI's Advanced Launch Options dialog.
+from the TUI's Advanced Launch Options dialog, and — on the CLI — usable as
+**`--llm-api` aliases**: `--llm-api <name>` resolves to the preset's `base-url`
+(plus its `model`/api key). Name a preset `local`, `1`, `2`, `m3`, etc. to get
+`--llm-api local`. Presets take precedence over the built-in aliases below.
 
 ```toml
 [[llm-provider]]
@@ -1032,6 +1035,12 @@ api-style = "openai"
 **Security:** Use `api-key-file` to store API keys in dedicated files with restricted
 permissions (e.g., `chmod 600`). This is simpler than environment variables and keeps
 secrets out of shell history and configuration files.
+
+**Built-in `--llm-api` aliases:** in addition to your presets, these names
+resolve without any config — `ollama` (`http://localhost:11434/v1`), `llamacpp`
+(`http://localhost:8080/v1`), and the cloud providers `openai`, `anthropic`,
+`openrouter`, `google`, `cursor`, `github`. A `[[llm-provider]]` preset of the
+same name overrides the built-in. See [CLI](CLI.md) for `--llm-api` resolution.
 
 ### Outbound Secret Shielding
 

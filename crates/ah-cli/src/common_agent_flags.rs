@@ -128,6 +128,27 @@ fn parse_on_off(s: &str) -> Result<bool, String> {
     }
 }
 
+/// Built-in `--llm-api` aliases → base URL. Local backends first, then the
+/// well-known cloud providers (mirrors the proxy's provider base URLs). User
+/// `[[llm-provider]]` presets take precedence over these.
+fn builtin_llm_api_alias(name: &str) -> Option<&'static str> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "ollama" => "http://localhost:11434/v1",
+        "llamacpp" | "llama-server" | "llama-cpp" => "http://localhost:8080/v1",
+        "openai" => "https://api.openai.com/v1",
+        "anthropic" => "https://api.anthropic.com",
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "google" | "gemini" => "https://generativelanguage.googleapis.com/v1beta",
+        "cursor" => "https://api2.cursor.sh",
+        "github" | "copilot" => "https://api.github.com",
+        _ => return None,
+    })
+}
+
+/// The built-in `--llm-api` alias names, for help/error text.
+const BUILTIN_LLM_API_ALIASES: &str =
+    "ollama, llamacpp, openai, anthropic, openrouter, google, cursor, github";
+
 /// Helper: build a stdio-transport MCP server launched via `npx -y <package>`.
 fn npx_server(name: &str, package: &str) -> McpServerConfig {
     McpServerConfig {
@@ -220,8 +241,11 @@ pub struct CommonAgentFlags {
     #[arg(long = "accounts-strategy", value_name = "STRATEGY")]
     pub accounts_strategy: Option<ah_credentials::SelectionStrategy>,
 
-    /// Custom LLM API URI
-    #[arg(long, value_name = "URI")]
+    /// Custom LLM API endpoint: a URL, a `[[llm-provider]]` preset name, or a
+    /// built-in alias (ollama, llamacpp, openai, anthropic, openrouter, google,
+    /// cursor, github). A matched preset/alias also supplies its default
+    /// model/api-key unless overridden by `--model`/`--llm-api-key`.
+    #[arg(long, value_name = "ALIAS|URL")]
     pub llm_api: Option<String>,
 
     /// API key for custom LLM API
@@ -496,6 +520,51 @@ impl CommonAgentFlags {
     /// Sandbox is enabled by default unless `--no-sandbox` is set.
     ///
     /// Returns `Err` if `--acp` is requested but the agent doesn't support it.
+    /// Resolve a `--llm-api` value that is an *alias* (not a URL) into a concrete
+    /// endpoint, using the user's `[[llm-provider]]` presets (by name) first and
+    /// then the built-in aliases. A matched preset also fills `--model` and
+    /// `--llm-api-key` when those weren't given explicitly.
+    ///
+    /// Call this from the launcher command handler (where user config is loaded)
+    /// before [`Self::into_agent_start_args`]. Values containing `://` are left
+    /// untouched (already a URL); an unknown alias is a hard error.
+    pub fn resolve_llm_api_alias(
+        &mut self,
+        presets: &[ah_config_types::llm_provider::LlmProviderPreset],
+    ) -> anyhow::Result<()> {
+        let Some(value) = self.llm_api.clone() else {
+            return Ok(());
+        };
+        if value.contains("://") {
+            return Ok(()); // already a URL
+        }
+        // 1. User [[llm-provider]] preset by name (takes precedence).
+        if let Some(preset) = presets.iter().find(|p| p.name.eq_ignore_ascii_case(&value)) {
+            self.llm_api = Some(preset.base_url.clone());
+            if self.model.is_none() {
+                if let Some(model) = &preset.model {
+                    self.model = Some(model.clone());
+                }
+            }
+            if self.llm_api_key.is_none() {
+                if let Some(key) = preset.resolve_api_key().map_err(|e| {
+                    anyhow::anyhow!("resolving api key for [[llm-provider]] '{value}': {e}")
+                })? {
+                    self.llm_api_key = Some(key);
+                }
+            }
+            return Ok(());
+        }
+        // 2. Built-in alias.
+        if let Some(url) = builtin_llm_api_alias(&value) {
+            self.llm_api = Some(url.to_string());
+            return Ok(());
+        }
+        anyhow::bail!(
+            "unknown --llm-api '{value}': expected a URL, a [[llm-provider]] preset name, or a built-in alias ({BUILTIN_LLM_API_ALIASES})"
+        );
+    }
+
     pub fn into_agent_start_args(self, agent: AgentSoftware) -> anyhow::Result<AgentStartArgs> {
         // 1. Resolve --cloud first: map to cloud variant of the agent
         let agent_after_cloud = if self.cloud {
@@ -669,6 +738,61 @@ mod tests {
             allow_dynamic_domains: false,
             mcp: McpConvenienceFlags::default(),
         }
+    }
+
+    #[test]
+    fn llm_api_url_is_passed_through_unchanged() {
+        let mut f = default_flags();
+        f.llm_api = Some("http://high-mem-server.local:18081/v1".to_string());
+        f.resolve_llm_api_alias(&[]).unwrap();
+        assert_eq!(
+            f.llm_api.as_deref(),
+            Some("http://high-mem-server.local:18081/v1")
+        );
+    }
+
+    #[test]
+    fn llm_api_builtin_alias_resolves() {
+        let mut f = default_flags();
+        f.llm_api = Some("ollama".to_string());
+        f.resolve_llm_api_alias(&[]).unwrap();
+        assert_eq!(f.llm_api.as_deref(), Some("http://localhost:11434/v1"));
+    }
+
+    #[test]
+    fn llm_api_user_preset_wins_and_fills_model() {
+        use ah_config_types::llm_provider::LlmProviderPreset;
+        let presets = vec![
+            LlmProviderPreset::new("local", "http://high-mem-server.local:18081/v1")
+                .with_model("local-default"),
+        ];
+        let mut f = default_flags();
+        f.llm_api = Some("local".to_string());
+        f.resolve_llm_api_alias(&presets).unwrap();
+        assert_eq!(
+            f.llm_api.as_deref(),
+            Some("http://high-mem-server.local:18081/v1")
+        );
+        assert_eq!(f.model.as_deref(), Some("local-default"));
+    }
+
+    #[test]
+    fn llm_api_explicit_model_beats_preset_model() {
+        use ah_config_types::llm_provider::LlmProviderPreset;
+        let presets =
+            vec![LlmProviderPreset::new("local", "http://x/v1").with_model("local-default")];
+        let mut f = default_flags();
+        f.llm_api = Some("local".to_string());
+        f.model = Some("explicit-model".to_string());
+        f.resolve_llm_api_alias(&presets).unwrap();
+        assert_eq!(f.model.as_deref(), Some("explicit-model"));
+    }
+
+    #[test]
+    fn llm_api_unknown_alias_errors() {
+        let mut f = default_flags();
+        f.llm_api = Some("definitely-not-a-provider".to_string());
+        assert!(f.resolve_llm_api_alias(&[]).is_err());
     }
 
     // -----------------------------------------------------------------------

@@ -83,6 +83,10 @@ Shell completions are provided via the `ah shell-completion` command group. They
   - `--shield-secret <VALUE|@FILE>` (repeatable): Add a known secret value (or read it from `@FILE`) to shield for this invocation.
   - `--shield-from <PATH|GLOB>` (repeatable): Add secret-bearing files (e.g. `.env`, `*.pem`) whose values should be shielded.
   - `--shield-patterns <on|off>`: Toggle the detect-secrets-style backstop for undeclared secrets for this invocation.
+- `--llm-api <ALIAS|URL>` (on the agent-launching commands) accepts more than a raw URL. A value containing `://` is used as-is; otherwise it is resolved as an alias:
+  - **User `[[llm-provider]]` presets** by `name` (see [Configuration](Configuration.md#llm-provider-presets)) — this is how you name your own endpoints, e.g. `local`, `1`, `2`, `m3`. A matched preset also supplies its default `model` and API key unless `--model` / `--llm-api-key` are given explicitly.
+  - **Built-in aliases** for common backends: `ollama` (`http://localhost:11434/v1`), `llamacpp` (`http://localhost:8080/v1`), and the well-known cloud providers `openai`, `anthropic`, `openrouter`, `google`, `cursor`, `github`. User presets take precedence over built-ins with the same name.
+  - An unknown alias is a hard error listing the known ones. So `--llm-api local`, `--llm-api ollama`, or `--llm-api 1` all work once the corresponding preset (or built-in) exists. Resolution is applied by the direct agent launchers (`ah <agent>` / `ah code`) and the ACP client.
 - Shared REST client flags are accepted by REST-backed command groups, not by every subcommand: `--remote-server <NAME|URL>`, `--api-key <KEY>`, and `--bearer-token <TOKEN>`.
 - Command-local flags include `--workspace`, `--multiplexer`, `--working-copy`, and `--overlay-materialization`; they are documented on the command groups that accept them.
 
@@ -4625,7 +4629,8 @@ OPTIONS
                                  (case insensitive).
   --strict-output-spec          Fail if the agent does not natively support the
                                  requested output config (default: warn + fall back).
-  --llm-api <URI>               Custom LLM API URI for agent backend
+  --llm-api <ALIAS|URL>         LLM API endpoint: a URL, a [[llm-provider]]
+                                 preset name, or a built-in alias (see below)
   --llm-api-key <KEY>           API key for custom LLM API
   --llm-api-proxy-url <URL>     LLM API proxy URL
   --acp-agent-cmd <CMD>         When --agent acp: command to launch an ACP agent (env: AH_ACP_AGENT_CMD)
@@ -6682,7 +6687,7 @@ COMMON OPTIONS
                            Supported by: Codex, Claude, Opencode, Goose, Grok.
                            Errors for agents without ACP support.
   --account <NAME>        Credential account for authentication
-  --llm-api <URI>         Custom LLM API URI
+  --llm-api <ALIAS|URL>   LLM API endpoint: URL, [[llm-provider]] name, or built-in alias
   --llm-api-key <KEY>     API key for custom LLM API
   --non-interactive       Single-turn execution mode
   --cwd <PATH>            Working directory

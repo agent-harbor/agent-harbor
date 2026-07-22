@@ -120,7 +120,13 @@ pub struct AcpClientArgs {
 
 impl AcpClientArgs {
     pub async fn run(self) -> Result<()> {
-        let mut args = self.common.into_agent_start_args(AgentSoftware::Acp)?;
+        let mut common = self.common;
+        // Resolve a `--llm-api <alias>` against the user's [[llm-provider]] presets.
+        let presets = crate::config::load_config(None, None, None)
+            .map(|r| r.config.llm_provider().to_vec())
+            .unwrap_or_default();
+        common.resolve_llm_api_alias(&presets)?;
+        let mut args = common.into_agent_start_args(AgentSoftware::Acp)?;
         args.acp_agent_cmd = Some(self.acp_agent_cmd);
         if let Some(p) = self.prompt {
             args.prompt = Some(p);

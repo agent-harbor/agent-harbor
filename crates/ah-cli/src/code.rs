@@ -32,7 +32,15 @@ pub struct CodeArgs {
 
 impl CodeArgs {
     pub async fn run(self) -> anyhow::Result<()> {
-        let mut args = self.common.into_agent_start_args(self.agent)?;
+        let mut common = self.common;
+        // Resolve a `--llm-api <alias>` (preset name or built-in) against the
+        // user's [[llm-provider]] presets. Best-effort config load: a bad or
+        // missing config falls back to built-in aliases only.
+        let presets = crate::config::load_config(None, None, None)
+            .map(|r| r.config.llm_provider().to_vec())
+            .unwrap_or_default();
+        common.resolve_llm_api_alias(&presets)?;
+        let mut args = common.into_agent_start_args(self.agent)?;
         if let Some(p) = self.prompt {
             args.prompt = Some(p);
         }

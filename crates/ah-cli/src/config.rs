@@ -94,6 +94,11 @@ pub struct Config {
     #[serde(rename = "secret-shielding")]
     pub secret_shielding: Option<SecretShieldingConfig>,
 
+    /// Named LLM provider presets (`[[llm-provider]]`), usable as `--llm-api`
+    /// aliases (e.g. `--llm-api local`). See specs/Public/Configuration.md.
+    #[serde(default, rename = "llm-provider")]
+    pub llm_provider: Vec<ah_config_types::llm_provider::LlmProviderPreset>,
+
     /// Sudo-broker configuration (scoped, audited on-the-fly privileged access).
     /// See specs/Public/Sandboxing/Sudo-Broker.md
     pub sudo: Option<SudoConfig>,
@@ -462,6 +467,11 @@ impl Config {
         self.secret_shielding.as_ref()
     }
 
+    /// Named `[[llm-provider]]` presets, usable as `--llm-api` aliases.
+    pub fn llm_provider(&self) -> &[ah_config_types::llm_provider::LlmProviderPreset] {
+        &self.llm_provider
+    }
+
     /// Get sudo-broker configuration
     pub fn sudo(&self) -> Option<&SudoConfig> {
         self.sudo.as_ref()
@@ -653,6 +663,7 @@ mod tests {
             },
             sandbox: None,
             secret_shielding: None,
+            llm_provider: Vec::new(),
             sudo: None,
             network_access: None,
             research: Some(ResearchConfig {
