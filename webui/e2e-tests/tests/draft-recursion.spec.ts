@@ -22,7 +22,9 @@
 import { test, expect } from '@playwright/test';
 
 test.describe('Draft Recursion Prevention', () => {
-  let baseURL: string;
+  // Playwright automatically prepends the project's `baseURL` (see
+  // playwright.config.ts) when a route-only path is passed to `page.goto`.
+  const targetPath = '/';
 
   test('should not cause infinite recursion when typing rapidly', async ({ page }) => {
     // Set up console monitoring to detect recursion
@@ -37,7 +39,7 @@ test.describe('Draft Recursion Prevention', () => {
       }
     });
 
-    await page.goto(baseURL);
+    await page.goto(targetPath);
     await page.waitForSelector('[data-testid="draft-task-card"]');
 
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
@@ -71,7 +73,7 @@ test.describe('Draft Recursion Prevention', () => {
   });
 
   test('should handle multiple rapid typing sessions without recursion', async ({ page }) => {
-    await page.goto(baseURL);
+    await page.goto(targetPath);
     await page.waitForSelector('[data-testid="draft-task-card"]');
 
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();
@@ -94,7 +96,7 @@ test.describe('Draft Recursion Prevention', () => {
   });
 
   test('should prevent concurrent save operations', async ({ page }) => {
-    await page.goto(baseURL);
+    await page.goto(targetPath);
     await page.waitForSelector('[data-testid="draft-task-card"]');
 
     const textarea = page.locator('[data-testid="draft-task-textarea"]').first();

@@ -122,10 +122,9 @@ class MinimalReporter implements Reporter {
 
       // Show error details briefly
       if (result.error) {
+        const firstLine = (result.error.message ?? '').split('\n')[0] ?? '';
         const errorMsg =
-          result.status === 'timedOut'
-            ? `Timeout: ${result.error.message.split('\n')[0]}`
-            : `Error: ${result.error.message.split('\n')[0]}`;
+          result.status === 'timedOut' ? `Timeout: ${firstLine}` : `Error: ${firstLine}`;
         console.log(`   💥 ${errorMsg}`);
       }
       if (result.status === 'timedOut') {
