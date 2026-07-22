@@ -41,11 +41,21 @@
 //! [`IncusSubstrate::leak_scan`] asserts none survive.
 
 use std::collections::HashMap;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use ah_vm::backends::tart::TartOrchestrator;
 use ah_vm::{ExecOptions, VmError, VmOrchestrator};
+use wait_timeout::ChildExt;
+
+/// Readiness probes must finish comfortably inside nextest's per-test budget.
+const INCUS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Opted-in live operations may pull images or create storage and need a much
+/// larger budget, but still must never block the harness forever.
+const INCUS_COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Name prefix for every VM/container the M15 harness owns. The leak scan
 /// and teardown only ever touch names carrying this prefix, so a
@@ -132,6 +142,19 @@ pub enum HarnessError {
     /// A local `incus` invocation could not be spawned.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// An external command exceeded its explicit wall-clock budget and was
+    /// terminated together with any descendants it spawned.
+    #[error("command {command} timed out after {timeout:?}; stdout: {stdout}; stderr: {stderr}")]
+    CommandTimeout {
+        /// Sanitized command description.
+        command: String,
+        /// Applied wall-clock timeout.
+        timeout: Duration,
+        /// Partial standard output captured before termination.
+        stdout: String,
+        /// Partial standard error captured before termination.
+        stderr: String,
+    },
     /// A harness step failed with a descriptive message.
     #[error("{0}")]
     Failed(String),
@@ -139,6 +162,140 @@ pub enum HarnessError {
 
 /// Convenience result alias.
 pub type Result<T> = std::result::Result<T, HarnessError>;
+
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn configure_child_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_child_process_group(_command: &mut Command) {}
+
+#[cfg(unix)]
+fn kill_child_process_group(child: &mut Child) {
+    // `process_group(0)` makes the child's PID its process-group ID. Signalling
+    // the negative ID terminates descendants too, so none can retain our output
+    // pipe handles and keep the test process alive after the direct child exits.
+    let process_group_id = -(child.id() as i32);
+    // SAFETY: `process_group_id` identifies the group created immediately
+    // before spawning this child; SIGKILL has no user-controlled value.
+    unsafe {
+        let _ = kill(process_group_id, SIGKILL);
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn kill_child_process_group(child: &mut Child) {
+    let _ = child.kill();
+}
+
+fn read_pipe(pipe: impl Read + Send + 'static) -> Receiver<std::io::Result<Vec<u8>>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut pipe = pipe;
+        let mut bytes = Vec::new();
+        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+fn receive_pipe(
+    receiver: &Receiver<std::io::Result<Vec<u8>>>,
+    stream_name: &str,
+    timeout: Duration,
+) -> std::io::Result<Vec<u8>> {
+    receiver.recv_timeout(timeout).map_err(|error| {
+        let detail = match error {
+            RecvTimeoutError::Timeout => "reader did not finish before the drain timeout",
+            RecvTimeoutError::Disconnected => "reader disconnected before returning output",
+        };
+        std::io::Error::other(format!("{stream_name} {detail}"))
+    })?
+}
+
+/// Execute an external harness command with bounded waiting and output drain.
+///
+/// The process-group boundary matters for CLIs which launch a helper and then
+/// exit or wedge: killing only the direct child can leave a descendant holding
+/// stdout/stderr open, which makes a test that has already returned appear to
+/// hang forever to nextest.
+fn command_output_with_timeout(mut command: Command, timeout: Duration) -> Result<Output> {
+    let command_display = format!("{:?} {:?}", command.get_program(), command.get_args());
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure_child_process_group(&mut command);
+
+    let mut child = command.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("child stdout was not piped"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("child stderr was not piped"))?;
+    let stdout_reader = read_pipe(stdout);
+    let stderr_reader = read_pipe(stderr);
+
+    let wait_result = match child.wait_timeout(timeout) {
+        Ok(result) => result,
+        Err(error) => {
+            kill_child_process_group(&mut child);
+            let _ = child.wait();
+            return Err(error.into());
+        }
+    };
+    let timed_out = wait_result.is_none();
+    let status = match wait_result {
+        Some(status) => status,
+        None => {
+            kill_child_process_group(&mut child);
+            child.wait()?
+        }
+    };
+
+    let stdout = match receive_pipe(&stdout_reader, "stdout", PIPE_DRAIN_TIMEOUT) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            kill_child_process_group(&mut child);
+            let _ = receive_pipe(&stderr_reader, "stderr", PIPE_DRAIN_TIMEOUT);
+            return Err(error.into());
+        }
+    };
+    let stderr = match receive_pipe(&stderr_reader, "stderr", PIPE_DRAIN_TIMEOUT) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            kill_child_process_group(&mut child);
+            return Err(error.into());
+        }
+    };
+
+    if timed_out {
+        return Err(HarnessError::CommandTimeout {
+            command: command_display,
+            timeout,
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        });
+    }
+
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 /// The portable substrate API. Concrete impls provide [`kind`], the
 /// low-level [`incus_cli`] transport, [`ensure_ready`] and [`teardown`];
@@ -273,6 +430,8 @@ pub trait IncusSubstrate {
 /// Drives `incus` directly on a Linux host (the CI lane — no Tart).
 pub struct LinuxIncusSubstrate {
     incus_bin: String,
+    probe_timeout: Duration,
+    command_timeout: Duration,
 }
 
 impl LinuxIncusSubstrate {
@@ -281,7 +440,25 @@ impl LinuxIncusSubstrate {
     pub fn new() -> Self {
         Self {
             incus_bin: "incus".to_string(),
+            probe_timeout: INCUS_PROBE_TIMEOUT,
+            command_timeout: INCUS_COMMAND_TIMEOUT,
         }
+    }
+
+    fn incus_cli_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<CliOutput> {
+        let output = command_output_with_timeout(
+            {
+                let mut command = Command::new(&self.incus_bin);
+                command.args(args);
+                command
+            },
+            timeout,
+        )?;
+        Ok(CliOutput {
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
 }
 
@@ -297,7 +474,7 @@ impl IncusSubstrate for LinuxIncusSubstrate {
     }
 
     fn ensure_ready(&mut self) -> Result<()> {
-        let out = self.incus_cli(&["info"])?;
+        let out = self.incus_cli_with_timeout(&["info"], self.probe_timeout)?;
         if out.ok() {
             Ok(())
         } else {
@@ -311,12 +488,7 @@ impl IncusSubstrate for LinuxIncusSubstrate {
     }
 
     fn incus_cli(&self, args: &[&str]) -> Result<CliOutput> {
-        let out = Command::new(&self.incus_bin).args(args).output()?;
-        Ok(CliOutput {
-            exit_code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        self.incus_cli_with_timeout(args, self.command_timeout)
     }
 
     fn teardown(&mut self) -> Result<()> {
@@ -533,6 +705,38 @@ pub fn detect() -> std::result::Result<Box<dyn IncusSubstrate>, SubstrateAbsent>
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    fn process_is_running(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, fields)) = stat.rsplit_once(") ") else {
+            return false;
+        };
+        !matches!(fields.chars().next(), Some('Z' | 'X'))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unique_test_path(kind: &str, test_name: &str) -> std::path::PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let base = if kind == "log" {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-m15-substrate")
+        } else {
+            std::env::temp_dir().join("ah-m15-substrate-tests")
+        };
+        std::fs::create_dir_all(&base).expect("create M15 test output directory");
+        base.join(format!(
+            "{test_name}-{}-{timestamp}.{kind}",
+            std::process::id()
+        ))
+    }
+
     #[test]
     fn kind_display_is_stable() {
         assert_eq!(SubstrateKind::LinuxNative.to_string(), "linux-native-incus");
@@ -607,6 +811,96 @@ mod tests {
             leaks,
             vec![format!("{TEST_PREFIX}-c1"), format!("{TEST_PREFIX}-c2")]
         );
+    }
+
+    /// Regression: an installed but unreachable Incus client must not wedge
+    /// substrate detection or leave helper descendants retaining output pipes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hung_incus_probe_times_out_and_reaps_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture_dir = unique_test_path(
+            "fixture",
+            "hung-incus-probe-times-out-and-reaps-process-group",
+        );
+        std::fs::create_dir_all(&fixture_dir).expect("create hung Incus fixture directory");
+        let script_path = fixture_dir.join("incus");
+        let shell_pid_path = fixture_dir.join("shell.pid");
+        let child_pid_path = fixture_dir.join("child.pid");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nsleep 300 &\nprintf '%s\\n' \"$!\" > '{}'\nwait\n",
+                shell_pid_path.display(),
+                child_pid_path.display()
+            ),
+        )
+        .expect("write hung Incus fixture");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("make hung Incus fixture executable");
+
+        let mut substrate = LinuxIncusSubstrate {
+            incus_bin: script_path.to_string_lossy().into_owned(),
+            probe_timeout: Duration::from_millis(250),
+            command_timeout: Duration::from_secs(1),
+        };
+        let started = Instant::now();
+        let result = substrate.ensure_ready();
+        let elapsed = started.elapsed();
+
+        let read_pid = |path: &std::path::Path| {
+            std::fs::read_to_string(path).unwrap_or_default().trim().parse::<u32>().ok()
+        };
+        let shell_pid = read_pid(&shell_pid_path);
+        let child_pid = read_pid(&child_pid_path);
+        let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < cleanup_deadline
+            && shell_pid.into_iter().chain(child_pid).any(process_is_running)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let shell_running = shell_pid.is_some_and(process_is_running);
+        let child_running = child_pid.is_some_and(process_is_running);
+
+        let log_path =
+            unique_test_path("log", "hung-incus-probe-times-out-and-reaps-process-group");
+        std::fs::write(
+            &log_path,
+            format!(
+                "fixture={}\nresult={result:#?}\nelapsed={elapsed:?}\nshell_pid={shell_pid:?}\nchild_pid={child_pid:?}\nshell_running={shell_running}\nchild_running={child_running}\n",
+                fixture_dir.display()
+            ),
+        )
+        .expect("write hung Incus regression log");
+        let failure_hint = format!("full log: {}", log_path.display());
+
+        assert!(
+            matches!(result, Err(HarnessError::CommandTimeout { .. })),
+            "hung readiness probe must return a typed timeout; {failure_hint}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "hung readiness probe exceeded its bounded cleanup budget; {failure_hint}"
+        );
+        assert!(
+            shell_pid.is_some(),
+            "fixture shell did not start; {failure_hint}"
+        );
+        assert!(
+            child_pid.is_some(),
+            "fixture descendant did not start; {failure_hint}"
+        );
+        assert!(
+            !shell_running,
+            "fixture shell survived timeout; {failure_hint}"
+        );
+        assert!(
+            !child_running,
+            "fixture descendant survived timeout; {failure_hint}"
+        );
+
+        std::fs::remove_dir_all(&fixture_dir).expect("remove hung Incus fixture directory");
     }
 
     #[test]

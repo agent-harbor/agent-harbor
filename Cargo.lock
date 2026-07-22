@@ -2208,6 +2208,7 @@ dependencies = [
  "ah-vm",
  "serial_test",
  "thiserror 1.0.69",
+ "wait-timeout",
  "which 7.0.3",
 ]
 

@@ -20,6 +20,7 @@ path = "src/bin/ah-m15-substrate.rs"
 [dependencies]
 ah-vm = { workspace = true }
 thiserror = { workspace = true }
+wait-timeout = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]
