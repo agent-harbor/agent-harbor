@@ -1,0 +1,321 @@
+#+TITLE: Configuration System Reform Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Land CFG1 (unified layer model — new DB scopes, generalized non-overridable pins, source-agnostic injected layers) as the foundation the remaining milestones build on.
+  :last_updated: 2026-07-22
+  :current_milestone: CFG1
+  :executive_summary: Fold org/people/grants into layered config; add a database config source (tenant/team, workspace, repo) with named fragments, universal pins, and ah-db://ah-lib:// file-reference schemes backed by a virtual-files store; remove standalone org.toml.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make orgs/people/grants definable through the standard configuration system; add a database configuration source that mirrors the layered model at tenant/team, workspace, and repository scopes with named per-subsystem fragments; generalize non-overridable "pins" so any layer can constrain the layers above it; and expose a commercial-WebUI projection for editing the tenant-level org/people/grants fragment. Remove the standalone .ah/org/org.toml document.
+  :related_specs: [[file:Configuration.md][Configuration.md]], [[file:Organizational-Context.md][Organizational-Context.md]], [[file:Platform-Commercial.milestones.org][Platform-Commercial.milestones.org]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  This initiative reforms the configuration system in two connected ways.
+
+  First, it **unifies org-context with configuration**. Today org structure
+  (roles/people/grants/escalation/spend) lives in a standalone
+  `.ah/org/org.toml` (schema `ah.org-context.v1`), parsed by the `ah-org-context`
+  crate outside the config engine. The reform expresses these as `[org]`
+  configuration sections resolved through the normal layered precedence, and
+  removes the standalone file.
+
+  Second, it **adds a database configuration source**. The engine currently
+  merges only file/env/CLI layers (on a `serde_json::Value` model, with
+  per-key provenance and a System-scope `enforced`/mask mechanism). The reform
+  adds three database layers — tenant/team, workspace, and repository — stored as
+  **named fragments** (each subsystem owns its fragment, avoiding
+  read-whole/write-whole), and generalizes the mask mechanism into **universal
+  non-overridable pins**: any layer can pin a key against the higher-precedence
+  layers above it, so a tenant/team admin pins policy developers cannot override,
+  a developer pins values their agents cannot override, and a system pin still
+  binds the tenant. The engine stays source-agnostic; callers inject the database
+  layers as pre-built JSON.
+
+  The first editing **projection** over a database fragment is a commercial-WebUI
+  editor for the tenant/team `org` fragment (roles/people/grants), gated so it is
+  unavailable in the OSS WebUI.
+
+* Milestones
+
+** CFG1: Unified layer model — scopes, precedence, generalized pins
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Extend the config-core `Scope` enum with the database scopes
+      (tenant/team, workspace, repo-database) at the precedence positions
+      defined in Configuration.md, keeping `Ord`-as-precedence.
+    - [ ] Keep the engine **source-agnostic**: `load_all` accepts injected,
+      pre-built JSON layers tagged with any `Scope` (including the DB scopes),
+      exactly as the CLI/env layers are injected today.
+    - [ ] Generalize the System-only `enforced` mask into **universal pins**: any
+      layer may declare `enforced` dotted keys; masking is applied
+      foundation-upward so a pinned key cannot be reintroduced by a
+      higher-precedence layer.
+    - [ ] Implement pin-conflict resolution: when two layers pin the same key,
+      the lower-precedence (more foundational) pin wins.
+    - [ ] Extend provenance to record, per key, the winning layer, whether it is
+      pinned and by which layer, and (for DB layers) the owning fragment.
+    - [ ] Update Configuration.md precedence table, the generalized-pins section,
+      and cross-references (done in this change set; keep in sync).
+
+*** Verification
+    - test_name: test_precedence_db_scopes_order
+      description: Ordinary merge honors the full precedence lattice including the tenant/team, workspace, and repo-database scopes at their specified positions.
+      status: pending
+
+    - test_name: test_pin_masks_higher_precedence_layers
+      description: A key pinned by a lower layer survives against a conflicting value set by any higher-precedence layer.
+      status: pending
+
+    - test_name: test_pin_conflict_lower_scope_wins
+      description: When two layers pin the same key, the more-foundational (lower-precedence) pin wins; e.g. a System pin binds the tenant/team layer.
+      status: pending
+
+    - test_name: test_provenance_records_pin_and_fragment_origin
+      description: Provenance reports the winning layer, the pinning layer, and the owning fragment for a database-sourced value.
+      status: pending
+
+** CFG2: Org/people/grants as configuration sections
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CFG1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add `[org]`, `[[org.roles]]`, `[[org.people]]`, `[org.escalation]`,
+      `[org.spend]` to the config schema (`SchemaRoot`) and typed structs in
+      `ah-config-types`, matching the field shapes in Organizational-Context.md.
+    - [ ] Refactor `ah-org-context` to build an `OrgContext` from a parsed
+      configuration document (the merged `org` sections) instead of parsing a
+      standalone `org.toml`; preserve `resolve`, `escalation_chain`,
+      `escalation_people`, `spend_envelope`, and identity-match semantics
+      unchanged.
+    - [ ] Replace the standalone-file entry points (`parse`,
+      `load_for_workspace`) with a config-document constructor; keep `solo()` as
+      the unrestricted default when no `org` sections are present.
+    - [ ] Fold per-person prose into each `[[org.people]]` entry as an inline
+      multi-line `about` string, with an alternative `about-file` reference
+      (plain path or file-reference URI, resolved via CFG7; inline `about` wins
+      if both are set) — removing the standalone `.ah/org/people/<id>.md` files
+      and keeping the roster-wide "## Team" preamble output shape.
+
+*** Verification
+    - test_name: test_org_sections_parse_into_org_context
+      description: The `[org]` configuration sections deserialize into an OrgContext equivalent to the former org.toml document.
+      status: pending
+
+    - test_name: test_org_context_resolve_unchanged_from_config
+      description: Grant/authority resolution, escalation chains, and spend envelopes are identical whether built from the old file or the new config sections.
+      status: pending
+
+    - test_name: test_absent_org_sections_is_solo_default
+      description: A configuration with no `org` sections resolves to the unrestricted solo default.
+      status: pending
+
+** CFG3: Database configuration source — table, store, fragments, injection
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CFG1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Add a dual-authored `config_fragments` table (SQLite migrations and the
+      Postgres twin) keyed by `(tenant_id, scope, scope_key, fragment_name)` with
+      a JSON `document`, an `enforced` pins array, and `version`/`updated_by`/
+      `updated_at`; add a Postgres RLS policy for the hosted plane.
+    - [ ] Implement a fragments store in `ah-local-db` (CRUD a single named
+      fragment; assemble a layer's effective document as the namespace-disjoint
+      union of its fragments plus the union of their pins).
+    - [ ] Inject the database layers into configuration resolution from both the
+      client (`ah`, for local/`remote-server`) and the REST server (session
+      config resolution), at the scope positions from CFG1.
+    - [ ] Detect and record database-repo vs in-tree-repo conflicts during
+      resolution and surface them as warnings (data path for the UI and
+      `ah config --explain`).
+
+*** Verification
+    - test_name: test_config_fragments_roundtrip_sqlite_and_postgres
+      description: A named fragment writes and reads back with its document and pins on both SQLite and Postgres backends.
+      status: pending
+
+    - test_name: test_layer_document_is_disjoint_union_of_fragments
+      description: A layer's effective document is the union of its named fragments, with each fragment's pins preserved.
+      status: pending
+
+    - test_name: test_injected_db_layers_merge_at_correct_scopes
+      description: Injected tenant/team, workspace, and repo-database layers merge at their specified precedence positions end to end.
+      status: pending
+
+    - test_name: test_db_repo_vs_in_tree_conflict_is_reported
+      description: When the database repo layer and the in-tree repo scope set the same key differently, the database value wins and the conflict is reported as a warning.
+      status: pending
+
+** CFG4: Resolver + hosted integration; remove standalone org.toml
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CFG2 CFG3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Make `DefaultGranteeResolver` resolve org-context from the merged `org`
+      configuration (tenant/team database fragment authoritative and pinned in
+      hosted mode) instead of parsing `.ah/org/org.toml` from the workspace;
+      preserve the fail-closed viewer behavior for real-tenant + no-principal and
+      for broken configuration.
+    - [ ] Update people-prose injection at agent launch to read each person's
+      inline `about` from the merged `org` configuration rather than scanning
+      `.ah/org/people/*.md` (removing `load_person_prose`).
+    - [ ] Remove all standalone `.ah/org/` usages across the codebase — the
+      `org.toml` document and the `people/*.md` prose files: the REST executor
+      path, unit/integration tests, and the multi-participant E2E harness
+      (`build_org_toml`), which must write the `org` configuration (fragment or
+      in-tree sections) instead of files.
+    - [ ] Provide a migration path/tool converting an existing
+      `.ah/org/org.toml` into the `org` configuration sections.
+
+*** Verification
+    - test_name: test_resolver_reads_org_from_merged_config
+      description: The grantee resolver derives authority from the merged org configuration, with the tenant/team fragment authoritative.
+      status: pending
+
+    - test_name: test_resolver_fail_closed_preserved_without_org_config
+      description: Real-tenant + no-principal and broken/absent org configuration still fail closed to a viewer.
+      status: pending
+
+    - test_name: e2e_rest_multi_participant_moderated_approve_uses_config_org
+      description: The only-LLM-mocked multi-participant moderated-driving E2E runs green with org authority sourced from configuration instead of a workspace org.toml.
+      status: pending
+
+    - test_name: test_org_toml_migration_tool
+      description: The migration tool converts a legacy .ah/org/org.toml into equivalent `org` configuration sections.
+      status: pending
+
+** CFG5: Commercial-WebUI org/people/grants projection
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CFG3 CFG4
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Add typed platform-API endpoints (in the `platform/` submodule) to read
+      and write the tenant/team `org` fragment (roles/people/grants), validating
+      against the org schema, enforcing optimistic concurrency (`version`),
+      recording `updated_by`, and pinning the `org.*` keys at the tenant/team
+      layer.
+    - [ ] Add a platform capability flag (e.g. `orgAccess`) surfaced by the
+      capabilities endpoint; wire the platform-contract import seam and an OSS
+      upgrade stub.
+    - [ ] Build the SolidJS org/people/grants editor under `platform/src/settings/`
+      gated behind `<PlatformOnly feature="orgAccess">`; the OSS WebUI shows the
+      stub.
+    - [ ] Audit-log fragment edits.
+
+*** Verification
+    - test_name: test_org_fragment_endpoints_read_write_and_pin
+      description: The platform endpoints read/write only the tenant/team `org` fragment, validate the schema, bump version, and pin org.* keys.
+      status: pending
+
+    - test_name: test_org_access_capability_gates_route
+      description: With platform mode off, the org-access capability is false and the org editor route/endpoints are unavailable (OSS stub shown).
+      status: pending
+
+    - test_name: e2e_webui_org_editor_edits_tenant_grants
+      description: Editing roles/people/grants in the commercial WebUI updates the tenant/team `org` fragment and changes resolved authority.
+      status: pending
+
+** CFG6: Explainability and conformance across database scopes
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CFG1 CFG3 CFG4
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Extend `ah config <key> --explain` to show database layers, the owning
+      fragment, pin state, and any database-repo vs in-tree-repo conflict warning.
+    - [ ] Extend `ah config --explain-security` to cover the new scopes so a
+      would-be override dropped by a pin is visible and auditable.
+    - [ ] Add end-to-end conformance tests spanning file + database layers: pin
+      precedence, conflict warnings, and org authority resolved from the
+      tenant/team fragment.
+
+*** Verification
+    - test_name: test_explain_reports_db_layer_fragment_and_pin
+      description: `ah config <key> --explain` reports the winning database layer, owning fragment, and pin state for a database-sourced key.
+      status: pending
+
+    - test_name: test_explain_security_covers_db_scopes
+      description: `ah config --explain-security` reports requested vs effective values across the database scopes, including pins that dropped an override.
+      status: pending
+
+    - test_name: e2e_config_conformance_file_and_db_layers
+      description: A conformance scenario mixing file and database layers resolves pins, conflicts, and org authority as specified.
+      status: pending
+
+** CFG7: File-reference resolution and virtual files
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CFG3 CFG4
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Add a shared file-reference resolver recognizing the `ah-db://$org/<name>`
+      and `ah-db://$team/<name>` and `ah-lib://<path>` schemes (`$org`/`$team`
+      resolve to the caller's current org/team; the scheme is extensible to
+      `$workspace`/`$repo`), leaving plain paths resolved per-host as today.
+    - [ ] Add a dual-authored `config_files` virtual-files table (SQLite +
+      Postgres twin, tenant RLS on the hosted plane) keyed by
+      `(tenant_id, scope, scope_key, name)` with `content`, `content_type`,
+      `version`, `updated_by`/`updated_at`; add a store to CRUD a named virtual
+      file and read its content for a resolved scope.
+    - [ ] Route the consumers that should support virtual files through the
+      resolver: `[[org.people]].about-file`, `[org].constraints-spec`,
+      review-agent prompt files, and `ah-lib` overlay assets — preserving each
+      consumer's fail-open/closed behavior and path-traversal guards.
+    - [ ] Keep credentials/secrets OUT of virtual files: `[[llm-provider]].api-key-file`,
+      executor/proxy cert+key paths, `token-encryption-key-path`, and
+      `[secret-shielding.secrets].from-files` bodies stay on the existing
+      encrypted team credential-sync (vault) path; document the boundary.
+    - [ ] Leave host paths/directories (output, log, cache, recordings, VM image,
+      scan dirs) resolved per-host, unchanged.
+    - [ ] Expose creating/editing org- and team-scoped virtual files through a
+      projection, reusing the platform capability gating from CFG5.
+
+*** Verification
+    - test_name: test_ah_db_scheme_resolves_org_and_team_virtual_files
+      description: `ah-db://$org/<name>` and `ah-db://$team/<name>` resolve to the virtual-file content for the caller's current org and team.
+      status: pending
+
+    - test_name: test_ah_lib_scheme_resolves_overlay_then_embedded
+      description: `ah-lib://<path>` resolves through the overlay chain (overlay dir → base dir → embedded).
+      status: pending
+
+    - test_name: test_plain_path_and_host_dirs_resolve_per_host_unchanged
+      description: Plain file/dir references (including output/log/cache dirs) resolve per-host exactly as before, without consulting the virtual-files store.
+      status: pending
+
+    - test_name: test_credentials_excluded_from_virtual_files
+      description: Secret-bearing keys (api-key-file, cert/key/token paths, from-files bodies) are not served from the virtual-files store and remain on the vault path.
+      status: pending
+
+    - test_name: test_virtual_file_name_traversal_guard_and_fail_open
+      description: Virtual-file names are validated against path traversal, and an absent virtual file preserves the consumer's fail-open behavior.
+      status: pending
+
+* References
+  - [[file:Configuration.md][Configuration.md]] — normative configuration model (precedence, generalized pins, database source, file-reference schemes, org sections)
+  - [[file:Organizational-Context.md][Organizational-Context.md]] — authority model consuming the org configuration
+  - [[file:Milestones-Files.md][Milestones-Files.md]] — milestone file format

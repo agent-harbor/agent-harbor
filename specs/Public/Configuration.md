@@ -34,19 +34,55 @@ The `AH_HOME` environment variable can override the default user configuration a
 
 Enterprise deployments may enforce specific keys at the System scope. Enforced values are read‑only to lower scopes. The CLI surfaces enforcement in `ah config <key> --explain` output and prevents writes with a clear error. See the initial rationale in [Configuration](../Initial-Developer-Input/Configuration.md).
 
+System-scope enforcement is the original, most-trusted case of a general
+mechanism: **any** layer may mark keys it sets as non-overridable by the layers
+above it. The tenant/team database layer, for example, uses the same mechanism
+to pin org-wide policy that developers cannot relax. See
+[Non-overridable pins (generalized)](#non-overridable-pins-generalized) for the
+full rule and the pin-conflict resolution.
+
 Use a single key `ui` (not `ui.default`) to control the default UI.
 
 ### Configuration Layers and Precedence
 
-Configuration values are resolved from multiple sources with the following precedence order (highest to lowest):
+Configuration values are resolved from multiple sources. Every source is a
+**layer**; layers are ordered from broadest applicability (lowest priority) to
+most immediate (highest priority), and a value set by a higher layer wins the
+ordinary merge. Two families of layers exist: **file/env/CLI layers** (loaded on
+the client) and **database layers** (server-authored, keyed by tenant/team,
+workspace, and repository — see [Database Configuration Source](#database-configuration-source)).
 
-1. **CLI flags** - Command-line arguments override all other sources
-2. **CLI --config** - Additional configuration file specified via `--config` flag
-3. **Environment variables** - `AH_*` prefixed variables
-4. **Repo-user scope** - `<repo>/.agents/config.user.toml`
-5. **Repo scope** - `<repo>/.agents/config.toml`
-6. **User scope** - `~/.config/agent-harbor/config.toml` (or `$AH_HOME/config.toml`)
-7. **System scope** - `/etc/agent-harbor/config.toml` (or equivalent platform location)
+Precedence order for **ordinary preferences** (highest to lowest):
+
+1. **CLI flags** — command-line arguments override all other sources
+2. **CLI --config** — additional configuration file specified via `--config`
+3. **Environment variables** — `AH_*` prefixed variables
+4. **Repo-user scope** — `<repo>/.agents/config.user.toml`
+5. **DB repo scope** — database repository-level layer (see below). Higher
+   priority than the in-tree repo scope; a value that conflicts with the in-tree
+   repo scope is honored but **surfaced as a conflict warning** in the UI.
+6. **Repo scope** — `<repo>/.agents/config.toml`
+7. **DB workspace scope** — database workspace-level layer
+8. **User scope** — `~/.config/agent-harbor/config.toml` (or `$AH_HOME/config.toml`)
+9. **DB tenant/team scope** — database tenant/team-level layer. Higher priority
+   than the system scope (an org-wide default beats a machine default), but still
+   subject to any **non-overridable pins** set by the system scope (see
+   [Non-overridable pins](#non-overridable-pins-generalized)).
+10. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
+
+The database layers are absent in a purely local/OSS run with no server; there,
+the order collapses to the original file/env/CLI chain. When a `remote-server`
+(or hosted deployment) is in effect, the client fetches the applicable database
+layers and merges them at the positions above. See
+[Database Configuration Source](#database-configuration-source) for how the
+layers are keyed, stored, and injected.
+
+**Two orthogonal axes.** Ordinary precedence (above) decides who wins a normal
+merge. A separate, orthogonal mechanism — **non-overridable pins** — lets any
+layer make a value binding on the layers that would otherwise override it. Pins
+are what enforce policy (an org admin pins a value developers cannot change; a
+developer pins a value their agents cannot change), independent of who wins the
+ordinary merge. See [Non-overridable pins](#non-overridable-pins-generalized).
 
 ### Security-critical keys and the monotonic policy floor
 
@@ -111,6 +147,291 @@ repo `.agents/config.toml` that requests `mode = "disabled"`, `allow-network = t
 (for a normal session) to no-weaker-than the user/system value, and (for a third-party
 grant) to the enforced floor or a refused launch — never to the relaxed repo values; and
 `--explain-security` MUST show both the requested and the effective constrained values.
+
+### Non-overridable pins (generalized)
+
+Any configuration layer may mark any key it sets as **non-overridable** (a
+**pin**). A pinned key becomes the effective value and **cannot be changed by
+any higher-precedence layer**. This is the single, uniform mechanism by which
+each level of the stack constrains the levels above it, expressing the natural
+authority chain without special-casing any scope:
+
+- A **tenant/team admin** pins org-wide policy their developers cannot override.
+- A **developer** pins repo/user values their sessions and **agents** cannot
+  override by accident.
+- A **system/operator** pins machine-level invariants that even the higher-
+  priority tenant/team layer cannot relax.
+
+Rules:
+
+- **Direction.** A pin set by layer `L` masks that key out of every layer with
+  **higher ordinary precedence** than `L`, so `L`'s value survives the merge. A
+  pin has no effect on layers below `L` (they were already overridden).
+- **Conflicting pins.** If two layers both pin the same key, the pin from the
+  **lower-precedence (more foundational)** layer wins — this is why a system pin
+  binds the tenant/team layer, and a tenant/team pin binds a developer's repo
+  layer. Concretely: masking is applied foundation-upward, and once a key is
+  masked by a lower layer it can never be reintroduced by a higher one.
+- **Expression.** A layer declares its pins in an `enforced` array of dotted key
+  paths (the existing System-scope `enforced` mechanism, now available to every
+  layer, including each database layer and fragment). Database layers carry their
+  pins alongside the fragment document (see
+  [Database Configuration Source](#database-configuration-source)).
+- **Provenance and explainability.** Each key's winning layer, its full change
+  history, and whether it is pinned (and by which layer) are tracked as
+  provenance and surfaced by `ah config <key> --explain`. A would-be override
+  that was dropped because a lower layer pinned the key is visible, auditable,
+  and testable.
+- **Relationship to security-critical keys.** Pins are a general capability;
+  the [security-critical monotonic floor](#security-critical-keys-and-the-monotonic-policy-floor)
+  is a stricter, value-clamping discipline that additionally constrains
+  *untrusted* scopes to only ever **narrow** a small set of security keys. The
+  two compose: a security-critical key is both floor-clamped and, when a trusted
+  layer pins it, non-overridable.
+
+The earlier [Admin-enforced values](#admin-enforced-values) section is the
+System-scope special case of this general rule; enforcement is no longer unique
+to the System scope.
+
+### Database Configuration Source
+
+Beyond files, environment, and CLI flags, Agent Harbor resolves configuration
+from a **database source** that mirrors the layered model server-side. This lets
+a tenant/team administrator, and the product's server-side subsystems, set
+configuration that is not shipped in any repository and not present on any
+developer's machine — and edit it through purpose-built **projections** (the
+first being the commercial WebUI org/people/grants editor, see
+[Organization, People, and Grants as Configuration](#organization-people-and-grants-as-configuration)).
+
+#### Database layers
+
+The database contributes three layers, positioned in the precedence order in
+[Configuration Layers and Precedence](#configuration-layers-and-precedence):
+
+- **Tenant/team layer** — org-wide values. Higher priority than the System file
+  scope, lower than User. Tenant-scoped values and team-scoped values live in the
+  same layer: a team fragment is selected by the caller's team membership and
+  merged over the tenant fragment within this layer. (Team is not a separate
+  precedence tier; it is a refinement inside the tenant/team layer.)
+- **Workspace layer** — values for one workspace. Below the repository tier.
+- **Repo layer** — values for one repository, held in the database rather than
+  in-tree. **Higher priority than the in-tree repo scope**, so an admin can
+  override a repository's committed defaults without a commit; when a database
+  repo value conflicts with the in-tree repo value, the database value wins but
+  the conflict is **surfaced as a warning** in the UI and in `ah config
+  <key> --explain` (see [Conflict warnings](#conflict-warnings-database-repo-vs-in-tree-repo)).
+
+As with any layer, a database layer may **pin** keys it sets
+([Non-overridable pins](#non-overridable-pins-generalized)); the tenant/team
+layer's pins are how an org enforces policy on the layers above it.
+
+#### Named fragments
+
+A database layer does not store one monolithic document. It stores **named
+fragments**, and each subsystem owns its fragment. The org-chart editor owns the
+`org` fragment at the tenant/team layer; a future billing-policy editor would own
+a `billing` fragment; and so on. This keeps edits scalable — a projection reads
+and writes only its own fragment instead of round-tripping the whole
+configuration — and keeps ownership clear.
+
+Within a layer, the fragments are **namespace-disjoint by convention** (each owns
+a distinct top-level config subtree) and are combined into that layer's effective
+document before the layer participates in the cross-layer merge. A fragment
+carries its own `enforced` pins for the keys it owns.
+
+#### Storage
+
+Fragments are stored in a dual-authored table (SQLite for local/OSS `state.db`,
+PostgreSQL for the hosted plane), keyed by `(tenant_id, scope, scope_key,
+fragment_name)`:
+
+- `scope` ∈ `tenant` | `team` | `workspace` | `repo`.
+- `scope_key` selects the entity within the scope (the `team_id`, `workspace_id`,
+  or repository key; unused for `tenant`).
+- `document` — the fragment's configuration as JSON (`JSONB` on Postgres, `TEXT`
+  on SQLite), so it merges with the existing JSON-value merge engine with no new
+  merge logic.
+- `enforced` — the fragment's non-overridable pins (array of dotted keys).
+- `version`, `updated_by`, `updated_at` — optimistic-concurrency + audit metadata.
+
+On the hosted plane the table is tenant-scoped with Postgres Row-Level Security,
+consistent with the other commercial tables. Locally, tenant-zero fragments live
+in the same `state.db` used for other local state.
+
+#### Merge integration
+
+The generic configuration engine stays **source-agnostic**: it merges pre-built
+JSON layers and knows nothing about databases. The caller assembles the database
+layers and injects them as additional JSON layers at the correct scope
+positions — the client (`ah`) does this for a local/`remote-server` deployment,
+and the REST server does it when it resolves configuration for a session. Each
+database layer's document is the disjoint union of its fragments; provenance
+records which **fragment** (not just which layer) introduced each key, so
+`ah config <key> --explain` can name the owning subsystem.
+
+#### Conflict warnings (database repo vs in-tree repo)
+
+Because the database repo layer sits directly above the in-tree repo scope, the
+two can disagree. When both set the same key to different values, the database
+value wins the merge (higher precedence), but the disagreement is **not silent**:
+it is recorded during resolution and surfaced as a **warning** in the UI (and in
+`ah config <key> --explain`), so an operator can see that an out-of-tree override
+is shadowing a committed value. A pin on either side is reported the same way,
+with the pin outcome shown.
+
+### File references and virtual files
+
+Many configuration values name a **file** — an API-key file, a certificate, a
+reviewer prompt, an org constraints spec, a log directory, a glob of secret
+sources. These are resolved **at use-time by the consuming subsystem**, not by
+the loader (the loader never expands or reads a value). A file-reference value is
+either a **plain path** or a recognized **`ah-<source>://` URI**:
+
+- **Plain path** — a local/workspace path, resolved per-host exactly as today. If
+  the file is committed in the repository it travels in-tree with the workspace;
+  otherwise it names a location on the executing host. This is the default, and
+  the right choice for content that naturally lives in the repo (e.g. a
+  `.agents/reviewers/*.md` prompt committed alongside the code).
+- **`ah-db://$org/<name>` / `ah-db://$team/<name>`** — content fetched from the
+  database **virtual-files** store at the resolved scope. `$org` and `$team`
+  resolve to the caller's current org and team, so one shared config value yields
+  per-tenant content. Virtual files are created and edited at the org and team
+  (admin) scopes through projections; the scheme is extensible to
+  `$workspace`/`$repo`. Use this for content an administrator manages centrally
+  instead of committing to each repo (e.g. an org-wide reviewer prompt or an
+  operating-constraints document).
+- **`ah-lib://<path>`** — a built-in Agent Harbor library asset (review-agent
+  templates, skills, system-prompt fragments), resolved through the existing
+  overlay chain (overlay dir → base dir → embedded). This folds the current
+  ah-lib overlay mechanism into the same scheme family.
+
+**Credentials and secrets are out of scope for virtual files.** Values that carry
+secret material — `[[llm-provider]].api-key-file`, the executor/proxy certificate
+and key paths, `token-encryption-key-path`, and
+`[secret-shielding.secrets].from-files` bodies — MUST NOT be stored as plaintext
+virtual files. They are managed through the existing **encrypted team
+credential-sync** path (the vault; see
+[Credentials-Management.md](Credentials-Management.md) and
+[Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md)),
+which distributes encrypted values between a team's executors and resolves them
+on the host at session start. A dedicated reference scheme for the vault may be
+added by that subsystem; it is not part of the virtual-files store.
+
+**Host paths and directories stay per-host.** Output directories, log
+directories, caches, recordings, VM image dirs, and scan paths name a location on
+a specific machine; they remain plain host paths resolved per-host and are never
+carried as content in a database layer.
+
+**Storage.** Virtual files are stored in a companion table to the config
+fragments — `config_files(tenant_id, scope, scope_key, name, content,
+content_type, version, updated_by, updated_at)` — dual-authored SQLite/Postgres
+with the same tenant RLS discipline as `config_fragments`. Each subsystem's
+projection edits the files it owns.
+
+**Security and semantics.** Virtual-file **content** referenced via `ah-db://` is
+administrator-managed at the org/team scope regardless of where the reference
+appears, so a lower-trust config layer that names an `ah-db://$org/...` file
+still receives admin-controlled content — it can point at it but not supply it.
+Virtual-file content is **configuration context** (informational — e.g. a prompt
+or spec), never authority-granting; security-critical keys remain governed by
+[pins](#non-overridable-pins-generalized) and the monotonic floor. Virtual-file
+**names** are validated against path traversal, and each consumer keeps its
+existing fail-open/closed behavior when the referenced file is absent.
+
+### Organization, People, and Grants as Configuration
+
+Organization structure — **roles**, **people**, **grants**, escalation chains,
+and spend envelopes — is expressed as ordinary configuration, resolved through
+the layered system above, rather than as a separate standalone file. This
+replaces the earlier standalone `.ah/org/org.toml` document (schema
+`ah.org-context.v1`); see [Organizational-Context.md](Organizational-Context.md)
+for the authority model that consumes it.
+
+#### Sections
+
+```toml
+[org]
+name = "Metacraft Labs"
+constraints-spec = "specs/Company/Operating-Constraints.md"   # optional
+
+[[org.roles]]
+id = "founder"
+description = "..."          # optional
+grants = ["*"]               # "*" = all request categories
+# projects = ["reprobuild"]  # optional grant scope
+
+[[org.people]]
+id = "zahary"
+name = "Zahary Karadjov"     # optional
+roles = ["founder"]
+ah-user-ids = ["1111...-1111"]                    # JWT sub → person (primary match)
+chat = { telegram = "@zahary", slack = "U0123" }  # channel → platform id (binding fallback)
+# Optional free-form profile the agent uses when collaborating with this
+# person (expertise, communication-style preferences, current focus, and
+# anything else worth knowing — not limited to biography). Injected into
+# agent prompts as the "## Team" preamble; a multi-line string, so it
+# travels inside the org fragment.
+about = """
+Founder / systems architect. Deep Rust + Nix background; prefers terse,
+technical replies and concrete diffs. Current focus: configuration-system
+reform and the hosted control plane.
+"""
+# Alternatively, reference the profile as a file instead of inlining it — a
+# plain workspace path or a file-reference URI (see "File references and
+# virtual files"). Inline `about` wins if both are set.
+# about-file = "ah-db://$org/people/zahary.md"
+
+[org.escalation]
+"product.decision" = ["product-owner", "founder"] # category → ordered roles
+default            = ["founder"]                   # reserved fallback chain
+
+[org.spend]                                        # role-keyed; absent = no authority
+founder = { monthly-usd = "unlimited" }
+product-owner = { monthly-usd = 500 }
+```
+
+The grant vocabulary is the fixed `RequestCategory` set (`task.create`,
+`task.steer`, `feedback.answer`, `product.decision`, `requirements.change`,
+`publication.approve`, `spend.approve`, `org.change`; `"*"` = all). See
+[Organizational-Context.md](Organizational-Context.md).
+
+#### Authority is governed by pins, not by scope allow-lists
+
+Org sections may be declared at any layer the configuration system supports.
+Authority is not made safe by forbidding scopes — it is made safe by **pins**: an
+org that wants a canonical roster/grant set that developers cannot alter **pins**
+the `org.*` keys at a trusted layer, so lower-precedence layers (a repo's in-tree
+`.agents/config.toml`, a workspace, a user file) cannot elevate authority. In the
+hosted/commercial deployment the authoritative `org` fragment lives at the
+**tenant/team database layer**, is pinned there, and is edited through the
+commercial WebUI projection below. In an OSS/self-managed single-tenant
+deployment the team controls the repository, so the in-tree `[org]` sections are
+the natural source and no higher layer contradicts them.
+
+This keeps the promise that orgs/people/grants are definable in all the ways the
+configuration system supports, while giving administrators a single, principled
+control (the pin) to prevent an untrusted or lower-trust layer from self-granting
+authority.
+
+#### Editing projections
+
+Projections are purpose-built editors over specific database fragments. The
+**first projection** is a commercial-WebUI editor for the tenant/team `org`
+fragment (roles, people, grants). It:
+
+- reads and writes only the `org` fragment at the tenant/team layer (not the
+  whole configuration), through typed REST endpoints in the platform API;
+- is available only in the **commercial WebUI** — the OSS WebUI shows an upgrade
+  stub — gated by the platform capability mechanism and the platform-contract
+  import seam;
+- validates against the org schema and records `version`/`updated_by` for audit;
+- pins the `org.*` keys at the tenant/team layer so the edited roster/grants are
+  authoritative.
+
+The server-side authority resolver reads the resulting merged `org` configuration
+(with the tenant/team fragment authoritative in hosted mode) instead of parsing a
+workspace file. See [Organizational-Context.md](Organizational-Context.md) for
+the resolution and fail-closed behavior.
 
 ### Mapping Rules (Flags ↔ Config ↔ ENV/JSON)
 
