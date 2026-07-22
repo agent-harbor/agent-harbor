@@ -459,12 +459,35 @@ Examples:
 - `chatgpt-username`: string — optional default ChatGPT username used for profile discovery.
 - `codex-workspace`: string — default Codex workspace to select before pressing "Code".
 - `remote-server`: string — either a known server `name` (from `[[server]]`) or a raw URL. If set, AH uses REST; otherwise it uses local SQLite state.
+- `ui-default`: string — back-compat alias for `ui`.
+- `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
+- `editor`: string — editor command.
+- `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
+- `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
+- `default-split-mode`: enum — default split mode for TUI launches (`none`|`horizontal`|`vertical`|`auto`).
+- `editor-open-command`: string — click-to-open command template (`{file}`/`{line}`/`{col}`); see `[editor].open-command` in the [Example TOML](#example-toml-partial).
+- `editor-placement`: string — where the editor opens under a multiplexer.
+- `default-agents`: array — default agent selections for task creation.
+- `experimental-features`: array — experimental features to enable.
 - `tui-font-style`: string — TUI symbol style (values: `"nerdfont"` | `"unicode"` | `"ascii"`). Auto-detected based on terminal capabilities.
 - `tui-font`: string — TUI font name for advanced terminal font customization.
 - `acp.daemonize`: string — controls `ah acp` behavior when no server is running (`auto` = start daemon with idle timeout, default; `never` = run inline; `disabled` = fail if absent).
 - `acp.socket-path` / `acp.uds_path`: string — preferred Unix-domain socket path for ACP server discovery (overrides platform default). When set, the server listens on this socket in addition to WebSocket.
 - `acp.transport`: `websocket` (default) or `stdio`. Stdio is only used by embedded/inline launchers (e.g. `ah acp --daemonize=never`) and is not exposed by `ah server` CLI flags.
 - `acp.ws-url`: string — preferred WebSocket URL for ACP server discovery.
+
+> Note: the `acp.*` keys are resolved by the `ah acp` launcher/discovery path
+> rather than deserialized from the merged `Config`/`SchemaRoot`; they are
+> documented here for completeness but are not part of the layered config structs.
+
+Additional wired sections not covered in this bullet list are documented in their
+own sections below: [`[task]`](#task-section), [Logging keys](#logging-keys),
+[`[repositories]`](#repositories-section), [`[starting-point]`](#starting-point-section),
+[`[fleetctl]` / `[[fleet-followers]]`](#fleetctl-section-and-fleet-followers),
+[`[remote]`](#remote-section), [`[ah-lib]`](#ah-lib-section),
+[`[rendezvous]`](#rendezvous-section), [`[experimental]`](#experimental-section),
+[`[sharing]`](#sharing-section), [`[general]` / `[keymap]`](#general--tui-keys-and-keymap),
+and [`[session-viewer]`](#session-viewer-section).
 
 ### `[ask]` Section
 
@@ -623,6 +646,157 @@ Manager-supervised session honours it. See
 The `manager.auto-answer` knob is the **hard capability gate**; the Manager's autonomy **curve**
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
+
+### `[task]` Section
+
+Task/execution behavior for `ah task`, `ah implement`, `ah plan`, etc. Backed by
+`TaskConfig` (`crates/ah-core/src/task_config.rs`).
+
+| Key | Type | Purpose |
+| --- | --- | --- |
+| `task.notifications` | boolean | Enable task notifications |
+| `task.task-editor.use-vcs-comment-string` | boolean | Use the repo's VCS comment string in the task editor |
+| `task.task-template` | string (path) | Task template file |
+| `task.output-format` | string | Output format for task/agent output |
+| `task.agent-ui-style` | string (alias `output-flavor`) | Agent UI rendering style |
+| `task.record-output` | boolean | Record agent output |
+| `task.task-executor` | string | Execution engine selector |
+| `task.nodejs-interpreter` | string (path) | Node.js interpreter for JS tooling |
+
+`output-format` / `agent-ui-style` also exist on the TUI root (`[general]`); the
+task-scoped values apply to task commands.
+
+### Logging keys
+
+Beyond `log-level`, logging is configured by `LoggingConfig`
+(`crates/ah-logging/src/logging_config.rs`):
+
+| Key | Type | Purpose |
+| --- | --- | --- |
+| `log-format` | enum | Log output format |
+| `log-dir` | path | Directory for log files (host path, resolved per-host) |
+| `log-file` | string | Log file name (joined under `log-dir`) |
+
+### `[repositories]` Section
+
+Multi-repository discovery/catalog configuration
+(`RepositoriesConfig`, `crates/ah-config-types/src/repositories.rs`).
+
+| Key | Type | Purpose | Default |
+| --- | --- | --- | --- |
+| `repositories.cache-ttl-seconds` | u64 | Repo-metadata cache TTL | 300 |
+| `repositories.max-cached-repos` | usize | Max repos cached in memory | 10000 |
+| `repositories.max-cached-vcs-repos` | usize | Max `VcsRepo` instances cached | 100 |
+| `repositories.local` | table | Local FS discovery provider (below) | enabled |
+| `repositories.github` | table | GitHub provider (below) | disabled |
+| `repositories.gitlab` | table | GitLab provider (below) | disabled |
+
+`[repositories.local]`: `enabled` (bool, true), `scan-paths` (array; supports `~`
+and env-var expansion), `max-depth` (usize, 3), `exclude-patterns` (array; default
+`node_modules,target,build,dist,.git,.hg,.bzr`), `follow-symlinks` (bool, false),
+`scan-on-startup` (bool, true), `scan-interval-seconds` (u64, 3600).
+
+`[repositories.github]`: `enabled` (false), `token` (string), `include-user-repos`
+(true), `include-org-repos` (true), `include-starred` (false), `organizations`
+(array), `visibility` (`all`|`public`|`private`, `all`), `timeout-seconds` (30).
+
+`[repositories.gitlab]`: `enabled` (false), `url` (`https://gitlab.com`), `token`,
+`include-user-projects` (true), `include-group-projects` (true), `include-starred`
+(false), `groups` (array), `visibility`
+(`all`|`public`|`private`|`internal`, `all`), `timeout-seconds` (30).
+
+### `[starting-point]` Section
+
+Starting-point selection and warm-cache policy
+(`StartingPointConfig`, `crates/ah-config-types/src/starting_point.rs`).
+
+| Key | Type | Purpose | Default |
+| --- | --- | --- | --- |
+| `starting-point.mode` | string (`auto`\|`clean`\|`dirty`) | Selection mode | `auto` |
+| `starting-point.build-command` | string | Clean-build shell command | auto-detect |
+| `starting-point.max-age` | string (duration) | Stale threshold | `30d` |
+| `starting-point.include-untracked` | boolean | Include untracked in dirty captures | false |
+| `starting-point.exclude` | array (globs) | Exclude patterns | `.git,node_modules,target,__pycache__` |
+| `starting-point.cost-weights` | table | `time`/`space`/`predictability` weights (f64, 1.0 each) for auto selection | — |
+| `starting-point.cache` | table | `max-size` (`10GiB`), `eviction-threshold` (`8GiB`), `per-repo-quota` (`5GiB`), `tombstone-retention` (`7d`) | — |
+| `starting-point.tracked-refs` | `[[...]]` | Refs kept warm (project, repo-url, ref, execution-environments, refresh-cadence, stale-after, retention) | — |
+| `starting-point.local-vm-image-launcher` | table | `enabled` (false), `qemu-base-dir` (path, `~/.ah-vm/qemu`) | disabled |
+
+### `[fleetctl]` Section and `[[fleet-followers]]`
+
+`fleetctl` driver defaults (`FleetCtlConfig`, `crates/ah-config-types/src/fleetctl.rs`):
+
+| Key | Type | Purpose |
+| --- | --- | --- |
+| `fleetctl.default-fleet` | string | Default fleet target |
+| `fleetctl.mock-exec` | boolean | Synthesize mock exec responses |
+| `fleetctl.non-interactive` | boolean | Force non-interactive drivers |
+
+`[[fleet-followers]]` declares followers per fleet: `fleet` (string), `tenant-id`
+(string, nil UUID default), and a `followers` array whose entries carry `name`,
+`os`, `tags`, `transports`, and `workspace-dir` (path).
+
+### `[remote]` Section
+
+SSH remote-session target (`RemoteConfig`, `crates/ah-cli/src/config.rs`), mirroring
+`--remote*`: `remote.target` (`user@host[:port]`), `remote.key` (SSH key-file path),
+`remote.auth` (`key`|`password`|`agent`), `remote.os`, `remote.workdir`.
+
+### `[ah-lib]` Section
+
+Overrides for the built-in Agent Harbor library assets
+(`crates/ah-cli/src/config.rs`): `ah-lib.path` (full replacement for the built-in
+`ah-lib` directory) and `ah-lib.overlay-path` (overlay layered on top). These
+correspond to the `ah-lib://` file-reference scheme's overlay chain (see
+[File references and virtual files](#file-references-and-virtual-files)).
+
+### `[rendezvous]` Section
+
+`rendezvous.url` (string) — base URL of the AH rendezvous directory server
+(`RendezvousConfig`, `crates/ah-config-types/src/rendezvous.rs`).
+
+### `[experimental]` Section
+
+`experimental.plugins` (boolean, off) — master gate for the Plugin Framework
+(`ExperimentalConfig`, `crates/ah-config-types/src/experimental.rs`;
+`deny_unknown_fields`).
+
+### `[sharing]` Section
+
+Session-sharing policy (`SharingConfig`, `crates/ah-config-types/src/sharing.rs`);
+see [Session-Sharing.md](Session-Sharing.md) for behavior.
+
+| Key | Type | Purpose | Default |
+| --- | --- | --- | --- |
+| `sharing.share-base-url` | string | Dedicated share origin | falls back to `service-base-url` |
+| `sharing.default-scope` | enum (`org_members`\|`signed_in`\|`anyone_with_link`) | Default audience scope | narrowest |
+| `sharing.max-scope` | enum | Operator ceiling on share scope | none |
+| `sharing.redact-categories` | table | External-share redaction opt-ins: `file-paths`, `file-content`, `tool-output` (bool, all false) | off |
+
+### `[general]` / TUI keys and `[keymap]`
+
+The TUI root exposes many keys beyond those in [Keys](#keys) above
+(`TuiConfig`, `crates/ah-tui/src/tui_config.rs`): `multiplexer` /
+`default-multiplexer`, `theme`, `high-contrast`, `word-wrap`, `native-output`,
+`active-sessions-activity-rows`, `activity-lines-count`, `selection-dialog-style`,
+`workspace-terms-menu`, `autocomplete-behavior`, `scroll-behavior`,
+`mouse-interaction`, `output-format`, `agent-ui-style` (alias `output-flavor`).
+`[general].*` keys are hoisted to the root at load time.
+
+`[keymap]` is a table of editor/TUI **action → key-chord** bindings
+(`TuiKeymapConfig`, `tui_config.rs`), plus `keymap.meta-key`. Actions span cursor
+movement, editing, text transforms, formatting, search, selection, launch/session
+actions (e.g. `draft-new-task`, `show-launch-options`, `share-session`), and
+snapshot navigation. The authoritative action list is the `TuiKeymapConfig` struct;
+the config schema accepts any of its kebab-case action keys mapped to a chord
+string.
+
+### `[session-viewer]` Section
+
+Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
+`crates/ah-config-types/src/ui.rs`): `session-viewer.click-to-open` (bool, on),
+`session-viewer.file-open-split-mode` (SplitMode; inherits `default-split-mode`),
+`session-viewer.view-switcher` (bool). See the [Example TOML](#example-toml-partial).
 
 ### Behavior
 
@@ -982,6 +1156,10 @@ tmpfs-size = "256m"      # Size limit for isolated /tmp tmpfs mount (default: "2
 rw-paths = []            # Persistent carve-outs: direct host R/W; writes persist past teardown
 overlay-paths = []       # Overlay-backed caches: host reads pass through; writes are session-local and discarded at teardown
 blacklist-paths = []     # Always denied: reads and writes both fail with access-denied. Defaults include ~/.ssh, ~/.gnupg, cloud credentials (see Local-Sandboxing-on-Windows.md §5.2 + §5.3).
+mmap-exec-policy = "allow"   # allow | deny-with-allowlist | deny — executable-mmap policy
+mmap-exec-allowlist = []     # Absolute paths permitted to be mmap'd executable when policy = deny-with-allowlist
+allow-escape = true          # Permit the supervisor-mediated escape hatch (M22)
+# sudo = { ... }             # Optional embedded per-session sudo broker; see the [sudo] Section
 
   [sandbox.limits]
   pids-max = 1024        # Maximum PIDs for fork-bomb protection
@@ -1004,6 +1182,20 @@ Behavior:
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session
 - `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentFS branch. Every VFS access consults this policy per [`AgentFS-Per-process-FS-mounts.md`](AgentFS/AgentFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
 - **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
+
+### `[sudo]` Section
+
+Per-session sudo broker (`SudoConfig`, `crates/ah-config-types/src/sudo.rs`).
+Available at the top level (`[sudo]`) and embedded under `[sandbox.sudo]`. Setting
+`allow-dynamic` or `allowed-commands` arms the broker.
+
+| Key | Type | Purpose | Default |
+| --- | --- | --- | --- |
+| `sudo.allow-dynamic` | boolean | Permit runtime `request-sudo`; arms the broker | false |
+| `sudo.allowed-commands` | string | Comma-separated glob allowlist over command strings; arms the broker | "" |
+| `sudo.run-as` | string | Default elevation identity | `root` |
+| `sudo.use-daemon` | boolean | Use the privileged daemon backend | true |
+| `sudo.keepalive-secs` | u64 | Keepalive for the `sudo -n -v` backend | 60 |
 
 ### Example TOML (partial)
 
