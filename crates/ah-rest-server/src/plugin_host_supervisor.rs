@@ -269,9 +269,8 @@ impl ProtocolEnvelope {
 
 /// Build the host launch command (piped stdio, killed with the parent).
 fn build_command(config: &PluginHostConfig) -> Command {
-    let mut cmd = Command::new(&config.tsx_bin);
-    cmd.arg(&config.serve_entry)
-        .env("AH_PLUGIN_HOST_PLUGINS_DIR", &config.plugins_dir)
+    let mut cmd = host_launcher_command(config);
+    cmd.env("AH_PLUGIN_HOST_PLUGINS_DIR", &config.plugins_dir)
         // The child host must also see the gate as on (its own routes/relays gate
         // on it). The server only spawns a child when the gate is on, so this is
         // always consistent.
@@ -293,6 +292,48 @@ fn build_command(config: &PluginHostConfig) -> Command {
     #[cfg(unix)]
     cmd.process_group(0);
     cmd
+}
+
+/// The launcher invocation for the `tsx` serve entry (`tsx <serve_entry>`),
+/// resolved per platform.
+///
+/// On unix `config.tsx_bin` (the `node_modules/.bin/tsx` shim) is executed
+/// directly. On Windows that shim is `tsx.cmd`, which Rust's `Command` can
+/// neither PATHEXT-resolve from the extension-less path nor exec with args
+/// (post-CVE-2024-24576). We instead run `node` against tsx's own JS entry
+/// (`node_modules/tsx/dist/cli.mjs`) — exactly what the shim itself does, with
+/// no shell. Mirrors the webui-e2e Windows fix (024ffa6fa).
+#[cfg(not(windows))]
+fn host_launcher_command(config: &PluginHostConfig) -> Command {
+    let mut cmd = Command::new(&config.tsx_bin);
+    cmd.arg(&config.serve_entry);
+    cmd
+}
+
+#[cfg(windows)]
+fn host_launcher_command(config: &PluginHostConfig) -> Command {
+    // `config.tsx_bin` is canonically `<root>/node_modules/.bin/tsx`; tsx's JS
+    // entry sits at `<root>/node_modules/tsx/dist/cli.mjs`. Derive it from the
+    // shim's `node_modules` dir; fall back to the shim path if the layout is
+    // unexpected (preserving the prior behavior).
+    let tsx_cli = config
+        .tsx_bin
+        .parent() // .../node_modules/.bin
+        .and_then(|bin| bin.parent()) // .../node_modules
+        .map(|node_modules| node_modules.join("tsx").join("dist").join("cli.mjs"))
+        .filter(|cli| cli.exists());
+    match tsx_cli {
+        Some(cli) => {
+            let mut cmd = Command::new("node");
+            cmd.arg(cli).arg(&config.serve_entry);
+            cmd
+        }
+        None => {
+            let mut cmd = Command::new(&config.tsx_bin);
+            cmd.arg(&config.serve_entry);
+            cmd
+        }
+    }
 }
 
 /// Why the inner (per-child) supervision loop broke out.

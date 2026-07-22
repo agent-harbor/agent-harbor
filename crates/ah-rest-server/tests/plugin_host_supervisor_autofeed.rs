@@ -148,6 +148,22 @@ fn pid_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a PID is currently alive. Windows has no `kill -0`; query the process
+/// table via `sysinfo` (refreshing with `remove_dead_processes = true` so an
+/// exited pid resolves to `None`).
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let target = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::everything(),
+    );
+    system.process(target).is_some()
+}
+
 /// Wait for the supervisor to report a running child PID.
 async fn wait_for_pid(sup: &PluginHostSupervisor, timeout: Duration) -> u32 {
     let deadline = tokio::time::Instant::now() + timeout;

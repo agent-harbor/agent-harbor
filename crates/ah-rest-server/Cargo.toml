@@ -368,3 +368,8 @@ windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   "Win32_System_Threading",
 ] }
+
+# Windows lacks `kill -0`; the plugin-host supervisor integration test probes
+# process liveness through sysinfo (the same crate `daemon::footprint` uses).
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+sysinfo = { workspace = true }
