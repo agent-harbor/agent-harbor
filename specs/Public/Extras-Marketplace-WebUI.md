@@ -48,7 +48,7 @@ around it renders unchanged.
 | Per-extra options editor (the schema-driven form)                     | OSS               | —                                                   |
 | Per-workspace / per-repo default editors + scope picker               | OSS               | —                                                   |
 | Per-task / per-role Extras toggle in the launch dialog                | OSS               | —                                                   |
-| Disabled-extra card (renders `remediation_md`)                        | OSS               | —                                                   |
+| Disabled-extra card (renders `remediation` / `remediationFile`)       | OSS               | —                                                   |
 | Self-hosted-admin catalog management + `POST /api/v1/config/reload`   | OSS               | —                                                   |
 | **Paid-Extra purchase / entitlement flow (Stripe)**                   | Commercial        | `PlatformOnly feature="billing"`                    |
 | **Commercial-tier plugin surface (`activity-feed`)**                  | Commercial        | `experimentalPlugins` **and** `commercialAnalytics` |
@@ -120,7 +120,7 @@ match [API.md → Extras / Marketplace / Config Reload](./REST-Service/API.md).
   `title`, `readme`, `skills`, `mcpServers`, `plugins`, `uiPlugins`, required
   `credentials` (with scopes), the `[[options]]` schema, declared
   capabilities, `affectsSessions`, `supersededBy`, and — when disabled —
-  `remediationMd`.
+  `remediation` / `remediationFile`.
 - **Data shown.** Rendered `readme` markdown; a **preview** of the
   `[[options]]` schema (the form is editable only from the options editor);
   the capability/credential-scope **audit** panel; the tier badge; and the
@@ -131,7 +131,8 @@ match [API.md → Extras / Marketplace / Config Reload](./REST-Service/API.md).
 - **States.** _Loading:_ the readme and audit panels stream in independently.
   _Error:_ an inline error if `GET /api/v1/extras/{name}` fails. _Disabled:_
   when the projection carries `state = disabled`, the detail renders the
-  disabled banner with `remediationMd` (rendered markdown) and the
+  disabled banner with the remediation (`remediationFile` markdown when set, else
+  the inline `remediation` string) and the
   `supersededBy` pointer in place of the enable CTA.
 
 ### Install + Enable Flow
@@ -186,7 +187,7 @@ renders one control per `[[options]]` entry:
   which stored option set is edited. Saving writes
   `PUT /api/v1/extras/{name}/options?scope=<tenant|team|workspace|repo>` with an
   `{ "options": { … } }` body, which the config-fragment projection writes as the
-  `extras.options.{name}.<key>` keys of the `extras`
+  `extras.{name}.options.<key>` keys of the `extras`
   [fragment](./Configuration.md#named-fragments) at that scope.
 - **REST.** `GET /api/v1/extras/{name}` (schema + current values);
   `PUT /api/v1/extras/{name}/options?scope=…` (save).
@@ -210,7 +211,7 @@ renders one control per `[[options]]` entry:
   with optional option overrides, e.g.
   `{ "scope": "repo", "repoId": 42, "add": [{ "name": "figma-wireframing" }], "remove": ["legacy-linter"] }`).
   Writes go through the config-fragment projection, setting/clearing the
-  `extras.enabled.<name>` keys (and any `extras.options.<name>.<key>` overrides)
+  `extras.<name>.enabled` keys (and any `extras.<name>.options.<key>` overrides)
   of the `extras` fragment at that scope.
 - **Data shown.** Per scope: the enabled set and each Extra's option
   overrides; and the **effective default** presented to the user as the UNION of
@@ -223,7 +224,8 @@ renders one control per `[[options]]` entry:
 - **States.** _Loading:_ the scope's rows resolve behind a spinner. _Empty:_
   "no defaults at this scope" with the effective-union still shown. _Error:_
   an inline error on read/write failure. _Disabled:_ a disabled Extra in the
-  set renders its disabled card inside the editor with `remediation_md`.
+  set renders its disabled card inside the editor with its remediation
+  (`remediationFile` markdown when set, else the inline `remediation` string).
 
 ### Launch-Dialog Integration
 
@@ -256,13 +258,16 @@ renders one control per `[[options]]` entry:
   the offered catalog — never a silently broken surface.
 - **REST.** Populated from the `state = disabled` entries of
   `GET /api/v1/extras` (and `GET /api/v1/extras/{name}`), which carry
-  `disabledReason` + `remediationMd`. `state` is a projection of the merged
-  `extras` config fragment — the `extras.disabled.<name>` /
-  `extras.disabled-reason.<name>` / `extras.remediation-md.<name>` keys (set and
+  `disabledReason` plus the remediation pair `remediation` (inline message string)
+  and `remediationFile` (file reference). `state` is a projection of the merged
+  `extras` config fragment — the `extras.<name>.disabled` /
+  `extras.<name>.disabled-reason` / `extras.<name>.remediation` /
+  `extras.<name>.remediation-file` keys (set and
   pinned by an admin removal); the resolver reads them from the merged
   configuration like any other key.
 - **Data shown.** The Extra rendered as a **disabled card** displaying the
-  admin-supplied `remediation_md` (rendered markdown) and the `disabled_reason`.
+  admin-supplied remediation — the `remediationFile` markdown when set, else the
+  inline `remediation` message string — and the `disabled_reason`.
   A session-affecting disabled Extra is shown greyed and is **never injected**
   (the resolver excludes it); a `[[ui_plugins]]` disabled Extra renders the
   card **in place of its live surface** so the user sees remediation rather
@@ -285,8 +290,8 @@ renders one control per `[[options]]` entry:
   the new catalog via `GET /api/v1/marketplace/extras`.
 - **Data shown.** The offered-set editor, a **Reload** action, and the reload
   result: the refreshed catalog, the `added` / `removed` diff, and the list of
-  Extras a `removed` entry drove to `extras.disabled.<name> = true` (pinned) in
-  the tenant/team `extras` fragment (with their `remediationMd`).
+  Extras a `removed` entry drove to `extras.<name>.disabled = true` (pinned) in
+  the tenant/team `extras` fragment (with their `remediation` / `remediationFile`).
 - **Status.** OSS for the **self-hosted admin managing the local
   tenant-zero** — the offered-set curation and the config reload are OSS.
   Managing **per-tenant offered catalogs** for tenants other than the local
@@ -379,7 +384,7 @@ gating primitives:
 - **Enablement via defaults.** The Extras REST surface has no dedicated
   enable/disable verb; enablement is recorded by adding/removing an Extra from
   a scope's enabled set (`PUT /api/v1/extras/defaults`), which sets/clears the
-  `extras.enabled.<name>` key in the `extras` config fragment, consistent with
+  `extras.<name>.enabled` key in the `extras` config fragment, consistent with
   Extras.md's fragment-backed enablement. The install POST lands the artifacts;
   the default-set PUT writes the enablement key.
 - **`affects_sessions` vs `affectsSessions`.** The manifest field is

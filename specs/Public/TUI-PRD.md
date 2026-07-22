@@ -390,7 +390,7 @@ The settings dialog uses tabs to organize configuration options:
   Options modal):
   - **Default Set Editor with Scope Picker**: A `tenant` / `team` / `workspace` /
     `repo` scope picker plus a checklist of the offered Extras enabled at that
-    scope. Edits write the `extras.enabled.<name>` keys of the `extras` config
+    scope. Edits write the `extras.<name>.enabled` keys of the `extras` config
     fragment; repo-scope enablement propagates to every workspace including the
     repo.
   - **Per-Extra Options Editor**: A **schema-driven form** rendered from the

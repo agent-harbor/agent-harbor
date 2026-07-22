@@ -567,25 +567,37 @@ layers, merged by the general source-agnostic engine:
 
 ```toml
 # .agents/config.toml (repo scope) — applies to every workspace including this repo
-[extras.enabled]
-figma-wireframing = true
-spec-review = true
+[extras.figma-wireframing]
+enabled = true
+[extras.spec-review]
+enabled = true
 
-[extras.options.repo-stats]
+[extras.repo-stats.options]
 project = "storefront"
 window  = "90d"
 ```
 
-- `extras.enabled.<name>` (`true` | `false`): enablement of one Extra. An Extra
+- `extras.<name>.enabled` (`true` | `false`): enablement of one Extra. An Extra
   bundles skill files, MCP servers, plugins, the credentials those pieces require,
   and workspace UI surfaces (`[[ui_plugins]]`), translated to each agent's native
   format at launch.
-- `extras.options.<name>.<key>`: a user-settable option value for one Extra,
+- `extras.<name>.options.<key>`: a user-settable option value for one Extra,
   interpolated into the Extra's pieces via `${options.<key>}`. A `secret-ref`
   option resolves through the **vault**, never a plaintext value.
-- `extras.disabled.<name>` (`true`): the admin disabled marker — set when an
-  admin removes an offered Extra, with `extras.disabled-reason.<name>` and
-  `extras.remediation-md.<name>` carrying the human context (see below).
+- `extras.<name>.disabled` (`true`): the admin disabled marker — set when an
+  admin removes an offered Extra, with `extras.<name>.disabled-reason` and the
+  remediation keys `extras.<name>.remediation` / `extras.<name>.remediation-file`
+  carrying the human context (see below).
+- `extras.<name>.remediation`: an inline remediation **message string** the admin
+  attaches at removal time (for example, "install the replacement Extra from
+  `<URL>`").
+- `extras.<name>.remediation-file`: a **file reference** the admin may set instead
+  of (or alongside) the inline string — an `ah-db://$org|$team/<name>` virtual
+  file, an `ah-lib://<path>` asset, or a plain repo-relative path
+  ([File references and virtual files](#file-references-and-virtual-files)). When
+  set, the consumer renders that file's markdown; otherwise it renders the inline
+  `extras.<name>.remediation` string. Both may be set — the file is the richer
+  form, the string a fallback summary.
 
 **Sourced from the `extras` fragment across scopes.** The same keys live in the
 [database configuration source](#database-configuration-source) as the `extras`
@@ -606,7 +618,7 @@ logic:
 
 **Grants via pins.** Extra grants carry code execution, network egress, and
 secret access, so they are **security-critical**. A tenant/team admin **mandates**
-an Extra by pinning `extras.enabled.<name> = true` (or **forbids** it with a
+an Extra by pinning `extras.<name>.enabled = true` (or **forbids** it with a
 pinned `false`) via the `extras` fragment's `enforced` array
 ([Non-overridable pins](#non-overridable-pins-generalized)); the pin cannot be
 overridden by a higher-precedence layer. A developer pin can constrain their own
@@ -616,17 +628,18 @@ Extras — the general merge engine plus pins subsume it. Per-task
 config layers merge, exactly as `manager.auto-answer` resolves after merge.
 
 **Disabled state is configuration too.** An Extra's disabled/remediation state is
-also expressed as `extras` fragment keys — `extras.disabled.<name> = true` with
-`extras.disabled-reason.<name>` and `extras.remediation-md.<name>`. An admin's
+also expressed as `extras` fragment keys — `extras.<name>.disabled = true` with
+`extras.<name>.disabled-reason` and the remediation pair `extras.<name>.remediation`
+(inline message string) / `extras.<name>.remediation-file` (a file reference). An admin's
 removal of an offered Extra is a configuration act that drives the server's
 in-memory state and the end-user surface, so it belongs in the same merge, not a
-bespoke table. Removal sets `extras.disabled.<name> = true` at the tenant/team
+bespoke table. Removal sets `extras.<name>.disabled = true` at the tenant/team
 scope and **pins** it, so no higher-precedence layer (a workspace/repo fragment or
 a per-task `--with`) can resurrect a removed Extra — the pin is the fail-safe. The
-resolver excludes any Extra whose merged `extras.disabled.<name>` is `true` and
+resolver excludes any Extra whose merged `extras.<name>.disabled` is `true` and
 surfaces its remediation (see
 [Extras.md → Removal → Disabled State](Extras.md)); `ah config
-extras.disabled.<name> --explain` reports the owning fragment and pin state like
+extras.<name>.disabled --explain` reports the owning fragment and pin state like
 any other key.
 
 Review roles carry their own Extra sets via the `extras` / `with` / `without`

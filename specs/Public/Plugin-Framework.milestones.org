@@ -375,7 +375,7 @@
    =ah-extra.json= ExtraBundle folds into the unified =extra.toml= superset as a
    =[[ui_plugins]]= entry (EX10), and the per-=(tenant, plugin)= enablement below
    — today the ephemeral =AH_PLUGIN_HOST_ENABLEMENT_FILE= that boot does not
-   rehydrate — is REPLACED by the =extras.enabled.<name>= keys of the =extras=
+   rehydrate — is REPLACED by the =extras.<name>.enabled= keys of the =extras=
    config fragment (EX11), so the file becomes a projection derived from the
    merged configuration that survives restart. No
    milestone here is duplicated: this framework keeps its execution/state/tenant

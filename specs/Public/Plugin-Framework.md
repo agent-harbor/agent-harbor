@@ -412,7 +412,7 @@ the off-by-default `experimental.plugins` gate.
 over real `worker_threads`, per tenant:
 
 - **Per-`(tenant, plugin)` enablement.** Enabling a plugin is scoped to a tenant.
-  The authoritative enablement is **configuration** — the `extras.enabled.<name>`
+  The authoritative enablement is **configuration** — the `extras.<name>.enabled`
   keys of the `extras` config fragment specified in [Extras](Extras.md)
   "Configuration-Backed Enablement" — not an ephemeral, rewritten-on-change file. The
   enablement file the supervised host reads on (re)spawn
@@ -421,7 +421,7 @@ over real `worker_threads`, per tenant:
   rather than being lost to an in-memory map that boot does not rehydrate; absent
   ⇒ the single-tenant default (every discovered plugin enabled for the default
   tenant `t1`). `POST /api/v1/plugin/enable` and `.../disable` (`{tenant, plugin}`)
-  set the `extras.enabled.<name>` key in the tenant's `extras` fragment and reload
+  set the `extras.<name>.enabled` key in the tenant's `extras` fragment and reload
   the running host, so a change goes live without a caller-seeded restart.
   Enabling for tenant A never enables for tenant B — it is a distinct
   `(tenant, plugin)` enablement key in that tenant's fragment.
@@ -748,7 +748,7 @@ item is called out at the end.
    per-plugin `ah-plugin.json` directory). The earlier standalone `ah-extra.json`
    envelope is folded into that superset, so a plugin and its agent pieces share
    ONE install/enable path; enablement is the `extras` config fragment model in
-   [Extras](Extras.md) (`extras.enabled.<name>` keys across scopes), not a bare
+   [Extras](Extras.md) (`extras.<name>.enabled` keys across scopes), not a bare
    npm package and not a second manifest format.
 4. **Time-series store ownership.** _Resolved:_ the **unified `ah-analytics`
    substrate with plugin-namespaced series** — one retention policy, and panels
