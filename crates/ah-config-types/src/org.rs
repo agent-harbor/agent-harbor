@@ -290,7 +290,10 @@ product-owner = { monthly-usd = 500 }
         );
         assert_eq!(org.roles.len(), 2);
         let po = org.roles.iter().find(|r| r.id == "product-owner").unwrap();
-        assert_eq!(po.projects.as_deref(), Some(&["reprobuild".to_string()][..]));
+        assert_eq!(
+            po.projects.as_deref(),
+            Some(&["reprobuild".to_string()][..])
+        );
 
         let zahary = &org.people[0];
         assert_eq!(zahary.name.as_deref(), Some("Zahary Karadjov"));

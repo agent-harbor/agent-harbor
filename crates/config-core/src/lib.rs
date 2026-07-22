@@ -908,11 +908,17 @@ plugins = true
 
         // In-tree user + repo file layers.
         let user_config_path = temp_dir.path().join("user.toml");
-        std::fs::write(&user_config_path, "user-only = \"from-user\"\ncontested = \"user\"\n")
-            .unwrap();
+        std::fs::write(
+            &user_config_path,
+            "user-only = \"from-user\"\ncontested = \"user\"\n",
+        )
+        .unwrap();
         let repo_config_path = temp_dir.path().join("repo.toml");
-        std::fs::write(&repo_config_path, "repo-only = \"from-repo\"\ncontested = \"repo\"\n")
-            .unwrap();
+        std::fs::write(
+            &repo_config_path,
+            "repo-only = \"from-repo\"\ncontested = \"repo\"\n",
+        )
+        .unwrap();
 
         let paths = paths::Paths {
             system: temp_dir.path().join("system.toml"), // absent

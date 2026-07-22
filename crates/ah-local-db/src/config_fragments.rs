@@ -408,7 +408,10 @@ mod tests {
             .await
             .unwrap()
             .expect("fragment present after upsert");
-        assert_eq!(got.document, serde_json::json!({ "org": { "name": "Acme" } }));
+        assert_eq!(
+            got.document,
+            serde_json::json!({ "org": { "name": "Acme" } })
+        );
         assert_eq!(got.enforced, vec!["org.name".to_string()]);
         assert_eq!(got.version, 1);
         assert_eq!(got.updated_by.as_deref(), Some("admin"));
@@ -467,6 +470,9 @@ mod tests {
         let (doc, pins) = assemble_documents(&fragments);
         assert_eq!(doc["org"]["name"], "Acme");
         assert_eq!(doc["billing"]["plan"], "pro");
-        assert_eq!(pins, vec!["org.name".to_string(), "billing.plan".to_string()]);
+        assert_eq!(
+            pins,
+            vec!["org.name".to_string(), "billing.plan".to_string()]
+        );
     }
 }

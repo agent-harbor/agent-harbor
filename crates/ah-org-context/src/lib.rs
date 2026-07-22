@@ -1226,7 +1226,12 @@ product-owner = { monthly-usd = 500 }
         // Resolved authority is byte-for-byte equal across people × projects,
         // including unknown principals and out-of-scope projects.
         let people = ["zahary", "maria", "sam", "nobody"];
-        let projects = [None, Some("reprobuild"), Some("reproos"), Some("other-project")];
+        let projects = [
+            None,
+            Some("reprobuild"),
+            Some("reproos"),
+            Some("other-project"),
+        ];
         for person in people {
             for project in projects {
                 assert_eq!(

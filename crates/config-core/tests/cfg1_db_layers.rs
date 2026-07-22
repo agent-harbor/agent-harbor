@@ -11,7 +11,7 @@
 //! source-agnostic injection path used for the database layers. File paths are
 //! pointed at nonexistent locations so only the injected layers participate.
 
-use config_core::{load_all_with_injected, paths::Paths, InjectedLayer, Scope};
+use config_core::{InjectedLayer, Scope, load_all_with_injected, paths::Paths};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -35,12 +35,18 @@ fn test_precedence_db_scopes_order() {
         InjectedLayer::new(Scope::System, json!({ "a": "system", "e": "system" })),
         InjectedLayer::new(Scope::DbOrgTeam, json!({ "b": "orgteam", "e": "orgteam" })),
         InjectedLayer::new(Scope::User, json!({ "shared": "user" })),
-        InjectedLayer::new(Scope::DbWorkspace, json!({ "c": "workspace", "f": "workspace" })),
+        InjectedLayer::new(
+            Scope::DbWorkspace,
+            json!({ "c": "workspace", "f": "workspace" }),
+        ),
         InjectedLayer::new(Scope::Repo, json!({ "shared": "repo", "f": "repo" })),
         // `g` is set by both DbRepo and RepoUser; RepoUser (higher) must win,
         // proving DbRepo < RepoUser.
         InjectedLayer::new(Scope::DbRepo, json!({ "d": "dbrepo", "g": "dbrepo" })),
-        InjectedLayer::new(Scope::RepoUser, json!({ "shared": "repouser", "g": "repouser-ignored" })),
+        InjectedLayer::new(
+            Scope::RepoUser,
+            json!({ "shared": "repouser", "g": "repouser-ignored" }),
+        ),
     ];
 
     let resolved = load_all_with_injected(&empty_paths(), None, &injected).unwrap();
@@ -102,8 +108,14 @@ fn test_pin_masks_higher_precedence_layers() {
 #[test]
 fn test_pin_conflict_lower_scope_wins() {
     let injected = vec![
-        InjectedLayer::new(Scope::System, json!({ "pin": "system", "enforced": ["pin"] })),
-        InjectedLayer::new(Scope::DbOrgTeam, json!({ "pin": "orgteam", "enforced": ["pin"] })),
+        InjectedLayer::new(
+            Scope::System,
+            json!({ "pin": "system", "enforced": ["pin"] }),
+        ),
+        InjectedLayer::new(
+            Scope::DbOrgTeam,
+            json!({ "pin": "orgteam", "enforced": ["pin"] }),
+        ),
     ];
 
     let resolved = load_all_with_injected(&empty_paths(), None, &injected).unwrap();
@@ -138,5 +150,8 @@ fn test_provenance_records_pin_and_fragment_origin() {
     // Pinning layer.
     assert_eq!(prov.pinned_by["org.policy"], Scope::DbOrgTeam);
     // Owning fragment for the database-sourced value.
-    assert_eq!(prov.fragment.get("org.policy").map(String::as_str), Some("org"));
+    assert_eq!(
+        prov.fragment.get("org.policy").map(String::as_str),
+        Some("org")
+    );
 }

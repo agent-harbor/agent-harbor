@@ -149,10 +149,6 @@ pub use resource_intents::{
     ResourceProvider,
 };
 
-/// Persisted per-command consent records for untrusted `[branch]` lifecycle
-/// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
-/// so it is not re-prompted, and a changed command text re-prompts.
-pub use hook_consent::{HookConsentRecord, HookConsentStore, hash_command_text};
 /// CFG3 database configuration source: named-fragment store keyed by
 /// `(org_id, scope, scope_key, fragment_name)` that assembles a database
 /// configuration layer's effective document (the disjoint union of its
@@ -160,6 +156,10 @@ pub use hook_consent::{HookConsentRecord, HookConsentStore, hash_command_text};
 pub use config_fragments::{
     ConfigFragment, ConfigFragmentsStore, FragmentScope, NewConfigFragment, assemble_documents,
 };
+/// Persisted per-command consent records for untrusted `[branch]` lifecycle
+/// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
+/// so it is not re-prompted, and a changed command text re-prompts.
+pub use hook_consent::{HookConsentRecord, HookConsentStore, hash_command_text};
 pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };

@@ -44,7 +44,11 @@ async fn exercise_roundtrip(store: &ConfigFragmentsStore<'_>) {
 
     // Absent → None.
     assert!(
-        store.get_fragment(ORG, FragmentScope::Org, "", &frag_name).await.unwrap().is_none()
+        store
+            .get_fragment(ORG, FragmentScope::Org, "", &frag_name)
+            .await
+            .unwrap()
+            .is_none()
     );
 
     // Upsert a document with pins.

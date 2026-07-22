@@ -25,7 +25,7 @@ use ah_logging::logging_config::LoggingConfig;
 use ah_rest_client::network_config::NetworkConfig;
 use ah_tui::tui_config::TuiConfig;
 use anyhow::Result;
-use config_core::{InjectedLayer, load_all, load_all_with_injected, paths};
+use config_core::{InjectedLayer, load_all_with_injected, paths};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -533,6 +533,7 @@ mod tests {
     /// against the specification in `specs/Public/Configuration.md`.
     use super::*;
     use ah_logging::CliLogLevel;
+    use config_core::load_all;
     use serial_test::serial;
 
     fn logging_args() -> ah_logging::CliLoggingArgs {

@@ -965,11 +965,7 @@ pub async fn resolve_session_config(
     let injected = assemble_db_injected_layers(db, selectors)
         .await
         .map_err(|e| anyhow::anyhow!("failed to assemble database config layers: {e}"))?;
-    Ok(config_core::load_all_with_injected(
-        paths,
-        cli_overrides,
-        &injected,
-    )?)
+    config_core::load_all_with_injected(paths, cli_overrides, &injected)
 }
 
 #[cfg(test)]
@@ -1729,7 +1725,7 @@ mod toml_tests {
     /// differing in-tree repo value reported as a conflict.
     #[tokio::test]
     async fn resolve_session_config_injects_db_layers_end_to_end() {
-        use ah_local_db::{NewConfigFragment, Database as Db};
+        use ah_local_db::{Database as Db, NewConfigFragment};
 
         let org = "22222222-2222-2222-2222-222222222222";
         let db = Db::open_in_memory().await.expect("open in-memory db");
