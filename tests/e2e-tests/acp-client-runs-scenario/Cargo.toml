@@ -240,6 +240,11 @@ path = "tests/rest_harness_real_agent.rs"
 harness = true
 
 [[test]]
+name = "rest_multi_participant"
+path = "tests/rest_multi_participant.rs"
+harness = true
+
+[[test]]
 name = "event_capture"
 path = "tests/event_capture.rs"
 harness = true
@@ -363,6 +368,12 @@ ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-scenario-format = { workspace = true }
+
+# Multi-participant E2E (session-sharing + org-context RBAC): mint HS256 JWTs so
+# the REAL DefaultGranteeResolver authorizes each participant from org.toml.
+jsonwebtoken = { version = "10.0", default-features = false, features = [
+  "rust_crypto",
+] }
 
 # LLM API proxy support (for M15-M17 API style tests)
 anthropic-ai-sdk = "0.2"

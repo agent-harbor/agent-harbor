@@ -61,6 +61,7 @@ dependencies = [
  "fs-snapshots-test-harness",
  "fs2",
  "futures",
+ "jsonwebtoken 10.4.0",
  "libc",
  "llm-api-proxy",
  "mock-agent",

@@ -790,6 +790,20 @@ pub async fn create_task(
     // Inject default LLM provider if not specified in request
     let mut request = request;
     request.tenant_id = Some(tenant_ctx.tenant_id().as_ref().to_string());
+
+    // Apply the operator-provisioned ACP launch command (server-side, multi-
+    // tenant-safe). The anti-RCE guard above forbids TENANT-supplied stdio
+    // launch commands in multi-tenant mode; the operator instead pins the
+    // permitted agent command via server config, and we apply it here to any
+    // agent that did not (could not) specify one. Mirrors the
+    // `default_llm_provider_url` operator override below.
+    if let Some(ref override_cmd) = state.config.execution.acp_stdio_launch_command_override {
+        for agent in request.agents.iter_mut() {
+            if agent.acp_stdio_launch_command.is_none() {
+                agent.acp_stdio_launch_command = Some(override_cmd.clone());
+            }
+        }
+    }
     let hosted_byo_request = request
         .task_executor
         .as_ref()
