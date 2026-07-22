@@ -233,6 +233,17 @@ pub async fn spawn_and_initialize(
         .stderr(std::process::Stdio::inherit())
         .kill_on_drop(true);
 
+    // ACP binaries are frequently distribution wrappers (Bubblewrap, npm
+    // launchers, shell scripts) rather than the long-lived protocol process
+    // itself. Give the wrapper and every payload it spawns a dedicated process
+    // group so session shutdown can terminate the whole tree even when the
+    // payload reparents away from the direct `Child` handle.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().process_group(0);
+    }
+
     // SSH-Remote-Sessions: the command-trace passthrough shim rewrites the agent's
     // exec/posix_spawn to route commands to the REMOTE command-exec service. That is
     // correct only for agents that SELF-EXEC their tool command (codex). ACP-delegating
