@@ -137,7 +137,16 @@ fn resolve_terminal_cwd(
 ) -> Option<PathBuf> {
     if remote {
         let requested = requested_cwd?;
-        if requested.is_absolute() {
+        // The remote command-exec daemon runs on a POSIX host (Linux/macOS) and
+        // resolves this cwd against its own `--workdir`, so a `/`-rooted path is
+        // "absolute" in that namespace regardless of the OS this ACP client runs
+        // on. `Path::is_absolute` is host-OS-dependent — on Windows it demands a
+        // drive prefix like `C:\`, so a client-workspace path such as
+        // `/client/workspace` would be treated as relative and forwarded
+        // verbatim instead of relativized. `has_root` keys off the leading root
+        // component and is host-OS-independent; on Unix it is identical to the
+        // previous `is_absolute` check, preserving that behavior byte-for-byte.
+        if requested.has_root() {
             if let Some(default) = default_cwd {
                 if let Ok(relative) = requested.strip_prefix(default) {
                     return (!relative.as_os_str().is_empty()).then(|| relative.to_path_buf());
