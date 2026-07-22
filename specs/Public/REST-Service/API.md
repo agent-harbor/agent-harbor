@@ -669,6 +669,28 @@ Notes:
 
 - `prompt` is a required non-empty text string in the current REST contract. Use `contextFiles` or `taskContextFiles` for additional workspace context; multi-modal ACP content blocks are not accepted by REST task creation.
 
+- `extras` is an optional `ExtrasRequest` (serde default — omitting it falls through to the layered/database defaults, exactly as `manager.auto_answer` is carried on `CreateTaskRequest`). It carries the per-task [Extras](../Extras.md) selection:
+
+  ```json
+  "extras": {
+    "with": [
+      { "name": "figma-wireframing" },
+      { "name": "repo-stats", "version": "1.0.0", "options": { "window": "90d" } }
+    ],
+    "without": ["legacy-linter"],
+    "roles": {
+      "reviewer": {
+        "with": [{ "name": "spec-review" }],
+        "without": []
+      }
+    }
+  }
+  ```
+
+  - Each `with` entry is a structured `{ name, version?, options? }` (not a bare name), so a per-task option map layers over the resolved scope options for that one task. `without` entries are bare names and always win over a simultaneous `with`.
+  - `roles.<role>` carries a per-role `{ with, without }` selection for a session-loop sub-agent (`planning` / `implementation` / `reviewer` / …) or a review role; each role's effective set is `UNION(task session-affecting set, role set)` minus the role's `without`. Only `affects_sessions = true` Extras are eligible per-role.
+  - The server resolves the effective set as `UNION(tenant, workspace, repo defaults)` → these overrides → the monotonic policy floor + paid-SKU entitlement gate + disabled-state clamp. A `state = disabled` Extra is excluded and surfaced with its remediation rather than injected.
+
 - `output` is a required field that configures agent output behavior. See [Output-Modes.md](../Output-Modes.md) for the full definition of each option; this request accepts the following JSON fields:
   - `format`: one of `"text"`, `"basic-text"`, `"json"`, `"stream-json"` (default: `"text"`).
   - `flavor`: one of `"native"`, `"ah"` (default: `"native"`).
@@ -4076,6 +4098,169 @@ The first-run onboarding flow lives under `/api/onboard/*` (note: **outside** th
   - `newlyEnabled`: `true` if this call triggered the activation flow; `false` if it was already active.
   - `activated`: post-call state of the extension.
   - `error`: present on failure (`success: false`); the previous OSSystemExtensionManager flow required admin privileges, the new path does not.
+
+#### Extras
+
+Manage [Extras](../Extras.md) — the unified add-on unit bundling agent-affecting
+pieces (skills / MCP servers / credentials / agent plugins) and workspace UI
+surfaces (`[[ui_plugins]]`). Enablement, per-extra options, and per-scope
+defaults are authoritative in the database (`tenant_extras`,
+`workspace_extra_defaults`, `repo_extra_defaults`); this surface is the REST
+projection the CLI, WebUI, and Marketplace share.
+
+- `GET /api/v1/extras` → list the offered Extras and their enablement state for
+  the caller's effective scopes.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "extras": [
+      {
+        "name": "repo-stats",
+        "title": "Repository Stats",
+        "version": "1.0.0",
+        "description": "Per-repo throughput, review latency, and CI health.",
+        "affectsSessions": true,
+        "state": "enabled",
+        "scopes": ["tenant", "repo"],
+        "options": { "project": "storefront", "window": "30d" }
+      },
+      {
+        "name": "old-metrics",
+        "title": "Old Metrics",
+        "affectsSessions": false,
+        "state": "disabled",
+        "disabledReason": "Removed from the offered catalog on 2026-07-20.",
+        "remediationMd": "Navigate to https://example.com/extras/repo-stats to install the replacement Extra."
+      }
+    ]
+  }
+  ```
+
+  - `state` is `enabled` or `disabled`. A `disabled` entry carries
+    `disabledReason` + `remediationMd` (rendered on the disabled card / by `ah
+extras info`) and is never silently omitted.
+  - `affectsSessions` is the derived classification: session-affecting Extras
+    are selectable per-task and per-role; a `[[ui_plugins]]`-only Extra
+    (`affectsSessions: false`) resolves per-`(tenant, workspace)` and is
+    always-on for that workspace's surfaces.
+
+- `GET /api/v1/extras/{name}` → the Extra's full manifest projection: `title`,
+  `readme`, `skills`, `mcpServers`, `plugins`, `uiPlugins`, required
+  `credentials` (with scopes), the `[[options]]` schema, declared capabilities,
+  `affectsSessions`, `supersededBy`, and — when disabled — `remediationMd`. This
+  is the schema the settings/launch **options dialogs** render as the product's
+  first schema-driven form.
+
+  The `options` schema entries carry `key`, `type` (`string` | `bool` | `int` |
+  `enum` | `secret-ref`), `label`, `description`, `default`, `enum` (for the enum
+  type), and `required`.
+
+- `PUT /api/v1/extras/{name}/options?scope=<tenant|workspace|repo>` → set the
+  stored per-extra option values at a scope, writing `tenant_extras.options` /
+  `workspace_extra_defaults.options` / `repo_extra_defaults.options`. A
+  `secret-ref` option value names a vault credential rather than a plaintext
+  value.
+
+  Request:
+
+  ```json
+  { "options": { "project": "storefront", "window": "90d" } }
+  ```
+
+- `GET /api/v1/extras/defaults?scope=<tenant|workspace|repo>[&workspaceId=…|&repoId=…]`
+  and `PUT /api/v1/extras/defaults` → read and edit the per-scope **default
+  set**. A `PUT` adds or removes an Extra from the scope's default set and may
+  carry its option overrides:
+
+  ```json
+  {
+    "scope": "repo",
+    "repoId": 42,
+    "add": [{ "name": "figma-wireframing" }],
+    "remove": ["legacy-linter"]
+  }
+  ```
+
+  Repo-scope defaults propagate to every workspace that includes the repo; the
+  effective default for a task is `UNION(tenant, workspace, repo)`.
+
+- `POST /api/v1/extras` (add-from-file / install) and `POST
+/api/v1/extras/publish` (gated by `publication.approve`) — install a verified
+  Extra and publish one outward, as specified in EX5/EX6. Installing lands both
+  the Extra's agent pieces and its `[[ui_plugins]]` under the one install path.
+
+Enablement/resolution response shape (as returned when a session is created or
+inspected):
+
+```json
+{
+  "effectiveExtras": [
+    { "name": "figma-wireframing", "version": "1.0.0", "source": "repo-default", "options": {} }
+  ],
+  "excluded": [
+    { "name": "old-metrics", "reason": "disabled", "remediationMd": "…" },
+    { "name": "priv-egress", "reason": "policy-floor" },
+    { "name": "paid-thing", "reason": "not-entitled" }
+  ]
+}
+```
+
+#### Marketplace
+
+- `GET /api/v1/marketplace/extras` → browse the offered Marketplace catalog
+  (signed registry + admin-managed offered set), each entry surfacing its
+  declared capabilities and credential scopes (the audit surface).
+
+The offered catalog is **refreshed by the general admin config reload** (below),
+not a marketplace-specific RPC.
+
+#### Admin Config Reload
+
+- `POST /api/v1/admin/reload` → **admin-gated.** Trigger a general, hot
+  server-configuration reload **without a server restart**. By default it
+  reloads every reloadable subsystem; an optional body/query selects a subset.
+  The response reports the per-subsystem effects. A non-admin or unauthenticated
+  caller is refused (and audit-logged), mirroring the `publication.approve` gate
+  posture.
+
+  Request (optional — omit to reload all subsystems):
+
+  ```json
+  { "subsystems": ["marketplace"] }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "subsystems": {
+      "marketplace": {
+        "catalog": [{ "name": "repo-stats", "version": "1.1.0", "title": "Repository Stats" }],
+        "diff": {
+          "added": [{ "name": "repo-stats", "version": "1.1.0" }],
+          "removed": [{ "name": "old-metrics", "version": "0.9.0" }]
+        },
+        "disabled": [
+          {
+            "name": "old-metrics",
+            "reason": "removed-from-catalog",
+            "remediationMd": "Navigate to https://example.com/extras/repo-stats to install the replacement Extra."
+          }
+        ]
+      }
+    }
+  }
+  ```
+
+  - The **`marketplace` subsystem's contribution** re-scans the signed filesystem
+    registry (`--marketplace <DIR>` / `AH_EXTRAS_MARKETPLACE`) and re-reads the
+    offered set, returning the offered-catalog `added` / `removed` diff versus
+    the previous snapshot. A `removed` in-use Extra drives the removal → disabled
+    flow: dependent enablement rows transition to `state = disabled` (retained,
+    not deleted) with an admin-supplied `remediationMd` — reported under
+    `disabled` — so a session in progress is never silently broken.
 
 ### Authentication Examples
 

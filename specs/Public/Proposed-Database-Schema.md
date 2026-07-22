@@ -589,6 +589,115 @@ CREATE INDEX idx_executors_tenant_status ON executors(tenant_id, status);
 CREATE INDEX idx_executors_os ON executors(tenant_id, os);
 ```
 
+#### 12. tenant_extras
+
+The tenant/team-wide **enabled set** for [Extras](Extras.md), each Extra's
+user-settable options, and its disabled/remediation state. This is the
+authoritative enablement record — it replaces the ephemeral, rewritten-on-change
+plugin-enablement file (see the note below). Follows the `org_sso_configs` /
+`share_grants` precedent: a typed, tenant-scoped row with a JSON `options`
+column.
+
+```sql
+CREATE TABLE tenant_extras (
+    tenant_id TEXT NOT NULL REFERENCES tenants(id),
+    extra_ref TEXT NOT NULL,                -- Extra reference: name[@version]
+
+    state TEXT NOT NULL DEFAULT 'enabled',  -- enabled | disabled
+    options JSONB,                          -- per-extra option values (typed by the manifest [[options]] schema)
+
+    disabled_reason TEXT,                   -- set when state = 'disabled' (e.g. offered catalog entry removed)
+    remediation_md TEXT,                    -- admin-supplied markdown shown on the disabled card / in `ah extras info`
+
+    team_id TEXT,                           -- optional, nullable — future team-scoping (no first-class teams table yet)
+
+    enabled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    PRIMARY KEY (tenant_id, extra_ref)
+);
+
+CREATE INDEX idx_tenant_extras_tenant ON tenant_extras(tenant_id);
+CREATE INDEX idx_tenant_extras_state ON tenant_extras(tenant_id, state);
+```
+
+- `state` drives the removal → disabled state machine: `enabled →
+disabled(reason, remediation) → {re-enabled on re-add | purged on explicit
+removal}`. A `disabled` `affects_sessions = true` Extra is excluded from every
+  session's effective set (never injected); a `disabled` UI-plugin Extra renders
+  a remediation card instead of its live surface.
+- OSS-local uses the nil-UUID `DEFAULT_TENANT_ID`
+  (`00000000-0000-0000-0000-000000000000`, tenant zero); the hosted platform
+  uses real org UUIDs and registers this table into the forced-RLS layer.
+
+#### 13. workspace_extra_defaults
+
+Per-workspace default Extra set + option overrides, keyed on the `workspaces`
+table.
+
+```sql
+CREATE TABLE workspace_extra_defaults (
+    tenant_id TEXT NOT NULL REFERENCES tenants(id),
+    workspace_id BIGINT NOT NULL REFERENCES workspaces(id),
+    extra_ref TEXT NOT NULL,                -- Extra reference: name[@version]
+
+    options JSONB,                          -- per-workspace option overrides
+    team_id TEXT,                           -- optional, nullable — future team-scoping
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    PRIMARY KEY (tenant_id, workspace_id, extra_ref)
+);
+
+CREATE INDEX idx_workspace_extra_defaults_tenant ON workspace_extra_defaults(tenant_id);
+CREATE INDEX idx_workspace_extra_defaults_workspace ON workspace_extra_defaults(tenant_id, workspace_id);
+```
+
+#### 14. repo_extra_defaults
+
+Per-repository default Extra set + option overrides, keyed on the repository
+catalog. Repository defaults apply to every workspace that includes the repo.
+
+```sql
+CREATE TABLE repo_extra_defaults (
+    tenant_id TEXT NOT NULL REFERENCES tenants(id),
+    repo_id BIGINT NOT NULL REFERENCES repos(id),
+    extra_ref TEXT NOT NULL,                -- Extra reference: name[@version]
+
+    options JSONB,                          -- per-repository option overrides
+    team_id TEXT,                           -- optional, nullable — future team-scoping
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    PRIMARY KEY (tenant_id, repo_id, extra_ref)
+);
+
+CREATE INDEX idx_repo_extra_defaults_tenant ON repo_extra_defaults(tenant_id);
+CREATE INDEX idx_repo_extra_defaults_repo ON repo_extra_defaults(tenant_id, repo_id);
+```
+
+The effective default set for a task is `UNION(tenant_extras,
+workspace_extra_defaults, repo_extra_defaults)` (deduped by Extra name), then
+per-task / per-role `--with` / `--without` overrides, then the monotonic policy
+floor + entitlement gate + disabled-state clamp. All three tables live in the
+single `ah-local-db` database (SQLite) with a `migrations/postgres/` twin, so the
+same tables exist in **both** deployments; the platform **extends** the local
+schema rather than owning a separate database. The tenant-scoped tables register
+into the hosted forced-RLS layer (`platform/.../schema/rls.sql` +
+`TENANT_SCOPED_TABLES` in `schema/mod.rs`) alongside `org_sso_configs` /
+`share_grants`.
+
+> **Supersedes the ephemeral plugin-enablement file.** The
+> [Plugin-Framework](Plugin-Framework.md)'s per-`(tenant, plugin)` enablement —
+> historically the ephemeral `AH_PLUGIN_HOST_ENABLEMENT_FILE` plus an in-memory
+> map that was **not** rehydrated on boot — is superseded by rows in these
+> tables. On host reload the enablement file is **regenerated from the
+> database** as a read-only projection, so enablement **survives restart**. A
+> pure `[[ui_plugins]]`-only Extra enables through the same rows, so one model
+> serves both agent-affecting and UI-surface Extras.
+
 ### Dropped Tables
 
 The following tables from the current schema are **dropped**:

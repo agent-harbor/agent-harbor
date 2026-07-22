@@ -583,6 +583,52 @@ Bundle sections participate in the normal precedence layering: a repo-scope
 may add or override bundles by name. `repomix` (or an equivalent) is the packer
 backend — an implementation detail behind the named-bundle contract.
 
+### `[extras]` Section
+
+Default [Extras](Extras.md) declared as a config-layer set, mirroring
+`[bundles.<name>]` and resolved like `manager.auto-answer`:
+
+```toml
+# .agents/config.toml (repo scope) — applies to every workspace including this repo
+[extras]
+default = ["figma-wireframing", "spec-review"]
+```
+
+- `extras.default`: an **array of Extra references** (`name[@version]`) forming
+  the scope's default set. An Extra bundles skill files, MCP servers, plugins,
+  the credentials those pieces require, and workspace UI surfaces
+  (`[[ui_plugins]]`), translated to each agent's native format at launch.
+
+**Config layer vs. the authoritative database.** Enablement, per-extra options,
+and per-scope defaults are **authoritative in the database** when present — the
+`tenant_extras`, `workspace_extra_defaults`, and `repo_extra_defaults` tables
+(see [Proposed-Database-Schema.md](Proposed-Database-Schema.md) and
+[Extras.md → Database-Backed Enablement](Extras.md)). The config-file `[extras]
+default` layers remain the **OSS-local and bootstrap expression** of enablement:
+
+- The **effective default set** is `UNION(tenant defaults, workspace defaults,
+repo defaults)` — the three database scopes contribute additively, not a single
+  winning layer.
+- The config-layer `[extras] default` **seeds** a scope's set only when **no
+  database rows exist** for that scope (the OSS-local / hosted-bootstrap path).
+- The database is authoritative when present: a config file **never** re-enables
+  a database-authoritative `disabled` Extra, nor overrides a floor decision.
+
+Extra grants carry code execution, network egress, and secret access, so they
+are **security-critical** and obey the **monotonic policy floor** (see
+[Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor))
+regardless of source: a lower-trust scope (a repo's `.agents/config.toml`) may
+_add_ a repo-appropriate Extra or _remove_ one, but must not silently grant
+itself a privileged Extra the user/org floor withholds. Removals and narrowing
+always win. Per-task `--with`/`--without` (and their REST/per-role equivalents)
+apply **after** the config layers merge and the database union resolves, exactly
+as `manager.auto-answer` resolves after merge.
+
+Review roles carry their own Extra sets via the `extras` / `with` / `without`
+fields on a `[[review_agents]]` entry; a role's effective set is `UNION(task
+session-affecting set, role set)` minus the role's `without`. Only
+`affects_sessions = true` Extras are eligible per-role.
+
 ### `[manager]` Section
 
 Configuration for the Manager Agent's autonomy surface. The one knob defined here today is
