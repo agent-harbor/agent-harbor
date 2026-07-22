@@ -224,6 +224,63 @@ fn just_test_rust_package_focused_omits_global_helper_pre_build() -> anyhow::Res
     Ok(())
 }
 
+/// Verifies that the dedicated Tilix GUI target uses the same guarded nextest
+/// path as the workspace suite while composing the required Xvfb environment.
+#[test]
+fn just_test_mux_tilix_uses_resource_wrapped_nextest() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "just-test-mux-tilix");
+
+    append_to_log(&log, "Testing test-mux-tilix recipe shape...")?;
+    let workspace_root = match find_workspace_root() {
+        Ok(root) => root,
+        Err(error) => {
+            append_to_log(
+                &log,
+                &format!("ERROR: Could not find workspace root: {error}"),
+            )?;
+            panic_with_log("workspace root is required for this test", &log);
+        }
+    };
+    let justfile = read_justfile(&workspace_root)?;
+    let body = recipe_body(&justfile, "test-mux-tilix").unwrap_or_else(|| {
+        let _ = append_to_log(&log, "ERROR: test-mux-tilix recipe not found in Justfile");
+        panic_with_log("test-mux-tilix recipe not found in Justfile", &log);
+    });
+    append_to_log(&log, &format!("recipe body: {body}"))?;
+
+    for required in [
+        "scripts/run-test-suite.sh",
+        "scripts/rust-test-binary-env.sh",
+        "scripts/xvfb-run-test.sh",
+        "cargo nextest run -p ah-mux",
+        "--profile single",
+        "--features testing",
+        "--test integration_tests",
+        "test(/^tests::gui::test_tilix_comprehensive$/)",
+    ] {
+        assert!(
+            body.contains(required),
+            "test-mux-tilix must include {required:?}; got: {body}; log={} ({} bytes)",
+            log.display(),
+            fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+    }
+    assert!(
+        !body.contains("cargo test"),
+        "test-mux-tilix must not invoke the dev-shell-blocked cargo test runner; \
+         got: {body}; log={} ({} bytes)",
+        log.display(),
+        fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+    );
+
+    append_to_log(
+        &log,
+        "just_test_mux_tilix_uses_resource_wrapped_nextest: PASSED",
+    )?;
+    Ok(())
+}
+
 /// Verifies that the integration-test binary wrapper points spawned helpers at
 /// the active Cargo target directory, including relative target dirs used by
 /// focused campaign runs.

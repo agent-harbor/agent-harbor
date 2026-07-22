@@ -2372,7 +2372,7 @@ test-mux-wezterm:
 # Tests all Tilix multiplexer operations in headless X11 environment
 # The wrapper script handles X11 environment setup automatically
 test-mux-tilix:
-    ./scripts/xvfb-run-test.sh cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture gui::test_tilix
+    "{{ root-dir }}/scripts/run-test-suite.sh" "{{ root-dir }}/scripts/rust-test-binary-env.sh" "{{ root-dir }}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{ root-dir }}" {{ CARGO_DEBUG_ENV }} cargo nextest run -p ah-mux --profile single --features testing --test integration_tests -E "test(/^tests::gui::test_tilix_comprehensive$/)"'
 
 # Run tmux comprehensive test WITHOUT X11/Xvfb (M4: Terminal-only multiplexers)
 # tmux is a PTY-based terminal multiplexer that does NOT need any display server
