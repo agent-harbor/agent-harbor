@@ -146,6 +146,33 @@ async fn wait_for_pid(sup: &PluginHostSupervisor, timeout: Duration) -> u32 {
     }
 }
 
+/// Wait until independent regions contain the same text. The panel id and slot
+/// badge intentionally share the `repo-stats:` prefix; waiting only for the first
+/// panel render can race the separately streamed slot frame.
+async fn wait_for_text_occurrences(
+    runner: &mut tui_testing::TuiTestRunner,
+    needle: &str,
+    minimum: usize,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        runner.read_and_parse().await.ok();
+        let found = runner.find_all_text(needle).len();
+        if found >= minimum {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "Timed out after {timeout:?} waiting for {minimum} occurrences of {needle:?}; \
+                 found {found}. Current screen contents:\n{}",
+                runner.screen_text()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// X9a — flag ON: the REAL `run_dashboard` loop, driven under a PTY against a LIVE
 /// supervised host, composites the plugin panel + status-bar slot into real cells.
 #[tokio::test]
@@ -171,6 +198,11 @@ async fn test_real_dashboard_loop_composites_live_plugin_panel_under_pty() {
         .width(WIDTH)
         .height(HEIGHT)
         .env("AH_TUI_MINIMAL_TERMINAL", "1")
+        // The host running nextest may intentionally export TERM=dumb and
+        // NO_COLOR. This cell asserts the SGR-derived bold attribute, so give
+        // its isolated PTY an explicit styled-terminal capability contract.
+        .env("TERM", "xterm-256color")
+        .env_remove("NO_COLOR")
         .env("AH_EXPERIMENTAL_PLUGINS", "1")
         .env("AH_PLUGIN_TUI_FRAMES_ADDR", addr.to_string())
         .env("AH_TUI_OPEN_ANALYTICS_ON_START", "1")
@@ -198,6 +230,10 @@ async fn test_real_dashboard_loop_composites_live_plugin_panel_under_pty() {
         .wait_for_text("Repository Stats", RENDER_TIMEOUT)
         .await
         .expect("VT-composited live panel title should render in the loop");
+
+    wait_for_text_occurrences(&mut runner, "repo-stats:", 2, RENDER_TIMEOUT)
+        .await
+        .expect("panel tab and independently streamed status slot should both render");
 
     // Refresh the parser and inspect the composited screen.
     runner.read_and_parse().await.ok();
@@ -227,10 +263,13 @@ async fn test_real_dashboard_loop_composites_live_plugin_panel_under_pty() {
     // The composited title carries the BOLD attribute (from the live ANSI SGR 1),
     // proving the cells came through the VT compositor — not a plain string blit.
     let (col, row) = runner.find_text("Repository Stats").expect("composited title present");
-    let bold = runner.screen().cell(row, col).map(|c| c.bold()).unwrap_or(false);
+    let title_cell = runner.screen().cell(row, col);
+    let bold = title_cell.map(|c| c.bold()).unwrap_or(false);
     assert!(
         bold,
-        "composited panel title must be bold (from the live ANSI SGR 1 frame) at ({col},{row})"
+        "composited panel title must be bold (from the live ANSI SGR 1 frame) at \
+         ({col},{row}); cell={title_cell:?}; formatted screen={:?}",
+        runner.screen_contents()
     );
 
     // Clean exit.
@@ -256,6 +295,8 @@ async fn test_real_dashboard_loop_no_plugin_surface_when_flag_off() {
         .width(WIDTH)
         .height(HEIGHT)
         .env("AH_TUI_MINIMAL_TERMINAL", "1")
+        .env("TERM", "xterm-256color")
+        .env_remove("NO_COLOR")
         .env_remove("AH_EXPERIMENTAL_PLUGINS")
         .env("AH_TUI_OPEN_ANALYTICS_ON_START", "1")
         .env("RUST_LOG", "ah_tui=warn")
