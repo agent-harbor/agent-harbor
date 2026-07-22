@@ -1,3 +1,6 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 name: moderated-approve
 description: >-
   Multi-participant moderated-driving (Suggest-and-Approve) over REAL HTTP with
@@ -8,7 +11,6 @@ description: >-
   for a human. A founder approves it and the REAL agent receives the approved
   instruction framed `[from: cora (suggested), approved by rita]`.
 tags: [e2e, multi-participant, session-sharing, moderated-driving, rbac]
-
 participants:
   - id: owner
     kind: owner
@@ -31,7 +33,7 @@ timeline:
   # Owner kicks off the task (delivered as the launch prompt).
   - userInputs:
       - relativeTime: 0
-        input: "start refactoring the parser"
+        input: 'start refactoring the parser'
         as: owner
 
   # Owner mints a suggest-scope share for org members.
@@ -50,7 +52,7 @@ timeline:
   # task.steer, so the auto-within-boundary policy holds it for a human.
   - suggestPropose:
       as: cora
-      input: "please also update the changelog"
+      input: 'please also update the changelog'
       id: p1
       expectAutoApprove: false
 
