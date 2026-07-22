@@ -569,7 +569,7 @@ async fn team_mutation_routes_to_owner() {
         cell_id: CELL.to_string(),
         shard_id: shard.clone(),
         authz: AuthorizationContext {
-            org_id: "t".to_string(),
+            tenant_id: "t".to_string(),
             org_id: "org".to_string(),
             user_id: "u".to_string(),
             team_id: "team".to_string(),
@@ -1063,7 +1063,7 @@ async fn internal_rpc_requires_signed_principal_and_rechecks_membership() {
         cell_id: CELL.to_string(),
         shard_id: shard.clone(),
         authz: AuthorizationContext {
-            org_id: "t".to_string(),
+            tenant_id: "t".to_string(),
             org_id: "org".to_string(),
             user_id: "u".to_string(),
             team_id: "team".to_string(),

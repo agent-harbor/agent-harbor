@@ -1709,10 +1709,10 @@ mod integration_tests {
 
         let pool = db.pool();
 
-        // Verify tenants table has the new platform columns
+        // Verify orgs table has the new platform columns
         verify_table_columns(
             pool,
-            "tenants",
+            "orgs",
             &[
                 "stripe_customer_id",
                 "plan",

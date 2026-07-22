@@ -35,15 +35,15 @@ let
 
     echo "Testing database schema..."
 
-    # Check that tenants table exists
-    sudo -u postgres psql agent_harbor -c "\dt tenants" | grep -q "tenants" || {
-      echo "ERROR: tenants table not found"
+    # Check that orgs table exists
+    sudo -u postgres psql agent_harbor -c "\dt orgs" | grep -q "orgs" || {
+      echo "ERROR: orgs table not found"
       exit 1
     }
 
     # Check that default tenant exists
     sudo -u postgres psql agent_harbor -c \
-      "SELECT id, slug FROM tenants WHERE id = '00000000-0000-0000-0000-000000000000'" | \
+      "SELECT id, slug FROM orgs WHERE id = '00000000-0000-0000-0000-000000000000'" | \
       grep -q "default" || {
       echo "ERROR: default tenant not found"
       exit 1
@@ -375,14 +375,14 @@ makeTest {
     # Insert test data
     production.succeed(
         "sudo -u postgres psql agent_harbor -c "
-        "\"INSERT INTO tenants (id, name, slug) VALUES "
+        "\"INSERT INTO orgs (id, name, slug) VALUES "
         "('11111111-1111-1111-1111-111111111111', 'Test Tenant', 'test-tenant')\""
     )
 
     # Verify data exists
     production.succeed(
         "sudo -u postgres psql agent_harbor -c "
-        "\"SELECT * FROM tenants WHERE slug = 'test-tenant'\" | grep -q 'Test Tenant'"
+        "\"SELECT * FROM orgs WHERE slug = 'test-tenant'\" | grep -q 'Test Tenant'"
     )
 
     # Note: Actual PITR restore would require stopping the database
@@ -458,7 +458,7 @@ makeTest {
     # Insert test data before restart
     basic.succeed(
         "sudo -u postgres psql agent_harbor -c "
-        "\"INSERT INTO tenants (id, name, slug) VALUES "
+        "\"INSERT INTO orgs (id, name, slug) VALUES "
         "('22222222-2222-2222-2222-222222222222', 'Persistent', 'persistent')\""
     )
 
@@ -470,7 +470,7 @@ makeTest {
     # Verify data persisted
     basic.succeed(
         "sudo -u postgres psql agent_harbor -c "
-        "\"SELECT * FROM tenants WHERE slug = 'persistent'\" | grep -q 'Persistent'"
+        "\"SELECT * FROM orgs WHERE slug = 'persistent'\" | grep -q 'Persistent'"
     )
 
     print("✓ Restart and persistence test passed")
