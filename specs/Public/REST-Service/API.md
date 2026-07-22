@@ -689,7 +689,7 @@ Notes:
 
   - Each `with` entry is a structured `{ name, version?, options? }` (not a bare name), so a per-task option map layers over the resolved scope options for that one task. `without` entries are bare names and always win over a simultaneous `with`.
   - `roles.<role>` carries a per-role `{ with, without }` selection for a session-loop sub-agent (`planning` / `implementation` / `reviewer` / …) or a review role; each role's effective set is `UNION(task session-affecting set, role set)` minus the role's `without`. Only `affects_sessions = true` Extras are eligible per-role.
-  - The server resolves the effective set from the merged `extras.enabled.*` keys (the union of the tenant / team / workspace / repo enabled Extras by construction, with fragment `enforced` pins applied during the merge) → these overrides → the paid-SKU entitlement gate + disabled-state clamp. An Extra with an `extra_disabled_state` row is excluded and surfaced with its remediation rather than injected.
+  - The server resolves the effective set from the merged `extras.enabled.*` keys (the union of the tenant / team / workspace / repo enabled Extras by construction, with fragment `enforced` pins applied during the merge) → these overrides → the paid-SKU entitlement gate + disabled-state clamp. An Extra whose merged `extras.disabled.<name>` key is `true` is excluded and surfaced with its `extras.remediation-md.<name>` rather than injected.
 
 - `output` is a required field that configures agent output behavior. See [Output-Modes.md](../Output-Modes.md) for the full definition of each option; this request accepts the following JSON fields:
   - `format`: one of `"text"`, `"basic-text"`, `"json"`, `"stream-json"` (default: `"text"`).
@@ -4109,8 +4109,10 @@ of the `extras` config fragment across the `tenant` | `team` | `workspace` |
 `repo` scopes, merged by the general configuration engine (grants enforced by the
 fragment's `enforced` pins). This surface edits those fragment keys and is the
 REST projection the CLI, WebUI, and Marketplace share; it aligns with how the
-reform edits fragments. Disabled/remediation state is surfaced from the separate
-`extra_disabled_state` operational table, not from configuration.
+reform edits fragments. Disabled/remediation state is configuration too — the
+`extras.disabled.<name>` / `extras.disabled-reason.<name>` /
+`extras.remediation-md.<name>` keys of the same `extras` fragment (set and pinned
+by an admin removal), surfaced here from the merged configuration.
 
 - `GET /api/v1/extras` → list the offered Extras and their enablement state for
   the caller's effective scopes.

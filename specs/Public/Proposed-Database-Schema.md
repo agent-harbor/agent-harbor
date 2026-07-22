@@ -589,59 +589,34 @@ CREATE INDEX idx_executors_tenant_status ON executors(tenant_id, status);
 CREATE INDEX idx_executors_os ON executors(tenant_id, os);
 ```
 
-#### 12. extra_disabled_state
+#### 12. Extras: no bespoke tables (all state is configuration)
 
-Runtime **operational** state for the [Extras](Extras.md) removal → disabled →
-remediation flow. This is the **only** Extras-specific table. Extras enablement
-and per-extra options are **not** stored here — they live in the reform's
-`config_fragments` table as the `extras` fragment (`extras.enabled.<name>` /
-`extras.options.<name>.<key>` keys at the `tenant` | `team` | `workspace` | `repo`
-scopes; see
+The [Extras](Extras.md) subsystem adds **no tables of its own**. Enablement,
+per-extra options, **and** the admin disabled/remediation state all live in the
+reform's `config_fragments` table as the `extras` fragment
+(`(tenant_id, scope, scope_key, fragment_name = "extras")` at the
+`tenant` | `team` | `workspace` | `repo` scopes; see
 [Configuration.md → Database Configuration Source](Configuration.md#database-configuration-source)
-and [Extras.md → Database-Backed Enablement](Extras.md)). Disabled state is kept
-separate because it is driven by admin removal + catalog reload — operational
-state, not user-authored configuration — so the resolver consults it
-**alongside** the merged configuration to exclude disabled Extras and surface
-their remediation.
+and [Extras.md → Configuration-Backed Enablement](Extras.md)):
 
-```sql
-CREATE TABLE extra_disabled_state (
-    tenant_id TEXT NOT NULL REFERENCES tenants(id),
-    scope TEXT NOT NULL,                    -- tenant | team | workspace | repo
-    scope_key TEXT,                         -- entity within the scope (team_id / workspace_id / repo key; NULL for tenant)
-    extra_ref TEXT NOT NULL,                -- Extra reference: name[@version]
+- **Enablement** — `extras.enabled.<name> = true | false`.
+- **Options** — `extras.options.<name>.<key> = <value>`.
+- **Disabled state** — `extras.disabled.<name> = true` with
+  `extras.disabled-reason.<name>` and `extras.remediation-md.<name>`. Disabled
+  state is configuration too: an admin's removal is a configuration act that drives
+  the server's in-memory behavior and the end-user surface. On removal the
+  tenant/team fragment sets `extras.disabled.<name> = true` and **pins** it (in the
+  fragment's `enforced` array), so no higher-precedence layer can resurrect a
+  removed Extra — the pin is the fail-safe. Re-adding clears the disabled keys.
 
-    disabled_reason TEXT NOT NULL,          -- set on removal (e.g. offered catalog entry removed)
-    remediation_md TEXT,                    -- admin-supplied markdown shown on the disabled card / in `ah extras info`
+The general configuration engine merges the fragment across scopes; the resolver
+excludes any Extra whose merged `extras.disabled.<name>` is `true` and surfaces its
+remediation. Because these are ordinary fragment keys, they inherit the reform's
+provenance, `ah config <key> --explain`, and pin semantics with no extras-specific
+storage or inspection path.
 
-    disabled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-
-    PRIMARY KEY (tenant_id, scope, scope_key, extra_ref)
-);
-
-CREATE INDEX idx_extra_disabled_state_tenant ON extra_disabled_state(tenant_id);
-```
-
-- The resolver excludes any Extra with a matching `extra_disabled_state` row for
-  the resolved scope: a `disabled` `affects_sessions = true` Extra is never
-  injected into a session; a `disabled` UI-plugin Extra renders a remediation card
-  instead of its live surface. Re-adding the Extra clears the row.
-- The table lives in the single `ah-local-db` database (SQLite `state.db`) with a
-  `migrations/postgres/` twin, so it exists in **both** deployments; the platform
-  **extends** the local schema rather than owning a separate database. It
-  registers into the hosted forced-RLS layer (`platform/.../schema/rls.sql` +
-  `TENANT_SCOPED_TABLES` in `schema/mod.rs`) alongside `org_sso_configs` /
-  `share_grants`. OSS-local uses the nil-UUID `DEFAULT_TENANT_ID`
-  (`00000000-0000-0000-0000-000000000000`, tenant zero); the hosted platform uses
-  real org UUIDs.
-
-> **Enablement/options are configuration, not tables.** The former
-> `tenant_extras`, `workspace_extra_defaults`, and `repo_extra_defaults` tables
-> are **removed**. Extras enablement and options are `extras.enabled.<name>` /
-> `extras.options.<name>.<key>` keys in the reform's `config_fragments` `extras`
-> fragment, merged by the general configuration engine (the effective default set
-> is the union of the scopes' enabled Extras by construction; grants are enforced
-> by fragment `enforced` pins). The [Plugin-Framework](Plugin-Framework.md)'s
+> **The former `tenant_extras`, `workspace_extra_defaults`, and
+> `repo_extra_defaults` tables are removed.** The [Plugin-Framework](Plugin-Framework.md)'s
 > per-`(tenant, plugin)` enablement is likewise the resolved `extras.enabled.<name>`
 > keys — its historical ephemeral `AH_PLUGIN_HOST_ENABLEMENT_FILE` is regenerated
 > from the merged configuration on reload as a read-only projection, so enablement
