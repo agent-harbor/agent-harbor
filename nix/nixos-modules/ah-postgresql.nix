@@ -199,23 +199,23 @@ let
     -- Create tenant partitioning function (for future use)
     -- This allows efficient tenant isolation via PostgreSQL native partitioning
     -- See: https://www.postgresql.org/docs/current/ddl-partitioning.html
-    CREATE OR REPLACE FUNCTION create_tenant_partition(tenant_id UUID)
+    CREATE OR REPLACE FUNCTION create_tenant_partition(org_id UUID)
     RETURNS void AS $$
     DECLARE
       partition_name TEXT;
     BEGIN
-      partition_name := 'tasks_' || REPLACE(tenant_id::TEXT, '-', '_');
+      partition_name := 'tasks_' || REPLACE(org_id::TEXT, '-', '_');
 
       -- Example: Create partition for tasks table
       -- Uncomment when table partitioning is enabled
       -- EXECUTE format('CREATE TABLE IF NOT EXISTS %I PARTITION OF tasks FOR VALUES IN (%L)',
-      --                partition_name, tenant_id);
+      --                partition_name, org_id);
     END;
     $$ LANGUAGE plpgsql;
 
     -- Bootstrap default tenant (tenant zero)
     -- This is created by migration 20260208000002, but we ensure it exists
-    INSERT INTO tenants (id, name, slug, status)
+    INSERT INTO orgs (id, name, slug, status)
     VALUES ('00000000-0000-0000-0000-000000000000', 'Default', 'default', 'active')
     ON CONFLICT (id) DO NOTHING;
   '';

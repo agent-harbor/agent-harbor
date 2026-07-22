@@ -305,7 +305,7 @@ pub async fn handle_cross_agent_request(
     let sources = LiveDirectorySources::new(
         state.session_store.clone(),
         state.db.clone(),
-        tenant_ctx.tenant_id().as_str().to_string(),
+        tenant_ctx.org_id().as_str().to_string(),
         allow_unscoped,
         Some(workspace_root_buf.clone()),
     );
@@ -585,15 +585,15 @@ async fn dispatch_human(
         ));
     };
 
-    let tenant_id = tenant_ctx.tenant_id().as_str().to_string();
+    let org_id = tenant_ctx.org_id().as_str().to_string();
     // Retarget the notification to the request's tenant (the bridge stamps the
     // OSS single-tenant default in the role recipient).
     if let NotificationRecipient::Role {
-        tenant_id: role_tenant,
+        org_id: role_tenant,
         ..
     } = &mut notif.recipient
     {
-        *role_tenant = tenant_id.clone();
+        *role_tenant = org_id.clone();
     }
 
     let router = BasicNotificationRouter::with_resolver_and_awaiters(
@@ -601,7 +601,7 @@ async fn dispatch_human(
         state.notification_sinks.clone(),
         resolver,
         state.notification_awaiters.clone(),
-        tenant_id,
+        org_id,
     );
 
     if !request.await_reply {

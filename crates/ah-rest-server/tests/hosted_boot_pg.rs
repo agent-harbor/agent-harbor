@@ -206,7 +206,7 @@ fn bearer_for(user_id: &str, email: &str) -> String {
     let claims = AccessTokenClaims {
         sub: user_id.to_string(),
         email: email.to_string(),
-        tenant_id: None,
+        org_id: None,
         org_id: None,
         role: None,
         iss: config.issuer.clone(),

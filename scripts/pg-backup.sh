@@ -6,7 +6,7 @@
 #
 # This script performs PostgreSQL backups with support for:
 # - Full database backups using pg_dump
-# - Tenant-specific backups (single tenant or all tenants)
+# - Tenant-specific backups (single tenant or all orgs)
 # - Compression (gzip, zstd)
 # - Encryption (optional, using GPG)
 # - S3/cloud storage upload (using AWS CLI or rclone)
@@ -273,12 +273,12 @@ backup_full() {
 
 # Perform tenant-specific backup
 backup_tenant() {
-  local tenant_id="$1"
-  local backup_file="${OUTPUT_DIR}/agent_harbor_tenant_${tenant_id}_${TIMESTAMP}.sql"
+  local org_id="$1"
+  local backup_file="${OUTPUT_DIR}/agent_harbor_tenant_${org_id}_${TIMESTAMP}.sql"
   local final_file="$backup_file"
 
   log "Starting tenant backup..."
-  log "Tenant ID: $tenant_id"
+  log "Tenant ID: $org_id"
   log "Database: $PGDATABASE"
   log "Host: $PGHOST:$PGPORT"
 
@@ -286,17 +286,17 @@ backup_tenant() {
   export PGPASSWORD
   local tenant_exists
   tenant_exists=$(psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" \
-    -t -c "SELECT EXISTS(SELECT 1 FROM tenants WHERE id = '$tenant_id'::UUID);" |
+    -t -c "SELECT EXISTS(SELECT 1 FROM orgs WHERE id = '$org_id'::UUID);" |
     tr -d '[:space:]')
 
   if [[ "$tenant_exists" != "t" ]]; then
-    fatal "Tenant not found: $tenant_id" 3
+    fatal "Tenant not found: $org_id" 3
   fi
 
   # Create a temporary SQL script to export tenant data
-  local temp_script="${OUTPUT_DIR}/tenant_backup_${tenant_id}_${TIMESTAMP}.tmp.sql"
+  local temp_script="${OUTPUT_DIR}/tenant_backup_${org_id}_${TIMESTAMP}.tmp.sql"
   cat >"$temp_script" <<EOF
--- Backup for tenant: $tenant_id
+-- Backup for tenant: $org_id
 -- Generated: $(date -Iseconds)
 
 BEGIN;
@@ -305,14 +305,14 @@ BEGIN;
 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 
 -- Export tenant record
-COPY (SELECT * FROM tenants WHERE id = '$tenant_id'::UUID) TO STDOUT WITH (FORMAT CSV, HEADER);
+COPY (SELECT * FROM orgs WHERE id = '$org_id'::UUID) TO STDOUT WITH (FORMAT CSV, HEADER);
 
 -- Export tenant data from all tables
 \echo 'Exporting tenant data...'
 
 EOF
 
-  # Tables with tenant_id (from migration)
+  # Tables with org_id (from migration)
   local tenant_tables=(
     "repos" "workspaces" "agents" "runtimes" "tasks"
     "sessions" "task_launch_params" "drafts" "events"
@@ -322,7 +322,7 @@ EOF
   for table in "${tenant_tables[@]}"; do
     cat >>"$temp_script" <<EOF
 -- Export $table
-COPY (SELECT * FROM $table WHERE tenant_id = '$tenant_id'::UUID) TO STDOUT WITH (FORMAT CSV, HEADER);
+COPY (SELECT * FROM $table WHERE org_id = '$org_id'::UUID) TO STDOUT WITH (FORMAT CSV, HEADER);
 
 EOF
   done
@@ -358,26 +358,26 @@ EOF
   fi
 
   # Write metadata
-  write_metadata "$final_file" "tenant" "$tenant_id"
+  write_metadata "$final_file" "tenant" "$org_id"
 
   echo "$final_file"
 }
 
-# Backup all tenants
+# Backup all orgs
 backup_all_tenants() {
-  log "Starting backup for all tenants..."
+  log "Starting backup for all orgs..."
 
   export PGPASSWORD
   local tenant_ids
   tenant_ids=$(psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" \
-    -t -c "SELECT id FROM tenants WHERE status = 'active';" |
+    -t -c "SELECT id FROM orgs WHERE status = 'active';" |
     grep -v '^$' | tr -d '[:space:]')
 
   local backup_files=()
-  for tenant_id in $tenant_ids; do
-    log "Backing up tenant: $tenant_id"
+  for org_id in $tenant_ids; do
+    log "Backing up tenant: $org_id"
     local backup_file
-    backup_file=$(backup_tenant "$tenant_id")
+    backup_file=$(backup_tenant "$org_id")
     backup_files+=("$backup_file")
   done
 
@@ -388,7 +388,7 @@ backup_all_tenants() {
 write_metadata() {
   local backup_file="$1"
   local backup_type="$2"
-  local tenant_id="$3"
+  local org_id="$3"
 
   local metadata_file="${backup_file}.metadata.json"
 
@@ -396,7 +396,7 @@ write_metadata() {
 {
   "timestamp": "$(date -Iseconds)",
   "backup_type": "$backup_type",
-  "tenant_id": "$tenant_id",
+  "org_id": "$org_id",
   "database": "$PGDATABASE",
   "host": "$PGHOST",
   "port": $PGPORT,
@@ -571,7 +571,7 @@ main() {
     ;;
   tenant)
     if [[ -z "$TENANT_ID" ]]; then
-      # Backup all tenants
+      # Backup all orgs
       mapfile -t backup_files < <(backup_all_tenants)
     else
       # Backup specific tenant

@@ -64,7 +64,7 @@ fn platform_scope(scope: OssShareScope) -> PlatformShareScope {
 /// Build the platform metering input ([`ShareOpenRecord`]) from an OSS open event.
 fn open_record(event: &ShareOpenEvent) -> ShareOpenRecord {
     ShareOpenRecord {
-        tenant_id: event.tenant_id.clone(),
+        org_id: event.org_id.clone(),
         session_id: event.session_id.clone(),
         grant_id: event.grant_id.clone(),
         actor: event.actor.clone(),
@@ -76,7 +76,7 @@ fn open_record(event: &ShareOpenEvent) -> ShareOpenRecord {
 /// event (the gate consults only the tenant, grantee identity, and audience scope).
 fn login_request(event: &ShareOpenEvent) -> ShareLoginRequest {
     ShareLoginRequest {
-        tenant_id: event.tenant_id.clone(),
+        org_id: event.org_id.clone(),
         actor: event.actor.clone(),
         scope: platform_scope(event.scope),
     }
@@ -94,7 +94,7 @@ impl ConcurrentShareMeter for ShareMeter {
             tracing::warn!(
                 target: "ah_audit",
                 event = "share_open_metering_failed",
-                tenant_id = %event.tenant_id,
+                org_id = %event.org_id,
                 session_id = %event.session_id,
                 class = event.class.as_str(),
                 error = %err,
@@ -134,7 +134,7 @@ mod tests {
 
     fn event(scope: OssShareScope, class: ShareParticipantClass) -> ShareOpenEvent {
         ShareOpenEvent {
-            tenant_id: "org-1".into(),
+            org_id: "org-1".into(),
             session_id: "sess-1".into(),
             grant_id: "grant-1".into(),
             actor: Some("user-42".into()),
@@ -176,7 +176,7 @@ mod tests {
     fn open_record_carries_the_metering_fields() {
         let ev = event(OssShareScope::SignedIn, ShareParticipantClass::Driver);
         let rec = open_record(&ev);
-        assert_eq!(rec.tenant_id, "org-1");
+        assert_eq!(rec.org_id, "org-1");
         assert_eq!(rec.session_id, "sess-1");
         assert_eq!(rec.grant_id, "grant-1");
         assert_eq!(rec.actor.as_deref(), Some("user-42"));
@@ -187,7 +187,7 @@ mod tests {
     fn login_request_carries_tenant_actor_scope() {
         let ev = event(OssShareScope::OrgMembers, ShareParticipantClass::Viewer);
         let req = login_request(&ev);
-        assert_eq!(req.tenant_id, "org-1");
+        assert_eq!(req.org_id, "org-1");
         assert_eq!(req.actor.as_deref(), Some("user-42"));
         assert_eq!(req.scope, PlatformShareScope::OrgMembers);
         // An anonymous open drops the actor (the gate treats it as un-authenticated).

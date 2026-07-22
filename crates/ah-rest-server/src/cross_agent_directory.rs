@@ -182,7 +182,7 @@ impl LiveDirectorySources {
     async fn resolve_executor_to_running_session(&self, executor_id: &str) -> Option<String> {
         use ah_local_db::models::SessionStore as DbSessionStore;
         let tenant = ah_local_db::TenantContext::new(
-            ah_local_db::TenantId::new(self.tenant_id.clone()).unwrap_or_default(),
+            ah_local_db::TenantId::new(self.org_id.clone()).unwrap_or_default(),
         );
         let store = DbSessionStore::new(self.db.pool(), &tenant);
         // (a) The executor id is itself a running session (the self-hosted /

@@ -109,7 +109,7 @@ impl TaskController for RecordingController {
 
 fn make_task_request() -> CreateTaskRequest {
     CreateTaskRequest {
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         prompt: "cross-agent messaging".into(),
         repo: RepoConfig {
@@ -265,7 +265,7 @@ fn principal(sub: &str) -> Claims {
         exp: 9_999_999_999,
         iss: None,
         aud: None,
-        tenant_id: None,
+        org_id: None,
         project_id: None,
         roles: vec![],
     }
@@ -478,7 +478,7 @@ async fn test_cross_agent_message_to_human_parks_and_resumes() {
     let awaiters = state.notification_awaiters.clone();
     let responder = tokio::spawn(async move {
         let recipient = NotificationRecipient::Role {
-            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
             role: "sre".to_string(),
         };
         let filters = ListNotificationsFilters {
