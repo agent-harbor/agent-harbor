@@ -15,6 +15,37 @@
 #      memory and prevent the test suite from OOM-killing the host.
 #      When enabled, compilation runs outside the cgroup to avoid throttling.
 #
+# ── Why the resource guard exists (read this if you hit it) ─────────────────
+#
+# A nextest setup script, scripts/check-test-resource-guard.sh, HARD-FAILS any
+# `cargo nextest`/`cargo test` invocation that did NOT come through this
+# wrapper. That is intentional, and it exists because of #1 above:
+#
+#   PTY/TUI/recorder tests drive `tmux`. Without the per-worktree
+#   TMUX_TEST_SOCKET this script sets, two checkouts (or a leftover wedged
+#   worktree) running tests at once share ONE tmux server and CROSS-FIRE —
+#   panes, windows, and agent processes from one worktree leak into another's
+#   captures. The classic symptom is a test that passes in isolation but
+#   "flakes" under load. Running bare `cargo nextest` skips this isolation
+#   (plus the cgroup cap and the xvfb/env setup), so it reintroduces exactly
+#   that class of phantom failure.
+#
+# THE FIX WHEN YOU HIT THE GUARD is to run through a `just test-*` target
+# (they all call this wrapper): `just test-rust`, or narrow with
+# `just test-rust-package <crate>` / `just test-rust-single <name>`. Do NOT
+# drop down to bare cargo. If `just test-rust` is too broad or fills the disk,
+# that is a reason to narrow the `just` target, not to bypass the wrapper.
+#
+# ── How it CAN be bypassed (and why you usually shouldn't) ──────────────────
+#
+# The guard honours AH_TEST_RESOURCE_GUARD=1 as an escape hatch, so
+# `AH_TEST_RESOURCE_GUARD=1 cargo nextest run ...` will run. It is only safe
+# when you KNOW no other worktree is running tests and you are not running
+# PTY/TUI/recorder tests concurrently (e.g. a one-off already inside a
+# wrapped shell). Reaching for it just to "run cargo directly" is how you
+# manufacture cross-worktree flakes and then waste hours chasing phantom
+# bugs — prefer the `just` targets in essentially all cases.
+#
 # Usage:
 #   ./scripts/run-test-suite.sh <command> [args...]
 #   ./scripts/run-test-suite.sh ./scripts/xvfb-run-test.sh cargo nextest run ...
