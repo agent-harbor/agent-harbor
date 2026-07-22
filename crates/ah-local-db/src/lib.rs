@@ -9,6 +9,7 @@
 pub mod admission;
 pub mod command_journal;
 pub mod commands;
+pub mod config_files;
 pub mod config_fragments;
 pub mod connection;
 pub mod crash_recovery;
@@ -156,6 +157,12 @@ pub use resource_intents::{
 pub use config_fragments::{
     ConfigFragment, ConfigFragmentsStore, FragmentScope, NewConfigFragment, assemble_documents,
 };
+/// CFG7 database virtual-files source: named-file store keyed by
+/// `(org_id, scope, scope_key, name)` that holds the content an `ah-db://`
+/// file-reference points at (a reviewer prompt, an org constraints spec, a
+/// person's profile prose). Credentials/secrets are deliberately NOT stored
+/// here — they stay on the encrypted vault credential-sync path.
+pub use config_files::{ConfigFile, ConfigFilesStore, FileScope, NewConfigFile};
 /// Persisted per-command consent records for untrusted `[branch]` lifecycle
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.

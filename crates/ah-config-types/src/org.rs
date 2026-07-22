@@ -68,7 +68,10 @@ pub struct OrgConfig {
     pub name: Option<String>,
 
     /// Optional pointer to the org's mission/constraints spec. A plain workspace
-    /// path (committed in-tree) or a file-reference URI (resolved via CFG7).
+    /// path (committed in-tree) or a file-reference URI resolved at use-time
+    /// through the CFG7 file-reference resolver (`ah-file-ref`): `ah-db://$org|$team/<name>`
+    /// for an admin-managed virtual file, or `ah-lib://<path>` for a built-in
+    /// asset. Not secret-bearing, so it is virtual-file eligible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraints_spec: Option<String>,
 
@@ -151,8 +154,9 @@ pub struct OrgPerson {
     pub about: Option<String>,
 
     /// Alternatively reference the profile as a file (plain workspace path or a
-    /// file-reference URI such as `ah-db://$org/...`). Resolution of the URI
-    /// schemes is CFG7; inline `about` takes precedence when both are set.
+    /// file-reference URI such as `ah-db://$org/...`). Resolved at use-time
+    /// through the CFG7 file-reference resolver (`ah-file-ref::FileRefResolver`);
+    /// inline `about` takes precedence when both are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about_file: Option<String>,
 }

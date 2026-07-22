@@ -171,9 +171,11 @@ pub struct Person {
     #[serde(default)]
     pub about: Option<String>,
     /// Optional file reference for the profile (plain workspace path or a
-    /// file-reference URI such as `ah-db://$org/...`). Resolution of the URI
-    /// schemes is CFG7; inline [`Person::about`] takes precedence when both are
-    /// set. Carried for round-tripping; not consulted by the CFG2 preamble.
+    /// file-reference URI such as `ah-db://$org/...`). The URI schemes are
+    /// resolved at use-time by the CFG7 file-reference resolver
+    /// (`ah-file-ref::FileRefResolver`) in the content-loading subsystem; this
+    /// pure crate keeps no DB/async dependency, so it only carries the raw
+    /// reference. Inline [`Person::about`] takes precedence when both are set.
     #[serde(default)]
     pub about_file: Option<String>,
 }
@@ -828,7 +830,9 @@ impl OrgContext {
     ///
     /// NOTE: only the inline `about` is consulted here; resolving
     /// [`Person::about_file`] (plain paths and the `ah-db://`/`ah-lib://`
-    /// file-reference schemes) is deferred to CFG7.
+    /// file-reference schemes) is done by the CFG7 file-reference resolver
+    /// (`ah-file-ref`) in the async content-loading subsystem, which has the
+    /// DB pool + ah-lib loader this pure crate deliberately lacks.
     pub fn people_prose_preamble_from_config(&self) -> Option<String> {
         let mut sections: Vec<String> = Vec::new();
         for person in &self.people {

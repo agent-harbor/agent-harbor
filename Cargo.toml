@@ -98,6 +98,8 @@ members = [
   "crates/ah-executor-features",
   # Extras — user-defined agent capability bundles (manifest + resolver)
   "crates/ah-extras",
+  # CFG7: shared file-reference resolver (ah-db:// virtual files + ah-lib:// assets)
+  "crates/ah-file-ref",
   "crates/ah-fleet-orchestrator",
   "crates/ah-fleetctl",
   "crates/ah-followerd",
@@ -391,6 +393,7 @@ ah-hang-diag-fixtures = { path = "./crates/ah-hang-diag-fixtures" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
+ah-file-ref = { path = "./crates/ah-file-ref" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }

@@ -345,54 +345,91 @@
 
 ** CFG7: File-reference resolution and virtual files
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CFG3 CFG4
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Add a shared file-reference resolver recognizing the `ah-db://$org/<name>`
+    - [X] Add a shared file-reference resolver recognizing the `ah-db://$org/<name>`
       and `ah-db://$team/<name>` and `ah-lib://<path>` schemes (`$org`/`$team`
       resolve to the caller's current org/team; the scheme is extensible to
       `$workspace`/`$repo`), leaving plain paths resolved per-host as today.
-    - [ ] Add a dual-authored `config_files` virtual-files table (SQLite +
+      (New crate `crates/ah-file-ref`: `FileRef::parse` (scheme parse +
+      path-traversal guard), `DbScopeSelector` ($org/$team/$workspace/$repo),
+      `FileRefResolver::resolve`/`resolve_config_key`, `ScopeContext`,
+      `ResolvedFile`/`FileRefSource`. Plain paths stay per-host.)
+    - [X] Add a dual-authored `config_files` virtual-files table (SQLite +
       Postgres twin, tenant RLS on the hosted plane) keyed by
       `(org_id, scope, scope_key, name)` with `content`, `content_type`,
       `version`, `updated_by`/`updated_at`; add a store to CRUD a named virtual
       file and read its content for a resolved scope.
-    - [ ] Route the consumers that should support virtual files through the
+      (Migration `20260723000001_add_config_files` (SQLite + postgres twin,
+      mirrors config_fragments; scope CHECK ∈ org|team|workspace|repo);
+      `crates/ah-local-db/src/config_files.rs` `ConfigFilesStore`
+      get/read_content/list/upsert/delete. Hosted RLS: `config_files` added to
+      `tenant_tables[]` in the platform `rls.sql` — same org_id forced-RLS as
+      config_fragments.)
+    - [X] Route the consumers that should support virtual files through the
       resolver: `[[org.people]].about-file`, `[org].constraints-spec`,
       review-agent prompt files, and `ah-lib` overlay assets — preserving each
       consumer's fail-open/closed behavior and path-traversal guards.
-    - [ ] Keep credentials/secrets OUT of virtual files: `[[llm-provider]].api-key-file`,
+      (`ah-lib://` is genuinely routed through the real overlay→base→embedded
+      chain via new `AhLib::load_path`. NOTE — HONEST SCOPE: `about-file` /
+      `constraints-spec` / review-prompt config values have NO existing *runtime*
+      content-loading call site today (org-context is a pure, async-free crate;
+      review.rs loads reviewer prompts by name through `AhLib` typed helpers, not
+      via config file-reference values). The shared resolver + classification are
+      the entry point those consumers will use once the async content-loading
+      subsystem that injects them exists; the config-type docs point at the
+      resolver. So this deliverable is complete for `ah-lib` at runtime and
+      wired-by-contract (not yet a live runtime path) for the DB-backed doc
+      consumers.)
+    - [X] Keep credentials/secrets OUT of virtual files: `[[llm-provider]].api-key-file`,
       executor/proxy cert+key paths, `token-encryption-key-path`, and
       `[secret-shielding.secrets].from-files` bodies stay on the existing
       encrypted team credential-sync (vault) path; document the boundary.
-    - [ ] Leave host paths/directories (output, log, cache, recordings, VM image,
+      (`classify_file_ref_key` → `FileRefKeyClass::CredentialVaultOnly` refuses to
+      serve secret-bearing keys from the store even when a matching `ah-db://`
+      value is seeded — asserted by `test_credentials_excluded_from_virtual_files`
+      over 7 secret keys; boundary documented in `config_files.rs` + `ah-file-ref`.)
+    - [X] Leave host paths/directories (output, log, cache, recordings, VM image,
       scan dirs) resolved per-host, unchanged.
-    - [ ] Expose creating/editing org- and team-scoped virtual files through a
+      (`FileRefKeyClass::HostPath`; asserted by
+      `test_plain_path_and_host_dirs_resolve_per_host_unchanged` — host filesystem
+      content wins and the store is never consulted for plain paths.)
+    - [~] Expose creating/editing org- and team-scoped virtual files through a
       projection, reusing the platform capability gating from CFG5.
+      (DEFERRED to follow CFG5 — CFG5 is not yet implemented. The durable store
+      (`upsert_file`/`delete_file`) + resolver are in place; a clearly-marked
+      CFG5-projection seam is left in `config_files.rs` and the `ah-file-ref`
+      module docs. No UI/endpoint wired yet.)
 
 *** Verification
     - test_name: test_ah_db_scheme_resolves_org_and_team_virtual_files
       description: `ah-db://$org/<name>` and `ah-db://$team/<name>` resolve to the virtual-file content for the caller's current org and team.
-      status: pending
+      status: passing
+      file: crates/ah-file-ref/src/lib.rs
 
     - test_name: test_ah_lib_scheme_resolves_overlay_then_embedded
       description: `ah-lib://<path>` resolves through the overlay chain (overlay dir → base dir → embedded).
-      status: pending
+      status: passing
+      file: crates/ah-file-ref/src/lib.rs
 
     - test_name: test_plain_path_and_host_dirs_resolve_per_host_unchanged
       description: Plain file/dir references (including output/log/cache dirs) resolve per-host exactly as before, without consulting the virtual-files store.
-      status: pending
+      status: passing
+      file: crates/ah-file-ref/src/lib.rs
 
     - test_name: test_credentials_excluded_from_virtual_files
       description: Secret-bearing keys (api-key-file, cert/key/token paths, from-files bodies) are not served from the virtual-files store and remain on the vault path.
-      status: pending
+      status: passing
+      file: crates/ah-file-ref/src/lib.rs
 
     - test_name: test_virtual_file_name_traversal_guard_and_fail_open
       description: Virtual-file names are validated against path traversal, and an absent virtual file preserves the consumer's fail-open behavior.
-      status: pending
+      status: passing
+      file: crates/ah-file-ref/src/lib.rs
 
 * References
   - [[file:Configuration.md][Configuration.md]] — normative configuration model (precedence, generalized pins, database source, file-reference schemes, org sections)

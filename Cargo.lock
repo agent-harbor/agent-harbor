@@ -1825,6 +1825,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-file-ref"
+version = "0.4.0"
+dependencies = [
+ "ah-lib-loader",
+ "ah-local-db",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ah-fleet-orchestrator"
 version = "0.4.0"
 dependencies = [
@@ -7204,7 +7216,6 @@ name = "detours-rs"
 version = "0.2.0"
 source = "git+https://github.com/blocksense-network/detours-rs.git?rev=d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014#d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014"
 dependencies = [
- "cc",
  "windows 0.48.0",
 ]
 

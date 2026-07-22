@@ -1,0 +1,21 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-file-ref"
+description = "Shared file-reference resolver: ah-db:// virtual files, ah-lib:// assets, and per-host plain paths (Configuration-System Reform CFG7)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ah-lib-loader = { workspace = true }
+ah-local-db = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }

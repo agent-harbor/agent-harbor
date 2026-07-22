@@ -214,6 +214,28 @@ impl AhLib {
     /// Load an asset from `{category}/{filename}`.
     fn load(&self, category: &str, filename: &str) -> Result<String, AhLibError> {
         let relative = format!("{category}/{filename}");
+        self.load_path(&relative)
+    }
+
+    /// Load an asset by its full crate-relative path (e.g.
+    /// `review-agents/Security-Reviewer.md`) through the same overlay → base →
+    /// embedded resolution as the typed helpers.
+    ///
+    /// This is the entry point the CFG7 file-reference resolver uses for the
+    /// `ah-lib://<path>` scheme (Configuration.md §"File references and virtual
+    /// files"): a config value naming an ah-lib asset resolves through exactly
+    /// this overlay chain, so an overlay or base override wins over the embedded
+    /// default identically to the typed helpers. On a `NotFound` the caller
+    /// keeps its own fail-open/closed behavior.
+    ///
+    /// The `{category}` reported on [`AhLibError::NotFound`] is the parent path
+    /// (everything before the last `/`), and `{name}` the final component.
+    pub fn load_path(&self, relative: &str) -> Result<String, AhLibError> {
+        let (category, filename) = match relative.rsplit_once('/') {
+            Some((c, f)) => (c.to_string(), f.to_string()),
+            None => (String::new(), relative.to_string()),
+        };
+        let relative = relative.to_string();
 
         // 1. Check overlay first
         if let Some(ref overlay) = self.overlay_path {
