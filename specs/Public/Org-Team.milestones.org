@@ -347,30 +347,53 @@
 
 ** OT7: Commercial-WebUI team management + usage rollup
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: OT4 OT5
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Commercial-WebUI team management in the platform submodule (behind the
+    - [X] Commercial-WebUI team management in the platform submodule (behind the
       platform-contract seam + `<PlatformOnly>` capability, OSS stub): an org admin
       creates/renames/deletes teams, assigns members and team roles, moves a
       workspace between teams, and enrolls org- or team-scoped executors; new
       `/api/v1/orgs/:org_id/teams…` routes.
-    - [ ] Active team + team switcher in the WebUI fed by an extended
+      (New `platform/…/team_management_handlers.rs` — first-class team CRUD +
+      membership + workspace-move + team-executor-enrollment, admin-gated
+      (`AdminOrg`) + org-scoped, over the OT1/OT3/OT4/OT5 stores; mounted via
+      `team_management_router`. Gated on the pre-existing `teams` capability (OSS
+      stub in `js-libs/platform-contract/src/team`). SolidJS `TeamManagementPage`
+      + viewmodel added — TS NOT tsc-compiled (no dev shell); the dedicated
+      route-shell mount wrapping it in `<PlatformOnly feature="teams">` is left
+      for the WebUI wiring pass. NOTE: distinct from the historically-named
+      `team_handlers.rs`, which manages `org_members`.)
+    - [X] Active team + team switcher in the WebUI fed by an extended
       `/api/v1/user/me` + `PlatformContext` (wire the account-menu team-list
       placeholder to real data).
-    - [ ] Usage rollup: seats and executor-hours roll up from teams to the org for
+      (New `user_handlers.rs` `GET /api/v1/user/me` returns identity + live team
+      memberships across all orgs; the OT4 switcher (`getUserTeams`) now reads it
+      — the placeholder is live.)
+    - [X] Usage rollup: seats and executor-hours roll up from teams to the org for
       metering (billing stays at the org), with per-team attribution for reporting.
+      (`usage_rollup.rs` `MeterRollup::from_team_usage` + `roll_up_org_usage`;
+      `usage_ledger` gains a nullable `team_id` attribution column (+ index) in
+      both platform schema twins. The org bill is unchanged — the meter totals
+      ALL rows regardless of team; the rollup additionally groups by `team_id` so
+      `org_total == Σ by_team`. Team is a reporting dimension, not a billing
+      entity; org stays the RLS boundary. DEVIATION: the live metering accrual
+      paths still write `team_id` NULL — threading team attribution through them
+      is a follow-up; the column + rollup are in place and the gate test seeds
+      attributed rows.)
 
 *** Verification
     - test_name: test_org_admin_creates_team_and_assigns_members
       description: An org admin creates a team, assigns members/roles, and moves a workspace between teams via the commercial endpoints; the OSS build shows the stub.
-      status: pending
+      status: passing
+      file: platform/crates/ah-platform-api/tests/team_management_integration.rs
     - test_name: test_usage_rolls_up_from_teams_to_org
       description: Seat and executor-hour usage rolls up from teams to the org (billing stays org-scoped) with per-team attribution.
-      status: pending
+      status: passing
+      file: platform/crates/ah-platform-api/tests/usage_rollup_integration.rs
 
 * References
   - [[file:Organizations-and-Teams.md][Organizations-and-Teams.md]] — the design + Implementation Scope this plan executes

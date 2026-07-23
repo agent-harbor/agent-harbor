@@ -2864,6 +2864,77 @@ export interface PutOrgConfigFragmentRequest {
 }
 
 // =============================================================================
+// First-class TEAM management (Org-Team OT7)
+// =============================================================================
+//
+// The commercial-WebUI team manager over the first-class OT1 `teams` entity
+// (NOT the `OrgMember` roster above, which the historically-named M4/M5 "team"
+// endpoints manage). Mirrors the platform `team_management_handlers` responses.
+
+/** A first-class team within an org (with its live member count). */
+export interface Team {
+  id: string;
+  name: string;
+  slug: string;
+  status: string;
+  memberCount: number;
+}
+
+/** A member of a first-class team (with its team role). */
+export interface TeamMemberRecord {
+  userId: string;
+  email: string;
+  name: string | null;
+  /** `team_admin | member | viewer`. */
+  role: string;
+}
+
+/** Create-team body. `slug` defaults to a slugified `name` server-side. */
+export interface CreateTeamRequest {
+  name: string;
+  slug?: string;
+}
+
+/** Rename-team body. */
+export interface RenameTeamRequest {
+  name: string;
+}
+
+/** Add-team-member body. `role` defaults to `member`. */
+export interface AddTeamMemberRequest {
+  userId: string;
+  role?: string;
+}
+
+/** Change-team-member-role body. */
+export interface ChangeTeamRoleRequest {
+  role: string;
+}
+
+/** Move-workspace body. A `null`/absent `teamId` moves it back to org-level. */
+export interface MoveWorkspaceRequest {
+  teamId?: string | null;
+}
+
+/** One team the signed-in user belongs to (`/api/v1/user/me` → `teams[]`). */
+export interface MeTeam {
+  org_id: string;
+  team_id: string;
+  name: string;
+  org_name: string;
+  role: string;
+  label: string;
+}
+
+/** The `/api/v1/user/me` payload: identity + team memberships (OT7). */
+export interface MeResponse {
+  userId: string;
+  email: string;
+  name?: string | null;
+  teams: MeTeam[];
+}
+
+// =============================================================================
 // Admin Panel Types (M12)
 // =============================================================================
 

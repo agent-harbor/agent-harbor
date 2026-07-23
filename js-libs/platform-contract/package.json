@@ -20,6 +20,7 @@
     "./admin": "./src/admin/index.tsx",
     "./viewmodel/auth-vm": "./src/viewmodel/auth-vm.ts",
     "./viewmodel/team-vm": "./src/viewmodel/team-vm.ts",
+    "./viewmodel/team-management-vm": "./src/viewmodel/team-management-vm.ts",
     "./viewmodel/billing-vm": "./src/viewmodel/billing-vm.ts",
     "./viewmodel/subscription-vm": "./src/viewmodel/subscription-vm.ts",
     "./viewmodel/marketplace-vm": "./src/viewmodel/marketplace-vm.ts",

@@ -118,12 +118,20 @@ import type {
   MintByoExecutorTokenResponse,
   ManagerVoiceDescriptorsResponse,
   MilestoneProgressResponse,
+  AddTeamMemberRequest,
+  ChangeTeamRoleRequest,
+  CreateTeamRequest,
+  MeResponse,
+  MoveWorkspaceRequest,
   OrgConfigFragment,
   OrgDeletionJob,
   OrgMember,
   OrgResponse,
   OrgSettings,
   PutOrgConfigFragmentRequest,
+  RenameTeamRequest,
+  Team,
+  TeamMemberRecord,
   PaymentMethod,
   PlanInfo,
   PortalSessionResponse,
@@ -1903,6 +1911,131 @@ export class ApiClient {
         method: 'DELETE',
       },
     );
+  }
+
+  // ===========================================================================
+  // First-class TEAM management (Org-Team OT7)
+  // ===========================================================================
+  //
+  // The commercial-WebUI team manager over the first-class `teams` entity. All
+  // calls use the same cookie-session + CSRF transport as the M5 org-member
+  // flows above. Paths/verbs mirror the platform `team_management_router`:
+  //   GET    /orgs/:orgId/teams
+  //   POST   /orgs/:orgId/teams
+  //   PATCH  /orgs/:orgId/teams/:teamId
+  //   DELETE /orgs/:orgId/teams/:teamId
+  //   GET    /orgs/:orgId/teams/:teamId/members
+  //   POST   /orgs/:orgId/teams/:teamId/members
+  //   PATCH  /orgs/:orgId/teams/:teamId/members/:userId
+  //   DELETE /orgs/:orgId/teams/:teamId/members/:userId
+  //   PATCH  /orgs/:orgId/workspaces/:workspaceId/team
+  //   POST   /orgs/:orgId/teams/:teamId/executors/:executorId
+  //   DELETE /orgs/:orgId/teams/:teamId/executors/:executorId
+  // All are org-admin-gated server-side; a non-admin caller receives `403`.
+
+  /** Lists the org's active teams (+ live member counts). */
+  async listTeams(orgId: string): Promise<Team[]> {
+    return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/teams`);
+  }
+
+  /** Creates a team in the org. */
+  async createTeam(orgId: string, data: CreateTeamRequest): Promise<Team> {
+    return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/teams`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /** Renames a team. */
+  async renameTeam(orgId: string, teamId: string, data: RenameTeamRequest): Promise<Team> {
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/teams/${encodeURIComponent(teamId)}`,
+      { method: 'PATCH', body: JSON.stringify(data) },
+    );
+  }
+
+  /** Soft-deletes a team (its resources fall back to org-level). */
+  async deleteTeam(orgId: string, teamId: string): Promise<void> {
+    await this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/teams/${encodeURIComponent(teamId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  /** Lists a team's members (with team roles). */
+  async listTeamMembers(orgId: string, teamId: string): Promise<TeamMemberRecord[]> {
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/teams/${encodeURIComponent(teamId)}/members`,
+    );
+  }
+
+  /** Adds (or reactivates) a team member with a team role. */
+  async addTeamMember(
+    orgId: string,
+    teamId: string,
+    data: AddTeamMemberRequest,
+  ): Promise<TeamMemberRecord> {
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/teams/${encodeURIComponent(teamId)}/members`,
+      { method: 'POST', body: JSON.stringify(data) },
+    );
+  }
+
+  /** Changes a team member's team role. */
+  async changeTeamMemberRole(
+    orgId: string,
+    teamId: string,
+    userId: string,
+    data: ChangeTeamRoleRequest,
+  ): Promise<TeamMemberRecord> {
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/teams/${encodeURIComponent(teamId)}/members/${encodeURIComponent(userId)}`,
+      { method: 'PATCH', body: JSON.stringify(data) },
+    );
+  }
+
+  /** Removes a team member (soft delete). */
+  async removeTeamMember(orgId: string, teamId: string, userId: string): Promise<void> {
+    await this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/teams/${encodeURIComponent(teamId)}/members/${encodeURIComponent(userId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  /** Moves a workspace between teams (or to org-level with a `null` `teamId`). */
+  async moveWorkspace(
+    orgId: string,
+    workspaceId: string,
+    data: MoveWorkspaceRequest,
+  ): Promise<void> {
+    await this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/workspaces/${encodeURIComponent(workspaceId)}/team`,
+      { method: 'PATCH', body: JSON.stringify(data) },
+    );
+  }
+
+  /** Enrolls (authorizes) an executor to serve a team (OT5). */
+  async enrollTeamExecutor(orgId: string, teamId: string, executorId: string): Promise<void> {
+    await this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/teams/${encodeURIComponent(teamId)}/executors/${encodeURIComponent(executorId)}`,
+      { method: 'POST' },
+    );
+  }
+
+  /** Revokes an executor's team enrollment. */
+  async revokeTeamExecutor(orgId: string, teamId: string, executorId: string): Promise<void> {
+    await this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/teams/${encodeURIComponent(teamId)}/executors/${encodeURIComponent(executorId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  /**
+   * Fetches the signed-in user's profile + team memberships (OT7). Feeds the
+   * WebUI team switcher; the `teams` array spans every org the user has a team in.
+   */
+  async getMe(): Promise<MeResponse> {
+    return this.requestWithCookies('/user/me');
   }
 
   // ===========================================================================
