@@ -2562,11 +2562,17 @@
     `--with`/`--without`, `--without` wins ties, via the reused `floor::resolve_extras`
     order helper) and an always-on workspace partition; clamped by disabled-state
     (excluded + remediation) then the EX9 entitlement gate (fail-closed).
-    DEVIATION: the resolver LIVES in `ah_extras` (available to CLI/launch/REST) but
-    the array-model launch callers (`ah-cli` extras_launch/start/manage) are NOT yet
-    rewired off the EX3 `floor.rs` path — that caller migration is a flagged
-    follow-up (EX15/EX17-adjacent); the EX3 floor is kept and its override helper
-    reused, its self-grant security purpose now subsumed by pins-during-merge (EX11).
+    FOLLOW-UP DONE: the `ah` CLI LOCAL launch callers (extras_launch/start.rs) are
+    now rewired onto `resolve_launch_enablement` → `resolve_enablement` (the file
+    `[extras] default` array is bridged into `extras.<name>.enabled` keys UNDER the
+    EX3 floor, then resolved), with per-task `--with name:key=value` options threaded
+    through `ah-agents translate_with_options` → `${options.<key>}` interpolation and
+    per-role sets materialized under `<work_dir>/.ah/roles/<role>` (entitlement gate
+    moved into the resolver, fail-closed). `floor.rs` is KEPT (still the live
+    self-grant protection for the wholesale-merged file array) + its `resolve_extras`
+    override helper reused. Test `verify_live_launch_uses_enablement_resolver_with_
+    options_and_roles`. RESIDUAL: the REMOTE-executor bundle path (`extras_remote.rs`)
+    still uses plain `translate` (no option threading) — a scoped follow-up.
 
 ** EX13: Options Model + Schema-Driven Dialogs
    :PROPERTIES:

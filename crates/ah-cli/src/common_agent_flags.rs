@@ -369,12 +369,15 @@ pub struct CommonAgentFlags {
     )]
     pub auto_answer: Option<Vec<AutoAnswerCategory>>,
 
-    /// Add an Extra (by `name` or `name@version`) to the effective set for this
-    /// launch. Repeatable. Resolved AFTER the config layers merge, mirroring
-    /// `--auto-answer`: `effective = (layered [extras] default ∪ --with) \
-    /// --without`. Wiring the resolved set into the launch lands in EX4/EX5; the
-    /// flag and its post-merge resolver ([`crate::extras_resolve::resolve_extras`])
-    /// exist now. See `specs/Public/Extras.md`.
+    /// Add an Extra to the effective set for this launch, as
+    /// `name[@version][:key=value[,key=value…]]` (the optional inline suffix sets
+    /// per-task EX13 option overrides). Repeatable. Resolved AFTER the config
+    /// layers merge by the EX12 enablement resolver
+    /// ([`crate::extras_resolve::resolve_enablement`], LIVE at launch via
+    /// [`crate::agent::extras_launch::resolve_launch_enablement`]): the effective
+    /// session-affecting set = merged `extras.<name>.enabled` union + `--with` /
+    /// `--without` + disabled/entitlement clamps, mirroring `--auto-answer`. See
+    /// `specs/Public/Extras.md`.
     #[arg(long = "with", value_name = "EXTRA")]
     pub with_extras: Vec<String>,
 

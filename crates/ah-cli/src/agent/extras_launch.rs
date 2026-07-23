@@ -35,7 +35,7 @@
 //! Integration" / §"Executors" and the `EX4` milestone in
 //! `specs/Public/Extras.milestones.org`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use ah_agents::extras_translate::{
@@ -44,13 +44,15 @@ use ah_agents::extras_translate::{
 use ah_agents::traits::AgentLaunchConfig;
 use ah_config_types::sandbox::SandboxConfig;
 use ah_domain_types::AgentSoftware;
-use ah_extras::{Extra, InjectTarget, RevocationList, load_extra};
+use ah_extras::enablement::{ExtraFacts, ResolvedEnablement, resolve_enablement};
+use ah_extras::{EntitlementSource, Extra, InjectTarget, RevocationList, fragment, load_extra};
 use ah_vault::Vault;
 use anyhow::{Context, Result, anyhow, bail};
 use config_core::Scope;
 use serde::Serialize;
+use serde_json::Value as Json;
 
-use crate::extras_resolve::{compose_layered_default_with_floor, resolve_extras};
+use crate::extras_resolve::{compose_layered_default_with_floor, ref_identity, resolve_extras};
 
 // The on-disk Extra store (the `ExtraStore` trait + `DirExtraStore`) and the
 // `name[@version]` identity helper now live in `ah_extras::store` so the launch
@@ -178,6 +180,244 @@ pub fn resolve_launch_extras(
     Ok(resolved)
 }
 
+/// The effective Extra set resolved for a launch through the **EX12 enablement
+/// resolver** ([`resolve_enablement`]) — the LIVE launch path off the EX3 floor
+/// array model.
+pub struct LaunchEnablement {
+    /// The session-affecting effective Extras (the resolver's `session_extras`
+    /// partition), loaded from the store, in resolution order. This is the set
+    /// materialized for the task.
+    pub resolved: Vec<ResolvedExtra>,
+    /// The full resolver output: the session/workspace partition plus the
+    /// disabled-state exclusions and paid-SKU refusals (for audit / diagnostics).
+    pub enablement: ResolvedEnablement,
+    /// The merged `extras` fragment the resolver read (the file-array bridge
+    /// overlaid on the merged config keys), so the caller can read stored
+    /// per-extra `options` for the materialization option map.
+    pub merged: Json,
+}
+
+/// Resolve the effective session-affecting Extra set for a launch through the
+/// **EX12 enablement resolver** — the LIVE launch path that replaces the EX3
+/// `compose_layered_default_with_floor` array-model resolution.
+///
+/// The resolver's key model is `extras.<name>.enabled` (EX11), not the floor's
+/// `[extras] default` array. At the LOCAL launch there is usually no database
+/// `extras` fragment, so the file-based `[extras] default` array is **bridged**
+/// into that key model: the per-scope array contributions are first composed
+/// under the EX3 monotonic policy floor (`compose_layered_default_with_floor`,
+/// still the live self-grant protection because configuration arrays merge
+/// wholesale — a repo may not self-grant a privileged Extra its `[extras]
+/// default` array lists), and each surviving entry is written as
+/// `extras.<name>.enabled = true` over the merged config document. The resolver
+/// then produces the effective set: union base + `--with`/`--without` +
+/// disabled/entitlement clamps + `affects_sessions` routing.
+///
+/// Fails closed (before any vault access) on:
+///
+/// - a privileged grant the monotonic floor withholds (the bridge step),
+/// - a paid Extra the entitlement gate refuses ([`ResolvedEnablement::entitlement_refused`]),
+/// - a requested Extra that is missing / unresolvable from the store, or
+/// - a REVOKED Extra version (EX7).
+///
+/// A disabled `affects_sessions = true` Extra is simply excluded from
+/// `session_extras` by the resolver's disabled clamp — nothing is materialized
+/// for it (the EX16 fail-safe, preserved on the live path).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_launch_enablement(
+    merged_config: &Json,
+    per_scope: &[(Scope, Vec<String>)],
+    with: &[String],
+    without: &[String],
+    store: &dyn ExtraStore,
+    revocations: &RevocationList,
+    entitlement: &dyn EntitlementSource,
+    org: Option<&str>,
+) -> Result<LaunchEnablement> {
+    // 1. Bridge the file-based `[extras] default` array into the `enabled` key
+    //    model UNDER the monotonic policy floor. The floor is NOT dead: because
+    //    configuration arrays merge wholesale, a lower-trust (workspace) scope
+    //    could otherwise self-grant a privileged Extra just by listing it in its
+    //    `[extras] default` array. `compose_layered_default_with_floor` clamps
+    //    that; we fail closed on any clamp before touching the vault.
+    let composed = compose_layered_default_with_floor(per_scope, |reference| {
+        store
+            .extra_dir(&ref_name(reference))
+            .and_then(|dir| load_extra(&dir).ok())
+            .map(|extra| extra.is_privileged())
+    });
+    if !composed.clamped.is_empty() {
+        let details = composed
+            .clamped
+            .iter()
+            .map(|diagnostic| diagnostic.reason.clone())
+            .collect::<Vec<_>>()
+            .join("; ");
+        bail!(
+            "refusing to launch: {} Extra grant(s) withheld by the monotonic policy floor \
+             (fail-closed, no credentials injected): {details}",
+            composed.clamped.len()
+        );
+    }
+
+    // 2. Overlay the floored file-array entries as `extras.<name>.enabled = true`
+    //    onto the merged config document, unifying the file model and the EX11
+    //    key model into the single document the resolver reads.
+    let mut merged = merged_config.clone();
+    if !merged.is_object() {
+        merged = serde_json::json!({});
+    }
+    for reference in &composed.effective {
+        let name = ref_identity(reference);
+        fragment::per_extra_entry(&mut merged, &name)
+            .insert("enabled".to_string(), Json::Bool(true));
+    }
+
+    // 3. Strip any inline per-task option override (`name[@version][:key=value…]`,
+    //    EX13) to the bare `name[@version]` reference for SET resolution; the
+    //    option overrides themselves ride the materialization option map, not the
+    //    set resolver.
+    let with_refs: Vec<String> = with
+        .iter()
+        .map(|entry| {
+            ah_extras::parse_with_selector(entry)
+                .map(|sel| sel.reference)
+                .unwrap_or_else(|_| entry.clone())
+        })
+        .collect();
+
+    // 4. Classify an Extra by loading its manifest from the store (an
+    //    unresolvable name is treated conservatively as session-affecting with no
+    //    SKU, matching the resolver's `None` handling).
+    let facts = |name: &str| -> Option<ExtraFacts> {
+        let dir = store.extra_dir(name)?;
+        let extra = load_extra(&dir).ok()?;
+        Some(ExtraFacts::from_manifest(&extra.manifest))
+    };
+
+    // 5. Resolve: union base + `--with`/`--without` + disabled/entitlement clamps
+    //    + `affects_sessions` routing.
+    let enablement = resolve_enablement(&merged, &with_refs, without, facts, entitlement, org);
+
+    // 6. Fail closed on any paid-SKU refusal (the EX9 gate as a resolver clamp),
+    //    before any vault access — nothing materialized for an unentitled Extra.
+    if !enablement.entitlement_refused.is_empty() {
+        let details = enablement
+            .entitlement_refused
+            .iter()
+            .map(|refusal| {
+                format!(
+                    "'{}' requires SKU '{}' ({})",
+                    refusal.name, refusal.sku, refusal.reason
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        bail!(
+            "refusing to launch: {} paid Extra(s) refused by the entitlement gate \
+             (fail-closed, nothing materialized, no credentials injected): {details}",
+            enablement.entitlement_refused.len()
+        );
+    }
+
+    // 7. Load every surviving session-affecting reference; missing / unresolvable
+    //    ⇒ fail closed. Refuse a REVOKED version before any vault access.
+    let mut resolved = Vec::with_capacity(enablement.session_extras.len());
+    for reference in &enablement.session_extras {
+        let name = ref_name(reference);
+        let dir = store.extra_dir(&name).ok_or_else(|| {
+            anyhow!(
+                "refusing to launch: Extra '{reference}' is not available (no source directory \
+                 found); add it with `ah extras add --from <dir>` (fail-closed, no credentials \
+                 injected)"
+            )
+        })?;
+        let extra = load_extra(&dir).with_context(|| {
+            format!("refusing to launch: Extra '{reference}' is unresolvable (fail-closed)")
+        })?;
+        if let Some(revocation) = revocations.revocation_for(&extra.version_identity()) {
+            let reason = revocation.reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default();
+            bail!(
+                "refusing to launch: Extra '{reference}' is REVOKED{reason} \
+                 (fail-closed, no credentials injected)"
+            );
+        }
+        resolved.push(ResolvedExtra {
+            reference: reference.clone(),
+            extra,
+            dir,
+        });
+    }
+
+    Ok(LaunchEnablement {
+        resolved,
+        enablement,
+        merged,
+    })
+}
+
+/// Build the per-Extra **option override map** the translator threads into
+/// `${options.<key>}` interpolation (EX12/EX13) for a launch: for each resolved
+/// Extra, the stored per-scope `extras.<name>.options.<key>` values from the
+/// merged fragment, with the per-task `--with name:key=value` overrides layered
+/// on top (per-task wins). Extras with no stored or per-task options are omitted
+/// (the translator fills declared defaults for them).
+pub fn build_launch_option_overrides(
+    merged: &Json,
+    resolved: &[ResolvedExtra],
+    with: &[String],
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    // Parse the per-task `--with name:key=value` overrides, keyed by Extra name.
+    let mut per_task: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for entry in with {
+        if let Ok(sel) = ah_extras::parse_with_selector(entry) {
+            if !sel.options.is_empty() {
+                per_task.entry(sel.name().to_string()).or_default().extend(sel.options);
+            }
+        }
+    }
+
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for item in resolved {
+        let name = item.extra.name();
+        let mut overrides: BTreeMap<String, String> = BTreeMap::new();
+        // Stored per-scope options for this Extra from the merged fragment.
+        if let Some(options) = merged
+            .get("extras")
+            .and_then(|e| e.get(name))
+            .and_then(|n| n.get("options"))
+            .and_then(|o| o.as_object())
+        {
+            for (key, value) in options {
+                if let Some(text) = json_scalar_to_string(value) {
+                    overrides.insert(key.clone(), text);
+                }
+            }
+        }
+        // Per-task `--with` overrides win over the stored scope value.
+        if let Some(task) = per_task.get(name) {
+            for (key, value) in task {
+                overrides.insert(key.clone(), value.clone());
+            }
+        }
+        if !overrides.is_empty() {
+            out.insert(name.to_string(), overrides);
+        }
+    }
+    out
+}
+
+/// Render a stored option JSON scalar (`string`/`bool`/`int`) as the string form
+/// `${options.<key>}` interpolation substitutes.
+fn json_scalar_to_string(value: &Json) -> Option<String> {
+    match value {
+        Json::String(s) => Some(s.clone()),
+        Json::Bool(b) => Some(b.to_string()),
+        Json::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 /// **EX9 — the paid-Extra entitlement gate.** Refuse, fail-closed, any resolved
 /// Extra that declares a `[pricing]` `sku` the requesting org is not entitled to.
 ///
@@ -249,13 +489,29 @@ pub fn materialize_and_apply(
     root: &Path,
     config: &mut AgentLaunchConfig,
 ) -> Result<MaterializedLaunch> {
+    materialize_and_apply_with_options(resolved, agent, version, root, config, &BTreeMap::new())
+}
+
+/// Like [`materialize_and_apply`], but threads the per-Extra **option override
+/// map** (`extra name → { key → value }`, EX12/EX13) into the translator so a
+/// stored/per-task option value reaches the materialized skill / MCP artifact
+/// via `${options.<key>}` interpolation (rather than only the manifest default).
+pub fn materialize_and_apply_with_options(
+    resolved: &[ResolvedExtra],
+    agent: AgentSoftware,
+    version: &str,
+    root: &Path,
+    config: &mut AgentLaunchConfig,
+    option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Result<MaterializedLaunch> {
     let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
         .iter()
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
         .collect();
 
-    let outcome = extras_translate::translate(&sources, agent, version)
-        .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
+    let outcome =
+        extras_translate::translate_with_options(&sources, agent, version, option_overrides)
+            .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
 
     // CONFINEMENT (EX7): assert nothing about to be materialized / injected
     // exceeds the resolved Extras' DECLARED manifest capabilities. This runs
@@ -684,7 +940,38 @@ pub fn materialize_apply_and_inject(
     config: &mut AgentLaunchConfig,
     inject: impl FnOnce(&mut AgentLaunchConfig) -> Result<CredentialInjection>,
 ) -> Result<MaterializedLaunch> {
-    let mut materialized = materialize_and_apply(resolved, agent, version, root, config)?;
+    materialize_apply_and_inject_with_options(
+        resolved,
+        agent,
+        version,
+        root,
+        config,
+        &BTreeMap::new(),
+        inject,
+    )
+}
+
+/// Like [`materialize_apply_and_inject`], but threads the per-Extra **option
+/// override map** (EX12/EX13) into the translator so option values reach the
+/// materialized artifacts.
+#[allow(clippy::too_many_arguments)]
+pub fn materialize_apply_and_inject_with_options(
+    resolved: &[ResolvedExtra],
+    agent: AgentSoftware,
+    version: &str,
+    root: &Path,
+    config: &mut AgentLaunchConfig,
+    option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+    inject: impl FnOnce(&mut AgentLaunchConfig) -> Result<CredentialInjection>,
+) -> Result<MaterializedLaunch> {
+    let mut materialized = materialize_and_apply_with_options(
+        resolved,
+        agent,
+        version,
+        root,
+        config,
+        option_overrides,
+    )?;
 
     match inject(config) {
         Ok(injection) => {
@@ -1144,8 +1431,9 @@ fn teardown_injected_secret(secret: &InjectedSecret) -> Result<()> {
 /// `run_prepared_command_and_exit`). [`teardown_now`](Self::teardown_now) marks
 /// the guard torn-down so a subsequent [`Drop`] is a no-op — no double removal.
 pub struct ExtrasTeardownGuard {
-    outcome: TranslationOutcome,
-    root: PathBuf,
+    /// Every `(outcome, root)` materialized for the session — the task's main set
+    /// plus any per-role sets (EX14) — so all are torn down together.
+    materializations: Vec<(TranslationOutcome, PathBuf)>,
     /// The `file` / `keychain` secrets injected at launch, removed alongside the
     /// native artifacts so no secret persists past the session.
     injected_secrets: Vec<InjectedSecret>,
@@ -1156,14 +1444,19 @@ pub struct ExtrasTeardownGuard {
 }
 
 impl ExtrasTeardownGuard {
-    /// Arm teardown for a materialized launch.
+    /// Arm teardown for a materialized launch (the task's main effective set).
     pub fn new(materialized: &MaterializedLaunch) -> Self {
         Self {
-            outcome: materialized.outcome.clone(),
-            root: materialized.root.clone(),
+            materializations: vec![(materialized.outcome.clone(), materialized.root.clone())],
             injected_secrets: materialized.injected_secrets.clone(),
             torn_down: false,
         }
+    }
+
+    /// Add a further `(outcome, root)` — a per-role materialization (EX14) — to be
+    /// torn down alongside the task's main set when the session ends.
+    pub fn push_materialization(&mut self, outcome: TranslationOutcome, root: PathBuf) {
+        self.materializations.push((outcome, root));
     }
 
     /// Remove the materialized artifacts and injected secrets now, idempotently.
@@ -1177,22 +1470,27 @@ impl ExtrasTeardownGuard {
             return;
         }
         self.torn_down = true;
-        Self::run_teardown(&self.outcome, &self.root, &self.injected_secrets);
+        Self::run_teardown(&self.materializations, &self.injected_secrets);
     }
 
     /// Shared teardown body for the explicit and `Drop` paths.
-    fn run_teardown(outcome: &TranslationOutcome, root: &Path, secrets: &[InjectedSecret]) {
-        match extras_translate::teardown(outcome, root) {
-            Ok(removed) => tracing::info!(
-                target: "ah::agent::extras",
-                removed = removed.len(),
-                "Extras teardown removed materialized artifacts"
-            ),
-            Err(error) => tracing::warn!(
-                target: "ah::agent::extras",
-                error = %error,
-                "Extras teardown failed to remove materialized artifacts"
-            ),
+    fn run_teardown(
+        materializations: &[(TranslationOutcome, PathBuf)],
+        secrets: &[InjectedSecret],
+    ) {
+        for (outcome, root) in materializations {
+            match extras_translate::teardown(outcome, root) {
+                Ok(removed) => tracing::info!(
+                    target: "ah::agent::extras",
+                    removed = removed.len(),
+                    "Extras teardown removed materialized artifacts"
+                ),
+                Err(error) => tracing::warn!(
+                    target: "ah::agent::extras",
+                    error = %error,
+                    "Extras teardown failed to remove materialized artifacts"
+                ),
+            }
         }
         // Remove the injected file/keychain secrets so none persists past the
         // session, even if the native-artifact teardown above hit an error.
@@ -1226,8 +1524,93 @@ impl Drop for ExtrasTeardownGuard {
             return;
         }
         self.torn_down = true;
-        Self::run_teardown(&self.outcome, &self.root, &self.injected_secrets);
+        Self::run_teardown(&self.materializations, &self.injected_secrets);
     }
+}
+
+/// One per-role materialization (EX14): the role's effective Extra set translated
+/// and written to its own role-scoped root, so a session-loop sub-agent / review
+/// role runs with `UNION(task session set, role set) \ role.without`.
+pub struct RoleMaterialization {
+    /// The role name (a session-loop sub-agent or a `[[review_agents]]` role).
+    pub role: String,
+    /// The translation outcome (drives teardown).
+    pub outcome: TranslationOutcome,
+    /// The role-scoped root the artifacts were written under.
+    pub root: PathBuf,
+    /// The native artifacts written to disk for this role.
+    pub artifacts: Vec<MaterializedArtifact>,
+}
+
+/// Translate + materialize one role's **effective Extra set** under a role-scoped
+/// root (EX14 per-role fan-out on the local executor).
+///
+/// `effective_refs` is the role's resolved effective set (the EX14
+/// `UNION(task session-affecting set, eligible role set) \ role.without`,
+/// produced by [`ah_extras::role::resolve_role_extras`]). Each reference is
+/// loaded from `store`, translated for `(agent, version)` with the per-Extra
+/// `option_overrides` threaded in (so `${options.<key>}` reaches the role's
+/// artifacts too), confinement-checked, and written under
+/// `<root>/.ah/roles/<role>`. The returned [`RoleMaterialization`] is pushed onto
+/// the session's [`ExtrasTeardownGuard`] so the role artifacts are torn down with
+/// the session.
+///
+/// Fails closed on a missing / unresolvable Extra or a confinement violation,
+/// leaving nothing materialized for the role (mirroring the task-set path).
+pub fn materialize_role_extras(
+    role: &str,
+    effective_refs: &[String],
+    store: &dyn ExtraStore,
+    agent: AgentSoftware,
+    version: &str,
+    option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+    task_root: &Path,
+) -> Result<RoleMaterialization> {
+    // Load every effective reference from the store (fail-closed on missing).
+    let mut resolved: Vec<ResolvedExtra> = Vec::with_capacity(effective_refs.len());
+    for reference in effective_refs {
+        let name = ref_name(reference);
+        let dir = store.extra_dir(&name).ok_or_else(|| {
+            anyhow!(
+                "refusing to materialize role '{role}': Extra '{reference}' is not available \
+                 (no source directory found) (fail-closed)"
+            )
+        })?;
+        let extra = load_extra(&dir).with_context(|| {
+            format!("refusing to materialize role '{role}': Extra '{reference}' is unresolvable")
+        })?;
+        resolved.push(ResolvedExtra {
+            reference: reference.clone(),
+            extra,
+            dir,
+        });
+    }
+
+    let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
+        .iter()
+        .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
+        .collect();
+    let outcome =
+        extras_translate::translate_with_options(&sources, agent, version, option_overrides)
+            .with_context(|| {
+                format!("translating {} Extra(s) for role '{role}'", resolved.len())
+            })?;
+    confine_to_declared_capabilities(&resolved, &outcome)?;
+
+    let root = task_root.join(".ah").join("roles").join(role);
+    let artifacts = extras_translate::materialize(&outcome, &root).with_context(|| {
+        format!(
+            "materializing role '{role}' Extras under {}",
+            root.display()
+        )
+    })?;
+
+    Ok(RoleMaterialization {
+        role: role.to_string(),
+        outcome,
+        root,
+        artifacts,
+    })
 }
 
 // --------------------------------------------------------------------------

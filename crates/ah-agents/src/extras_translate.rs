@@ -244,10 +244,35 @@ pub struct MaterializedArtifact {
 /// Translate a set of Extras into the native contributions for one target
 /// `(agent, version)`, consulting the capability facets and emitting honest
 /// [`UnsupportedPiece`] diagnostics for anything the agent cannot host.
+///
+/// Every Extra's `${options.<key>}` references are resolved from the Extra's
+/// declared defaults only ([`ExtraManifest::resolve_options`] with an empty
+/// override map). Use [`translate_with_options`] to thread per-scope/per-task
+/// option overrides (EX12/EX13) into the materialized artifacts.
 pub fn translate(
     sources: &[ExtraSource<'_>],
     agent: AgentSoftware,
     version: &str,
+) -> Result<TranslationOutcome, TranslationError> {
+    translate_with_options(sources, agent, version, &BTreeMap::new())
+}
+
+/// Translate a set of Extras into the native contributions for one target
+/// `(agent, version)`, threading the per-Extra **option overrides** map
+/// (`extra name → { option key → value }`) into `${options.<key>}` interpolation
+/// (EX12/EX13). An Extra with no entry in `option_overrides` resolves from its
+/// declared defaults only, exactly like [`translate`].
+///
+/// The overrides are the resolved per-task option map — the stored per-scope
+/// `extras.<name>.options.<key>` values with the per-task `--with
+/// name:key=value` overrides layered on top — so an operator-selected option
+/// value reaches the materialized skill / MCP-server artifact rather than only
+/// the manifest default.
+pub fn translate_with_options(
+    sources: &[ExtraSource<'_>],
+    agent: AgentSoftware,
+    version: &str,
+    option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<TranslationOutcome, TranslationError> {
     let caps = agent.extra_translation_capability();
     let mut outcome = TranslationOutcome {
@@ -266,16 +291,19 @@ pub fn translate(
         let extra_name = extra.name().to_string();
         let manifest = &extra.manifest;
 
-        // Resolve `${options.<key>}` values for this Extra (declared defaults;
-        // EX12 threads per-scope/per-task overrides through this same map).
-        // Values interpolate into skill content and MCP-server fields below so
-        // an option reaches the materialized artifact.
-        let option_values = manifest.resolve_options(&BTreeMap::new()).map_err(|source| {
-            TranslationError::Options {
-                extra: extra_name.clone(),
-                source,
-            }
-        })?;
+        // Resolve `${options.<key>}` values for this Extra: the per-task/per-scope
+        // overrides threaded in by the caller (EX12/EX13), with the manifest's
+        // declared defaults filling any option the overrides do not set. Values
+        // interpolate into skill content and MCP-server fields below so an
+        // operator-selected option reaches the materialized artifact.
+        let overrides = option_overrides.get(&extra_name).cloned().unwrap_or_default();
+        let option_values =
+            manifest
+                .resolve_options(&overrides)
+                .map_err(|source| TranslationError::Options {
+                    extra: extra_name.clone(),
+                    source,
+                })?;
         let interp = |value: &str| -> Result<String, TranslationError> {
             interpolate_options(value, &option_values).map_err(|source| TranslationError::Options {
                 extra: extra_name.clone(),
@@ -859,6 +887,48 @@ mod tests {
     #[test]
     fn front_matter_name_absent_without_block() {
         assert_eq!(front_matter_name("# Just a heading\n"), None);
+    }
+
+    #[test]
+    fn translate_with_options_threads_overrides_into_skill_content() {
+        use ah_extras::load_extra;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("extra.toml"),
+            "name = \"repo-stats\"\nversion = \"1.0.0\"\ndescription = \"stats\"\n\
+             [[skills]]\npath = \"SKILL.md\"\n\
+             [[options]]\nkey = \"window\"\ntype = \"string\"\ndefault = \"7d\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("SKILL.md"),
+            "---\nname: repo-stats\n---\n# repo-stats\n\nwindow = ${options.window}\n",
+        )
+        .unwrap();
+        let extra = load_extra(dir.path()).unwrap();
+        let sources = [ExtraSource::new(&extra, dir.path())];
+
+        // No override → the manifest default fills `${options.window}`.
+        let default_outcome =
+            translate(&sources, AgentSoftware::Claude, "Claude Code 2.1.137").unwrap();
+        assert!(default_outcome.skills[0].content.contains("window = 7d"));
+
+        // A threaded override reaches the materialized skill content.
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "repo-stats".to_string(),
+            BTreeMap::from([("window".to_string(), "30d".to_string())]),
+        );
+        let overridden = translate_with_options(
+            &sources,
+            AgentSoftware::Claude,
+            "Claude Code 2.1.137",
+            &overrides,
+        )
+        .unwrap();
+        assert!(overridden.skills[0].content.contains("window = 30d"));
+        assert!(!overridden.skills[0].content.contains("7d"));
     }
 
     #[test]

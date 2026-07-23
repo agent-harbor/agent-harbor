@@ -5051,16 +5051,19 @@ impl AgentStartArgs {
         Option<(
             Vec<(config_core::Scope, Vec<String>)>,
             Vec<crate::agent::extras_launch::ResolvedExtra>,
+            serde_json::Value,
         )>,
     > {
         use crate::agent::extras_entitlement;
         use crate::agent::extras_launch::{self, DirExtraStore};
         use ah_extras::RevocationList;
+        use ah_extras::fragment::enabled_flags;
 
-        // Layered `[extras] default` contributions from the resolved config
-        // provenance (per-scope, since arrays merge wholesale), feeding the
-        // monotonic floor. A config-load hiccup must not break a launch that
-        // uses no Extras, so treat a load error as "no Extras configured".
+        // Load the merged configuration. Its `extras` subtree is the EX11 key
+        // model (`extras.<name>.enabled` / `.disabled` / `.options`) the EX12
+        // resolver reads; the per-scope `[extras] default` array history feeds the
+        // file→key-model bridge under the monotonic floor. A config-load hiccup
+        // must not break a launch that uses no Extras.
         let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
         let config_result = match crate::config::load_config(repo_path.as_deref(), None, None) {
             Ok(result) => result,
@@ -5079,8 +5082,12 @@ impl AgentStartArgs {
         let per_scope =
             crate::extras_resolve::layered_default_contributions(&config_result.provenance);
 
-        // No `[extras] default` at any scope and no `--with` ⇒ strict no-op.
-        if per_scope.is_empty() && self.with_extras.is_empty() {
+        // Strict no-op only when there is genuinely nothing to resolve: no
+        // `[extras] default` array at any scope, no merged `extras.<name>.enabled`
+        // key, and no `--with`. (A merged `enabled` key alone — e.g. from a
+        // database `extras` fragment — is now a live launch, off the floor array.)
+        let has_enabled_keys = !enabled_flags(&config_result.resolved_json).is_empty();
+        if per_scope.is_empty() && self.with_extras.is_empty() && !has_enabled_keys {
             return Ok(None);
         }
 
@@ -5094,35 +5101,51 @@ impl AgentStartArgs {
             .context("loading Extra revocation list")?
             .unwrap_or_default();
         let store = DirExtraStore::new(store_roots);
-        let resolved = extras_launch::resolve_launch_extras(
-            &per_scope,
-            &self.with_extras,
-            &self.without_extras,
-            &store,
-            &revocations,
-        )?;
 
-        if resolved.is_empty() {
-            return Ok(None);
-        }
-
-        // EX9: gate PAID Extras (those declaring a `[pricing]` sku) on platform
-        // entitlement — fail-closed BEFORE any materialization / credential
-        // injection (local) or remote bundling. This is the single production
-        // chokepoint feeding both executor paths, so an UNENTITLED paid Extra is
-        // refused for either. Free Extras (no sku) never consult the source.
-        // The production source is the platform entitlement endpoint client
-        // (`GET /api/v1/orgs/:org/entitlements/:sku`, PM1), built from `[network]
-        // service-base-url` + `AH_PLATFORM_ORG` / `AH_PLATFORM_TOKEN`; with no
-        // platform configured a paid Extra resolves fail-closed and is refused.
+        // EX9: the paid-Extra entitlement source. Production selects the platform
+        // entitlement endpoint client (`GET /api/v1/orgs/:org/entitlements/:sku`,
+        // PM1), built from `[network] service-base-url` + `AH_PLATFORM_ORG` /
+        // `AH_PLATFORM_TOKEN`; with no platform configured a paid Extra resolves
+        // fail-closed and is refused. Free Extras (no sku) never consult it. The
+        // gate now runs INSIDE the EX12 resolver as its entitlement clamp — the
+        // single production chokepoint feeding both the local materialization and
+        // the remote-executor delivery — so an UNENTITLED paid Extra is refused
+        // (fail-closed) before any materialization / bundling.
         let entitlement_source = extras_entitlement::PlatformEntitlementSource::new(
             config_result.config.network().service_base_url.clone(),
             extras_entitlement::platform_token_from_env(),
         );
         let org = extras_entitlement::platform_org_from_env();
-        extras_launch::gate_paid_extras(&resolved, &entitlement_source, org.as_deref())?;
 
-        Ok(Some((per_scope, resolved)))
+        // LIVE launch resolution off the EX3 floor array: the EX12 enablement
+        // resolver over the merged `extras` fragment (union base +
+        // `--with`/`--without` + disabled/entitlement clamps + `affects_sessions`
+        // routing), with the file `[extras] default` array bridged into the key
+        // model under the monotonic floor.
+        let launch = extras_launch::resolve_launch_enablement(
+            &config_result.resolved_json,
+            &per_scope,
+            &self.with_extras,
+            &self.without_extras,
+            &store,
+            &revocations,
+            &entitlement_source,
+            org.as_deref(),
+        )?;
+
+        for exclusion in &launch.enablement.disabled {
+            tracing::info!(
+                target: "ah::agent::extras",
+                extra = %exclusion.name,
+                "Disabled Extra excluded from the launch set (EX16 fail-safe); nothing materialized"
+            );
+        }
+
+        if launch.resolved.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some((per_scope, launch.resolved, launch.merged)))
     }
 
     /// Build the base64 delivery bundle for a REMOTE-executor launch's effective
@@ -5145,7 +5168,7 @@ impl AgentStartArgs {
     ) -> anyhow::Result<Option<(String, String)>> {
         use crate::agent::extras_remote;
 
-        let Some((_per_scope, resolved)) = self.resolve_effective_extras()? else {
+        let Some((_per_scope, resolved, _merged)) = self.resolve_effective_extras()? else {
             return Ok(None);
         };
         let caps = agent_software.extra_translation_capability();
@@ -5209,11 +5232,13 @@ impl AgentStartArgs {
             return Ok(unrestricted());
         }
 
-        // Resolve the effective Extra set (fail-closed) from the layered
-        // `[extras] default` config + `--with`/`--without`. `None` ⇒ strict
-        // no-op (no Extras configured/requested).
-        let (per_scope, resolved) = match self.resolve_effective_extras()? {
-            Some(pair) => pair,
+        // Resolve the effective Extra set (fail-closed) through the EX12 enablement
+        // resolver over the merged `extras` fragment + `--with`/`--without`. `None`
+        // ⇒ strict no-op (no Extras configured/requested). `merged` is the resolved
+        // fragment (with the file-array bridge overlaid) — the source of the stored
+        // per-extra `options` values threaded into materialization.
+        let (per_scope, resolved, merged) = match self.resolve_effective_extras()? {
+            Some(triple) => triple,
             None => return Ok(unrestricted()),
         };
 
@@ -5237,17 +5262,26 @@ impl AgentStartArgs {
         let version = caps.verified_version;
         let root = config.working_dir.clone();
 
+        // EX12/EX13: the per-Extra option override map threaded into the
+        // translator — the stored per-scope `extras.<name>.options.<key>` values
+        // from the merged fragment with the per-task `--with name:key=value`
+        // overrides layered on top — so an operator-selected option value reaches
+        // the materialized skill / MCP artifact via `${options.<key>}`.
+        let option_overrides =
+            extras_launch::build_launch_option_overrides(&merged, &resolved, &self.with_extras);
+
         // Materialize the native artifacts, then inject credentials from the
         // vault. If injection fails closed (missing/ambiguous secret, locked
         // vault, …) the just-materialized artifacts are torn down before the
         // error propagates, so a fail-closed launch never leaves stale
         // skill/MCP files on disk.
-        let materialized = extras_launch::materialize_apply_and_inject(
+        let materialized = extras_launch::materialize_apply_and_inject_with_options(
             &resolved,
             agent_software,
             version,
             &root,
             config,
+            &option_overrides,
             |config| self.inject_launch_credentials(config, &resolved),
         )?;
 
@@ -5276,17 +5310,29 @@ impl AgentStartArgs {
             "Resolved effective Extra set for launch"
         );
 
-        // EX14: resolve the per-role effective sets (session-loop roles +
-        // `[[review_agents]]` + the launch `--role-with`/`--role-without` flags)
-        // against the task's session-affecting set, and record them for the
-        // session sub-agents. Best-effort: a config/role hiccup never fails a
-        // launch whose per-task set already resolved.
-        self.log_launch_role_extras(&effective);
+        let mut guard = ExtrasTeardownGuard::new(&materialized);
 
-        Ok((Some(ExtrasTeardownGuard::new(&materialized)), posture))
+        // EX14: resolve AND materialize the per-role effective sets (session-loop
+        // roles + `[[review_agents]]` + the launch `--role-with`/`--role-without`
+        // flags) against the task's session-affecting set. Each role materializes
+        // its own effective set = `UNION(task session set, role set) \
+        // role.without` under a role-scoped root, torn down with the session.
+        // Best-effort: a config/role hiccup never fails a launch whose per-task set
+        // already resolved.
+        self.apply_launch_role_extras(
+            &effective,
+            agent_software,
+            version,
+            &root,
+            &option_overrides,
+            &mut guard,
+        );
+
+        Ok((Some(guard), posture))
     }
 
-    /// EX14: resolve and record the per-role effective Extra sets for this launch.
+    /// EX14: resolve, record, AND materialize the per-role effective Extra sets for
+    /// this launch.
     ///
     /// Folds the config-declared session-loop role config (`[roles.<role>]`) and
     /// the `[[review_agents]]` entries with the launch `--role-with` /
@@ -5299,8 +5345,19 @@ impl AgentStartArgs {
     /// Best-effort and side-effect-free beyond logging: a config-load failure or a
     /// malformed CLI selection is logged, never propagated, so it cannot break a
     /// launch whose per-task effective set already resolved.
-    fn log_launch_role_extras(&self, task_session: &[String]) {
-        use crate::agent::extras_launch::{DirExtraStore, ExtraStore};
+    fn apply_launch_role_extras(
+        &self,
+        task_session: &[String],
+        agent_software: AgentSoftware,
+        version: &str,
+        task_root: &std::path::Path,
+        option_overrides: &std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, String>,
+        >,
+        guard: &mut crate::agent::extras_launch::ExtrasTeardownGuard,
+    ) {
+        use crate::agent::extras_launch::{self, DirExtraStore, ExtraStore};
         use ah_extras::enablement::ExtraFacts;
         use ah_extras::load_extra;
 
@@ -5372,6 +5429,42 @@ impl AgentStartArgs {
                     "Per-role Extra rejected: {}",
                     ineligible.reason
                 );
+            }
+
+            // Materialize this role's effective set under its own role-scoped root
+            // and hold it on the session teardown guard. A role whose effective set
+            // is identical to the task set (no role-specific additions/removals)
+            // still materializes its own copy so the sub-agent runs with exactly
+            // its resolved set. Best-effort: a materialization hiccup for one role
+            // is logged, never fatal.
+            if out.effective.is_empty() {
+                continue;
+            }
+            match extras_launch::materialize_role_extras(
+                role,
+                &out.effective,
+                &store,
+                agent_software,
+                version,
+                option_overrides,
+                task_root,
+            ) {
+                Ok(role_materialized) => {
+                    tracing::info!(
+                        target: "ah::agent::extras",
+                        role = %role,
+                        root = %role_materialized.root.display(),
+                        artifacts = role_materialized.artifacts.len(),
+                        "Materialized per-role effective Extra set"
+                    );
+                    guard.push_materialization(role_materialized.outcome, role_materialized.root);
+                }
+                Err(error) => tracing::warn!(
+                    target: "ah::agent::extras",
+                    role = %role,
+                    error = %error,
+                    "Failed to materialize per-role Extra set; skipping role artifacts"
+                ),
             }
         }
     }
