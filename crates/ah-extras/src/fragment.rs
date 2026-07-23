@@ -206,6 +206,140 @@ impl ExtrasFragment {
     }
 }
 
+/// The admin-supplied remediation an EX16 removal → disabled transition carries:
+/// a `disabled-reason`, an inline `remediation` message string, a
+/// `remediation-file` reference, and the pre-rendered `disabled-md` markdown.
+/// Every field is optional; the removal helper writes only the fields that are
+/// `Some`, and never overwrites a `disabled-reason` an admin already supplied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemovalRemediation {
+    /// `extras.<name>.disabled-reason`, e.g. "removed from the offered catalog".
+    pub reason: Option<String>,
+    /// The inline `extras.<name>.remediation` message string.
+    pub remediation: Option<String>,
+    /// The `extras.<name>.remediation-file` file reference (an
+    /// `ah-db://$org|$team/<name>` virtual file, an `ah-lib://<path>` asset, or a
+    /// repo-relative path).
+    pub remediation_file: Option<String>,
+    /// The pre-rendered `extras.<name>.disabled-md` markdown, when the caller has
+    /// already resolved the `remediation-file` through the `ah-file-ref` resolver.
+    pub markdown: Option<String>,
+}
+
+/// Mutable access to the `extras.<name>` object inside an `extras`-rooted fragment
+/// document, creating the intermediate objects as needed and leaving every other
+/// key (including `extras.<name>.enabled`) untouched.
+///
+/// This is the shared write cursor the EX16 state-machine helpers operate through,
+/// so the REST reload path and the CLI edit the same subtree the resolver reads.
+pub fn per_extra_entry<'a>(document: &'a mut J, name: &str) -> &'a mut Map<String, J> {
+    document
+        .as_object_mut()
+        .expect("extras fragment document is an object")
+        .entry("extras".to_string())
+        .or_insert_with(|| J::Object(Map::new()))
+        .as_object_mut()
+        .expect("extras subtree is an object")
+        .entry(name.to_string())
+        .or_insert_with(|| J::Object(Map::new()))
+        .as_object_mut()
+        .expect("per-extra entry is an object")
+}
+
+/// Whether an `extras`-rooted fragment document carries an enablement row for
+/// `name` (`extras.<name>.enabled` present, regardless of its value). Only orgs
+/// that actually enabled an Extra need the removal → disabled fail-safe.
+pub fn has_enabled_key(document: &J, name: &str) -> bool {
+    document
+        .get("extras")
+        .and_then(|e| e.get(name))
+        .and_then(|entry| entry.get("enabled"))
+        .is_some()
+}
+
+/// Remove `key` from the fragment's `enforced` pins array, if present.
+fn unpin(enforced: &mut Vec<String>, key: &str) {
+    enforced.retain(|pin| pin != key);
+}
+
+/// **EX16 removal → disabled transition** on an `extras`-rooted `(document,
+/// enforced)` pair: set `extras.<name>.disabled = true`, write the admin
+/// remediation fields that are provided (never overwriting an existing
+/// `disabled-reason`), and **pin** `extras.<name>.disabled` in the `enforced`
+/// array — leaving the enabling `extras.<name>.enabled` key untouched, so the
+/// pinned disabled marker shadows it as the fail-safe.
+pub fn apply_removed_disabled(
+    document: &mut J,
+    enforced: &mut Vec<String>,
+    name: &str,
+    remediation: &RemovalRemediation,
+) {
+    let entry = per_extra_entry(document, name);
+    entry.insert("disabled".to_string(), J::Bool(true));
+    if let Some(reason) = &remediation.reason {
+        entry
+            .entry("disabled-reason".to_string())
+            .or_insert_with(|| J::String(reason.clone()));
+    }
+    if let Some(message) = &remediation.remediation {
+        entry.insert("remediation".to_string(), J::String(message.clone()));
+    }
+    if let Some(file_ref) = &remediation.remediation_file {
+        entry.insert("remediation-file".to_string(), J::String(file_ref.clone()));
+    }
+    if let Some(markdown) = &remediation.markdown {
+        entry.insert("disabled-md".to_string(), J::String(markdown.clone()));
+    }
+    let pin = disabled_key(name);
+    if !enforced.contains(&pin) {
+        enforced.push(pin);
+    }
+}
+
+/// **EX16 re-add transition** (the disabled → re-enabled edge): clear the disabled
+/// state — remove `extras.<name>.disabled`, `disabled-reason`, `remediation`,
+/// `remediation-file`, and `disabled-md` — AND remove the `extras.<name>.disabled`
+/// pin, so the retained `extras.<name>.enabled` key resumes governing enablement.
+/// The enabling key is left untouched.
+pub fn clear_disabled(document: &mut J, enforced: &mut Vec<String>, name: &str) {
+    if let Some(entry) = document
+        .get_mut("extras")
+        .and_then(|e| e.get_mut(name))
+        .and_then(|e| e.as_object_mut())
+    {
+        for key in [
+            "disabled",
+            "disabled-reason",
+            "remediation",
+            "remediation-file",
+            "disabled-md",
+        ] {
+            entry.remove(key);
+        }
+    }
+    unpin(enforced, &disabled_key(name));
+}
+
+/// Remove the enabling `extras.<name>.enabled` key (and drop its pin, if any).
+pub fn remove_enabled(document: &mut J, enforced: &mut Vec<String>, name: &str) {
+    if let Some(entry) = document
+        .get_mut("extras")
+        .and_then(|e| e.get_mut(name))
+        .and_then(|e| e.as_object_mut())
+    {
+        entry.remove("enabled");
+    }
+    unpin(enforced, &enabled_key(name));
+}
+
+/// **EX16 explicit-removal transition**: clear BOTH the disabled keys (and the
+/// disabled pin) and the enabling key (and its pin). A deliberate removal takes
+/// the Extra out of the fragment entirely, unlike the fail-safe disabled state.
+pub fn clear_all(document: &mut J, enforced: &mut Vec<String>, name: &str) {
+    clear_disabled(document, enforced, name);
+    remove_enabled(document, enforced, name);
+}
+
 /// One Extra's admin disabled/remediation state, read back from the merged
 /// configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]

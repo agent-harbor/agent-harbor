@@ -1936,6 +1936,44 @@ export interface ExtraOptionsResponse {
   resolved?: Record<string, string>;
 }
 
+// =============================================================================
+// Disabled-Extra state & remediation (EX16) — the removal → disabled fail-safe
+// =============================================================================
+// The `GET /api/v1/extras` enablement entry carries `state` plus, when disabled,
+// the remediation the WebUI/TUI render as a disabled card. Mirrors the merged
+// `extras.<name>.disabled` / `disabled-reason` / `remediation` /
+// `remediation-file` fragment keys (camelCase serde).
+
+/** An Extra's enablement state on the enablement list surface. */
+export type ExtraEnablementState = 'enabled' | 'disabled';
+
+/**
+ * One entry of the `GET /api/v1/extras` enablement list — the effective state of
+ * an offered Extra for the caller's scopes. A `disabled` entry (an admin removal,
+ * EX16) is never silently omitted; it carries the remediation to surface.
+ */
+export interface ExtraEnablementEntry {
+  /** The Extra name. */
+  name: string;
+  /** Human-readable title, when known. */
+  title?: string;
+  /** The derived `affects_sessions` classification (EX10). A `false` entry is a
+   *  `[[ui_plugins]]`-only workspace surface; a disabled one renders its card in
+   *  place of that live surface. */
+  affectsSessions?: boolean;
+  /** `enabled` or `disabled`. */
+  state: ExtraEnablementState;
+  /** Why the Extra was disabled (`extras.<name>.disabled-reason`), when disabled. */
+  disabledReason?: string;
+  /** The inline remediation message string (`extras.<name>.remediation`). */
+  remediation?: string;
+  /** The remediation file reference (`extras.<name>.remediation-file`). */
+  remediationFile?: string;
+  /** The pre-rendered remediation markdown, when the server resolved the
+   *  `remediationFile` through the `ah-file-ref` resolver (CFG7). */
+  remediationMarkdown?: string;
+}
+
 /**
  * One `with` selector on a task's per-task Extra overrides (EX13), mirroring the
  * Rust `ExtrasWithEntry`: a bare `name[@version]` OR a structured selector with

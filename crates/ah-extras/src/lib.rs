@@ -53,8 +53,9 @@ pub use entitlement::{
     EntitlementDecision, EntitlementSource, InMemoryEntitlementSource, enforce_entitlement,
 };
 pub use fragment::{
-    DisabledExtra, ExtrasFragment, disabled_extras, effective_enabled_set, enabled_flags,
-    option_value,
+    DisabledExtra, ExtrasFragment, RemovalRemediation, apply_removed_disabled, clear_all,
+    clear_disabled, disabled_extras, effective_enabled_set, enabled_flags, has_enabled_key,
+    option_value, remove_enabled,
 };
 pub use market::{PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry};
 pub use options::{WithSelector, parse_with_selector};

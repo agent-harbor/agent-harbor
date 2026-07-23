@@ -38,7 +38,6 @@ use ah_rest_api_contract::{
     ConfigReloadRequest, ConfigReloadResponse, ConfigReloadSubsystemEffect,
 };
 use axum::{Extension, Json, extract::State};
-use serde_json::json;
 
 use crate::error::{ServerError, ServerResult};
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
@@ -241,6 +240,13 @@ async fn reload_marketplace(
         }
     }
 
+    // Wire each `added` entry into the EX16 re-add transition: a re-appearing
+    // Extra clears any pinned disabled state it previously carried, so the
+    // retained `extras.<name>.enabled` key resumes governing enablement.
+    for entry in &added {
+        transition_added_clears_disabled(&state.db, &org_id, &entry.name).await?;
+    }
+
     // Persist the just-scanned catalog as the new snapshot for the next reload.
     state.marketplace_catalog.set_snapshot(&org_id, new_snapshot);
 
@@ -287,20 +293,14 @@ async fn transition_removed_to_disabled(
         return Ok(None);
     };
     let (mut document, mut enforced) = (fragment.document, fragment.enforced);
-    if !has_enablement_row(&document, name) {
+    if !ah_extras::has_enabled_key(&document, name) {
         return Ok(None);
     }
 
-    set_disabled_in_document(&mut document, name);
-    set_disabled_reason_in_document(&mut document, name, REMOVED_REASON);
-    let pin = ah_extras::fragment::disabled_key(name);
-    if !enforced.contains(&pin) {
-        enforced.push(pin);
-    }
-
     // Any admin-supplied remediation the fragment already carries (EX16) is
-    // reported alongside the disabled entry; EX15 sets only the reason.
-    let existing_str = |key: &str| -> Option<String> {
+    // preserved and reported alongside the disabled entry; EX15 supplies only the
+    // reason (and never overwrites a reason an admin already set).
+    let existing_str = |document: &serde_json::Value, key: &str| -> Option<String> {
         document
             .get("extras")
             .and_then(|e| e.get(name))
@@ -308,8 +308,22 @@ async fn transition_removed_to_disabled(
             .and_then(|v| v.as_str())
             .map(str::to_string)
     };
-    let remediation = existing_str("remediation");
-    let remediation_file = existing_str("remediation-file");
+    let remediation = existing_str(&document, "remediation");
+    let remediation_file = existing_str(&document, "remediation-file");
+
+    // Set + pin `extras.<name>.disabled` via the shared EX16 state-machine helper,
+    // leaving the enabling key untouched.
+    ah_extras::apply_removed_disabled(
+        &mut document,
+        &mut enforced,
+        name,
+        &ah_extras::RemovalRemediation {
+            reason: Some(REMOVED_REASON.to_string()),
+            remediation: remediation.clone(),
+            remediation_file: remediation_file.clone(),
+            markdown: None,
+        },
+    );
 
     store
         .upsert_fragment(
@@ -333,47 +347,57 @@ async fn transition_removed_to_disabled(
     }))
 }
 
-/// Whether the `extras` fragment document carries any enablement row for `name`
-/// (`extras.<name>.enabled` present, regardless of value).
-fn has_enablement_row(document: &serde_json::Value, name: &str) -> bool {
-    document
+/// Read-modify-write the org's `extras` fragment so a RE-ADDED offered Extra
+/// clears any pinned disabled state it previously carried (EX16 re-add
+/// transition): remove `extras.<name>.disabled` (and its pin) plus the remediation
+/// keys, so the retained `extras.<name>.enabled` key resumes governing
+/// enablement. A no-op when the org has no fragment, or the Extra is not currently
+/// disabled there.
+async fn transition_added_clears_disabled(
+    db: &Database,
+    org_id: &str,
+    name: &str,
+) -> ServerResult<()> {
+    let store = ConfigFragmentsStore::new(db.pool());
+    let existing = store
+        .get_fragment(
+            org_id,
+            FragmentScope::Org,
+            "",
+            ah_extras::fragment::FRAGMENT_NAME,
+        )
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to read extras fragment: {err}")))?;
+
+    let Some(fragment) = existing else {
+        return Ok(());
+    };
+    let (mut document, mut enforced) = (fragment.document, fragment.enforced);
+    // Nothing to clear unless the Extra is currently disabled here.
+    if document
         .get("extras")
         .and_then(|e| e.get(name))
-        .and_then(|entry| entry.get("enabled"))
-        .is_some()
-}
+        .and_then(|entry| entry.get("disabled"))
+        .is_none()
+    {
+        return Ok(());
+    }
 
-/// Set `extras.<name>.disabled = true` inside an `extras`-rooted fragment
-/// document, creating the intermediate objects as needed and leaving every other
-/// key (including `extras.<name>.enabled`) untouched.
-fn set_disabled_in_document(document: &mut serde_json::Value, name: &str) {
-    per_extra_entry(document, name).insert("disabled".to_string(), json!(true));
-}
+    ah_extras::clear_disabled(&mut document, &mut enforced, name);
 
-/// Set `extras.<name>.disabled-reason` inside an `extras`-rooted fragment
-/// document, without overwriting a reason an admin already supplied.
-fn set_disabled_reason_in_document(document: &mut serde_json::Value, name: &str, reason: &str) {
-    per_extra_entry(document, name)
-        .entry("disabled-reason".to_string())
-        .or_insert_with(|| json!(reason));
-}
-
-/// Mutable access to the `extras.<name>` object in an `extras`-rooted document,
-/// creating the intermediate objects as needed and leaving every other key
-/// (including `extras.<name>.enabled`) untouched.
-fn per_extra_entry<'a>(
-    document: &'a mut serde_json::Value,
-    name: &str,
-) -> &'a mut serde_json::Map<String, serde_json::Value> {
-    document
-        .as_object_mut()
-        .expect("extras fragment document is an object")
-        .entry("extras".to_string())
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .expect("extras subtree is an object")
-        .entry(name.to_string())
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .expect("per-extra entry is an object")
+    store
+        .upsert_fragment(
+            org_id,
+            &NewConfigFragment {
+                scope: FragmentScope::Org,
+                scope_key: String::new(),
+                fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                document,
+                enforced,
+                updated_by: None,
+            },
+        )
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to write extras fragment: {err}")))?;
+    Ok(())
 }

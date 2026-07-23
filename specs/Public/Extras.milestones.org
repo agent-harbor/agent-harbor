@@ -2754,7 +2754,7 @@
 
 ** EX16: Removal → Disabled State + Remediation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EX11 EX15
    :complexity: medium
    :END:
@@ -2766,27 +2766,27 @@
    not injected, a disabled UI plugin renders a remediation card.
 
 *** Deliverables
-    - [ ] On admin removal of an enabled Extra, set `extras.<name>.disabled =
+    - [X] On admin removal of an enabled Extra, set `extras.<name>.disabled =
       true` (with `extras.<name>.disabled-reason`) in the org/team `extras`
       fragment and **pin** it in the fragment's `enforced` array — leaving the
       enabling `extras.<name>.enabled` key untouched; the pinned disabled marker
       shadows it and no higher layer can resurrect the Extra.
-    - [ ] Let the admin attach remediation at removal time as two keys: an inline
+    - [X] Let the admin attach remediation at removal time as two keys: an inline
       `extras.<name>.remediation` message string (e.g. "navigate to <URL> to
       install the replacement") and/or a `extras.<name>.remediation-file` file
       reference (an `ah-db://$org|$team/<name>` virtual file, an `ah-lib://<path>`
       asset, or a repo-relative path — rendered as markdown when set, else the
       inline string); it complements the author-side `superseded_by`.
-    - [ ] Fail-safe: a disabled `affects_sessions=true` Extra is NOT
+    - [X] Fail-safe: a disabled `affects_sessions=true` Extra is NOT
       injected into any session (resolver exclusion); a disabled
       `[[ui_plugins]]` Extra renders a DISABLED card showing the remediation
       markdown instead of its live surface.
-    - [ ] State machine: `enabled → disabled(reason, remediation) →
+    - [X] State machine: `enabled → disabled(reason, remediation) →
       {re-enabled on re-add clears the keys | cleared on explicit removal}`;
       re-adding clears `extras.<name>.disabled` (and its pin) so the fragment's
       `extras.<name>.enabled` key resumes governing enablement, and the UI
       surfaces the disabled state as a badge/card.
-    - [ ] Keep the system specs in sync: the disabled-state end-state is defined
+    - [X] Keep the system specs in sync: the disabled-state end-state is defined
       in [[file:Proposed-Database-Schema.md][Proposed-Database-Schema.md]] §12
       (no bespoke tables — disabled state is `extras.*.disabled` fragment keys),
       [[file:Configuration.md][Configuration.md]] §"`[extras]` Section"
@@ -2801,17 +2801,17 @@
     - test_name: verify_removal_pins_disabled_key_with_remediation
       file: crates/ah-extras/tests/removal_disabled_state.rs
       description: Removing an Extra that orgs/workspaces have enabled sets and pins `extras.<name>.disabled = true` (the enabling `extras.<name>.enabled` key retained) with the admin-supplied `extras.<name>.remediation` / `extras.<name>.remediation-file` and `extras.<name>.disabled-reason`; re-adding clears the disabled keys; an explicit removal clears both the disabled keys and the enabling key.
-      status: pending
+      status: passing
       notes: Unit test over the state machine expressed entirely as `extras` fragment keys (no side table); asserts the pin blocks re-enablement from a higher layer.
     - test_name: verify_disabled_session_extra_not_injected
       file: crates/ah-cli/tests/removal_disabled_state_launch.rs
       description: A disabled affects_sessions=true Extra is excluded from the launch effective set — nothing is materialized or injected — and the exclusion is reported with its remediation, mirroring the EX4 no-partial-injection posture.
-      status: pending
+      status: passing
       notes: Binary-driven launch test proving the fail-safe for session-affecting Extras.
     - test_name: verify_disabled_ui_plugin_renders_remediation_card
       file: js-libs/rest-client/tests/disabled_remediation.test.ts
       description: A disabled [[ui_plugins]] Extra renders a disabled card showing the remediation markdown instead of its surface; the disabled state surfaces as a badge in settings.
-      status: pending
+      status: passing
       notes: Vitest over the disabled-card render path; asserts the remediation markdown replaces the live surface.
 
 *** Implementation Details
