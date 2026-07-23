@@ -32,7 +32,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 use ah_local_db::{ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment};
 use axum::{
@@ -49,6 +49,29 @@ use tracing::info;
 /// This is the source of truth the enablement file is serialized from.
 static ENABLEMENT: LazyLock<Mutex<BTreeMap<String, BTreeSet<String>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Process-wide handle to the server's [`Database`], registered by the server at
+/// startup ([`register_plugin_db`]) so the LIVE `POST /api/v1/plugin/{enable,
+/// disable}` handlers can persist enablement to the durable `extras` config
+/// fragment (EX11) and regenerate the host-file projection FROM configuration —
+/// rather than only mutating the ephemeral in-memory [`ENABLEMENT`] registry.
+/// Stored as a [`Weak`] so registration never keeps the database alive past the
+/// server's own teardown. When no database is registered (a pure unit / isolation
+/// context that mounts [`routes`] without a server), the handlers fall back to
+/// the ephemeral in-memory registry projected via [`sync_to_host_file`].
+static PLUGIN_DB: RwLock<Option<Weak<Database>>> = RwLock::new(None);
+
+/// Register the server's database so the enablement handlers persist to (and
+/// project from) the durable `extras` fragment. Called by the server once at
+/// startup with `AppState.db`.
+pub fn register_plugin_db(db: &Arc<Database>) {
+    *PLUGIN_DB.write().expect("plugin db registry") = Some(Arc::downgrade(db));
+}
+
+/// Upgrade the registered database handle, if a server registered one.
+fn current_plugin_db() -> Option<Arc<Database>> {
+    PLUGIN_DB.read().ok()?.as_ref()?.upgrade()
+}
 
 /// The on-disk shape the supervised host reads (`serve.ts` `loadEnablement`).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -143,6 +166,58 @@ async fn apply_and_reload() -> std::io::Result<()> {
     sync_to_host_file()?;
     reload_host().await;
     Ok(())
+}
+
+/// Persist an enablement change to the durable `extras` config fragment (EX11)
+/// and regenerate the host-file projection FROM configuration, then reload the
+/// host so the change goes live. This is the config-backed path the LIVE
+/// `POST /api/v1/plugin/{enable,disable}` handlers take when a server has
+/// registered its [`Database`]: the fragment is the source of truth and the
+/// host file is a read-only projection, so enablement survives restart.
+///
+/// The regeneration reads EVERY org that carries an `extras` fragment
+/// ([`ConfigFragmentsStore::list_org_ids_with_fragment`]) plus the just-touched
+/// `org` (so an org's first-ever enablement is included even before its
+/// fragment write is visible to the same read), so the projection preserves
+/// every other tenant's enablement rather than clobbering the file with a
+/// single-org view.
+async fn persist_and_reload(db: &Database, org: &str, plugin: &str, enabled: bool) -> Response {
+    if let Err(err) = set_plugin_enabled_in_config(db, org, plugin, enabled).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to persist plugin enablement to config fragment: {err}"),
+        )
+            .into_response();
+    }
+
+    let store = ConfigFragmentsStore::new(db.pool());
+    let mut org_ids = match store
+        .list_org_ids_with_fragment(FragmentScope::Org, ah_extras::fragment::FRAGMENT_NAME)
+        .await
+    {
+        Ok(ids) => ids,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to enumerate orgs with an extras fragment: {err}"),
+            )
+                .into_response();
+        }
+    };
+    if !org_ids.iter().any(|id| id == org) {
+        org_ids.push(org.to_string());
+    }
+
+    if let Err(err) = regenerate_host_file_from_config(db, &org_ids).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to regenerate host enablement projection: {err}"),
+        )
+            .into_response();
+    }
+
+    reload_host().await;
+    StatusCode::OK.into_response()
 }
 
 // =============================================================================
@@ -291,10 +366,22 @@ pub async fn post_enable(Json(req): Json<EnablementRequest>) -> Response {
     if !crate::plugin_frames::plugin_frames_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    // The in-memory registry remains an ephemeral cache; the durable source of
+    // truth is the `extras` fragment when a database is registered (EX11).
     enable(&req.tenant, &req.plugin);
     info!(tenant = %req.tenant, plugin = %req.plugin, "enabling plugin for tenant; reloading host");
-    if let Err(err) = apply_and_reload().await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    match current_plugin_db() {
+        Some(db) => {
+            let resp = persist_and_reload(&db, &req.tenant, &req.plugin, true).await;
+            if resp.status() != StatusCode::OK {
+                return resp;
+            }
+        }
+        None => {
+            if let Err(err) = apply_and_reload().await {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            }
+        }
     }
     (
         StatusCode::OK,
@@ -313,8 +400,20 @@ pub async fn post_disable(Json(req): Json<EnablementRequest>) -> Response {
     }
     let removed = disable(&req.tenant, &req.plugin);
     info!(tenant = %req.tenant, plugin = %req.plugin, "disabling plugin for tenant; reloading host");
-    if let Err(err) = apply_and_reload().await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    match current_plugin_db() {
+        Some(db) => {
+            // Persist `extras.<plugin>.enabled = false` and reproject; the fragment
+            // (source of truth) records the disablement so it survives restart.
+            let resp = persist_and_reload(&db, &req.tenant, &req.plugin, false).await;
+            if resp.status() != StatusCode::OK {
+                return resp;
+            }
+        }
+        None => {
+            if let Err(err) = apply_and_reload().await {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            }
+        }
     }
     (
         StatusCode::OK,

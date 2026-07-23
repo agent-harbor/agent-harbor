@@ -126,6 +126,11 @@ impl Server {
     pub async fn with_state(config: ServerConfig, mut state: AppState) -> ServerResult<Self> {
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // EX11: register the database so the LIVE per-tenant plugin enable/disable
+        // handlers persist enablement to the durable `extras` config fragment and
+        // regenerate the host-file projection FROM configuration (survives restart),
+        // rather than only mutating the ephemeral in-memory enablement registry.
+        crate::plugin_tenancy::register_plugin_db(&state.db);
         // The REAL-HOSTED platform surface (the production hosted plane): when the
         // deployment is multi-tenant + platform-enabled + NOT on the readiness
         // fixtures path + backed by PostgreSQL, boot the SHARED forced-RLS hosted

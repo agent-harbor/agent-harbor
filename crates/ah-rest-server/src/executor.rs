@@ -2313,6 +2313,72 @@ impl TaskExecutor {
         result
     }
 
+    /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
+    /// provisioned workspace, reusing the shared server consumption seam
+    /// ([`crate::extras_consume::consume_task_extras`]). Best-effort — a failure
+    /// is logged and never fails the task (no credentials are injected here).
+    async fn consume_task_extras(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+        provisioned_workspace: Option<&std::path::Path>,
+        request: &ah_rest_api_contract::ExtrasRequest,
+    ) {
+        let workspace_root: PathBuf = provisioned_workspace
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(&internal_session.session.workspace.mount_path));
+        let org_id = internal_session
+            .session
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        let agent = internal_session.session.agent.agent.software;
+        let version = agent.extra_translation_capability().verified_version.to_string();
+        let store = ah_extras::store::DirExtraStore::new(ah_extras::store::extras_store_roots());
+        // Free Extras never consult the entitlement source; a paid Extra is refused
+        // fail-closed unless positively entitled. The server materialization path
+        // does not open the vault, so an empty in-memory source is a safe default.
+        let entitlement = ah_extras::InMemoryEntitlementSource::new();
+
+        match crate::extras_consume::consume_task_extras(
+            &self.db,
+            &org_id,
+            request,
+            &store,
+            agent,
+            &version,
+            &workspace_root,
+            &entitlement,
+        )
+        .await
+        {
+            Ok(Some(consumed)) => {
+                for exclusion in &consumed.disabled {
+                    info!(
+                        session_id = %session_id,
+                        extra = %exclusion.name,
+                        "Disabled Extra excluded from the task set (EX16 fail-safe); nothing materialized"
+                    );
+                }
+                info!(
+                    session_id = %session_id,
+                    extras = ?consumed.session_extras,
+                    roles = consumed.roles.len(),
+                    artifacts = consumed.artifacts.len(),
+                    "Consumed structured ExtrasRequest into task workspace"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "Failed to consume structured ExtrasRequest for task; continuing without Extras"
+                );
+            }
+        }
+    }
+
     async fn start_task_inner(&self, session_id: &str) -> Result<()> {
         // Get the session
         let Some(mut internal_session) = self.session_store.get_session(session_id).await? else {
@@ -2410,6 +2476,25 @@ impl TaskExecutor {
                 session_id,
                 workspace_path.display()
             );
+        }
+
+        // EX13/EX14: CONSUME the structured `ExtrasRequest` the task-creation seam
+        // stashed for this session — resolve the effective session-affecting set
+        // via the SHARED EX12 resolver over the org's merged `extras` fragment +
+        // the request's `with`/`without`, thread the per-task `options` into
+        // materialization, and materialize the per-role sets — into the provisioned
+        // workspace. Best-effort: a resolution/materialization hiccup is logged, not
+        // fatal (no credentials are injected on this path, so a failure only omits
+        // skill/MCP artifacts). A disabled `affects_sessions = true` Extra is
+        // excluded by the resolver (EX16 fail-safe).
+        if let Some(extras_request) = crate::extras_consume::take_task_extras(session_id) {
+            self.consume_task_extras(
+                session_id,
+                &internal_session,
+                provisioned_workspace.as_deref(),
+                &extras_request,
+            )
+            .await;
         }
 
         // Emit workspace ready event after successful provisioning.

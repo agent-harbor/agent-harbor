@@ -40,6 +40,7 @@ pub mod error;
 pub mod executor;
 pub mod executor_presence;
 pub mod executor_routing;
+pub mod extras_consume;
 pub mod fleet_assignment;
 pub mod gateway_event_ingest;
 pub mod github_inbound;

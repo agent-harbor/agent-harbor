@@ -1,0 +1,386 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! **EX13/EX14 — the REST server CONSUMES the structured `ExtrasRequest`.**
+//!
+//! The REST task-creation contract already carries a structured
+//! [`ExtrasRequest`] (`with: {name, version?, options?}`, `without`, per-role
+//! `roles`), but the task-creation seam used to ignore it. This module is the
+//! server-side consumption seam: at task creation it
+//!
+//! 1. **resolves** the effective session-affecting Extra set through the SHARED
+//!    EX12 enablement resolver ([`ah_extras::resolve_enablement`]) over the
+//!    merged `extras` fragment (the org's database `extras` fragment) plus the
+//!    request's `with`/`without` — so a disabled `affects_sessions = true` Extra
+//!    is excluded (the EX16 fail-safe, preserved), and paid Extras clear the
+//!    entitlement gate;
+//! 2. **threads the per-task `options`** into materialization through the SHARED
+//!    translator ([`ah_agents::extras_translate::translate_with_options`]), so an
+//!    operator-selected option value reaches the materialized skill / MCP
+//!    artifact via `${options.<key>}` — not only the manifest default; and
+//! 3. **materializes the per-role sets** ([`ah_extras::role::resolve_role_extras`]):
+//!    each role's effective set is `UNION(task session set, role set) \
+//!    role.without`, materialized under its own role-scoped root in the task's
+//!    workspace.
+//!
+//! It reuses the SAME `ah_extras` / `ah_agents` functions as the `ah-cli`
+//! local-launch path (`crates/ah-cli/src/agent/extras_launch.rs`); the server
+//! path differs only in WHERE the merged fragment + options + roles come from
+//! (the REST request + the org's database `extras` fragment) and WHERE
+//! materialization lands (the provisioned task workspace). The resolver and the
+//! translate seam are shared crates — no resolution / translation logic is
+//! reimplemented here.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+
+use ah_agents::extras_translate::{self, MaterializedArtifact};
+use ah_domain_types::AgentSoftware;
+use ah_extras::enablement::{DisabledExclusion, ExtraFacts, resolve_enablement};
+use ah_extras::role::{ResolvedRoleExtras, resolve_role_extras};
+use ah_extras::store::{ExtraStore, ref_name};
+use ah_extras::{EntitlementSource, Extra, load_extra};
+use ah_local_db::Database;
+use ah_rest_api_contract::{ExtrasRequest, ExtrasWithEntry};
+use anyhow::{Context, Result, anyhow};
+use serde_json::Value as Json;
+
+/// The task-creation handler holds the structured [`ExtrasRequest`] while the
+/// executor picks a queued session up asynchronously from the database queue —
+/// the request itself is not persisted with the session row. This in-process
+/// registry bridges the two: the create-task handler registers a session's
+/// [`ExtrasRequest`] here, and the executor's `start_task` consumes (removes) it
+/// when it provisions the workspace. Ephemeral by construction (a per-task
+/// request, meaningful only for the launch it belongs to).
+static PENDING: LazyLock<Mutex<HashMap<String, ExtrasRequest>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Register a created session's structured [`ExtrasRequest`] so the executor can
+/// consume it when it starts the task. A default (empty) request is not stored —
+/// there is nothing for the executor to consume.
+pub fn register_task_extras(session_id: &str, request: ExtrasRequest) {
+    if request == ExtrasRequest::default() {
+        return;
+    }
+    PENDING
+        .lock()
+        .expect("pending task extras")
+        .insert(session_id.to_string(), request);
+}
+
+/// Take (remove) a session's registered [`ExtrasRequest`], if any. Called once by
+/// the executor when it starts the task.
+pub fn take_task_extras(session_id: &str) -> Option<ExtrasRequest> {
+    PENDING.lock().expect("pending task extras").remove(session_id)
+}
+
+/// One resolved, loaded Extra plus the directory it was loaded from (the server
+/// analog of the CLI `ResolvedExtra`).
+struct ResolvedExtra {
+    extra: Extra,
+    dir: PathBuf,
+}
+
+/// The materialized outcome for one role's effective Extra set.
+#[derive(Debug, Default)]
+pub struct RoleConsumed {
+    /// The role's effective Extra references (`UNION(task set, role set) \ without`).
+    pub effective: Vec<String>,
+    /// Extras named for the role that were rejected by the EX14 eligibility gate.
+    pub ineligible: Vec<String>,
+    /// The root the role's artifacts were materialized under.
+    pub root: PathBuf,
+    /// The native artifacts written for this role.
+    pub artifacts: Vec<MaterializedArtifact>,
+}
+
+/// The result of consuming a task's structured [`ExtrasRequest`]: the resolved
+/// per-task set (with its materialized artifacts), the per-role materializations,
+/// and the disabled-state exclusions surfaced for audit.
+#[derive(Debug, Default)]
+pub struct ConsumedExtras {
+    /// The resolved session-affecting Extra references for the task.
+    pub session_extras: Vec<String>,
+    /// The native artifacts materialized for the per-task set.
+    pub artifacts: Vec<MaterializedArtifact>,
+    /// Per-role effective sets + their materializations, keyed by role name.
+    pub roles: BTreeMap<String, RoleConsumed>,
+    /// Extras excluded by the disabled-state clamp (EX16), by name.
+    pub disabled: Vec<DisabledExclusion>,
+    /// The root the per-task artifacts were materialized under.
+    pub root: PathBuf,
+}
+
+/// Load the merged configuration document for `org_id` — its `extras` subtree is
+/// the EX11 key model (`extras.<name>.enabled` / `.disabled` / `.options`) the
+/// EX12 resolver reads. Only the database `extras` fragment layers feed this
+/// projection; the file layers point at non-existent paths so no stray on-disk
+/// config participates (mirrors [`crate::plugin_tenancy::projected_enablement`]).
+async fn merged_config_for_org(db: &Database, org_id: &str) -> Result<Json> {
+    let paths = config_core::paths::Paths {
+        system: PathBuf::from("/nonexistent/ah-extras-consume-system.toml"),
+        user: PathBuf::from("/nonexistent/ah-extras-consume-user.toml"),
+        repo: None,
+        repo_user: None,
+        cli_config: None,
+    };
+    let selectors = crate::config::DbLayerSelectors {
+        org_id,
+        team_key: None,
+        workspace_key: None,
+        repo_key: None,
+    };
+    let resolved = crate::config::resolve_session_config(db, &selectors, &paths, None).await?;
+    Ok(resolved.json)
+}
+
+/// Build the per-Extra **option override map** threaded into the translator: the
+/// stored per-scope `extras.<name>.options.<key>` values from the merged
+/// fragment, with the request's structured per-task `with` options layered on top
+/// (per-task wins). Extras with no stored or per-task options are omitted.
+///
+/// Mirrors `extras_launch::build_launch_option_overrides` but reads the per-task
+/// overrides off the structured [`ExtrasWithEntry`] `options` maps rather than
+/// the CLI's inline `--with name:key=value` string form.
+fn build_option_overrides(
+    merged: &Json,
+    resolved: &[ResolvedExtra],
+    with: &[ExtrasWithEntry],
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    // Per-task overrides keyed by Extra name.
+    let mut per_task: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for entry in with {
+        if let Some(options) = &entry.options {
+            if !options.is_empty() {
+                per_task
+                    .entry(entry.name.clone())
+                    .or_default()
+                    .extend(options.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+    }
+
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for item in resolved {
+        let name = item.extra.name();
+        let mut overrides: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(options) = merged
+            .get("extras")
+            .and_then(|e| e.get(name))
+            .and_then(|n| n.get("options"))
+            .and_then(|o| o.as_object())
+        {
+            for (key, value) in options {
+                if let Some(text) = json_scalar_to_string(value) {
+                    overrides.insert(key.clone(), text);
+                }
+            }
+        }
+        if let Some(task) = per_task.get(name) {
+            for (key, value) in task {
+                overrides.insert(key.clone(), value.clone());
+            }
+        }
+        if !overrides.is_empty() {
+            out.insert(name.to_string(), overrides);
+        }
+    }
+    out
+}
+
+/// Render a stored option JSON scalar (`string`/`bool`/`int`) as the string form
+/// `${options.<key>}` interpolation substitutes.
+fn json_scalar_to_string(value: &Json) -> Option<String> {
+    match value {
+        Json::String(s) => Some(s.clone()),
+        Json::Bool(b) => Some(b.to_string()),
+        Json::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Load every reference from the store, fail-closed on a missing / unresolvable
+/// Extra (no partial materialization).
+fn load_resolved(refs: &[String], store: &dyn ExtraStore) -> Result<Vec<ResolvedExtra>> {
+    let mut out = Vec::with_capacity(refs.len());
+    for reference in refs {
+        let name = ref_name(reference);
+        let dir = store.extra_dir(&name).ok_or_else(|| {
+            anyhow!(
+                "refusing to materialize: Extra '{reference}' is not available (no source \
+                 directory found) (fail-closed)"
+            )
+        })?;
+        let extra = load_extra(&dir)
+            .with_context(|| format!("Extra '{reference}' is unresolvable (fail-closed)"))?;
+        out.push(ResolvedExtra { extra, dir });
+    }
+    Ok(out)
+}
+
+/// Translate the resolved Extras (threading the per-Extra option overrides) and
+/// materialize their native artifacts under `root`, reusing the SHARED translate
+/// seam ([`translate_with_options`](extras_translate::translate_with_options)).
+fn translate_and_materialize(
+    resolved: &[ResolvedExtra],
+    agent: AgentSoftware,
+    version: &str,
+    root: &Path,
+    option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Result<Vec<MaterializedArtifact>> {
+    let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
+        .iter()
+        .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
+        .collect();
+    let outcome =
+        extras_translate::translate_with_options(&sources, agent, version, option_overrides)
+            .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
+    let artifacts = extras_translate::materialize(&outcome, root)
+        .with_context(|| format!("materializing Extras under {}", root.display()))?;
+    Ok(artifacts)
+}
+
+/// Consume a task's structured [`ExtrasRequest`] at the REST task-creation seam:
+/// resolve the effective session-affecting set via the SHARED EX12 resolver over
+/// the org's merged `extras` fragment + the request's `with`/`without`, thread
+/// the per-task `options` into materialization, and materialize the per-role
+/// sets under the provisioned `workspace_root`.
+///
+/// Returns `Ok(None)` when there is nothing to consume (no `with`, no `roles`,
+/// and no enabled `extras.<name>.enabled` key in the org fragment) — a strict
+/// no-op that touches no workspace. **Fails closed** on a missing / unresolvable
+/// Extra. A disabled `affects_sessions = true` Extra is excluded by the resolver
+/// (EX16 fail-safe) and nothing is materialized for it.
+#[allow(clippy::too_many_arguments)]
+pub async fn consume_task_extras(
+    db: &Database,
+    org_id: &str,
+    request: &ExtrasRequest,
+    // `Sync` so the store may be held across the merged-config await when this runs
+    // inside the executor's spawned (Send) task future.
+    store: &(dyn ExtraStore + Sync),
+    agent: AgentSoftware,
+    version: &str,
+    workspace_root: &Path,
+    entitlement: &(dyn EntitlementSource + Sync),
+) -> Result<Option<ConsumedExtras>> {
+    let merged = merged_config_for_org(db, org_id).await?;
+
+    // Strict no-op only when there is genuinely nothing to resolve.
+    let has_enabled = !ah_extras::fragment::enabled_flags(&merged).is_empty();
+    if request.with.is_empty()
+        && request.without.is_empty()
+        && request.roles.is_empty()
+        && !has_enabled
+    {
+        return Ok(None);
+    }
+
+    // Classify an Extra by loading its manifest from the store (an unresolvable
+    // name is treated conservatively as session-affecting with no SKU, matching
+    // the resolver's `None` handling).
+    let facts = |name: &str| -> Option<ExtraFacts> {
+        let dir = store.extra_dir(name)?;
+        let extra = load_extra(&dir).ok()?;
+        Some(ExtraFacts::from_manifest(&extra.manifest))
+    };
+
+    // The `--with` reference list (bare `name[@version]`; the per-task option
+    // overrides ride the materialization option map, not the set resolver).
+    let with_refs: Vec<String> = request.with.iter().map(|entry| entry.reference()).collect();
+
+    // Resolve: union base + with/without + disabled/entitlement clamps +
+    // `affects_sessions` routing — the SHARED EX12 resolver.
+    let enablement = resolve_enablement(
+        &merged,
+        &with_refs,
+        &request.without,
+        facts,
+        entitlement,
+        Some(org_id),
+    );
+
+    // EX9 fail-closed: refuse if any paid Extra failed the entitlement gate.
+    if !enablement.entitlement_refused.is_empty() {
+        let details = enablement
+            .entitlement_refused
+            .iter()
+            .map(|r| format!("'{}' requires SKU '{}' ({})", r.name, r.sku, r.reason))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(anyhow!(
+            "refusing to materialize: {} paid Extra(s) refused by the entitlement gate \
+             (fail-closed): {details}",
+            enablement.entitlement_refused.len()
+        ));
+    }
+
+    let session_extras = enablement.session_extras.clone();
+    let resolved = load_resolved(&session_extras, store)?;
+    let option_overrides = build_option_overrides(&merged, &resolved, &request.with);
+
+    let root = workspace_root.to_path_buf();
+    let artifacts = if resolved.is_empty() {
+        Vec::new()
+    } else {
+        translate_and_materialize(&resolved, agent, version, &root, &option_overrides)?
+    };
+
+    // EX14: resolve + materialize each per-role effective set against the task's
+    // session-affecting set, under its own role-scoped root in the workspace.
+    let mut roles: BTreeMap<String, RoleConsumed> = BTreeMap::new();
+    for (role, role_request) in &request.roles {
+        let role_additions: Vec<String> =
+            role_request.with.iter().map(|entry| entry.reference()).collect();
+        let ResolvedRoleExtras {
+            effective,
+            ineligible,
+            ..
+        } = resolve_role_extras(
+            role,
+            &session_extras,
+            &role_additions,
+            &role_request.without,
+            facts,
+        );
+
+        let role_root = root.join(".ah").join("roles").join(role);
+        let role_resolved = load_resolved(&effective, store)?;
+        // Thread BOTH the task's per-task `with` options (so an Extra inherited
+        // from the task session set keeps its per-task override in the role) and
+        // the role's own `with` options (role wins), mirroring the CLI
+        // `apply_launch_role_extras` reuse of the task option map.
+        let mut combined_with = request.with.clone();
+        combined_with.extend(role_request.with.iter().cloned());
+        let role_option_overrides = build_option_overrides(&merged, &role_resolved, &combined_with);
+        let role_artifacts = if role_resolved.is_empty() {
+            Vec::new()
+        } else {
+            translate_and_materialize(
+                &role_resolved,
+                agent,
+                version,
+                &role_root,
+                &role_option_overrides,
+            )?
+        };
+        roles.insert(
+            role.clone(),
+            RoleConsumed {
+                effective,
+                ineligible: ineligible.into_iter().map(|i| i.extra).collect(),
+                root: role_root,
+                artifacts: role_artifacts,
+            },
+        );
+    }
+
+    Ok(Some(ConsumedExtras {
+        session_extras,
+        artifacts,
+        roles,
+        disabled: enablement.disabled,
+        root,
+    }))
+}

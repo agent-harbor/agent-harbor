@@ -216,6 +216,35 @@ impl<'a> ConfigFragmentsStore<'a> {
         rows.iter().map(row_to_fragment).collect()
     }
 
+    /// List every distinct `org_id` that has a fragment named `fragment_name` at
+    /// the given `scope` (any `scope_key`), ordered for deterministic output.
+    ///
+    /// Used by the plugin-enablement projection (EX11) so the host enablement
+    /// file can be regenerated from configuration for exactly the orgs that carry
+    /// an `extras` fragment — a restart-proof, config-derived org set that needs
+    /// no ephemeral in-memory tracking.
+    pub async fn list_org_ids_with_fragment(
+        &self,
+        scope: FragmentScope,
+        fragment_name: &str,
+    ) -> Result<Vec<String>> {
+        let sql = portable(
+            self.pool,
+            "SELECT DISTINCT org_id FROM config_fragments \
+             WHERE scope = ? AND fragment_name = ? \
+             ORDER BY org_id",
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
+            .bind(scope.as_str())
+            .bind(fragment_name)
+            .fetch_all(self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("org_id").map_err(Into::into))
+            .collect()
+    }
+
     /// Insert or update a named fragment. On update the `version` is bumped and
     /// `updated_at` refreshed; the identity `(org_id, scope, scope_key,
     /// fragment_name)` is preserved.

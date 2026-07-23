@@ -1574,6 +1574,18 @@ pub async fn create_task(
         }
     };
 
+    // EX13/EX14: stash the structured `ExtrasRequest` for each created session so
+    // the executor CONSUMES it (resolve + per-task option threading + per-role
+    // materialization) when it provisions the workspace. The request is not
+    // persisted with the session row, so this in-process registry bridges the
+    // create-task handler and the async executor pickup. A default (empty) request
+    // registers nothing.
+    if let Some(extras) = request.extras.clone() {
+        for session_id in &session_ids {
+            crate::extras_consume::register_task_extras(session_id, extras.clone());
+        }
+    }
+
     // Create database records for each session:
     // - SessionRecord: Needed for FK constraint on TaskLaunchParamsRecord
     // - TaskLaunchParamsRecord: Stores the prompt and config for the executor

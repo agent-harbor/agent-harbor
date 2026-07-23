@@ -2438,13 +2438,15 @@
       `set_plugin_enabled_in_config` (RMW of the org `extras` fragment via CFG3's
       `ConfigFragmentsStore`), `projected_enablement`, and
       `regenerate_host_file_from_config`; `verify_enablement_projection_survives_restart`
-      drives them. DEVIATION: the live `POST /api/v1/plugin/{enable,disable}` axum
-      handlers still call the legacy in-memory `enable`/`disable` + `sync_to_host_file`
-      — re-plumbing them to carry a `Database` in AppState and write the fragment is
-      a flagged follow-up (larger, riskier AppState change beyond EX11's verified
-      scope). The config-backed projection is the source of truth and is tested; the
-      in-memory registry remains as an ephemeral cache. No bespoke Extras tables ever
-      existed to retire (grep confirmed zero).)
+      drives them. FOLLOW-UP DONE: the live `POST /api/v1/plugin/{enable,disable}`
+      handlers now persist to the fragment — `plugin_tenancy.rs` gained a process-global
+      `Database` registry (`register_plugin_db`, mirroring the supervisor registry) so
+      the handlers call `set_plugin_enabled_in_config` + `regenerate_host_file_from_config`;
+      enablement survives a restart that empties the in-memory registry, re-projected from
+      the fragment across all orgs (`list_org_ids_with_fragment`). Test
+      `verify_plugin_enable_disable_persists_to_fragment`. The in-memory registry remains
+      the ephemeral cache / no-DB fallback. No bespoke Extras tables ever existed to
+      retire (grep confirmed zero).)
     - [X] Keep the system specs in sync: the `extras` fragment usage +
       per-extra keys (enablement, options, disabled state) are defined in
       [[file:Configuration.md][Configuration.md]] §"`[extras]` Section" and
@@ -2696,11 +2698,15 @@
     + `crates/ah-cli/src/role_extras.rs` launch glue; `--role-with`/`--role-without`
     flags; `ExtrasRequest.roles: BTreeMap<String, RoleExtrasRequest>` + OpenAPI
     golden. Session-loop role config lives at top-level `[roles.<role>]` (not
-    `[extras.roles]`, per the config-keys-inventory). DEVIATION: launch resolves +
-    logs each role's effective set and reports ineligible Extras, but threading a
-    role's set into the individual sub-agent's MATERIALIZATION — and the REST
-    server CONSUMING `ExtrasRequest.roles`/`with`/`without` — are the same flagged
-    follow-up as EX12/EX13 (the contract + resolver are in place and tested).
+    `[extras.roles]`, per the config-keys-inventory). FOLLOW-UP DONE: both the local
+    `ah` launch (`apply_launch_role_extras`) and the REST server
+    (`extras_consume::consume_task_extras`, from `start_task_inner`) now CONSUME
+    `ExtrasRequest.roles`/`with`/`without` + per-task options through the shared
+    `ah_extras`/`ah_agents` seam — resolving the effective set, threading options into
+    materialization, and materializing per-role sets. Test
+    `verify_task_create_consumes_structured_extras_and_roles`. RESIDUAL: server
+    materialization emits skill/MCP artifacts only (no credentials) with a free-pass
+    entitlement source (paid refused fail-closed).
 
 ** EX15: Marketplace Catalog Management via General Config Reload
    :PROPERTIES:
