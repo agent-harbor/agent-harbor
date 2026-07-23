@@ -1262,6 +1262,9 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         /// Override the temp directory for this test (e.g., for ZFS/Btrfs tests that need
         /// to be on the actual test filesystem, not a regular tempdir).
         test_root_override: Option<PathBuf>,
+        /// Explicit provider preference for native CoW cells. An empty list
+        /// deliberately keeps the production default for all other modes.
+        snapshot_preference: Vec<String>,
     }
 
     // Build configurations dynamically based on available modes
@@ -1326,6 +1329,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             sandbox: None,
             expect_marker_in_source,
             test_root_override: None,
+            snapshot_preference: Vec::new(),
         });
 
         // Test with sandbox (if available)
@@ -1349,6 +1353,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                 // The sandbox wraps the PROCESS, not the FILESYSTEM.
                 expect_marker_in_source,
                 test_root_override: None,
+                snapshot_preference: Vec::new(),
             });
         }
     }
@@ -1371,6 +1376,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             sandbox: None,
             expect_marker_in_source: false, // isolated in overlay
             test_root_override: None,
+            snapshot_preference: Vec::new(),
         });
 
         if caps.sandbox_ready {
@@ -1380,6 +1386,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                 sandbox: SandboxProfile::NetworkIsolated.to_config(),
                 expect_marker_in_source: false,
                 test_root_override: None,
+                snapshot_preference: Vec::new(),
             });
         }
     }
@@ -1434,6 +1441,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                 sandbox: None,
                 expect_marker_in_source: false, // isolated via cow-overlay
                 test_root_override: cow_overlay_root.clone(),
+                snapshot_preference: vec![fs_type.to_string()],
             });
 
             if caps.sandbox_ready {
@@ -1443,6 +1451,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                     sandbox: SandboxProfile::NetworkIsolated.to_config(),
                     expect_marker_in_source: false,
                     test_root_override: cow_overlay_root,
+                    snapshot_preference: vec![fs_type.to_string()],
                 });
             }
         }
@@ -1498,7 +1507,20 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                 .working_dir(workspace.clone())
                 .timeout(Duration::from_secs(60))
                 .prompt("Create a file named .fs_test_marker with content 'test'")
-                .working_copy_mode(config.working_copy_mode);
+                .working_copy_mode(config.working_copy_mode)
+                .snapshot_preference(config.snapshot_preference.clone());
+
+            // Capability detection already proved that this exact privileged
+            // daemon authorizes the selected native provider. Forward its
+            // socket through the execution-scoped environment so the isolated
+            // REST server does not fall back to an unrelated instance socket.
+            if let Some(socket) = config
+                .snapshot_preference
+                .first()
+                .and_then(|provider| caps.daemon_socket_for_provider(provider))
+            {
+                builder = builder.agent_env_override("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket);
+            }
 
             if let Some(sandbox) = config.sandbox.clone() {
                 builder = builder.sandbox_config(sandbox);
@@ -1571,17 +1593,14 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             issues.push(format!("Execution error: {}", error));
         }
 
-        // Check session state - but allow harness timeout if we got meaningful work
-        // A "Failed" status with event_count > 2 likely indicates harness timeout
-        // after the scenario completed, not a real failure
-        let likely_harness_timeout = result.session_failed && result.event_count > 2;
-        if result.session_failed && !likely_harness_timeout {
-            issues.push("Session ended with Failed status (no meaningful output)".to_string());
+        // Every simulation cell has a deterministic terminal state. Never
+        // treat an event-rich Failed session as success: provisioning errors
+        // also emit several useful events before terminating.
+        if result.session_failed {
+            issues.push("Session ended with Failed status".to_string());
         }
 
-        // Only require Completed status if we didn't get meaningful output
-        // Harness timeouts can cause Failed status even after successful scenario execution
-        if !result.session_completed && result.event_count <= 2 && result.error.is_none() {
+        if !result.session_completed {
             issues.push("Session did not reach Completed status".to_string());
         }
 

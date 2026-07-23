@@ -392,6 +392,7 @@ struct IsolatedAgentHarborEnv {
     ah_home: PathBuf,
     daemon_pid_file: PathBuf,
     daemon_control_sock: PathBuf,
+    daemon_db_path: PathBuf,
     socket_dir: PathBuf,
 }
 
@@ -405,6 +406,7 @@ impl IsolatedAgentHarborEnv {
         let ah_home = root.path().join(".test-ah-state");
         let daemon_pid_file = ah_home.join("server.pid");
         let daemon_control_sock = root.path().join("agentharbor").join("daemon.sock");
+        let daemon_db_path = ah_home.join("daemon.sqlite");
         let socket_dir = root.path().join("sockets");
         std::fs::create_dir_all(&fake_home).context("create isolated test home")?;
         std::fs::create_dir_all(&ah_home).context("create isolated AH_HOME")?;
@@ -418,6 +420,7 @@ impl IsolatedAgentHarborEnv {
             ah_home,
             daemon_pid_file,
             daemon_control_sock,
+            daemon_db_path,
             socket_dir,
         })
     }
@@ -439,6 +442,10 @@ impl IsolatedAgentHarborEnv {
             (
                 "AH_DAEMON_CONTROL_SOCK".to_string(),
                 self.daemon_control_sock.to_string_lossy().into_owned(),
+            ),
+            (
+                "AH_DAEMON_DB_PATH".to_string(),
+                self.daemon_db_path.to_string_lossy().into_owned(),
             ),
             (
                 "AH_SOCKET_DIR".to_string(),
@@ -2152,6 +2159,13 @@ mod tests {
             }),
             Some(env.daemon_control_sock.to_str().context("UTF-8 daemon control socket path")?),
             "an inherited suite-level control socket must not escape the harness namespace"
+        );
+        assert_eq!(
+            overrides
+                .iter()
+                .find_map(|(key, value)| (key == "AH_DAEMON_DB_PATH").then_some(value.as_str())),
+            Some(env.daemon_db_path.to_str().context("UTF-8 daemon database path")?),
+            "an inherited suite-level daemon database must not escape the harness namespace"
         );
         assert_eq!(
             overrides
