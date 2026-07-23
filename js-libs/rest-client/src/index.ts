@@ -568,6 +568,15 @@ export type {
   // EX16 — disabled-extra state & remediation
   ExtraEnablementState,
   ExtraEnablementEntry,
+  // EX17 — per-scope default editors + general config reload
+  ExtraDefaultsResponse,
+  SetExtraDefaultsRequest,
+  MarketplaceCatalogEntry,
+  MarketplaceReloadDiff,
+  MarketplaceReloadDisabled,
+  MarketplaceReloadResult,
+  ConfigReloadRequest,
+  ConfigReloadResponse,
 } from './types.js';
 
 // EX16 — the removal → disabled fail-safe render model (disabled card + badge)

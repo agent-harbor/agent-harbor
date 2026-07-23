@@ -42,6 +42,14 @@ import type {
   ExtrasListResponse,
   AddExtraRequest,
   ExtrasMutationResponse,
+  ExtraOptionsResponse,
+  ExtraOptionsScope,
+  SetExtraOptionsRequest,
+  ExtraDefaultsResponse,
+  SetExtraDefaultsRequest,
+  MarketplaceBrowseResponse,
+  ConfigReloadRequest,
+  ConfigReloadResponse,
   RestApiClient,
 } from '../api.js';
 
@@ -358,6 +366,70 @@ export interface ApiClient {
   ) => Effect.Effect<ExtrasMutationResponse, Error>;
 
   /**
+   * Gets an Extra's `[[options]]` schema plus stored + resolved values (EX13).
+   *
+   * @param name - The Extra name
+   * @returns Effect that yields the options schema + values
+   */
+  readonly getExtraOptions: (name: string) => Effect.Effect<ExtraOptionsResponse, Error>;
+
+  /**
+   * Persists an Extra's option map at the chosen scope (EX13).
+   *
+   * @param name - The Extra name
+   * @param request - The scope + option map
+   * @returns Effect that yields the updated options view
+   */
+  readonly setExtraOptions: (
+    name: string,
+    request: SetExtraOptionsRequest,
+  ) => Effect.Effect<ExtraOptionsResponse, Error>;
+
+  /**
+   * Reads a scope's enabled Extra set + the effective union (EX17).
+   *
+   * @param scope - The scope to read
+   * @param options - The `workspaceId`/`repoId` selector when needed
+   * @returns Effect that yields the scope set + effective union
+   */
+  readonly getExtraDefaults: (
+    scope: ExtraOptionsScope,
+    options?: { workspaceId?: number; repoId?: number },
+  ) => Effect.Effect<ExtraDefaultsResponse, Error>;
+
+  /**
+   * Edits a scope's enabled Extra set (add/remove with option overrides, EX17).
+   *
+   * @param request - The scope + add/remove edit
+   * @returns Effect that yields the updated scope set + effective union
+   */
+  readonly setExtraDefaults: (
+    request: SetExtraDefaultsRequest,
+  ) => Effect.Effect<ExtraDefaultsResponse, Error>;
+
+  /**
+   * Browses the offered Marketplace catalog (D10).
+   *
+   * @param options - Optional registry root + search term
+   * @returns Effect that yields the browse response
+   */
+  readonly browseMarketplace: (options?: {
+    registry?: string;
+    q?: string;
+  }) => Effect.Effect<MarketplaceBrowseResponse, Error>;
+
+  /**
+   * Triggers an admin-gated hot config reload; the `marketplace` subsystem
+   * re-scans the offered catalog (EX15/EX17).
+   *
+   * @param request - Optional subsystem selection
+   * @returns Effect that yields the per-subsystem reload effects
+   */
+  readonly reloadConfig: (
+    request?: ConfigReloadRequest,
+  ) => Effect.Effect<ConfigReloadResponse, Error>;
+
+  /**
    * Gets the underlying REST client (for advanced use cases).
    *
    * @returns Effect that yields the raw REST client
@@ -591,6 +663,45 @@ export function createApiClientService(client: RestApiClient) {
     removeExtra: (name: string, options?: { scope?: string; purge?: boolean }) =>
       Effect.tryPromise({
         try: () => client.removeExtra(name, options),
+        catch: error => error as Error,
+      }),
+
+    getExtraOptions: (name: string) =>
+      Effect.tryPromise({
+        try: () => client.getExtraOptions(name),
+        catch: error => error as Error,
+      }),
+
+    setExtraOptions: (name: string, request: SetExtraOptionsRequest) =>
+      Effect.tryPromise({
+        try: () => client.setExtraOptions(name, request),
+        catch: error => error as Error,
+      }),
+
+    getExtraDefaults: (
+      scope: ExtraOptionsScope,
+      options?: { workspaceId?: number; repoId?: number },
+    ) =>
+      Effect.tryPromise({
+        try: () => client.getExtraDefaults(scope, options),
+        catch: error => error as Error,
+      }),
+
+    setExtraDefaults: (request: SetExtraDefaultsRequest) =>
+      Effect.tryPromise({
+        try: () => client.setExtraDefaults(request),
+        catch: error => error as Error,
+      }),
+
+    browseMarketplace: (options?: { registry?: string; q?: string }) =>
+      Effect.tryPromise({
+        try: () => client.browseMarketplace(options),
+        catch: error => error as Error,
+      }),
+
+    reloadConfig: (request?: ConfigReloadRequest) =>
+      Effect.tryPromise({
+        try: () => client.reloadConfig(request),
         catch: error => error as Error,
       }),
 

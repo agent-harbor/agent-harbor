@@ -65,6 +65,7 @@ pub mod branch_selector_model;
 pub mod changes_modal;
 pub mod dashboard_model;
 pub mod domain_approval_model;
+pub mod extras_defaults;
 pub mod fleet_status;
 pub mod hydration;
 pub mod input;

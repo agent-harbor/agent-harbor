@@ -1972,6 +1972,9 @@ export interface ExtraEnablementEntry {
   /** The pre-rendered remediation markdown, when the server resolved the
    *  `remediationFile` through the `ah-file-ref` resolver (CFG7). */
   remediationMarkdown?: string;
+  /** The Extra's stored option overrides at the scope this entry belongs to
+   *  (`extras.<name>.options.<key>`), surfaced by the default editors. */
+  options?: Record<string, string>;
 }
 
 /**
@@ -2025,6 +2028,12 @@ export interface MarketplaceExtraSummary {
   credentials?: ExtraCredentialInfo[];
   /** Plugin names the Extra installs. */
   plugins?: string[];
+  /** Human-readable title (from the latest manifest), when known. */
+  title?: string;
+  /** The `[[ui_plugins]]` workspace surfaces the Extra bundles (`panel` /
+   *  `inbox-item` / `slot`, and the commercial `activity-feed`). Landed under
+   *  the SAME install path as the agent pieces — the unified install (EX17). */
+  uiPlugins?: string[];
 }
 
 /**
@@ -2036,6 +2045,121 @@ export interface MarketplaceBrowseResponse {
   registry: string;
   /** The published Extras, sorted by name (matching `q` when provided). */
   extras?: MarketplaceExtraSummary[];
+}
+
+// =============================================================================
+// Per-scope default editors (EX17) — `GET/PUT /api/v1/extras/defaults`
+// =============================================================================
+// The per-scope enabled-set surface: read a scope's enabled Extras (with their
+// state + option overrides) and the computed effective UNION, and edit the set
+// (add/remove) writing the `extras.<name>.enabled` (+ `extras.<name>.options.*`)
+// keys of the `extras` config fragment at that scope. Mirrors API.md §Extras.
+
+/**
+ * Response for `GET /api/v1/extras/defaults?scope=…` — a scope's enabled set
+ * (each entry carrying its `state` + option overrides, so a disabled Extra
+ * surfaces its remediation card in the editor) plus the computed effective
+ * UNION(org, team, workspace, repo) presented to the user.
+ */
+export interface ExtraDefaultsResponse {
+  /** The scope that was read. */
+  scope: ExtraOptionsScope;
+  /** The workspace id, when the scope is `workspace`. */
+  workspaceId?: number;
+  /** The repo id, when the scope is `repo`. */
+  repoId?: number;
+  /** The Extras enabled AT this scope (with per-scope option overrides + state). */
+  enabled: ExtraEnablementEntry[];
+  /** The computed effective UNION set across org/team/workspace/repo. */
+  effective?: ExtraEnablementEntry[];
+}
+
+/**
+ * Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a
+ * scope's enabled set (removals win). Each `add` entry is the structured
+ * {@link ExtrasWithEntry} (`{ name, version?, options? }`), so an add can carry
+ * the per-scope `extras.<name>.options.<key>` overrides in one write.
+ */
+export interface SetExtraDefaultsRequest {
+  /** The scope the edit lands in. */
+  scope: ExtraOptionsScope;
+  /** The workspace id, when the scope is `workspace`. */
+  workspaceId?: number;
+  /** The repo id, when the scope is `repo`. */
+  repoId?: number;
+  /** Extras to add to (or update in) the scope's enabled set. */
+  add?: ExtrasWithEntry[];
+  /** Extra names to remove from the scope's enabled set. */
+  remove?: string[];
+}
+
+// =============================================================================
+// General config reload (EX15/EX17) — `POST /api/v1/config/reload`
+// =============================================================================
+// Admin-gated hot reload of reloadable subsystems. The `marketplace` subsystem
+// re-scans the signed registry + offered set and returns the new catalog, the
+// added/removed diff, and the disabled transitions a `removed` entry drove.
+// Mirrors API.md §Config Reload.
+
+/** One entry of the reloaded marketplace catalog (offered-set projection). */
+export interface MarketplaceCatalogEntry {
+  /** The Extra name. */
+  name: string;
+  /** The offered version. */
+  version: string;
+  /** Human-readable title, when known. */
+  title?: string;
+}
+
+/** The offered-catalog `added` / `removed` diff a reload reports. */
+export interface MarketplaceReloadDiff {
+  /** Extras newly present in the offered set. */
+  added?: MarketplaceCatalogEntry[];
+  /** Extras no longer present in the offered set. */
+  removed?: MarketplaceCatalogEntry[];
+}
+
+/** A disabled transition a `removed` catalog entry drove (with its remediation). */
+export interface MarketplaceReloadDisabled {
+  /** The Extra name that transitioned to `disabled`. */
+  name: string;
+  /** Why it was disabled (e.g. `removed-from-catalog`). */
+  reason?: string;
+  /** The inline remediation message string. */
+  remediation?: string;
+  /** The remediation file reference. */
+  remediationFile?: string;
+}
+
+/** The `marketplace` subsystem's contribution to a config-reload response. */
+export interface MarketplaceReloadResult {
+  /** The refreshed offered catalog. */
+  catalog: MarketplaceCatalogEntry[];
+  /** The added/removed diff versus the previous offered set. */
+  diff?: MarketplaceReloadDiff;
+  /** The Extras a `removed` entry drove to `disabled` (pinned) with remediation. */
+  disabled?: MarketplaceReloadDisabled[];
+}
+
+/**
+ * Request body for `POST /api/v1/config/reload` — omit `subsystems` to reload
+ * every reloadable subsystem, or select a subset (e.g. `["marketplace"]`).
+ */
+export interface ConfigReloadRequest {
+  /** The subsystems to reload; omit/empty reloads all. */
+  subsystems?: string[];
+}
+
+/**
+ * Response for `POST /api/v1/config/reload` — the per-subsystem effects. The
+ * `marketplace` key carries the refreshed catalog + diff + disabled transitions.
+ */
+export interface ConfigReloadResponse {
+  /** Per-subsystem reload results, keyed by subsystem name. */
+  subsystems: {
+    marketplace?: MarketplaceReloadResult;
+    [subsystem: string]: unknown;
+  };
 }
 
 // =============================================================================

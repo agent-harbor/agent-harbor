@@ -17,7 +17,11 @@ import { Title, Meta } from '@solidjs/meta';
 import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
 import {
   apiClient,
+  buildDisabledCard,
   type ExtrasListResponse,
+  type ExtraDefaultsResponse,
+  type ExtraEnablementEntry,
+  type ExtraOptionsScope,
   type VoiceCallChunkResponse,
   type VoiceCallEventResponse,
   type UserVoicePreferences,
@@ -246,7 +250,10 @@ export default function Settings(props: { initialTab?: TabId }) {
             <ActiveAgentsSettings />
           </Show>
           <Show when={activeTab() === 'extras'}>
-            <ExtrasSettings />
+            <div class="space-y-10">
+              <ExtrasSettings />
+              <ExtrasDefaultEditors />
+            </div>
           </Show>
         </div>
       </div>
@@ -1227,6 +1234,237 @@ function ExtrasSettings() {
               )}
             </For>
           </Show>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+const DEFAULT_SCOPES: ExtraOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
+
+/** Parse a `key=value,key2=value2` options string into an option map. */
+function parseOptionsInput(raw: string): Record<string, string> {
+  const options: Record<string, string> = {};
+  for (const pair of raw.split(',')) {
+    const trimmed = pair.trim();
+    if (trimmed.length === 0) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    options[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+  }
+  return options;
+}
+
+/**
+ * Per-scope default editors (EX17 / EX16 disabled card).
+ *
+ * A scope picker (`org` / `team` / `workspace` / `repo`) selects the target; the
+ * editor reads that scope's enabled set (`GET /api/v1/extras/defaults`) and edits
+ * it (`PUT /api/v1/extras/defaults`), writing the `extras.<name>.enabled` (and any
+ * `extras.<name>.options.<key>`) keys of the `extras` fragment at that scope. A
+ * disabled Extra in the set renders its EX16 remediation card in place of the row.
+ * See `specs/Public/Extras-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
+ * Default Editors".
+ */
+function ExtrasDefaultEditors() {
+  const [scope, setScope] = createSignal<ExtraOptionsScope>('org');
+  const [defaults, { refetch }] = createResource<ExtraDefaultsResponse, ExtraOptionsScope>(
+    scope,
+    async currentScope => {
+      try {
+        return await apiClient.getExtraDefaults(currentScope);
+      } catch {
+        // Keep the editor usable even when the scope cannot be read.
+        return { scope: currentScope, enabled: [] };
+      }
+    },
+  );
+  const [newName, setNewName] = createSignal('');
+  const [newOptions, setNewOptions] = createSignal('');
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+
+  const handleAdd = async (event: Event) => {
+    event.preventDefault();
+    const name = newName().trim();
+    if (name.length === 0 || busy()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const options = parseOptionsInput(newOptions());
+      const entry =
+        Object.keys(options).length > 0 ? { name, options } : { name };
+      await apiClient.setExtraDefaults({ scope: scope(), add: [entry] });
+      setNewName('');
+      setNewOptions('');
+      await refetch();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to enable Extra');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemove = async (name: string) => {
+    if (busy()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await apiClient.setExtraDefaults({ scope: scope(), remove: [name] });
+      await refetch();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to disable Extra');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div class="max-w-2xl space-y-6" data-testid="extras-default-editors">
+      <div>
+        <h2 class="text-lg font-bold text-heading">Default editors</h2>
+        <p class="mt-1 text-sm text-secondary">
+          Toggle Extras into a scope's enabled set with per-scope option overrides. Edits write the{' '}
+          <code>extras.&lt;name&gt;.enabled</code> keys of the <code>extras</code> fragment at the
+          chosen scope.
+        </p>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <label class="text-xs text-secondary" for="defaults-scope">
+          Scope
+        </label>
+        <select
+          id="defaults-scope"
+          aria-label="Default editor scope"
+          value={scope()}
+          onChange={event => setScope(event.currentTarget.value as ExtraOptionsScope)}
+          class="rounded-lg border border-bdr bg-surface-hover px-2 py-1.5 text-sm text-primary"
+        >
+          <For each={DEFAULT_SCOPES}>{s => <option value={s}>{s}</option>}</For>
+        </select>
+      </div>
+
+      <Show when={error()}>
+        <div
+          role="alert"
+          class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger"
+        >
+          {error()}
+        </div>
+      </Show>
+
+      <form class="flex flex-wrap gap-2" onSubmit={handleAdd}>
+        <input
+          type="text"
+          value={newName()}
+          onInput={event => setNewName(event.currentTarget.value)}
+          placeholder="extra-name[@version]"
+          aria-label="Extra name to enable"
+          class="flex-1 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary"
+        />
+        <input
+          type="text"
+          value={newOptions()}
+          onInput={event => setNewOptions(event.currentTarget.value)}
+          placeholder="key=value, key2=value2"
+          aria-label="Option overrides"
+          class="flex-1 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary"
+        />
+        <button
+          type="submit"
+          disabled={busy() || newName().trim().length === 0}
+          class="rounded-lg border border-brand/50 bg-brand/20 px-4 py-2 text-sm font-medium text-brand transition-colors hover:bg-brand/30 disabled:opacity-50"
+        >
+          Enable
+        </button>
+      </form>
+
+      <Show
+        when={!defaults.loading}
+        fallback={<p class="text-sm text-secondary">Loading scope defaults…</p>}
+      >
+        <div class="space-y-3" data-testid="scope-enabled-set">
+          <Show
+            when={(defaults()?.enabled.length ?? 0) > 0}
+            fallback={<p class="text-sm text-secondary">No defaults at this scope.</p>}
+          >
+            <For each={defaults()?.enabled ?? []}>
+              {(entry: ExtraEnablementEntry) => {
+                const card = buildDisabledCard(entry);
+                return (
+                  <Show
+                    when={card}
+                    fallback={
+                      <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4">
+                        <div class="flex items-center gap-2">
+                          <p class="text-sm font-medium text-heading">
+                            {entry.title ?? entry.name}
+                          </p>
+                          <span class="rounded-full bg-brand/20 px-2 py-0.5 text-xs text-brand">
+                            enabled
+                          </span>
+                          <Show when={entry.options && Object.keys(entry.options).length > 0}>
+                            <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[11px] text-secondary">
+                              {Object.entries(entry.options ?? {})
+                                .map(([k, v]) => `${k}=${v}`)
+                                .join(', ')}
+                            </span>
+                          </Show>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busy()}
+                          onClick={() => void handleRemove(entry.name)}
+                          aria-label={`Disable ${entry.name}`}
+                          class="rounded-lg border border-bdr px-3 py-1.5 text-sm text-secondary transition-colors hover:border-danger/50 hover:text-danger disabled:opacity-50"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    }
+                  >
+                    {/* EX16 disabled card — remediation in place of the live row. */}
+                    <div
+                      class="rounded-xl border border-danger/40 bg-danger/5 p-4"
+                      data-testid={`disabled-card-${entry.name}`}
+                      role="note"
+                    >
+                      <div class="flex items-center gap-2">
+                        <p class="text-sm font-medium text-heading">{card!.title}</p>
+                        <span class="rounded-full bg-danger/20 px-2 py-0.5 text-xs text-danger">
+                          disabled
+                        </span>
+                      </div>
+                      <Show when={card!.reason}>
+                        <p class="mt-1 text-xs text-secondary">{card!.reason}</p>
+                      </Show>
+                      <Show when={card!.markdown}>
+                        <pre class="mt-2 whitespace-pre-wrap rounded bg-surface-hover p-2 text-xs text-primary">
+                          {card!.markdown}
+                        </pre>
+                      </Show>
+                    </div>
+                  </Show>
+                );
+              }}
+            </For>
+          </Show>
+        </div>
+      </Show>
+
+      <Show when={(defaults()?.effective?.length ?? 0) > 0}>
+        <div class="rounded-xl border border-default bg-surface-overlay p-4">
+          <h3 class="text-sm font-semibold text-heading">Effective (union)</h3>
+          <div class="mt-2 flex flex-wrap gap-1.5" data-testid="effective-union">
+            <For each={defaults()?.effective ?? []}>
+              {entry => (
+                <span class="rounded-full bg-surface-hover px-2 py-0.5 text-xs text-primary">
+                  {entry.name}
+                </span>
+              )}
+            </For>
+          </div>
         </div>
       </Show>
     </div>

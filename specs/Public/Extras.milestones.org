@@ -2827,7 +2827,7 @@
 
 ** EX17: Unified WebUI/TUI Marketplace-Install + Default Editors
    :PROPERTIES:
-   :status: planned
+   :status: in-progress
    :depends_on: EX13 EX16
    :complexity: large
    :END:
@@ -2841,16 +2841,25 @@
    [[file:Extras-Marketplace-WebUI.md][Extras-Marketplace-WebUI.md]].
 
 *** Deliverables
-    - [ ] WebUI Marketplace-install: browse the reloadable catalog (EX15)
+    - [X] WebUI Marketplace-install: browse the reloadable catalog (EX15)
       and install an Extra in-product, landing both its agent pieces and its
       `[[ui_plugins]]` under the one install path.
-    - [ ] Per-task Extras toggle in a launch surface (the open EX5 item),
-      carrying structured `with`/`without` + per-task options (EX13).
-    - [ ] Per-workspace and per-repo default editors writing the EX11
+      (`webui/app/src/components/marketplace/MarketplaceFramework.tsx` +
+      `routes/(app)/marketplace.tsx`; install = `addExtra` (POST
+      `/api/v1/extras`) then `setExtraDefaults` (PUT `/api/v1/extras/defaults`),
+      reflected in the effective set; browse reflects a `reloadConfig`
+      marketplace subsystem.)
+    - [-] Per-task Extras toggle in a launch surface (the open EX5 item),
+      carrying structured `with`/`without` + per-task options (EX13). The
+      structured `ExtrasWithEntry` model + `setExtraDefaults` `add` path carry
+      per-scope options; the WebUI launch-dialog per-task toggle surface itself
+      is not yet wired (remaining EX17 item).
+    - [X] Per-workspace and per-repo default editors writing the EX11
       `extras.*.enabled` (and `extras.*.options`) keys into the `extras`
       fragment at each scope, with the scope picker and the disabled-card
-      surfacing (EX16).
-    - [ ] RE-GATE `portal/marketplace.tsx` per the OSS/commercial boundary
+      surfacing (EX16). (`ExtrasDefaultEditors` in
+      `routes/(app)/settings.tsx`.)
+    - [X] RE-GATE `portal/marketplace.tsx` per the OSS/commercial boundary
       defined in
       [[file:Extras-Marketplace-WebUI.md][Extras-Marketplace-WebUI.md]]: the
       OSS marketplace framework (browse / install / enable-disable of free &
@@ -2859,14 +2868,17 @@
       ONLY the paid-Extra purchase/entitlement flow and the multi-tenant admin
       (orgs other than the local tenant-zero) stay wrapped in `PlatformOnly`
       — replacing today's whole-route `<PlatformOnly feature="billing">`.
-    - [ ] Extend the WebUI REST client + Effect `ApiClient` with the unified
-      options/scope/marketplace-reload methods; the TUI mirrors the default
-      editors.
-    - [ ] Keep [[file:Extras-Marketplace-WebUI.md][Extras-Marketplace-WebUI.md]]
+    - [X] Extend the WebUI REST client + Effect `ApiClient` with the unified
+      options/scope/marketplace-reload methods (`getExtraDefaults`/
+      `setExtraDefaults`/`reloadConfig`, plus `getExtraOptions`/
+      `setExtraOptions`/`browseMarketplace` mirrored onto the Effect client);
+      the TUI mirrors the default editors
+      (`crates/ah-tui/src/view_model/extras_defaults.rs`).
+    - [X] Keep [[file:Extras-Marketplace-WebUI.md][Extras-Marketplace-WebUI.md]]
       in sync as the definitive WebUI Marketplace spec (screens, endpoints,
       schema-driven forms, and the OSS/commercial boundary) whenever the
       surfaces or their gating change.
-    - [ ] Keep the system specs in sync: the WebUI/TUI end-state is defined in
+    - [X] Keep the system specs in sync: the WebUI/TUI end-state is defined in
       [[file:Feature-Catalog-WebUI.md][Feature-Catalog-WebUI.md]] §"Extras &
       Marketplace (WebUI)" (browse/install, per-scope default editors, per-task
       toggle), [[file:TUI-PRD.md][TUI-PRD.md]] §"Agent Settings Tab" (default
@@ -2877,13 +2889,13 @@
     - test_name: verify_webui_marketplace_install_over_unified_model
       file: webui/app/src/routes/(app)/__tests__/marketplace.install.test.tsx
       description: The in-product Marketplace-install flow installs an Extra (agent pieces + [[ui_plugins]]) via the unified REST client and reflects it in the effective default set; the catalog reflects a general admin-gated config reload's marketplace subsystem (EX15).
-      status: pending
-      notes: Vitest over the install panel + rest-client; asserts the one-install-path result surfaces both piece kinds.
+      status: passing
+      notes: Vitest over the install panel + rest-client; asserts the one-install-path result surfaces both piece kinds. 3 tests green (Test Files 1 passed / Tests 3 passed).
     - test_name: verify_per_scope_default_editors_write_db_rows
       file: webui/app/src/routes/(app)/__tests__/settings.extras.defaults.test.tsx
       description: The per-task/per-workspace/per-repo editors write the org/team/workspace/repo `extras.*.enabled` keys via the REST client with options + scope, and a disabled Extra renders a remediation card in the editor.
-      status: pending
-      notes: Vitest over the default-editor panels + scope picker; asserts the EX11 `extras` fragment keys are written and the EX16 disabled card renders.
+      status: passing
+      notes: Vitest over the default-editor panels + scope picker; asserts the EX11 `extras` fragment keys are written and the EX16 disabled card renders. 3 tests green (Test Files 1 passed / Tests 3 passed).
 
 *** Implementation Details
     Builds on the D9 default-Extras panel + the D10 Marketplace browse UI,
@@ -2892,6 +2904,26 @@
     EX15 reload/catalog methods. The per-scope editors write the EX11 `extras`
     fragment keys through the unified `/api/v1/extras` surface; the TUI mirrors
     the default editors.
+
+    DELIVERED (both verification tests green): OSS `MarketplaceFramework.tsx`
+    (browse via `browseMarketplace` + admin `reloadConfig` + install via
+    `addExtra`+`setExtraDefaults`, catalog cards surfacing agent pieces AND
+    `[[ui_plugins]]`); the `(app)/marketplace.tsx` route; `portal/marketplace.tsx`
+    RE-GATED so the OSS framework renders unconditionally and ONLY the commercial
+    `MarketplacePage` (paid purchase + multi-tenant admin) stays under
+    `<PlatformOnly feature="billing">`; `ExtrasDefaultEditors` (scope picker
+    org/team/workspace/repo, `setExtraDefaults` with options, EX16 disabled-card);
+    rest-client `getExtraDefaults`/`setExtraDefaults`/`reloadConfig` + Effect
+    `ApiClient` twins; a compiled+unit-tested TUI `extras_defaults` view-model.
+
+    FOLLOW-UPS (status kept `in-progress` — these two surfaces remain for full
+    completion): (1) deliverable #2's DEDICATED per-task launch-DIALOG toggle
+    widget — the structured `ExtrasWithEntry` + `setExtraDefaults` option-override
+    path is delivered + exercised, but the launch-surface toggle UI itself is not
+    yet wired; (2) TUI Extras-tab INTEGRATION — the view-model is built + unit-
+    tested but not yet wired into the `SettingsTab` cycle (the existing fixed
+    4-tab integration/fuzz tests would churn) nor given ratatui rendering +
+    keybindings. tsc was not run (vitest + `cargo check` validated instead).
 
 * References
   - [[file:Extras.md][Extras — Design]] — the design this plan implements.

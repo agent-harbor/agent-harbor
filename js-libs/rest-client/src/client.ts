@@ -84,6 +84,11 @@ import type {
   ExtrasMutationResponse,
   ExtraOptionsResponse,
   SetExtraOptionsRequest,
+  ExtraOptionsScope,
+  ExtraDefaultsResponse,
+  SetExtraDefaultsRequest,
+  ConfigReloadRequest,
+  ConfigReloadResponse,
   ExtraSku,
   EntitlementCheck,
   MarketplaceBrowseResponse,
@@ -4625,6 +4630,73 @@ export class ApiClient {
     return this.request(`/extras/${encodeURIComponent(name)}/options`, {
       method: 'PUT',
       body: JSON.stringify(request),
+    });
+  }
+
+  // ===========================================================================
+  // Per-scope default editors (EX17 — `/api/v1/extras/defaults`)
+  // ===========================================================================
+
+  /**
+   * Reads a scope's enabled Extra set (each entry carrying its `state` + option
+   * overrides) plus the computed effective UNION set (EX17). The default editors
+   * render this per scope, surfacing a disabled Extra's remediation card.
+   *
+   * Backed by `GET /api/v1/extras/defaults?scope=…[&workspaceId=…|&repoId=…]`.
+   *
+   * @param scope - The scope to read (`org`/`team`/`workspace`/`repo`)
+   * @param options - The `workspaceId`/`repoId` selector when the scope needs one
+   * @returns The scope's enabled set + the effective union
+   */
+  async getExtraDefaults(
+    scope: ExtraOptionsScope,
+    options?: { workspaceId?: number; repoId?: number },
+  ): Promise<ExtraDefaultsResponse> {
+    const searchParams = new URLSearchParams({ scope });
+    if (options?.workspaceId !== undefined)
+      searchParams.set('workspaceId', String(options.workspaceId));
+    if (options?.repoId !== undefined) searchParams.set('repoId', String(options.repoId));
+    return this.request(`/extras/defaults?${searchParams.toString()}`);
+  }
+
+  /**
+   * Edits a scope's enabled Extra set (EX17): `add` structured
+   * `{ name, version?, options? }` entries and/or `remove` names (removals win),
+   * writing the `extras.<name>.enabled` (and any `extras.<name>.options.<key>`
+   * overrides) keys of the `extras` config fragment at the chosen scope.
+   *
+   * Backed by `PUT /api/v1/extras/defaults`.
+   *
+   * @param request - The scope + add/remove edit
+   * @returns The updated scope set + effective union
+   */
+  async setExtraDefaults(request: SetExtraDefaultsRequest): Promise<ExtraDefaultsResponse> {
+    return this.request('/extras/defaults', {
+      method: 'PUT',
+      body: JSON.stringify(request),
+    });
+  }
+
+  // ===========================================================================
+  // General config reload (EX15/EX17 — `/api/v1/config/reload`)
+  // ===========================================================================
+
+  /**
+   * Triggers an admin-gated hot server-config reload (EX15). Omit `subsystems`
+   * to reload every reloadable subsystem, or pass `["marketplace"]` to re-scan
+   * the signed registry + offered set — the response's `marketplace` result
+   * carries the refreshed catalog, the added/removed diff, and the disabled
+   * transitions a `removed` entry drove. A non-admin caller is refused (403).
+   *
+   * Backed by `POST /api/v1/config/reload`.
+   *
+   * @param request - Optional subsystem selection
+   * @returns The per-subsystem reload effects
+   */
+  async reloadConfig(request?: ConfigReloadRequest): Promise<ConfigReloadResponse> {
+    return this.request('/config/reload', {
+      method: 'POST',
+      body: JSON.stringify(request ?? {}),
     });
   }
 
