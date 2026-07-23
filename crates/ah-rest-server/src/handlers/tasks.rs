@@ -37,8 +37,9 @@ use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_executor_control_proto::{PullRpcRequest, PullRpcResponse};
 use ah_local_db::{
     CommandStore, CreateTaskParams, DEFAULT_CELL_ID, ExecutorGatewayStore,
-    HostedExecutorAssignmentStore, TaskFilter, TaskId, TaskLaunchParamsRecord,
-    TaskLaunchParamsStore, TaskStore, TeamContext, TenantContext, TenantId, UpdateTaskParams,
+    HostedExecutorAssignmentStore, NewHostedExecutorAssignment, TaskFilter, TaskId,
+    TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TeamContext, TenantContext, TenantId,
+    UpdateTaskParams,
 };
 use ah_rest_api_contract::{
     AgentChoice, CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
@@ -1643,16 +1644,16 @@ pub async fn create_task(
                 ServerError::Internal(format!("Failed to encode hosted BYO command: {err}"))
             })?;
             HostedExecutorAssignmentStore::new(state.db.pool())
-                .assign(
+                .assign(NewHostedExecutorAssignment {
                     session_id,
-                    tenant_ctx.org_id().as_ref(),
+                    org_id: tenant_ctx.org_id().as_ref(),
                     // OT5: record the real active team this session was placed under.
-                    active_team.as_ref().map(|t| t.as_str()),
+                    team_id: active_team.as_ref().map(|t| t.as_str()),
                     executor_id,
-                    session_id,
-                    &job.command_id,
-                    &request_payload,
-                )
+                    executor_session_id: session_id,
+                    command_id: &job.command_id,
+                    request_payload: &request_payload,
+                })
                 .await
                 .map_err(|err| {
                     tracing::error!(

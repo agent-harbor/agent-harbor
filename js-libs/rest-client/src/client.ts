@@ -1778,9 +1778,7 @@ export class ApiClient {
    * @returns The `org` subtree plus its optimistic-concurrency `version`.
    */
   async getOrgConfigFragment(orgId: string): Promise<OrgConfigFragment> {
-    return this.requestWithCookies(
-      `/orgs/${encodeURIComponent(orgId)}/config/org-fragment`,
-    );
+    return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/config/org-fragment`);
   }
 
   /**
@@ -1797,10 +1795,10 @@ export class ApiClient {
     orgId: string,
     body: PutOrgConfigFragmentRequest,
   ): Promise<OrgConfigFragment> {
-    return this.requestWithCookies(
-      `/orgs/${encodeURIComponent(orgId)}/config/org-fragment`,
-      { method: 'PUT', body: JSON.stringify(body) },
-    );
+    return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/config/org-fragment`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
   }
 
   // ===========================================================================

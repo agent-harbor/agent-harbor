@@ -1268,6 +1268,7 @@
     "listxattr",
     "litellm",
     "livefsd",
+    "llamacpp",
     "lldb",
     "LLDB",
     "Lline",

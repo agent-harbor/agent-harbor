@@ -31,6 +31,28 @@ pub struct HostedExecutorAssignment {
     pub updated_at: String,
 }
 
+/// Immutable values required to create a durable hosted-executor assignment.
+///
+/// Keeping the values in a named record makes additions such as the OT5 team
+/// scope explicit at every call site and avoids an error-prone positional API.
+#[derive(Debug, Clone, Copy)]
+pub struct NewHostedExecutorAssignment<'a> {
+    /// Session being routed to the hosted executor.
+    pub session_id: &'a str,
+    /// Organization that owns the session and executor.
+    pub org_id: &'a str,
+    /// Active team used for placement, or `None` for org-level placement.
+    pub team_id: Option<&'a str>,
+    /// Executor selected for the session.
+    pub executor_id: &'a str,
+    /// Session identifier understood by the executor.
+    pub executor_session_id: &'a str,
+    /// Durable command queue identifier.
+    pub command_id: &'a str,
+    /// Serialized request consumed by the executor gateway.
+    pub request_payload: &'a str,
+}
+
 pub struct HostedExecutorAssignmentStore<'a> {
     pool: &'a AnyPool,
 }
@@ -40,16 +62,8 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         Self { pool }
     }
 
-    pub async fn assign(
-        &self,
-        session_id: &str,
-        org_id: &str,
-        team_id: Option<&str>,
-        executor_id: &str,
-        executor_session_id: &str,
-        command_id: &str,
-        request_payload: &str,
-    ) -> Result<()> {
+    /// Persist a new hosted-executor assignment in the `assigned` state.
+    pub async fn assign(&self, assignment: NewHostedExecutorAssignment<'_>) -> Result<()> {
         let now = db_now(self.pool).await.map_err(Error::Database)?;
         let sql = portable(
             self.pool,
@@ -63,13 +77,13 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         .await
         .map_err(Error::Database)?;
         sqlx::query(&sql)
-            .bind(session_id)
-            .bind(org_id)
-            .bind(team_id)
-            .bind(executor_id)
-            .bind(executor_session_id)
-            .bind(command_id)
-            .bind(request_payload)
+            .bind(assignment.session_id)
+            .bind(assignment.org_id)
+            .bind(assignment.team_id)
+            .bind(assignment.executor_id)
+            .bind(assignment.executor_session_id)
+            .bind(assignment.command_id)
+            .bind(assignment.request_payload)
             .bind(&now)
             .bind(&now)
             .execute(self.pool)
@@ -209,15 +223,15 @@ mod tests {
 
         let store = HostedExecutorAssignmentStore::new(db.pool());
         store
-            .assign(
-                "session-a",
-                tenant.org_id().as_ref(),
-                None,
-                "exec-a",
-                "session-a",
-                "cmd-a",
-                r#"{"method":"heartbeat","executor_id":"exec-a"}"#,
-            )
+            .assign(NewHostedExecutorAssignment {
+                session_id: "session-a",
+                org_id: tenant.org_id().as_ref(),
+                team_id: None,
+                executor_id: "exec-a",
+                executor_session_id: "session-a",
+                command_id: "cmd-a",
+                request_payload: r#"{"method":"heartbeat","executor_id":"exec-a"}"#,
+            })
             .await
             .unwrap();
         assert!(store.set_status("session-a", "succeeded").await.unwrap());

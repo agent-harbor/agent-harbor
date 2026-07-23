@@ -1147,7 +1147,9 @@ impl std::fmt::Debug for ExecutorRoute {
 mod tests {
     use super::*;
     use ah_executor_control_proto::{AgentExitPayload, SessionDiffPayload};
-    use ah_local_db::{Database, SessionRecord, SessionStore, TenantContext};
+    use ah_local_db::{
+        Database, NewHostedExecutorAssignment, SessionRecord, SessionStore, TenantContext,
+    };
 
     struct StubClient {
         diff: SessionDiffPayload,
@@ -1229,15 +1231,15 @@ mod tests {
             .await
             .expect("session");
         HostedExecutorAssignmentStore::new(db.pool())
-            .assign(
-                "hosted-session",
-                tenant.org_id().as_ref(),
-                None,
-                "executor-a",
-                "hosted-session",
-                "stable-execute-command",
-                r#"{"method":"execute_agent"}"#,
-            )
+            .assign(NewHostedExecutorAssignment {
+                session_id: "hosted-session",
+                org_id: tenant.org_id().as_ref(),
+                team_id: None,
+                executor_id: "executor-a",
+                executor_session_id: "hosted-session",
+                command_id: "stable-execute-command",
+                request_payload: r#"{"method":"execute_agent"}"#,
+            })
             .await
             .expect("assignment");
 

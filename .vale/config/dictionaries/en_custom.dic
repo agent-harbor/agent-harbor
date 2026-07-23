@@ -1,4 +1,4 @@
-2883
+2892
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -995,6 +995,7 @@ cohorting
 collab
 colorschemes
 colorspace
+combinatorially
 commoditized
 compadd
 compdef
@@ -1093,6 +1094,7 @@ defun
 delayacct
 delaycompress
 deletability
+demuxed
 dentry
 descheduled
 deserialize
@@ -1111,6 +1113,7 @@ devstack
 dhall
 diagnosability
 didchange
+diffable
 diffthis
 dired
 direnv
@@ -1233,6 +1236,7 @@ exfiltrating
 exfiltration
 exitstatus
 expectrl
+explainability
 explorable
 extensionless
 extmark
@@ -1466,6 +1470,7 @@ iconutil
 icotool
 idempotently
 idents
+idiomorph
 idxs
 ifdef
 illumos
@@ -1649,6 +1654,7 @@ listpids
 listxattr
 litellm
 livefsd
+llamacpp
 lldb
 llistxattr
 lmstudio
@@ -1750,6 +1756,7 @@ modelcontextprotocol
 modeline
 modsecurity
 monospace
+morphdom
 morphism
 mortems
 moto
@@ -2232,6 +2239,7 @@ reqwest
 reroot
 resaving
 rescan
+rescans
 resends
 resetwal
 resolv
@@ -2644,6 +2652,7 @@ unidiff
 uniffi
 unikernels
 uninit
+unioned
 unistd
 unittests
 unixepoch

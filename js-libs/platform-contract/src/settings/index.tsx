@@ -68,7 +68,10 @@ export interface PutOrgConfigFragmentRequest {
 
 export interface OrgConfigApi {
   getOrgConfigFragment(orgId: string): Promise<OrgConfigFragment>;
-  putOrgConfigFragment(orgId: string, body: PutOrgConfigFragmentRequest): Promise<OrgConfigFragment>;
+  putOrgConfigFragment(
+    orgId: string,
+    body: PutOrgConfigFragmentRequest,
+  ): Promise<OrgConfigFragment>;
 }
 
 /** Mirrors the commercial `OrgConfigEditorPageProps` for seam compatibility. */

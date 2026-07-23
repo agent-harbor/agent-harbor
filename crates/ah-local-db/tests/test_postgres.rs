@@ -794,15 +794,15 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
     let assignments = HostedExecutorAssignmentStore::new(pool);
     let command_id = format!("hosted-command-{}", uniq());
     assignments
-        .assign(
-            &session_id,
-            &tenant,
-            None,
-            &vm_id,
-            &session_id,
-            &command_id,
-            r#"{"method":"execute_agent"}"#,
-        )
+        .assign(ah_local_db::NewHostedExecutorAssignment {
+            session_id: &session_id,
+            org_id: &tenant,
+            team_id: None,
+            executor_id: &vm_id,
+            executor_session_id: &session_id,
+            command_id: &command_id,
+            request_payload: r#"{"method":"execute_agent"}"#,
+        })
         .await
         .expect("assign hosted session on Postgres");
     assert!(assignments.set_status(&session_id, "running").await.unwrap());

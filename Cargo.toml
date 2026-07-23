@@ -382,6 +382,7 @@ ah-es-observer = { path = "./crates/ah-es-observer" }
 ah-executor-control-proto = { path = "./crates/ah-executor-control-proto" }
 ah-executor-features = { path = "./crates/ah-executor-features" }
 ah-extras = { path = "./crates/ah-extras" }
+ah-file-ref = { path = "./crates/ah-file-ref" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }
 ah-followerd = { path = "./crates/ah-followerd" }
@@ -393,7 +394,6 @@ ah-hang-diag-fixtures = { path = "./crates/ah-hang-diag-fixtures" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
-ah-file-ref = { path = "./crates/ah-file-ref" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }

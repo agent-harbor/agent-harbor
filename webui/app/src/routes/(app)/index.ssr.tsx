@@ -25,20 +25,23 @@ const logger = {
 // Without cache(), the data is streamed via <script> tags instead of pre-rendered into HTML,
 // causing Playwright tests to time out waiting for DOM elements.
 // The (tenantId, projectId) arguments serve as cache keys, ensuring test isolation.
-const getSessionsData = cache(async (tenantId?: string, projectId?: string, activeTeam?: string) => {
-  'use server';
-  logger.log('[Dashboard] Fetching sessions...', { tenantId, projectId, activeTeam });
-  const params: Parameters<typeof getSessions>[0] = {
-    perPage: 50,
-  };
-  if (tenantId) params.tenantId = tenantId;
-  if (projectId) params.projectId = projectId;
-  // Org-Team OT4: fetch the dashboard by the currently-selected team.
-  if (activeTeam) params.activeTeam = activeTeam;
-  const data = await getSessions(params);
-  logger.log(`[Dashboard] Fetched ${data.items.length} sessions`);
-  return data;
-}, 'sessions');
+const getSessionsData = cache(
+  async (tenantId?: string, projectId?: string, activeTeam?: string) => {
+    'use server';
+    logger.log('[Dashboard] Fetching sessions...', { tenantId, projectId, activeTeam });
+    const params: Parameters<typeof getSessions>[0] = {
+      perPage: 50,
+    };
+    if (tenantId) params.tenantId = tenantId;
+    if (projectId) params.projectId = projectId;
+    // Org-Team OT4: fetch the dashboard by the currently-selected team.
+    if (activeTeam) params.activeTeam = activeTeam;
+    const data = await getSessions(params);
+    logger.log(`[Dashboard] Fetched ${data.items.length} sessions`);
+    return data;
+  },
+  'sessions',
+);
 
 // The teams/orgs the signed-in user can switch between (Org-Team OT4). Feeds the
 // dashboard team switcher.

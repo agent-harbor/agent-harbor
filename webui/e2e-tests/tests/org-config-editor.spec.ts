@@ -158,9 +158,7 @@ async function installFragmentBackend(page: Page, state: FragmentState): Promise
 /** Seed the readable CSRF mirror cookie so the client echoes it on mutations. */
 async function seedCsrfCookie(page: Page, baseURL: string | undefined): Promise<void> {
   const url = new URL(baseURL ?? 'http://localhost:3000');
-  await page.context().addCookies([
-    { name: '__Host-ah_csrf', value: CSRF, url: url.origin },
-  ]);
+  await page.context().addCookies([{ name: '__Host-ah_csrf', value: CSRF, url: url.origin }]);
 }
 
 test.describe('CFG5 org/people/grants editor', () => {

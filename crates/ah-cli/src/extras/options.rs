@@ -223,9 +223,9 @@ impl OptionsArgs {
         Ok(())
     }
 
-    /// No `--set`: print the RESOLVED effective option map (stored scope options
-    /// + declared defaults + per-task `--with` overrides), resolving `secret-ref`
-    /// options through the vault when `--resolve` is set.
+    /// With no `--set`, print the resolved effective option map. The map combines
+    /// stored scope options, declared defaults, and per-task `--with` overrides;
+    /// `secret-ref` options resolve through the vault when `--resolve` is set.
     async fn show_resolved(&self, manifest: &ExtraManifest, json_output: bool) -> Result<()> {
         // 1. Assemble the stored options across scopes (org < team < workspace <
         //    repo precedence), tracking which scope each value won from.

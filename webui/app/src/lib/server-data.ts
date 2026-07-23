@@ -76,7 +76,7 @@ export async function getUserTeams(): Promise<TeamOption[]> {
       .filter(team => typeof team.org_id === 'string')
       .map(team => ({
         orgId: team.org_id as string,
-        teamId: team.team_id,
+        ...(typeof team.team_id === 'string' ? { teamId: team.team_id } : {}),
         label: team.label ?? team.name ?? team.team_id ?? 'Team',
       }));
   } catch (error) {

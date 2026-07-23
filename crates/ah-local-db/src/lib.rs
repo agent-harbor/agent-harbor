@@ -284,7 +284,9 @@ pub use executor_gateways::{
     ExecutorGateway, ExecutorGatewayStore, GatewayClaim, GatewayError, GatewayResult,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};
-pub use hosted_executor_assignments::{HostedExecutorAssignment, HostedExecutorAssignmentStore};
+pub use hosted_executor_assignments::{
+    HostedExecutorAssignment, HostedExecutorAssignmentStore, NewHostedExecutorAssignment,
+};
 
 /// Durable startup image-GC reconciliation status.
 pub use image_gc_reconciliation::{

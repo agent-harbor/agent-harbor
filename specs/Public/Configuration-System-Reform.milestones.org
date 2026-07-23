@@ -192,7 +192,7 @@
 
 ** CFG4: Resolver + hosted integration; remove standalone org.toml
    :PROPERTIES:
-   :status: in-progress
+   :status: in_progress
    :depends_on: CFG2 CFG3
    :complexity: large
    :END:
@@ -263,7 +263,7 @@
 
 ** CFG5: Commercial-WebUI org/people/grants projection
    :PROPERTIES:
-   :status: in-progress
+   :status: in_progress
    :depends_on: CFG3 CFG4
    :complexity: large
    :END:

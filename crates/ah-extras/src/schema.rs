@@ -536,7 +536,7 @@ impl ExtraManifest {
     /// workspace-surface-only and derives `false`. An explicit declaration
     /// overrides the derivation.
     pub fn affects_sessions(&self) -> bool {
-        self.affects_sessions.unwrap_or_else(|| {
+        self.affects_sessions.unwrap_or({
             !self.skills.is_empty()
                 || !self.mcp_servers.is_empty()
                 || !self.credentials.is_empty()
