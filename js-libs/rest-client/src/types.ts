@@ -2680,6 +2680,19 @@ export interface SendInvitationRequest {
   email: string;
   /** Role to assign to the invitee */
   role: string;
+  /**
+   * Optional first-class TEAM to also place the invitee on. When set, the team
+   * must exist and belong to the inviting org; on accept, the invitee becomes
+   * BOTH an org member AND a member of this team. Omitted/undefined => a plain
+   * org invitation (unchanged behavior).
+   */
+  teamId?: string;
+  /**
+   * Team role to grant when `teamId` is set — one of
+   * `team_admin | member | viewer`. Ignored without `teamId`. Defaults to
+   * `member` server-side.
+   */
+  teamRole?: string;
 }
 
 // =============================================================================

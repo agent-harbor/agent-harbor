@@ -1904,6 +1904,35 @@ export class ApiClient {
   }
 
   /**
+   * Invites a NEW person by email directly onto a first-class team: they are
+   * invited to the org and, on accept, become BOTH an org member AND a member of
+   * `teamId` in one flow. Convenience wrapper over {@link sendInvitation} that
+   * fills in the `teamId`/`teamRole` fields; it posts the SAME
+   * `/orgs/:orgId/team/invitations` endpoint.
+   *
+   * The backend validates that `teamId` exists and belongs to `orgId` (else
+   * 404) and that `teamRole` is one of `team_admin | member | viewer`
+   * (defaulting to `member`).
+   *
+   * @param orgId - Organization ID
+   * @param teamId - First-class team the invitee should also join on accept
+   * @param data - Invitation details (email, org `role`, optional team `role`)
+   * @returns Created invitation (includes the raw single-use accept token)
+   */
+  async inviteToTeam(
+    orgId: string,
+    teamId: string,
+    data: { email: string; role: string; teamRole?: string },
+  ): Promise<Invitation> {
+    return this.sendInvitation(orgId, {
+      email: data.email,
+      role: data.role,
+      teamId,
+      teamRole: data.teamRole,
+    });
+  }
+
+  /**
    * Revokes a pending invitation (admins/owners only).
    *
    * @param orgId - Organization ID
