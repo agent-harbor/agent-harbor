@@ -88,6 +88,35 @@ impl MailpitFixture {
             )
         });
 
+        // Mailpit binds its `--smtp` / `--listen` ports itself, *after* we chose
+        // them with `pick_free_port()` and released the probe listeners — an
+        // inherent TOCTOU window. Under the fully parallel test run another
+        // process can grab a port before mailpit binds it; mailpit then logs
+        // `bind: ... address already in use` and exits 1. Retry with fresh ports
+        // so a lost port race self-heals instead of failing the test (see
+        // docs/contributors/how-to-solve-test-concurrency-issues.md).
+        const MAX_ATTEMPTS: usize = 5;
+        let mut last_err = String::new();
+        for _attempt in 0..MAX_ATTEMPTS {
+            match Self::try_start(&bin).await {
+                Ok(fixture) => return fixture,
+                Err(reason) => {
+                    last_err = reason;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+        }
+        panic!(
+            "mailpit subprocess did not become ready after {MAX_ATTEMPTS} attempts; \
+             last error: {last_err}"
+        );
+    }
+
+    /// A single spawn attempt on freshly picked ports. Returns `Err` when mailpit
+    /// exits early (e.g. a lost port race) or does not become ready in time, so
+    /// [`MailpitFixture::start`] can retry with fresh ports. The discarded
+    /// fixture's `Drop` reaps the failed child.
+    async fn try_start(bin: &std::path::Path) -> Result<Self, String> {
         let smtp_port = pick_free_port();
         let http_port = pick_free_port();
 
@@ -175,24 +204,32 @@ impl MailpitFixture {
         let probe_url = format!("{}/api/v1/info", fixture.http_api);
         let mut fixture = fixture;
         loop {
-            if Instant::now() > deadline {
-                let child_status = fixture
-                    .child
-                    .as_mut()
-                    .and_then(|child| child.try_wait().ok())
-                    .flatten()
-                    .map(|status| status.to_string())
-                    .unwrap_or_else(|| "still running".to_string());
+            // Fail fast so the caller can retry with fresh ports when mailpit has
+            // already exited — the lost-port-race case, where the `--listen` bind
+            // failed and mailpit returned non-zero within the first moments.
+            if let Some(status) =
+                fixture.child.as_mut().and_then(|child| child.try_wait().ok()).flatten()
+            {
                 let log_size = std::fs::metadata(&fixture.log_path).map(|m| m.len()).unwrap_or(0);
-                panic!(
-                    "mailpit subprocess did not become ready within {:?} \
-                     (HTTP API at {}, child status: {}, log: {} ({} bytes))",
-                    readiness_timeout,
+                return Err(format!(
+                    "mailpit exited early ({}) before becoming ready \
+                     (HTTP API at {}, log: {} ({} bytes))",
+                    status,
                     fixture.http_api,
-                    child_status,
                     fixture.log_path.display(),
                     log_size
-                );
+                ));
+            }
+            if Instant::now() > deadline {
+                let log_size = std::fs::metadata(&fixture.log_path).map(|m| m.len()).unwrap_or(0);
+                return Err(format!(
+                    "mailpit subprocess did not become ready within {:?} \
+                     (HTTP API at {}, log: {} ({} bytes))",
+                    readiness_timeout,
+                    fixture.http_api,
+                    fixture.log_path.display(),
+                    log_size
+                ));
             }
             let ok = reqwest::Client::new()
                 .get(&probe_url)
@@ -207,7 +244,7 @@ impl MailpitFixture {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
-        fixture
+        Ok(fixture)
     }
 
     /// Inject a synthetic email via Mailpit's `POST /api/v1/send`
