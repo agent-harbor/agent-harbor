@@ -663,6 +663,15 @@ impl Server {
                 "/marketplace/extras",
                 get(handlers::extras::browse_marketplace),
             )
+            // General admin-gated config reload (EX15) — reload server
+            // configuration without a restart, reporting per-subsystem effects.
+            // The `marketplace` subsystem re-scans the signed registry + offered
+            // set and returns the catalog diff (added/removed), driving each
+            // removal into the EX16 disabled transition.
+            .route(
+                "/config/reload",
+                post(handlers::config_reload::config_reload),
+            )
             // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
             .route("/tasks", post(handlers::tasks::create_task))
             // GET /tasks - list tasks with optional filtering

@@ -1,0 +1,379 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The general, admin-gated server-configuration reload
+//! (`POST /api/v1/config/reload`, EX15).
+//!
+//! This is the ONE admin-gated reload that refreshes server configuration
+//! WITHOUT a restart and reports per-subsystem effects. It dispatches per
+//! subsystem — the `marketplace` subsystem is one plug-in among (eventually)
+//! many, NOT a bespoke marketplace RPC. Designing the endpoint around
+//! per-subsystem dispatch lets other subsystems join later by populating their
+//! own optional effect field on [`ConfigReloadSubsystemEffect`].
+//!
+//! The `marketplace` subsystem re-scans the signed filesystem registry
+//! (`--marketplace <DIR>` / `AH_EXTRAS_MARKETPLACE`, EX6) plus the
+//! admin-managed offered set and diffs the resulting catalog against the
+//! previous snapshot held in [`crate::state::MarketplaceCatalogState`],
+//! returning `added` / `removed`. Each `removed` entry drives the EX16 removal →
+//! disabled transition: it sets and PINS `extras.<name>.disabled` in the org's
+//! `extras` config fragment (leaving the enabling `extras.<name>.enabled` key
+//! untouched — the pinned disabled marker shadows it as the fail-safe), reported
+//! in the same reload result.
+//!
+//! See `specs/Public/REST-Service/API.md` §"Config Reload",
+//! `specs/Public/CLI.md` §"`ah config reload`", and `specs/Public/Extras.md`
+//! §"Catalog management via the general config reload".
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use crate::state::MarketplaceCatalogSnapshot;
+use ah_extras::Registry;
+use ah_local_db::{
+    ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment, TenantContext,
+};
+use ah_rest_api_contract::{
+    ConfigReloadCatalogEntry, ConfigReloadDiff, ConfigReloadDiffEntry, ConfigReloadDisabledEntry,
+    ConfigReloadRequest, ConfigReloadResponse, ConfigReloadSubsystemEffect,
+};
+use axum::{Extension, Json, extract::State};
+use serde_json::json;
+
+use crate::error::{ServerError, ServerResult};
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
+use crate::security_audit::SecurityAuditLogger;
+use crate::state::AppState;
+
+/// The stable subsystem name for the Marketplace catalog.
+const MARKETPLACE_SUBSYSTEM: &str = "marketplace";
+
+/// Whether the authenticated principal may run the admin-gated config reload.
+/// Mirrors the executor-management gate posture: an org owner / admin (or a
+/// platform admin) is authorized; every other role — and an unauthenticated
+/// caller carrying no role — is refused.
+fn principal_is_admin(principal: &AuthenticatedTenantPrincipal) -> bool {
+    principal.role.as_deref().is_some_and(|role| {
+        matches!(role, "owner" | "admin" | "platform_admin")
+            || ah_platform_api::middleware::role_grants(
+                role,
+                ah_platform_api::middleware::Permission::ManageExecutors,
+            )
+    })
+}
+
+/// Resolve the signed Marketplace registry directory the reload re-scans:
+/// `AH_EXTRAS_MARKETPLACE` when set (the server's `--marketplace <DIR>`), else
+/// the workspace's org-internal `.ah/org/extras` set relative to the server's
+/// working directory (the same default the browse endpoint uses).
+fn marketplace_registry_dir() -> ServerResult<PathBuf> {
+    if let Some(dir) = std::env::var_os("AH_EXTRAS_MARKETPLACE") {
+        return Ok(PathBuf::from(dir));
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|err| ServerError::Internal(format!("failed to resolve workspace root: {err}")))?;
+    Ok(cwd.join(".ah/org/extras"))
+}
+
+/// `POST /api/v1/config/reload`
+///
+/// The general admin-gated server-configuration reload. Reloads configuration
+/// without a restart and reports per-subsystem effects. Restrict to one
+/// subsystem with `subsystem` (e.g. `"marketplace"`); reloads every subsystem
+/// when omitted.
+///
+/// Admin-gated: a non-admin (or unauthenticated) caller is refused with `403`
+/// and the denial is audit-logged. Only an admin-gated request re-runs the
+/// reload / re-scans the registry + offered set.
+#[utoipa::path(
+    post,
+    path = "/api/v1/config/reload",
+    request_body = ConfigReloadRequest,
+    responses(
+        (status = 200, description = "Per-subsystem reload effects", body = ConfigReloadResponse),
+        (status = 400, description = "Unknown subsystem or a subsystem reload failure"),
+        (status = 403, description = "Caller is not an administrator")
+    ),
+    tag = "extras"
+)]
+pub async fn config_reload(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Json(req): Json<ConfigReloadRequest>,
+) -> ServerResult<Json<ConfigReloadResponse>> {
+    if !principal_is_admin(&principal) {
+        // Audit-log the refusal (mirrors the publication.approve denial posture)
+        // before returning 403, so a non-admin reload attempt is durably
+        // recorded for security review.
+        let subject = principal.user_id.as_deref().unwrap_or("anonymous");
+        let logger = SecurityAuditLogger::new(&state.db, &tenant_ctx);
+        let _ = logger
+            .log_authz_failure(
+                "unknown",
+                subject,
+                "/api/v1/config/reload",
+                "config.reload",
+                "caller is not an administrator",
+            )
+            .await;
+        return Err(ServerError::Forbidden(
+            "config reload requires an administrator".to_string(),
+        ));
+    }
+
+    // Per-subsystem dispatch. `marketplace` is one subsystem; new subsystems
+    // plug in here by populating their own effect. When `subsystems` is omitted,
+    // every reloadable subsystem runs.
+    let requested: Vec<String> = req
+        .subsystems
+        .clone()
+        .unwrap_or_else(|| vec![MARKETPLACE_SUBSYSTEM.to_string()]);
+
+    let mut subsystems = BTreeMap::new();
+    for name in requested {
+        match name.as_str() {
+            MARKETPLACE_SUBSYSTEM => {
+                let effect = reload_marketplace(&state, &tenant_ctx).await?;
+                subsystems.insert(MARKETPLACE_SUBSYSTEM.to_string(), effect);
+            }
+            other => {
+                return Err(ServerError::BadRequest(format!(
+                    "unknown config subsystem '{other}'"
+                )));
+            }
+        }
+    }
+
+    Ok(Json(ConfigReloadResponse { subsystems }))
+}
+
+/// The `marketplace` subsystem's reload: re-scan the signed registry, union the
+/// admin-managed offered set, diff against the previous snapshot, drive each
+/// removal into the disabled transition, and persist the new snapshot.
+async fn reload_marketplace(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+) -> ServerResult<ConfigReloadSubsystemEffect> {
+    let org_id = tenant_ctx.org_id().as_str().to_string();
+    let registry_dir = marketplace_registry_dir()?;
+
+    // Re-scan the signed registry (EX6): the published catalog, name → (version,
+    // title).
+    let registry = Registry::new(&registry_dir);
+    let published = registry
+        .list_published()
+        .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+
+    // The effective catalog is the published set UNIONed with the admin-managed
+    // offered set (an admin "add" that is not a registry publish). Registry
+    // entries carry a version + title; an offered-only entry carries neither.
+    let mut catalog: BTreeMap<String, ConfigReloadCatalogEntry> = BTreeMap::new();
+    for extra in published {
+        let title = (!extra.info.description.is_empty()).then(|| extra.info.description.clone());
+        catalog.insert(
+            extra.name.clone(),
+            ConfigReloadCatalogEntry {
+                name: extra.name,
+                version: extra.latest_version,
+                title,
+            },
+        );
+    }
+    for name in state.marketplace_catalog.offered_for(&org_id) {
+        catalog.entry(name.clone()).or_insert_with(|| ConfigReloadCatalogEntry {
+            name,
+            version: String::new(),
+            title: None,
+        });
+    }
+
+    // The name → version snapshot the diff is computed against.
+    let new_snapshot: MarketplaceCatalogSnapshot = catalog
+        .iter()
+        .map(|(name, entry)| (name.clone(), entry.version.clone()))
+        .collect();
+
+    // Diff against the previous snapshot. The FIRST reload has no prior snapshot,
+    // so it establishes the baseline (everything currently offered is `added`).
+    let previous = state.marketplace_catalog.snapshot_for(&org_id);
+    let (previous, has_previous) = match previous {
+        Some(prev) => (prev, true),
+        None => (MarketplaceCatalogSnapshot::new(), false),
+    };
+    let previous_names: BTreeSet<&String> = previous.keys().collect();
+    let new_names: BTreeSet<&String> = new_snapshot.keys().collect();
+
+    let added: Vec<ConfigReloadDiffEntry> = if has_previous {
+        new_names
+            .difference(&previous_names)
+            .map(|name| ConfigReloadDiffEntry {
+                name: (*name).clone(),
+                version: new_snapshot[*name].clone(),
+            })
+            .collect()
+    } else {
+        new_snapshot
+            .iter()
+            .map(|(name, version)| ConfigReloadDiffEntry {
+                name: name.clone(),
+                version: version.clone(),
+            })
+            .collect()
+    };
+    let removed: Vec<ConfigReloadDiffEntry> = previous_names
+        .difference(&new_names)
+        .map(|name| ConfigReloadDiffEntry {
+            name: (*name).clone(),
+            version: previous[*name].clone(),
+        })
+        .collect();
+
+    // Wire each `removed` entry into the removal → disabled flow (EX16): if an
+    // org/team had the Extra enabled, transition it to the pinned disabled state
+    // rather than dropping the enablement key.
+    let mut disabled = Vec::new();
+    for entry in &removed {
+        if let Some(disabled_entry) =
+            transition_removed_to_disabled(&state.db, &org_id, &entry.name).await?
+        {
+            disabled.push(disabled_entry);
+        }
+    }
+
+    // Persist the just-scanned catalog as the new snapshot for the next reload.
+    state.marketplace_catalog.set_snapshot(&org_id, new_snapshot);
+
+    Ok(ConfigReloadSubsystemEffect {
+        registry: Some(registry_dir.display().to_string()),
+        catalog: catalog.into_values().collect(),
+        diff: ConfigReloadDiff { added, removed },
+        disabled,
+    })
+}
+
+/// Read-modify-write the org's `extras` fragment so a REMOVED offered Extra is
+/// transitioned to the pinned disabled state (EX16): set `extras.<name>.disabled
+/// = true` and pin `extras.<name>.disabled` in the fragment's `enforced` array,
+/// leaving the enabling `extras.<name>.enabled` key untouched (the pinned
+/// disabled marker shadows it — the fail-safe). Returns the reported disabled
+/// entry when a transition was applied (i.e. the Extra had an enablement row
+/// worth disabling), else `None`.
+///
+/// Mirrors [`crate::plugin_tenancy::set_plugin_enabled_in_config`]: the durable
+/// source of truth is the CFG3 `config_fragments` store reached over the pool.
+async fn transition_removed_to_disabled(
+    db: &Database,
+    org_id: &str,
+    name: &str,
+) -> ServerResult<Option<ConfigReloadDisabledEntry>> {
+    const REMOVED_REASON: &str = "removed-from-catalog";
+
+    let store = ConfigFragmentsStore::new(db.pool());
+    let existing = store
+        .get_fragment(
+            org_id,
+            FragmentScope::Org,
+            "",
+            ah_extras::fragment::FRAGMENT_NAME,
+        )
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to read extras fragment: {err}")))?;
+
+    // Only orgs that actually enabled the Extra need the fail-safe transition;
+    // if there is no fragment yet, or no enablement row for this Extra, there is
+    // nothing dependent to disable.
+    let Some(fragment) = existing else {
+        return Ok(None);
+    };
+    let (mut document, mut enforced) = (fragment.document, fragment.enforced);
+    if !has_enablement_row(&document, name) {
+        return Ok(None);
+    }
+
+    set_disabled_in_document(&mut document, name);
+    set_disabled_reason_in_document(&mut document, name, REMOVED_REASON);
+    let pin = ah_extras::fragment::disabled_key(name);
+    if !enforced.contains(&pin) {
+        enforced.push(pin);
+    }
+
+    // Any admin-supplied remediation the fragment already carries (EX16) is
+    // reported alongside the disabled entry; EX15 sets only the reason.
+    let existing_str = |key: &str| -> Option<String> {
+        document
+            .get("extras")
+            .and_then(|e| e.get(name))
+            .and_then(|entry| entry.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let remediation = existing_str("remediation");
+    let remediation_file = existing_str("remediation-file");
+
+    store
+        .upsert_fragment(
+            org_id,
+            &NewConfigFragment {
+                scope: FragmentScope::Org,
+                scope_key: String::new(),
+                fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                document,
+                enforced,
+                updated_by: None,
+            },
+        )
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to write extras fragment: {err}")))?;
+    Ok(Some(ConfigReloadDisabledEntry {
+        name: name.to_string(),
+        reason: Some(REMOVED_REASON.to_string()),
+        remediation,
+        remediation_file,
+    }))
+}
+
+/// Whether the `extras` fragment document carries any enablement row for `name`
+/// (`extras.<name>.enabled` present, regardless of value).
+fn has_enablement_row(document: &serde_json::Value, name: &str) -> bool {
+    document
+        .get("extras")
+        .and_then(|e| e.get(name))
+        .and_then(|entry| entry.get("enabled"))
+        .is_some()
+}
+
+/// Set `extras.<name>.disabled = true` inside an `extras`-rooted fragment
+/// document, creating the intermediate objects as needed and leaving every other
+/// key (including `extras.<name>.enabled`) untouched.
+fn set_disabled_in_document(document: &mut serde_json::Value, name: &str) {
+    per_extra_entry(document, name).insert("disabled".to_string(), json!(true));
+}
+
+/// Set `extras.<name>.disabled-reason` inside an `extras`-rooted fragment
+/// document, without overwriting a reason an admin already supplied.
+fn set_disabled_reason_in_document(document: &mut serde_json::Value, name: &str, reason: &str) {
+    per_extra_entry(document, name)
+        .entry("disabled-reason".to_string())
+        .or_insert_with(|| json!(reason));
+}
+
+/// Mutable access to the `extras.<name>` object in an `extras`-rooted document,
+/// creating the intermediate objects as needed and leaving every other key
+/// (including `extras.<name>.enabled`) untouched.
+fn per_extra_entry<'a>(
+    document: &'a mut serde_json::Value,
+    name: &str,
+) -> &'a mut serde_json::Map<String, serde_json::Value> {
+    document
+        .as_object_mut()
+        .expect("extras fragment document is an object")
+        .entry("extras".to_string())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .expect("extras subtree is an object")
+        .entry(name.to_string())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .expect("per-extra entry is an object")
+}

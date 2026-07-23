@@ -281,6 +281,7 @@ impl MockServerDependencies {
         let state = AppState {
             db,
             config,
+            marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store,
             agentfs_snapshots: Arc::new(crate::agentfs_snapshots::AgentFsSnapshotService::new()),
             task_controller: Some(Arc::new(MockTaskController::with_terminal_bridge(
@@ -1815,6 +1816,7 @@ impl RealAgentDependencies {
         let state = AppState {
             db,
             config,
+            marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
             agentfs_snapshots: Arc::new(crate::agentfs_snapshots::AgentFsSnapshotService::new()),
             task_controller: Some(Arc::new(MockTaskController::default())),

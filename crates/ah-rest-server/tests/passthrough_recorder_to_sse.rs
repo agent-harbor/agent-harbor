@@ -96,6 +96,7 @@ impl PassthroughRecorderTestHarness {
             ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
 
         let app_state = AppState {
+            marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
             db: Arc::clone(&db),
             config: config.clone(),
             session_store: session_store.clone(),

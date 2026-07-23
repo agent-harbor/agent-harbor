@@ -566,6 +566,7 @@ impl DefaultServerDependencies {
         let state = AppState {
             db,
             config,
+            marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store: session_store_trait,
             agentfs_snapshots,
             task_controller,

@@ -1472,6 +1472,166 @@
           }
         }
       },
+      "ConfigReloadCatalogEntry": {
+        "type": "object",
+        "description": "A published catalog entry in a `marketplace` subsystem reload contribution.",
+        "required": [
+          "name",
+          "version"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The Extra name."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A human-readable title (the manifest description), when available."
+          },
+          "version": {
+            "type": "string",
+            "description": "The version described by this catalog entry (the latest published\nversion, or empty for an offered-set-only entry)."
+          }
+        }
+      },
+      "ConfigReloadDiff": {
+        "type": "object",
+        "description": "The `marketplace` subsystem's catalog diff versus the previous snapshot.",
+        "properties": {
+          "added": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigReloadDiffEntry"
+            },
+            "description": "Extras present now but not in the previous snapshot."
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigReloadDiffEntry"
+            },
+            "description": "Extras in the previous snapshot but no longer offered."
+          }
+        }
+      },
+      "ConfigReloadDiffEntry": {
+        "type": "object",
+        "description": "One `added` / `removed` diff entry: the Extra name and the version it was\nadded at / removed from.",
+        "required": [
+          "name",
+          "version"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The Extra name."
+          },
+          "version": {
+            "type": "string",
+            "description": "The version added / removed."
+          }
+        }
+      },
+      "ConfigReloadDisabledEntry": {
+        "type": "object",
+        "description": "A `removed` in-use Extra transitioned to the disabled state by the reload\n(EX15 provides the transition; EX16 completes remediation rendering). The\nenabling `extras.<name>.enabled` key is retained; the pinned\n`extras.<name>.disabled` marker shadows it as the fail-safe.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The Extra name whose enablement rows were transitioned to disabled."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The disabled reason (`extras.<name>.disabled-reason`), when set."
+          },
+          "remediation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The inline admin remediation message (`extras.<name>.remediation`), when\nset (EX16)."
+          },
+          "remediationFile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The admin remediation file reference (`extras.<name>.remediation-file`),\nwhen set (EX16)."
+          }
+        }
+      },
+      "ConfigReloadRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/config/reload`.",
+        "properties": {
+          "subsystems": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Restrict the reload to the named subsystems (e.g. `[\"marketplace\"]`).\nWhen omitted, every reloadable subsystem is reloaded."
+          }
+        }
+      },
+      "ConfigReloadResponse": {
+        "type": "object",
+        "description": "Response for `POST /api/v1/config/reload`: the per-subsystem effects, keyed by\nsubsystem name (e.g. `\"marketplace\"`).",
+        "properties": {
+          "subsystems": {
+            "type": "object",
+            "description": "The reloaded subsystems, keyed by subsystem name.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ConfigReloadSubsystemEffect"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ConfigReloadSubsystemEffect": {
+        "type": "object",
+        "description": "One subsystem's contribution to a config reload. The general reload dispatches\nper subsystem; the `marketplace` subsystem populates `catalog` / `diff` /\n`disabled`. New subsystems join by extending this shape.",
+        "properties": {
+          "catalog": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigReloadCatalogEntry"
+            },
+            "description": "The new effective offered catalog (published registry ∪ admin offered\nset), sorted by name."
+          },
+          "diff": {
+            "$ref": "#/components/schemas/ConfigReloadDiff",
+            "description": "The `added` / `removed` diff versus the previous snapshot."
+          },
+          "disabled": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigReloadDisabledEntry"
+            },
+            "description": "The `removed` in-use Extras transitioned to disabled."
+          },
+          "registry": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The signed registry root that was re-scanned (marketplace subsystem)."
+          }
+        }
+      },
       "ContextFile": {
         "type": "object",
         "description": "A single task-associated context file.\n\nTask-associated context files are files in (or near) a task's workspace\nthat the user is encouraged to inspect or edit while the task is running\n— for example a curated backlog, a dispatcher prompt template, a learned\ncontext cache, an audit checklist, or a user-instruction inbox. The\ndaemon exposes them via:\n\n- `GET    /api/v1/tasks/{taskId}/context-files`\n- `GET    /api/v1/tasks/{taskId}/context-files/{name}`\n- `PUT    /api/v1/tasks/{taskId}/context-files/{name}`\n- `POST   /api/v1/tasks/{taskId}/context-files/{name}/append`\n\nThe list returned by the listing endpoint includes both files explicitly\nregistered in `CreateTaskRequest.taskContextFiles` and files discovered\nby scanning the workspace's `.ah/` directory at request time. The API is\nintentionally agnostic about *what* the files mean — interpretation is\nthe responsibility of the manager agent (and the user).",

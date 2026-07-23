@@ -2168,6 +2168,76 @@ mod tests {
     }
 }
 
+/// EX15 marketplace-catalog reload state: the admin-managed offered set and the
+/// last-scanned catalog snapshot, per org, held in memory so the general
+/// admin-gated config reload (`POST /api/v1/config/reload`) can diff a re-scan of
+/// the signed registry (`--marketplace` / `AH_EXTRAS_MARKETPLACE`) against the
+/// previous catalog WITHOUT a server restart. Interior-mutable so every clone of
+/// the shared `AppState` reaches one instance.
+///
+/// See `specs/Public/Extras.md` §"Catalog management via the general config
+/// reload".
+#[derive(Debug, Default)]
+pub struct MarketplaceCatalogState {
+    inner: std::sync::Mutex<MarketplaceCatalogInner>,
+}
+
+/// One org's catalog snapshot: Extra name → the version it was last offered at.
+pub type MarketplaceCatalogSnapshot = std::collections::BTreeMap<String, String>;
+
+#[derive(Debug, Default)]
+struct MarketplaceCatalogInner {
+    /// org_id → the admin-managed offered set layered over the signed registry.
+    offered: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// org_id → the previous catalog snapshot (name → version) of the published
+    /// registry ∪ offered set.
+    snapshots: std::collections::BTreeMap<String, MarketplaceCatalogSnapshot>,
+}
+
+impl MarketplaceCatalogState {
+    /// A fresh, empty catalog state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MarketplaceCatalogInner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The admin-managed offered set for one org (empty by default).
+    pub fn offered_for(&self, org_id: &str) -> std::collections::BTreeSet<String> {
+        self.lock().offered.get(org_id).cloned().unwrap_or_default()
+    }
+
+    /// Add a name to one org's admin-managed offered set (admin "add" of a
+    /// Marketplace item that is not published into the registry directory).
+    pub fn offer(&self, org_id: &str, name: &str) {
+        self.lock()
+            .offered
+            .entry(org_id.to_string())
+            .or_default()
+            .insert(name.to_string());
+    }
+
+    /// Remove a name from one org's admin-managed offered set.
+    pub fn unoffer(&self, org_id: &str, name: &str) {
+        if let Some(set) = self.lock().offered.get_mut(org_id) {
+            set.remove(name);
+        }
+    }
+
+    /// The previous catalog snapshot (name → version) for one org, if a reload
+    /// has run before.
+    pub fn snapshot_for(&self, org_id: &str) -> Option<MarketplaceCatalogSnapshot> {
+        self.lock().snapshots.get(org_id).cloned()
+    }
+
+    /// Replace one org's catalog snapshot with the just-scanned catalog.
+    pub fn set_snapshot(&self, org_id: &str, catalog: MarketplaceCatalogSnapshot) {
+        self.lock().snapshots.insert(org_id.to_string(), catalog);
+    }
+}
+
 /// Shared server state
 #[derive(Clone)]
 pub struct AppState {
@@ -2176,6 +2246,13 @@ pub struct AppState {
 
     /// Server configuration
     pub config: ServerConfig,
+
+    /// EX15 marketplace-catalog reload state: the admin-managed offered set and
+    /// the last-scanned catalog snapshot per org, used by the general config
+    /// reload (`POST /api/v1/config/reload`) to diff the marketplace subsystem's
+    /// re-scan against the previous catalog. Always populated (defaults to an
+    /// empty store) so the handler and tests share one instance.
+    pub marketplace_catalog: Arc<MarketplaceCatalogState>,
 
     /// Session store for managing sessions
     pub session_store: Arc<dyn SessionStore>,

@@ -2698,7 +2698,7 @@
 
 ** EX15: Marketplace Catalog Management via General Config Reload
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EX11
    :complexity: medium
    :END:
@@ -2709,22 +2709,22 @@
    (NOT a bespoke marketplace RPC), without a server restart.
 
 *** Deliverables
-    - [ ] Define the catalog sources: the signed filesystem registry
+    - [X] Define the catalog sources: the signed filesystem registry
       directory (`--marketplace <DIR>` / `AH_EXTRAS_MARKETPLACE`) plus an
       admin-managed server offered set; define operationally that
       "add/remove a Marketplace item" means publish/unpublish into the
       registry dir or edit the offered set.
-    - [ ] General admin-gated config reload `POST /api/v1/config/reload` (CLI `ah
+    - [X] General admin-gated config reload `POST /api/v1/config/reload` (CLI `ah
       config reload [--subsystem marketplace]`), admin-gated: reloads server
       configuration without a restart and reports per-subsystem effects. The
       `marketplace` subsystem's contribution re-scans the signed registry +
       re-reads the offered set and returns the new catalog plus a diff
       (`added` / `removed`).
-    - [ ] Wire a `removed` diff entry into the removal → disabled flow
+    - [X] Wire a `removed` diff entry into the removal → disabled flow
       (EX16): removing an offered Extra transitions dependent enablement
       rows to disabled rather than deleting them, reported in the same reload
       result.
-    - [ ] Keep the system specs in sync: the general reload end-state is
+    - [X] Keep the system specs in sync: the general reload end-state is
       defined in [[file:REST-Service/API.md][API.md]] §"Config Reload"
       (`POST /api/v1/config/reload`, per-subsystem effects incl. the
       marketplace added/removed diff), [[file:CLI.md][CLI.md]] §"`ah admin
@@ -2735,12 +2735,12 @@
     - test_name: verify_config_reload_marketplace_subsystem_rescans_and_diffs
       file: crates/ah-rest-server/tests/config_reload.rs
       description: Publishing a signed Extra into the registry dir (or adding it to the offered set) and calling POST /api/v1/config/reload (default or --subsystem marketplace) returns the marketplace subsystem's updated catalog with the Extra in `added`; removing it and reloading returns it in `removed` — all without a server restart.
-      status: pending
+      status: passing
       notes: Drives the general reload endpoint over a hermetic local registry; asserts the marketplace subsystem's added/removed diff and that the catalog changes live.
     - test_name: verify_config_reload_requires_admin
       file: crates/ah-rest-server/tests/config_reload.rs
       description: An unauthenticated or non-admin caller is refused (and audit-logged); only an admin-gated request re-runs the config reload / re-scans the registry + offered set.
-      status: pending
+      status: passing
       notes: Mirrors the publication.approve gate posture for the admin-gated general config reload.
 
 *** Implementation Details

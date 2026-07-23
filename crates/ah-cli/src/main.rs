@@ -267,6 +267,13 @@ async fn main() -> Result<()> {
             ah_cli::acp::AcpSubcommands::Client(client_args) => client_args.run().await,
         },
         Some(Commands::Config {
+            subcommand: Some(ah_cli::config_commands::ConfigCommands::Reload { rest, subsystem }),
+            ..
+        }) => {
+            ah_cli::config_commands::run_reload(&rest, &subsystem, cli.json, &config_result.config)
+                .await
+        }
+        Some(Commands::Config {
             subcommand,
             key,
             value,

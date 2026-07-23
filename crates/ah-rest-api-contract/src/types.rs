@@ -5908,6 +5908,125 @@ pub struct MarketplaceBrowseResponse {
 }
 
 // =============================================================================
+// General config reload surface (EX15) — `POST /api/v1/config/reload`
+// =============================================================================
+// The admin-gated general server-configuration reload: it reloads server
+// configuration WITHOUT a restart and reports per-subsystem effects. The reload
+// dispatches per subsystem — `marketplace` is ONE subsystem, re-scanning the
+// signed filesystem registry (`--marketplace` / `AH_EXTRAS_MARKETPLACE`) plus
+// the admin-managed offered set and returning the new catalog with an
+// added/removed diff. A `removed` entry drives the EX16 removal → disabled
+// transition. See `specs/Public/Extras.md` §"Catalog management via the general
+// config reload" and `specs/Public/REST-Service/API.md` §"Config Reload".
+
+/// Request body for `POST /api/v1/config/reload`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigReloadRequest {
+    /// Restrict the reload to the named subsystems (e.g. `["marketplace"]`).
+    /// When omitted, every reloadable subsystem is reloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsystems: Option<Vec<String>>,
+}
+
+/// A published catalog entry in a `marketplace` subsystem reload contribution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigReloadCatalogEntry {
+    /// The Extra name.
+    pub name: String,
+    /// The version described by this catalog entry (the latest published
+    /// version, or empty for an offered-set-only entry).
+    pub version: String,
+    /// A human-readable title (the manifest description), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// One `added` / `removed` diff entry: the Extra name and the version it was
+/// added at / removed from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigReloadDiffEntry {
+    /// The Extra name.
+    pub name: String,
+    /// The version added / removed.
+    pub version: String,
+}
+
+/// The `marketplace` subsystem's catalog diff versus the previous snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigReloadDiff {
+    /// Extras present now but not in the previous snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<ConfigReloadDiffEntry>,
+    /// Extras in the previous snapshot but no longer offered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<ConfigReloadDiffEntry>,
+}
+
+/// A `removed` in-use Extra transitioned to the disabled state by the reload
+/// (EX15 provides the transition; EX16 completes remediation rendering). The
+/// enabling `extras.<name>.enabled` key is retained; the pinned
+/// `extras.<name>.disabled` marker shadows it as the fail-safe.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigReloadDisabledEntry {
+    /// The Extra name whose enablement rows were transitioned to disabled.
+    pub name: String,
+    /// The disabled reason (`extras.<name>.disabled-reason`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The inline admin remediation message (`extras.<name>.remediation`), when
+    /// set (EX16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    /// The admin remediation file reference (`extras.<name>.remediation-file`),
+    /// when set (EX16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation_file: Option<String>,
+}
+
+/// One subsystem's contribution to a config reload. The general reload dispatches
+/// per subsystem; the `marketplace` subsystem populates `catalog` / `diff` /
+/// `disabled`. New subsystems join by extending this shape.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigReloadSubsystemEffect {
+    /// The signed registry root that was re-scanned (marketplace subsystem).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
+    /// The new effective offered catalog (published registry ∪ admin offered
+    /// set), sorted by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub catalog: Vec<ConfigReloadCatalogEntry>,
+    /// The `added` / `removed` diff versus the previous snapshot.
+    #[serde(default)]
+    pub diff: ConfigReloadDiff,
+    /// The `removed` in-use Extras transitioned to disabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled: Vec<ConfigReloadDisabledEntry>,
+}
+
+/// Response for `POST /api/v1/config/reload`: the per-subsystem effects, keyed by
+/// subsystem name (e.g. `"marketplace"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigReloadResponse {
+    /// The reloaded subsystems, keyed by subsystem name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub subsystems: std::collections::BTreeMap<String, ConfigReloadSubsystemEffect>,
+}
+
+// =============================================================================
 // Task API Types (Long-Horizon Task Execution)
 // =============================================================================
 // These types support the long-horizon loop driver's Task management endpoints.

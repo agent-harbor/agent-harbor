@@ -3,6 +3,9 @@
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
 //! Configuration management commands
+use crate::config::Config;
+use crate::rest_cli::RestTargetArgs;
+use ah_rest_api_contract::{ConfigReloadRequest, ConfigReloadResponse};
 use anyhow::Result;
 use clap::Subcommand;
 use config_core::{load_all, paths};
@@ -39,6 +42,19 @@ pub enum ConfigCommands {
         /// Configuration key to explain
         key: String,
     },
+    /// Reload server configuration without a restart (admin-gated).
+    ///
+    /// Calls `POST /api/v1/config/reload` and reports per-subsystem effects.
+    /// The `marketplace` subsystem re-scans the signed registry + admin-managed
+    /// offered set and reports the catalog diff (`added` / `removed`).
+    Reload {
+        #[command(flatten)]
+        rest: RestTargetArgs,
+        /// Restrict the reload to the named subsystem(s) (e.g. `marketplace`);
+        /// repeatable. Reloads every subsystem when omitted.
+        #[arg(long = "subsystem")]
+        subsystem: Vec<String>,
+    },
 }
 
 impl ConfigCommands {
@@ -52,8 +68,70 @@ impl ConfigCommands {
                 set_config_value(&key, &value, &scope, global_config).await
             }
             ConfigCommands::Explain { key } => explain_config(&key, global_config).await,
+            ConfigCommands::Reload { .. } => anyhow::bail!(
+                "internal: `ah config reload` must be dispatched with a loaded config"
+            ),
         }
     }
+}
+
+/// Run `ah config reload [--subsystem <name>]`: POST the admin-gated general
+/// config reload and print the per-subsystem effects. The `marketplace`
+/// subsystem's contribution reports the re-scanned catalog plus the
+/// `added` / `removed` diff (and any Extras transitioned to disabled).
+pub async fn run_reload(
+    rest: &RestTargetArgs,
+    subsystems: &[String],
+    json: bool,
+    config: &Config,
+) -> Result<()> {
+    let target = rest.client(config)?;
+    let body = ConfigReloadRequest {
+        subsystems: (!subsystems.is_empty()).then(|| subsystems.to_vec()),
+    };
+    let resp: ConfigReloadResponse = target.post_json("/api/v1/config/reload", &body).await?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+
+    for (name, effect) in &resp.subsystems {
+        println!("subsystem: {name}");
+        if let Some(registry) = &effect.registry {
+            println!("  registry: {registry}");
+        }
+        let catalog: Vec<String> = effect
+            .catalog
+            .iter()
+            .map(|e| {
+                if e.version.is_empty() {
+                    e.name.clone()
+                } else {
+                    format!("{}@{}", e.name, e.version)
+                }
+            })
+            .collect();
+        println!("  catalog:  {}", catalog.join(", "));
+        let fmt_diff = |entries: &[ah_rest_api_contract::ConfigReloadDiffEntry]| {
+            entries
+                .iter()
+                .map(|e| format!("{}@{}", e.name, e.version))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !effect.diff.added.is_empty() {
+            println!("  added:    {}", fmt_diff(&effect.diff.added));
+        }
+        if !effect.diff.removed.is_empty() {
+            println!("  removed:  {}", fmt_diff(&effect.diff.removed));
+        }
+        if !effect.disabled.is_empty() {
+            let disabled: Vec<String> = effect.disabled.iter().map(|d| d.name.clone()).collect();
+            println!("  disabled: {}", disabled.join(", "));
+        }
+    }
+    Ok(())
 }
 
 pub async fn run_positional(
