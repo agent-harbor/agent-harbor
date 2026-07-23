@@ -47,6 +47,12 @@ use crate::{Error, Result};
 pub struct IssuedSvidRow {
     pub serial_hex: String,
     pub tenant: String,
+    /// Org/Team separation OT5: the team this executor is enrolled for. `None`
+    /// (SQL NULL) ⇒ ORG-ENROLLED — available to every team in the org. A
+    /// non-NULL value ⇒ enrolled for that one team. Additional teams are granted
+    /// via `executor_team_authorizations`. Never an isolation key; org (`tenant`)
+    /// stays the boundary.
+    pub team_id: Option<String>,
     pub project: Option<String>,
     pub vm_id: String,
     pub spiffe_id: String,
@@ -74,15 +80,16 @@ impl<'a> IssuedSvidStore<'a> {
             self.pool,
             r#"
             INSERT INTO issued_svids (
-                serial_hex, tenant, project, vm_id, spiffe_id,
+                serial_hex, tenant, team_id, project, vm_id, spiffe_id,
                 issued_at, expires_at, revoked_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .await?;
         sqlx::query(&sql)
             .bind(&row.serial_hex)
             .bind(&row.tenant)
+            .bind(row.team_id.as_deref())
             .bind(row.project.as_deref())
             .bind(&row.vm_id)
             .bind(&row.spiffe_id)
@@ -101,7 +108,7 @@ impl<'a> IssuedSvidStore<'a> {
         let sql = portable(
             self.pool,
             r#"
-            SELECT serial_hex, tenant, project, vm_id, spiffe_id,
+            SELECT serial_hex, tenant, team_id, project, vm_id, spiffe_id,
                    issued_at, expires_at, revoked_at
             FROM issued_svids
             WHERE serial_hex = ?
@@ -115,6 +122,7 @@ impl<'a> IssuedSvidStore<'a> {
             Some(r) => Ok(Some(IssuedSvidRow {
                 serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
                 tenant: r.try_get("tenant").map_err(Error::Database)?,
+                team_id: r.try_get("team_id").map_err(Error::Database)?,
                 project: r.try_get("project").map_err(Error::Database)?,
                 vm_id: r.try_get("vm_id").map_err(Error::Database)?,
                 spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
@@ -196,7 +204,7 @@ impl<'a> IssuedSvidStore<'a> {
         let sql = portable(
             self.pool,
             r#"
-            SELECT serial_hex, tenant, project, vm_id, spiffe_id,
+            SELECT serial_hex, tenant, team_id, project, vm_id, spiffe_id,
                    issued_at, expires_at, revoked_at
             FROM issued_svids
             WHERE vm_id = ? AND revoked_at IS NULL
@@ -212,6 +220,7 @@ impl<'a> IssuedSvidStore<'a> {
             Some(r) => Ok(Some(IssuedSvidRow {
                 serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
                 tenant: r.try_get("tenant").map_err(Error::Database)?,
+                team_id: r.try_get("team_id").map_err(Error::Database)?,
                 project: r.try_get("project").map_err(Error::Database)?,
                 vm_id: r.try_get("vm_id").map_err(Error::Database)?,
                 spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,

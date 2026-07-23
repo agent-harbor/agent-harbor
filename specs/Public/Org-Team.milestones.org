@@ -252,32 +252,54 @@
 
 ** OT5: Org- and team-enrolled executors
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: OT3
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Enrollment scope: a nullable team scope on the enrollment records
+    - [X] Enrollment scope: a nullable team scope on the enrollment records
       (`issued_svids`, `managed_executors`) and `BootstrapTokenScope` — NULL ⇒
       org-enrolled (every team). An `executor_team_authorizations (executor_id,
       org_id, team_id)` table lets a team-enrolled executor serve several teams;
       enrollment/provision verifies team membership.
-    - [ ] Selection filters: add org+team filtering to the capability matcher
+      (Migration `20260723000003_add_executor_team_scope` (SQLite + PG twin) adds
+      `issued_svids.team_id` + the `executor_team_authorizations` table (also in
+      platform sqlite/postgres schema + rls.sql tenant_tables[] + the Rust
+      TENANT_SCOPED_TABLES const + m0b ALL_PLATFORM_TABLES — org-keyed RLS like
+      OT1's teams); `managed_executors.team_id` in the platform schema (that table
+      is platform-owned). New `ExecutorTeamAuthorizationStore`. The BYO
+      `mint_bootstrap_token` step verifies the authenticated user's live team
+      membership (OT2 `verify_team_membership`) before honoring a team scope;
+      cloud instance-identity enrollments are org-scoped (team NULL).)
+    - [X] Selection filters: add org+team filtering to the capability matcher
       (`crates/ah-local-db/src/placement.rs`, closing the documented no-filter gap)
       and to the hosted path (`executor_gateways.active_for_tenant` →
       `active_for_team` with an "org-enrolled OR authorized-for-team" predicate);
       record `team_id` on `hosted_executor_assignments`.
-    - [ ] Leases: set the real active team on `instance_leases.team_id` (stop
+      (`PlacementScope` + scoped matcher; `active_for_team`. Predicate: org matches
+      AND (enrollment team_id IS NULL [org pool] OR = active team OR an
+      executor_team_authorizations row exists). No active team ⇒ team leg dropped,
+      pre-OT5 behavior retained.)
+    - [X] Leases: set the real active team on `instance_leases.team_id` (stop
       overloading the org id) in `crates/ah-rest-server/src/switch_os.rs`.
+      (`SwitchOsOrchestrator::with_team` writes the real active team when present,
+      falling back to the org id only for org-level handoffs — stops the overloading
+      for the team-scoped case. DEVIATION: the column is kept NOT NULL (making
+      `IntendParams.team_id` Option had a ~25-callsite blast radius) — a fully
+      nullable column is a follow-up; and `SwitchOsOrchestrator` has no production
+      caller yet (test-only `::new`), so the team is builder-wired but not yet fed
+      from a live-route TeamContext.)
 
 *** Verification
     - test_name: test_org_enrolled_available_to_all_teams
       description: An org-enrolled (team NULL) executor is available to every team in the org; a team-enrolled executor serves its team(s) and may be authorized for several.
-      status: pending
+      status: passing
+      file: crates/ah-local-db/tests/org_team_executors_ot5.rs
     - test_name: test_executor_selection_filters_by_org_and_team
       description: The capability matcher and hosted gateway selection filter executors by org and active team.
-      status: pending
+      status: passing
+      file: crates/ah-local-db/tests/org_team_executors_ot5.rs
 
 ** OT6: Config org/team tier split
    :PROPERTIES:

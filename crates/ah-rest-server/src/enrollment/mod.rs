@@ -222,6 +222,7 @@ mod hosted_tests {
             .mint(BootstrapTokenScope {
                 vm_id: "executor-1".to_string(),
                 org_id: "tenant-1".to_string(),
+                team_id: None,
                 project_id: None,
                 feature_set_hint: Vec::new(),
                 expires_at: None,

@@ -366,13 +366,10 @@ impl<'a> ExecutorGatewayStore<'a> {
         Ok(self.get(cell_id, executor_id).await?.and_then(|g| g.owner_node))
     }
 
-    /// Select one live, non-revoked executor authorized for `org_id`.
-    ///
-    /// Placement is derived entirely from durable authority: a current
-    /// DB-time gateway lease plus at least one unexpired, non-revoked issuance
-    /// row whose `vm_id` matches the gateway's `executor_id`.  The optional
-    /// requested id is still tenant-checked by the same query, so a caller
-    /// cannot select another tenant's executor by guessing its id.
+    /// Select one live, non-revoked executor authorized for `org_id`, ignoring
+    /// any team refinement (org-level selection). Retained as a thin wrapper over
+    /// [`Self::active_for_team`] with `team_id = None` for callers that carry no
+    /// active team (and for the pre-OT5 tests).
     pub async fn active_for_tenant(
         &self,
         cell_id: &str,
@@ -380,7 +377,52 @@ impl<'a> ExecutorGatewayStore<'a> {
         now_unix: i64,
         requested_executor_id: Option<&str>,
     ) -> GatewayResult<Option<ExecutorGateway>> {
+        self.active_for_team(cell_id, org_id, None, now_unix, requested_executor_id)
+            .await
+    }
+
+    /// Select one live, non-revoked executor authorized for `org_id` and the
+    /// active `team_id` (Org/Team separation OT5).
+    ///
+    /// Placement is derived entirely from durable authority: a current DB-time
+    /// gateway lease plus at least one unexpired, non-revoked issuance row whose
+    /// `vm_id` matches the gateway's `executor_id`. The optional requested id is
+    /// still tenant-checked by the same query, so a caller cannot select another
+    /// tenant's executor by guessing its id.
+    ///
+    /// Team predicate (applied only when `team_id` is `Some`): the executor is
+    /// **org-enrolled** (its issuance `team_id` is NULL, i.e. the org-wide shared
+    /// pool), **team-enrolled** for the active team (issuance `team_id` matches),
+    /// or **authorized-for-team** via an `executor_team_authorizations` row. With
+    /// `team_id == None` no team refinement is applied (org-level selection sees
+    /// every executor enrolled for the org).
+    pub async fn active_for_team(
+        &self,
+        cell_id: &str,
+        org_id: &str,
+        team_id: Option<&str>,
+        now_unix: i64,
+        requested_executor_id: Option<&str>,
+    ) -> GatewayResult<Option<ExecutorGateway>> {
         let now = db_now(self.pool).await?;
+        // "org-enrolled OR team-enrolled-for-team OR authorized-for-team", applied
+        // inside the issuance-authority EXISTS so it reads the same durable row.
+        let team_clause = if team_id.is_some() {
+            r#"
+                          AND (
+                               s.team_id IS NULL
+                            OR s.team_id = ?
+                            OR EXISTS (
+                                   SELECT 1
+                                     FROM executor_team_authorizations a
+                                    WHERE a.executor_id = g.executor_id
+                                      AND a.org_id = g.org_id
+                                      AND a.team_id = ?
+                               )
+                          )"#
+        } else {
+            ""
+        };
         let requested_clause = if requested_executor_id.is_some() {
             " AND g.executor_id = ?"
         } else {
@@ -407,6 +449,7 @@ impl<'a> ExecutorGatewayStore<'a> {
                           AND s.serial_hex = g.svid_serial
                           AND s.revoked_at IS NULL
                           AND s.expires_at > ?
+                          {team_clause}
                    )
                    {requested_clause}
                  ORDER BY g.executor_id
@@ -416,6 +459,9 @@ impl<'a> ExecutorGatewayStore<'a> {
         )
         .await?;
         let mut query = sqlx::query(&sql).bind(cell_id).bind(&now).bind(org_id).bind(now_unix);
+        if let Some(team_id) = team_id {
+            query = query.bind(team_id).bind(team_id);
+        }
         if let Some(executor_id) = requested_executor_id {
             query = query.bind(executor_id);
         }
@@ -564,6 +610,7 @@ mod tests {
             .record_issued(&IssuedSvidRow {
                 serial_hex: "01".to_string(),
                 tenant: "tenant-a".to_string(),
+                team_id: None,
                 project: None,
                 vm_id: "exec-a".to_string(),
                 spiffe_id: "spiffe://example/ah/executor/exec-a".to_string(),

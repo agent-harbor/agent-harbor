@@ -951,10 +951,15 @@ pub async fn create_task(
             ));
         }
         let requested_executor_id = requested_hosted_executor_id(&request.labels);
+        // OT5: hosted BYO placement filters by the active team — org-enrolled OR
+        // team-enrolled-for-team OR authorized-for-team executors. An org-level
+        // request (no active team) sees every executor enrolled for the org.
+        let active_team_selection = team_ctx.team().map(|t| t.as_str().to_string());
         let active = ExecutorGatewayStore::new(state.db.pool())
-            .active_for_tenant(
+            .active_for_team(
                 DEFAULT_CELL_ID,
                 tenant_ctx.org_id().as_ref(),
+                active_team_selection.as_deref(),
                 chrono::Utc::now().timestamp(),
                 requested_executor_id,
             )
@@ -1641,6 +1646,8 @@ pub async fn create_task(
                 .assign(
                     session_id,
                     tenant_ctx.org_id().as_ref(),
+                    // OT5: record the real active team this session was placed under.
+                    active_team.as_ref().map(|t| t.as_str()),
                     executor_id,
                     session_id,
                     &job.command_id,

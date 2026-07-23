@@ -377,6 +377,8 @@ pub async fn launch(
     let scope = BootstrapTokenScope {
         vm_id: req.vm_name.clone(),
         org_id: org_id.clone(),
+        // OT5: cloud-VM launch is org-scoped enrollment (team NULL ⇒ org-enrolled).
+        team_id: None,
         project_id: project_id.clone(),
         feature_set_hint: vec![],
         expires_at: None,

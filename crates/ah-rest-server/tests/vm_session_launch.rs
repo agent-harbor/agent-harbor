@@ -395,6 +395,7 @@ async fn rest_endpoint_launches_vm_session() {
     let probe_scope = ah_rest_server::enrollment::tokens::BootstrapTokenScope {
         vm_id: vm_name.to_string(),
         org_id: "lr3-test-tenant".to_string(),
+        team_id: None,
         project_id: Some("lr3-test-project".to_string()),
         feature_set_hint: vec![],
         expires_at: None,

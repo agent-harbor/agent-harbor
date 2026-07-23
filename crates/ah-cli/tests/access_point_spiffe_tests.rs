@@ -1714,6 +1714,7 @@ async fn access_point_handshake_accepts_bootstrap_jwt() -> Result<()> {
         .mint(BootstrapTokenScope {
             vm_id: vm_id.to_string(),
             org_id: org_id.to_string(),
+            team_id: None,
             project_id: None,
             feature_set_hint: vec![],
             expires_at: None,

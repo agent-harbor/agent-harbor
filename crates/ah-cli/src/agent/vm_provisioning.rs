@@ -454,6 +454,8 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
     let scope = BootstrapTokenScope {
         vm_id: vm_id.to_string(),
         org_id: cfg.org_id.to_string(),
+        // OT5: access-point VM provisioning is org-scoped (team NULL ⇒ org-enrolled).
+        team_id: None,
         project_id,
         feature_set_hint: cfg.feature_set_hint.to_vec(),
         expires_at: None,

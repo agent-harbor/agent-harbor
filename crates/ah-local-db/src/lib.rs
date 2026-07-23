@@ -22,6 +22,7 @@ pub mod event_spool;
 pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
+pub mod executor_team_authorizations;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
 pub mod image_gc_reconciliation;
@@ -282,6 +283,7 @@ pub use crash_recovery::{
 pub use executor_gateways::{
     ExecutorGateway, ExecutorGatewayStore, GatewayClaim, GatewayError, GatewayResult,
 };
+pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};
 pub use hosted_executor_assignments::{HostedExecutorAssignment, HostedExecutorAssignmentStore};
 
 /// Durable startup image-GC reconciliation status.

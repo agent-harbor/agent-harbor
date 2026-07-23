@@ -115,6 +115,12 @@ pub struct MintBootstrapTokenRequest {
     pub project_id: Option<String>,
     #[serde(default)]
     pub expires_in_seconds: Option<u64>,
+    /// Org/Team separation OT5: the team this executor is enrolled for. `None` ⇒
+    /// ORG-ENROLLED (available to every team in the org). A non-NULL team is
+    /// honored only after the authenticated user's live membership in that team
+    /// (within this org) is verified; otherwise the request is rejected.
+    #[serde(default)]
+    pub team_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,10 +214,53 @@ pub async fn mint_bootstrap_token(
             "expires_in_seconds must be between 60 and 900",
         );
     }
+    // Org/Team separation OT5: a team scope is honored only after the
+    // authenticated user's live membership in that team (within this org) is
+    // verified. A NULL team stays org-enrolled (available to every team). A
+    // forged/stale/cross-org team is rejected — enrollment gates on membership.
+    let team_scope = match req.team_id.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        None => None,
+        Some(team_id) => {
+            let org_id = tenant_ctx.org_id().as_ref();
+            let Some(user_id) = principal.user_id.as_deref() else {
+                return err(
+                    StatusCode::FORBIDDEN,
+                    "team_membership_required",
+                    "a team-scoped executor enrollment requires an authenticated user",
+                );
+            };
+            match ah_local_db::active_team::verify_team_membership(
+                state.db.pool(),
+                org_id,
+                team_id,
+                user_id,
+            )
+            .await
+            {
+                Ok(true) => Some(team_id.to_string()),
+                Ok(false) => {
+                    return err(
+                        StatusCode::FORBIDDEN,
+                        "team_membership_required",
+                        "the authenticated user is not a member of the requested team",
+                    );
+                }
+                Err(error) => {
+                    warn!(error = %error, "failed to verify team membership for executor enrollment");
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "team_verification_failed",
+                        "failed to verify team membership",
+                    );
+                }
+            }
+        }
+    };
     let expires_at = chrono::Utc::now() + chrono::Duration::seconds(ttl as i64);
     let minted = match service.token_issuer.mint(BootstrapTokenScope {
         vm_id: executor_id.clone(),
         org_id: tenant_ctx.org_id().as_ref().to_string(),
+        team_id: team_scope,
         project_id: req.project_id,
         feature_set_hint: Vec::new(),
         expires_at: Some(expires_at),
@@ -451,10 +500,13 @@ async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::res
     // Best-effort prune: ~1% of consumes drop rows older than 24h.
     maybe_prune_jtis(&service, now).await;
 
+    // OT5: the bootstrap token carries the team scope (NULL ⇒ org-enrolled). The
+    // token was minted only after membership verification, so the claim is trusted.
     issue_svid_for(
         service,
         &claims.vm_id,
         &claims.org_id,
+        claims.team_id.as_deref(),
         claims.project_id.as_deref(),
     )
     .await
@@ -515,6 +567,7 @@ async fn handle_gcp_iid(
         service,
         &doc.instance_id,
         &doc.org_id,
+        None,
         doc.project_id.as_deref(),
     )
     .await
@@ -571,7 +624,14 @@ async fn handle_azure_iid(
     if let Err(resp) = bind_jwt_proof(&service, &doc.freshness, &bytes, &doc.vm_id).await {
         return resp;
     }
-    issue_svid_for(service, &doc.vm_id, &doc.org_id, doc.project_id.as_deref()).await
+    issue_svid_for(
+        service,
+        &doc.vm_id,
+        &doc.org_id,
+        None,
+        doc.project_id.as_deref(),
+    )
+    .await
 }
 
 /// SC29 (AF 4.1): shared handler for the workload-identity enrollment
@@ -629,10 +689,13 @@ async fn handle_workload_identity(
     if let Err(resp) = bind_jwt_proof(&service, &doc.freshness, &bytes, &doc.instance_id).await {
         return resp;
     }
+    // Cloud instance-identity enrollment is org-scoped (no team): team NULL ⇒
+    // org-enrolled.
     issue_svid_for(
         service,
         &doc.instance_id,
         &doc.org_id,
+        None,
         doc.project_id.as_deref(),
     )
     .await
@@ -701,6 +764,7 @@ async fn handle_aws_iid(
         service,
         &doc.instance_id,
         &doc.org_id,
+        None,
         doc.project_id.as_deref(),
     )
     .await
@@ -806,6 +870,7 @@ async fn issue_svid_for(
     service: EnrollmentService,
     vm_id: &str,
     org_id: &str,
+    team_id: Option<&str>,
     project_id: Option<&str>,
 ) -> axum::response::Response {
     let spiffe_id = service.spiffe_id_for_vm(vm_id);
@@ -826,6 +891,7 @@ async fn issue_svid_for(
     let row = IssuedSvidRow {
         serial_hex: issued.serial_hex.clone(),
         tenant: org_id.to_string(),
+        team_id: team_id.map(str::to_string),
         project: project_id.map(str::to_string),
         vm_id: vm_id.to_string(),
         spiffe_id: spiffe_id.clone(),
@@ -1056,6 +1122,8 @@ pub async fn rotate_svid_by_serial(
     let row = IssuedSvidRow {
         serial_hex: svid.serial_hex.clone(),
         tenant: record.tenant,
+        // OT5: rotation preserves the executor's team scope.
+        team_id: record.team_id,
         project: record.project,
         vm_id: record.vm_id,
         spiffe_id: record.spiffe_id,
@@ -1191,6 +1259,7 @@ mod byo_tests {
             executor_id: "operator-workstation".to_string(),
             project_id: Some("project-a".to_string()),
             expires_in_seconds: Some(600),
+            team_id: None,
         };
 
         let denied = mint_bootstrap_token(
@@ -1249,6 +1318,7 @@ mod byo_tests {
                 .record_issued(&IssuedSvidRow {
                     serial_hex: serial.to_string(),
                     tenant: row_tenant.to_string(),
+                    team_id: None,
                     project: None,
                     vm_id: vm_id.to_string(),
                     spiffe_id: format!("spiffe://agent-harbor.test/ah/executor/{vm_id}"),

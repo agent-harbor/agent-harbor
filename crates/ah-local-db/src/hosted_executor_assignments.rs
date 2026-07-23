@@ -18,6 +18,10 @@ use crate::{Error, Result};
 pub struct HostedExecutorAssignment {
     pub session_id: String,
     pub org_id: String,
+    /// Org/Team separation OT5: the active team this hosted session was placed
+    /// under (`None` ⇒ org-level, no active team). OT1 added the nullable column;
+    /// OT5 records the real active team here.
+    pub team_id: Option<String>,
     pub executor_id: String,
     pub executor_session_id: String,
     pub command_id: String,
@@ -40,6 +44,7 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         &self,
         session_id: &str,
         org_id: &str,
+        team_id: Option<&str>,
         executor_id: &str,
         executor_session_id: &str,
         command_id: &str,
@@ -50,9 +55,9 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
             self.pool,
             r#"
             INSERT INTO hosted_executor_assignments (
-                session_id, org_id, executor_id, executor_session_id,
+                session_id, org_id, team_id, executor_id, executor_session_id,
                 command_id, request_payload, status, assigned_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 'assigned', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'assigned', ?, ?)
             "#,
         )
         .await
@@ -60,6 +65,7 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         sqlx::query(&sql)
             .bind(session_id)
             .bind(org_id)
+            .bind(team_id)
             .bind(executor_id)
             .bind(executor_session_id)
             .bind(command_id)
@@ -76,7 +82,7 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         let sql = portable(
             self.pool,
             r#"
-            SELECT session_id, org_id, executor_id, executor_session_id,
+            SELECT session_id, org_id, team_id, executor_id, executor_session_id,
                    command_id, request_payload, status, assigned_at, updated_at
               FROM hosted_executor_assignments
              WHERE session_id = ?
@@ -97,7 +103,7 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         let sql = portable(
             self.pool,
             r#"
-            SELECT session_id, org_id, executor_id, executor_session_id,
+            SELECT session_id, org_id, team_id, executor_id, executor_session_id,
                    command_id, request_payload, status, assigned_at, updated_at
               FROM hosted_executor_assignments
              WHERE status IN ('assigned', 'running')
@@ -143,6 +149,7 @@ fn row_to_assignment(row: &sqlx::any::AnyRow) -> Result<HostedExecutorAssignment
     Ok(HostedExecutorAssignment {
         session_id: row.try_get("session_id").map_err(Error::Database)?,
         org_id: row.try_get("org_id").map_err(Error::Database)?,
+        team_id: row.try_get("team_id").map_err(Error::Database)?,
         executor_id: row.try_get("executor_id").map_err(Error::Database)?,
         executor_session_id: row.try_get("executor_session_id").map_err(Error::Database)?,
         command_id: row.try_get("command_id").map_err(Error::Database)?,
@@ -205,6 +212,7 @@ mod tests {
             .assign(
                 "session-a",
                 tenant.org_id().as_ref(),
+                None,
                 "exec-a",
                 "session-a",
                 "cmd-a",
@@ -215,6 +223,7 @@ mod tests {
         assert!(store.set_status("session-a", "succeeded").await.unwrap());
         let row = store.get("session-a").await.unwrap().unwrap();
         assert_eq!(row.org_id, tenant.org_id().as_ref());
+        assert_eq!(row.team_id, None);
         assert_eq!(row.executor_id, "exec-a");
         assert_eq!(row.command_id, "cmd-a");
         assert!(row.request_payload.contains("heartbeat"));

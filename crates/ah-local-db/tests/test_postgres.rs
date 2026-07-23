@@ -671,6 +671,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
     let issued = IssuedSvidRow {
         serial_hex: serial.clone(),
         tenant: tenant.clone(),
+        team_id: None,
         project: Some("project-pg".to_string()),
         vm_id: vm_id.clone(),
         spiffe_id: format!("spiffe://exec.example.test/ah/executor/{vm_id}"),
@@ -796,6 +797,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
         .assign(
             &session_id,
             &tenant,
+            None,
             &vm_id,
             &session_id,
             &command_id,

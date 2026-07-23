@@ -24,6 +24,12 @@ use uuid::Uuid;
 pub struct BootstrapTokenScope {
     pub vm_id: String,
     pub org_id: String,
+    /// Org/Team separation OT5: the team this enrollment is scoped to.
+    /// `None` ⇒ ORG-ENROLLED — the executor joins the org-wide shared pool and
+    /// is available to every team in the org. `Some(team)` ⇒ enrolled for that
+    /// one team. Enrollment verifies team membership before honoring a team
+    /// scope. NULL is the default so pre-OT5 callers stay org-enrolled.
+    pub team_id: Option<String>,
     pub project_id: Option<String>,
     /// Hint about which capabilities the VM is expected to
     /// advertise once it comes up. The server treats it as
@@ -53,6 +59,10 @@ pub struct BootstrapTokenClaims {
     pub vm_id: String,
     /// Tenant identifier the token is scoped to.
     pub org_id: String,
+    /// Org/Team separation OT5: the team scope (NULL ⇒ org-enrolled). Absent on
+    /// pre-OT5 tokens, which decode as `None` (org-enrolled).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub team_id: Option<String>,
     /// Optional project identifier.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub project_id: Option<String>,
@@ -133,6 +143,7 @@ impl BootstrapTokenIssuer {
             iat: now,
             vm_id: scope.vm_id,
             org_id: scope.org_id,
+            team_id: scope.team_id,
             project_id: scope.project_id,
             feature_set_hint: scope.feature_set_hint,
         };
@@ -166,6 +177,7 @@ impl BootstrapTokenIssuer {
             iat: now,
             vm_id: scope.vm_id,
             org_id: scope.org_id,
+            team_id: scope.team_id,
             project_id: scope.project_id,
             feature_set_hint: scope.feature_set_hint,
         };
@@ -222,6 +234,7 @@ mod tests {
         BootstrapTokenScope {
             vm_id: "vm-foo".to_string(),
             org_id: "tenant-bar".to_string(),
+            team_id: None,
             project_id: Some("proj".to_string()),
             feature_set_hint: vec!["browser.automation".to_string()],
             expires_at: None,

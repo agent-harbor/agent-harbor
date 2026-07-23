@@ -70,6 +70,7 @@ use ah_domain_types::executor_features::{
 use dashmap::DashMap;
 use sqlx::Row;
 
+use crate::dialect::portable;
 use crate::executor_features::ExecutorFeaturesStore;
 use crate::{Error, Result};
 
@@ -146,6 +147,50 @@ impl SessionPlacementRequest {
     /// inventory satisfies the request.
     pub fn is_unconstrained(&self) -> bool {
         self.required_executor_features.is_empty()
+    }
+}
+
+/// Org/Team separation OT5: the org + active-team scope the matcher filters
+/// candidate executors by.
+///
+/// When a matcher is built [`ExecutorPlacementMatcher::with_scope`], candidate
+/// enumeration is restricted to executors **enrolled for `org_id`** (a
+/// non-revoked `issued_svids` row keyed by `vm_id == executor_id`,
+/// `tenant == org_id`) that additionally satisfy the team predicate:
+///
+/// * `team_id == None` (org-level operator) ⇒ every executor enrolled for the
+///   org is a candidate.
+/// * `team_id == Some(t)` ⇒ the executor is **ORG-ENROLLED** (its enrollment
+///   `team_id` is NULL), **team-enrolled for `t`** (enrollment `team_id == t`),
+///   or **authorized-for-`t`** (an `executor_team_authorizations` row grants it).
+///
+/// Without a scope the matcher enumerates every executor with advertised
+/// inventory (the pre-OT5 no-filter behavior), so existing callers are
+/// unaffected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacementScope {
+    /// The org (RLS isolation boundary) the candidate must be enrolled for.
+    pub org_id: String,
+    /// The active team refinement, or `None` for org-level selection.
+    pub team_id: Option<String>,
+}
+
+impl PlacementScope {
+    /// Org-level scope (no active team): every executor enrolled for the org.
+    pub fn org(org_id: impl Into<String>) -> Self {
+        Self {
+            org_id: org_id.into(),
+            team_id: None,
+        }
+    }
+
+    /// Team-scoped selection: org-enrolled OR team-enrolled-for-team OR
+    /// authorized-for-team executors.
+    pub fn team(org_id: impl Into<String>, team_id: impl Into<String>) -> Self {
+        Self {
+            org_id: org_id.into(),
+            team_id: Some(team_id.into()),
+        }
     }
 }
 
@@ -349,6 +394,9 @@ pub struct ExecutorPlacementMatcher<'pool> {
     store: ExecutorFeaturesStore<'pool>,
     pool: &'pool sqlx::AnyPool,
     in_flight_counts: Option<Arc<InFlightSessionCounts>>,
+    /// OT5 org+team selection scope. `None` ⇒ enumerate every executor with
+    /// advertised inventory (pre-OT5 no-filter behavior).
+    scope: Option<PlacementScope>,
 }
 
 impl<'pool> ExecutorPlacementMatcher<'pool> {
@@ -361,7 +409,19 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
             store: ExecutorFeaturesStore::new(pool),
             pool,
             in_flight_counts: None,
+            scope: None,
         }
+    }
+
+    /// Restrict candidate enumeration to executors enrolled for the given org
+    /// and (when set) active team (OT5). See [`PlacementScope`] for the exact
+    /// "org-enrolled OR team-enrolled OR authorized-for-team" predicate.
+    ///
+    /// Without a scope the matcher enumerates every executor with advertised
+    /// inventory, exactly as before OT5 (the documented no-filter behavior).
+    pub fn with_scope(mut self, scope: PlacementScope) -> Self {
+        self.scope = Some(scope);
+        self
     }
 
     /// Attach an [`InFlightSessionCounts`] for `PerSessionAccount`
@@ -507,16 +567,85 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
     /// Enumerate every executor that currently has at least one row
     /// in `executor_features`. Returns IDs in ascending order for
     /// deterministic candidate enumeration.
+    ///
+    /// When an OT5 [`PlacementScope`] is attached, the set is additionally
+    /// filtered to executors enrolled for the scope's org that satisfy the team
+    /// predicate (org-enrolled OR team-enrolled-for-team OR authorized-for-team).
     async fn list_executor_ids(&self) -> Result<Vec<String>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT DISTINCT executor_id
-            FROM executor_features
-            ORDER BY executor_id ASC
-            "#,
-        )
-        .fetch_all(self.pool)
-        .await?;
+        let rows = match &self.scope {
+            // Pre-OT5 no-filter path: every executor with advertised inventory.
+            None => {
+                let sql = r#"
+                    SELECT DISTINCT executor_id
+                    FROM executor_features
+                    ORDER BY executor_id ASC
+                "#;
+                sqlx::query(sql).fetch_all(self.pool).await?
+            }
+            // Org-level scope: every executor enrolled for the org (a live,
+            // non-revoked issuance keyed by vm_id == executor_id).
+            Some(PlacementScope {
+                org_id,
+                team_id: None,
+            }) => {
+                let sql = portable(
+                    self.pool,
+                    r#"
+                    SELECT DISTINCT ef.executor_id
+                    FROM executor_features ef
+                    WHERE EXISTS (
+                        SELECT 1 FROM issued_svids s
+                         WHERE s.vm_id = ef.executor_id
+                           AND s.tenant = ?
+                           AND s.revoked_at IS NULL
+                    )
+                    ORDER BY ef.executor_id ASC
+                    "#,
+                )
+                .await?;
+                sqlx::query(&sql).bind(org_id).fetch_all(self.pool).await?
+            }
+            // Team-scoped selection: org-enrolled (enrollment team NULL) OR
+            // team-enrolled for the active team OR authorized-for-team via
+            // executor_team_authorizations.
+            Some(PlacementScope {
+                org_id,
+                team_id: Some(team_id),
+            }) => {
+                let sql = portable(
+                    self.pool,
+                    r#"
+                    SELECT DISTINCT ef.executor_id
+                    FROM executor_features ef
+                    WHERE EXISTS (
+                        SELECT 1 FROM issued_svids s
+                         WHERE s.vm_id = ef.executor_id
+                           AND s.tenant = ?
+                           AND s.revoked_at IS NULL
+                           AND (
+                                s.team_id IS NULL
+                             OR s.team_id = ?
+                             OR EXISTS (
+                                    SELECT 1 FROM executor_team_authorizations a
+                                     WHERE a.executor_id = ef.executor_id
+                                       AND a.org_id = ?
+                                       AND a.team_id = ?
+                                )
+                           )
+                    )
+                    ORDER BY ef.executor_id ASC
+                    "#,
+                )
+                .await?;
+                sqlx::query(&sql)
+                    .bind(org_id)
+                    .bind(team_id)
+                    .bind(org_id)
+                    .bind(team_id)
+                    .fetch_all(self.pool)
+                    .await?
+            }
+        };
         rows.iter().map(|r| Ok(r.try_get::<String, _>("executor_id")?)).collect()
     }
 }

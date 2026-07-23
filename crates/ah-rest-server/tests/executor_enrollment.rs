@@ -116,6 +116,7 @@ fn scope(vm: &str, tenant: &str) -> BootstrapTokenScope {
     BootstrapTokenScope {
         vm_id: vm.to_string(),
         org_id: tenant.to_string(),
+        team_id: None,
         project_id: Some("proj".to_string()),
         feature_set_hint: vec![],
         expires_at: None,

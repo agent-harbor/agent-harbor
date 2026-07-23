@@ -124,6 +124,7 @@ async fn reaped_executor_triggers_restart_policy() {
     let row = IssuedSvidRow {
         serial_hex: "deadbeef".into(),
         tenant: "t".into(),
+        team_id: None,
         project: None,
         vm_id: "vm-r".into(),
         spiffe_id: "spiffe://ah.local/ah/executor/vm-r".into(),

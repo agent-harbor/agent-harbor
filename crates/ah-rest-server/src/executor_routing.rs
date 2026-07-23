@@ -1232,6 +1232,7 @@ mod tests {
             .assign(
                 "hosted-session",
                 tenant.org_id().as_ref(),
+                None,
                 "executor-a",
                 "hosted-session",
                 "stable-execute-command",

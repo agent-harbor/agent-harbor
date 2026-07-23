@@ -92,7 +92,9 @@ use std::sync::Arc;
 
 use agentfs_cas::SnapshotId;
 use ah_domain_types::OperatingSystem;
-use ah_local_db::{AnyPool, IntendParams, LeaseKind, LeaseState, LeaseStore, TenantContext};
+use ah_local_db::{
+    AnyPool, IntendParams, LeaseKind, LeaseState, LeaseStore, TeamId, TenantContext,
+};
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use ah_running_agent::Session;
 use async_trait::async_trait;
@@ -398,6 +400,10 @@ pub struct SwitchOsOrchestrator {
     pool: AnyPool,
     session_store: Arc<dyn SessionStore>,
     tenant: TenantContext,
+    /// Org/Team separation OT5: the active team the switch-os handoff runs under
+    /// (`None` ⇒ org-level). Recorded on `instance_leases.team_id` so the lease
+    /// carries the real active team instead of the org-id placeholder.
+    team: Option<TeamId>,
     policy: Arc<dyn SwitchOsPolicy>,
     provisioner: Arc<dyn TargetExecutorProvisioner>,
     /// M3 fleet-placement seam. Defaults to [`NoFleetPlacement`] (always provision
@@ -426,11 +432,19 @@ impl SwitchOsOrchestrator {
             pool,
             session_store,
             tenant,
+            team: None,
             policy,
             provisioner,
             placement: Arc::new(NoFleetPlacement),
             publisher: Arc::new(NoSnapshotPublisher),
         }
+    }
+
+    /// Set the active team the handoff runs under (OT5). The team is recorded on
+    /// the target session-instance lease's `team_id`. `None` ⇒ org-level.
+    pub fn with_team(mut self, team: Option<TeamId>) -> Self {
+        self.team = team;
+        self
     }
 
     /// Enable the M3 optimization by wiring the fleet-placement preference and the
@@ -648,7 +662,14 @@ impl SwitchOsOrchestrator {
             .intend(&IntendParams {
                 lease_id: lease_id.to_string(),
                 org_id: self.tenant.org_id().as_str().to_string(),
-                team_id: self.tenant.org_id().as_str().to_string(),
+                // OT5: the real active team (falling back to the org for an
+                // org-level handoff — instance_leases.team_id is NOT NULL). This
+                // stops overloading team_id with the org id when a team is active.
+                team_id: self
+                    .team
+                    .as_ref()
+                    .map(|t| t.as_str().to_string())
+                    .unwrap_or_else(|| self.tenant.org_id().as_str().to_string()),
                 orchestrator: target.orchestrator.clone(),
                 lease_kind: LeaseKind::SessionInstance,
                 session_id: Some(request.session_id.clone()),
