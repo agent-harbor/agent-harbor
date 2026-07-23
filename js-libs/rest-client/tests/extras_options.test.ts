@@ -40,7 +40,7 @@ const SCHEMA: ExtraOptionSchema[] = [
 describe('verify_options_schema_drives_form_and_validation', () => {
   it('renders one typed control per option (string/bool/int/enum/secret-ref)', () => {
     const form = buildOptionsForm(SCHEMA);
-    const byKey = Object.fromEntries(form.map((f) => [f.key, f]));
+    const byKey = Object.fromEntries(form.map(f => [f.key, f]));
 
     expect(byKey['window'].control).toBe('text');
     expect(byKey['verbose'].control).toBe('checkbox');
@@ -56,6 +56,11 @@ describe('verify_options_schema_drives_form_and_validation', () => {
     expect(byKey['window'].required).toBe(false);
     // The label falls back to the key when unset.
     expect(byKey['verbose'].label).toBe('verbose');
+    // exactOptionalPropertyTypes means absent schema metadata stays absent from
+    // the renderer model instead of becoming an own property set to undefined.
+    expect(byKey['depth']).not.toHaveProperty('description');
+    expect(byKey['depth']).not.toHaveProperty('default');
+    expect(byKey['depth']).not.toHaveProperty('choices');
   });
 
   it('enforces required + enum + type constraints', () => {

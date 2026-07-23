@@ -62,14 +62,14 @@ function controlFor(type: ExtraOptionSchema['type']): OptionControlKind {
  * settings + launch-options dialogs both consume.
  */
 export function buildOptionsForm(schema: ExtraOptionSchema[]): OptionFormField[] {
-  return schema.map((opt) => ({
+  return schema.map(opt => ({
     key: opt.key,
     control: controlFor(opt.type),
     label: opt.label ?? opt.key,
-    description: opt.description,
+    ...(opt.description === undefined ? {} : { description: opt.description }),
     required: opt.required ?? false,
-    default: opt.default,
-    choices: opt.type === 'enum' ? (opt.enum ?? []) : undefined,
+    ...(opt.default === undefined ? {} : { default: opt.default }),
+    ...(opt.type === 'enum' ? { choices: opt.enum ?? [] } : {}),
     secretRef: opt.type === 'secret-ref',
   }));
 }
@@ -96,7 +96,7 @@ export function validateExtraOptions(
   values: Record<string, string>,
 ): OptionValidationErrors {
   const errors: OptionValidationErrors = {};
-  const byKey = new Map(schema.map((o) => [o.key, o]));
+  const byKey = new Map(schema.map(o => [o.key, o]));
 
   for (const key of Object.keys(values)) {
     if (!byKey.has(key)) {
@@ -128,8 +128,7 @@ export function validateExtraOptions(
         break;
       case 'enum':
         if (!(opt.enum ?? []).includes(provided)) {
-          errors[opt.key] =
-            `option '${opt.key}' must be one of [${(opt.enum ?? []).join(', ')}]`;
+          errors[opt.key] = `option '${opt.key}' must be one of [${(opt.enum ?? []).join(', ')}]`;
         }
         break;
       case 'string':
@@ -159,10 +158,12 @@ export function resolveEffectiveOptions(
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const opt of schema) {
-    if (perTask[opt.key] !== undefined) {
-      out[opt.key] = perTask[opt.key];
-    } else if (stored[opt.key] !== undefined) {
-      out[opt.key] = stored[opt.key];
+    const perTaskValue = perTask[opt.key];
+    const storedValue = stored[opt.key];
+    if (perTaskValue !== undefined) {
+      out[opt.key] = perTaskValue;
+    } else if (storedValue !== undefined) {
+      out[opt.key] = storedValue;
     } else if (opt.default !== undefined) {
       out[opt.key] = opt.default;
     }
