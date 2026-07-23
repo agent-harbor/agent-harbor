@@ -4371,9 +4371,14 @@ async fn run_resume_from_ahr_qwen_impl(
     // qwen validates `-r <id>` as a UUID and names the file `<sessionId>.jsonl`.
     let resume_session_id = Uuid::new_v4().to_string();
     // qwen discovers the session by scanning the chats dir for the CANONICAL
-    // (`fs::canonicalize`) project cwd — macOS `/tmp` is a symlink to
-    // `/private/tmp`, and qwen sanitizes the resolved path.
-    let canonical_project = std::fs::canonicalize(&project_dir).unwrap_or(project_dir.clone());
+    // (`fs::realpath`) project cwd — macOS `/tmp` is a symlink to `/private/tmp`,
+    // and qwen sanitizes the resolved path. On Windows `std::fs::canonicalize`
+    // returns an extended-length `\\?\` verbatim path, but qwen (Node) reports
+    // `process.cwd()` WITHOUT that prefix, so its sanitized chats-dir name would
+    // never match ours; `dunce::canonicalize` returns the non-verbatim form the
+    // agent actually encodes (same fix as `claude_code_project_path`).
+    let canonical_project =
+        dunce::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone());
     let project_cwd = canonical_project.to_string_lossy().to_string();
     let timeline = ahr_events_to_qwen_timeline(&ahr_events, &resume_session_id, &project_cwd);
     assert!(
