@@ -5512,6 +5512,43 @@ pub struct ExtrasRequest {
     /// always win).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub without: Vec<String>,
+    /// **EX14** — per-role Extra selections, keyed by role name (a session-loop
+    /// sub-agent `planning` / `implementation` / `reviewer` / … or a review role).
+    /// Each role's effective set is `UNION(task session-affecting set, role set)`
+    /// minus the role's `without`; only `affects_sessions = true` Extras are
+    /// eligible per-role. Omitted (serde default → empty) means no per-role
+    /// selection on this surface.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub roles: std::collections::BTreeMap<String, RoleExtrasRequest>,
+}
+
+/// A per-role Extra selection on [`ExtrasRequest::roles`] (EX14): the `with` /
+/// `without` a single role contributes on top of the task's session-affecting
+/// set.
+///
+/// The role's effective set is `UNION(task session-affecting set, role set)` minus
+/// the role's `without`. Each `with` entry is a structured [`ExtrasWithEntry`]
+/// (`{name, version?, options?}`, or the bare `name[@version]` string shorthand);
+/// `without` entries are bare names and always win over a simultaneous `with`.
+/// Only `affects_sessions = true` Extras are eligible per-role — a
+/// `[[ui_plugins]]`-only Extra named for a role is a reported error server-side.
+///
+/// ## Example JSON
+/// ```json
+/// { "with": [{ "name": "spec-review" }], "without": [] }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RoleExtrasRequest {
+    /// Extras to add to this role's set (unioned onto the task's session-affecting
+    /// set). Each entry is a bare `name[@version]` string or a structured
+    /// `{name, version?, options?}` selector (see [`ExtrasWithEntry`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<ExtrasWithEntry>,
+    /// Extras to remove from this role's union (by name; removals always win).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<String>,
 }
 
 /// One `with` selector on an [`ExtrasRequest`] (EX13): the Extra `name`, an

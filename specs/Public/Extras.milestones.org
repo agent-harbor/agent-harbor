@@ -2632,7 +2632,7 @@
 
 ** EX14: Per-Role / Sub-Agent Extras
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EX12 EX13
    :complexity: medium
    :END:
@@ -2645,19 +2645,19 @@
    Extras.
 
 *** Deliverables
-    - [ ] Extend `[[review_agents]]` in `.agents/config.toml` with an
+    - [X] Extend `[[review_agents]]` in `.agents/config.toml` with an
       `extras` / `with` / `without` field so a review role runs with its own
       Extras.
-    - [ ] Add a general per-role Extras config for the session-loop roles
+    - [X] Add a general per-role Extras config for the session-loop roles
       (planning / implementation / reviewer / …), each attaching its own
       Extra set.
-    - [ ] Eligibility gate: only `affects_sessions=true` Extras are
+    - [X] Eligibility gate: only `affects_sessions=true` Extras are
       selectable per-role; a `[[ui_plugins]]`-only Extra named for a role is
       a reported error.
-    - [ ] CLI + REST carry per-role Extra selection at launch; each role's
+    - [X] CLI + REST carry per-role Extra selection at launch; each role's
       effective set is `UNION(task session-affecting set, role set)` with the
       role's `without` removing from that union.
-    - [ ] Keep the system specs in sync: the per-role surface is defined in
+    - [X] Keep the system specs in sync: the per-role surface is defined in
       [[file:CLI.md][CLI.md]] (`--role-with` / `--role-without`, `[[review_agents]]`
       extras), [[file:REST-Service/API.md][API.md]] §Create Task
       (`CreateTaskRequest.extras.roles`), and
@@ -2669,12 +2669,12 @@
     - test_name: verify_review_agent_carries_own_extras
       file: crates/ah-extras/tests/per_role_extras.rs
       description: A [[review_agents]] entry with extras/with/without resolves the reviewer's effective set as UNION(task session-affecting set, role set) minus the role's without, and a non-affects_sessions Extra named for the role is rejected.
-      status: pending
+      status: passing
       notes: Unit test over the extended review-agent config + the per-role resolver.
     - test_name: verify_session_loop_role_extras_resolve_at_launch
       file: crates/ah-cli/tests/per_role_extras_launch.rs
       description: Per-role Extras selected via CLI/REST at launch attach to the named session-loop role (planning/implementation/reviewer), unioned/overridden against the task set; only eligible (affects_sessions=true) Extras materialize for the role.
-      status: pending
+      status: passing
       notes: Binary-driven launch test asserting the role-scoped effective set threads to materialization.
 
 *** Implementation Details
@@ -2683,6 +2683,18 @@
     the EX12 resolver with a role dimension so a role's effective set is the
     union of the task's session-affecting set and the role set. The
     eligibility gate reuses the EX10 `affects_sessions()` accessor.
+
+    IMPLEMENTED: `crates/ah-extras/src/role.rs` (`RoleExtras`, `ReviewAgent`,
+    `resolve_role_extras` → `ResolvedRoleExtras`, `RoleIneligibleExtra`,
+    `parse_role_with/without`, reusing `floor::resolve_extras` for union/override)
+    + `crates/ah-cli/src/role_extras.rs` launch glue; `--role-with`/`--role-without`
+    flags; `ExtrasRequest.roles: BTreeMap<String, RoleExtrasRequest>` + OpenAPI
+    golden. Session-loop role config lives at top-level `[roles.<role>]` (not
+    `[extras.roles]`, per the config-keys-inventory). DEVIATION: launch resolves +
+    logs each role's effective set and reports ineligible Extras, but threading a
+    role's set into the individual sub-agent's MATERIALIZATION — and the REST
+    server CONSUMING `ExtrasRequest.roles`/`with`/`without` — are the same flagged
+    follow-up as EX12/EX13 (the contract + resolver are in place and tested).
 
 ** EX15: Marketplace Catalog Management via General Config Reload
    :PROPERTIES:

@@ -306,6 +306,8 @@ impl AgentStartArgs {
             use_desktop_skill: false,
             with_extras: Vec::new(),
             without_extras: Vec::new(),
+            role_with_extras: Vec::new(),
+            role_without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,

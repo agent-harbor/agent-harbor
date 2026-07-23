@@ -161,3 +161,33 @@ format = "markdown"
 include = ["specs/Public/Manager-Agent/**", "crates/ah-manager-agent/**"]
 header = "Manager Agent Specifications and Implementation"
 format = "markdown"
+
+# ── Per-role Extras (EX14) ────────────────────────────────────────────────────
+#
+# A ROLE — a review role or a session-loop sub-agent — carries its own Extra
+# set, unioned with (and overridable against) the task's session-affecting
+# Extras. Each role's effective set is
+#   UNION(task session-affecting set, role set) \ role.without
+# and only `affects_sessions = true` Extras are eligible per-role (a
+# [[ui_plugins]]-only Extra named for a role is a reported error). Selections
+# also arrive at launch via `--role-with ROLE:EXTRA` / `--role-without ROLE:EXTRA`
+# (CLI) and `extras.roles.<role>` (REST). See specs/Public/Extras.md
+# §"Per-Role & Sub-Agent Extras" and specs/Public/Configuration.md §"[extras]".
+
+# General per-role Extras for the session-loop sub-agents (planning /
+# implementation / reviewer / …), OUTSIDE the [extras] enablement namespace.
+# [roles.reviewer]
+# with = ["spec-review"]
+# without = []
+
+# Repository-specific review agents may declare their own Extras alongside the
+# pre-existing prompt + model + blocking + trigger fields.
+# [[review_agents]]
+# name = "migrations"
+# model = "sonnet"
+# blocking = true
+# prompt_file = ".agents/reviewers/migrations.md"
+# trigger = "path:migrations/**"
+# extras = ["schema-lint"]        # the reviewer's own Extra set
+# with = ["spec-review"]          # unioned onto the role set
+# without = ["legacy-linter"]     # removed from the role's union

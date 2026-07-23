@@ -42,6 +42,7 @@ pub mod org;
 pub mod provenance;
 pub mod resolver;
 pub mod revocation;
+pub mod role;
 pub mod schema;
 pub mod store;
 
@@ -61,6 +62,10 @@ pub use org::OrgContext;
 pub use provenance::{ExtraProvenance, InstallSource, TrustClass};
 pub use resolver::{EffectiveExtraSet, ExtraRef, resolve};
 pub use revocation::{Revocation, RevocationList};
+pub use role::{
+    ResolvedRoleExtras, ReviewAgent, RoleExtras, RoleIneligibleExtra, parse_role_with,
+    parse_role_without, resolve_role_extras,
+};
 pub use schema::{
     Credential, CredentialKind, Extra, ExtraError, ExtraManifest, ExtraOption, InjectTarget,
     McpServer, OptionType, OptionValue, Plugin, Pricing, Requires, Skill, UiPlugin,

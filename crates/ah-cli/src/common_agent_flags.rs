@@ -383,6 +383,19 @@ pub struct CommonAgentFlags {
     #[arg(long = "without", value_name = "EXTRA")]
     pub without_extras: Vec<String>,
 
+    /// **EX14** — attach a session-affecting Extra to a specific ROLE (a
+    /// session-loop sub-agent or a review role) for this launch. Format
+    /// `ROLE:EXTRA[:key=value]`; repeatable. Only `affects_sessions = true`
+    /// Extras are eligible per-role. See `specs/Public/Extras.md` §"Per-Role &
+    /// Sub-Agent Extras".
+    #[arg(long = "role-with", value_name = "ROLE:EXTRA")]
+    pub role_with_extras: Vec<String>,
+
+    /// **EX14** — remove a named Extra from a ROLE's set for this launch. Format
+    /// `ROLE:EXTRA`; repeatable. See `--role-with`.
+    #[arg(long = "role-without", value_name = "ROLE:EXTRA")]
+    pub role_without_extras: Vec<String>,
+
     /// Disable AHR session recording (recording is ON by default)
     #[arg(long)]
     pub no_record: bool,
@@ -665,6 +678,8 @@ impl CommonAgentFlags {
             use_desktop_skill: self.use_desktop_skill,
             with_extras: self.with_extras,
             without_extras: self.without_extras,
+            role_with_extras: self.role_with_extras,
+            role_without_extras: self.role_without_extras,
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: mcp_servers,
             no_record: self.no_record,
@@ -724,6 +739,8 @@ mod tests {
             auto_answer: None,
             with_extras: Vec::new(),
             without_extras: Vec::new(),
+            role_with_extras: Vec::new(),
+            role_without_extras: Vec::new(),
             no_record: false,
             no_monitoring: false,
             no_viewer: false,

@@ -1356,6 +1356,20 @@ pub struct AgentStartArgs {
     #[arg(long = "without", value_name = "EXTRA")]
     pub without_extras: Vec<String>,
 
+    /// **EX14** — attach a session-affecting Extra to a specific ROLE (a
+    /// session-loop sub-agent `planning`/`implementation`/`reviewer`/… or a review
+    /// role) for this launch. Format `ROLE:EXTRA[:key=value]`; repeatable. The
+    /// role's effective set is `UNION(task session-affecting set, role set)`; only
+    /// `affects_sessions = true` Extras are eligible per-role. See
+    /// `specs/Public/Extras.md` §"Per-Role & Sub-Agent Extras".
+    #[arg(long = "role-with", value_name = "ROLE:EXTRA")]
+    pub role_with_extras: Vec<String>,
+
+    /// **EX14** — remove a named Extra from a ROLE's set for this launch. Format
+    /// `ROLE:EXTRA`; repeatable. Removes from that role's union. See `--role-with`.
+    #[arg(long = "role-without", value_name = "ROLE:EXTRA")]
+    pub role_without_extras: Vec<String>,
+
     /// The ah-lib loader (set by the CLI dispatcher, not a CLI flag).
     #[arg(skip)]
     pub ah_lib: ah_lib_loader::AhLib,
@@ -5262,7 +5276,104 @@ impl AgentStartArgs {
             "Resolved effective Extra set for launch"
         );
 
+        // EX14: resolve the per-role effective sets (session-loop roles +
+        // `[[review_agents]]` + the launch `--role-with`/`--role-without` flags)
+        // against the task's session-affecting set, and record them for the
+        // session sub-agents. Best-effort: a config/role hiccup never fails a
+        // launch whose per-task set already resolved.
+        self.log_launch_role_extras(&effective);
+
         Ok((Some(ExtrasTeardownGuard::new(&materialized)), posture))
+    }
+
+    /// EX14: resolve and record the per-role effective Extra sets for this launch.
+    ///
+    /// Folds the config-declared session-loop role config (`[roles.<role>]`) and
+    /// the `[[review_agents]]` entries with the launch `--role-with` /
+    /// `--role-without` selections, then resolves each role's effective set
+    /// against `task_session` (the task's session-affecting Extra set) via the
+    /// shared [`ah_extras::role`] resolver:
+    /// `UNION(task session set, role set) \ role.without`, with any
+    /// non-`affects_sessions` Extra named for a role reported as ineligible.
+    ///
+    /// Best-effort and side-effect-free beyond logging: a config-load failure or a
+    /// malformed CLI selection is logged, never propagated, so it cannot break a
+    /// launch whose per-task effective set already resolved.
+    fn log_launch_role_extras(&self, task_session: &[String]) {
+        use crate::agent::extras_launch::{DirExtraStore, ExtraStore};
+        use ah_extras::enablement::ExtraFacts;
+        use ah_extras::load_extra;
+
+        // Load the merged config to read the role config sources. A load hiccup with
+        // no CLI role flags is a strict no-op.
+        let (session_loop_roles, review_agents) = {
+            let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+            match crate::config::load_config(repo_path.as_deref(), None, None) {
+                Ok(result) => (
+                    crate::role_extras::session_loop_roles_from_json(&result.resolved_json),
+                    crate::role_extras::review_agents_from_json(&result.resolved_json),
+                ),
+                Err(error) => {
+                    if self.role_with_extras.is_empty() && self.role_without_extras.is_empty() {
+                        return;
+                    }
+                    tracing::debug!(
+                        target: "ah::agent::extras",
+                        error = %error,
+                        "Config load failed while resolving per-role Extras; using CLI role flags only"
+                    );
+                    (std::collections::BTreeMap::new(), Vec::new())
+                }
+            }
+        };
+
+        let roles = match crate::role_extras::collect_role_extras(
+            &session_loop_roles,
+            &review_agents,
+            &self.role_with_extras,
+            &self.role_without_extras,
+        ) {
+            Ok(roles) => roles,
+            Err(error) => {
+                tracing::warn!(
+                    target: "ah::agent::extras",
+                    error = %error,
+                    "Invalid --role-with/--role-without selection; skipping per-role Extras"
+                );
+                return;
+            }
+        };
+        if roles.is_empty() {
+            return;
+        }
+
+        // Classify an Extra by loading its manifest from the store (an unresolvable
+        // name is treated conservatively as session-affecting, matching the resolver).
+        let store = DirExtraStore::new(self.extras_store_roots());
+        let facts = |name: &str| -> Option<ExtraFacts> {
+            let dir = store.extra_dir(name)?;
+            let extra = load_extra(&dir).ok()?;
+            Some(ExtraFacts::from_manifest(&extra.manifest))
+        };
+
+        let resolved = crate::role_extras::resolve_launch_role_extras(&roles, task_session, facts);
+        for (role, out) in &resolved {
+            tracing::info!(
+                target: "ah::agent::extras",
+                role = %role,
+                extras = ?out.effective,
+                "Resolved per-role effective Extra set for launch"
+            );
+            for ineligible in &out.ineligible {
+                tracing::warn!(
+                    target: "ah::agent::extras",
+                    role = %role,
+                    extra = %ineligible.extra,
+                    "Per-role Extra rejected: {}",
+                    ineligible.reason
+                );
+            }
+        }
     }
 
     /// EX8b: compute the effective `allow_network` and the per-host egress
@@ -13605,6 +13716,8 @@ trust_level = "trusted"
             use_desktop_skill: false,
             with_extras: Vec::new(),
             without_extras: Vec::new(),
+            role_with_extras: Vec::new(),
+            role_without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,
@@ -13720,6 +13833,8 @@ trust_level = "trusted"
             use_desktop_skill: false,
             with_extras: Vec::new(),
             without_extras: Vec::new(),
+            role_with_extras: Vec::new(),
+            role_without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,
@@ -15937,6 +16052,8 @@ trust_level = "trusted"
             use_desktop_skill: false,
             with_extras: Vec::new(),
             without_extras: Vec::new(),
+            role_with_extras: Vec::new(),
+            role_without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             no_record: true,
