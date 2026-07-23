@@ -76,14 +76,18 @@ export function buildDisabledCard(entry: ExtraEnablementEntry): DisabledExtraCar
   if (!isDisabledExtra(entry)) {
     return null;
   }
+  // Compute once into a const so the `=== undefined` check narrows it to
+  // `string` in the spread below. Calling `remediationMarkdown(entry)` a second
+  // time inside the ternary would not narrow (the guard is on a fresh call), so
+  // the property would be `string | undefined` — rejected by `markdown?: string`
+  // under `exactOptionalPropertyTypes`.
+  const markdown = remediationMarkdown(entry);
   return {
     name: entry.name,
     title: entry.title ?? entry.name,
     badge: 'disabled',
     ...(entry.disabledReason === undefined ? {} : { reason: entry.disabledReason }),
-    ...(remediationMarkdown(entry) === undefined
-      ? {}
-      : { markdown: remediationMarkdown(entry) }),
+    ...(markdown === undefined ? {} : { markdown }),
     // A `[[ui_plugins]]`-only Extra (affectsSessions === false) replaces its live
     // surface with the card; a session-affecting one has no surface to replace.
     replacesSurface: entry.affectsSessions === false,
