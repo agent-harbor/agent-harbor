@@ -27,7 +27,10 @@ use ah_domain_types::{
     AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild, OperatingSystem,
 };
 use ah_fs_snapshots::GitProvider;
-use ah_local_db::DEFAULT_TENANT_ID;
+use ah_local_db::{
+    DEFAULT_CELL_ID, DEFAULT_TENANT_ID, ExecutorGatewayStore, IssuedSvidRow, IssuedSvidStore,
+    ServerNodeStore,
+};
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_rest_api_contract::{
     ContextFile, ContextFileSource, CreateTaskRequest, FleetConfig, LogEntry, OutputConfig,
@@ -38,6 +41,7 @@ use ah_rest_server::{
     DeploymentMode, Server, ServerConfig,
     agentfs_snapshots::CreateAgentFsBranch,
     ahr_events::{AhrEventWriterRegistry, events_ahr_path},
+    config::PlatformConfig,
     fleet_assignment::AvailableHost,
     mock_dependencies::MockServerDependencies,
     mock_dependencies::RealAgentDependencies,
@@ -5154,6 +5158,90 @@ async fn test_executor_inventory_is_scoped_to_authenticated_tenant() {
     assert!(
         check_body["proposedAssignment"].is_null(),
         "cross-tenant executor must not produce an assignment: {check_body}"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[serial(api_test)]
+async fn test_executor_inventory_includes_tenant_scoped_live_byo_gateway() {
+    let mut log = TestLog::new("live-byo-gateway-inventory");
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: true,
+            byo_executor_enabled: true,
+            ..PlatformConfig::default()
+        },
+        ..Default::default()
+    };
+
+    let (base_url, handle, state) = spawn_server_with_state(config).await;
+    let tenant_a = "11111111-1111-1111-1111-111111111111";
+    let tenant_b = "22222222-2222-2222-2222-222222222222";
+    let now = chrono::Utc::now().timestamp();
+    let nodes = ServerNodeStore::new(state.db.pool());
+    let gateways = ExecutorGatewayStore::new(state.db.pool());
+    let svids = IssuedSvidStore::new(state.db.pool());
+
+    for (executor_id, gateway_id, tenant_id, serial) in [
+        ("byo-tenant-a", "gateway-a", tenant_a, "a1"),
+        ("byo-tenant-b", "gateway-b", tenant_b, "b1"),
+    ] {
+        nodes
+            .register(gateway_id, "test", &format!("internal-{gateway_id}"))
+            .await
+            .expect("register gateway node");
+        svids
+            .record_issued(&IssuedSvidRow {
+                serial_hex: serial.to_string(),
+                tenant: tenant_id.to_string(),
+                project: None,
+                vm_id: executor_id.to_string(),
+                spiffe_id: format!("spiffe://example.test/ah/executor/{executor_id}"),
+                issued_at: now - 1,
+                expires_at: now + 3_600,
+                revoked_at: None,
+            })
+            .await
+            .expect("record active executor SVID");
+        gateways
+            .claim_authorized(
+                DEFAULT_CELL_ID,
+                executor_id,
+                gateway_id,
+                300,
+                tenant_id,
+                serial,
+            )
+            .await
+            .expect("claim authorized executor gateway");
+    }
+
+    let response = Client::new()
+        .get(format!("{base_url}/api/v1/executors"))
+        .bearer_auth(create_jwt_token(Some(tenant_a)))
+        .send()
+        .await
+        .expect("list tenant A executors");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: serde_json::Value = response.json().await.expect("executor inventory json");
+    log.record(serde_json::to_string_pretty(&body).expect("serialize inventory log"));
+
+    let items = body["items"].as_array().expect("executor items");
+    let tenant_a_executor = items
+        .iter()
+        .find(|executor| executor["id"] == "byo-tenant-a")
+        .unwrap_or_else(|| panic!("live tenant A BYO executor missing from inventory: {body}"));
+    assert_eq!(tenant_a_executor["health"], "healthy");
+    assert_eq!(tenant_a_executor["tenantId"], tenant_a);
+    assert!(
+        items.iter().all(|executor| executor["id"] != "byo-tenant-b"),
+        "tenant B durable gateway must not leak into tenant A inventory: {body}"
     );
 
     handle.abort();
