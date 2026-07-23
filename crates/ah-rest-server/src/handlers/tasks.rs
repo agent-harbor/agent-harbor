@@ -38,7 +38,7 @@ use ah_executor_control_proto::{PullRpcRequest, PullRpcResponse};
 use ah_local_db::{
     CommandStore, CreateTaskParams, DEFAULT_CELL_ID, ExecutorGatewayStore,
     HostedExecutorAssignmentStore, TaskFilter, TaskId, TaskLaunchParamsRecord,
-    TaskLaunchParamsStore, TaskStore, TenantContext, TenantId, UpdateTaskParams,
+    TaskLaunchParamsStore, TaskStore, TeamContext, TenantContext, TenantId, UpdateTaskParams,
 };
 use ah_rest_api_contract::{
     AgentChoice, CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
@@ -756,6 +756,7 @@ fn tenant_visible_host(host: &AvailableHost, state: &AppState, tenant_ctx: &Tena
 )]
 pub async fn create_task(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
     State(state): State<AppState>,
     body_bytes: axum::body::Bytes,
 ) -> ServerResult<Json<CreateTaskResponse>> {
@@ -1045,8 +1046,13 @@ pub async fn create_task(
     let task_id = uuid::Uuid::new_v4().to_string();
 
     // Create the task record in the database first (required due to foreign key constraint
-    // on sessions.task_id -> tasks.id)
-    let task_store_db = TaskStore::new(state.db.pool(), &tenant_ctx);
+    // on sessions.task_id -> tasks.id).
+    //
+    // Org-Team OT4: stamp the active team onto the new task (and its sessions
+    // below) so team-scoped dashboards can filter them. `team = None` leaves the
+    // rows org-level (no behavior change for non-team flows).
+    let active_team = team_ctx.team().cloned();
+    let task_store_db = TaskStore::new(state.db.pool(), &tenant_ctx).with_team(active_team.clone());
     let workspace_path = request
         .workspace_path
         .clone()
@@ -1081,7 +1087,8 @@ pub async fn create_task(
         );
     }
 
-    let db_session_store = ah_local_db::SessionStore::new(state.db.pool(), &tenant_ctx);
+    let db_session_store =
+        ah_local_db::SessionStore::new(state.db.pool(), &tenant_ctx).with_team(active_team.clone());
     let task_launch_params_store = TaskLaunchParamsStore::new(state.db.pool(), &tenant_ctx);
 
     // Use the polymorphic SessionStore from state for session creation.
@@ -1867,10 +1874,14 @@ pub async fn create_long_horizon_task(
 /// GET /api/v1/tasks
 pub async fn list_tasks(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
     State(state): State<AppState>,
     Query(filters): Query<TaskFilterQuery>,
 ) -> ServerResult<Json<LongHorizonTaskListResponse>> {
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    // Org-Team OT4: scope the task list to the active team (org-level rows stay
+    // visible). `team = None` preserves org-level behavior.
+    let task_store =
+        TaskStore::new(state.db.pool(), &tenant_ctx).with_team(team_ctx.team().cloned());
     validate_task_list_pagination(filters.limit, filters.offset)?;
 
     let count_filter = TaskFilter {

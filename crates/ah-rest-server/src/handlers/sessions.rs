@@ -2337,6 +2337,7 @@ async fn resolve_branch_snapshot(
 )]
 pub async fn create_session(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<ah_local_db::TeamContext>,
     State(state): State<AppState>,
     Json(request): Json<CreateSessionRequest>,
 ) -> ServerResult<Json<CreateSessionResponse>> {
@@ -2381,8 +2382,11 @@ pub async fn create_session(
     // Generate a session ID
     let session_id = uuid::Uuid::new_v4().to_string();
 
-    // Create the session record using the tenant context from the request
-    let session_store = DbSessionStore::new(state.db.pool(), &tenant_ctx);
+    // Create the session record using the tenant context from the request.
+    // Org-Team OT4: stamp the active team so team-scoped dashboards can filter
+    // this session; `team = None` leaves it org-level.
+    let session_store =
+        DbSessionStore::new(state.db.pool(), &tenant_ctx).with_team(team_ctx.team().cloned());
 
     // Serialize sandbox config alongside runtime config for later retrieval.
     // We use a wrapper structure that includes both runtime and sandbox configs.
@@ -2602,14 +2606,18 @@ pub async fn create_session(
 /// List sessions with optional filtering
 pub async fn list_sessions(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<ah_local_db::TeamContext>,
     State(state): State<AppState>,
     Query(filters): Query<FilterQuery>,
 ) -> ServerResult<Json<SessionListResponse>> {
+    // Org-Team OT4: scope the session list to the active team (org-level rows
+    // stay visible). `team = None` preserves org-level behavior.
     let sessions = state
         .session_store
-        .list_sessions_for_tenant(
+        .list_sessions_for_team(
             &filters,
             &tenant_id_string(&tenant_ctx),
+            team_ctx.team().map(|t| t.as_str()),
             allow_unscoped_sessions(&state),
         )
         .await?;

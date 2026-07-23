@@ -457,6 +457,27 @@ pub trait SessionStore: Send + Sync {
         sessions.retain(|session| session_matches_tenant(session, org_id, allow_unscoped));
         Ok(sessions)
     }
+
+    /// List sessions for an org, optionally narrowed to an active team.
+    ///
+    /// Org-Team OT4: when `team` is `Some`, DB-backed implementations narrow to
+    /// the team's rows plus org-level (`team_id IS NULL`) rows visible to org
+    /// operators. `team = None` is the org-level view (today's behavior). This
+    /// is the seam the team-scoped dashboard (`list_sessions` handler) fetches
+    /// through. The default impl ignores `team` and delegates to
+    /// `list_sessions_for_tenant`, so any impl with custom org-scope logic (e.g.
+    /// the mock control store) keeps that logic for the org-level view; only the
+    /// DB-backed store overrides this to apply the real `team_id` sub-scope.
+    async fn list_sessions_for_team(
+        &self,
+        filters: &FilterQuery,
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
+        let _ = team;
+        self.list_sessions_for_tenant(filters, org_id, allow_unscoped).await
+    }
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()>;
     async fn add_session_log(&self, session_id: &str, log: LogEntry) -> anyhow::Result<()>;
     async fn get_session_logs(
@@ -2303,8 +2324,24 @@ impl SessionStore for DatabaseSessionStore {
         org_id: &str,
         allow_unscoped: bool,
     ) -> anyhow::Result<Vec<Session>> {
+        // The org-level view is the team-aware query with no active team.
+        self.list_sessions_for_team(filters, org_id, None, allow_unscoped).await
+    }
+
+    async fn list_sessions_for_team(
+        &self,
+        filters: &FilterQuery,
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Vec<Session>> {
         let tenant = Self::tenant_context(org_id)?;
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        // Org-Team OT4: refine the backing store to the active team so `list`
+        // returns the team's rows plus org-level (team_id IS NULL) rows. An
+        // invalid team id is treated as org-level (fail-open to org, never a
+        // cross-org scope — org isolation is enforced by the tenant context).
+        let active_team = team.and_then(|t| ah_local_db::TeamId::new(t).ok());
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant).with_team(active_team);
         let task_store = DbTaskStore::new(self.db.pool(), &tenant);
         let cached_sessions = self.cached_sessions_by_id().await;
 

@@ -34,8 +34,35 @@ use ah_domain_types::{LogLevel, ToolStatus};
 ///
 /// Since ah-core depends on ah-rest-client, we can implement this trait directly
 /// for RestClient, eliminating the need for a wrapper type.
+/// One entry in the dashboard team switcher (Org-Team OT4).
+///
+/// A user may belong to teams across multiple orgs. `team_id = None` denotes the
+/// org-level view (no active team). `label` is a display name for the switcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamRef {
+    /// The owning org (the isolation boundary; unchanged by team selection).
+    pub org_id: String,
+    /// The active team, or `None` for the org-level view.
+    pub team_id: Option<String>,
+    /// Human-readable label shown in the switcher.
+    pub label: String,
+}
+
 #[async_trait]
 pub trait RestApiClient: Send + Sync {
+    /// The active team this client currently scopes requests to (Org-Team OT4),
+    /// or `None` for the org-level view.
+    ///
+    /// Default: `None` (clients without team support are always org-level).
+    fn active_team(&self) -> Option<String> {
+        None
+    }
+
+    /// Select the active team this client scopes subsequent requests to
+    /// (Org-Team OT4). `None` returns to the org-level view. Real clients emit
+    /// this as the `X-AH-Team` request header; the default is a no-op.
+    fn set_active_team(&mut self, _team: Option<String>) {}
+
     /// Create a new task
     async fn create_task(
         &self,
@@ -111,20 +138,64 @@ pub trait RestApiClient: Send + Sync {
 pub struct GenericRestTaskManager<C> {
     /// The underlying REST API client (can be real or mock)
     client: C,
+    /// The currently-selected active team the dashboard fetches by (Org-Team
+    /// OT4). `None` ⇒ org-level view.
+    active_team: Option<String>,
+    /// The teams/orgs the user can switch between (the dashboard team switcher).
+    available_teams: Vec<TeamRef>,
 }
 
 impl<C> GenericRestTaskManager<C>
 where
     C: RestApiClient + Clone + 'static,
 {
-    /// Create a new REST task manager with the given client
+    /// Create a new REST task manager with the given client.
+    ///
+    /// The initial active team mirrors whatever the client is already scoped to
+    /// (from its `X-AH-Team` selection), so dashboards fetch by the active team
+    /// out of the box.
     pub fn new(client: C) -> Self {
-        Self { client }
+        let active_team = client.active_team();
+        Self {
+            client,
+            active_team,
+            available_teams: Vec::new(),
+        }
     }
 
     /// Get a reference to the underlying client
     pub fn client(&self) -> &C {
         &self.client
+    }
+
+    /// The active team the dashboard currently fetches by (Org-Team OT4), or
+    /// `None` for the org-level view.
+    pub fn active_team(&self) -> Option<&str> {
+        self.active_team.as_deref()
+    }
+
+    /// The teams/orgs offered by the dashboard team switcher (Org-Team OT4).
+    pub fn available_teams(&self) -> &[TeamRef] {
+        &self.available_teams
+    }
+
+    /// Populate the team switcher with the user's teams/orgs (Org-Team OT4).
+    ///
+    /// The list is sourced from the user's live memberships (OT7 extends
+    /// `/api/v1/user/me` to serve them); OT4 accepts them here so the TUI can
+    /// render the switcher and drive [`switch_team`](Self::switch_team).
+    pub fn set_available_teams(&mut self, teams: Vec<TeamRef>) {
+        self.available_teams = teams;
+    }
+
+    /// Switch the dashboard to a different team (Org-Team OT4).
+    ///
+    /// Updates the selected team AND re-scopes the underlying client so every
+    /// subsequent list/create carries the new team (via the `X-AH-Team` header).
+    /// `None` returns to the org-level view.
+    pub fn switch_team(&mut self, team: Option<String>) {
+        self.active_team = team.clone();
+        self.client.set_active_team(team);
     }
 }
 
@@ -915,6 +986,14 @@ pub type RestTaskManager = GenericRestTaskManager<Box<dyn RestApiClient>>;
 
 #[async_trait]
 impl RestApiClient for ah_rest_client::RestClient {
+    fn active_team(&self) -> Option<String> {
+        self.auth().team_id().map(str::to_string)
+    }
+
+    fn set_active_team(&mut self, team: Option<String>) {
+        self.set_active_team(team);
+    }
+
     async fn create_task(
         &self,
         request: &ah_rest_api_contract::CreateTaskRequest,
@@ -1505,5 +1584,193 @@ mod tests {
             }
             other => panic!("file_edit did not convert to core FileEdit: {other:?}"),
         }
+    }
+
+    /// A mock REST client that records the active team it is scoped to on every
+    /// `list_sessions` call, so a test can prove the dashboard fetches by the
+    /// currently-selected team and that switching re-scopes the fetch.
+    #[derive(Clone, Default)]
+    struct TeamRecordingClient {
+        active_team: Option<String>,
+        /// The active team observed on each `list_sessions` call, in order.
+        listed_teams: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait]
+    impl RestApiClient for TeamRecordingClient {
+        fn active_team(&self) -> Option<String> {
+            self.active_team.clone()
+        }
+
+        fn set_active_team(&mut self, team: Option<String>) {
+            self.active_team = team;
+        }
+
+        async fn create_task(
+            &self,
+            _request: &ah_rest_api_contract::CreateTaskRequest,
+        ) -> Result<
+            ah_rest_api_contract::CreateTaskResponse,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            unimplemented!("not used by the team-switch test")
+        }
+
+        async fn stream_session_events(
+            &self,
+            _session_id: &str,
+        ) -> Result<
+            Pin<
+                Box<
+                    dyn Stream<
+                            Item = Result<
+                                ah_rest_api_contract::SessionEvent,
+                                Box<dyn std::error::Error + Send + Sync>,
+                            >,
+                        > + Send,
+                >,
+            >,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+
+        async fn list_sessions(
+            &self,
+            _filters: Option<&ah_rest_api_contract::FilterQuery>,
+        ) -> Result<
+            ah_rest_api_contract::SessionListResponse,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            // Record the team this fetch is scoped to — the observable proof that
+            // the dashboard fetches by the currently-selected team.
+            self.listed_teams
+                .lock()
+                .expect("listed_teams mutex poisoned")
+                .push(self.active_team.clone());
+            Ok(ah_rest_api_contract::SessionListResponse {
+                items: vec![],
+                next_page: None,
+                total: Some(0),
+            })
+        }
+
+        async fn list_repositories(
+            &self,
+            _tenant_id: Option<&str>,
+            _project_id: Option<&str>,
+        ) -> Result<Vec<ah_rest_api_contract::Repository>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            unimplemented!("not used by the team-switch test")
+        }
+
+        async fn get_repository_branches(
+            &self,
+            _repository_id: &str,
+        ) -> Result<Vec<ah_rest_api_contract::BranchInfo>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            unimplemented!("not used by the team-switch test")
+        }
+
+        async fn save_draft_task(
+            &self,
+            _draft_id: &str,
+            _description: &str,
+            _repository: &str,
+            _branch: &str,
+            _models: &[ah_domain_types::AgentChoice],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            unimplemented!("not used by the team-switch test")
+        }
+
+        async fn stop_session(
+            &self,
+            _session_id: &str,
+            _reason: Option<&str>,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            unimplemented!("not used by the team-switch test")
+        }
+
+        async fn get_repository_files(
+            &self,
+            _repository_id: &str,
+        ) -> Result<
+            Vec<ah_rest_api_contract::RepositoryFile>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            unimplemented!("not used by the team-switch test")
+        }
+    }
+
+    /// Org-Team OT4 verification (TUI half of
+    /// `test_dashboard_fetches_by_selected_team`): the REST task manager fetches
+    /// the dashboard by the currently-selected team and offers a switcher across
+    /// the user's teams/orgs; switching re-scopes the underlying client so the
+    /// next fetch carries the new team.
+    #[tokio::test]
+    async fn test_dashboard_fetches_by_selected_team() {
+        const TEAM_A: &str = "a1111111-0000-0000-0000-000000000001";
+        const TEAM_B: &str = "b2222222-0000-0000-0000-000000000002";
+        const ORG_A: &str = "aaaaaaaa-0000-0000-0000-000000000001";
+        const ORG_B: &str = "bbbbbbbb-0000-0000-0000-000000000002";
+
+        // The client is initially scoped to team A (as it would be from the
+        // active-team selection carried in its X-AH-Team header).
+        let client = TeamRecordingClient {
+            active_team: Some(TEAM_A.to_string()),
+            ..Default::default()
+        };
+        let listed = client.listed_teams.clone();
+        let mut manager = GenericRestTaskManager::new(client);
+
+        // The manager mirrors the client's active team out of the box.
+        assert_eq!(manager.active_team(), Some(TEAM_A));
+
+        // The switcher is populated with the user's teams across BOTH orgs plus
+        // the org-level views.
+        manager.set_available_teams(vec![
+            TeamRef {
+                org_id: ORG_A.to_string(),
+                team_id: None,
+                label: "Org A (all teams)".to_string(),
+            },
+            TeamRef {
+                org_id: ORG_A.to_string(),
+                team_id: Some(TEAM_A.to_string()),
+                label: "Org A / Alpha".to_string(),
+            },
+            TeamRef {
+                org_id: ORG_B.to_string(),
+                team_id: Some(TEAM_B.to_string()),
+                label: "Org B / Bravo".to_string(),
+            },
+        ]);
+        assert_eq!(
+            manager.available_teams().len(),
+            3,
+            "the switcher spans the user's teams/orgs"
+        );
+
+        // First dashboard fetch: carries the initially-selected team A.
+        manager.client().list_sessions(None).await.expect("list A");
+
+        // Switch to team B (a DIFFERENT org) and fetch again.
+        manager.switch_team(Some(TEAM_B.to_string()));
+        assert_eq!(manager.active_team(), Some(TEAM_B));
+        manager.client().list_sessions(None).await.expect("list B");
+
+        // Switch to the org-level view (no active team) and fetch again.
+        manager.switch_team(None);
+        assert_eq!(manager.active_team(), None);
+        manager.client().list_sessions(None).await.expect("list org");
+
+        // Each fetch was scoped to the team selected at the time — proof the
+        // dashboard fetches by the currently-selected team and switching works.
+        let observed = listed.lock().expect("listed_teams mutex poisoned").clone();
+        assert_eq!(
+            observed,
+            vec![Some(TEAM_A.to_string()), Some(TEAM_B.to_string()), None],
+            "each dashboard fetch carried the team selected at the time"
+        );
     }
 }

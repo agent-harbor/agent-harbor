@@ -24,6 +24,67 @@ const logger = {
 // server-rendered data and browser-side /api/v1 requests observe the same API.
 const API_BASE_URL = resolveServerApiTarget();
 
+/**
+ * Build request headers for an SSR data fetch, carrying the active team when one
+ * is selected (Org-Team OT4).
+ *
+ * `X-AH-Team` mirrors the REST client's active-team header (`AuthConfig::team_id`
+ * → `X-AH-Team`): the server treats it as a hint that is re-verified against live
+ * team membership before scoping, so a stale/forged value fails closed to the
+ * org-level view. An absent team means the org-level view (today's behavior).
+ */
+function teamAwareHeaders(activeTeam?: string): Record<string, string> {
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (activeTeam) {
+    headers['X-AH-Team'] = activeTeam;
+  }
+  return headers;
+}
+
+/** One entry in the dashboard team switcher (Org-Team OT4). */
+export interface TeamOption {
+  /** The owning org (the isolation boundary; unchanged by team selection). */
+  orgId: string;
+  /** The active team, or undefined for the org-level view. */
+  teamId?: string;
+  /** Human-readable label shown in the switcher. */
+  label: string;
+}
+
+/**
+ * Fetch the teams/orgs the signed-in user can switch between (Org-Team OT4).
+ *
+ * The list feeds the dashboard team switcher. It reads from the extended
+ * `/api/v1/user/me` payload (OT7 wires the real membership list there); until
+ * that lands, a missing `teams` field yields an empty switcher rather than an
+ * error, so the org-level view keeps working.
+ */
+export async function getUserTeams(): Promise<TeamOption[]> {
+  'use server';
+
+  try {
+    const url = `${API_BASE_URL}/api/v1/user/me`;
+    const response = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!response.ok) {
+      return [];
+    }
+    const data = (await response.json()) as {
+      teams?: Array<{ org_id?: string; team_id?: string; label?: string; name?: string }>;
+    };
+    const teams = Array.isArray(data.teams) ? data.teams : [];
+    return teams
+      .filter(team => typeof team.org_id === 'string')
+      .map(team => ({
+        orgId: team.org_id as string,
+        teamId: team.team_id,
+        label: team.label ?? team.name ?? team.team_id ?? 'Team',
+      }));
+  } catch (error) {
+    console.error('[SSR] Error fetching user teams:', error);
+    return [];
+  }
+}
+
 // Response format matching ah-rest-api-contract SessionListResponse
 export interface SessionsResponse {
   items: Session[];
@@ -114,6 +175,7 @@ export async function getSessions(params?: {
   status?: string;
   projectId?: string;
   tenantId?: string;
+  activeTeam?: string;
   page?: number;
   perPage?: number;
 }): Promise<SessionsResponse> {
@@ -132,9 +194,10 @@ export async function getSessions(params?: {
     logger.log(`[SSR] Fetching sessions from: ${url}`);
 
     const response = await fetch(url, {
-      headers: {
-        Accept: 'application/json',
-      },
+      // Org-Team OT4: carry the active team on the SSR fetch so the dashboard is
+      // scoped to the currently-selected team. `X-AH-Team` mirrors the REST
+      // client header; the server re-verifies it against live membership.
+      headers: teamAwareHeaders(params?.activeTeam),
     });
 
     if (!response.ok) {
@@ -166,6 +229,7 @@ export async function getTasks(params?: {
   status?: string;
   loopType?: string;
   workspacePath?: string;
+  activeTeam?: string;
   limit?: number;
   offset?: number;
 }): Promise<TasksResponse> {
@@ -184,9 +248,8 @@ export async function getTasks(params?: {
     logger.log(`[SSR] Fetching tasks from: ${url}`);
 
     const response = await fetch(url, {
-      headers: {
-        Accept: 'application/json',
-      },
+      // Org-Team OT4: scope the task list to the active team (see getSessions).
+      headers: teamAwareHeaders(params?.activeTeam),
     });
 
     if (!response.ok) {

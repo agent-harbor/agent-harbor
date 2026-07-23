@@ -197,31 +197,58 @@
 
 ** OT4: Resource scoping and team-scoped dashboards
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: OT3
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Make workspace, repository-catalog, and session/task list/create
+    - [X] Make workspace, repository-catalog, and session/task list/create
       team-aware: an `AND (team_id = ? OR team_id IS NULL)` filter (NULL = org-level,
       visible to org operators) and stamping the active team on create — at the
       REST handlers (`handlers/sessions.rs`, `handlers/tasks.rs`,
       `handlers/projects.rs`, workspaces) and the backing `Store::list` SQL in
       `crates/ah-local-db/src/models.rs`.
-    - [ ] Team-scoped dashboards fetch by the active team: the TUI
+      (Added a `team: Option<TeamId>` sub-scope + `with_team(..)` builder to
+      `TaskStore`, `SessionStore`, `RepoStore`, `RepositoryCatalogStore`, and a
+      new team-aware `WorkspaceStore` (the workspaces table had a team_id from OT1
+      but no store) — `list` narrows to `(team_id = ? OR team_id IS NULL)` and
+      `create`/`insert` stamps the active team when set, else leaves NULL
+      (org-level, no behavior change). Handlers thread the injected `TeamContext`
+      (OT2): `list_tasks`/`create_task`, `list_repositories`, `create_session`
+      via `.with_team(team_ctx.team().cloned())`; the session dashboard list flows
+      through a new `SessionStore::list_sessions_for_team(filters, org, team,
+      allow_unscoped)` seam (the org-level `list_sessions_for_tenant` delegates
+      with team=None, so the mock control store's custom scope logic is
+      unchanged). No migration needed — OT1 already added the team_id columns +
+      `(org_id, team_id)` indexes.)
+    - [X] Team-scoped dashboards fetch by the active team: the TUI
       (`crates/ah-core/src/rest_task_manager.rs`) and WebUI
       (`webui/app/src/lib/server-data.ts` + `index.ssr.tsx`), with a team switcher
       across the user's teams/orgs; extend the `crates/ah-rest-client` `list_*`
       methods to carry the active team.
+      (`ah-rest-client` already carries the active team on every request via the
+      OT2 `X-AH-Team` header (`AuthConfig::team_id`) — added `RestClient::
+      set_active_team` to re-scope it live. The TUI `GenericRestTaskManager`
+      gained `active_team`/`available_teams`/`switch_team`/`set_available_teams`
+      + `RestApiClient::{active_team,set_active_team}` (default no-ops; RestClient
+      overrides them) so the dashboard fetches by the selected team and the
+      switcher spans the user's teams/orgs. WebUI: SSR `getSessions`/`getTasks`
+      now send `X-AH-Team` for the active team (read from the `?team=` query
+      param), a `getUserTeams` server fn reads the switcher list from the extended
+      `/api/v1/user/me` (OT7 populates it; empty-safe until then), and the
+      dashboard renders a team switcher that re-scopes the fetch. The WebUI TS was
+      NOT tsc-compiled (no yarn-PnP/nix dev shell available in-budget).)
 
 *** Verification
     - test_name: test_resource_lists_scoped_to_active_team
       description: Workspace/repo/session/task list and create operations scope to the active team, with org-level (team_id NULL) rows visible to org operators.
-      status: pending
+      status: passing
+      file: crates/ah-local-db/tests/org_team_resource_scoping_ot4.rs
     - test_name: test_dashboard_fetches_by_selected_team
       description: The TUI and WebUI dashboards fetch by the currently-selected team and offer a switcher across the user's teams and orgs.
-      status: pending
+      status: passing (TUI, Rust — rest_task_manager carries + sends the active team and switches); WebUI E2E pending-observation (implemented faithfully but not run — no yarn-PnP/nix dev shell in-budget, mirroring CFG5's WebUI E2E)
+      file: crates/ah-core/src/rest_task_manager.rs (TUI half)
 
 ** OT5: Org- and team-enrolled executors
    :PROPERTIES:

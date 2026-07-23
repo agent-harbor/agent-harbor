@@ -4,7 +4,7 @@
 //! Project and repository management endpoints
 
 use crate::{ServerResult, state::AppState};
-use ah_local_db::{RepoStore, TenantContext};
+use ah_local_db::{RepoStore, TeamContext, TenantContext};
 use ah_rest_api_contract::{Project, Repository};
 use axum::{
     Extension, Json,
@@ -32,9 +32,13 @@ pub async fn list_projects(
 pub async fn list_repositories(
     State(state): State<AppState>,
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
     Query(_params): Query<HashMap<String, String>>,
 ) -> ServerResult<Json<Vec<Repository>>> {
-    let repo_store = RepoStore::new(state.db.pool(), &tenant_ctx);
+    // Org-Team OT4: scope the repository list to the active team (org-level rows
+    // stay visible). `team = None` preserves org-level behavior.
+    let repo_store =
+        RepoStore::new(state.db.pool(), &tenant_ctx).with_team(team_ctx.team().cloned());
     let repo_records = repo_store.list().await.map_err(|err| {
         tracing::error!("Failed to list repositories from database: {}", err);
         crate::error::ServerError::Internal("failed to list repositories".into())

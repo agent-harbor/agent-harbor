@@ -152,6 +152,15 @@ impl RestClient {
         &self.auth
     }
 
+    /// Select the active team this client scopes subsequent requests to
+    /// (Org-Team OT4). This updates the `X-AH-Team` header emitted on every
+    /// request (`AuthConfig::team_id`); `None` returns to the org-level view.
+    /// The server re-verifies the selected team against live membership, so an
+    /// invalid/stale value is fail-closed to org-level, never trusted raw.
+    pub fn set_active_team(&mut self, team: Option<String>) {
+        self.auth.team_id = team;
+    }
+
     /// POST an authenticated JSON body to a REST endpoint and deserialize
     /// the JSON response.
     ///

@@ -148,6 +148,11 @@ pub struct TaskFilter {
 pub struct TaskStore<'a> {
     pool: &'a AnyPool,
     tenant: &'a crate::tenant::TenantContext,
+    /// Active team sub-scope (Org-Team OT4). `None` ⇒ org-level: `list` returns
+    /// every row in the org (today's behavior) and `create` leaves `team_id`
+    /// NULL. `Some(team)` ⇒ `list` narrows to `team_id = team OR team_id IS NULL`
+    /// (the team's rows plus org-level rows) and `create` stamps the team.
+    team: Option<crate::tenant::TeamId>,
 }
 
 impl<'a> TaskStore<'a> {
@@ -155,7 +160,20 @@ impl<'a> TaskStore<'a> {
     ///
     /// All operations will be automatically scoped to the tenant in the context.
     pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+        Self {
+            pool,
+            tenant,
+            team: None,
+        }
+    }
+
+    /// Refine this store to an active team sub-scope (Org-Team OT4).
+    ///
+    /// The org isolation (`TenantContext`) is unchanged; the team is a nullable
+    /// intra-org refinement. `None` preserves org-level behavior.
+    pub fn with_team(mut self, team: Option<crate::tenant::TeamId>) -> Self {
+        self.team = team;
+        self
     }
 
     /// Mirror the authenticated platform organization into the product tenant
@@ -185,8 +203,8 @@ impl<'a> TaskStore<'a> {
         let tenant_id_expression = tenant_id_bind_expression(self.pool).await?;
         let template = format!(
             r#"
-            INSERT INTO tasks (id, org_id, prompt, workspace_path, status, created_at, updated_at, created_by_user_id)
-            VALUES (?, {tenant_id_expression}, ?, ?, 'pending', ?, ?, ?)
+            INSERT INTO tasks (id, org_id, team_id, prompt, workspace_path, status, created_at, updated_at, created_by_user_id)
+            VALUES (?, {tenant_id_expression}, ?, ?, ?, 'pending', ?, ?, ?)
             "#
         );
 
@@ -194,6 +212,7 @@ impl<'a> TaskStore<'a> {
         sqlx::query(&sql)
             .bind(&id.0)
             .bind(self.tenant.org_id().as_str())
+            .bind(self.team.as_ref().map(|t| t.as_str()))
             .bind(&params.prompt)
             .bind(&params.workspace_path)
             .bind(&now)
@@ -283,6 +302,12 @@ impl<'a> TaskStore<'a> {
              FROM tasks WHERE CAST(org_id AS TEXT) = ?",
         );
 
+        // Org-Team OT4 active-team sub-scope: when a team is active, narrow to the
+        // team's rows plus org-level (team_id IS NULL) rows visible to operators.
+        if self.team.is_some() {
+            sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
+        }
+
         if filter.status.is_some() {
             sql.push_str(" AND status = ?");
         }
@@ -314,6 +339,11 @@ impl<'a> TaskStore<'a> {
 
         // Bind org_id first (corresponds to WHERE org_id = ?)
         query = query.bind(self.tenant.org_id().as_str());
+
+        // Bind the active team (corresponds to the OT4 team sub-scope clause).
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str().to_string());
+        }
 
         if let Some(ref status) = filter.status {
             query = query.bind(status);
@@ -578,6 +608,8 @@ pub struct DraftRecord {
 pub struct RepoStore<'a> {
     pool: &'a AnyPool,
     tenant: &'a crate::tenant::TenantContext,
+    /// Active team sub-scope (Org-Team OT4). See [`TaskStore::with_team`].
+    team: Option<crate::tenant::TeamId>,
 }
 
 impl<'a> RepoStore<'a> {
@@ -585,7 +617,17 @@ impl<'a> RepoStore<'a> {
     ///
     /// All operations will be automatically scoped to the tenant in the context.
     pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+        Self {
+            pool,
+            tenant,
+            team: None,
+        }
+    }
+
+    /// Refine this store to an active team sub-scope (Org-Team OT4).
+    pub fn with_team(mut self, team: Option<crate::tenant::TeamId>) -> Self {
+        self.team = team;
+        self
     }
 
     /// Insert a new repository record.
@@ -594,11 +636,12 @@ impl<'a> RepoStore<'a> {
     pub async fn insert(&self, record: &RepoRecord) -> crate::Result<i64> {
         let row = sqlx::query(
             r#"
-            INSERT INTO repos (org_id, vcs, root_path, remote_url, default_branch, created_at)
-            VALUES (?, ?, ?, ?, ?, ?) RETURNING id
+            INSERT INTO repos (org_id, team_id, vcs, root_path, remote_url, default_branch, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
             "#,
         )
         .bind(self.tenant.org_id().as_str())
+        .bind(self.team.as_ref().map(|t| t.as_str()))
         .bind(&record.vcs)
         .bind(&record.root_path)
         .bind(&record.remote_url)
@@ -639,16 +682,24 @@ impl<'a> RepoStore<'a> {
     }
 
     /// List all repositories for the current tenant.
+    ///
+    /// When an active team is set (Org-Team OT4), this narrows to the team's
+    /// rows plus org-level (`team_id IS NULL`) rows.
     pub async fn list(&self) -> crate::Result<Vec<RepoRecord>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, vcs, root_path, remote_url, default_branch, created_at
-            FROM repos WHERE org_id = ? ORDER BY created_at DESC
-            "#,
-        )
-        .bind(self.tenant.org_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+        let mut sql = String::from(
+            "SELECT id, vcs, root_path, remote_url, default_branch, created_at \
+             FROM repos WHERE org_id = ?",
+        );
+        if self.team.is_some() {
+            sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
+        }
+        sql.push_str(" ORDER BY created_at DESC");
+        let sql = portable(self.pool, &sql).await?;
+        let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str().to_string());
+        }
+        let rows = query.fetch_all(self.pool).await?;
 
         let mut repos = Vec::new();
         for row in rows {
@@ -690,6 +741,98 @@ impl<'a> RepoStore<'a> {
             })),
             None => Ok(None),
         }
+    }
+}
+
+/// Parameters for creating a workspace row.
+#[derive(Debug, Clone, Default)]
+pub struct CreateWorkspaceParams {
+    /// Human-readable workspace name (unique within an org).
+    pub name: String,
+    /// Optional external identifier.
+    pub external_id: Option<String>,
+}
+
+/// Database operations for workspaces (named logical groupings).
+///
+/// Workspaces are org-scoped (`org_id`) and, since Org-Team OT1, carry a
+/// nullable `team_id` sub-scope. This store threads the OT4 active-team filter
+/// onto list + stamps the active team on create, mirroring [`RepoStore`].
+pub struct WorkspaceStore<'a> {
+    pool: &'a AnyPool,
+    tenant: &'a crate::tenant::TenantContext,
+    /// Active team sub-scope (Org-Team OT4). See [`TaskStore::with_team`].
+    team: Option<crate::tenant::TeamId>,
+}
+
+impl<'a> WorkspaceStore<'a> {
+    /// Create a new WorkspaceStore with the given pool and tenant context.
+    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
+        Self {
+            pool,
+            tenant,
+            team: None,
+        }
+    }
+
+    /// Refine this store to an active team sub-scope (Org-Team OT4).
+    pub fn with_team(mut self, team: Option<crate::tenant::TeamId>) -> Self {
+        self.team = team;
+        self
+    }
+
+    /// Insert a new workspace, stamping the active team (OT4) when one is set.
+    pub async fn insert(&self, params: &CreateWorkspaceParams) -> crate::Result<i64> {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let sql = portable(
+            self.pool,
+            r#"
+            INSERT INTO workspaces (org_id, team_id, name, external_id, created_at)
+            VALUES (?, ?, ?, ?, ?) RETURNING id
+            "#,
+        )
+        .await?;
+        let row = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(self.team.as_ref().map(|t| t.as_str()))
+            .bind(&params.name)
+            .bind(&params.external_id)
+            .bind(&now)
+            .fetch_one(self.pool)
+            .await?;
+        let id: i64 = row.try_get(0)?;
+        Ok(id)
+    }
+
+    /// List workspaces for the current tenant.
+    ///
+    /// When an active team is set (Org-Team OT4), this narrows to the team's
+    /// rows plus org-level (`team_id IS NULL`) rows.
+    pub async fn list(&self) -> crate::Result<Vec<WorkspaceRecord>> {
+        let mut sql = String::from(
+            "SELECT id, name, external_id, created_at \
+             FROM workspaces WHERE CAST(org_id AS TEXT) = ?",
+        );
+        if self.team.is_some() {
+            sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
+        }
+        sql.push_str(" ORDER BY created_at DESC");
+        let sql = portable(self.pool, &sql).await?;
+        let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str().to_string());
+        }
+        let rows = query.fetch_all(self.pool).await?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(WorkspaceRecord {
+                id: row.try_get(0)?,
+                name: row.try_get(1)?,
+                external_id: row.try_get(2)?,
+                created_at: row.try_get(3)?,
+            });
+        }
+        Ok(result)
     }
 }
 
@@ -832,6 +975,8 @@ impl<'a> RuntimeStore<'a> {
 pub struct SessionStore {
     pool: AnyPool,
     tenant: crate::tenant::TenantContext,
+    /// Active team sub-scope (Org-Team OT4). See [`TaskStore::with_team`].
+    team: Option<crate::tenant::TeamId>,
 }
 
 impl SessionStore {
@@ -842,7 +987,14 @@ impl SessionStore {
         Self {
             pool: pool.clone(),
             tenant: tenant.clone(),
+            team: None,
         }
+    }
+
+    /// Refine this store to an active team sub-scope (Org-Team OT4).
+    pub fn with_team(mut self, team: Option<crate::tenant::TeamId>) -> Self {
+        self.team = team;
+        self
     }
 
     /// Look up the tenant that owns a session ID without returning session data.
@@ -907,7 +1059,7 @@ impl SessionStore {
         let template = format!(
             r#"
             INSERT INTO sessions (
-                id, org_id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+                id, org_id, team_id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                 mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                 log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
                 parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
@@ -915,9 +1067,10 @@ impl SessionStore {
                 starting_point_selection_kind, starting_point_artifact_identity,
                 starting_point_fallback_reason
             )
-            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 org_id = excluded.org_id,
+                team_id = excluded.team_id,
                 task_id = excluded.task_id,
                 role = excluded.role,
                 project_id = excluded.project_id,
@@ -956,6 +1109,7 @@ impl SessionStore {
         let result = sqlx::query(&sql)
             .bind(&record.id)
             .bind(self.tenant.org_id().as_str())
+            .bind(self.team.as_ref().map(|t| t.as_str()))
             .bind(&record.task_id)
             .bind(&record.role)
             .bind(&record.project_id)
@@ -1258,9 +1412,17 @@ impl SessionStore {
     ///
     /// Only returns sessions that belong to the current tenant.
     pub async fn list(&self) -> crate::Result<Vec<SessionRecord>> {
+        // Org-Team OT4 active-team sub-scope: when a team is active, narrow to the
+        // team's rows plus org-level (team_id IS NULL) rows.
+        let team_clause = if self.team.is_some() {
+            " AND (team_id = ? OR team_id IS NULL)"
+        } else {
+            ""
+        };
         let sql = portable(
             &self.pool,
-            r#"
+            &format!(
+                r#"
             SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
@@ -1269,15 +1431,17 @@ impl SessionStore {
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions
-            WHERE CAST(org_id AS TEXT) = ?
+            WHERE CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at DESC
-            "#,
+            "#
+            ),
         )
         .await?;
-        let rows = sqlx::query(&sql)
-            .bind(self.tenant.org_id().as_str())
-            .fetch_all(&self.pool)
-            .await?;
+        let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str().to_string());
+        }
+        let rows = query.fetch_all(&self.pool).await?;
 
         let mut result = Vec::new();
         for row in rows {
@@ -1292,9 +1456,16 @@ impl SessionStore {
     /// `sessions(org_id, status)` index and is intended for dashboard and
     /// monitoring paths that commonly ask for only active sessions.
     pub async fn list_by_status(&self, status: &str) -> crate::Result<Vec<SessionRecord>> {
+        // Org-Team OT4 active-team sub-scope (team rows plus org-level rows).
+        let team_clause = if self.team.is_some() {
+            " AND (team_id = ? OR team_id IS NULL)"
+        } else {
+            ""
+        };
         let sql = portable(
             &self.pool,
-            r#"
+            &format!(
+                r#"
             SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
@@ -1303,16 +1474,17 @@ impl SessionStore {
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
             FROM sessions
-            WHERE CAST(org_id AS TEXT) = ? AND status = ?
+            WHERE CAST(org_id AS TEXT) = ?{team_clause} AND status = ?
             ORDER BY started_at DESC
-            "#,
+            "#
+            ),
         )
         .await?;
-        let rows = sqlx::query(&sql)
-            .bind(self.tenant.org_id().as_str())
-            .bind(status)
-            .fetch_all(&self.pool)
-            .await?;
+        let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str().to_string());
+        }
+        let rows = query.bind(status).fetch_all(&self.pool).await?;
 
         let mut result = Vec::new();
         for row in rows {
@@ -5725,12 +5897,24 @@ pub struct RepositoryMetadataRecord {
 pub struct RepositoryCatalogStore<'a> {
     pool: &'a AnyPool,
     tenant: &'a crate::tenant::TenantContext,
+    /// Active team sub-scope (Org-Team OT4). See [`TaskStore::with_team`].
+    team: Option<crate::tenant::TeamId>,
 }
 
 impl<'a> RepositoryCatalogStore<'a> {
     /// Create a new RepositoryCatalogStore with the given pool and tenant context.
     pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+        Self {
+            pool,
+            tenant,
+            team: None,
+        }
+    }
+
+    /// Refine this store to an active team sub-scope (Org-Team OT4).
+    pub fn with_team(mut self, team: Option<crate::tenant::TeamId>) -> Self {
+        self.team = team;
+        self
     }
 
     /// Helper to map a row to RepositoryCatalogRecord
@@ -5754,13 +5938,14 @@ impl<'a> RepositoryCatalogStore<'a> {
         sqlx::query(
             r#"
             INSERT INTO repository_catalog (
-                id, org_id, name, path, remote_url, current_branch, vcs_type,
+                id, org_id, team_id, name, path, remote_url, current_branch, vcs_type,
                 last_accessed, state, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&record.id)
         .bind(self.tenant.org_id().as_str())
+        .bind(self.team.as_ref().map(|t| t.as_str()))
         .bind(&record.name)
         .bind(&record.path)
         .bind(&record.remote_url)
@@ -5867,19 +6052,25 @@ impl<'a> RepositoryCatalogStore<'a> {
     }
 
     /// List all repositories in the catalog for the current tenant.
+    ///
+    /// When an active team is set (Org-Team OT4), this narrows to the team's
+    /// rows plus org-level (`team_id IS NULL`) rows.
     pub async fn list(&self) -> crate::Result<Vec<RepositoryCatalogRecord>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, name, path, remote_url, current_branch, vcs_type,
-                   last_accessed, state, created_at, updated_at
-            FROM repository_catalog
-            WHERE org_id = ?
-            ORDER BY last_accessed DESC
-            "#,
-        )
-        .bind(self.tenant.org_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+        let mut sql = String::from(
+            "SELECT id, name, path, remote_url, current_branch, vcs_type, \
+                    last_accessed, state, created_at, updated_at \
+             FROM repository_catalog WHERE org_id = ?",
+        );
+        if self.team.is_some() {
+            sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
+        }
+        sql.push_str(" ORDER BY last_accessed DESC");
+        let sql = portable(self.pool, &sql).await?;
+        let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str().to_string());
+        }
+        let rows = query.fetch_all(self.pool).await?;
 
         rows.iter().map(Self::map_row).collect()
     }

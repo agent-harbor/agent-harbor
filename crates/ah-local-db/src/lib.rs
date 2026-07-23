@@ -377,6 +377,8 @@ pub use models::{
     CreateStartingPointParams,
     // Task types (first-class user entity)
     CreateTaskParams,
+    // Workspace types (team-aware store, Org-Team OT4)
+    CreateWorkspaceParams,
     // Draft types
     DraftRecord,
     DraftStore,
@@ -423,6 +425,8 @@ pub use models::{
     TaskStore,
     UpdateFeedbackRequestParams,
     UpdateTaskParams,
+    WorkspaceRecord,
+    WorkspaceStore,
     test_insert_minimal_session_row,
 };
 
