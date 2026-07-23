@@ -548,12 +548,33 @@ impl Agent for ScenarioAgent {
 
         if !cancelled {
             if let Some(transcript) = self.get_transcript(Some(&session_id)).await {
+                // Publish every real terminal declaration before asking the
+                // client to create those terminals. Otherwise the request can
+                // synchronously produce follower output and a ToolCallUpdate
+                // for an execution ID that downstream consumers have not yet
+                // seen in a ToolCall.
+                let declaration_prefix_len =
+                    terminal_declaration_prefix_len(&transcript.live, &transcript.tool_runs);
+                let (before_terminal_requests, after_terminal_requests) =
+                    transcript.live.split_at(declaration_prefix_len);
+                cancelled =
+                    self.stream_notifications(before_terminal_requests.to_vec(), &session_id).await;
+
                 // Execute side effects including terminal commands.
                 // This returns JoinHandles for any pending terminal streaming tasks.
-                let pending_terminals = self.replay_side_effects_for_session(&session_id).await;
+                let pending_terminals = if cancelled {
+                    Vec::new()
+                } else {
+                    self.replay_side_effects_for_session(&session_id).await
+                };
 
-                // Stream notifications and check if cancellation occurred mid-flight
-                cancelled = self.stream_notifications(transcript.live.clone(), &session_id).await;
+                // Stream the remainder after terminal creation has started so
+                // later assistant output retains its scenario order.
+                if !cancelled {
+                    cancelled = self
+                        .stream_notifications(after_terminal_requests.to_vec(), &session_id)
+                        .await;
+                }
 
                 // CRITICAL: Yield to allow the SDK's IO loop to write queued notifications
                 // The notify() calls queue data but don't write immediately - the IO loop
@@ -2909,6 +2930,27 @@ fn classify_session_update(update: &SessionUpdate) -> (&'static str, Option<Stri
     }
 }
 
+/// Return the live-notification prefix that must be published before real
+/// terminal requests may run.
+///
+/// A scenario can declare multiple `runCmd` tools before executing their real
+/// side effects. Keeping the prefix through the last matching `ToolCall`
+/// preserves all preceding scenario notifications while guaranteeing that no
+/// follower `ToolCallUpdate` can overtake its declaration.
+fn terminal_declaration_prefix_len(
+    live: &[SessionNotification],
+    tool_runs: &[ToolReplay],
+) -> usize {
+    live.iter()
+        .rposition(|notification| match &notification.update {
+            SessionUpdate::ToolCall(call) => {
+                tool_runs.iter().any(|run| run.id == call.id.0.as_ref())
+            }
+            _ => false,
+        })
+        .map_or(0, |index| index + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2962,6 +3004,76 @@ mod tests {
             rolled.as_deref(),
             Some("buffer rolled\n"),
             "a rolled-over accumulator must remain observable; log={hint}"
+        );
+    }
+
+    #[test]
+    fn terminal_declarations_precede_real_side_effects() {
+        let log_path = unique_test_log("terminal-declaration-order");
+        let session_id = SessionId(Arc::from("order-test"));
+        let tool_id = agent_client_protocol_schema::ToolCallId(Arc::from("terminal-1"));
+        let tool_call = SessionNotification {
+            session_id: session_id.clone(),
+            update: SessionUpdate::ToolCall(ToolCall {
+                id: tool_id,
+                title: "runCmd".to_string(),
+                kind: ToolKind::Execute,
+                status: ToolCallStatus::InProgress,
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: Some(serde_json::json!({ "command": "ls" })),
+                raw_output: None,
+                meta: None,
+            }),
+            meta: None,
+        };
+        let assistant = SessionNotification {
+            session_id,
+            update: SessionUpdate::AgentMessageChunk {
+                content: ContentBlock::Text(TextContent {
+                    annotations: None,
+                    text: "done".to_string(),
+                    meta: None,
+                }),
+            },
+            meta: None,
+        };
+        let tool_runs = vec![ToolReplay {
+            id: "terminal-1".to_string(),
+            tool: ToolUseData {
+                tool_name: "runCmd".to_string(),
+                args: serde_yaml::from_str("command: ls").expect("parse tool args"),
+                tool_call_id: Some("terminal-1".to_string()),
+                progress: None,
+                result: None,
+                status: None,
+                tool_execution: None,
+                meta: None,
+            },
+        }];
+        let live = vec![tool_call, assistant];
+
+        let prefix_len = terminal_declaration_prefix_len(&live, &tool_runs);
+        std::fs::write(
+            &log_path,
+            format!("prefix_len={prefix_len}\nnotifications={}\n", live.len()),
+        )
+        .unwrap_or_else(|error| panic!("write test log {}: {error}", log_path.display()));
+        let log_size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+
+        assert_eq!(
+            prefix_len,
+            1,
+            "only the ToolCall declaration belongs before terminal execution; log={} ({log_size} bytes)",
+            log_path.display()
+        );
+        assert!(
+            matches!(
+                live[prefix_len].update,
+                SessionUpdate::AgentMessageChunk { .. }
+            ),
+            "assistant output must remain after terminal execution; log={} ({log_size} bytes)",
+            log_path.display()
         );
     }
 }
