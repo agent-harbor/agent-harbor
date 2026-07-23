@@ -190,7 +190,12 @@ pub struct IntendParams {
     /// ULID/UUID; also the `lease_id` tag stamped into the substrate (I2).
     pub lease_id: String,
     pub org_id: String,
-    pub team_id: String,
+    /// The active team the lease is scoped to (OT5). `None` ⇒ org-level: the
+    /// lease is not attributed to any team. This is a NULLABLE app-layer
+    /// sub-scope — write the REAL active team (from the request's OT2
+    /// `TeamContext`) when present, `None` for an org-level handoff. It is never
+    /// the org id (`org_id` is the isolation key); do NOT overload it.
+    pub team_id: Option<String>,
     pub orchestrator: String,
     pub lease_kind: LeaseKind,
     pub session_id: Option<String>,
@@ -216,7 +221,9 @@ pub struct InstanceLease {
     pub vm_id: Option<String>,
     pub executor_id: Option<String>,
     pub region: Option<String>,
-    pub team_id: String,
+    /// The active team the lease is scoped to (OT5). `None` ⇒ org-level /
+    /// unattributed (a NULL `team_id` column). Never the org id.
+    pub team_id: Option<String>,
     pub shard_id: Option<String>,
     pub last_seen_at: Option<String>,
     pub attributes: Option<String>,
@@ -800,7 +807,9 @@ mod tests {
         IntendParams {
             lease_id: lease_id.to_string(),
             org_id: "tenant-1".to_string(),
-            team_id: "org-1".to_string(),
+            // Org-level lease by default (NULL team_id). Team-carrying behavior
+            // is covered by `intend_records_team_or_null`.
+            team_id: None,
             orchestrator: "aws-ec2".to_string(),
             lease_kind: kind,
             session_id: Some("sess-1".to_string()),

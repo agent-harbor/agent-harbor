@@ -659,7 +659,10 @@ impl CloudVmSessionLauncher {
             .intend(&IntendParams {
                 lease_id: lease_id.clone(),
                 org_id: self.identity.org_id.clone(),
-                team_id: self.identity.team_id.clone(),
+                // Org-level lease (NULL team_id): the launcher's `identity.team_id`
+                // is the shard/org scoping key, not an acting team. NULL ⇒
+                // org-level; we no longer overload team_id with it (OT5 follow-up).
+                team_id: None,
                 orchestrator: self.cloud_id().to_string(),
                 lease_kind: LeaseKind::SessionInstance,
                 session_id: Some(spec.vm_name.clone()),
@@ -787,7 +790,9 @@ impl CloudVmSessionLauncher {
         let params = IntendParams {
             lease_id: lease_id.clone(),
             org_id: self.identity.org_id.clone(),
-            team_id: self.identity.team_id.clone(),
+            // Org-level lease (NULL team_id): see the sibling intend above — the
+            // launcher has no acting team (OT5 follow-up).
+            team_id: None,
             orchestrator: self.cloud_id().to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some(spec.vm_name.clone()),

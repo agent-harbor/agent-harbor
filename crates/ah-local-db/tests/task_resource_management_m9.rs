@@ -204,7 +204,7 @@ async fn test_inflight_creating_op_resolved_via_uncertain_path() {
     let params = ah_local_db::IntendParams {
         lease_id: lease_id.to_string(),
         org_id: "tenant-1".to_string(),
-        team_id: "org-Y".to_string(),
+        team_id: None,
         orchestrator: "aws-ec2".to_string(),
         lease_kind: ah_local_db::LeaseKind::SessionInstance,
         session_id: Some("sess-Y".to_string()),

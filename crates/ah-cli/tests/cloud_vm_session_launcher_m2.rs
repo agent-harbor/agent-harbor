@@ -664,7 +664,7 @@ async fn teardown_with_no_vm_id_flips_desired_terminated() {
         .intend(&IntendParams {
             lease_id: lease_id.clone(),
             org_id: id.org_id.clone(),
-            team_id: id.team_id.clone(),
+            team_id: None,
             orchestrator: "aws-ec2".to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some("no-vmid-session".to_string()),

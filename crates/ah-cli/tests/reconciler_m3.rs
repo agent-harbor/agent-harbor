@@ -392,7 +392,7 @@ async fn intend_lease(store: &LeaseStore<'_>, lease_id: &str, kind: LeaseKind, o
         .intend(&IntendParams {
             lease_id: lease_id.to_string(),
             org_id: "tenant-1".to_string(),
-            team_id: "org-1".to_string(),
+            team_id: None,
             orchestrator: orchestrator.to_string(),
             lease_kind: kind,
             session_id: Some(format!("sess-{lease_id}")),

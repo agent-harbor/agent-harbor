@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use ah_domain_types::OperatingSystem;
 use ah_local_db::{
-    Database, DesiredState, IntendParams, LeaseKind, LeaseState, LeaseStore, PoolConfig,
+    Database, DesiredState, IntendParams, LeaseKind, LeaseState, LeaseStore, PoolConfig, TeamId,
     TenantContext,
 };
 use ah_rest_api_contract::{
@@ -248,7 +248,8 @@ async fn seed_source_lease(db: &Database, session_id: &str, source_executor: &st
         .intend(&IntendParams {
             lease_id: lease_id.clone(),
             org_id: TenantContext::default().org_id().as_str().to_string(),
-            team_id: TenantContext::default().org_id().as_str().to_string(),
+            // Org-level source lease (NULL team_id): OT5 follow-up.
+            team_id: None,
             orchestrator: SOURCE_ORCHESTRATOR.to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some(session_id.to_string()),
@@ -578,6 +579,113 @@ async fn test_leadership_migration_event_emitted() {
     assert_eq!(
         String::from_utf8_lossy(&migrated.target_executor),
         outcome.target_executor
+    );
+}
+
+/// Org-Team **OT5** follow-up: the target session-instance lease minted by the
+/// handoff records the REAL active team (from the orchestrator's `with_team`,
+/// sourced at a live route from the request's OT2 `TeamContext`), and an
+/// org-level handoff records a NULL `team_id` — NOT the org id. The column is
+/// fully nullable (NULL ⇒ org-level), so we no longer overload it with the org.
+#[tokio::test]
+async fn verify_instance_lease_carries_active_team_else_null() {
+    // --- (a) An active team is recorded on the minted lease. ---
+    let (_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+
+    // Prove the schema made the column NULLABLE per backend (SQLite here): the
+    // whole change hinges on `instance_leases.team_id` being nullable.
+    let notnull: i64 = {
+        let rows = sqlx::query("PRAGMA table_info(instance_leases)")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        rows.iter()
+            .find(|r| sqlx::Row::get::<String, _>(*r, "name") == "team_id")
+            .map(|r| {
+                sqlx::Row::try_get::<i64, _>(r, "notnull")
+                    .or_else(|_| sqlx::Row::try_get::<i32, _>(r, "notnull").map(|v| v as i64))
+                    .unwrap_or(1)
+            })
+            .expect("instance_leases has a team_id column")
+    };
+    assert_eq!(
+        notnull, 0,
+        "instance_leases.team_id must be NULLABLE (NULL ⇒ org-level)"
+    );
+
+    let session_id = seed_live_session(&store).await;
+    seed_flushed_history(&store, &session_id, 4).await;
+    let source_executor = "linux-team-exec-1";
+    seed_source_lease(&db, &session_id, source_executor).await;
+
+    let team = TeamId::new("11111111-1111-1111-1111-111111111111").unwrap();
+    let provisioner = RecordingProvisioner::pinned("win-team-target-1", true);
+    let orch = orchestrator(&db, &store, Arc::new(AllowAllSwitchOsPolicy), provisioner)
+        .with_team(Some(team.clone()));
+
+    let outcome = orch
+        .handle_switch_os(SwitchOsRequest {
+            session_id: session_id.clone(),
+            source_executor: Some(source_executor.to_string()),
+            target_os: OperatingSystem::Windows,
+            pinned_executor: Some("win-team-target-1".to_string()),
+            flushed_seq: 4,
+            fenced_snapshot_id: None,
+        })
+        .await
+        .expect("handoff under an active team succeeds");
+
+    let lease_store = LeaseStore::new(db.pool());
+    let lease = lease_store.get(&outcome.target_lease_id).await.unwrap().unwrap();
+    assert_eq!(
+        lease.team_id.as_deref(),
+        Some("11111111-1111-1111-1111-111111111111"),
+        "the lease records the REAL active team"
+    );
+    // The org id must NOT have leaked into team_id (no overload).
+    assert_ne!(
+        lease.team_id.as_deref(),
+        Some(TenantContext::default().org_id().as_str()),
+        "team_id must not be overloaded with the org id"
+    );
+
+    // --- (b) An org-level handoff records a NULL team_id (not the org id). ---
+    let (_dir2, db2) = open_db().await;
+    let store2 = Arc::new(DatabaseSessionStore::new(Arc::clone(&db2)));
+    let session2 = seed_live_session(&store2).await;
+    seed_flushed_history(&store2, &session2, 2).await;
+    let source2 = "linux-orglevel-exec-1";
+    seed_source_lease(&db2, &session2, source2).await;
+
+    // Default orchestrator: no `with_team` ⇒ org-level.
+    let provisioner2 = RecordingProvisioner::pinned("win-orglevel-target-1", true);
+    let orch2 = orchestrator(
+        &db2,
+        &store2,
+        Arc::new(AllowAllSwitchOsPolicy),
+        provisioner2,
+    );
+    let outcome2 = orch2
+        .handle_switch_os(SwitchOsRequest {
+            session_id: session2.clone(),
+            source_executor: Some(source2.to_string()),
+            target_os: OperatingSystem::Windows,
+            pinned_executor: Some("win-orglevel-target-1".to_string()),
+            flushed_seq: 2,
+            fenced_snapshot_id: None,
+        })
+        .await
+        .expect("org-level handoff succeeds");
+
+    let lease2 = LeaseStore::new(db2.pool())
+        .get(&outcome2.target_lease_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        lease2.team_id, None,
+        "an org-level handoff records a NULL team_id (not the org id)"
     );
 }
 

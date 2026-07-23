@@ -569,7 +569,10 @@ impl Reconciler {
             .get("ah-tenant")
             .cloned()
             .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        let team = resource.tags.get("ah-team").cloned().unwrap_or_else(|| tenant.clone());
+        // The real team from the resource's `ah-team` tag, when present; NULL
+        // (org-level) otherwise. We no longer fall back to the org id — team_id is
+        // a nullable sub-scope, never an org placeholder (OT5 follow-up).
+        let team = resource.tags.get("ah-team").cloned();
         let params = ah_local_db::IntendParams {
             lease_id: lease_id.to_string(),
             org_id: tenant,

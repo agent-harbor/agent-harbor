@@ -662,14 +662,11 @@ impl SwitchOsOrchestrator {
             .intend(&IntendParams {
                 lease_id: lease_id.to_string(),
                 org_id: self.tenant.org_id().as_str().to_string(),
-                // OT5: the real active team (falling back to the org for an
-                // org-level handoff — instance_leases.team_id is NOT NULL). This
-                // stops overloading team_id with the org id when a team is active.
-                team_id: self
-                    .team
-                    .as_ref()
-                    .map(|t| t.as_str().to_string())
-                    .unwrap_or_else(|| self.tenant.org_id().as_str().to_string()),
+                // OT5: record the REAL active team on the lease, or NULL for an
+                // org-level handoff. `instance_leases.team_id` is now fully
+                // nullable (NULL ⇒ org-level), so we no longer overload it with
+                // the org id — the org is carried by `org_id` alone.
+                team_id: self.team.as_ref().map(|t| t.as_str().to_string()),
                 orchestrator: target.orchestrator.clone(),
                 lease_kind: LeaseKind::SessionInstance,
                 session_id: Some(request.session_id.clone()),

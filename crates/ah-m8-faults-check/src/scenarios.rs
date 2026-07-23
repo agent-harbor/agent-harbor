@@ -201,7 +201,7 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
         let params = IntendParams {
             lease_id: lease_id.clone(),
             org_id: org.clone(),
-            team_id: org.clone(),
+            team_id: None,
             orchestrator: "mock-cloud".to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some(format!("sess-before-{suffix}")),
@@ -279,7 +279,7 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
         let params = IntendParams {
             lease_id: lease_id.clone(),
             org_id: org.clone(),
-            team_id: org.clone(),
+            team_id: None,
             orchestrator: "mock-cloud".to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some(format!("sess-after-{suffix}")),
@@ -368,7 +368,7 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
         let params = IntendParams {
             lease_id: lease_id.clone(),
             org_id: org.clone(),
-            team_id: org.clone(),
+            team_id: None,
             orchestrator: "mock-cloud".to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some(format!("sess-orphan-{suffix}")),
@@ -633,7 +633,7 @@ pub async fn network_partition_split_owner(url: &str) -> anyhow::Result<()> {
     let params = IntendParams {
         lease_id: lease_id.clone(),
         org_id: org.clone(),
-        team_id: org.clone(),
+        team_id: None,
         orchestrator: "mock-cloud".to_string(),
         lease_kind: LeaseKind::SessionInstance,
         session_id: Some(format!("sess-part-{suffix}")),
@@ -752,7 +752,7 @@ pub async fn db_failover_midflight(url: &str) -> anyhow::Result<()> {
         let params = IntendParams {
             lease_id: lease_id.clone(),
             org_id: org.clone(),
-            team_id: org.clone(),
+            team_id: None,
             orchestrator: "mock-cloud".to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some(format!("sess-fo-{suffix}")),
@@ -1101,7 +1101,7 @@ pub async fn rolling_upgrade_mixed_schema_replicas(url: &str) -> anyhow::Result<
     let params = IntendParams {
         lease_id: lease_id.clone(),
         org_id: org.clone(),
-        team_id: org.clone(),
+        team_id: None,
         orchestrator: "mock-cloud".to_string(),
         lease_kind: LeaseKind::SessionInstance,
         session_id: Some(format!("sess-ru-{suffix}")),
@@ -1479,7 +1479,7 @@ pub async fn cross_tenant_attack_matrix(url: &str) -> anyhow::Result<()> {
         .intend(&IntendParams {
             lease_id: lease_a.clone(),
             org_id: tenant_a.clone(),
-            team_id: tenant_a.clone(),
+            team_id: None,
             orchestrator: "mock-cloud".to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some(format!("xt-sess-a-{suffix}")),
@@ -1491,8 +1491,8 @@ pub async fn cross_tenant_attack_matrix(url: &str) -> anyhow::Result<()> {
         .await?;
     let got = store.get(&lease_a).await?.expect("lease a");
     anyhow::ensure!(
-        got.org_id == tenant_a && got.team_id == tenant_a,
-        "the lease is scoped to tenant A (org_id={}, team_id={}); authz keys off these, so tenant B cannot claim it",
+        got.org_id == tenant_a && got.team_id.is_none(),
+        "the lease is scoped to tenant A (org_id={}, team_id={:?}); authz keys off org_id (the isolation key), so tenant B cannot claim it. team_id is org-level (NULL)",
         got.org_id,
         got.team_id
     );

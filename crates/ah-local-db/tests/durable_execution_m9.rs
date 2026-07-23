@@ -112,7 +112,7 @@ async fn populate_org_in_cell(
         .intend(&IntendParams {
             lease_id: lease_id.clone(),
             org_id: "tenant-m9".into(),
-            team_id: org.clone(),
+            team_id: None,
             orchestrator: "aws-ec2".into(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some(session.clone()),
@@ -353,7 +353,8 @@ async fn org_moves_between_cells_via_migration() {
         .unwrap()
         .expect("lease survives move");
     assert_eq!(lease.state, LeaseState::Running);
-    assert_eq!(lease.team_id, org);
+    // Org-level lease: team_id is NULL (org-level), not the org id (OT5 follow-up).
+    assert_eq!(lease.team_id, None);
     let tail = SessionEventStore::new(pool).read_after(&session, 0).await.unwrap();
     assert_eq!(tail.len(), 2, "session events intact after move");
     let rec_frames =

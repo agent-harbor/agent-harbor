@@ -299,7 +299,7 @@ async fn admission_control_sheds_before_db_exhaustion() {
         .intend(&IntendParams {
             lease_id: lease_id.to_string(),
             org_id: "tenant-1".to_string(),
-            team_id: "org-1".to_string(),
+            team_id: None,
             orchestrator: "aws-ec2".to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some("stop-vm".to_string()),

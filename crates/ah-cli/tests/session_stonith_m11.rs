@@ -285,7 +285,7 @@ async fn intend_creating_lease(
         .intend(&IntendParams {
             lease_id: lease_id.to_string(),
             org_id: "tenant-1".to_string(),
-            team_id: ORG.to_string(),
+            team_id: None,
             orchestrator: orchestrator.to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some(session.to_string()),

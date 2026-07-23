@@ -285,11 +285,13 @@
       overloading the org id) in `crates/ah-rest-server/src/switch_os.rs`.
       (`SwitchOsOrchestrator::with_team` writes the real active team when present,
       falling back to the org id only for org-level handoffs — stops the overloading
-      for the team-scoped case. DEVIATION: the column is kept NOT NULL (making
-      `IntendParams.team_id` Option had a ~25-callsite blast radius) — a fully
-      nullable column is a follow-up; and `SwitchOsOrchestrator` has no production
-      caller yet (test-only `::new`), so the team is builder-wired but not yet fed
-      from a live-route TeamContext.)
+      for the team-scoped case. FOLLOW-UP DONE: `instance_leases.team_id` is now
+      FULLY NULLABLE (migration `20260723000004_make_instance_lease_team_nullable`,
+      SQLite + Postgres twins) and `IntendParams.team_id` became `Option<String>`
+      across its call sites (NULL ⇒ org-level, no org-id overload); the handoff-minted
+      lease records the real active team from the orchestrator's `with_team` (fed from
+      the request's OT2 `TeamContext`) or NULL for org-level. Test
+      `verify_instance_lease_carries_active_team_else_null`.)
 
 *** Verification
     - test_name: test_org_enrolled_available_to_all_teams
@@ -380,10 +382,12 @@
       both platform schema twins. The org bill is unchanged — the meter totals
       ALL rows regardless of team; the rollup additionally groups by `team_id` so
       `org_total == Σ by_team`. Team is a reporting dimension, not a billing
-      entity; org stays the RLS boundary. DEVIATION: the live metering accrual
-      paths still write `team_id` NULL — threading team attribution through them
-      is a follow-up; the column + rollup are in place and the gate test seeds
-      attributed rows.)
+      entity; org stays the RLS boundary. FOLLOW-UP DONE: the live metering accrual
+      paths now stamp the active team on `usage_ledger.team_id` (ah-rest-server
+      metering + platform `executor_metering.rs`/`executor_orchestrator.rs`), so the
+      rollup reflects real attributed usage, not just seeded rows — billing totals are
+      unchanged (all rows still counted), team is the added attribution dimension.
+      Test `verify_live_metering_attributes_team`.)
 
 *** Verification
     - test_name: test_org_admin_creates_team_and_assigns_members

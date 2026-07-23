@@ -279,7 +279,7 @@ async fn intend_running_lease(
         .intend(&IntendParams {
             lease_id: lease_id.to_string(),
             org_id: "tenant-1".to_string(),
-            team_id: "org-1".to_string(),
+            team_id: None,
             orchestrator: orchestrator.to_string(),
             lease_kind: LeaseKind::SessionInstance,
             session_id: Some(format!("sess-{lease_id}")),

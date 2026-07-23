@@ -455,7 +455,7 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
         .intend(&IntendParams {
             lease_id: lease_id.clone(),
             org_id: "tenant-pg".into(),
-            team_id: org.clone(),
+            team_id: None,
             orchestrator: "aws-ec2".into(),
             lease_kind: ah_local_db::LeaseKind::SessionInstance,
             session_id: Some("sess-pg".into()),

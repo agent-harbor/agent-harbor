@@ -428,7 +428,7 @@ async fn shard_split_cutover_fences_old_epoch() {
         .intend(&ah_local_db::IntendParams {
             lease_id: lease_id.to_string(),
             org_id: "tenant-1".to_string(),
-            team_id: ORG.to_string(),
+            team_id: None,
             orchestrator: "aws-ec2".to_string(),
             lease_kind: ah_local_db::LeaseKind::SessionInstance,
             session_id: Some("split-vm".to_string()),
@@ -505,7 +505,7 @@ async fn stale_owner_create_is_provider_noop() {
         .intend(&ah_local_db::IntendParams {
             lease_id: lease_id.to_string(),
             org_id: "tenant-1".to_string(),
-            team_id: ORG.to_string(),
+            team_id: None,
             orchestrator: "aws-ec2".to_string(),
             lease_kind: ah_local_db::LeaseKind::SessionInstance,
             session_id: Some("stale-vm".to_string()),
@@ -611,7 +611,7 @@ async fn lost_provider_response_no_double_create() {
         .intend(&ah_local_db::IntendParams {
             lease_id: lease_id.to_string(),
             org_id: "tenant-1".to_string(),
-            team_id: ORG.to_string(),
+            team_id: None,
             orchestrator: "aws-ec2".to_string(),
             lease_kind: ah_local_db::LeaseKind::SessionInstance,
             session_id: Some("lost-vm".to_string()),
