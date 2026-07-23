@@ -217,6 +217,7 @@ async fn export_slim(base_url: &str, session_id: &str, out: PathBuf) -> anyhow::
                 remote_server: Some(base_url.to_string()),
                 api_key: None,
                 bearer_token: None,
+                team: None,
             },
         },
         &config,

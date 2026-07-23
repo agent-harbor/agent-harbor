@@ -1375,11 +1375,13 @@ pub(crate) fn rest_auth_from_env() -> AuthConfig {
         AuthConfig {
             method: AuthMethod::api_key(key),
             org_id: None,
+            team_id: None,
         }
     } else if let Some(token) = bearer {
         AuthConfig {
             method: AuthMethod::bearer(token),
             org_id: None,
+            team_id: None,
         }
     } else {
         AuthConfig::default()

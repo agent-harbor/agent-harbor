@@ -55,6 +55,11 @@ pub struct RestTargetArgs {
     /// Bearer token for `Authorization: Bearer ...`.
     #[arg(long = "bearer-token")]
     pub bearer_token: Option<String>,
+
+    /// Active team id for team-scoped requests (Org-Team OT2). Sent as the
+    /// `X-AH-Team` header. Falls back to the `AH_TEAM` environment variable.
+    #[arg(long = "team")]
+    pub team: Option<String>,
 }
 
 /// Resolved REST target with both the typed low-level client and raw helpers.
@@ -741,10 +746,11 @@ fn validate_auth_args(args: &RestTargetArgs) -> Result<()> {
 }
 
 fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
-    if let Some(key) = args.api_key.clone().or_else(|| env_nonempty("AH_API_KEY")) {
+    let cfg = if let Some(key) = args.api_key.clone().or_else(|| env_nonempty("AH_API_KEY")) {
         AuthConfig {
             method: AuthMethod::api_key(key),
             org_id: None,
+            team_id: None,
         }
     } else if let Some(token) = args
         .bearer_token
@@ -755,19 +761,28 @@ fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
         AuthConfig {
             method: AuthMethod::bearer(token),
             org_id: None,
+            team_id: None,
         }
     } else if let Some(key) = env_nonempty("AH_REST_TOKEN") {
         AuthConfig {
             method: AuthMethod::api_key(key),
             org_id: None,
+            team_id: None,
         }
     } else if let Some(token) = env_nonempty("AH_REST_BEARER") {
         AuthConfig {
             method: AuthMethod::bearer(token),
             org_id: None,
+            team_id: None,
         }
     } else {
         AuthConfig::default()
+    };
+    // Org-Team OT2: the active-team default — `--team` flag or `AH_TEAM` env.
+    // Sent as `X-AH-Team`; the server re-verifies it against live membership.
+    match args.team.clone().or_else(|| env_nonempty("AH_TEAM")) {
+        Some(team) => cfg.with_team_id(team),
+        None => cfg,
     }
 }
 

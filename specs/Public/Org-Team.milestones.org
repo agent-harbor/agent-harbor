@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Land OT1 — author the orgs/teams/team_members schema and the nullable team_id sub-scope (no data migration; schema written in target shape), on top of the completed tenants→orgs rename.
-  :last_updated: 2026-07-22
-  :current_milestone: OT1
+  :next_steps: OT2 landed — TeamContext wrapper + active-team resolution/re-verification, active_team_id claims (JWT + SDK), acting_team_id + user_team_memberships platform twins, X-AH-Team client selection. Next: OT3 — team membership store, roles, and the resource-access AND-gate.
+  :last_updated: 2026-07-23
+  :current_milestone: OT2
   :executive_summary: Make teams a first-class intra-org owner of workspaces/dashboards/sessions via a nullable team_id sub-scope (org stays the RLS boundary); TeamContext plumbing, active-team dashboards, org/team executors, team membership+roles, config org/team tier split, and commercial team-management WebUI. No data migration.
   :END:
 
@@ -92,36 +92,51 @@
 
 ** OT2: TeamContext plumbing + active-team resolution
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: OT1
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Add `TeamId` and `TeamContext { tenant: TenantContext, team: Option<TeamId> }`
+    - [X] Add `TeamId` and `TeamContext { tenant: TenantContext, team: Option<TeamId> }`
       wrapping the unchanged `TenantContext` isolation primitive
       (`crates/ah-local-db/src/tenant.rs`); re-export from `lib.rs`.
-    - [ ] Add `active_team_id` to `Claims` (`crates/ah-rest-server/src/auth.rs`) and
-      the SDK token claims; a signed team claim is re-verified against live
-      membership.
-    - [ ] Resolve + inject the `TeamContext` in `middleware/tenant.rs`: widen
+      (TeamContext composes the byte-for-byte-unchanged TenantContext; team is a
+      nullable intra-org refinement, `None` ⇒ org-level.)
+    - [X] Add `active_team_id` to `Claims` (`crates/ah-rest-server/src/auth.rs`) and
+      the SDK token claims (`SdkTokenClaims.active_team_id`/`teamId`); a signed team
+      claim is re-verified against live membership.
+      (The signed/hinted team is NEVER trusted raw — `active_team::resolve_active_team`
+      re-checks it against a live `team_members` active row in the resolved org
+      before scoping; a forged/stale/cross-org value is dropped.)
+    - [X] Resolve + inject the `TeamContext` in `middleware/tenant.rs`: widen
       `resolve_tenant_request` to return the resolved team; mirror the org pattern
       with an `acting_team_id` UI hint on `auth_sessions` and a
       `user_team_memberships($user)` SQL function; inject the extension on all
       paths (defaults included).
-    - [ ] Client active-team selection: an `X-AH-Team` header / `?team=` param
+      (The `acting_team_id` column + the `user_team_memberships` SECURITY DEFINER
+      function are dual-authored in the PLATFORM schema — `schema/sqlite.sql`,
+      `schema/postgres.sql`, `schema/rls.sql` — the same place the org
+      `acting_org_id`/`user_memberships` twins live; they are NOT in
+      `crates/ah-local-db/migrations/`, which carries no `auth_sessions`.)
+    - [X] Client active-team selection: an `X-AH-Team` header / `?team=` param
       mirroring `X-AH-Tenant`, sent by `crates/ah-rest-client`; CLI/config default.
+      (`AuthConfig::with_team_id` emits `X-AH-Team`; `ah` CLI `--team` flag /
+      `AH_TEAM` env default.)
 
 *** Verification
     - test_name: test_teamcontext_wraps_tenantcontext
       description: TeamContext carries the org isolation context plus an optional active team; the TenantContext isolation primitive is unchanged.
-      status: pending
+      status: passing
+      file: crates/ah-local-db/src/tenant.rs
     - test_name: test_active_team_resolved_from_membership_with_hint
       description: The middleware resolves the active team from the acting_team_id hint validated against live team_members, falling back to the user's first team within the resolved org.
-      status: pending
+      status: passing
+      file: crates/ah-local-db/tests/org_team_active_team_ot2.rs
     - test_name: test_signed_team_claim_reverified_against_membership
       description: A signed team claim is not trusted on its own — it is re-checked against live team membership before scoping.
-      status: pending
+      status: passing
+      file: crates/ah-local-db/tests/org_team_active_team_ot2.rs
 
 ** OT3: Team membership, roles, and authority composition
    :PROPERTIES:

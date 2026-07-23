@@ -186,6 +186,143 @@ impl Default for TenantContext {
     }
 }
 
+/// A validated team identifier.
+///
+/// `TeamId` is a newtype wrapper around a `String` that guarantees the value is
+/// a valid UUID, mirroring [`TenantId`]. Teams are stored with a UUID primary
+/// key (`teams.id`), so the same validation applies.
+///
+/// A team is an **intra-org access refinement**, never an isolation boundary:
+/// the org (carried by [`TenantContext`]) remains the row-level-security key.
+/// See `specs/Public/Organizations-and-Teams.md` and the Org-Team OT2 milestone.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TeamId(String);
+
+impl TeamId {
+    /// Create a new `TeamId` from a string.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the string is not a valid UUID format.
+    pub fn new(id: impl Into<String>) -> crate::Result<Self> {
+        let id = id.into();
+        uuid::Uuid::parse_str(&id)
+            .map_err(|e| crate::Error::generic(format!("Invalid team ID UUID format: {}", e)))?;
+        Ok(Self(id))
+    }
+
+    /// Get the team ID as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Convert the team ID to a `String`.
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for TeamId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl AsRef<str> for TeamId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<TeamId> for String {
+    fn from(id: TeamId) -> String {
+        id.0
+    }
+}
+
+/// Context for team-scoped database operations.
+///
+/// `TeamContext` **composes** — it does not replace — the [`TenantContext`]
+/// isolation primitive. It carries the resolved org isolation context plus an
+/// optional active team (`None` ⇒ org-level, i.e. no team refinement).
+///
+/// This is the "TeamContext wrapper" resolved decision from
+/// `specs/Public/Organizations-and-Teams.md`: the org stays the isolation
+/// boundary (`TenantContext` is unchanged), and the team is a nullable
+/// intra-org refinement layered on top. Handlers continue to extract
+/// [`TenantContext`] for isolation; [`TeamContext`] is an *additional* extension
+/// carrying the active-team selection.
+///
+/// # Examples
+///
+/// ```
+/// use ah_local_db::{TeamContext, TeamId, TenantContext, TenantId};
+///
+/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let tenant = TenantContext::new(TenantId::new("123e4567-e89b-12d3-a456-426614174000")?);
+///
+/// // Org-level (no active team).
+/// let org_level = TeamContext::new(tenant.clone(), None);
+/// assert!(org_level.team().is_none());
+/// assert_eq!(org_level.tenant(), &tenant);
+///
+/// // Team-scoped.
+/// let team = TeamId::new("223e4567-e89b-12d3-a456-426614174000")?;
+/// let scoped = TeamContext::new(tenant.clone(), Some(team.clone()));
+/// assert_eq!(scoped.team(), Some(&team));
+/// // The wrapped isolation context is byte-for-byte the same TenantContext.
+/// assert_eq!(scoped.tenant(), &tenant);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamContext {
+    tenant: TenantContext,
+    team: Option<TeamId>,
+}
+
+impl TeamContext {
+    /// Create a new `TeamContext` wrapping a [`TenantContext`] with an optional
+    /// active team.
+    pub fn new(tenant: TenantContext, team: Option<TeamId>) -> Self {
+        Self { tenant, team }
+    }
+
+    /// The wrapped org isolation context (the RLS boundary). Unchanged by the
+    /// team refinement.
+    pub fn tenant(&self) -> &TenantContext {
+        &self.tenant
+    }
+
+    /// The org id, forwarded from the wrapped [`TenantContext`] for convenience.
+    pub fn org_id(&self) -> &TenantId {
+        self.tenant.org_id()
+    }
+
+    /// The active team, if any. `None` ⇒ org-level (no team refinement).
+    pub fn team(&self) -> Option<&TeamId> {
+        self.team.as_ref()
+    }
+
+    /// Consume this context, returning the wrapped [`TenantContext`].
+    pub fn into_tenant(self) -> TenantContext {
+        self.tenant
+    }
+}
+
+impl Default for TeamContext {
+    /// A `TeamContext` for the default org (tenant zero) with no active team.
+    ///
+    /// Used on request paths that carry no team selection (single-user mode,
+    /// exempt paths, defaults) so a [`TeamContext`] extension is always present.
+    fn default() -> Self {
+        Self {
+            tenant: TenantContext::default(),
+            team: None,
+        }
+    }
+}
+
 /// Marker type for system-level database operations that require cross-tenant access.
 ///
 /// SystemContext is used for administrative operations that need to access
@@ -348,6 +485,50 @@ mod tests {
             TenantContext::new(TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap());
         let ctx2 = ctx1.clone();
         assert_eq!(ctx1, ctx2);
+    }
+
+    // ==========================================================================
+    // Unit Tests for TeamContext (Org-Team OT2)
+    // ==========================================================================
+
+    /// OT2 verification: `TeamContext` carries the org isolation context plus an
+    /// optional active team, and the `TenantContext` isolation primitive it
+    /// wraps is unchanged (byte-for-byte the same value it was constructed from).
+    #[test]
+    fn test_teamcontext_wraps_tenantcontext() {
+        let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let tenant = TenantContext::new(org_id.clone());
+
+        // Org-level: no active team refinement.
+        let org_level = TeamContext::new(tenant.clone(), None);
+        assert_eq!(
+            org_level.tenant(),
+            &tenant,
+            "the wrapped TenantContext must be the same isolation primitive"
+        );
+        assert_eq!(org_level.org_id(), &org_id);
+        assert!(
+            org_level.team().is_none(),
+            "no active team ⇒ org-level (team is None)"
+        );
+
+        // Team-scoped: an intra-org refinement layered over the SAME tenant.
+        let team = TeamId::new("223e4567-e89b-12d3-a456-426614174000").unwrap();
+        let scoped = TeamContext::new(tenant.clone(), Some(team.clone()));
+        assert_eq!(scoped.team(), Some(&team));
+        // Composition, not mutation: the wrapped isolation context is identical
+        // whether or not a team is present.
+        assert_eq!(scoped.tenant(), &tenant);
+        assert_eq!(scoped.tenant(), org_level.tenant());
+        assert_eq!(scoped.org_id(), &org_id);
+
+        // The default TeamContext is tenant-zero, org-level.
+        let default_ctx = TeamContext::default();
+        assert_eq!(default_ctx.tenant(), &TenantContext::default());
+        assert!(default_ctx.team().is_none());
+
+        // into_tenant yields back the unchanged isolation primitive.
+        assert_eq!(scoped.into_tenant(), tenant);
     }
 
     // ==========================================================================

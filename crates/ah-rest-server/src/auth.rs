@@ -298,6 +298,18 @@ pub struct Claims {
     /// User roles for authorization
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Optional active-team selection within the org (Org-Team OT2).
+    ///
+    /// SECURITY: this is a *hint*, never authority. A team is an intra-org
+    /// access refinement, and even though this claim is carried inside a signed
+    /// JWT it MUST be re-verified against a live `team_members` membership (in
+    /// the resolved org) before it is trusted — see
+    /// [`ah_local_db::resolve_active_team`]. A forged, stale, or cross-org value
+    /// is dropped and resolution falls back to the user's first active team, or
+    /// org-level. `#[serde(default)]` keeps older tokens (no team claim)
+    /// deserializing cleanly.
+    #[serde(default)]
+    pub active_team_id: Option<String>,
 }
 
 /// Authentication middleware
@@ -445,6 +457,7 @@ mod tests {
             org_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
             project_id: None,
             roles: vec![],
+            active_team_id: None,
         }
     }
 

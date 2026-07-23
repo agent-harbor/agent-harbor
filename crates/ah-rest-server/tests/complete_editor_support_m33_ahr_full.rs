@@ -250,6 +250,7 @@ async fn export_mode(
                 remote_server: Some(base_url.to_string()),
                 api_key: None,
                 bearer_token: None,
+                team: None,
             },
         },
         &config,

@@ -1887,6 +1887,7 @@ async fn hosted_claims(state: &AppState, headers: &HeaderMap) -> ServerResult<Cl
         org_id: Some(session.org_id),
         project_id: None,
         roles: user.roles,
+        active_team_id: None,
     })
 }
 

@@ -6,6 +6,7 @@
 //! This crate provides persistent storage for tasks, sessions, agent recordings,
 //! and other local state using SQLite as the backing database.
 
+pub mod active_team;
 pub mod admission;
 pub mod command_journal;
 pub mod commands;
@@ -418,7 +419,13 @@ pub use models::{
 pub use schema::*;
 
 /// Tenant isolation types for multi-tenant database access.
-pub use tenant::{DEFAULT_TENANT_ID, SystemContext, SystemPrivilege, TenantContext, TenantId};
+pub use tenant::{
+    DEFAULT_TENANT_ID, SystemContext, SystemPrivilege, TeamContext, TeamId, TenantContext, TenantId,
+};
+
+pub use active_team::{
+    TeamMembershipRow, first_active_team_in_org, resolve_active_team, verify_team_membership,
+};
 
 /// VM lifecycle persistence (Cloud-VM-Adapters CV14).
 pub use vm_lifecycle::{

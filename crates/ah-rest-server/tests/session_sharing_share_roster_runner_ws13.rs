@@ -219,6 +219,7 @@ fn principal(sub: &str) -> RequestPrincipal {
         org_id: None,
         project_id: None,
         roles: vec![],
+        active_team_id: None,
     }))
 }
 

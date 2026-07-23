@@ -77,6 +77,11 @@ impl AuthMethod {
 pub struct AuthConfig {
     pub method: AuthMethod,
     pub org_id: Option<String>,
+    /// Active-team selection within the org (Org-Team OT2). Sent as the
+    /// `X-AH-Team` request header (mirroring `X-AH-Tenant`). A non-secret
+    /// scoping hint: the server re-verifies it against live team membership
+    /// before it scopes anything, so it is never authority on its own.
+    pub team_id: Option<String>,
 }
 
 // Manual `Debug` impl: `AuthConfig` composes an [`AuthMethod`] that must
@@ -89,6 +94,7 @@ impl std::fmt::Debug for AuthConfig {
         f.debug_struct("AuthConfig")
             .field("method", &self.method)
             .field("org_id", &self.org_id)
+            .field("team_id", &self.team_id)
             .finish()
     }
 }
@@ -99,6 +105,7 @@ impl AuthConfig {
         Self {
             method: AuthMethod::api_key(token),
             org_id: None,
+            team_id: None,
         }
     }
 
@@ -107,6 +114,7 @@ impl AuthConfig {
         Self {
             method: AuthMethod::bearer(token),
             org_id: None,
+            team_id: None,
         }
     }
 
@@ -114,6 +122,18 @@ impl AuthConfig {
     pub fn with_tenant_id(mut self, org_id: impl Into<String>) -> Self {
         self.org_id = Some(org_id.into());
         self
+    }
+
+    /// Set the active team ID for team-scoped requests (Org-Team OT2). Sent as
+    /// the `X-AH-Team` header (mirroring `with_tenant_id`'s tenant header).
+    pub fn with_team_id(mut self, team_id: impl Into<String>) -> Self {
+        self.team_id = Some(team_id.into());
+        self
+    }
+
+    /// The active team id, if any — for callers that thread `?team=` onto a URL.
+    pub fn team_id(&self) -> Option<&str> {
+        self.team_id.as_deref()
     }
 
     /// Get headers for this authentication configuration
@@ -128,6 +148,15 @@ impl AuthConfig {
             headers.insert(
                 HeaderName::from_static("x-tenant-id"),
                 HeaderValue::from_str(org_id)?,
+            );
+        }
+
+        // Add active-team header if specified (Org-Team OT2). `X-AH-Team`
+        // mirrors `X-AH-Tenant`; the server treats it as a re-verified hint.
+        if let Some(team_id) = &self.team_id {
+            headers.insert(
+                HeaderName::from_static("x-ah-team"),
+                HeaderValue::from_str(team_id)?,
             );
         }
 
@@ -170,6 +199,25 @@ mod tests {
 
         assert_eq!(headers.get("authorization").unwrap(), "ApiKey token");
         assert_eq!(headers.get("x-tenant-id").unwrap(), "acme");
+    }
+
+    /// OT2: the active team is sent as the `X-AH-Team` header (mirroring the
+    /// tenant header), alongside auth and tenant headers; absent when unset.
+    #[test]
+    fn test_auth_config_with_team() {
+        let config = AuthConfig::with_bearer("jwt").with_tenant_id("acme").with_team_id("team-1");
+        let headers = config.headers().unwrap();
+
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer jwt");
+        assert_eq!(headers.get("x-tenant-id").unwrap(), "acme");
+        assert_eq!(headers.get("x-ah-team").unwrap(), "team-1");
+        assert_eq!(config.team_id(), Some("team-1"));
+
+        // Absent when no team is selected.
+        let no_team = AuthConfig::with_bearer("jwt").with_tenant_id("acme");
+        let headers = no_team.headers().unwrap();
+        assert!(headers.get("x-ah-team").is_none());
+        assert_eq!(no_team.team_id(), None);
     }
 
     // Regression: the `AuthMethod` enum used to derive `Debug`, which

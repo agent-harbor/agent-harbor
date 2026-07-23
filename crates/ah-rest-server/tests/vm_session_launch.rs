@@ -233,6 +233,7 @@ fn bearer_for_tenant(org_id: &str) -> String {
         org_id: Some(org_id.to_string()),
         project_id: None,
         roles: vec![],
+        active_team_id: None,
     };
     let token = encode(
         &Header::new(Algorithm::HS256),

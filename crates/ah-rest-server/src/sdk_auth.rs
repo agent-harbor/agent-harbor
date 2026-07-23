@@ -33,6 +33,10 @@ const DEFAULT_TOKEN_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 pub struct SdkAuthContext {
     pub task_id: String,
     pub org_id: Option<String>,
+    /// Active-team selection carried by the SDK token (Org-Team OT2). A hint,
+    /// not authority: it is only meaningful after re-verification against live
+    /// `team_members` membership in the resolved org.
+    pub active_team_id: Option<String>,
     pub subject: String,
     pub role: String,
 }
@@ -47,6 +51,12 @@ pub struct SdkTokenClaims {
     pub task_id: String,
     #[serde(rename = "tenantId", skip_serializing_if = "Option::is_none", default)]
     pub org_id: Option<String>,
+    /// Optional active-team selection (Org-Team OT2). A signed hint that MUST be
+    /// re-verified against live `team_members` membership before it scopes a
+    /// request — see [`crate::auth::Claims::active_team_id`]. `default` keeps
+    /// older tokens (no team claim) deserializing cleanly.
+    #[serde(rename = "teamId", skip_serializing_if = "Option::is_none", default)]
+    pub active_team_id: Option<String>,
     pub role: String,
 }
 
@@ -103,6 +113,18 @@ impl SdkTokenIssuer {
         task_id: &str,
         org_id: Option<&str>,
     ) -> Result<String, ServerError> {
+        self.mint_manager_token_for_scope(task_id, org_id, None)
+    }
+
+    /// Mint a manager-scoped SDK token for one task, tenant, and active team
+    /// (Org-Team OT2). The team is embedded only as a hint; the server
+    /// re-verifies it against live `team_members` membership before scoping.
+    pub fn mint_manager_token_for_scope(
+        &self,
+        task_id: &str,
+        org_id: Option<&str>,
+        active_team_id: Option<&str>,
+    ) -> Result<String, ServerError> {
         let exp = chrono::Utc::now().timestamp() + self.ttl_secs;
         let claims = SdkTokenClaims {
             sub: format!("manager:{task_id}"),
@@ -110,6 +132,7 @@ impl SdkTokenIssuer {
             scope: SDK_SCOPE.to_string(),
             task_id: task_id.to_string(),
             org_id: org_id.map(str::to_string),
+            active_team_id: active_team_id.map(str::to_string),
             role: "manager".to_string(),
         };
         encode(
@@ -233,6 +256,7 @@ pub async fn sdk_auth_middleware(
     req.extensions_mut().insert(SdkAuthContext {
         task_id: claims.task_id,
         org_id: claims.org_id,
+        active_team_id: claims.active_team_id,
         subject: claims.sub,
         role: claims.role,
     });

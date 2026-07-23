@@ -176,6 +176,7 @@ async fn acp_session_new_infers_tenant_from_jwt() {
         org_id: Some("tenant-xyz".into()),
         project_id: Some("proj-99".into()),
         roles: vec!["dev".into()],
+        active_team_id: None,
     };
     let token = jsonwebtoken::encode(
         &Header::default(),

@@ -275,6 +275,7 @@ fn principal(sub: &str) -> Claims {
         org_id: None,
         project_id: None,
         roles: vec![],
+        active_team_id: None,
     }
 }
 

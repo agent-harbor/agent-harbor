@@ -330,6 +330,7 @@ mod tests {
             org_id: None,
             project_id: None,
             roles: roles.iter().map(|r| r.to_string()).collect(),
+            active_team_id: None,
         }
     }
 

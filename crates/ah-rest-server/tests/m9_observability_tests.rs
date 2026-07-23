@@ -177,6 +177,7 @@ fn valid_claims() -> Claims {
         org_id: Some("00000000-0000-0000-0000-000000000001".to_string()),
         project_id: None,
         roles: vec![],
+        active_team_id: None,
     }
 }
 
@@ -191,6 +192,7 @@ fn expired_claims() -> Claims {
         org_id: Some("00000000-0000-0000-0000-000000000001".to_string()),
         project_id: None,
         roles: vec![],
+        active_team_id: None,
     }
 }
 

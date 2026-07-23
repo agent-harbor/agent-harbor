@@ -53,7 +53,7 @@ use crate::auth::{AuthConfig, Claims};
 use crate::config::DeploymentMode;
 use crate::sdk_auth::SdkTokenIssuer;
 use crate::state::HostedPlatformStore;
-use ah_local_db::{TenantContext, TenantId};
+use ah_local_db::{TeamContext, TeamId, TenantContext, TenantId};
 use axum::{
     body::Body,
     extract::Request,
@@ -144,17 +144,25 @@ pub async fn tenant_middleware(
     // Skip tenant resolution for certain paths that don't require tenant context
     let path = req.uri().path();
     if is_tenant_exempt_path(path) {
-        // Still inject a default tenant context for compatibility
+        // Still inject a default tenant context for compatibility. The
+        // TeamContext extension is injected on ALL paths (OT2) so handlers can
+        // always extract it; exempt paths carry the org-level default.
         req.extensions_mut().insert(TenantContext::default());
+        req.extensions_mut().insert(TeamContext::default());
         req.extensions_mut().insert(RequestPrincipal::default());
         return next.run(req).await;
     }
 
     if req.extensions().get::<TenantContext>().is_some() {
         // A tenant context was injected upstream; make sure a principal is present
-        // too so handlers that extract `RequestPrincipal` don't 500.
+        // too so handlers that extract `RequestPrincipal` don't 500. Mirror the
+        // TeamContext extension from the upstream tenant (org-level) if absent.
         if req.extensions().get::<RequestPrincipal>().is_none() {
             req.extensions_mut().insert(RequestPrincipal::default());
+        }
+        if req.extensions().get::<TeamContext>().is_none() {
+            let tenant = req.extensions().get::<TenantContext>().cloned().unwrap_or_default();
+            req.extensions_mut().insert(TeamContext::new(tenant, None));
         }
         return next.run(req).await;
     }
@@ -167,6 +175,7 @@ pub async fn tenant_middleware(
         )
     {
         req.extensions_mut().insert(TenantContext::default());
+        req.extensions_mut().insert(TeamContext::default());
         req.extensions_mut().insert(RequestPrincipal::default());
         return next.run(req).await;
     }
@@ -190,7 +199,8 @@ pub async fn tenant_middleware(
     )
     .await
     {
-        Ok((tenant_ctx, principal, claims)) => {
+        Ok((team_ctx, principal, claims)) => {
+            let tenant_ctx = team_ctx.tenant().clone();
             // SC20 §7: emit a structured AuthSuccess event so audit
             // pipelines see "this principal accessed this path".
             tracing::info!(
@@ -200,15 +210,19 @@ pub async fn tenant_middleware(
                 method = %method_for_audit,
                 path = %path_for_audit,
                 org_id = %tenant_ctx.org_id().as_str(),
+                team_id = ?team_ctx.team().map(|t| t.as_str()),
                 auth_mode = ?auth_mode,
                 "authenticated request"
             );
             // Inject TenantContext into request extensions for handlers to use,
             // plus the authenticated principal (membership hint) and the validated
-            // JWT claims (org-context grantee resolution).
+            // JWT claims (org-context grantee resolution). The TeamContext (OT2)
+            // carries the resolved active team (intra-org refinement); the
+            // TenantContext isolation primitive it wraps is unchanged.
             req.extensions_mut().insert(RequestPrincipal(claims));
             req.extensions_mut().insert(principal);
             req.extensions_mut().insert(tenant_ctx);
+            req.extensions_mut().insert(team_ctx);
             next.run(req).await
         }
         Err(error_response) => {
@@ -386,9 +400,15 @@ async fn resolve_tenant_context(
         sdk_tokens,
     )
     .await
-    .map(|(tenant, _principal, _claims)| tenant)
+    .map(|(team, _principal, _claims)| team.into_tenant())
 }
 
+/// Resolve the request's [`TeamContext`] (Org-Team OT2): the org isolation
+/// context plus the resolved active team. Widened from the org-only resolver —
+/// it now ALSO returns the team, wrapped in a [`TeamContext`] whose inner
+/// [`TenantContext`] is unchanged. The team is resolved (and any signed/hinted
+/// team re-verified against live `team_members`) inside the credential-specific
+/// resolvers below.
 async fn resolve_tenant_request(
     deployment_mode: DeploymentMode,
     credentials: TenantRequestCredentials,
@@ -396,7 +416,7 @@ async fn resolve_tenant_request(
     hosted_platform: Option<Arc<HostedPlatformStore>>,
     hosted_request_pool: Option<&sqlx::AnyPool>,
     sdk_tokens: Option<Arc<SdkTokenIssuer>>,
-) -> Result<(TenantContext, AuthenticatedTenantPrincipal, Option<Claims>), TenantError> {
+) -> Result<(TeamContext, AuthenticatedTenantPrincipal, Option<Claims>), TenantError> {
     match deployment_mode {
         DeploymentMode::SingleUser => {
             let tenant = resolve_single_user_tenant_context(
@@ -404,8 +424,9 @@ async fn resolve_tenant_request(
                 auth_config,
                 sdk_tokens,
             )?;
+            // Single-user mode has no team refinement (org-level).
             Ok((
-                tenant,
+                TeamContext::new(tenant, None),
                 AuthenticatedTenantPrincipal {
                     user_id: None,
                     role: Some("owner".to_string()),
@@ -521,7 +542,7 @@ async fn resolve_tenant_from_request_credentials(
     hosted_platform: Option<Arc<HostedPlatformStore>>,
     hosted_request_pool: Option<&sqlx::AnyPool>,
     sdk_tokens: Option<Arc<SdkTokenIssuer>>,
-) -> Result<(TenantContext, AuthenticatedTenantPrincipal, Option<Claims>), TenantError> {
+) -> Result<(TeamContext, AuthenticatedTenantPrincipal, Option<Claims>), TenantError> {
     let token = match credentials.auth_header.as_deref() {
         Some(auth) if auth.starts_with("Bearer ") => auth.trim_start_matches("Bearer "),
         Some(auth) if auth.starts_with("ApiKey ") => {
@@ -531,7 +552,14 @@ async fn resolve_tenant_from_request_credentials(
         }
         Some(auth) if auth.starts_with("AhSdkToken ") => {
             let tenant = resolve_tenant_from_sdk_token(auth, sdk_tokens)?;
-            return Ok((tenant, AuthenticatedTenantPrincipal::default(), None));
+            // No hosted request pool on the SDK path ⇒ no live-membership
+            // re-verification is possible, so the team refinement is org-level
+            // (fail-closed). The SDK token's team hint is never trusted raw.
+            return Ok((
+                TeamContext::new(tenant, None),
+                AuthenticatedTenantPrincipal::default(),
+                None,
+            ));
         }
         _ => {
             if ah_platform_api::middleware::session_cookie_value(&credentials.headers).is_some() {
@@ -543,7 +571,7 @@ async fn resolve_tenant_from_request_credentials(
                         credentials.csrf.as_deref(),
                     )
                     .await
-                    .map(|(tenant, principal)| (tenant, principal, None));
+                    .map(|(team_ctx, principal)| (team_ctx, principal, None));
                 }
             }
             if let Some(session_id) = credentials.session_id {
@@ -554,7 +582,7 @@ async fn resolve_tenant_from_request_credentials(
                     credentials.csrf.as_deref(),
                 )
                 .await
-                .map(|(tenant, principal)| (tenant, principal, None));
+                .map(|(tenant, principal)| (TeamContext::new(tenant, None), principal, None));
             }
             return Err(TenantError::Unauthorized(
                 "Missing or invalid Authorization header. Multi-tenant mode requires Bearer JWT token.".to_string(),
@@ -581,14 +609,57 @@ async fn resolve_tenant_from_request_credentials(
     } else {
         claims.roles.iter().find(|role| !role.is_empty()).cloned()
     };
+
+    // OT2: resolve the active team. The signed `active_team_id` claim is only a
+    // HINT — `resolve_active_team` re-verifies it against a live `team_members`
+    // row in the resolved org before trusting it (a forged/stale/cross-org value
+    // is dropped, falling back to the user's first active team or org-level).
+    // Without a hosted request pool there is no membership to check against, so
+    // the team stays org-level (fail-closed).
+    let team = resolve_active_team_hint(
+        hosted_request_pool,
+        tenant.org_id().as_str(),
+        &claims.sub,
+        claims.active_team_id.as_deref(),
+    )
+    .await;
     Ok((
-        tenant,
+        TeamContext::new(tenant, team),
         AuthenticatedTenantPrincipal {
             user_id: Some(claims.sub.clone()),
             role,
         },
         Some(claims),
     ))
+}
+
+/// Resolve the active team from a `hint` (a signed `active_team_id` claim or an
+/// `acting_team_id` UI hint), re-verifying it against live `team_members`
+/// membership within `org_id`. Returns `None` (org-level) when there is no pool
+/// to check against or when no team resolves — this is the fail-closed default,
+/// never an error and never a cross-org scope.
+async fn resolve_active_team_hint(
+    hosted_request_pool: Option<&sqlx::AnyPool>,
+    org_id: &str,
+    user_id: &str,
+    hint: Option<&str>,
+) -> Option<TeamId> {
+    let pool = hosted_request_pool?;
+    match ah_local_db::resolve_active_team(pool, org_id, user_id, hint).await {
+        Ok(team) => team,
+        Err(error) => {
+            // Fail closed to org-level on a resolution error; never 500 the
+            // request over an optional intra-org refinement.
+            tracing::warn!(
+                target: "ah_audit",
+                event = "active_team_resolution_error",
+                org_id = %org_id,
+                error = %error,
+                "active-team resolution failed; falling back to org-level"
+            );
+            None
+        }
+    }
 }
 
 fn resolve_tenant_from_sdk_token(
@@ -647,7 +718,7 @@ async fn resolve_tenant_from_real_hosted_session(
     headers: &HeaderMap,
     pool: &sqlx::AnyPool,
     csrf: Option<&str>,
-) -> Result<(TenantContext, AuthenticatedTenantPrincipal), TenantError> {
+) -> Result<(TeamContext, AuthenticatedTenantPrincipal), TenantError> {
     use sqlx::Row;
 
     let session = ah_platform_api::middleware::resolve_cookie_session(pool, headers)
@@ -671,7 +742,7 @@ async fn resolve_tenant_from_real_hosted_session(
     let hinted_org = sqlx::query_scalar::<_, Option<String>>(
         "SELECT CAST(acting_org_id AS TEXT) FROM auth_sessions WHERE id_hash = $1",
     )
-    .bind(session_hash)
+    .bind(session_hash.clone())
     .fetch_optional(pool)
     .await
     .map_err(|error| TenantError::Unauthorized(format!("resolve hosted session org: {error}")))?
@@ -698,10 +769,36 @@ async fn resolve_tenant_from_real_hosted_session(
     let (org_id, role) = binding.ok_or_else(|| {
         TenantError::Forbidden("User has no active organization membership".to_string())
     })?;
+
+    // OT2: resolve the active team, mirroring the `acting_org_id` machinery
+    // above. `acting_team_id` on `auth_sessions` is a UI hint only, never
+    // authority: `resolve_active_team` re-verifies it against a live
+    // `team_members` membership within the resolved org (via the
+    // `user_team_memberships` SECURITY DEFINER function under forced RLS) before
+    // trusting it, falling back to the user's first active team in the org or
+    // org-level (None). A cross-org hint can never be honored (the re-check is
+    // org-scoped). Fail-closed: a resolution error yields org-level, never 500.
+    let hinted_team = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT CAST(acting_team_id AS TEXT) FROM auth_sessions WHERE id_hash = $1",
+    )
+    .bind(session_hash)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    let team = resolve_active_team_hint(
+        Some(pool),
+        &org_id,
+        &session.user.user_id,
+        hinted_team.as_deref(),
+    )
+    .await;
+
     let org_id = TenantId::new(&org_id)
         .map_err(|error| TenantError::Forbidden(format!("Invalid hosted organization: {error}")))?;
     Ok((
-        TenantContext::new(org_id),
+        TeamContext::new(TenantContext::new(org_id), team),
         AuthenticatedTenantPrincipal {
             user_id: Some(session.user.user_id),
             role: Some(role),
@@ -1038,6 +1135,7 @@ mod tests {
             org_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
             project_id: None,
             roles: vec![],
+            active_team_id: None,
         };
 
         let result = extract_tenant_from_claims(&claims);
@@ -1059,6 +1157,7 @@ mod tests {
             org_id: None,
             project_id: None,
             roles: vec![],
+            active_team_id: None,
         };
 
         let result = extract_tenant_from_claims(&claims);
@@ -1081,6 +1180,7 @@ mod tests {
             org_id: Some("not-a-valid-uuid".to_string()),
             project_id: None,
             roles: vec![],
+            active_team_id: None,
         };
 
         let result = extract_tenant_from_claims(&claims);

@@ -219,6 +219,7 @@ fn jwt_for_tenant(org_id: &str) -> String {
         org_id: Some(org_id.to_string()),
         project_id: None,
         roles: vec!["user".to_string()],
+        active_team_id: None,
     };
     encode(
         &Header::default(),

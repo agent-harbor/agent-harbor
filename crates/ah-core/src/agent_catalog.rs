@@ -260,6 +260,7 @@ impl RemoteAgentCatalog {
             ah_rest_client::AuthConfig {
                 method: ah_rest_client::AuthMethod::None,
                 org_id: None,
+                team_id: None,
             },
         );
 

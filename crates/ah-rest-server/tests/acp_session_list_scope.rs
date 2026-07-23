@@ -81,6 +81,7 @@ async fn acp_session_list_scopes_to_jwt_tenant() {
         org_id: Some("tenant-1".into()),
         project_id: Some("proj-1".into()),
         roles: vec![],
+        active_team_id: None,
     };
     let token = jsonwebtoken::encode(
         &Header::default(),
