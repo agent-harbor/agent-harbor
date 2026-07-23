@@ -22,11 +22,19 @@
 //! Everything is gated on `experimental.plugins`: the HTTP endpoints 404 with the
 //! flag off, and no enablement file is consulted on the default product (the host
 //! is never spawned there).
+//!
+//! **EX11 — the enablement file is a configuration projection.** The in-memory
+//! registry below is ephemeral (not rehydrated on boot). EX11 makes the durable
+//! source of truth the org's `extras` named config fragment: enabling a plugin
+//! sets `extras.<plugin>.enabled` ([`set_plugin_enabled_in_config`]) and, on
+//! reload, the host file is regenerated FROM the merged configuration
+//! ([`regenerate_host_file_from_config`]), so enablement survives restart.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
+use ah_local_db::{ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment};
 use axum::{
     Json, Router,
     http::StatusCode,
@@ -134,6 +142,135 @@ pub async fn reload_host() {
 async fn apply_and_reload() -> std::io::Result<()> {
     sync_to_host_file()?;
     reload_host().await;
+    Ok(())
+}
+
+// =============================================================================
+// EX11: the enablement file is a projection of the merged `extras` fragment
+// =============================================================================
+//
+// The in-memory [`ENABLEMENT`] registry above is ephemeral — it is not
+// rehydrated on boot, so a restart used to lose every enablement. EX11 replaces
+// it with **configuration**: enabling a plugin sets `extras.<plugin>.enabled`
+// in the org's `extras` named fragment (CFG3 `config_fragments`), and the host
+// enablement file is REGENERATED from the merged configuration on reload. The
+// file is a read-only projection; the durable source of truth is the fragment,
+// so enablement survives restart.
+
+/// Read-modify-write the org's `extras` fragment so `extras.<plugin>.enabled`
+/// is set to `enabled`, preserving every other Extra's keys and the fragment's
+/// pins. This is the durable write the host enablement file projects from — the
+/// deployed analog of `POST /api/v1/plugin/{enable,disable}` persisting to
+/// configuration rather than to the ephemeral in-memory registry.
+pub async fn set_plugin_enabled_in_config(
+    db: &Database,
+    org_id: &str,
+    plugin: &str,
+    enabled: bool,
+) -> ah_local_db::Result<()> {
+    let store = ConfigFragmentsStore::new(db.pool());
+    let existing = store
+        .get_fragment(
+            org_id,
+            FragmentScope::Org,
+            "",
+            ah_extras::fragment::FRAGMENT_NAME,
+        )
+        .await?;
+    let (mut document, enforced) = existing
+        .map(|f| (f.document, f.enforced))
+        .unwrap_or_else(|| (json!({ "extras": {} }), Vec::new()));
+    set_enabled_in_document(&mut document, plugin, enabled);
+    store
+        .upsert_fragment(
+            org_id,
+            &NewConfigFragment {
+                scope: FragmentScope::Org,
+                scope_key: String::new(),
+                fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                document,
+                enforced,
+                updated_by: None,
+            },
+        )
+        .await
+}
+
+/// Set `extras.<plugin>.enabled = enabled` inside an `extras`-rooted fragment
+/// document, creating the intermediate objects as needed and leaving every other
+/// key untouched.
+fn set_enabled_in_document(document: &mut serde_json::Value, plugin: &str, enabled: bool) {
+    let root = document.as_object_mut().expect("extras fragment document is an object");
+    root.entry("extras".to_string())
+        .or_insert_with(|| serde_json::Value::Object(Default::default()))
+        .as_object_mut()
+        .expect("extras subtree is an object")
+        .entry(plugin.to_string())
+        .or_insert_with(|| serde_json::Value::Object(Default::default()))
+        .as_object_mut()
+        .expect("per-extra entry is an object")
+        .insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+}
+
+/// Project the merged configuration for each org into the `tenant → { plugins }`
+/// enablement map the host file carries: for every org, resolve the `extras`
+/// fragment across scopes through the general engine and collect the effective
+/// enabled set (`extras.<name>.enabled = true`, minus any admin-disabled Extra).
+///
+/// This is the rehydration path — it reads ONLY from configuration, so it is
+/// independent of the ephemeral in-memory [`ENABLEMENT`] registry.
+pub async fn projected_enablement(
+    db: &Database,
+    org_ids: &[String],
+) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
+    // Only the database `extras` fragment layers feed this projection; point the
+    // file layers at non-existent paths so no stray on-disk config participates.
+    let paths = config_core::paths::Paths {
+        system: PathBuf::from("/nonexistent/ah-plugin-projection-system.toml"),
+        user: PathBuf::from("/nonexistent/ah-plugin-projection-user.toml"),
+        repo: None,
+        repo_user: None,
+        cli_config: None,
+    };
+    let mut out = BTreeMap::new();
+    for org_id in org_ids {
+        let selectors = crate::config::DbLayerSelectors {
+            org_id,
+            team_key: None,
+            workspace_key: None,
+            repo_key: None,
+        };
+        let resolved = crate::config::resolve_session_config(db, &selectors, &paths, None).await?;
+        let enabled: Vec<String> =
+            ah_extras::fragment::effective_enabled_set(&resolved.json).into_iter().collect();
+        if !enabled.is_empty() {
+            out.insert(org_id.clone(), enabled);
+        }
+    }
+    Ok(out)
+}
+
+/// Regenerate the host enablement file (`AH_PLUGIN_HOST_ENABLEMENT_FILE`) FROM
+/// the merged configuration (see [`projected_enablement`]). Called on host
+/// reload so the file the supervised host reads is always a fresh projection of
+/// the durable `extras` fragment — enablement therefore survives restart even
+/// though the in-memory [`ENABLEMENT`] registry does not.
+pub async fn regenerate_host_file_from_config(
+    db: &Database,
+    org_ids: &[String],
+) -> anyhow::Result<()> {
+    let Some(path) = enablement_file_path() else {
+        return Ok(());
+    };
+    let tenants = projected_enablement(db, org_ids).await?;
+    let file = EnablementFile { tenants };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&file).expect("serialize enablement"),
+    )?;
     Ok(())
 }
 

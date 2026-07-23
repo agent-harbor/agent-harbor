@@ -33,6 +33,7 @@
 pub mod audit;
 pub mod entitlement;
 pub mod floor;
+pub mod fragment;
 pub mod manage;
 pub mod market;
 pub mod org;
@@ -44,6 +45,10 @@ pub mod store;
 
 pub use entitlement::{
     EntitlementDecision, EntitlementSource, InMemoryEntitlementSource, enforce_entitlement,
+};
+pub use fragment::{
+    DisabledExtra, ExtrasFragment, disabled_extras, effective_enabled_set, enabled_flags,
+    option_value,
 };
 pub use market::{PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry};
 pub use org::OrgContext;

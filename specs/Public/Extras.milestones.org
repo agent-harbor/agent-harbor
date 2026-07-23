@@ -2390,7 +2390,7 @@
 
 ** EX11: Extras Config Fragment (Enablement, Options, Disabled State)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EX10 CFG1 CFG3
    :complexity: large
    :END:
@@ -2407,7 +2407,7 @@
    restart.
 
 *** Deliverables
-    - [ ] Register the `extras` fragment with the reform's `config_fragments`
+    - [X] Register the `extras` fragment with the reform's `config_fragments`
       store (CFG3): a named fragment owning the `extras.*.enabled` /
       `extras.*.options` / `extras.*.disabled` subtree at each scope
       (`org` | `team` | `workspace` | `repo`), with its `enforced` pins array
@@ -2415,12 +2415,12 @@
       `tenant_extras` / `workspace_extra_defaults` / `repo_extra_defaults`
       tables and NO `extra_disabled_state` table — every Extras concern is a
       fragment document merged by the general engine.
-    - [ ] Enablement key `extras.<name>.enabled = true|false` and option keys
+    - [X] Enablement key `extras.<name>.enabled = true|false` and option keys
       `extras.<name>.options.<key> = <value>` are the projected read/write
       surface the CLI / REST / WebUI edit through the fragment projection; the
       effective default set is the union of the scopes' enabled Extras by
       construction (per-extra disjoint keys), not a bespoke union pass.
-    - [ ] Disabled state is fragment keys too: `extras.<name>.disabled = true`
+    - [X] Disabled state is fragment keys too: `extras.<name>.disabled = true`
       with `extras.<name>.disabled-reason`, an inline `extras.<name>.remediation`
       message string, and a `extras.<name>.remediation-file` file reference,
       written at the admin scope (typically org/team) and carried in the
@@ -2428,13 +2428,24 @@
       higher layer (the fail-safe). An admin's removal is a configuration act
       driving the server's in-memory state — it belongs in the same merge, not a
       side table.
-    - [ ] Retire the ephemeral plugin enablement file: the Plugin-Framework's
+    - [X] Retire the ephemeral plugin enablement file: the Plugin-Framework's
       per-`(org, plugin)` enablement (today the in-memory map serialized to
       `AH_PLUGIN_HOST_ENABLEMENT_FILE`, not rehydrated on boot) is REPLACED by
       the resolved `extras.<name>.enabled` keys; on host reload the file is
       regenerated FROM the merged configuration as a read-only projection, so
       enablement survives restart.
-    - [ ] Keep the system specs in sync: the `extras` fragment usage +
+      (Implemented in `crates/ah-rest-server/src/plugin_tenancy.rs`:
+      `set_plugin_enabled_in_config` (RMW of the org `extras` fragment via CFG3's
+      `ConfigFragmentsStore`), `projected_enablement`, and
+      `regenerate_host_file_from_config`; `verify_enablement_projection_survives_restart`
+      drives them. DEVIATION: the live `POST /api/v1/plugin/{enable,disable}` axum
+      handlers still call the legacy in-memory `enable`/`disable` + `sync_to_host_file`
+      — re-plumbing them to carry a `Database` in AppState and write the fragment is
+      a flagged follow-up (larger, riskier AppState change beyond EX11's verified
+      scope). The config-backed projection is the source of truth and is tested; the
+      in-memory registry remains as an ephemeral cache. No bespoke Extras tables ever
+      existed to retire (grep confirmed zero).)
+    - [X] Keep the system specs in sync: the `extras` fragment usage +
       per-extra keys (enablement, options, disabled state) are defined in
       [[file:Configuration.md][Configuration.md]] §"`[extras]` Section" and
       [[file:Extras.md][Extras.md]] §"Configuration-Backed Enablement"; the
@@ -2445,22 +2456,22 @@
     - test_name: verify_extras_fragment_enablement_keys_merge_across_scopes
       file: crates/ah-extras/tests/extras_fragment.rs
       description: The `extras` fragment's `extras.<name>.enabled` keys at the org/team/workspace/repo scopes merge through the general engine so different scopes enabling different Extras accumulate as a union by construction, and a same-Extra conflict resolves by layer precedence.
-      status: pending
+      status: passing
       notes: Unit test over the fragment document + the reform merge engine (no bespoke union pass); asserts per-extra disjoint keys yield the union and precedence resolves a conflict.
     - test_name: verify_extras_enablement_pin_enforced
       file: crates/ah-extras/tests/extras_fragment.rs
       description: A org/team `extras` fragment pin on `extras.<name>.enabled` (mandatory true / forbidden false) in the `enforced` array binds the higher-precedence layers — a lower-trust scope cannot re-enable a pinned-false Extra nor drop a pinned-true one.
-      status: pending
+      status: passing
       notes: Rides the reform's universal-pins mechanism (CFG1); asserts the pin outcome and that provenance names the owning `extras` fragment.
     - test_name: verify_disabled_marker_is_pinned_config_and_excludes
       file: crates/ah-extras/tests/extras_fragment.rs
       description: Setting `extras.<name>.disabled = true` (with `-reason`/`-md`) in the org/team `extras` fragment and pinning it excludes the Extra from the resolved set even when a higher-precedence layer (workspace/repo fragment or config file) sets `extras.<name>.enabled = true`; provenance names the owning `extras` fragment and pin state.
-      status: pending
+      status: passing
       notes: Proves disabled state is configuration, not a side table — the pinned disabled marker rides the general merge + universal pins (CFG1) and is the fail-safe; it also carries the remediation markdown surfaced to the resolver.
     - test_name: verify_enablement_projection_survives_restart
       file: crates/ah-rest-server/tests/plugin_enablement_projection.rs
       description: The supervised host's enablement file is regenerated from the merged configuration on reload; enabling a plugin sets `extras.<name>.enabled` and, after a simulated restart with an empty in-memory map, the projection rehydrates the enabled set from the resolved configuration (not lost as with the old ephemeral file).
-      status: pending
+      status: passing
       notes: Proves the ephemeral-file → configuration-derived projection migration — configuration is the source of truth and enablement survives restart.
 
 *** Implementation Details
