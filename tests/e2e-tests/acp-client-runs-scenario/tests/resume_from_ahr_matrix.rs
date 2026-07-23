@@ -2875,6 +2875,39 @@ fn assert_goose_db_contains_required_history(db_path: &Path) {
     );
 }
 
+/// Path to the native goose SQLite session store under an isolated `home`.
+///
+/// Unix: `<home>/.local/share/goose/sessions/sessions.db` (XDG). Windows:
+/// `<home>/AppData/Roaming/Block/goose/data/sessions/sessions.db`, the
+/// `etcetera` Windows-strategy layout the real goose binary reads (author
+/// `Block`, app `goose`, `data` subdir) once `APPDATA` is redirected into
+/// `home` — see [`goose_appdata_dir`].
+fn goose_sessions_db_path(home: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        goose_appdata_dir(home)
+            .join("Block")
+            .join("goose")
+            .join("data")
+            .join("sessions")
+            .join("sessions.db")
+    }
+    #[cfg(not(windows))]
+    {
+        home.join(".local")
+            .join("share")
+            .join("goose")
+            .join("sessions")
+            .join("sessions.db")
+    }
+}
+
+/// The roaming `APPDATA` directory inside an isolated `home` (Windows only).
+#[cfg(windows)]
+fn goose_appdata_dir(home: &Path) -> PathBuf {
+    home.join("AppData").join("Roaming")
+}
+
 /// SW1 fallback entry point: resolve `goose` via `which::which` when
 /// `AH_INSTALLED_GOOSE_VERSIONS` is unset at build time (tracked as a soft skip).
 #[allow(dead_code)]
@@ -2960,12 +2993,15 @@ async fn run_resume_from_ahr_goose_impl(
     let session_content =
         writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
 
-    // Goose keeps a single SQLite store at
-    // <XDG_DATA_HOME>/goose/sessions/sessions.db.
-    let goose_data = resume_home.join(".local").join("share").join("goose");
-    let sessions_dir = goose_data.join("sessions");
-    std::fs::create_dir_all(&sessions_dir)?;
-    let db_path = sessions_dir.join("sessions.db");
+    // Goose's native SQLite store location differs by platform. On unix goose
+    // honors XDG and reads `<XDG_DATA_HOME>/goose/sessions/sessions.db`. On
+    // Windows goose uses the `etcetera` Windows strategy — it IGNORES
+    // XDG_DATA_HOME and reads `%APPDATA%\Block\goose\data\sessions\sessions.db`,
+    // honoring the `APPDATA` env var (verified against goose 1.34.1 `goose
+    // info`). Write the synthesized store to the location the real binary reads
+    // on this platform so `--resume` reconstructs the AHR history.
+    let db_path = goose_sessions_db_path(&resume_home);
+    std::fs::create_dir_all(db_path.parent().context("goose sessions.db parent")?)?;
     std::fs::write(&db_path, &session_content.bytes)?;
     assert_goose_db_contains_required_history(&db_path);
 
@@ -3048,6 +3084,14 @@ async fn run_resume_from_ahr_goose_impl(
         .current_dir(&project_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+
+    // On Windows goose resolves its data dir from APPDATA (etcetera Windows
+    // strategy), IGNORING XDG_DATA_HOME. Redirect APPDATA/LOCALAPPDATA into the
+    // isolated home so `--resume` reads the synthesized sessions.db we wrote to
+    // `goose_sessions_db_path` rather than the real user's store.
+    #[cfg(windows)]
+    cmd.env("APPDATA", goose_appdata_dir(&resume_home))
+        .env("LOCALAPPDATA", resume_home.join("AppData").join("Local"));
 
     tracing::info!(
         "Launching: {} run --resume --session-id {} ...",
