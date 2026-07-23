@@ -3885,7 +3885,12 @@ async fn run_resume_from_ahr_gemini_via_which(env_var: &str) -> Result<()> {
 
     assert_agent_binary("gemini");
     let binary = which::which("gemini").context("gemini binary not on PATH")?;
-    run_resume_from_ahr_gemini_impl(binary, None, None).await
+    run_resume_from_ahr_gemini_impl(
+        acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch::native(binary),
+        None,
+        None,
+    )
+    .await
 }
 
 /// SW3 per-install entry point for Gemini. Resolves the versioned binary and
@@ -3893,13 +3898,13 @@ async fn run_resume_from_ahr_gemini_via_which(env_var: &str) -> Result<()> {
 #[allow(dead_code)]
 async fn run_resume_from_ahr_gemini_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+    let launch = acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install(
         &install_path,
         "gemini",
     )?;
     let archive_dir =
         acp_client_runs_scenario::version_matrix::require_agent_archive_dir("gemini", version)?;
-    run_resume_from_ahr_gemini_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+    run_resume_from_ahr_gemini_impl(launch, Some(version.to_string()), Some(archive_dir)).await
 }
 
 /// Level 3 test body (SW3): record a session via AHR, synthesize a native gemini
@@ -3912,7 +3917,7 @@ async fn run_resume_from_ahr_gemini_for_install(version: &str, install_dir: &str
 /// (`convertSessionToClientHistory`), so native session-ID resume preserves tool
 /// calls — the interactive-only named checkpoint is not needed.
 async fn run_resume_from_ahr_gemini_impl(
-    binary: PathBuf,
+    launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
     version: Option<String>,
     archive_dir: Option<PathBuf>,
 ) -> Result<()> {
@@ -3922,12 +3927,12 @@ async fn run_resume_from_ahr_gemini_impl(
         (Some(ver), Some(dir)) => tracing::info!(
             "Test: resume_from_ahr_gemini (version {}, binary {}, archive {})",
             ver,
-            binary.display(),
+            launch.describe(),
             dir.display(),
         ),
         _ => tracing::info!(
             "Test: resume_from_ahr_gemini (fallback — no per-version binary pinned; binary {})",
-            binary.display(),
+            launch.describe(),
         ),
     }
 
@@ -4021,7 +4026,7 @@ async fn run_resume_from_ahr_gemini_impl(
     writeln!(
         gemini_log,
         "binary={}\nhome={}\nproject={}\nsession_id={}\nsession_file={}\n",
-        binary.display(),
+        launch.describe(),
         resume_home.display(),
         project_dir.display(),
         resume_session_id,
@@ -4029,7 +4034,8 @@ async fn run_resume_from_ahr_gemini_impl(
     )?;
     let gemini_stdout = gemini_log.try_clone()?;
 
-    let mut cmd = tokio::process::Command::new(&binary);
+    let mut cmd = tokio::process::Command::new(&launch.program);
+    cmd.args(&launch.prefix_args);
     cmd.arg("--resume")
         .arg(&resume_session_id)
         .arg("--skip-trust")
@@ -4049,7 +4055,7 @@ async fn run_resume_from_ahr_gemini_impl(
 
     tracing::info!(
         "Launching: {} --resume {} -p ... (output: {})",
-        binary.display(),
+        launch.describe(),
         resume_session_id,
         gemini_log_path.display(),
     );
@@ -4292,7 +4298,12 @@ async fn run_resume_from_ahr_qwen_via_which(env_var: &str) -> Result<()> {
 
     assert_agent_binary("qwen");
     let binary = which::which("qwen").context("qwen binary not on PATH")?;
-    run_resume_from_ahr_qwen_impl(binary, None, None).await
+    run_resume_from_ahr_qwen_impl(
+        acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch::native(binary),
+        None,
+        None,
+    )
+    .await
 }
 
 /// SW4 per-install entry point for Qwen. Resolves the versioned binary and
@@ -4300,13 +4311,13 @@ async fn run_resume_from_ahr_qwen_via_which(env_var: &str) -> Result<()> {
 #[allow(dead_code)]
 async fn run_resume_from_ahr_qwen_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+    let launch = acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install(
         &install_path,
         "qwen",
     )?;
     let archive_dir =
         acp_client_runs_scenario::version_matrix::require_agent_archive_dir("qwen", version)?;
-    run_resume_from_ahr_qwen_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+    run_resume_from_ahr_qwen_impl(launch, Some(version.to_string()), Some(archive_dir)).await
 }
 
 /// Level 3 test body (SW4): record a session via AHR, synthesize a native qwen
@@ -4321,7 +4332,7 @@ async fn run_resume_from_ahr_qwen_for_install(version: &str, install_dir: &str) 
 /// session ID (`-r`), NOT via `--session-file`; it also speaks OpenAI
 /// chat-completions (not gemini `generateContent`).
 async fn run_resume_from_ahr_qwen_impl(
-    binary: PathBuf,
+    launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
     version: Option<String>,
     archive_dir: Option<PathBuf>,
 ) -> Result<()> {
@@ -4331,12 +4342,12 @@ async fn run_resume_from_ahr_qwen_impl(
         (Some(ver), Some(dir)) => tracing::info!(
             "Test: resume_from_ahr_qwen (version {}, binary {}, archive {})",
             ver,
-            binary.display(),
+            launch.describe(),
             dir.display(),
         ),
         _ => tracing::info!(
             "Test: resume_from_ahr_qwen (fallback — no per-version binary pinned; binary {})",
-            binary.display(),
+            launch.describe(),
         ),
     }
 
@@ -4426,7 +4437,8 @@ async fn run_resume_from_ahr_qwen_impl(
     // `/v1/chat/completions`, so the base URL handed to qwen MUST include `/v1`.
     let base_url = format!("http://127.0.0.1:{}/v1", proxy.port());
 
-    let mut cmd = tokio::process::Command::new(&binary);
+    let mut cmd = tokio::process::Command::new(&launch.program);
+    cmd.args(&launch.prefix_args);
     cmd.arg("--chat-recording")
         .arg("--approval-mode")
         .arg("yolo")
@@ -4457,7 +4469,7 @@ async fn run_resume_from_ahr_qwen_impl(
 
     tracing::info!(
         "Launching: {} -r {} -p ...",
-        binary.display(),
+        launch.describe(),
         resume_session_id
     );
 
