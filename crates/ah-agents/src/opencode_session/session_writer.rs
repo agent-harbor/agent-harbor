@@ -475,6 +475,18 @@ impl OpenCodeSessionWriter {
         let map_err =
             |ctx: &str, e: rusqlite::Error| ah_core::Error::generic(format!("{ctx}: {e}"));
 
+        // opencode stores and internally compares the session's worktree with
+        // POSIX-style forward slashes on EVERY platform (verified against a real
+        // 1.17.x `opencode.db`: `session.directory` / `project.worktree` are
+        // `C:/Users/…`). If these carry Windows backslashes, opencode cannot
+        // match the resumed session to the current worktree and stalls before
+        // the agent loop ever issues an LLM request — so `--resume` reconstructs
+        // no history. Normalize the worktree path for the `session`/`project`
+        // rows here (the `message.data` path fields keep the raw form, matching
+        // opencode's own persisted shape). On unix a real cwd holds no
+        // backslashes, so this is a byte-identical no-op there.
+        let worktree = directory.replace('\\', "/");
+
         // Resolve the project row the session will reference (session.project_id
         // FK). A real template already carries opencode's own project row (with
         // all its version-specific NOT NULL columns populated); reuse its id and
@@ -490,7 +502,7 @@ impl OpenCodeSessionWriter {
                 conn.execute(
                     "INSERT INTO project (id, worktree, time_created, time_updated) \
                      VALUES ('global', ?1, ?2, ?2)",
-                    params![directory, base_ms],
+                    params![worktree, base_ms],
                 )
                 .map_err(|e| map_err("insert opencode project row", e))?;
                 "global".to_string()
@@ -499,7 +511,7 @@ impl OpenCodeSessionWriter {
         };
         conn.execute(
             "UPDATE project SET worktree = ?1 WHERE id = ?2",
-            params![directory, project_id],
+            params![worktree, project_id],
         )
         .map_err(|e| map_err("update opencode project worktree", e))?;
 
@@ -510,7 +522,7 @@ impl OpenCodeSessionWriter {
                 session_id,
                 project_id,
                 "ah-resume",
-                directory,
+                worktree,
                 "ah-resume",
                 version,
                 base_ms,
