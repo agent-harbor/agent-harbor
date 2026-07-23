@@ -701,6 +701,91 @@ mod tests {
         );
     }
 
+    // === OT6 verification test ===
+    // ah-db://$org/<name> and ah-db://$team/<name> resolve to DISTINCT entities —
+    // the caller's current org and active team respectively — even when the two
+    // scopes hold a virtual file of the *same name*. This proves the `$team`
+    // selector is wired to the active team (from the TeamContext/ScopeContext),
+    // not conflated with the org.
+    #[tokio::test]
+    async fn test_ah_db_org_and_team_resolve_distinct_entities() {
+        let db = Database::open_in_memory().await.unwrap();
+        // Same file name in both scopes, different content + different team keys.
+        seed_virtual_file(&db, FileScope::Org, "", "constraints.md", "ORG CONSTRAINTS").await;
+        seed_virtual_file(
+            &db,
+            FileScope::Team,
+            "team-blue",
+            "constraints.md",
+            "BLUE TEAM CONSTRAINTS",
+        )
+        .await;
+        seed_virtual_file(
+            &db,
+            FileScope::Team,
+            "team-red",
+            "constraints.md",
+            "RED TEAM CONSTRAINTS",
+        )
+        .await;
+
+        let ah_lib = AhLib::embedded();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Caller whose active team is "team-blue".
+        let blue_scope = ScopeContext {
+            org_id: ORG.to_string(),
+            team_key: Some("team-blue".to_string()),
+            ..Default::default()
+        };
+        let resolver = FileRefResolver::new(Some(db.pool()), blue_scope, &ah_lib, tmp.path());
+
+        // $org resolves to the org entity's file.
+        let org = resolver
+            .resolve("ah-db://$org/constraints.md")
+            .await
+            .unwrap()
+            .expect("org virtual file resolves");
+        assert_eq!(org.content, "ORG CONSTRAINTS");
+        assert_eq!(org.source, FileRefSource::VirtualFile);
+
+        // $team resolves to the ACTIVE team's file — distinct from the org file
+        // and from the other team's identically-named file.
+        let team = resolver
+            .resolve("ah-db://$team/constraints.md")
+            .await
+            .unwrap()
+            .expect("team virtual file resolves");
+        assert_eq!(team.content, "BLUE TEAM CONSTRAINTS");
+        assert_ne!(
+            team.content, org.content,
+            "org and team must be distinct entities"
+        );
+
+        // A caller whose active team is "team-red" gets the red team's file for
+        // the same reference — the selector tracks the active team.
+        let red_scope = ScopeContext {
+            org_id: ORG.to_string(),
+            team_key: Some("team-red".to_string()),
+            ..Default::default()
+        };
+        let ah_lib2 = AhLib::embedded();
+        let red_resolver = FileRefResolver::new(Some(db.pool()), red_scope, &ah_lib2, tmp.path());
+        let red_team = red_resolver
+            .resolve("ah-db://$team/constraints.md")
+            .await
+            .unwrap()
+            .expect("red team virtual file resolves");
+        assert_eq!(red_team.content, "RED TEAM CONSTRAINTS");
+        // $org is unchanged regardless of the active team.
+        let red_org = red_resolver
+            .resolve("ah-db://$org/constraints.md")
+            .await
+            .unwrap()
+            .expect("org virtual file resolves");
+        assert_eq!(red_org.content, "ORG CONSTRAINTS");
+    }
+
     // === CFG7 verification test ===
     // ah-lib://<path> resolves through the overlay chain (overlay → base →
     // embedded).

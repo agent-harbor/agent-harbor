@@ -774,7 +774,8 @@ fn print_json_with_provenance(
 fn format_scope(scope: config_core::Scope) -> &'static str {
     match scope {
         config_core::Scope::System => "system",
-        config_core::Scope::DbOrgTeam => "db-org-team",
+        config_core::Scope::DbOrg => "db-org",
+        config_core::Scope::DbTeam => "db-team",
         config_core::Scope::User => "user",
         config_core::Scope::DbWorkspace => "db-workspace",
         config_core::Scope::Repo => "repo",
@@ -923,7 +924,7 @@ mod tests {
     fn test_explain_reports_db_layer_fragment_and_pin() {
         let temp = tempfile::tempdir().unwrap();
         let injected = vec![InjectedLayer::with_fragment_and_pins(
-            Scope::DbOrgTeam,
+            Scope::DbOrg,
             serde_json::json!({ "org-authority": "strict" }),
             "org",
             ["org-authority".to_string()],
@@ -933,11 +934,11 @@ mod tests {
         let out = render_explain("org-authority", &resolved);
 
         assert!(
-            out.contains("Winning scope: db-org-team"),
+            out.contains("Winning scope: db-org"),
             "explain must report the winning DB layer:\n{out}"
         );
         assert!(
-            out.contains("Database layer: db-org-team"),
+            out.contains("Database layer: db-org"),
             "explain must name the database layer:\n{out}"
         );
         assert!(
@@ -945,7 +946,7 @@ mod tests {
             "explain must name the owning fragment:\n{out}"
         );
         assert!(
-            out.contains("Pin state: PINNED by db-org-team"),
+            out.contains("Pin state: PINNED by db-org"),
             "explain must report the pin state and binding scope:\n{out}"
         );
     }
@@ -968,10 +969,10 @@ mod tests {
             cli_config: None,
         };
 
-        // The org/team fragment pins `sandbox.allow-network = false` from a
-        // foundational (DbOrgTeam) scope, so the repo relaxation is dropped.
+        // The org fragment pins `sandbox.allow-network = false` from a
+        // foundational (DbOrg) scope, so the repo relaxation is dropped.
         let injected = vec![InjectedLayer::with_fragment_and_pins(
-            Scope::DbOrgTeam,
+            Scope::DbOrg,
             serde_json::json!({ "sandbox": { "allow-network": false } }),
             "org",
             ["sandbox.allow-network".to_string()],
@@ -1011,7 +1012,7 @@ mod tests {
             "explain-security must report the effective (pinned) value:\n{out}"
         );
         assert!(
-            out.contains("database layer: db-org-team") && out.contains("owning fragment: org"),
+            out.contains("database layer: db-org") && out.contains("owning fragment: org"),
             "explain-security must attribute a DB-sourced key to its layer/fragment:\n{out}"
         );
         assert!(
@@ -1019,7 +1020,7 @@ mod tests {
             "explain-security must surface the dropped override (requested vs effective):\n{out}"
         );
         assert!(
-            out.contains("ENFORCED (pinned by db-org-team"),
+            out.contains("ENFORCED (pinned by db-org"),
             "explain-security must report the pin outcome:\n{out}"
         );
     }
@@ -1048,9 +1049,9 @@ mod tests {
         };
 
         let injected = vec![
-            // Org/team authority pins the security key from a foundational scope.
+            // Org authority pins the security key from a foundational scope.
             InjectedLayer::with_fragment_and_pins(
-                Scope::DbOrgTeam,
+                Scope::DbOrg,
                 serde_json::json!({ "sandbox": { "allow-network": false } }),
                 "org",
                 ["sandbox.allow-network".to_string()],
@@ -1113,7 +1114,7 @@ mod tests {
         );
         assert!(
             sec.contains("effective value: false")
-                && sec.contains("ENFORCED (pinned by db-org-team")
+                && sec.contains("ENFORCED (pinned by db-org")
                 && sec.contains("requested override dropped by pin: repo requested true"),
             "explain-security must show the org pin dropping the repo relaxation:\n{sec}"
         );

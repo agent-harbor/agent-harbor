@@ -37,16 +37,18 @@ use crate::db_time::{backend_is_postgres, db_now};
 use crate::dialect::portable;
 
 /// A database configuration **layer** — the position a fragment occupies in the
-/// cross-layer precedence order (Configuration.md §"Database layers"). Team and
-/// org fragments share one precedence tier (`DbOrgTeam` in `config_core`); this
-/// enum distinguishes them for storage/selection, and the caller maps a
-/// [`FragmentScope`] to the `config_core::Scope` it injects at.
+/// cross-layer precedence order (Configuration.md §"Database layers"). Org and
+/// team fragments occupy **distinct** precedence tiers (`DbOrg` and `DbTeam` in
+/// `config_core`, OT6); this enum distinguishes them for storage/selection, and
+/// the caller maps a [`FragmentScope`] to the `config_core::Scope` it injects
+/// at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FragmentScope {
-    /// Org-wide values. The org/team database layer.
+    /// Org-wide values. The broadest database tier (`DbOrg`), just above System.
     Org,
-    /// Team values, selected by the caller's team membership; merged over the
-    /// org fragment within the org/team database layer.
+    /// Team values, selected by the caller's active team; injected at the
+    /// higher `DbTeam` tier so they merge over the org fragment, while an org
+    /// pin still binds the team tier.
     Team,
     /// Values for one workspace. Below the repository tier.
     Workspace,

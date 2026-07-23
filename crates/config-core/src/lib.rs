@@ -923,7 +923,7 @@ plugins = true
     /// [`load_all_with_injected`].
     ///
     /// Layer lattice (low → high):
-    /// `System < DbOrgTeam < User < DbWorkspace < Repo < DbRepo < RepoUser`.
+    /// `System < DbOrg < DbTeam < User < DbWorkspace < Repo < DbRepo < RepoUser`.
     /// Each injected layer sets a distinct key plus a shared `contested` key, so
     /// the highest-precedence setter of `contested` (DbRepo here) must win, while
     /// each layer's exclusive key survives.
@@ -955,7 +955,7 @@ plugins = true
 
         let injected = vec![
             InjectedLayer::with_fragment(
-                DbOrgTeam,
+                DbOrg,
                 serde_json::json!({ "org-only": "from-org", "contested": "db-org" }),
                 "org",
             ),
@@ -985,7 +985,7 @@ plugins = true
         assert_eq!(resolved.provenance.winner["contested"], DbRepo);
 
         // Provenance names the owning fragment for a database-sourced key.
-        assert_eq!(resolved.provenance.winner["org-only"], DbOrgTeam);
+        assert_eq!(resolved.provenance.winner["org-only"], DbOrg);
         assert_eq!(resolved.provenance.fragment["org-only"], "org");
         assert_eq!(resolved.provenance.winner["ws-only"], DbWorkspace);
         assert_eq!(resolved.provenance.fragment["dbrepo-only"], "repo");

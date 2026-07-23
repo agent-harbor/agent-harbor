@@ -303,29 +303,47 @@
 
 ** OT6: Config org/team tier split
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: OT2
    :external_prereqs: Configuration-System-Reform.milestones.org
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Split the config reform's combined org/team layer into distinct org and
+    - [X] Split the config reform's combined org/team layer into distinct org and
       team tiers (org broader/lower precedence, higher pin-trust; team more
       specific/higher precedence, subordinate to org pins).
-    - [ ] Resolve `config_fragments.scope = 'team'` against the real `teams` entity
+      (config-core `Scope::DbOrgTeam` → `DbOrg` + `DbTeam`, ordered
+      `System < DbOrg < DbTeam < User < …`. Because CFG1 masking is
+      foundation-upward, an org-tier `enforced` key masks a conflicting team-tier
+      value (org wins, `pinned_by = DbOrg`, dropped team override recorded). All
+      `DbOrgTeam` uses migrated: config-core lib.rs/tests, ah-rest-server config.rs
+      `fragment_scope_to_config_scope` (Org⇒DbOrg, Team⇒DbTeam), ah-cli
+      config_commands.rs/rest_branch_cmd.rs, ah-extras floor.rs; string tags
+      db-org-team → db-org/db-team. Normative precedence updated in
+      Configuration.md.)
+    - [X] Resolve `config_fragments.scope = 'team'` against the real `teams` entity
       and `scope = 'org'` against the organization; the `ah-db://$org/…` /
       `ah-db://$team/…` file-reference schemes resolve to the caller's current org
       and active team respectively.
-    - [ ] `ah config --explain` attributes values and pins to the org vs team tier.
+      (`assemble_db_injected_layers` emits a distinct DbOrg (org fragment) and
+      DbTeam (active-team fragment) layer; the CFG7 `$team` selector was already
+      wired to the active team via `ScopeContext.team_key` — a distinct-entities
+      test was added.)
+    - [X] `ah config --explain` attributes values and pins to the org vs team tier.
+      (`render_explain`/`render_explain_security` route the winning scope through
+      the split `format_scope`, printing `db-org` vs `db-team` — no new logic
+      needed beyond the split.)
 
 *** Verification
     - test_name: test_config_org_and_team_tiers_distinct
       description: Ordinary merge and provenance distinguish the org tier from the team tier at their precedence positions; an org pin binds the team tier.
-      status: pending
+      status: passing
+      file: crates/config-core/tests/cfg1_db_layers.rs
     - test_name: test_ah_db_org_and_team_resolve_distinct_entities
       description: ah-db://$org/<name> and ah-db://$team/<name> resolve to the caller's org and active-team fragments/files respectively.
-      status: pending
+      status: passing
+      file: crates/ah-file-ref/src/lib.rs
 
 ** OT7: Commercial-WebUI team management + usage rollup
    :PROPERTIES:

@@ -887,7 +887,9 @@ use config_core::{InjectedLayer, Scope};
 pub struct DbLayerSelectors<'a> {
     /// Owning tenant/organization id (the `org_id` column / RLS key).
     pub org_id: &'a str,
-    /// The caller's team key, if a team fragment should be merged.
+    /// The caller's **active team** key, if a team fragment should be merged.
+    /// Sourced from the request's OT2 `TeamContext` (`team()`); `None` ⇒
+    /// org-level (no team tier). Injected at the [`Scope::DbTeam`] tier.
     pub team_key: Option<&'a str>,
     /// The session's workspace key, if a workspace fragment applies.
     pub workspace_key: Option<&'a str>,
@@ -896,12 +898,16 @@ pub struct DbLayerSelectors<'a> {
 }
 
 /// Map a database [`FragmentScope`] to the `config_core` precedence position it
-/// is injected at. Org and team fragments share the single org/team tier
-/// ([`Scope::DbOrgTeam`]); a team fragment merges over the org fragment within
-/// that tier (Configuration.md §"Organization/team layer").
+/// is injected at. Org and team fragments occupy **distinct** tiers (OT6): the
+/// org fragment injects at the broader, lower-precedence [`Scope::DbOrg`] tier
+/// and the team fragment at the more-specific, higher-precedence
+/// [`Scope::DbTeam`] tier just above it. A team value therefore merges over the
+/// org value, while an org pin binds the team tier (Configuration.md
+/// §"Organization layer" / "Team layer").
 pub fn fragment_scope_to_config_scope(scope: FragmentScope) -> Scope {
     match scope {
-        FragmentScope::Org | FragmentScope::Team => Scope::DbOrgTeam,
+        FragmentScope::Org => Scope::DbOrg,
+        FragmentScope::Team => Scope::DbTeam,
         FragmentScope::Workspace => Scope::DbWorkspace,
         FragmentScope::Repo => Scope::DbRepo,
     }
@@ -916,8 +922,11 @@ pub fn fragment_scope_to_config_scope(scope: FragmentScope) -> Scope {
 /// Fragments are namespace-disjoint by convention, so injecting them
 /// individually at the same scope yields the same effective document as the
 /// unioned layer, while preserving each fragment's `enforced` pins. Org
-/// fragments are pushed before team fragments so a team value merges over the
-/// org value within the shared org/team tier.
+/// fragments inject at the [`Scope::DbOrg`] tier and team fragments at the
+/// higher [`Scope::DbTeam`] tier (OT6), so a team value merges over the org
+/// value while an org pin binds the team tier. The active team is selected by
+/// [`DbLayerSelectors::team_key`], sourced from the request's OT2
+/// `TeamContext`.
 pub async fn assemble_db_injected_layers(
     db: &Database,
     selectors: &DbLayerSelectors<'_>,
@@ -1765,11 +1774,12 @@ mod toml_tests {
         assert!(!DeploymentMode::SingleUser.requires_jwt());
     }
 
-    /// CFG3 end-to-end: the server-side session config resolution fetches the
-    /// database fragments from the store and injects them at their CFG1
-    /// precedence positions, so an org/team + workspace + repo database layer
-    /// all reach the merged configuration, with a DbRepo value shadowing a
-    /// differing in-tree repo value reported as a conflict.
+    /// CFG3/OT6 end-to-end: the server-side session config resolution fetches the
+    /// database fragments from the store and injects them at their precedence
+    /// positions, so the distinct org (DbOrg) + team (DbTeam) + workspace + repo
+    /// database layers all reach the merged configuration — the team tier merging
+    /// over the org tier while an org pin binds it — with a DbRepo value shadowing
+    /// a differing in-tree repo value reported as a conflict.
     #[tokio::test]
     async fn resolve_session_config_injects_db_layers_end_to_end() {
         use ah_local_db::{Database as Db, NewConfigFragment};
@@ -1789,6 +1799,25 @@ mod toml_tests {
                     document: serde_json::json!({ "org": { "name": "Acme" } }),
                     enforced: vec!["org.name".to_string()],
                     updated_by: Some("admin".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        // Team layer fragment (owns a `team` subtree, and tries to override the
+        // org-pinned `org.name` — which the org pin must mask).
+        store
+            .upsert_fragment(
+                org,
+                &NewConfigFragment {
+                    scope: FragmentScope::Team,
+                    scope_key: "team-1".to_string(),
+                    fragment_name: "team".to_string(),
+                    document: serde_json::json!({
+                        "team": { "name": "Rockets" },
+                        "org": { "name": "TeamOverrideAttempt" },
+                    }),
+                    enforced: vec![],
+                    updated_by: None,
                 },
             )
             .await
@@ -1838,7 +1867,7 @@ mod toml_tests {
 
         let selectors = DbLayerSelectors {
             org_id: org,
-            team_key: None,
+            team_key: Some("team-1"),
             workspace_key: Some("ws-1"),
             repo_key: Some("repo-1"),
         };
@@ -1847,6 +1876,22 @@ mod toml_tests {
         // Each database layer reached the merged configuration.
         assert_eq!(resolved.json["org"]["name"], "Acme");
         assert_eq!(resolved.json["ui"], "tui");
+        // The team tier is distinct from the org tier and reaches the merge.
+        assert_eq!(resolved.json["team"]["name"], "Rockets");
+        assert_eq!(
+            resolved.provenance.winner["team.name"],
+            config_core::Scope::DbTeam
+        );
+        assert_eq!(
+            resolved.provenance.winner["org.name"],
+            config_core::Scope::DbOrg
+        );
+        // The org pin binds the team tier: the team's override of the pinned
+        // `org.name` is masked and the org value wins.
+        assert_eq!(
+            resolved.provenance.pinned_by["org.name"],
+            config_core::Scope::DbOrg
+        );
         // DbRepo wins over the in-tree repo value...
         assert_eq!(resolved.json["repo"]["task-runner"], "just");
         // ...and the disagreement is reported as a conflict warning.

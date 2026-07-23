@@ -64,11 +64,15 @@ Precedence order for **ordinary preferences** (highest to lowest):
 6. **Repo scope** — `<repo>/.agents/config.toml`
 7. **DB workspace scope** — database workspace-level layer
 8. **User scope** — `~/.config/agent-harbor/config.toml` (or `$AH_HOME/config.toml`)
-9. **DB org/team scope** — database org/team-level layer. Higher priority
-   than the system scope (an org-wide default beats a machine default), but still
-   subject to any **non-overridable pins** set by the system scope (see
-   [Non-overridable pins](#non-overridable-pins-generalized)).
-10. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
+9. **DB team scope** — database team-level layer. The more-specific of the two
+   organization tiers; higher priority than the DB org scope so a team value
+   refines an org value, but subject to any org (or system) pins.
+10. **DB org scope** — database organization-level layer. Higher priority than
+    the system scope (an org-wide default beats a machine default), but still
+    subject to any **non-overridable pins** set by the system scope (see
+    [Non-overridable pins](#non-overridable-pins-generalized)). Because pins mask
+    foundation-upward, an org pin binds the higher DB team scope.
+11. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
 
 The database layers are absent in a purely local/OSS run with no server; there,
 the order collapses to the original file/env/CLI chain. When a `remote-server`
@@ -205,16 +209,18 @@ first being the commercial WebUI org/people/grants editor, see
 
 #### Database layers
 
-The database contributes three layers, positioned in the precedence order in
+The database contributes four layers, positioned in the precedence order in
 [Configuration Layers and Precedence](#configuration-layers-and-precedence):
 
-- **Organization/team layer** — org-wide values. Higher priority than the System
-  file scope, lower than User. Org-scoped values and team-scoped values live in
-  the same layer: a team fragment is selected by the caller's team membership and
-  merged over the org fragment within this layer. (Team is not a separate
-  precedence tier; it is a refinement inside the org/team layer.) The
-  organization/team separation splits this into distinct organization and team
-  tiers — see [Organizations-and-Teams.md](Organizations-and-Teams.md).
+- **Organization layer** — org-wide values. The broadest, most-foundational
+  database tier: higher priority than the System file scope, lower than the Team
+  layer. Higher pin-trust — an org pin binds the team tier above it. Owns the
+  `org` fragment.
+- **Team layer** — values for the caller's **active team**, selected by the
+  request's team context. The more-specific tier: it sits just above the
+  organization layer, so a team value refines (merges over) an org value, but an
+  org pin still binds it (foundation-upward masking). See
+  [Organizations-and-Teams.md](Organizations-and-Teams.md).
 - **Workspace layer** — values for one workspace. Below the repository tier.
 - **Repo layer** — values for one repository, held in the database rather than
   in-tree. **Higher priority than the in-tree repo scope**, so an admin can

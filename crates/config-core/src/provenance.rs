@@ -9,19 +9,31 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Configuration scope precedence order.
 ///
 /// `Ord` **is** precedence: a variant that sorts *higher* wins the ordinary
-/// merge against a variant that sorts lower. The three `Db*` variants are the
-/// database configuration source (org/team, workspace, and repository), injected
+/// merge against a variant that sorts lower. The four `Db*` variants are the
+/// database configuration source (org, team, workspace, and repository), injected
 /// as pre-built JSON at the positions defined in Configuration.md
 /// (§"Configuration Layers and Precedence"):
 ///
-/// `System < DbOrgTeam < User < DbWorkspace < Repo < DbRepo < RepoUser < Env <
-/// CliConfig < Flags`.
+/// `System < DbOrg < DbTeam < User < DbWorkspace < Repo < DbRepo < RepoUser <
+/// Env < CliConfig < Flags`.
+///
+/// The organization tier ([`Scope::DbOrg`]) sits just above `System` — the
+/// broadest, most-foundational database tier — and the team tier
+/// ([`Scope::DbTeam`]) sits just above it. Team is more specific and so wins the
+/// ordinary merge; but because CFG1's universal pins mask foundation-upward, an
+/// `org`-tier pin binds the team tier (an org pin cannot be overridden by a team
+/// value).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Scope {
     /// `/etc/agent-harbor/config.toml` (machine defaults, lowest precedence).
     System,
-    /// Database organization/team layer — higher than System, lower than User.
-    DbOrgTeam,
+    /// Database **organization** layer — the broadest database tier, just above
+    /// System and below the team tier. Higher pin-trust: an org pin binds the
+    /// team tier.
+    DbOrg,
+    /// Database **team** layer — more specific than the org tier and just above
+    /// it, subordinate to org pins. Below User.
+    DbTeam,
     /// `~/.config/agent-harbor/config.toml`.
     User,
     /// Database workspace layer — below the repository tier.
@@ -43,7 +55,10 @@ pub enum Scope {
 impl Scope {
     /// Whether this scope is one of the database-sourced layers.
     pub fn is_database(self) -> bool {
-        matches!(self, Scope::DbOrgTeam | Scope::DbWorkspace | Scope::DbRepo)
+        matches!(
+            self,
+            Scope::DbOrg | Scope::DbTeam | Scope::DbWorkspace | Scope::DbRepo
+        )
     }
 }
 
