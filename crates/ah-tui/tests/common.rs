@@ -148,6 +148,20 @@ pub fn format_log_hint(log_path: &std::path::Path, log: &mut std::fs::File) -> S
 
 /// Build a ViewModel with test enumerators for predictable test data
 pub fn build_view_model() -> ViewModel {
+    build_view_model_internal(false)
+}
+
+/// Build a ViewModel whose background-loading channels are available.
+///
+/// Most tests should use [`build_view_model`] so generated cases cannot create
+/// unbounded worker churn. This variant is reserved for tests that explicitly
+/// exercise the asynchronous loading lifecycle.
+#[allow(dead_code)]
+pub fn build_view_model_with_background_loading() -> ViewModel {
+    build_view_model_internal(true)
+}
+
+fn build_view_model_internal(with_background_loading: bool) -> ViewModel {
     // Use test enumerators for predictable test data
     let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
         Arc::new(TestWorkspaceFilesEnumerator::new(vec![
@@ -182,21 +196,41 @@ pub fn build_view_model() -> ViewModel {
     };
     let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
 
-    let mut vm = ViewModel::new_with_background_loading_and_current_repo(
-        workspace_files,
-        workspace_workflows,
-        workspace_terms,
-        task_manager,
-        repositories_enumerator,
-        branches_enumerator,
-        agents_enumerator,
-        settings,
-        TuiConfig::default(),
-        None,
-        ui_tx,
-    );
+    // Proptests construct hundreds of ViewModels. Keep the default path
+    // synchronous instead of provisioning repository, branch, agent, file,
+    // and workflow workers that can starve one another under a full nextest
+    // run. Tests of the loading lifecycle opt in explicitly.
+    let mut vm = if with_background_loading {
+        ViewModel::new_with_background_loading_and_current_repo(
+            workspace_files,
+            workspace_workflows,
+            workspace_terms,
+            task_manager,
+            repositories_enumerator,
+            branches_enumerator,
+            agents_enumerator,
+            settings,
+            TuiConfig::default(),
+            None,
+            ui_tx,
+        )
+    } else {
+        ViewModel::new(
+            workspace_files,
+            workspace_workflows,
+            workspace_terms,
+            task_manager,
+            repositories_enumerator,
+            branches_enumerator,
+            agents_enumerator,
+            settings,
+            TuiConfig::default(),
+            ui_tx,
+        )
+    };
 
-    // Manually populate available models for test (since background loading is async)
+    // The no-background constructor intentionally leaves models for the test
+    // fixture to seed synchronously.
     let catalog = ah_core::agent_catalog::RemoteAgentCatalog::default_catalog();
     vm.available_models =
         catalog.agents.into_iter().map(|metadata| metadata.to_agent_choice()).collect();
@@ -244,7 +278,7 @@ pub fn build_view_model_with_terms_and_settings(
         ));
     let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
 
-    let mut vm = ViewModel::new_with_background_loading_and_current_repo(
+    let mut vm = ViewModel::new(
         workspace_files,
         workspace_workflows,
         workspace_terms,
@@ -254,11 +288,11 @@ pub fn build_view_model_with_terms_and_settings(
         agents_enumerator,
         settings,
         TuiConfig::default(),
-        None,
         ui_tx,
     );
 
-    // Manually populate available models for test (since background loading is async)
+    // The no-background constructor intentionally leaves models for the test
+    // fixture to seed synchronously.
     let catalog = ah_core::agent_catalog::RemoteAgentCatalog::default_catalog();
     vm.available_models =
         catalog.agents.into_iter().map(|metadata| metadata.to_agent_choice()).collect();
@@ -626,7 +660,7 @@ pub fn build_view_model_with_config(settings: Settings, tui_config: TuiConfig) -
         ));
     let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
 
-    let mut vm = ViewModel::new_with_background_loading_and_current_repo(
+    let mut vm = ViewModel::new(
         workspace_files,
         workspace_workflows,
         workspace_terms,
@@ -636,7 +670,6 @@ pub fn build_view_model_with_config(settings: Settings, tui_config: TuiConfig) -
         agents_enumerator,
         settings,
         tui_config,
-        None,
         ui_tx,
     );
 

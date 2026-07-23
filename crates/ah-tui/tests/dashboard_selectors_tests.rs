@@ -133,7 +133,9 @@ fn test_repository_modal_accepts_existing_directory_path() {
 async fn test_repository_modal_populates_after_background_load() {
     let (mut log, log_path) = common::create_test_log("repository_modal_populates_after_load");
 
-    let mut vm = common::build_view_model();
+    // This test exercises the background-loading lifecycle itself, so opt in
+    // to the channels that the default synchronous property-test fixture omits.
+    let mut vm = common::build_view_model_with_background_loading();
     vm.repositories_enumerator = Arc::new(FixedRepositoriesEnumerator::new(vec![
         Repository {
             id: "repo-1".to_string(),

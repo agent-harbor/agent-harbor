@@ -9,21 +9,28 @@
 use ah_rest_server::{Server, config::ServerConfig, dependencies::DefaultServerDependencies};
 use serde_json::Value;
 use serial_test::serial;
-use std::{net::TcpListener, time::Duration};
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
-/// Helper to spawn a test server with the given config
-async fn spawn_test_server_with_config(config: ServerConfig) -> (String, TempDir, JoinHandle<()>) {
+/// Spawn a test server with an atomically allocated loopback port.
+async fn spawn_test_server_with_config(
+    mut config: ServerConfig,
+) -> (String, TempDir, JoinHandle<()>) {
     let temp_dir = TempDir::new().unwrap();
     std::env::set_var("AH_HOME", temp_dir.path());
 
+    // Let `Server::bind` ask the kernel for a port and keep the resulting
+    // listener. Probing with a temporary listener and dropping it before
+    // `Server::run` introduces a TOCTOU race under the full parallel suite.
+    config.bind_addr.set_port(0);
     let state = DefaultServerDependencies::new(config.clone()).await.unwrap().into_state();
-    let server = Server::with_state(config.clone(), state).await.unwrap();
-    let base_url = format!("http://{}", config.bind_addr);
+    let server = Server::with_state(config, state).await.unwrap();
+    let bound_server = server.bind().await.expect("bind test server");
+    let base_url = format!("http://{}", bound_server.local_addr());
 
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        bound_server.serve().await.expect("server run");
     });
 
     // Wait for server to be ready
@@ -59,16 +66,11 @@ async fn wait_for_health(base_url: &str) {
 #[tokio::test]
 #[serial(ah_home)]
 async fn test_capabilities_endpoint_local() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("port");
-    drop(listener);
-
     let temp_dir_for_db = TempDir::new().unwrap();
     let db_path = temp_dir_for_db.path().join("test.db");
     let db_url = format!("sqlite:{}", db_path.display());
 
     let config = ServerConfig {
-        bind_addr: addr,
         enable_cors: true,
         database_path: db_url,
         // platform.enabled defaults to false → local mode.
@@ -105,16 +107,11 @@ async fn test_capabilities_endpoint_local() {
 #[tokio::test]
 #[serial(ah_home)]
 async fn test_platform_router_not_merged_local() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("port");
-    drop(listener);
-
     let temp_dir_for_db = TempDir::new().unwrap();
     let db_path = temp_dir_for_db.path().join("test.db");
     let db_url = format!("sqlite:{}", db_path.display());
 
     let config = ServerConfig {
-        bind_addr: addr,
         enable_cors: true,
         database_path: db_url,
         // platform.enabled defaults to false → the platform router block in
@@ -154,16 +151,11 @@ async fn test_platform_router_not_merged_local() {
 #[tokio::test]
 #[serial(ah_home)]
 async fn test_capabilities_local_mode() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("port");
-    drop(listener);
-
     let temp_dir_for_db = TempDir::new().unwrap();
     let db_path = temp_dir_for_db.path().join("test.db");
     let db_url = format!("sqlite:{}", db_path.display());
 
     let config = ServerConfig {
-        bind_addr: addr,
         enable_cors: true,
         database_path: db_url,
         // platform.enabled defaults to false
@@ -199,16 +191,11 @@ async fn test_capabilities_local_mode() {
 #[tokio::test]
 #[serial(ah_home)]
 async fn test_capabilities_sharing_default_conservative() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("port");
-    drop(listener);
-
     let temp_dir_for_db = TempDir::new().unwrap();
     let db_path = temp_dir_for_db.path().join("test.db");
     let db_url = format!("sqlite:{}", db_path.display());
 
     let config = ServerConfig {
-        bind_addr: addr,
         enable_cors: true,
         database_path: db_url,
         // sharing defaults to unset default/max scopes.
@@ -241,16 +228,11 @@ async fn test_capabilities_sharing_default_conservative() {
 async fn test_capabilities_sharing_reflects_config() {
     use ah_config_types::sharing::{ShareScope, SharingConfig};
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("port");
-    drop(listener);
-
     let temp_dir_for_db = TempDir::new().unwrap();
     let db_path = temp_dir_for_db.path().join("test.db");
     let db_url = format!("sqlite:{}", db_path.display());
 
     let config = ServerConfig {
-        bind_addr: addr,
         enable_cors: true,
         database_path: db_url,
         sharing: SharingConfig {

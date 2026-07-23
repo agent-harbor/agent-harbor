@@ -33,6 +33,12 @@ endpoints:
         extras_rest_lifecycle_covers_management_and_marketplace_routes,
         browse_marketplace_lists_published_extras_with_capability_surface,
       ]
+  - endpoint: POST /api/v1/config/reload
+    scenarios:
+      [
+        verify_config_reload_marketplace_subsystem_rescans_and_diffs,
+        verify_config_reload_requires_admin,
+      ]
   - endpoint: POST /api/v1/tasks
     scenarios:
       [complete-rest-m1-task-details-prompt-and-stop, complete-rest-m3-single-host-fleet-pin]
