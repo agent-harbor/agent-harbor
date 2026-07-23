@@ -518,8 +518,45 @@ impl AgentExecutor for OpenCode {
             cmd.env("ANTHROPIC_API_KEY", api_key);
         }
 
+        // Resolve the effective `--model` argument.
+        //
+        // OpenCode addresses models as `provider/model` and REJECTS any model
+        // that isn't registered on a known provider (`ProviderModelNotFoundError`).
+        // A custom `--llm-api` endpoint (`config.api_server`) serving an arbitrary
+        // bare model name (e.g. `local-default`) therefore can't be selected by
+        // setting OPENAI_BASE_URL + `--model local-default` alone — OpenCode has no
+        // provider offering that model.
+        //
+        // When we have a custom endpoint and a bare model name (no `/`), synthesize
+        // an OpenAI-compatible provider named `local` via OPENCODE_CONFIG_CONTENT
+        // (highest-priority inline config, deep-merged over user config) that
+        // registers exactly this model against the endpoint, then reference it as
+        // `local/<model>`. Models that already carry a `provider/` prefix, or
+        // launches without a custom endpoint, are passed through unchanged.
+        let effective_model = match (&config.api_server, &config.model) {
+            (Some(api_server), Some(model)) if !model.contains('/') => {
+                let mut options = serde_json::json!({ "baseURL": api_server });
+                if let Some(api_key) = &config.api_key {
+                    options["apiKey"] = serde_json::Value::String(api_key.clone());
+                }
+                let provider_config = serde_json::json!({
+                    "provider": {
+                        "local": {
+                            "npm": "@ai-sdk/openai-compatible",
+                            "name": "Local (ah --llm-api)",
+                            "options": options,
+                            "models": { model: {} },
+                        }
+                    }
+                });
+                cmd.env("OPENCODE_CONFIG_CONTENT", provider_config.to_string());
+                Some(format!("local/{model}"))
+            }
+            (_, model) => model.clone(),
+        };
+
         // Add model specification if provided
-        if let Some(model) = &config.model {
+        if let Some(model) = &effective_model {
             cmd.arg("--model");
             cmd.arg(model);
         }
@@ -774,6 +811,72 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--model", "openai/gpt-4o"]));
         assert!(args.windows(2).any(|w| w == ["--", "write a file"]));
         assert!(!args.contains(&"--prompt".to_string()));
+    }
+
+    /// A custom `--llm-api` endpoint serving a bare model name (no `provider/`
+    /// prefix) must be turned into a synthesized OpenAI-compatible `local`
+    /// provider so OpenCode accepts the model instead of raising
+    /// `ProviderModelNotFoundError`.
+    #[tokio::test]
+    async fn test_opencode_synthesizes_local_provider_for_bare_model() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = OpenCode {
+            binary_path: "opencode".to_string(),
+        };
+        let mut config = test_config(home.path(), work.path());
+        config.api_server = Some("http://high-mem-server.local:18081/v1".to_string());
+        config.model = Some("local-default".to_string());
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        // Model is addressed under the synthesized `local` provider.
+        assert!(args.windows(2).any(|w| w == ["--model", "local/local-default"]));
+
+        // The provider block is injected via OPENCODE_CONFIG_CONTENT and
+        // registers exactly this model against the custom endpoint.
+        let content = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| k.to_str() == Some("OPENCODE_CONFIG_CONTENT"))
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+            .expect("OPENCODE_CONFIG_CONTENT should be set");
+        let json: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(
+            json["provider"]["local"]["options"]["baseURL"],
+            "http://high-mem-server.local:18081/v1"
+        );
+        assert!(json["provider"]["local"]["models"].get("local-default").is_some());
+        assert_eq!(
+            json["provider"]["local"]["npm"],
+            "@ai-sdk/openai-compatible"
+        );
+    }
+
+    /// A model that already carries a `provider/` prefix (or a launch with no
+    /// custom endpoint) must be passed through untouched — no synthesized
+    /// provider block.
+    #[tokio::test]
+    async fn test_opencode_prefixed_model_passes_through_unchanged() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = OpenCode {
+            binary_path: "opencode".to_string(),
+        };
+        // test_config already uses model = "openai/gpt-4o" with a custom server.
+        let config = test_config(home.path(), work.path());
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert!(args.windows(2).any(|w| w == ["--model", "openai/gpt-4o"]));
+        assert!(
+            cmd.as_std()
+                .get_envs()
+                .all(|(k, _)| k.to_str() != Some("OPENCODE_CONFIG_CONTENT"))
+        );
     }
 
     #[tokio::test]
