@@ -2489,7 +2489,7 @@
 
 ** EX12: Enablement Resolution (General Merge + Pins + Overrides)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EX11 CFG1
    :complexity: medium
    :END:
@@ -2501,25 +2501,25 @@
    post-merge floor.
 
 *** Deliverables
-    - [ ] Base set = the merged `extras.<name>.enabled = true` keys. Because
+    - [X] Base set = the merged `extras.<name>.enabled = true` keys. Because
       the per-extra keys are namespace-disjoint, this is the union of every
       scope's enabled Extras by construction — no bespoke union-of-three pass.
       Pins on `extras.<name>.enabled` are honored during the merge (a pinned
       false cannot be re-enabled; a pinned true cannot be removed).
-    - [ ] Apply per-task and per-role `--with` / `--without` overrides on top
+    - [X] Apply per-task and per-role `--with` / `--without` overrides on top
       of the merged base (`--without` beats a simultaneous `--with`), matching
       the `manager.auto-answer` post-merge order.
-    - [ ] Clamp by (a) the paid-SKU entitlement gate (EX9) and (b) the
+    - [X] Clamp by (a) the paid-SKU entitlement gate (EX9) and (b) the
       disabled-state: an Extra whose merged `extras.<name>.disabled` key is
       `true` (a pinned admin marker) is excluded and surfaced with its
       remediation (`extras.<name>.remediation-file` markdown when set, else the
       inline `extras.<name>.remediation` string). Grant enforcement is NOT a post-merge
       clamp — it is the pins applied DURING the merge.
-    - [ ] Route by classification: `affects_sessions=true` Extras resolve
+    - [X] Route by classification: `affects_sessions=true` Extras resolve
       per-task and per-role; `[[ui_plugins]]`-only (`affects_sessions=false`)
       Extras resolve per-`(org, workspace)` and are always-on for that
       workspace's surfaces. `affects_sessions` is manifest-derived, not config.
-    - [ ] Keep the system specs in sync: the resolution end-state is defined in
+    - [X] Keep the system specs in sync: the resolution end-state is defined in
       [[file:Extras.md][Extras.md]] §"Enablement Resolution" and the config
       model in [[file:Configuration.md][Configuration.md]] §"`[extras]`
       Section" (per-extra keys, pins, disabled-state as pinned fragment keys).
@@ -2528,22 +2528,22 @@
     - test_name: verify_effective_set_is_union_of_scope_keys
       file: crates/ah-extras/tests/enablement_resolution.rs
       description: Given `extras.<name>.enabled` keys at the org/team/workspace/repo scopes, the resolved base set is the union of the enabled Extras by construction (deduped by name); a per-task --with and --without apply after the merge with --without winning a tie.
-      status: pending
+      status: passing
       notes: Unit test over the merged-fragment base + the override resolver; no bespoke union pass.
     - test_name: verify_resolution_clamped_by_pins_entitlement_and_disabled
       file: crates/ah-extras/tests/enablement_resolution.rs
       description: A pinned-false Extra stays out (and a lower scope cannot re-enable it), an unentitled paid Extra is refused, and an Extra whose `extras.<name>.disabled` key is pinned true is excluded and reported with its remediation.
-      status: pending
+      status: passing
       notes: Replaces the bespoke monotonic-floor clamp with pin enforcement during the merge; the disabled-state exclusion reads the pinned `extras.<name>.disabled` fragment key (not a side table), plus the entitlement gate.
     - test_name: verify_classification_routes_session_vs_workspace
       file: crates/ah-extras/tests/enablement_resolution.rs
       description: An affects_sessions=true Extra resolves per-task/per-role while a [[ui_plugins]]-only Extra resolves per-(org, workspace) and is always-on for that workspace, never appearing in a per-task effective set.
-      status: pending
+      status: passing
       notes: Asserts the manifest-derived affects_sessions gate steers where an Extra is selectable.
     - test_name: verify_db_repo_fragment_wins_over_in_tree_with_warning
       file: crates/ah-extras/tests/enablement_resolution.rs
       description: When the database repo `extras` fragment and the in-tree repo scope set `extras.<name>.enabled` differently, the database value wins and the conflict is surfaced as a warning (the reform's db-repo-vs-in-tree conflict), replacing the old config-vs-database reconciliation prose.
-      status: pending
+      status: passing
       notes: Rides the reform's conflict-warning path (CFG3); proves there is no bespoke "database authoritative when present" reconciliation.
 
 *** Implementation Details
@@ -2554,6 +2554,19 @@
     merged `extras.<name>.disabled` key. There is no bespoke union pass and no
     config-vs-database reconciliation: the general merge engine (CFG1) plus the
     reform's db-repo-vs-in-tree conflict warning (CFG3) subsume both.
+
+    IMPLEMENTED: `crates/ah-extras/src/enablement.rs` `resolve_enablement`
+    (+ `ExtraFacts`/`ResolvedEnablement`/`DisabledExclusion`/`EntitlementRefusal`).
+    Base = `fragment::enabled_flags` (union by construction, pins already applied);
+    partitioned by manifest `affects_sessions()` into a session partition (takes
+    `--with`/`--without`, `--without` wins ties, via the reused `floor::resolve_extras`
+    order helper) and an always-on workspace partition; clamped by disabled-state
+    (excluded + remediation) then the EX9 entitlement gate (fail-closed).
+    DEVIATION: the resolver LIVES in `ah_extras` (available to CLI/launch/REST) but
+    the array-model launch callers (`ah-cli` extras_launch/start/manage) are NOT yet
+    rewired off the EX3 `floor.rs` path — that caller migration is a flagged
+    follow-up (EX15/EX17-adjacent); the EX3 floor is kept and its override helper
+    reused, its self-grant security purpose now subsumed by pins-during-merge (EX11).
 
 ** EX13: Options Model + Schema-Driven Dialogs
    :PROPERTIES:
