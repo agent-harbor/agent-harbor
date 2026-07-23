@@ -380,12 +380,42 @@ impl<'a> ExecutorGatewayStore<'a> {
         now_unix: i64,
         requested_executor_id: Option<&str>,
     ) -> GatewayResult<Option<ExecutorGateway>> {
+        Ok(self
+            .query_active_for_tenant(cell_id, tenant_id, now_unix, requested_executor_id, true)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// List every live, non-revoked executor authorized for `tenant_id`.
+    ///
+    /// This is the inventory counterpart to [`Self::active_for_tenant`]: it
+    /// uses the exact same durable gateway-lease and active-SVID predicates,
+    /// but returns the complete tenant-scoped set in executor-id order.
+    pub async fn list_active_for_tenant(
+        &self,
+        cell_id: &str,
+        tenant_id: &str,
+        now_unix: i64,
+    ) -> GatewayResult<Vec<ExecutorGateway>> {
+        self.query_active_for_tenant(cell_id, tenant_id, now_unix, None, false).await
+    }
+
+    async fn query_active_for_tenant(
+        &self,
+        cell_id: &str,
+        tenant_id: &str,
+        now_unix: i64,
+        requested_executor_id: Option<&str>,
+        limit_one: bool,
+    ) -> GatewayResult<Vec<ExecutorGateway>> {
         let now = db_now(self.pool).await?;
         let requested_clause = if requested_executor_id.is_some() {
             " AND g.executor_id = ?"
         } else {
             ""
         };
+        let limit_clause = if limit_one { " LIMIT 1" } else { "" };
         let sql = portable(
             self.pool,
             &format!(
@@ -410,7 +440,7 @@ impl<'a> ExecutorGatewayStore<'a> {
                    )
                    {requested_clause}
                  ORDER BY g.executor_id
-                 LIMIT 1
+                 {limit_clause}
                 "#
             ),
         )
@@ -419,7 +449,8 @@ impl<'a> ExecutorGatewayStore<'a> {
         if let Some(executor_id) = requested_executor_id {
             query = query.bind(executor_id);
         }
-        query.fetch_optional(self.pool).await?.as_ref().map(row_to_gateway).transpose()
+        let rows = query.fetch_all(self.pool).await?;
+        rows.iter().map(row_to_gateway).collect()
     }
 
     /// List the gateway entries owned by `node_id`.

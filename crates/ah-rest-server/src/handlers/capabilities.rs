@@ -3,11 +3,13 @@
 
 //! Capability discovery endpoints
 
-use crate::ServerResult;
+use std::collections::HashSet;
+
 use crate::config::DeploymentMode;
 use crate::fleet_assignment::HostRegistry;
 use crate::state::AppState;
-use ah_local_db::TenantContext;
+use crate::{ServerError, ServerResult};
+use ah_local_db::{DEFAULT_CELL_ID, ExecutorGatewayStore, TenantContext};
 use ah_rest_api_contract::{
     AgentCapability, Executor, PaginationQuery, RuntimeCapability, RuntimeType,
 };
@@ -168,7 +170,7 @@ async fn list_executors_legacy(
 ) -> ServerResult<Json<ExecutorsListResponse>> {
     let tenant_id = tenant_ctx.tenant_id().as_str();
     let hosts = state.host_registry.get_available_hosts();
-    let all_executors: Vec<Executor> = hosts
+    let mut all_executors: Vec<Executor> = hosts
         .into_iter()
         .filter(|host| {
             state.config.deployment_mode == DeploymentMode::SingleUser
@@ -184,6 +186,49 @@ async fn list_executors_legacy(
             tenant_id: h.tenant_id.clone(),
         })
         .collect();
+
+    // Hosted BYO gateways and the public REST server are separate processes,
+    // so the REST process's in-memory host/presence registries cannot describe
+    // live operator executors. Use the same durable, tenant-scoped authority as
+    // task placement: a current gateway lease bound to an active issued SVID.
+    // This makes the WebUI inventory agree with the scheduler without trusting
+    // cleartext executor claims or leaking another tenant's executor ids.
+    if state.config.deployment_mode == DeploymentMode::MultiTenant
+        && state.config.platform.enabled
+        && state.config.platform.byo_executor_enabled
+    {
+        let gateways = ExecutorGatewayStore::new(state.db.pool())
+            .list_active_for_tenant(DEFAULT_CELL_ID, tenant_id, chrono::Utc::now().timestamp())
+            .await
+            .map_err(|err| {
+                tracing::error!(
+                    tenant_id,
+                    error = %err,
+                    "hosted BYO executor inventory authority is unavailable"
+                );
+                ServerError::Internal(
+                    "Hosted BYO executor inventory is temporarily unavailable".to_string(),
+                )
+            })?;
+        let mut known_ids: HashSet<String> =
+            all_executors.iter().map(|executor| executor.id.clone()).collect();
+        for gateway in gateways {
+            if known_ids.insert(gateway.executor_id.clone()) {
+                all_executors.push(Executor {
+                    id: gateway.executor_id,
+                    // Gateway ownership does not yet durably persist the
+                    // Hello platform labels. Keep those display-only fields
+                    // honest instead of guessing from the REST server host.
+                    os: "unknown".to_string(),
+                    arch: "unknown".to_string(),
+                    snapshot_capabilities: vec![],
+                    health: "healthy".to_string(),
+                    overlay: None,
+                    tenant_id: gateway.tenant_id,
+                });
+            }
+        }
+    }
 
     let total = all_executors.len();
     let page = pagination.page.unwrap_or(1).max(1);
