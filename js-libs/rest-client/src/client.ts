@@ -1928,7 +1928,11 @@ export class ApiClient {
       email: data.email,
       role: data.role,
       teamId,
-      teamRole: data.teamRole,
+      // Only forward `teamRole` when the caller set one — under
+      // `exactOptionalPropertyTypes` an explicit `undefined` is not assignable to
+      // the optional `teamRole?: string` field (the server defaults it to
+      // `member` when absent).
+      ...(data.teamRole !== undefined ? { teamRole: data.teamRole } : {}),
     });
   }
 
