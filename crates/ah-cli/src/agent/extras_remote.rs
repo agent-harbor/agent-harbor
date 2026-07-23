@@ -32,6 +32,7 @@
 //! See `specs/Public/Extras.md` §"Executors" and the `EX4` milestone in
 //! `specs/Public/Extras.milestones.org` (the remote-executor delivery task).
 
+use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -76,10 +77,37 @@ pub struct BundledFile {
 /// Returns `Ok(Some(bytes))` with the raw gzip-tar bundle otherwise (see
 /// [`encode_bundle`] for the env value). **Fails closed** on a translation /
 /// confinement error — nothing is delivered.
+///
+/// This is the no-option-override convenience: it resolves every Extra's
+/// `${options.<key>}` from the manifest's declared defaults only. The LIVE remote
+/// launch uses [`build_remote_extras_bundle_with_options`] to thread the SAME
+/// per-task option map the local seam builds (EX12/EX13), so a stored/per-task
+/// option value reaches the delivered artifacts.
 pub fn build_remote_extras_bundle(
     resolved: &[ResolvedExtra],
     agent: AgentSoftware,
     version: &str,
+) -> Result<Option<Vec<u8>>> {
+    build_remote_extras_bundle_with_options(resolved, agent, version, &BTreeMap::new())
+}
+
+/// Like [`build_remote_extras_bundle`], but threads the per-Extra **option
+/// override map** (`extra name → { key → value }`, EX12/EX13) into the translator
+/// so a stored/per-task option value reaches the delivered skill / MCP artifact
+/// via `${options.<key>}` interpolation — the remote-delivery mirror of the local
+/// seam's [`crate::agent::extras_launch::materialize_and_apply_with_options`].
+///
+/// The overrides are the resolved per-task option map the local path builds via
+/// [`crate::agent::extras_launch::build_launch_option_overrides`] (stored
+/// per-scope `extras.<name>.options.<key>` values with the per-task `--with
+/// name:key=value` overrides layered on top, per-task winning), so the remote
+/// executor materializes exactly the same interpolated artifacts the local
+/// executor would.
+pub fn build_remote_extras_bundle_with_options(
+    resolved: &[ResolvedExtra],
+    agent: AgentSoftware,
+    version: &str,
+    option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<Option<Vec<u8>>> {
     if resolved.is_empty() {
         return Ok(None);
@@ -90,12 +118,14 @@ pub fn build_remote_extras_bundle(
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
         .collect();
 
-    let outcome = extras_translate::translate(&sources, agent, version).with_context(|| {
-        format!(
-            "translating {} Extra(s) for remote delivery to {agent:?}",
-            resolved.len()
-        )
-    })?;
+    let outcome =
+        extras_translate::translate_with_options(&sources, agent, version, option_overrides)
+            .with_context(|| {
+                format!(
+                    "translating {} Extra(s) for remote delivery to {agent:?}",
+                    resolved.len()
+                )
+            })?;
 
     // EX7 confinement — the identical guard the local seam runs, BEFORE any
     // write, so a confinement violation delivers nothing.

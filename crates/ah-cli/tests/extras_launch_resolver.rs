@@ -30,6 +30,9 @@ use ah_cli::agent::extras_launch::{
     DirExtraStore, build_launch_option_overrides, materialize_and_apply_with_options,
     materialize_role_extras, resolve_launch_enablement,
 };
+use ah_cli::agent::extras_remote::{
+    build_remote_extras_bundle_with_options, materialize_bundle_into,
+};
 use ah_cli::role_extras::{
     collect_role_extras, resolve_launch_role_extras, review_agents_from_json,
     session_loop_roles_from_json,
@@ -278,5 +281,96 @@ fn verify_live_launch_uses_enablement_resolver_with_options_and_roles() {
         role_materialized.artifacts.len() >= 2,
         "the role materialized both effective Extras: {:?}",
         role_materialized.artifacts
+    );
+}
+
+/// EX12/EX13 REMOTE-executor mirror of
+/// [`verify_live_launch_uses_enablement_resolver_with_options_and_roles`]: the
+/// REMOTE delivery bundle threads the SAME resolved per-task option map the local
+/// seam builds, so `${options.<key>}` reaches the artifacts materialized on the
+/// remote executor too — not just the manifest default.
+///
+/// Drives the real remote path end-to-end: real store → live enablement resolve →
+/// the same `build_launch_option_overrides` map → `build_remote_extras_bundle_with_options`
+/// → real gzip-tar bundle → `materialize_bundle_into` a temp "remote" HOME, and
+/// asserts the delivered SKILL.md carries the interpolated per-task option value
+/// (`30d`), not the stored scope value (`90d`) and not the raw placeholder.
+#[test]
+fn verify_remote_bundle_threads_options() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let store_root = temp.path().join("store");
+    fs::create_dir_all(&store_root).unwrap();
+
+    const LIVE: &str = "repo-stats";
+    write_optionful_skill(&store_root, LIVE);
+
+    // The merged `extras` fragment: enabled, with a stored scope option `90d`.
+    let merged = serde_json::json!({
+        "extras": {
+            LIVE: { "enabled": true, "options": { "window": "90d" } },
+        }
+    });
+
+    let store = DirExtraStore::new(vec![store_root.clone()]);
+    let revocations = RevocationList::empty();
+    let entitlement = InMemoryEntitlementSource::new();
+
+    // The per-task `--with` option override beats the stored `90d`.
+    let with = v(&["repo-stats:window=30d"]);
+
+    // LIVE resolution — the exact same seam the local path uses.
+    let launch = resolve_launch_enablement(
+        &merged,
+        &[],
+        &with,
+        &[],
+        &store,
+        &revocations,
+        &entitlement,
+        Some("acme"),
+    )
+    .expect("live enablement resolution succeeds");
+    assert_eq!(launch.enablement.session_extras, v(&[LIVE]));
+
+    // The SAME option map the local seam threads into materialization.
+    let overrides = build_launch_option_overrides(&launch.merged, &launch.resolved, &with);
+    assert_eq!(
+        overrides.get(LIVE).and_then(|m| m.get("window")).map(String::as_str),
+        Some("30d"),
+        "the per-task --with override wins over the stored scope value"
+    );
+
+    // Build the REMOTE delivery bundle threading that option map (the seam under test).
+    let caps = AgentSoftware::Claude.extra_translation_capability();
+    let bundle = build_remote_extras_bundle_with_options(
+        &launch.resolved,
+        AgentSoftware::Claude,
+        caps.verified_version,
+        &overrides,
+    )
+    .expect("remote bundle builds (fail-closed on error)")
+    .expect("a skill Extra yields a non-empty delivery bundle");
+
+    // Deliver: materialize the bundle into a temp "remote" HOME, exactly as the
+    // in-executor hook does.
+    let remote_home = temp.path().join("remote-home");
+    let written = materialize_bundle_into(&bundle, &remote_home)
+        .expect("bundle materializes into the remote HOME");
+    assert!(
+        !written.is_empty(),
+        "the remote bundle wrote artifacts into the remote HOME"
+    );
+
+    // The delivered skill artifact carries the interpolated per-task option value.
+    let live_skill = read_skill(&remote_home, LIVE);
+    assert!(
+        live_skill.contains("Stats window is 30d."),
+        "the per-task option value must reach the artifact materialized on the remote \
+         executor; got: {live_skill:?}"
+    );
+    assert!(
+        !live_skill.contains("${options.window}") && !live_skill.contains("90d"),
+        "the option placeholder is interpolated in the remote bundle (not the stored 90d, \
+         not left raw): {live_skill:?}"
     );
 }

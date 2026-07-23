@@ -5166,16 +5166,26 @@ impl AgentStartArgs {
         &self,
         agent_software: AgentSoftware,
     ) -> anyhow::Result<Option<(String, String)>> {
-        use crate::agent::extras_remote;
+        use crate::agent::{extras_launch, extras_remote};
 
-        let Some((_per_scope, resolved, _merged)) = self.resolve_effective_extras()? else {
+        let Some((_per_scope, resolved, merged)) = self.resolve_effective_extras()? else {
             return Ok(None);
         };
         let caps = agent_software.extra_translation_capability();
-        let bundle = match extras_remote::build_remote_extras_bundle(
+
+        // EX12/EX13: the per-Extra option override map threaded into the remote
+        // translator — the SAME map the local seam builds (stored per-scope
+        // `extras.<name>.options.<key>` values from the merged fragment with the
+        // per-task `--with name:key=value` overrides layered on top) — so the
+        // remote executor materializes exactly the interpolated `${options.<key>}`
+        // artifacts the local executor would, not just the manifest defaults.
+        let option_overrides =
+            extras_launch::build_launch_option_overrides(&merged, &resolved, &self.with_extras);
+        let bundle = match extras_remote::build_remote_extras_bundle_with_options(
             &resolved,
             agent_software,
             caps.verified_version,
+            &option_overrides,
         )? {
             Some(bundle) => bundle,
             None => return Ok(None),

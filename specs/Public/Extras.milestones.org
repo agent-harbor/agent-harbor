@@ -2573,8 +2573,14 @@
     moved into the resolver, fail-closed). `floor.rs` is KEPT (still the live
     self-grant protection for the wholesale-merged file array) + its `resolve_extras`
     override helper reused. Test `verify_live_launch_uses_enablement_resolver_with_
-    options_and_roles`. RESIDUAL: the REMOTE-executor bundle path (`extras_remote.rs`)
-    still uses plain `translate` (no option threading) — a scoped follow-up.
+    options_and_roles`. FOLLOW-UP DONE: the REMOTE-executor bundle path now threads
+    options too — `extras_remote.rs` `build_remote_extras_bundle_with_options` calls
+    `translate_with_options`, and `start.rs remote_extras_bundle_env` feeds it the SAME
+    `build_launch_option_overrides` map as the local path (no divergent recomputation),
+    so `${options.<key>}` interpolates in remote-delivered artifacts too. Test
+    `verify_remote_bundle_threads_options`. (Per-role sets are local-only at this seam
+    by design — the remote path delivers one session-affecting bundle, no per-role
+    bundle to thread.)
 
 ** EX13: Options Model + Schema-Driven Dialogs
    :PROPERTIES:
