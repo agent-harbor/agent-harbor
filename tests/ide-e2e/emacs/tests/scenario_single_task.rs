@@ -31,7 +31,7 @@ const EXPECTED_FILE: &str = "src/lib.rs";
 // steady. 15s was too tight once the wait polls for stability rather than the
 // first terminal frame; 45s gives comfortable head-room under full-workspace
 // load while staying well inside the 90s Emacs subprocess timeout and the
-// nextest `ide-editor-e2e` slow-timeout for this suite.
+// nextest `host-interactive-e2e` slow-timeout for this suite.
 const PANEL_CONVERGENCE_TIMEOUT_SECS: f64 = 45.0;
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 static EMACS_RUN_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -65,7 +65,7 @@ async fn scenario_emacs_renders_single_task() -> Result<()> {
     // and we re-settle the daemon and re-drive the panel; once the daemon truly
     // quiesces both agree. Mirrors the page-object
     // `parse_until_timeline_matches_daemon` convergence loop, sized under the
-    // nextest `ide-editor-e2e` slow-timeout for this suite.
+    // nextest `host-interactive-e2e` slow-timeout for this suite.
     // The sidebar's `timelineEventCount` mirrors the daemon history of the
     // *selected* session only (the focused task's source-of-truth stream), not
     // the sum across the manager + implementation + coordinator + reviewer +
@@ -908,7 +908,7 @@ async fn run_emacs_json(harness: &ScenarioHarness, expression: &str) -> Result<V
     // PANEL_CONVERGENCE_TIMEOUT_SECS (45s) before settling, on top of Emacs
     // startup and the daemon REST round-trips that precede it. 120s leaves ample
     // head-room over that worst case while staying well inside the nextest
-    // `ide-editor-e2e` slow-timeout for this suite.
+    // `host-interactive-e2e` slow-timeout for this suite.
     let status = match tokio::time::timeout(Duration::from_secs(120), child.wait()).await {
         Ok(result) => result.context("waiting for Emacs batch harness")?,
         Err(_) => {

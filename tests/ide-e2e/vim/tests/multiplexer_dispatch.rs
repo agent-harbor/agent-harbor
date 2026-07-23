@@ -24,7 +24,7 @@ const NVIM_STARTUP_ATTEMPTS: usize = 2;
 fn neovim_ready_timeout_leaves_nextest_editor_headroom() {
     assert!(
         NVIM_READY_TIMEOUT < Duration::from_secs(360),
-        "Neovim ready timeout must stay below the ide-editor-e2e nextest budget \
+        "Neovim ready timeout must stay below the host-interactive-e2e nextest budget \
          so failures include zellij and Neovim diagnostics instead of SIGKILL"
     );
     assert!(

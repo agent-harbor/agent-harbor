@@ -115,19 +115,14 @@ browser-credentials-e2e = { max-threads = 1 }
 # stores. Launching the whole unit-test module at once can starve SQLite/open
 # calls under the full workspace run even though each case is tiny in isolation.
 browser-profile-cookie-checks = { max-threads = 1 }
-# PTY and terminal backend tests allocate scarce host PTY devices and often spawn
-# terminal multiplexer/GUI control processes. Each multiplexer test now spawns
-# its own private daemon/socket (TMUX_TEST_SOCKET, ZELLIJ_TEST_SOCKET_DIR,
-# WEZTERM_TEST_UNIX_SOCKET, KITTY_TEST_LISTEN_ON, SCREEN_TEST_DIR) so several can
-# run concurrently without sharing state. The group-local cap keeps PTY device
-# usage manageable while exploiting per-test isolation. iTerm2 tests stay
-# serialized inside the binary because iTerm2 is a singleton GUI app.
-pty-terminal-sessions = { max-threads = 2 }
-# IDE E2E tests drive real editors, terminal multiplexers, daemon processes,
-# and editor-side protocol timers. Serialize the full editor family under the
-# workspace-wide suite so in-editor daemon discovery and startup deadlines are
-# not starved by other editor harnesses.
-ide-editor-e2e = { max-threads = 1 }
+# PTY, editor, and rendered TUI stress tests all consume the same finite host
+# capacity: pseudo-terminals, GUI/Xvfb clients, multiplexer processes, daemon
+# trees, and several gigabytes of resident memory. Their individual fixtures
+# isolate names and sockets, but separate nextest groups previously admitted
+# two PTY pipelines plus one editor and one 3.76 GB soak simultaneously. That
+# starved healthy Vim and ACP tests until their hard timeouts. Keep one shared
+# capacity pool so at most two host-interactive processes overlap.
+host-interactive-e2e = { max-threads = 2 }
 # acp-client-runs-scenario E2E tests that spawn LLM proxy + agent subprocess
 # pipelines but do NOT allocate host PTY devices. Each test isolates ports,
 # socket paths, and AH_HOME, so several can run concurrently without colliding
@@ -143,14 +138,6 @@ unified-e2e-orchestrator = { max-threads = 1 }
 # of these scenarios together makes Codex/OpenCode scenarios contend on nested
 # Cargo work and can truncate expected tool-result snapshot sequences.
 snapshot-indicator-heavy = { max-threads = 1 }
-# ah-tui fuzz + soak tests render the full terminal UI under proptest, each
-# allocating a ~3.76 GB RSS working set (observed during the M33 measurement
-# pass against the ah-test-runner Tart Ubuntu guest). Two concurrent fuzz/soak
-# binaries will saturate workstation RAM and trigger the host-starvation guard
-# even when the rest of the suite is otherwise idle. Serialize them so only one
-# rendered-soak run is live at any moment; the suite still parallelizes
-# everything *else* in ah-tui.
-ah-tui-fuzz-soak = { max-threads = 1 }
 # REST chat and notification integration tests boot local IRC/Matrix/mail
 # fixtures, REST servers, and notification workers. Starting the whole family
 # concurrently under the workspace suite can starve fixture readiness and
@@ -223,10 +210,10 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # one test at a 60s per-agent cap, so the worst case is 60s x 5 + 30s = 330s. This
 # override must grow in lockstep with `NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT`
 # in matrix_native_tui.rs (currently 360s). Placed BEFORE the broad
-# `pty-terminal-sessions` block below because nextest uses the FIRST matching
+# broad host-interactive block below because nextest uses the FIRST matching
 # override; it keeps the group/PTY isolation while lifting only this binary's cap.
 filter = 'package(acp-client-runs-scenario) & binary(matrix_native_tui)'
-test-group = 'pty-terminal-sessions'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -343,7 +330,7 @@ slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
 # that in-test ceiling so hangs fail through the test's own panic path, and make
 # this the first repo_init_integration match so the PTY resource group applies.
 filter = 'package(ah-cli) & test(repo_init_runs_agent_session_with_mock_provider)'
-test-group = 'pty-terminal-sessions'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "90s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -398,7 +385,7 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # other real-agent matrices use. Filter by binary so only these M12 cells (and
 # the M8 mock cells in the same file, which finish fast anyway) are affected.
 filter = 'package(ah-cli) & binary(remote_agent_matrix)'
-test-group = 'pty-terminal-sessions'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
 
 [[profile.default.overrides]]
@@ -503,10 +490,12 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # The acp_round_trip_recording test uses a 60s internal watchdog
-# (AH_ACP_CLIENT_TEST_WATCHDOG_MS=60000) plus process startup overhead,
-# exceeding the default 60s nextest timeout under workspace-wide contention.
+# (AH_ACP_CLIENT_TEST_WATCHDOG_MS=60000) across a nested recorder/client process
+# tree and takes about 185s even in isolation. Keep it in the shared
+# host-interactive capacity pool and leave roughly 2x runtime headroom.
 filter = 'package(ah-cli) & test(acp_round_trip_recording)'
-slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Nested Cargo invocations can block on shared workspace locks during the full
@@ -529,7 +518,7 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 # it spawns is pre-built by the build-mock-tui-dashboard setup script, so this
 # window covers only the run (spawn + live render), not a nested build.
 filter = 'package(ah-tui) & binary(tui_dashboard_pty_plugin_panel)'
-test-group = 'pty-terminal-sessions'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -684,7 +673,7 @@ slow-timeout = { period = "60s", terminate-after = 9, grace-period = "10s" }
 # and IDE editor overrides below because nextest uses the first matching
 # override for slow-timeout settings.
 filter = 'package(ide-e2e-harness) & binary(scenarios_saturation_matrix)'
-test-group = 'ide-editor-e2e'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 12, grace-period = "20s" }
 
 [[profile.single.overrides]]
@@ -706,7 +695,7 @@ package(ide-e2e-emacs)
 | package(ide-e2e-vim)
 | package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 '''
-test-group = 'ide-editor-e2e'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.single.overrides]]
@@ -716,7 +705,7 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 # under full host contention. This must precede the broad PTY override because
 # nextest applies the first matching resource settings.
 filter = 'package(ah-cli) & binary(remote_agent_matrix)'
-test-group = 'pty-terminal-sessions'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
 
 [[profile.single.overrides]]
@@ -766,7 +755,7 @@ package(ah-mux) & (
 | package(ah-remote-session-daemon) & binary(m3_command_exec)
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
 '''
-test-group = 'pty-terminal-sessions'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -775,7 +764,7 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # page-object harnesses, including task-bound stream-selection probes, so keep
 # this binary on the serialized editor budget under workspace-wide load.
 filter = 'package(ide-e2e-harness) & binary(scenarios_saturation_matrix)'
-test-group = 'ide-editor-e2e'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 12, grace-period = "20s" }
 
 [[profile.default.overrides]]
@@ -958,9 +947,10 @@ slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
 # timeouts when PROPTEST_CASES is increased beyond the default (e.g. during
 # QA fuzzing campaigns). Each rendered soak iteration involves full terminal
 # rendering which is significantly slower than pure ViewModel fuzzing.
-# The ah-tui fuzz/soak family is also pinned to the `ah-tui-fuzz-soak`
-# test-group (max-threads = 1) — see the M33 measurement notes; observed RSS
-# peaks at 3.76 GB per process, so two concurrent runs starve a workstation.
+# The ah-tui fuzz/soak family also shares the `host-interactive-e2e` capacity
+# pool with real editors and PTY pipelines. See the M33 measurement notes:
+# observed RSS peaks at 3.76 GB per process, so it cannot have an independent
+# concurrency allowance on top of those other interactive consumers.
 [[profile.default.overrides]]
 filter = '''
 package(ah-tui) & test(/^fuzz_/)
@@ -970,11 +960,11 @@ package(ah-tui) & test(/^fuzz_/)
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# Serialize the proptest-driven ah-tui fuzz + soak binaries so two never
-# overlap. Each rendered-soak / fuzz iteration peaks at ~3.76 GB RSS
-# (observed in M33 against the ah-test-runner Tart Ubuntu guest);
-# concurrent runs starve the host even when the rest of the workspace is
-# otherwise idle. Kept as a separate override block so the slow-timeout
+# Bound the proptest-driven ah-tui fuzz + soak binaries together with editor and
+# PTY consumers. Each rendered-soak / fuzz iteration peaks at ~3.76 GB RSS
+# (observed in M33 against the ah-test-runner Tart Ubuntu guest); granting this
+# family a separate concurrency pool starves the host. Kept as a separate
+# override block so the slow-timeout
 # above can continue to cover the agentfs-concurrency-stress-tests
 # package, which has its own memory profile and does not need this cap.
 #
@@ -987,7 +977,7 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 filter = '''
 package(ah-tui) & binary(/^(degenerate_state_fuzz_tests|extreme_scale_fuzz_tests|fuzz_viewmodel_tests|interleaved_event_fuzz_tests|settings_and_config_fuzz_tests|rendered_soak_tests)$/)
 '''
-test-group = 'ah-tui-fuzz-soak'
+test-group = 'host-interactive-e2e'
 
 [[profile.single.overrides]]
 # Mirror the default-profile assignment so focused runs (already
@@ -996,7 +986,7 @@ test-group = 'ah-tui-fuzz-soak'
 filter = '''
 package(ah-tui) & binary(/^(degenerate_state_fuzz_tests|extreme_scale_fuzz_tests|fuzz_viewmodel_tests|interleaved_event_fuzz_tests|settings_and_config_fuzz_tests|rendered_soak_tests)$/)
 '''
-test-group = 'ah-tui-fuzz-soak'
+test-group = 'host-interactive-e2e'
 
 # Override for unified-e2e test_ultimate_e2e: 8-layer integration test with
 # 5s startup wait + up to 180s SSE polling loop + multi-layer assertions.
@@ -1034,7 +1024,7 @@ package(ide-e2e-emacs)
 | package(ide-e2e-vim)
 | package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 '''
-test-group = 'ide-editor-e2e'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -1089,7 +1079,7 @@ package(ah-mux) & (
 | package(ah-remote-session-daemon) & binary(m3_command_exec)
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
 '''
-test-group = 'pty-terminal-sessions'
+test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]

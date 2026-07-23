@@ -27,7 +27,7 @@ static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 fn vim_branchfs_timeout_leaves_nextest_editor_headroom() {
     assert!(
         VIM_BRANCHFS_FALLBACK_TIMEOUT < Duration::from_secs(360),
-        "Vim BranchFS fallback timeout must stay below the ide-editor-e2e \
+        "Vim BranchFS fallback timeout must stay below the host-interactive-e2e \
          nextest budget so the test can write its evidence log on failure"
     );
 }

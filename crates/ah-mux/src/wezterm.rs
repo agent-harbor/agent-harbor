@@ -1230,7 +1230,7 @@ mod tests {
     }
 
     /// Per-process state guarding the private wezterm-mux-server we spawn for
-    /// the `pty-terminal-sessions` test group.  Each nextest test is its own
+    /// the `host-interactive-e2e` test group. Each nextest test is its own
     /// process invocation, so a per-process server is per-test isolation.
     static TEST_WEZTERM_GUARD: std::sync::Mutex<Option<TestWezTermGuard>> =
         std::sync::Mutex::new(None);

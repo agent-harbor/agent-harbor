@@ -36,7 +36,7 @@ const EXPECTED_SHA256: &str = "628fb0dd740172d96b05aba3badfdf3eed5f15234a89d0f64
 // 25s was too tight once the wait polls for a *settled* card rather than the
 // first appearance; 45s gives comfortable head-room under full-workspace load
 // while staying well inside the 90s Emacs subprocess budget and the nextest
-// `ide-editor-e2e` slow-timeout.
+// `host-interactive-e2e` slow-timeout.
 const PANEL_TIMEOUT_SECS: f64 = 45.0;
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 

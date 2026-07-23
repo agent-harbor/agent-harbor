@@ -69,7 +69,7 @@ async fn scenario_all_editors_presence_change() -> Result<()> {
         // `history_matching_panel_snapshot` (correctly) refuses to accept as a
         // match. Re-capture the editor state until the panel's selected-session
         // count converges with the settled daemon history, bounded by a generous
-        // deadline that fits under the nextest `ide-editor-e2e` slow-timeout.
+        // deadline that fits under the nextest `host-interactive-e2e` slow-timeout.
         // A fresh capture always re-runs the editor's own convergence +
         // stabilisation loop, so each retry lets the panel catch up to whatever
         // the daemon has settled on.
@@ -110,7 +110,7 @@ async fn scenario_all_editors_presence_change() -> Result<()> {
 /// fresh one — each fresh run re-converges and re-stabilises against the latest
 /// daemon state, so once the daemon itself has quiesced the panel matches on the
 /// next capture. The deadline is generous so a loaded host still converges while
-/// staying inside the nextest `ide-editor-e2e` slow-timeout for this suite
+/// staying inside the nextest `host-interactive-e2e` slow-timeout for this suite
 /// (two editors plus the vscode-contract path are exercised serially, so the
 /// per-editor budget must leave the others room under the group ceiling).
 async fn converge_editor_panel(

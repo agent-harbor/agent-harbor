@@ -5,8 +5,8 @@
 //!
 //! These tests intentionally validate `.config/nextest.toml` instead of one
 //! individual PTY code path. The failure mode this guards against was full-suite
-//! scheduling pressure: many otherwise-correct PTY and terminal-multiplexer tests
-//! ran concurrently until macOS returned ENXIO from openpty/fork.
+//! scheduling pressure: otherwise-correct PTY, editor, and rendered-TUI tests
+//! ran concurrently until host capacity was exhausted or watchdogs expired.
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
@@ -17,14 +17,15 @@ use std::time::Duration;
 
 use cargo_test_catalog::yaml::parse_timeout_duration;
 
-const PTY_GROUP: &str = "pty-terminal-sessions";
+const HOST_INTERACTIVE_GROUP: &str = "host-interactive-e2e";
+const PTY_GROUP: &str = HOST_INTERACTIVE_GROUP;
 const NESTED_CARGO_GROUP: &str = "nested-cargo";
 const UNIFIED_E2E_ORCHESTRATOR_GROUP: &str = "unified-e2e-orchestrator";
 const DELEGATED_AGENT_LIFECYCLE_GROUP: &str = "delegated-agent-lifecycle";
 const AGENTFS_INTERPOSE_GROUP: &str = "agentfs-interpose-singleton";
 const BROWSER_PROFILE_COOKIE_GROUP: &str = "browser-profile-cookie-checks";
 const SCHEDULED_TASKS_TOOLS_GROUP: &str = "scheduled-tasks-tools";
-const IDE_EDITOR_E2E_GROUP: &str = "ide-editor-e2e";
+const IDE_EDITOR_E2E_GROUP: &str = HOST_INTERACTIVE_GROUP;
 const ACTIVATION_STORE_GROUP: &str = "activation-store-e2e";
 const DAEMON_SPAWN_HEAVY_GROUP: &str = "daemon-spawn-heavy";
 const REST_CHAT_NOTIFICATION_GROUP: &str = "rest-chat-notification-e2e";
@@ -153,7 +154,7 @@ const ACCESS_POINT_MASKING_FRAGMENTS: &[&str] = &[
 
 // Source-level markers that indicate a test allocates real host PTY devices or
 // drives a terminal multiplexer. Tests matching any of these need to live in
-// the `pty-terminal-sessions` group.
+// the shared host-interactive group.
 //
 // Notably absent: `recordings_dir: Some(`. Configuring a recordings directory
 // only sets up file-based session capture and does not, on its own, require
@@ -393,7 +394,7 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     CoveredPtySource {
         // `repo_init_dry_run_uses_ah_lib_prompt_fragments` drives the `ah` TUI
         // through `tui_testing::TestedTerminalProgram`, allocating a real host
-        // PTY, so it must run inside the bounded pty-terminal-sessions group.
+        // PTY, so it must run inside the bounded host-interactive group.
         path: "crates/ah-cli/tests/repo_init_integration.rs",
         filter_fragments: &[
             "package(ah-cli)",
@@ -562,10 +563,10 @@ fn e2e_pty_terminal_nextest_group_semantics_resolve_command_trace_passthrough_re
             .and_then(toml::Value::as_table)
             .and_then(|group| group.get("max-threads"))
             .and_then(toml::Value::as_integer)
-            .expect("pty-terminal-sessions max-threads must be set");
+            .expect("host-interactive-e2e max-threads must be set");
         assert_output_contains(
             &stdout,
-            &format!("group: pty-terminal-sessions (max threads = {pty_group_max_threads})"),
+            &format!("group: {PTY_GROUP} (max threads = {pty_group_max_threads})"),
             profile,
             &log,
         );
@@ -658,7 +659,7 @@ fn repo_init_mock_provider_matrix_has_default_timeout_budget() {
                 .and_then(toml::Value::as_str)
                 .is_some_and(|filter| filter.contains(REPO_INIT_MOCK_PROVIDER_TEST))
         })
-        .expect("repo-init mock-provider matrix must use pty-terminal-sessions");
+        .expect("repo-init mock-provider matrix must use host-interactive scheduling");
 
     let slow_timeout = override_table
         .get("slow-timeout")
@@ -718,7 +719,7 @@ fn repo_init_mock_provider_matrix_has_first_match_pty_budget() {
     assert_eq!(
         overrides[mock_provider_index].get("test-group").and_then(toml::Value::as_str),
         Some(PTY_GROUP),
-        "repo-init mock-provider matrix must use pty-terminal-sessions scheduling"
+        "repo-init mock-provider matrix must use host-interactive scheduling"
     );
 }
 
@@ -1821,28 +1822,123 @@ fn ide_editor_e2e_group_covers_all_real_editor_harness_binaries() {
     let max_threads = config
         .get("test-groups")
         .and_then(toml::Value::as_table)
-        .and_then(|groups| groups.get("ide-editor-e2e"))
+        .and_then(|groups| groups.get(IDE_EDITOR_E2E_GROUP))
         .and_then(toml::Value::as_table)
         .and_then(|group| group.get("max-threads"))
         .and_then(toml::Value::as_integer)
-        .expect("ide-editor-e2e group must declare max-threads");
+        .expect("host-interactive-e2e group must declare max-threads");
     assert_eq!(
-        max_threads, 1,
-        "real editor E2E tests must stay serialized under full-suite load"
+        max_threads, 2,
+        "PTY, real-editor, and rendered-TUI tests must share one two-wide host capacity pool"
     );
 
     for profile in ["default", "single"] {
-        let filter = filter_for_group(&config, profile, "ide-editor-e2e");
+        let filter = filter_for_group(&config, profile, IDE_EDITOR_E2E_GROUP);
         assert!(
             filter.contains("package(ide-e2e-emacs)") && filter.contains("package(ide-e2e-vim)"),
-            "profile.{profile} ide-editor-e2e filter must include both editor packages:\n{filter}"
+            "profile.{profile} host-interactive filter must include both editor packages:\n{filter}"
         );
         assert!(
             filter.contains(IDE_E2E_HARNESS_EDITOR_SELECTOR),
-            "profile.{profile} ide-editor-e2e filter must include the harness binaries \
+            "profile.{profile} host-interactive filter must include the harness binaries \
              that drive real Emacs/Neovim installers and page objects:\n{filter}"
         );
     }
+}
+
+#[test]
+fn host_interactive_group_unifies_timeout_regression_families() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let log = write_resource_config_log(
+        &root,
+        "host-interactive-timeout-regressions",
+        toml::to_string_pretty(&config).expect("serialize parsed nextest config"),
+    );
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(HOST_INTERACTIVE_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer);
+    assert_eq!(
+        max_threads,
+        Some(2),
+        "the shared host-interactive pool must admit at most two consumers; {}",
+        test_log_context(&log)
+    );
+
+    for profile in ["default", "single"] {
+        let filter = filter_for_group(&config, profile, HOST_INTERACTIVE_GROUP);
+        for required in [
+            "package(ide-e2e-vim)",
+            "binary(vim9_fallback)",
+            "package(ah-cli)",
+            "binary(/^(acp_full_relay|acp_record_smoke|acp_round_trip_e2e|",
+            "package(ah-tui)",
+            "binary(/^(degenerate_state_fuzz_tests|extreme_scale_fuzz_tests|fuzz_viewmodel_tests|interleaved_event_fuzz_tests|settings_and_config_fuzz_tests|rendered_soak_tests)$/)",
+        ] {
+            assert!(
+                filter.contains(required),
+                "profile.{profile} must place {required:?} in the shared host-interactive pool; {}",
+                test_log_context(&log)
+            );
+        }
+    }
+
+    let acp_override = profile_overrides(&config, "default")
+        .into_iter()
+        .find(|table| {
+            table.get("filter").and_then(toml::Value::as_str)
+                == Some("package(ah-cli) & test(acp_round_trip_recording)")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "acp_round_trip_recording must have an explicit default-profile override; {}",
+                test_log_context(&log)
+            )
+        });
+    assert_eq!(
+        acp_override.get("test-group").and_then(toml::Value::as_str),
+        Some(HOST_INTERACTIVE_GROUP),
+        "ACP recording must consume the shared host-interactive capacity; {}",
+        test_log_context(&log)
+    );
+    let slow_timeout = acp_override
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| {
+            panic!(
+                "ACP recording must declare a slow-timeout; {}",
+                test_log_context(&log)
+            )
+        });
+    let period = slow_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "ACP recording slow-timeout period must parse; {}",
+                test_log_context(&log)
+            )
+        });
+    let terminate_after = slow_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .unwrap_or_else(|| {
+            panic!(
+                "ACP recording terminate-after must be present; {}",
+                test_log_context(&log)
+            )
+        });
+    assert!(
+        period.as_secs().saturating_mul(terminate_after as u64) >= 360,
+        "ACP recording needs at least 360s for its ~185s isolated runtime plus full-suite headroom; {}",
+        test_log_context(&log)
+    );
 }
 
 #[test]
@@ -1851,7 +1947,7 @@ fn ide_saturation_matrix_has_explicit_serial_budget() {
     let config = read_nextest_config(&root);
 
     for profile in ["default", "single"] {
-        let override_table = overrides_for_group(&config, profile, "ide-editor-e2e")
+        let override_table = overrides_for_group(&config, profile, IDE_EDITOR_E2E_GROUP)
             .into_iter()
             .find(|override_table| {
                 override_table.get("filter").and_then(toml::Value::as_str)
@@ -1860,7 +1956,7 @@ fn ide_saturation_matrix_has_explicit_serial_budget() {
             .unwrap_or_else(|| {
                 panic!(
                     "profile.{profile} must give the IDE saturation matrix its own \
-                     ide-editor-e2e override before the broad editor harness selector"
+                     host-interactive override before the broad editor harness selector"
                 )
             });
 

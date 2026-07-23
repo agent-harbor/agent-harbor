@@ -34,7 +34,7 @@ const EXPECTED_SHA256: &str = "628fb0dd740172d96b05aba3badfdf3eed5f15234a89d0f64
 // fan-out that promotes the cross-task preview card into the focused task's
 // timeline, then observe that card hold steady before we drive the preview.
 // first appearance; 90s gives comfortable head-room under full-workspace load
-// while staying well inside the nextest `ide-editor-e2e` slow-timeout.
+// while staying well inside the nextest `host-interactive-e2e` slow-timeout.
 const PANEL_TIMEOUT_MS: u64 = 90_000;
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
