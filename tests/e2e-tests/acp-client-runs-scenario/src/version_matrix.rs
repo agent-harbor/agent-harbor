@@ -22,6 +22,7 @@
 //! `specs/Public/Multi-Version-Agent-Compatibility.milestones.org`.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -45,14 +46,35 @@ pub fn workspace_root() -> PathBuf {
 /// typically `<dir>/bin/<name>`. We try the well-known layouts in order and
 /// finally scan for a triple-suffixed binary before giving up.
 pub fn resolve_agent_binary_in_install(install_dir: &Path, tool: &str) -> Result<PathBuf> {
+    let mut tried: Vec<PathBuf> = Vec::new();
+    if let Some(hit) = probe_native_binary(install_dir, tool, &mut tried) {
+        return Ok(hit);
+    }
+
+    anyhow::bail!(
+        "no {tool} binary found under {}. Tried: {:?}",
+        install_dir.display(),
+        tried,
+    );
+}
+
+/// Probe the well-known native-executable layouts for `tool` under
+/// `install_dir`, recording misses into `tried`. Returns the first spawnable
+/// binary (a real PE / ELF), or `None` when the install only ships
+/// non-spawnable launcher shims (an npm-style `.bin/<tool>.cmd`), which the
+/// caller node-wraps via [`resolve_agent_launch_in_install`].
+fn probe_native_binary(
+    install_dir: &Path,
+    tool: &str,
+    tried: &mut Vec<PathBuf>,
+) -> Option<PathBuf> {
     let ext_variants: &[&str] = if cfg!(windows) {
         &[".exe", ""]
     } else {
         &["", ".exe"]
     };
 
-    let mut tried: Vec<PathBuf> = Vec::new();
-    let mut probe = |candidate: PathBuf| -> Option<PathBuf> {
+    let probe = |candidate: PathBuf, tried: &mut Vec<PathBuf>| -> Option<PathBuf> {
         if candidate.exists() && candidate.is_file() {
             Some(candidate)
         } else {
@@ -62,11 +84,20 @@ pub fn resolve_agent_binary_in_install(install_dir: &Path, tool: &str) -> Result
     };
 
     for ext in ext_variants {
-        if let Some(hit) = probe(install_dir.join(format!("{tool}{ext}"))) {
-            return Ok(hit);
+        if let Some(hit) = probe(install_dir.join(format!("{tool}{ext}")), tried) {
+            return Some(hit);
         }
-        if let Some(hit) = probe(install_dir.join("bin").join(format!("{tool}{ext}"))) {
-            return Ok(hit);
+        if let Some(hit) = probe(install_dir.join("bin").join(format!("{tool}{ext}")), tried) {
+            return Some(hit);
+        }
+        // Goose's DIY-sync Windows layout nests the real `.exe` one level down
+        // in a `<tool>-package/` directory (the extracted release archive), so
+        // it is not found by the two probes above.
+        if let Some(hit) = probe(
+            install_dir.join(format!("{tool}-package")).join(format!("{tool}{ext}")),
+            tried,
+        ) {
+            return Some(hit);
         }
     }
 
@@ -98,16 +129,158 @@ pub fn resolve_agent_binary_in_install(install_dir: &Path, tool: &str) -> Result
                 continue;
             }
             if path.is_file() {
-                return Ok(path);
+                return Some(path);
             }
         }
     }
 
+    None
+}
+
+/// A resolved agent launch: the program to spawn plus any argument prefix that
+/// must precede the agent's own CLI args.
+///
+/// For a native `.exe` the prefix is empty and `program` is the binary itself.
+/// For an npm-installed CLI (gemini, qwen) whose only Windows entry points are
+/// non-spawnable launcher shims — an extension-less `#!/bin/sh` script plus a
+/// `.cmd`/`.ps1` wrapper under `node_modules/.bin/` — Rust's `std::process`
+/// cannot exec them: the script is not a PE, and post-CVE-2024-24576 `Command`
+/// refuses to run a `.cmd` with arguments. We therefore launch `node` against
+/// the package's own JS entry (the `bin` field of the installed package), which
+/// is exactly what the shim itself execs. Mirrors the webui-e2e Windows fix
+/// (commit 024ffa6fa) and `plugin_host_supervisor::host_launcher_command`.
+#[derive(Debug, Clone)]
+pub struct ResolvedAgentLaunch {
+    /// The program to spawn (`<tool>.exe`, or `node` for an npm node-wrap).
+    pub program: PathBuf,
+    /// Arguments inserted before the agent's own args (the JS entry, for a
+    /// node-wrap; empty for a native binary).
+    pub prefix_args: Vec<OsString>,
+}
+
+impl ResolvedAgentLaunch {
+    /// A native launch: spawn `program` directly with no argument prefix.
+    pub fn native(program: PathBuf) -> Self {
+        Self {
+            program,
+            prefix_args: Vec::new(),
+        }
+    }
+
+    /// A human-readable form for logging (`node <js>` or `<binary>`).
+    pub fn describe(&self) -> String {
+        if self.prefix_args.is_empty() {
+            self.program.display().to_string()
+        } else {
+            let args = self
+                .prefix_args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("{} {args}", self.program.display())
+        }
+    }
+}
+
+/// Resolve how to LAUNCH the agent CLI inside an install directory, handling
+/// both native-executable layouts and npm installs whose only entry points are
+/// non-spawnable launcher shims.
+///
+/// A native binary (claude, codex, goose, opencode, grok) resolves exactly as
+/// [`resolve_agent_binary_in_install`]. An npm install (gemini, qwen) whose top
+/// level only holds `package.json` + `node_modules/` node-wraps to
+/// `node <package-bin-js>`; see [`ResolvedAgentLaunch`].
+pub fn resolve_agent_launch_in_install(
+    install_dir: &Path,
+    tool: &str,
+) -> Result<ResolvedAgentLaunch> {
+    let mut tried: Vec<PathBuf> = Vec::new();
+    if let Some(hit) = probe_native_binary(install_dir, tool, &mut tried) {
+        return Ok(ResolvedAgentLaunch::native(hit));
+    }
+
+    // npm install: the CLI exists only as launcher shims under
+    // `node_modules/.bin/`. Resolve the JS entry from the installed package's
+    // own `bin` field and node-wrap it.
+    if let Some(js_entry) = resolve_npm_bin_js(install_dir, tool)? {
+        return Ok(ResolvedAgentLaunch {
+            program: PathBuf::from("node"),
+            prefix_args: vec![js_entry.into_os_string()],
+        });
+    }
+
     anyhow::bail!(
-        "no {tool} binary found under {}. Tried: {:?}",
+        "no {tool} binary found under {}. Tried native layouts {:?} and an npm \
+         install (package.json + node_modules/<pkg>/<bin>)",
         install_dir.display(),
         tried,
     );
+}
+
+/// For an npm-style install dir (`package.json` naming a single dependency plus
+/// its `node_modules/`), resolve the absolute path to the JS entry `node`
+/// should run for `tool`.
+///
+/// Reads the top-level `package.json` to find the dependency package name
+/// (e.g. `@google/gemini-cli`), then reads that package's own `package.json`
+/// `bin` field (`{ "gemini": "bundle/gemini.js" }` / `{ "qwen": "cli.js" }`) to
+/// locate the JS file, mirroring how the `.bin/<tool>` shim resolves it.
+fn resolve_npm_bin_js(install_dir: &Path, tool: &str) -> Result<Option<PathBuf>> {
+    let top_manifest = install_dir.join("package.json");
+    let node_modules = install_dir.join("node_modules");
+    if !top_manifest.is_file() || !node_modules.is_dir() {
+        return Ok(None);
+    }
+
+    let top: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&top_manifest)
+            .with_context(|| format!("read {}", top_manifest.display()))?,
+    )
+    .with_context(|| format!("parse {}", top_manifest.display()))?;
+
+    // The DIY-sync manifest declares exactly one dependency: the agent package.
+    let pkg_name = top
+        .get("dependencies")
+        .and_then(|d| d.as_object())
+        .and_then(|deps| deps.keys().next())
+        .map(String::to_owned);
+    let Some(pkg_name) = pkg_name else {
+        return Ok(None);
+    };
+
+    // `@scope/name` maps to `node_modules/@scope/name` on disk.
+    let pkg_dir = pkg_name.split('/').fold(node_modules, |acc, part| acc.join(part));
+    let pkg_manifest = pkg_dir.join("package.json");
+    if !pkg_manifest.is_file() {
+        return Ok(None);
+    }
+    let pkg: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&pkg_manifest)
+            .with_context(|| format!("read {}", pkg_manifest.display()))?,
+    )
+    .with_context(|| format!("parse {}", pkg_manifest.display()))?;
+
+    // `bin` is either `{ "<tool>": "<rel>" }` or a bare string (single bin).
+    let rel = match pkg.get("bin") {
+        Some(serde_json::Value::Object(map)) => map
+            .get(tool)
+            .or_else(|| map.values().next())
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let Some(rel) = rel else {
+        return Ok(None);
+    };
+
+    let js_entry = pkg_dir.join(rel);
+    if js_entry.is_file() {
+        Ok(Some(js_entry))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Parse the chronological version list assigned to `key` in
