@@ -37,6 +37,7 @@ pub mod floor;
 pub mod fragment;
 pub mod manage;
 pub mod market;
+pub mod options;
 pub mod org;
 pub mod provenance;
 pub mod resolver;
@@ -55,6 +56,7 @@ pub use fragment::{
     option_value,
 };
 pub use market::{PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry};
+pub use options::{WithSelector, parse_with_selector};
 pub use org::OrgContext;
 pub use provenance::{ExtraProvenance, InstallSource, TrustClass};
 pub use resolver::{EffectiveExtraSet, ExtraRef, resolve};

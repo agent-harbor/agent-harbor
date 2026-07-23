@@ -155,6 +155,13 @@ pub enum ExtrasCommands {
         /// The Extra name (as stored under `$AH_HOME/extras/<name>`).
         name: String,
     },
+    /// Edit or show an Extra's typed `[[options]]` (EX13). `--set KEY=VALUE
+    /// [--scope org|team|workspace|repo]` writes the stored option at the chosen
+    /// scope into the `extras` fragment; with no `--set`, prints the resolved
+    /// effective option map (stored scope options + defaults + per-task `--with`
+    /// overrides), resolving `secret-ref` options through the vault under
+    /// `--resolve`.
+    Options(super::options::OptionsArgs),
     /// Add an Extra to the default set at the chosen scope. `--from <PATH>`
     /// adds from a local file/directory (the primitive the Marketplace install
     /// reduces to).
@@ -252,6 +259,7 @@ impl ExtrasArgs {
         match self.command {
             ExtrasCommands::List => list_extras(config, json),
             ExtrasCommands::Info { name } => info_extra(&name, json),
+            ExtrasCommands::Options(args) => args.run(config, json).await,
             ExtrasCommands::Add {
                 name,
                 from,

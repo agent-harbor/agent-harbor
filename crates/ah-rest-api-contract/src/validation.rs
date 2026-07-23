@@ -712,19 +712,25 @@ mod tests {
 
         let request: CreateTaskRequest = serde_json::from_value(json).unwrap();
         let extras = request.extras.as_ref().expect("extras block parsed");
+        // Bare-name `with` entries parse into structured selectors (name +
+        // optional version), and an `@version` suffix splits into `version`.
         assert_eq!(
-            extras.with,
+            extras.with.iter().map(|e| e.reference()).collect::<Vec<_>>(),
             vec![
                 "figma-wireframing".to_string(),
                 "spec-review@1.2.0".to_string()
             ]
         );
+        assert_eq!(extras.with[1].name, "spec-review");
+        assert_eq!(extras.with[1].version.as_deref(), Some("1.2.0"));
         assert_eq!(extras.without, vec!["stale-extra".to_string()]);
 
-        // Round-trips through JSON; the field name is `extras`.
+        // Round-trips through JSON; the field name is `extras`. Bare-name
+        // selectors keep their compact string wire form.
         let reserialized = serde_json::to_value(&request).unwrap();
         assert!(reserialized.get("extras").is_some());
         assert_eq!(reserialized["extras"]["with"][0], "figma-wireframing");
+        assert_eq!(reserialized["extras"]["with"][1], "spec-review@1.2.0");
         assert_eq!(reserialized["extras"]["without"][0], "stale-extra");
 
         // Omitting `extras` defaults to None (falls through to layered defaults).

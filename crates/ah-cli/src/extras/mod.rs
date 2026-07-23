@@ -10,8 +10,10 @@
 //! the thin argv + rendering layer.
 
 pub mod commands;
+pub mod options;
 
 pub use commands::{ExtrasArgs, ExtrasCommands};
+pub use options::{OptionsArgs, OptionsScopeArg};
 
 // The Extra store roots and the management service live in `ah-extras` so the
 // CLI, the launch path, and the REST server share one definition. Re-exported

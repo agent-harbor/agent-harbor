@@ -126,8 +126,23 @@ pub fn resolve_launch_extras(
         );
     }
 
-    // 3. Apply the per-task launch overrides after the merge.
-    let effective_refs = resolve_extras(&composed.effective, with, without);
+    // 3. Apply the per-task launch overrides after the merge. A `--with` entry
+    //    may carry an inline per-task option override
+    //    (`name[@version][:key=value…]`, EX13); strip it to the bare
+    //    `name[@version]` reference for set resolution. The option overrides
+    //    themselves layer at materialization (the `ah extras options` resolve
+    //    view demonstrates the full stored+per-task+defaults+secret-ref layering;
+    //    threading them into the local-executor `translate` seam rides the same
+    //    EX12 follow-up that rewires these array-model callers).
+    let with_refs: Vec<String> = with
+        .iter()
+        .map(|entry| {
+            ah_extras::parse_with_selector(entry)
+                .map(|sel| sel.reference)
+                .unwrap_or_else(|_| entry.clone())
+        })
+        .collect();
+    let effective_refs = resolve_extras(&composed.effective, &with_refs, without);
 
     // 4. Load every surviving reference; missing/unresolvable ⇒ fail closed.
     let mut resolved = Vec::with_capacity(effective_refs.len());

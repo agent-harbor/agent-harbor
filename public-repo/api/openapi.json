@@ -3215,14 +3215,14 @@
       },
       "ExtrasRequest": {
         "type": "object",
-        "description": "Per-task Extra overrides — the REST surface of the `--with` / `--without`\nlaunch flags (`specs/Public/Extras.md` §\"Layering, Defaults & Per-Task\nOverrides\").\n\nCarried on `CreateTaskRequest.extras`. Resolved on the executor **after** the\nlayered `[extras] default` merges (and passes through the monotonic policy\nfloor): `effective = (layered_default ∪ with) \\ without`. Omitting the field\n(serde default) falls through to the layered defaults, exactly as\n`manager.autoAnswer` is carried and defaulted.\n\n## Example JSON\n```json\n{ \"with\": [\"figma-wireframing\"], \"without\": [\"spec-review\"] }\n```",
+        "description": "Per-task Extra overrides — the REST surface of the `--with` / `--without`\nlaunch flags (`specs/Public/Extras.md` §\"Layering, Defaults & Per-Task\nOverrides\").\n\nCarried on `CreateTaskRequest.extras`. Resolved on the executor **after** the\nlayered `[extras] default` merges (and passes through the monotonic policy\nfloor): `effective = (layered_default ∪ with) \\ without`. Omitting the field\n(serde default) falls through to the layered defaults, exactly as\n`manager.autoAnswer` is carried and defaulted.\n\n## Example JSON\n```json\n{\n  \"with\": [\n    \"figma-wireframing\",\n    { \"name\": \"repo-stats\", \"version\": \"1.2.0\", \"options\": { \"window\": \"30d\" } }\n  ],\n  \"without\": [\"spec-review\"]\n}\n```\n\nEach `with` entry is either a bare `name[@version]` string (the shorthand,\npreserved for backward compatibility) or a structured selector carrying an\nexplicit `name`, an optional `version`, and an optional per-task `options`\nmap (EX13). The per-task option map layers OVER the resolved scope options\nfor that one task (EX12 override layering).",
         "properties": {
           "with": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/ExtrasWithEntry"
             },
-            "description": "Extras to add to the effective set for this task (`name[@version]`)."
+            "description": "Extras to add to the effective set for this task. Each entry is a bare\n`name[@version]` string or a structured `{name, version?, options?}`\nselector (see [`ExtrasWithEntry`])."
           },
           "without": {
             "type": "array",
@@ -3230,6 +3230,39 @@
               "type": "string"
             },
             "description": "Extras to remove from the effective set for this task (by name; removals\nalways win)."
+          }
+        }
+      },
+      "ExtrasWithEntry": {
+        "type": "object",
+        "description": "One `with` selector on an [`ExtrasRequest`] (EX13): the Extra `name`, an\noptional pinned `version`, and an optional per-task `options` override map.\n\n**Wire shorthand.** A selector with neither a `version` nor `options`\nserializes as (and deserializes from) a bare `name[@version]` **string**, so\nexisting bare-name callers keep working unchanged and the golden stays\ncompact. A selector that carries a `version` or `options` serializes as an\nobject `{ \"name\": …, \"version\"?: …, \"options\"?: { … } }`.\n\nThe `options` map is `key → value` where `value` is the option's stringified\nform (a `bool`/`int` is carried as its string, an `enum` as the chosen\ntoken, a `secret-ref` as the vault credential reference — never a plaintext\nsecret). The server resolves and validates it against the Extra's\n`[[options]]` schema, layering it over the resolved scope options for the\ntask.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The Extra name (the stable id; a bare-string entry with an `@version`\nsuffix parses the suffix into [`version`](Self::version))."
+          },
+          "options": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "An optional per-task option override map (`key → stringified value`),\nlayered over the resolved scope options for this one task.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An optional pinned version (`name@version`)."
           }
         }
       },

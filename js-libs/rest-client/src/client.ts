@@ -82,6 +82,8 @@ import type {
   ExtrasListResponse,
   AddExtraRequest,
   ExtrasMutationResponse,
+  ExtraOptionsResponse,
+  SetExtraOptionsRequest,
   ExtraSku,
   EntitlementCheck,
   MarketplaceBrowseResponse,
@@ -4590,6 +4592,41 @@ export class ApiClient {
     const query = searchParams.toString();
     return this.request(`/extras/${encodeURIComponent(name)}${query ? `?${query}` : ''}`, {
       method: 'DELETE',
+    });
+  }
+
+  /**
+   * Gets an Extra's `[[options]]` schema plus stored + resolved option values
+   * (EX13). The schema drives the settings + launch-options dialogs.
+   *
+   * Backed by `GET /api/v1/extras/{name}/options`.
+   *
+   * @param name - The Extra name
+   * @returns The options schema and stored/resolved values
+   */
+  async getExtraOptions(name: string): Promise<ExtraOptionsResponse> {
+    return this.request(`/extras/${encodeURIComponent(name)}/options`);
+  }
+
+  /**
+   * Persists an Extra's option map at the chosen scope (EX13): writes
+   * `extras.{name}.options.{key}` into the `extras` fragment at
+   * `org`/`team`/`workspace`/`repo`. For a `secret-ref` option the value is the
+   * vault credential reference — never a plaintext secret.
+   *
+   * Backed by `PUT /api/v1/extras/{name}/options`.
+   *
+   * @param name - The Extra name
+   * @param request - The scope + option map to persist
+   * @returns The updated options view (schema + stored + resolved)
+   */
+  async setExtraOptions(
+    name: string,
+    request: SetExtraOptionsRequest,
+  ): Promise<ExtraOptionsResponse> {
+    return this.request(`/extras/${encodeURIComponent(name)}/options`, {
+      method: 'PUT',
+      body: JSON.stringify(request),
     });
   }
 

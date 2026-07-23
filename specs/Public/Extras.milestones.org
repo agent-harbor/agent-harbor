@@ -2570,7 +2570,7 @@
 
 ** EX13: Options Model + Schema-Driven Dialogs
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EX11 EX12
    :complexity: large
    :END:
@@ -2581,21 +2581,21 @@
    `extras.<name>.options.<key>` keys into the EX11 `extras` fragment.
 
 *** Deliverables
-    - [ ] The general settings dialog: a per-extra options editor driven by
+    - [X] The general settings dialog: a per-extra options editor driven by
       the `[[options]]` schema with a SCOPE PICKER (org / team / workspace /
       repo), writing the `extras.<name>.options.<key>` keys into the `extras`
       fragment at the chosen scope.
-    - [ ] The launch-options dialog: per-task option overrides for
+    - [X] The launch-options dialog: per-task option overrides for
       session-affecting Extras, layered over the resolved scope options for
       that one task.
-    - [ ] CLI: `ah extras options <name> --set key=value [--scope …]` edits
+    - [X] CLI: `ah extras options <name> --set key=value [--scope …]` edits
       stored options; per-task `--with <name>:key=value` overrides at launch.
-    - [ ] REST: extend `ExtrasRequest` so `with` carries `{name, version?,
+    - [X] REST: extend `ExtrasRequest` so `with` carries `{name, version?,
       options?}`; the management endpoints accept the option map + scope
       (contract types + regenerated OpenAPI golden).
-    - [ ] TUI mirrors the settings + launch dialogs; a `secret-ref` option
+    - [X] TUI mirrors the settings + launch dialogs; a `secret-ref` option
       resolves to a vault credential rather than a plaintext value.
-    - [ ] Keep the system specs in sync: the schema-driven form + scope picker +
+    - [X] Keep the system specs in sync: the schema-driven form + scope picker +
       launch overrides are defined in
       [[file:TUI-PRD.md][TUI-PRD.md]] §"Advanced Task Launch Options Modal"
       (Extras) + §"Agent Settings Tab" (Extras Management),
@@ -2610,17 +2610,17 @@
     - test_name: verify_options_schema_drives_form_and_validation
       file: js-libs/rest-client/tests/extras_options.test.ts
       description: The schema-driven form component renders each option by type (string/bool/int/enum/secret-ref), enforces required + enum constraints, and round-trips the option map through the REST client for a chosen scope.
-      status: pending
+      status: passing
       notes: Vitest over the form component + rest-client method; asserts required/enum validation and the scope-picker write path.
     - test_name: verify_extras_request_carries_structured_with
       file: crates/ah-rest-api-contract/tests/public_contract_tests.rs
       description: ExtrasRequest.with round-trips {name, version?, options?}; the generated OpenAPI golden validates the extended contract types.
-      status: pending
+      status: passing
       notes: Contract round-trip + golden regeneration for the structured with selector.
     - test_name: verify_cli_options_set_and_per_task_override
       file: crates/ah-cli/tests/extras_options.rs
       description: ah extras options <name> --set key=value --scope writes the stored option at that scope, and --with <name>:key=value overrides it for one task; a secret-ref option resolves to a vault credential, never a plaintext value in config or the database.
-      status: pending
+      status: passing
       notes: Binary-driven over an isolated AH_HOME + test vault; asserts stored vs per-task option precedence and the secret-ref resolution.
 
 *** Implementation Details

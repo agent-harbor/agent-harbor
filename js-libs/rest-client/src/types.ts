@@ -1874,6 +1874,83 @@ export interface ExtrasMutationResponse {
 }
 
 // =============================================================================
+// Per-Extra Options schema + editor surface (EX13) — schema-driven dialogs
+// =============================================================================
+
+/**
+ * The declared type of an Extra `[[options]]` field (EX10), mirroring the Rust
+ * `OptionType`: `string | bool | int | enum | secret-ref`. A `secret-ref`
+ * option names a vault credential and is NEVER carried as a plaintext secret.
+ */
+export type ExtraOptionType = 'string' | 'bool' | 'int' | 'enum' | 'secret-ref';
+
+/**
+ * One `[[options]]` field of an Extra's typed options schema — the shape `info`
+ * returns and the schema-driven form renders one control per entry.
+ */
+export interface ExtraOptionSchema {
+  /** The option key (`extras.<name>.options.<key>`). */
+  key: string;
+  /** The declared type. */
+  type: ExtraOptionType;
+  /** Human-readable label for the form. */
+  label?: string;
+  /** Longer help text for the form. */
+  description?: string;
+  /** The default value (stringified), used when the option is unset. */
+  default?: string;
+  /** The allowed values when `type === 'enum'`. */
+  enum?: string[];
+  /** Whether a value (override or default) is required for the Extra to resolve. */
+  required?: boolean;
+}
+
+/** The scope an options edit lands in (the EX11 database fragment tiers). */
+export type ExtraOptionsScope = 'org' | 'team' | 'workspace' | 'repo';
+
+/**
+ * Request body for `PUT /api/v1/extras/{name}/options` — persist the option map
+ * at the chosen scope (writes `extras.<name>.options.<key>` into the `extras`
+ * fragment). For a `secret-ref` option the value is the vault credential
+ * reference (never a plaintext secret).
+ */
+export interface SetExtraOptionsRequest {
+  /** The scope the edit lands in. */
+  scope: ExtraOptionsScope;
+  /** The option map, `key → stringified value`. */
+  options: Record<string, string>;
+}
+
+/**
+ * Response for `GET /api/v1/extras/{name}/options` — the Extra's options schema
+ * plus the stored value at each scope and the resolved effective map.
+ */
+export interface ExtraOptionsResponse {
+  /** The Extra name. */
+  name: string;
+  /** The declared `[[options]]` schema (drives the form). */
+  schema: ExtraOptionSchema[];
+  /** The stored values by scope (`org`/`team`/`workspace`/`repo`). */
+  stored?: Partial<Record<ExtraOptionsScope, Record<string, string>>>;
+  /** The resolved effective option map (stored + defaults). */
+  resolved?: Record<string, string>;
+}
+
+/**
+ * One `with` selector on a task's per-task Extra overrides (EX13), mirroring the
+ * Rust `ExtrasWithEntry`: a bare `name[@version]` OR a structured selector with
+ * an optional per-task `options` override map.
+ */
+export interface ExtrasWithEntry {
+  /** The Extra name. */
+  name: string;
+  /** An optional pinned version (`name@version`). */
+  version?: string;
+  /** An optional per-task option override map layered over the scope options. */
+  options?: Record<string, string>;
+}
+
+// =============================================================================
 // Marketplace catalog browse surface (D10) — `/api/v1/marketplace/extras`
 // =============================================================================
 // The registry-browse counterpart to the local-store `/api/v1/extras` surface.

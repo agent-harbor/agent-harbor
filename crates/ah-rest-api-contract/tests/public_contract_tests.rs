@@ -119,6 +119,89 @@ fn assert_agent_software_enum_contains_grok(openapi: &Value, source: &str) {
     );
 }
 
+/// EX13 — `ExtrasRequest.with` carries the structured `{name, version?,
+/// options?}` selector (per-task option overrides) AND the bare-name string
+/// shorthand round-trips both directions, and the generated OpenAPI golden
+/// validates the extended contract types (`ExtrasWithEntry` is a published
+/// schema and matches `public-repo/api/openapi.json`).
+#[test]
+fn verify_extras_request_carries_structured_with() {
+    use ah_rest_api_contract::{ExtrasRequest, ExtrasWithEntry};
+
+    // 1. A mixed `with` list: a bare-name string, a bare `name@version` string,
+    //    and a fully-structured selector carrying a per-task options map.
+    let json = json!({
+        "with": [
+            "figma-wireframing",
+            "spec-review@1.2.0",
+            { "name": "repo-stats", "version": "3.0.0", "options": { "window": "30d", "unit": "days" } }
+        ],
+        "without": ["stale-extra"]
+    });
+    let request: ExtrasRequest = serde_json::from_value(json).expect("parse ExtrasRequest");
+
+    assert_eq!(request.with.len(), 3);
+    // Bare string → name-only selector.
+    assert_eq!(request.with[0].name, "figma-wireframing");
+    assert_eq!(request.with[0].version, None);
+    assert_eq!(request.with[0].options, None);
+    // Bare `name@version` string → name + version.
+    assert_eq!(request.with[1].name, "spec-review");
+    assert_eq!(request.with[1].version.as_deref(), Some("1.2.0"));
+    // Structured selector → name + version + per-task options.
+    assert_eq!(request.with[2].name, "repo-stats");
+    assert_eq!(request.with[2].version.as_deref(), Some("3.0.0"));
+    let opts = request.with[2].options.as_ref().expect("options present");
+    assert_eq!(opts.get("window").map(String::as_str), Some("30d"));
+    assert_eq!(opts.get("unit").map(String::as_str), Some("days"));
+    assert_eq!(request.without, vec!["stale-extra".to_string()]);
+
+    // 2. Round-trip: bare selectors keep their compact string form; the
+    //    structured selector keeps its object form (with its options map).
+    let reserialized = serde_json::to_value(&request).expect("serialize ExtrasRequest");
+    assert_eq!(reserialized["with"][0], json!("figma-wireframing"));
+    assert_eq!(reserialized["with"][1], json!("spec-review@1.2.0"));
+    assert_eq!(reserialized["with"][2]["name"], json!("repo-stats"));
+    assert_eq!(reserialized["with"][2]["version"], json!("3.0.0"));
+    assert_eq!(reserialized["with"][2]["options"]["window"], json!("30d"));
+
+    // 3. A full deserialize→serialize→deserialize round-trip is identity.
+    let round: ExtrasRequest = serde_json::from_value(reserialized).expect("re-parse");
+    assert_eq!(round, request);
+
+    // 4. The `ExtrasWithEntry::name` constructor + `reference()` denote the same
+    //    `name[@version]` identity the resolver's `--with` list consumes.
+    assert_eq!(ExtrasWithEntry::from("a@1").reference(), "a@1");
+    assert_eq!(ExtrasWithEntry::name("a").reference(), "a");
+
+    // 5. The generated OpenAPI schema publishes `ExtrasWithEntry` and matches the
+    //    committed golden (the extended contract types validate).
+    let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())
+        .expect("serialize generated OpenAPI schema");
+    let schemas = generated
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .expect("generated OpenAPI output must contain components.schemas");
+    assert!(
+        schemas.contains_key("ExtrasWithEntry"),
+        "generated OpenAPI output must publish the ExtrasWithEntry schema"
+    );
+
+    let published_path = repo_root().join("public-repo/api/openapi.json");
+    let published: Value = serde_json::from_str(
+        &std::fs::read_to_string(&published_path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", published_path.display())),
+    )
+    .unwrap_or_else(|err| panic!("parse {}: {err}", published_path.display()));
+    assert_eq!(
+        published,
+        generated,
+        "{} must match ah_rest_api_contract::openapi_schema() after the EX13 contract extension \
+         (regenerate the golden)",
+        published_path.display()
+    );
+}
+
 #[test]
 fn test_codetracer_worktree_file_contract_openapi_fields() {
     let openapi = serde_json::to_value(ah_rest_api_contract::openapi_schema())

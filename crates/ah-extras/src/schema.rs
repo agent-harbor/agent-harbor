@@ -583,6 +583,76 @@ impl ExtraManifest {
         Ok(resolved)
     }
 
+    /// The declared `[[options]]` entry for `key`, if any.
+    pub fn option(&self, key: &str) -> Option<&ExtraOption> {
+        self.options.iter().find(|o| o.key == key)
+    }
+
+    /// Validate a proposed string `value` for the declared option `key` against
+    /// its schema type (EX13 schema-driven validation): the key must be declared;
+    /// a `bool` must parse as `true`/`false`; an `int` must parse as an integer;
+    /// an `enum` value must be one of the declared allowed values. `string` and
+    /// `secret-ref` accept any non-empty value (a `secret-ref` names a vault
+    /// credential, resolved through the vault — never a plaintext secret here).
+    ///
+    /// This is the shared type-and-constraint check the settings editor, the
+    /// launch-options dialog, and the CLI `--set` / `--with` paths all enforce so
+    /// an out-of-schema value is rejected at the edge rather than stored.
+    pub fn validate_option_value(&self, key: &str, value: &str) -> Result<(), ExtraError> {
+        let opt = self.option(key).ok_or_else(|| {
+            ExtraError::Validation(format!(
+                "extra '{}': unknown option key '{}'",
+                self.name, key
+            ))
+        })?;
+        match opt.option_type {
+            OptionType::Bool => {
+                if value != "true" && value != "false" {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': option '{}' is a bool but value '{}' is not 'true'/'false'",
+                        self.name, key, value
+                    )));
+                }
+            }
+            OptionType::Int => {
+                if value.parse::<i64>().is_err() {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': option '{}' is an int but value '{}' is not an integer",
+                        self.name, key, value
+                    )));
+                }
+            }
+            OptionType::Enum => {
+                if !opt.enum_values.iter().any(|v| v == value) {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': option '{}' value '{}' is not one of its enum values [{}]",
+                        self.name,
+                        key,
+                        value,
+                        opt.enum_values.join(", ")
+                    )));
+                }
+            }
+            OptionType::String | OptionType::SecretRef => {
+                if value.is_empty() {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': option '{}' must not be empty",
+                        self.name, key
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the declared option `key` is a [`OptionType::SecretRef`] — the
+    /// value names a vault credential rather than carrying a plaintext secret.
+    pub fn option_is_secret_ref(&self, key: &str) -> bool {
+        self.option(key)
+            .map(|o| o.option_type == OptionType::SecretRef)
+            .unwrap_or(false)
+    }
+
     fn validate_inner(&self) -> Result<(), ExtraError> {
         if self.name.trim().is_empty() {
             return Err(ExtraError::Validation(

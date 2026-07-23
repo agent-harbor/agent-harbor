@@ -5485,19 +5485,162 @@ pub struct ManagerRequest {
 ///
 /// ## Example JSON
 /// ```json
-/// { "with": ["figma-wireframing"], "without": ["spec-review"] }
+/// {
+///   "with": [
+///     "figma-wireframing",
+///     { "name": "repo-stats", "version": "1.2.0", "options": { "window": "30d" } }
+///   ],
+///   "without": ["spec-review"]
+/// }
 /// ```
+///
+/// Each `with` entry is either a bare `name[@version]` string (the shorthand,
+/// preserved for backward compatibility) or a structured selector carrying an
+/// explicit `name`, an optional `version`, and an optional per-task `options`
+/// map (EX13). The per-task option map layers OVER the resolved scope options
+/// for that one task (EX12 override layering).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ExtrasRequest {
-    /// Extras to add to the effective set for this task (`name[@version]`).
+    /// Extras to add to the effective set for this task. Each entry is a bare
+    /// `name[@version]` string or a structured `{name, version?, options?}`
+    /// selector (see [`ExtrasWithEntry`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub with: Vec<String>,
+    pub with: Vec<ExtrasWithEntry>,
     /// Extras to remove from the effective set for this task (by name; removals
     /// always win).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub without: Vec<String>,
+}
+
+/// One `with` selector on an [`ExtrasRequest`] (EX13): the Extra `name`, an
+/// optional pinned `version`, and an optional per-task `options` override map.
+///
+/// **Wire shorthand.** A selector with neither a `version` nor `options`
+/// serializes as (and deserializes from) a bare `name[@version]` **string**, so
+/// existing bare-name callers keep working unchanged and the golden stays
+/// compact. A selector that carries a `version` or `options` serializes as an
+/// object `{ "name": …, "version"?: …, "options"?: { … } }`.
+///
+/// The `options` map is `key → value` where `value` is the option's stringified
+/// form (a `bool`/`int` is carried as its string, an `enum` as the chosen
+/// token, a `secret-ref` as the vault credential reference — never a plaintext
+/// secret). The server resolves and validates it against the Extra's
+/// `[[options]]` schema, layering it over the resolved scope options for the
+/// task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ExtrasWithEntry {
+    /// The Extra name (the stable id; a bare-string entry with an `@version`
+    /// suffix parses the suffix into [`version`](Self::version)).
+    pub name: String,
+    /// An optional pinned version (`name@version`).
+    pub version: Option<String>,
+    /// An optional per-task option override map (`key → stringified value`),
+    /// layered over the resolved scope options for this one task.
+    pub options: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl ExtrasWithEntry {
+    /// A bare-name selector (`name`, no version, no options).
+    pub fn name(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            version: None,
+            options: None,
+        }
+    }
+
+    /// Whether this selector carries only a name (and so serializes as the bare
+    /// `name[@version]` string shorthand).
+    fn is_bare(&self) -> bool {
+        self.options.as_ref().map(|m| m.is_empty()).unwrap_or(true)
+    }
+
+    /// The `name[@version]` reference string this selector denotes (the form the
+    /// resolver's `--with` list consumes).
+    pub fn reference(&self) -> String {
+        match &self.version {
+            Some(version) => format!("{}@{}", self.name, version),
+            None => self.name.clone(),
+        }
+    }
+}
+
+impl From<String> for ExtrasWithEntry {
+    fn from(reference: String) -> Self {
+        // Split a bare `name@version` reference into its parts so the structured
+        // selector and the string shorthand denote the same identity.
+        match reference.split_once('@') {
+            Some((name, version)) if !version.is_empty() => Self {
+                name: name.to_string(),
+                version: Some(version.to_string()),
+                options: None,
+            },
+            _ => Self::name(reference),
+        }
+    }
+}
+
+impl From<&str> for ExtrasWithEntry {
+    fn from(reference: &str) -> Self {
+        Self::from(reference.to_string())
+    }
+}
+
+impl Serialize for ExtrasWithEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        // A name-only selector serializes as the bare `name[@version]` string so
+        // existing callers and the golden stay unchanged; a selector carrying a
+        // per-task option map serializes as an object.
+        if self.is_bare() {
+            return serializer.serialize_str(&self.reference());
+        }
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("name", &self.name)?;
+        if let Some(version) = &self.version {
+            map.serialize_entry("version", version)?;
+        }
+        if let Some(options) = &self.options {
+            if !options.is_empty() {
+                map.serialize_entry("options", options)?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ExtrasWithEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            /// The bare `name[@version]` string shorthand.
+            Reference(String),
+            /// The structured `{name, version?, options?}` selector.
+            Structured {
+                name: String,
+                #[serde(default)]
+                version: Option<String>,
+                #[serde(default)]
+                options: Option<std::collections::BTreeMap<String, String>>,
+            },
+        }
+        Ok(match Raw::deserialize(deserializer)? {
+            Raw::Reference(reference) => ExtrasWithEntry::from(reference),
+            Raw::Structured {
+                name,
+                version,
+                options,
+            } => ExtrasWithEntry {
+                name,
+                version,
+                options,
+            },
+        })
+    }
 }
 
 // =============================================================================

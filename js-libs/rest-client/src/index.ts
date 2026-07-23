@@ -558,7 +558,27 @@ export type {
   RosterEntry,
   SessionParticipantsResponse,
   DowngradeParticipantRequest,
+  // EX13 — per-Extra options schema + editor surface
+  ExtraOptionType,
+  ExtraOptionSchema,
+  ExtraOptionsScope,
+  SetExtraOptionsRequest,
+  ExtraOptionsResponse,
+  ExtrasWithEntry,
 } from './types.js';
+
+// EX13 — the schema-driven options form model (settings + launch dialogs)
+export {
+  buildOptionsForm,
+  validateExtraOptions,
+  isOptionsValid,
+  resolveEffectiveOptions,
+} from './extras-options-form.js';
+export type {
+  OptionControlKind,
+  OptionFormField,
+  OptionValidationErrors,
+} from './extras-options-form.js';
 
 // Re-export type guards for session events
 export {

@@ -185,6 +185,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             TaskExecutorRequest,
             ManagerRequest,
             ExtrasRequest,
+            ExtrasWithEntry,
             ExtraInfo,
             ExtraMcpServerInfo,
             ExtraCredentialInfo,
