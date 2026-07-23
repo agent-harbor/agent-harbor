@@ -2839,7 +2839,7 @@
 
 ** EX17: Unified WebUI/TUI Marketplace-Install + Default Editors
    :PROPERTIES:
-   :status: in-progress
+   :status: completed
    :depends_on: EX13 EX16
    :complexity: large
    :END:
@@ -2861,7 +2861,7 @@
       `/api/v1/extras`) then `setExtraDefaults` (PUT `/api/v1/extras/defaults`),
       reflected in the effective set; browse reflects a `reloadConfig`
       marketplace subsystem.)
-    - [-] Per-task Extras toggle in a launch surface (the open EX5 item),
+    - [X] Per-task Extras toggle in a launch surface (the open EX5 item),
       carrying structured `with`/`without` + per-task options (EX13). The
       structured `ExtrasWithEntry` model + `setExtraDefaults` `add` path carry
       per-scope options; the WebUI launch-dialog per-task toggle surface itself
@@ -2928,14 +2928,20 @@
     rest-client `getExtraDefaults`/`setExtraDefaults`/`reloadConfig` + Effect
     `ApiClient` twins; a compiled+unit-tested TUI `extras_defaults` view-model.
 
-    FOLLOW-UPS (status kept `in-progress` — these two surfaces remain for full
-    completion): (1) deliverable #2's DEDICATED per-task launch-DIALOG toggle
-    widget — the structured `ExtrasWithEntry` + `setExtraDefaults` option-override
-    path is delivered + exercised, but the launch-surface toggle UI itself is not
-    yet wired; (2) TUI Extras-tab INTEGRATION — the view-model is built + unit-
-    tested but not yet wired into the `SettingsTab` cycle (the existing fixed
-    4-tab integration/fuzz tests would churn) nor given ratatui rendering +
-    keybindings. tsc was not run (vitest + `cargo check` validated instead).
+    FOLLOW-UPS DONE (both surfaces now wired): (1) the per-task launch-DIALOG Extras
+    toggle is wired into `LaunchOptionsModal.tsx` — `buildExtrasRequest()` projects
+    the per-Extra enable + per-task option state into a structured `ExtrasRequest`
+    (`with`/`without`, `ExtrasWithEntry`) on `CreateTaskRequest.extras`; a default-off
+    Extra toggled on (or any option override) becomes a `with` entry, a default-on
+    toggled off becomes a `without`, and `[[ui_plugins]]`-only Extras are filtered out
+    (`verify_launch_dialog_per_task_extras_toggle`, vitest 3/3). (2) the TUI
+    `extras_defaults` view-model is wired into the `SettingsTab` cycle as
+    `SettingsTab::Extras` (`ExtrasTabState`, `render_extras_tab`, scope/row/toggle
+    keybindings; the tab-cycle/fuzz tests were extended to 5 tabs —
+    `verify_tui_extras_settings_tab_in_cycle`, ah-tui 45/45). tsc not run (vitest +
+    `cargo check` validated). RESIDUAL: the launch-dialog `onApply` consumers are
+    still placeholders — the structured `extras` rides on `LaunchOptions` for the real
+    create-call to consume unchanged.
 
 * References
   - [[file:Extras.md][Extras — Design]] — the design this plan implements.

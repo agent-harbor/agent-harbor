@@ -103,6 +103,10 @@ pub enum SettingsTab {
     AgentSettings,
     /// Active agents and models selection
     ActiveAgents,
+    /// Per-scope Extras default-set editor (EX17): the TUI mirror of the WebUI
+    /// per-scope Extras default editors, driven by the `extras_defaults`
+    /// view-model (scope picker + enabled set + disabled badges).
+    Extras,
 }
 
 impl SettingsTab {
@@ -113,6 +117,7 @@ impl SettingsTab {
             SettingsTab::KeyboardShortcuts => "Keyboard Shortcuts",
             SettingsTab::AgentSettings => "Agent Settings",
             SettingsTab::ActiveAgents => "Active Agents",
+            SettingsTab::Extras => "Extras",
         }
     }
 
@@ -123,6 +128,7 @@ impl SettingsTab {
             SettingsTab::KeyboardShortcuts,
             SettingsTab::AgentSettings,
             SettingsTab::ActiveAgents,
+            SettingsTab::Extras,
         ]
     }
 
@@ -132,17 +138,19 @@ impl SettingsTab {
             SettingsTab::General => SettingsTab::KeyboardShortcuts,
             SettingsTab::KeyboardShortcuts => SettingsTab::AgentSettings,
             SettingsTab::AgentSettings => SettingsTab::ActiveAgents,
-            SettingsTab::ActiveAgents => SettingsTab::General,
+            SettingsTab::ActiveAgents => SettingsTab::Extras,
+            SettingsTab::Extras => SettingsTab::General,
         }
     }
 
     /// Get previous tab (wraps around)
     pub fn previous(&self) -> SettingsTab {
         match self {
-            SettingsTab::General => SettingsTab::ActiveAgents,
+            SettingsTab::General => SettingsTab::Extras,
             SettingsTab::KeyboardShortcuts => SettingsTab::General,
             SettingsTab::AgentSettings => SettingsTab::KeyboardShortcuts,
             SettingsTab::ActiveAgents => SettingsTab::AgentSettings,
+            SettingsTab::Extras => SettingsTab::ActiveAgents,
         }
     }
 }
@@ -477,6 +485,115 @@ impl ActiveAgentsTabState {
     }
 }
 
+/// Extras settings tab state (EX17).
+///
+/// Wraps the framework-agnostic [`ExtrasDefaultEditorState`] view-model (scope
+/// picker + enabled set + EX16 disabled badges) with the ratatui-facing cursor
+/// state and the accumulated fragment-key projection the keybindings produce. A
+/// user disable is tracked as an overlay set rather than mutating the loaded EX16
+/// `state`, so the removed-from-catalog remediation is never clobbered.
+#[derive(Debug, Clone, Default)]
+pub struct ExtrasTabState {
+    /// The per-scope default editor view-model (scope + entries + effective set).
+    pub editor: crate::view_model::extras_defaults::ExtrasDefaultEditorState,
+    /// Currently selected row within the enabled-set list.
+    pub selected_row: usize,
+    /// Extras the user turned OFF for the selected scope (overlay over the loaded
+    /// enablement, so the EX16 disabled state is preserved).
+    pub disabled_by_user: std::collections::BTreeSet<String>,
+    /// The `extras.<name>.enabled` / `extras.<name>.options.<key>` fragment writes
+    /// the keybindings produced for an ADD (mirrors `fragment_edits_for_add`).
+    pub pending_edits: Vec<(String, String)>,
+    /// The `extras.<name>.enabled` keys a REMOVE cleared (mirrors
+    /// `fragment_key_for_remove`).
+    pub pending_removes: Vec<String>,
+}
+
+impl ExtrasTabState {
+    /// Number of navigable rows (the enabled + disabled entries for the scope).
+    pub fn row_count(&self) -> usize {
+        self.editor.entries.len()
+    }
+
+    /// The currently selected entry, if any.
+    pub fn selected_entry(&self) -> Option<&crate::view_model::extras_defaults::ExtraDefaultEntry> {
+        self.editor.entries.get(self.selected_row)
+    }
+
+    /// Whether the row for `name` is effectively enabled (loaded-enabled AND not
+    /// turned off by the user in this session).
+    pub fn is_row_enabled(&self, name: &str) -> bool {
+        self.editor
+            .entries
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| !e.is_disabled() && !self.disabled_by_user.contains(name))
+            .unwrap_or(false)
+    }
+
+    /// Move the row cursor up (bounded at the top).
+    pub fn select_previous_row(&mut self) {
+        if self.selected_row > 0 {
+            self.selected_row -= 1;
+        }
+    }
+
+    /// Move the row cursor down (bounded at the last row).
+    pub fn select_next_row(&mut self) {
+        if self.selected_row + 1 < self.row_count() {
+            self.selected_row += 1;
+        }
+    }
+
+    /// Toggle the selected Extra's enablement for the scope, recording the
+    /// `extras.<name>.enabled` (+ `extras.<name>.options.<key>` on enable)
+    /// fragment-key projection the edit writes. EX16 disabled rows (removed from
+    /// the catalog) are not user-toggleable and are left untouched.
+    ///
+    /// Returns true when a toggle was applied.
+    pub fn toggle_selected(&mut self) -> bool {
+        use crate::view_model::extras_defaults::{fragment_edits_for_add, fragment_key_for_remove};
+
+        let Some(entry) = self.editor.entries.get(self.selected_row) else {
+            return false;
+        };
+        if entry.is_disabled() {
+            // A removed-from-catalog Extra surfaces remediation; it is not a
+            // user-toggleable enablement row.
+            return false;
+        }
+        let name = entry.name.clone();
+        let options = entry.options.clone();
+
+        if self.disabled_by_user.contains(&name) {
+            // Re-enable → record the add projection (enablement + option keys).
+            self.disabled_by_user.remove(&name);
+            for edit in fragment_edits_for_add(&name, &options) {
+                self.pending_edits.push(edit);
+            }
+        } else {
+            // Disable → record the remove projection (clears the enablement key).
+            self.disabled_by_user.insert(name.clone());
+            self.pending_removes.push(fragment_key_for_remove(&name));
+        }
+        true
+    }
+
+    /// Record a per-task/​per-scope option override for the selected Extra,
+    /// writing the `extras.<name>.options.<key>` fragment-key projection.
+    /// Returns true when applied.
+    pub fn set_selected_option(&mut self, key: &str, value: &str) -> bool {
+        let Some(entry) = self.editor.entries.get_mut(self.selected_row) else {
+            return false;
+        };
+        entry.options.insert(key.to_string(), value.to_string());
+        let name = entry.name.clone();
+        self.pending_edits
+            .push((format!("extras.{name}.options.{key}"), value.to_string()));
+        true
+    }
+}
+
 /// Comprehensive settings dialog state
 #[derive(Debug, Clone)]
 pub struct SettingsDialogState {
@@ -494,6 +611,8 @@ pub struct SettingsDialogState {
     pub agent: AgentSettingsTabState,
     /// Active agents tab state
     pub active_agents: ActiveAgentsTabState,
+    /// Extras default-set editor tab state (EX17)
+    pub extras: ExtrasTabState,
     /// Whether there are unsaved changes
     pub has_unsaved_changes: bool,
     /// Project root directory (needed for project/repo-user scopes)
@@ -514,6 +633,7 @@ impl SettingsDialogState {
             keyboard: KeyboardShortcutsTabState::default(),
             agent: AgentSettingsTabState::from_settings(settings),
             active_agents: ActiveAgentsTabState::default(),
+            extras: ExtrasTabState::default(),
             has_unsaved_changes: false,
             project_root,
             save_confirmation: None,
@@ -838,6 +958,9 @@ impl SettingsDialogState {
                     self.active_agents.selected_agent -= 1;
                 }
             }
+            SettingsTab::Extras => {
+                self.extras.select_previous_row();
+            }
         }
     }
 
@@ -875,6 +998,14 @@ impl SettingsDialogState {
                 let row_count = self.active_agents.row_count();
                 if row_count > 0 && self.active_agents.selected_agent + 1 < row_count {
                     self.active_agents.selected_agent += 1;
+                }
+            }
+            SettingsTab::Extras => {
+                let row_count = self.extras.row_count();
+                if row_count > 0 && self.extras.selected_row + 1 < row_count {
+                    self.extras.select_next_row();
+                } else {
+                    self.scope_selector_focused = true;
                 }
             }
         }
@@ -1409,6 +1540,7 @@ impl SettingsDialogState {
             SettingsTab::KeyboardShortcuts => self.handle_keyboard_tab_key(key, settings),
             SettingsTab::AgentSettings => self.handle_agent_tab_key(key),
             SettingsTab::ActiveAgents => self.handle_active_agents_tab_key(key),
+            SettingsTab::Extras => self.handle_extras_tab_key(key),
         }
     }
 
@@ -1771,6 +1903,70 @@ impl SettingsDialogState {
                 // for applying/saving the dialog at the dashboard level and
                 // should not implicitly change the selection here.
                 self.toggle_selected_agent();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Handle key events in the Extras default-set editor tab (EX17).
+    ///
+    /// - `Left`/`h`, `Right`/`l`: cycle the scope picker (org → team → workspace →
+    ///   repo, wrapping), mirroring the `extras_defaults` view-model.
+    /// - `Up`/`k`, `Down`/`j`: move the enabled-set row cursor.
+    /// - `Space`: toggle the selected Extra's enablement for the scope, recording
+    ///   the `extras.<name>.enabled` (+ `extras.<name>.options.<key>`) fragment-key
+    ///   projection.
+    fn handle_extras_tab_key(&mut self, key: &KeyEvent) -> bool {
+        use ratatui::crossterm::event::KeyCode;
+
+        // Footer scope selector focus: arrow keys cycle the config scope.
+        if self.scope_selector_focused {
+            match key.code {
+                KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
+                    self.cycle_scope(false);
+                    return true;
+                }
+                KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
+                    self.cycle_scope(true);
+                    return true;
+                }
+                KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                    self.scope_selector_focused = false;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
+                // Cycle the Extras scope picker backward (org|team|workspace|repo).
+                self.extras.editor.select_previous_scope();
+                self.extras.selected_row = 0;
+                true
+            }
+            KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
+                self.extras.editor.select_next_scope();
+                self.extras.selected_row = 0;
+                true
+            }
+            KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                self.extras.select_previous_row();
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
+                if self.extras.selected_row + 1 < self.extras.row_count() {
+                    self.extras.select_next_row();
+                } else {
+                    self.scope_selector_focused = true;
+                }
+                true
+            }
+            KeyCode::Char(' ') | KeyCode::Enter if key.modifiers.is_empty() => {
+                if self.extras.toggle_selected() {
+                    self.has_unsaved_changes = true;
+                }
                 true
             }
             _ => false,

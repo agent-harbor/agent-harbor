@@ -306,6 +306,14 @@ export interface CreateTaskRequest {
    * automatically wrapped in SubAgent events and broadcast to the parent.
    */
   parentSessionId?: string;
+  /**
+   * Per-task Extra overrides (`--with` / `--without`, EX13). Carries the
+   * structured `with` selectors (with optional per-task `options`) and the
+   * `without` removals the launch dialog assembles from its per-task Extras
+   * toggles. Omitted (default) falls through to the layered `[extras] default`
+   * set, exactly like the Rust `CreateTaskRequest.extras` field.
+   */
+  extras?: ExtrasRequest;
 }
 
 /**
@@ -1989,6 +1997,24 @@ export interface ExtrasWithEntry {
   version?: string;
   /** An optional per-task option override map layered over the scope options. */
   options?: Record<string, string>;
+}
+
+/**
+ * Per-task Extra overrides carried on {@link CreateTaskRequest.extras} — the REST
+ * surface of the `--with` / `--without` launch flags, mirroring the Rust
+ * `ExtrasRequest` (`crates/ah-rest-api-contract/src/types.rs`). Resolved on the
+ * executor AFTER the layered `[extras] default` merges:
+ * `effective = (layered_default ∪ with) \ without`. Only `affects_sessions = true`
+ * Extras are eligible here — a `[[ui_plugins]]`-only Extra is a workspace surface,
+ * not a per-task session toggle. Each `with` entry is a structured
+ * {@link ExtrasWithEntry} carrying an optional per-task `options` override map
+ * layered over the resolved scope options for that one task (EX13).
+ */
+export interface ExtrasRequest {
+  /** Extras to add to the effective set for this task. */
+  with?: ExtrasWithEntry[];
+  /** Extra names to remove from the effective set for this task (removals win). */
+  without?: string[];
 }
 
 // =============================================================================

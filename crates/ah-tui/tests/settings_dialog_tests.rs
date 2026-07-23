@@ -18,7 +18,8 @@ use ah_tui::view_model::settings_dialog::{
     ActiveAgentsRow, ConfigurationScope, SettingsDialogState, SettingsTab,
 };
 use ah_tui::view_model::{
-    ActiveAgentsTabState, AgentSettingsTabState, GeneralTabState, KeyboardShortcutsTabState,
+    ActiveAgentsTabState, AgentSettingsTabState, ExtrasTabState, GeneralTabState,
+    KeyboardShortcutsTabState,
 };
 use std::io::Write;
 use std::path::PathBuf;
@@ -91,6 +92,14 @@ fn test_tab_navigation_forward() {
         "Should move to ActiveAgents tab (log: {log_hint})"
     );
 
+    state.next_tab();
+    writeln!(log, "After next_tab: {:?}", state.active_tab).expect("write log");
+    assert_eq!(
+        state.active_tab,
+        SettingsTab::Extras,
+        "Should move to Extras tab (log: {log_hint})"
+    );
+
     // Wrap around to first tab
     state.next_tab();
     writeln!(log, "After next_tab (wrap): {:?}", state.active_tab).expect("write log");
@@ -117,8 +126,16 @@ fn test_tab_navigation_backward() {
     writeln!(log, "After previous_tab: {:?}", state.active_tab).expect("write log");
     assert_eq!(
         state.active_tab,
+        SettingsTab::Extras,
+        "Should wrap to Extras tab (log: {log_hint})"
+    );
+
+    state.previous_tab();
+    writeln!(log, "After previous_tab: {:?}", state.active_tab).expect("write log");
+    assert_eq!(
+        state.active_tab,
         SettingsTab::ActiveAgents,
-        "Should wrap to ActiveAgents tab (log: {log_hint})"
+        "Should move to ActiveAgents tab (log: {log_hint})"
     );
 
     state.previous_tab();
@@ -308,12 +325,22 @@ fn test_tab_enum_helpers() {
     let tab = SettingsTab::General;
     assert_eq!(tab.display_name(), "General");
     assert_eq!(tab.next(), SettingsTab::KeyboardShortcuts);
-    assert_eq!(tab.previous(), SettingsTab::ActiveAgents);
+    // The Extras tab (EX17) is the last tab in the cycle, so General wraps to it.
+    assert_eq!(tab.previous(), SettingsTab::Extras);
 
     let tab = SettingsTab::KeyboardShortcuts;
     assert_eq!(tab.display_name(), "Keyboard Shortcuts");
     assert_eq!(tab.next(), SettingsTab::AgentSettings);
     assert_eq!(tab.previous(), SettingsTab::General);
+
+    let tab = SettingsTab::ActiveAgents;
+    assert_eq!(tab.next(), SettingsTab::Extras);
+
+    let tab = SettingsTab::Extras;
+    assert_eq!(tab.display_name(), "Extras");
+    assert_eq!(tab.next(), SettingsTab::General);
+    assert_eq!(tab.previous(), SettingsTab::ActiveAgents);
+    assert_eq!(SettingsTab::all().len(), 5);
 }
 
 /// Verifies that dialog state correctly hydrates general tab fields from a Settings object.
@@ -1869,6 +1896,7 @@ record-sessions = true
         keyboard: KeyboardShortcutsTabState::default(),
         agent: AgentSettingsTabState::default(),
         active_agents: ActiveAgentsTabState::default(),
+        extras: ExtrasTabState::default(),
         has_unsaved_changes: false,
         project_root: Some(project_root.clone()),
         save_confirmation: None,
@@ -2280,5 +2308,159 @@ fn test_agent_settings_navigation_bounds_checking() {
     assert!(
         state.scope_selector_focused,
         "Scope selector should be focused after navigating down from last field (log: {log_hint})"
+    );
+}
+
+/// EX17 — the Extras default-set editor tab is wired into the SettingsTab cycle,
+/// renders the scope picker + enabled set, and its keybindings edit the
+/// `extras.<name>.enabled` / `extras.<name>.options.<key>` fragment projection.
+#[test]
+fn verify_tui_extras_settings_tab_in_cycle() {
+    use ah_tui::view::HitTestRegistry;
+    use ah_tui::view::Theme;
+    use ah_tui::view::dialogs::render_settings_dialog;
+    use ah_tui::view_model::MouseAction;
+    use ah_tui::view_model::extras_defaults::{
+        ExtraDefaultEntry, ExtraDefaultsScope, ExtraEntryState, ExtrasDefaultEditorState,
+    };
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::collections::BTreeMap;
+
+    let (mut log, log_path) = common::create_test_log("extras_tab_cycle");
+    let log_hint = log_path.display().to_string();
+
+    // (1) The Extras tab is present in the cycle.
+    assert!(
+        SettingsTab::all().contains(&SettingsTab::Extras),
+        "Extras tab must be in SettingsTab::all() (log: {log_hint})"
+    );
+    assert_eq!(SettingsTab::ActiveAgents.next(), SettingsTab::Extras);
+    assert_eq!(SettingsTab::Extras.next(), SettingsTab::General);
+    assert_eq!(SettingsTab::Extras.previous(), SettingsTab::ActiveAgents);
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+
+    // Cycle forward from General to the Extras tab (General → Kbd → Agent →
+    // ActiveAgents → Extras).
+    for _ in 0..4 {
+        state.next_tab();
+    }
+    assert_eq!(
+        state.active_tab,
+        SettingsTab::Extras,
+        "Four next_tab steps should land on Extras (log: {log_hint})"
+    );
+
+    // Seed the editor with an enabled Extra carrying an option override plus a
+    // removed-from-catalog (EX16) disabled entry.
+    let mut opts = BTreeMap::new();
+    opts.insert("project".to_string(), "storefront".to_string());
+    state.extras.editor = ExtrasDefaultEditorState::new(
+        ExtraDefaultsScope::Org,
+        vec![
+            ExtraDefaultEntry {
+                name: "figma-wireframing".to_string(),
+                title: Some("Figma Wireframing".to_string()),
+                state: ExtraEntryState::Enabled,
+                options: opts,
+            },
+            ExtraDefaultEntry {
+                name: "legacy-linter".to_string(),
+                title: Some("Legacy Linter".to_string()),
+                state: ExtraEntryState::Disabled {
+                    reason: Some("removed-from-catalog".to_string()),
+                    remediation: Some("Install repo-stats instead.".to_string()),
+                },
+                options: BTreeMap::new(),
+            },
+        ],
+        vec![
+            "figma-wireframing".to_string(),
+            "org-guardrails".to_string(),
+        ],
+    );
+
+    // (2) Rendering shows the scope picker + the enabled set.
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
+    let mut hit_registry: HitTestRegistry<MouseAction> = HitTestRegistry::new();
+    let area = ratatui::layout::Rect::new(0, 0, 120, 40);
+    terminal
+        .draw(|f| {
+            render_settings_dialog(f, area, &state, &Theme::default(), &mut hit_registry);
+        })
+        .expect("render");
+    let buffer = terminal.backend().buffer().clone();
+    let mut text = String::new();
+    for y in 0..40 {
+        for x in 0..120 {
+            text.push_str(buffer[(x, y)].symbol());
+        }
+        text.push('\n');
+    }
+    writeln!(log, "rendered extras tab:\n{text}").expect("write log");
+    assert!(
+        text.contains("Scope:"),
+        "Extras tab must render the scope picker (log: {log_hint})"
+    );
+    assert!(
+        text.contains("Org"),
+        "Scope picker must show the Org scope label (log: {log_hint})"
+    );
+    assert!(
+        text.contains("Figma Wireframing"),
+        "Extras tab must render the enabled set (log: {log_hint})"
+    );
+
+    // (3a) The scope picker keybinding cycles the scope (Right / l → Team).
+    let right = KeyEvent::new(KeyCode::Right, KeyModifiers::empty());
+    assert!(state.handle_key_event(&right, &settings));
+    assert_eq!(
+        state.extras.editor.scope,
+        Some(ExtraDefaultsScope::Team),
+        "Right arrow must advance the Extras scope picker (log: {log_hint})"
+    );
+    // Return to the Org scope for the projection assertions.
+    let left = KeyEvent::new(KeyCode::Left, KeyModifiers::empty());
+    assert!(state.handle_key_event(&left, &settings));
+    assert_eq!(state.extras.editor.scope, Some(ExtraDefaultsScope::Org));
+
+    // (3b) Space on the selected enabled Extra records the remove projection …
+    state.extras.selected_row = 0;
+    let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    assert!(state.handle_key_event(&space, &settings));
+    assert!(
+        state
+            .extras
+            .pending_removes
+            .contains(&"extras.figma-wireframing.enabled".to_string()),
+        "Disabling must clear the extras.<name>.enabled key (log: {log_hint})"
+    );
+    assert!(
+        !state.extras.is_row_enabled("figma-wireframing"),
+        "Row must read as disabled after toggle-off (log: {log_hint})"
+    );
+
+    // (3c) … and toggling it back on records the enabled + option projection.
+    assert!(state.handle_key_event(&space, &settings));
+    assert!(
+        state.extras.pending_edits.contains(&(
+            "extras.figma-wireframing.enabled".to_string(),
+            "true".to_string()
+        )),
+        "Re-enabling must write the extras.<name>.enabled key (log: {log_hint})"
+    );
+    assert!(
+        state.extras.pending_edits.contains(&(
+            "extras.figma-wireframing.options.project".to_string(),
+            "storefront".to_string()
+        )),
+        "Re-enabling must carry the extras.<name>.options.<key> override (log: {log_hint})"
+    );
+    assert!(
+        state.has_unsaved_changes,
+        "Toggling an Extra must mark unsaved changes (log: {log_hint})"
     );
 }

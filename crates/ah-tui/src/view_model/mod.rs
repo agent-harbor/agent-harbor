@@ -122,8 +122,9 @@ pub use session_viewer_model::{
     SessionViewerViewModel as RecorderViewModel, StatusBarViewModel as RecorderStatusBarViewModel,
 };
 pub use settings_dialog::{
-    ActiveAgentsTabState, AgentSettingsTabState, ConfigurationScope, GeneralTabState,
-    KeyboardShortcutsTabState, SettingsDialogState, SettingsTab, ShortcutEditingState,
+    ActiveAgentsTabState, AgentSettingsTabState, ConfigurationScope, ExtrasTabState,
+    GeneralTabState, KeyboardShortcutsTabState, SettingsDialogState, SettingsTab,
+    ShortcutEditingState,
 };
 pub use share_modal::{
     ClipboardWriter, SessionShareApi, ShareField, ShareModalIntent, ShareModalViewModel, SharePage,

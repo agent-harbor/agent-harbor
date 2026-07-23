@@ -565,6 +565,7 @@ export type {
   SetExtraOptionsRequest,
   ExtraOptionsResponse,
   ExtrasWithEntry,
+  ExtrasRequest,
   // EX16 — disabled-extra state & remediation
   ExtraEnablementState,
   ExtraEnablementEntry,

@@ -365,10 +365,14 @@
       (`AdminOrg`) + org-scoped, over the OT1/OT3/OT4/OT5 stores; mounted via
       `team_management_router`. Gated on the pre-existing `teams` capability (OSS
       stub in `js-libs/platform-contract/src/team`). SolidJS `TeamManagementPage`
-      + viewmodel added — TS NOT tsc-compiled (no dev shell); the dedicated
-      route-shell mount wrapping it in `<PlatformOnly feature="teams">` is left
-      for the WebUI wiring pass. NOTE: distinct from the historically-named
-      `team_handlers.rs`, which manages `org_members`.)
+      + viewmodel added — TS NOT tsc-compiled (no dev shell). FOLLOW-UP DONE: the
+      dedicated route-shell mount is now wired — `webui/app/src/routes/portal/
+      team-management.tsx` mounts `TeamManagementPage` via the
+      `@agent-harbor/platform-contract/team` seam wrapped in `<PlatformOnly
+      feature="teams">` (OSS shows the stub), with a "Teams" nav item gated on the
+      `teams` capability (`verify_team_management_route_gated_by_capability`, vitest
+      2/2). NOTE: distinct from the historically-named `team_handlers.rs`, which
+      manages `org_members`.)
     - [X] Active team + team switcher in the WebUI fed by an extended
       `/api/v1/user/me` + `PlatformContext` (wire the account-menu team-list
       placeholder to real data).

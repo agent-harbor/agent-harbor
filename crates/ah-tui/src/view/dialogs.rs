@@ -174,6 +174,9 @@ pub fn render_settings_dialog(
         SettingsTab::ActiveAgents => {
             render_active_agents_tab(frame, layout[1], settings_state, theme, hit_registry)
         }
+        SettingsTab::Extras => {
+            render_extras_tab(frame, layout[1], settings_state, theme, hit_registry)
+        }
     }
 
     // Render footer with scope selector
@@ -800,6 +803,136 @@ fn render_active_agents_tab(
     }
 
     let content = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((scroll_top, 0));
+    frame.render_widget(content, area);
+}
+
+/// Render the Extras default-set editor tab content (EX17).
+///
+/// Mirrors the WebUI per-scope Extras default editors: a scope picker
+/// (org|team|workspace|repo) over the selected scope's enabled set (with EX16
+/// disabled badges surfaced, never silently dropped) and the computed effective
+/// UNION shown read-only. Driven by the `extras_defaults` view-model wrapped in
+/// `ExtrasTabState`.
+fn render_extras_tab(
+    frame: &mut Frame,
+    area: Rect,
+    settings_state: &SettingsDialogState,
+    theme: &Theme,
+    _hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
+) {
+    use crate::view_model::extras_defaults::ExtraDefaultsScope;
+
+    let extras = &settings_state.extras;
+    let selected_scope = extras.editor.scope.unwrap_or(ExtraDefaultsScope::Org);
+
+    let mut lines = vec![
+        Line::from(
+            Span::styled("Extras Defaults", Style::default().fg(theme.primary))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::from(""),
+    ];
+
+    // Scope picker row (org|team|workspace|repo), highlighting the selection.
+    let mut scope_spans = vec![Span::styled("  Scope: ", Style::default().fg(theme.muted))];
+    for scope in ExtraDefaultsScope::all() {
+        let is_selected = scope == selected_scope;
+        let style = if is_selected {
+            Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        scope_spans.push(Span::styled(format!(" {} ", scope.label()), style));
+        scope_spans.push(Span::raw(" "));
+    }
+    lines.push(Line::from(scope_spans));
+    lines.push(Line::from(vec![Span::styled(
+        "  ←/→ change scope · ↑/↓ select · Space toggle",
+        Style::default().fg(theme.muted).italic(),
+    )]));
+    lines.push(Line::from(""));
+
+    // Enabled set for the scope, with the disabled (EX16) badges surfaced.
+    if extras.editor.entries.is_empty() {
+        lines.push(Line::from(vec![Span::styled(
+            "  No Extras enabled at this scope.",
+            Style::default().fg(theme.muted).italic(),
+        )]));
+    } else {
+        for (i, entry) in extras.editor.entries.iter().enumerate() {
+            let is_selected = i == extras.selected_row;
+            let enabled = extras.is_row_enabled(&entry.name);
+
+            let checkbox = if entry.is_disabled() {
+                "[!]"
+            } else if enabled {
+                "[✓]"
+            } else {
+                "[ ]"
+            };
+            let checkbox_style = if entry.is_disabled() {
+                Style::default().fg(theme.warning)
+            } else if enabled {
+                Style::default().fg(theme.success)
+            } else {
+                Style::default().fg(theme.muted)
+            };
+            let label_style = if is_selected {
+                Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.text)
+            };
+
+            let mut row_spans = vec![
+                Span::styled(format!("  {} ", checkbox), checkbox_style),
+                Span::styled(entry.display_label().to_string(), label_style),
+            ];
+            if !entry.options.is_empty() {
+                let opts: Vec<String> =
+                    entry.options.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                row_spans.push(Span::styled(
+                    format!("  ({})", opts.join(", ")),
+                    Style::default().fg(theme.muted),
+                ));
+            }
+            lines.push(Line::from(row_spans));
+
+            // EX16: a removed-from-catalog Extra surfaces its remediation.
+            if let crate::view_model::extras_defaults::ExtraEntryState::Disabled {
+                reason,
+                remediation,
+            } = &entry.state
+            {
+                if let Some(reason) = reason {
+                    lines.push(Line::from(vec![Span::styled(
+                        format!("      disabled: {reason}"),
+                        Style::default().fg(theme.warning).italic(),
+                    )]));
+                }
+                if let Some(remediation) = remediation {
+                    lines.push(Line::from(vec![Span::styled(
+                        format!("      {remediation}"),
+                        Style::default().fg(theme.muted).italic(),
+                    )]));
+                }
+            }
+        }
+    }
+
+    // The computed effective UNION, read-only.
+    if !extras.editor.effective.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![Span::styled(
+            "  Effective set (all scopes):",
+            Style::default().fg(theme.muted),
+        )]));
+        lines.push(Line::from(vec![Span::styled(
+            format!("    {}", extras.editor.effective.join(", ")),
+            Style::default().fg(theme.text),
+        )]));
+    }
+
+    let content = Paragraph::new(lines).wrap(Wrap { trim: false });
     frame.render_widget(content, area);
 }
 

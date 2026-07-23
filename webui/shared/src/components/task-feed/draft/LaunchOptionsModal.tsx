@@ -11,6 +11,40 @@ import { Show, For, createSignal } from 'solid-js';
 
 import { SchedulingSubSection } from './SchedulingSubSection.js';
 import type { SchedulingVM } from '../../../viewmodel/scheduling-vm.js';
+import { buildOptionsForm } from '@agent-harbor/rest-client';
+import type {
+  ExtraOptionSchema,
+  ExtrasRequest,
+  ExtrasWithEntry,
+} from '@agent-harbor/rest-client';
+
+/**
+ * One Extra the launch dialog offers as a PER-TASK session toggle (EX13/EX17).
+ *
+ * Only `affects_sessions = true` Extras are offered here — a `[[ui_plugins]]`-only
+ * Extra (`affectsSessions === false`) is a workspace surface, not a per-task
+ * session selection, so the dialog silently filters it out. The offered set is
+ * sourced from the EX17 enablement list (`listExtras` / `getExtraDefaults`); each
+ * entry carries its effective enablement (`enabledByDefault`) plus the EX13
+ * `[[options]]` schema + resolved scope options, so the toggle can layer per-task
+ * option overrides on top.
+ */
+export interface LaunchExtraOption {
+  /** The Extra name (`extras.<name>`). */
+  name: string;
+  /** Human-readable title (falls back to the name). */
+  title?: string;
+  /** The EX10 `affects_sessions` classification; only `true` is offered here. */
+  affectsSessions?: boolean;
+  /** Whether the Extra is in the effective default set for this workspace/repo. */
+  enabledByDefault: boolean;
+  /** An optional pinned version carried into the `with` selector. */
+  version?: string;
+  /** The Extra's EX13 `[[options]]` schema (drives the per-task option form). */
+  optionsSchema?: ExtraOptionSchema[];
+  /** The resolved scope option values (shown as placeholders / defaults). */
+  storedOptions?: Record<string, string>;
+}
 
 export interface LaunchOptionsModalProps {
   isOpen: boolean;
@@ -28,6 +62,13 @@ export interface LaunchOptionsModalProps {
    * to =onApply= for the standard launch path.
    */
   onSchedule?: (options: LaunchOptions) => void;
+  /**
+   * Session-affecting Extras offered as per-task toggles (EX13/EX17). Absent /
+   * empty degrades gracefully — the Extras section is simply not rendered. The
+   * dialog filters out any `affectsSessions === false` (`[[ui_plugins]]`-only)
+   * entry, since those are workspace surfaces rather than per-task selections.
+   */
+  extras?: LaunchExtraOption[];
 }
 
 export interface LaunchOptions {
@@ -39,6 +80,13 @@ export interface LaunchOptions {
   withDesktop: boolean;
   withDesktopName: string;
   allowDesktopSharing: boolean;
+  /**
+   * The per-task Extra overrides assembled from the Extras toggles (EX13). This
+   * is exactly the shape carried on `CreateTaskRequest.extras`: structured `with`
+   * selectors (with optional per-task `options`) + `without` removals. Empty when
+   * no offered Extra deviates from its default.
+   */
+  extras: ExtrasRequest;
 }
 
 const DEFAULT_OPTIONS: LaunchOptions = {
@@ -50,13 +98,104 @@ const DEFAULT_OPTIONS: LaunchOptions = {
   withDesktop: false,
   withDesktopName: '',
   allowDesktopSharing: false,
+  extras: { with: [], without: [] },
 };
+
+/**
+ * The per-task enablement + option-override state the Extras section tracks for
+ * one offered Extra. `options` holds ONLY the per-task overrides the user typed
+ * (deltas layered over the resolved scope options), never the full resolved map.
+ */
+interface ExtraToggleState {
+  enabled: boolean;
+  options: Record<string, string>;
+}
+
+/**
+ * Project the per-task Extras toggle state into the structured
+ * {@link ExtrasRequest} carried on the task-create request (EX13):
+ *
+ * - a session-affecting Extra turned OFF relative to its default → `without`;
+ * - one turned ON (was off by default), OR one carrying per-task option
+ *   overrides, OR one with a pinned version → a structured `with` entry;
+ * - an Extra left at its default with no overrides contributes nothing.
+ *
+ * `[[ui_plugins]]`-only Extras (`affectsSessions === false`) are never projected —
+ * they are not per-task session toggles.
+ */
+export function buildExtrasRequest(
+  offered: LaunchExtraOption[],
+  state: Record<string, ExtraToggleState>,
+): ExtrasRequest {
+  const withEntries: ExtrasWithEntry[] = [];
+  const without: string[] = [];
+
+  for (const extra of offered) {
+    if (extra.affectsSessions === false) {
+      continue;
+    }
+    const current = state[extra.name];
+    const enabled = current?.enabled ?? extra.enabledByDefault;
+    const overrides = current?.options ?? {};
+    const overrideKeys = Object.keys(overrides).filter(key => overrides[key] !== '');
+
+    if (!enabled) {
+      // Only a DEFAULT-enabled Extra turned off needs an explicit `without`
+      // removal; a default-disabled Extra left off is already absent.
+      if (extra.enabledByDefault) {
+        without.push(extra.name);
+      }
+      continue;
+    }
+
+    const toggledOn = !extra.enabledByDefault;
+    if (toggledOn || overrideKeys.length > 0 || extra.version !== undefined) {
+      const entry: ExtrasWithEntry = { name: extra.name };
+      if (extra.version !== undefined) {
+        entry.version = extra.version;
+      }
+      if (overrideKeys.length > 0) {
+        entry.options = Object.fromEntries(overrideKeys.map(key => [key, overrides[key]!]));
+      }
+      withEntries.push(entry);
+    }
+  }
+
+  return { with: withEntries, without };
+}
 
 export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
   const [options, setOptions] = createSignal<LaunchOptions>({ ...DEFAULT_OPTIONS });
 
   const updateOption = <K extends keyof LaunchOptions>(key: K, value: LaunchOptions[K]) => {
     setOptions(prev => ({ ...prev, [key]: value }));
+  };
+
+  // Per-task Extras (EX13/EX17): only session-affecting Extras are offered.
+  const offeredExtras = () => (props.extras ?? []).filter(e => e.affectsSessions !== false);
+  const [extrasState, setExtrasState] = createSignal<Record<string, ExtraToggleState>>({});
+
+  const extraEnabled = (extra: LaunchExtraOption): boolean =>
+    extrasState()[extra.name]?.enabled ?? extra.enabledByDefault;
+
+  const extraOptionValue = (extra: LaunchExtraOption, key: string): string =>
+    extrasState()[extra.name]?.options?.[key] ?? '';
+
+  const setExtraEnabled = (extra: LaunchExtraOption, enabled: boolean) => {
+    setExtrasState(prev => {
+      const current = prev[extra.name] ?? { enabled: extra.enabledByDefault, options: {} };
+      return { ...prev, [extra.name]: { ...current, enabled } };
+    });
+  };
+
+  const setExtraOption = (extra: LaunchExtraOption, key: string, value: string) => {
+    setExtrasState(prev => {
+      const current = prev[extra.name] ?? { enabled: extra.enabledByDefault, options: {} };
+      return {
+        ...prev,
+        [extra.name]: { ...current, options: { ...current.options, [key]: value } },
+      };
+    });
   };
 
   // Track Scheduling section state so the Apply button label can switch.
@@ -73,7 +212,12 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
   }
 
   const handleApply = () => {
-    const current = options();
+    // Fold the per-task Extras toggle state into the structured `extras` request
+    // carried on the task-create request (EX13).
+    const current: LaunchOptions = {
+      ...options(),
+      extras: buildExtrasRequest(offeredExtras(), extrasState()),
+    };
     if (schedulingEnabled() && props.onSchedule) {
       props.onSchedule(current);
     } else {
@@ -172,6 +316,83 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                   onChange={v => updateOption('deliveryMethod', v)}
                 />
               </OptionSection>
+
+              <Show when={offeredExtras().length > 0}>
+                {/* EX13/EX17: per-task session-affecting Extras toggles. */}
+                <OptionSection title="Extras (this task)">
+                  <div class="space-y-3" data-testid="launch-extras-section">
+                    <For each={offeredExtras()}>
+                      {extra => (
+                        <div class="space-y-2">
+                          <div class="flex items-center justify-between">
+                            <span class="text-sm text-primary">{extra.title ?? extra.name}</span>
+                            <div
+                              data-testid={`extra-toggle-${extra.name}`}
+                              role="switch"
+                              aria-checked={extraEnabled(extra)}
+                              aria-label={extra.title ?? extra.name}
+                              class={`flex h-5 w-9 cursor-pointer items-center rounded-full px-0.5 transition-colors ${extraEnabled(extra) ? 'bg-brand/60' : 'bg-surface-hover'}`}
+                              onClick={() => setExtraEnabled(extra, !extraEnabled(extra))}
+                            >
+                              <div
+                                class={`h-4 w-4 rounded-full transition-transform ${extraEnabled(extra) ? 'translate-x-4 bg-brand' : 'translate-x-0 bg-secondary'}`}
+                              />
+                            </div>
+                          </div>
+                          {/* EX13 schema-driven per-task option overrides, shown
+                              only while the Extra is enabled for this task. */}
+                          <Show when={extraEnabled(extra) && (extra.optionsSchema?.length ?? 0) > 0}>
+                            <div class="space-y-2 border-l border-bdr pl-3">
+                              <For each={buildOptionsForm(extra.optionsSchema ?? [])}>
+                                {field => (
+                                  <div class="flex items-center justify-between gap-2">
+                                    <span class="text-xs text-secondary">{field.label}</span>
+                                    <Show
+                                      when={field.control === 'select'}
+                                      fallback={
+                                        <input
+                                          type={field.control === 'number' ? 'number' : 'text'}
+                                          data-testid={`extra-option-${extra.name}-${field.key}`}
+                                          value={extraOptionValue(extra, field.key)}
+                                          placeholder={
+                                            extra.storedOptions?.[field.key] ?? field.default ?? ''
+                                          }
+                                          onInput={e =>
+                                            setExtraOption(extra, field.key, e.currentTarget.value)
+                                          }
+                                          class="w-36 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                                        />
+                                      }
+                                    >
+                                      <select
+                                        data-testid={`extra-option-${extra.name}-${field.key}`}
+                                        value={
+                                          extraOptionValue(extra, field.key) ||
+                                          extra.storedOptions?.[field.key] ||
+                                          field.default ||
+                                          ''
+                                        }
+                                        onChange={e =>
+                                          setExtraOption(extra, field.key, e.currentTarget.value)
+                                        }
+                                        class="w-36 appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                                      >
+                                        <For each={field.choices ?? []}>
+                                          {choice => <option value={choice}>{choice}</option>}
+                                        </For>
+                                      </select>
+                                    </Show>
+                                  </div>
+                                )}
+                              </For>
+                            </div>
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </OptionSection>
+              </Show>
 
               <Show when={props.schedulingVM}>
                 {/* Phase S.8: cron + debounced /validate-schedule preview. */}
