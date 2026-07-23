@@ -1,14 +1,25 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Team-membership authority — Durable-Execution-State-and-HA M5 (§4).
+//! Crypto-vault team-membership authority — Durable-Execution-State-and-HA M5 (§4).
+//!
+//! # This is the CRYPTO KEY DIRECTORY, not the real team-ownership membership
+//!
+//! One of THREE unrelated "team" concepts (see [`crate::team_members`] for the
+//! full disambiguation): this store is over `vault_team_members`, a
+//! credential-vault directory of published public keys keyed by a **free-form**
+//! logical `team_id` string (this module's own tests insert the literal
+//! `"team"`). It is NOT the first-class org-ownership team (`teams` /
+//! `team_members`, [`crate::team_members::TeamMemberStore`]) and it carries NO
+//! foreign key to `teams(id)` — the `team_id` here is a logical crypto-group
+//! label, deliberately a separate namespace (OT3 §"vault FK decision").
 //!
 //! Internal owner routing re-checks **current membership/permissions against
 //! the DB** for destructive/privileged actions rather than trusting a forwarded
 //! role or cached claim. This store is the live membership read it uses, over
 //! the `vault_team_members` directory (the platform's team-membership metadata
-//! authority): a user is an authorized member of a team iff a current row exists
-//! for `(org_id, team_id, member_id = user_id)`.
+//! authority): a user is an authorized member of a crypto team iff a current row
+//! exists for `(org_id, team_id, member_id = user_id)`.
 //!
 //! It is deliberately a tiny, dependency-free read so the routing layer (and any
 //! REST handler) can re-check membership without pulling in the larger vault

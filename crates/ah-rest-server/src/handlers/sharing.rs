@@ -119,10 +119,32 @@ async fn resolve_grantee(
 ) -> (WorkspaceRole, ah_org_context::OrgContextAuthority2) {
     let workspace_root = std::path::Path::new(session.session.workspace.mount_path.as_str());
     let project = principal.0.as_ref().and_then(|claims| claims.project_id.as_deref());
-    state
+    let (role, authority) = state
         .grantee_resolver
         .resolve(principal.0.as_ref(), tenant, project, Some(workspace_root))
-        .await
+        .await;
+
+    // Org-Team OT3 AND-gate: when the session is TEAM-OWNED (its OT1 `team_id`
+    // sub-scope is set), access additionally requires live membership in that
+    // team. This is a SEPARATE restrict-only conjunct applied over the
+    // org-context authority — it never widens it, and an org-level session
+    // (`team_id IS NULL`) passes through unchanged (the common case today).
+    let owning_team = ah_local_db::models::SessionStore::team_id_for_session(
+        state.db.pool(),
+        &session.session.id,
+    )
+    .await
+    .ok()
+    .flatten();
+    let authority = crate::grantee_resolver::apply_team_membership_gate(
+        &state.db,
+        principal.0.as_ref(),
+        tenant,
+        owning_team.as_deref(),
+        authority,
+    )
+    .await;
+    (role, authority)
 }
 
 // ── Conversions ──────────────────────────────────────────────────────────────

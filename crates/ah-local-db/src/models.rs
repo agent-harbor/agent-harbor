@@ -868,6 +868,33 @@ impl SessionStore {
         Ok(org_id)
     }
 
+    /// The OWNING TEAM of a session (its OT1 `team_id` sub-scope), or `None` when
+    /// the session is org-level (`team_id IS NULL`) or does not exist.
+    ///
+    /// This is the "resource's owning team" the team-membership AND-gate reads to
+    /// decide whether team membership is required for access
+    /// (`crates/ah-rest-server/src/grantee_resolver.rs`, Org-Team OT3). A NULL
+    /// `team_id` means org-level — no team restriction applies. UUID-safe cast so
+    /// the value decodes as text on both backends.
+    pub async fn team_id_for_session(
+        pool: &AnyPool,
+        session_id: &str,
+    ) -> crate::Result<Option<String>> {
+        let sql = portable(
+            pool,
+            r#"
+            SELECT CAST(team_id AS TEXT) FROM sessions
+             WHERE id = ? AND team_id IS NOT NULL
+            "#,
+        )
+        .await?;
+        let team_id = sqlx::query_scalar::<_, String>(&sql)
+            .bind(session_id)
+            .fetch_optional(pool)
+            .await?;
+        Ok(team_id)
+    }
+
     /// Insert a new session record.
     ///
     /// The session is automatically assigned to the tenant from the TenantContext.

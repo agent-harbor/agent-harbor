@@ -74,6 +74,75 @@ fn fail_closed_viewer() -> (WorkspaceRole, OrgContextAuthority2) {
     )
 }
 
+/// Compose the team-membership **AND-gate** (Org-Team OT3) over an
+/// already-resolved org-context authority.
+///
+/// Access to a team-owned resource is `team_member ∧ org-context authority ∧
+/// share/RBAC`. This function is the **team_member** conjunct, applied as a
+/// SEPARATE gate AFTER [`GranteeResolver::resolve`] has produced the org-context
+/// authority — it is deliberately NOT folded into [`OrgContextAuthority2`],
+/// because folding it in could only ever WIDEN authority. As a conjunct it is
+/// **restrict-only**: it never adds a grant the org-context authority did not
+/// already hold; it can only cap access down to a fail-closed viewer.
+///
+/// - `owning_team_id == None` (the resource is org-level, `team_id IS NULL`):
+///   no team restriction — the org-context `authority` passes through unchanged.
+/// - team-owned + the principal is a **live member** of that team (in this org):
+///   the org-context `authority` passes through UNCHANGED (membership never
+///   widens it — a non-member-derived grant is impossible because the resource
+///   is only reachable when both conjuncts hold).
+/// - team-owned + NOT a member (or unauthenticated, or the membership read
+///   fails): restrict to a fail-closed viewer (deny).
+///
+/// The owning team is resolved from the resource's OT1 `team_id` sub-scope column
+/// (e.g. [`ah_local_db::models::SessionStore::team_id_for_session`]); membership
+/// is re-checked LIVE against `team_members` via
+/// [`ah_local_db::verify_team_membership`] (the same org-scoped, fail-closed read
+/// OT2 uses), so a just-revoked member is denied immediately and a cross-org team
+/// can never match.
+pub async fn apply_team_membership_gate(
+    db: &Database,
+    principal: Option<&Claims>,
+    tenant: &TenantContext,
+    owning_team_id: Option<&str>,
+    org_authority: OrgContextAuthority2,
+) -> OrgContextAuthority2 {
+    // Org-level resource (team_id NULL / absent): no team restriction — the
+    // org-context authority governs alone.
+    let Some(team_id) = owning_team_id.map(str::trim).filter(|t| !t.is_empty()) else {
+        return org_authority;
+    };
+
+    // Team-owned resource: an unauthenticated caller can never be a member ⇒ deny.
+    let Some(claims) = principal else {
+        return fail_closed_viewer().1;
+    };
+
+    match ah_local_db::verify_team_membership(
+        db.pool(),
+        tenant.org_id().as_str(),
+        team_id,
+        &claims.sub,
+    )
+    .await
+    {
+        // Member: pass the org-context authority through UNCHANGED. The AND-gate
+        // is a restrictor, never a widener — it adds nothing.
+        Ok(true) => org_authority,
+        // Not a member of the owning team: restrict to a fail-closed viewer.
+        Ok(false) => fail_closed_viewer().1,
+        // A membership read error must NOT open access — fail closed.
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                team_id,
+                "team-membership AND-gate: membership read failed; failing closed to viewer"
+            );
+            fail_closed_viewer().1
+        }
+    }
+}
+
 /// Production resolver: binds authorization to the authenticated principal and
 /// the session's merged org configuration (+ DB chat bindings). Reads **no** headers.
 pub struct DefaultGranteeResolver {
@@ -619,5 +688,175 @@ ah-user-ids = ["acct-zahary"]
         );
         assert!(!role.can_mint_share());
         assert!(!auth.holds(RequestCategory::TaskSteer));
+    }
+
+    // ── OT3: team-membership AND-gate composition ────────────────────────────
+
+    /// An org-context authority that holds `task.steer` (an "org grant holder"):
+    /// the input the AND-gate must preserve for a member and cap for a non-member.
+    fn org_grant_authority() -> OrgContextAuthority2 {
+        OrgContextAuthority2 {
+            workspace_role: WorkspaceRole::Operator,
+            authenticated: true,
+            bound_identity: true,
+            grants: [RequestCategory::TaskSteer].into_iter().collect(),
+            wildcard: false,
+            spend_envelope: None,
+        }
+    }
+
+    async fn seed_org(pool: &ah_local_db::AnyPool, id: &str) {
+        sqlx::query("INSERT INTO orgs (id, name, slug, status) VALUES (?, ?, ?, 'active')")
+            .bind(id)
+            .bind(id)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn seed_user(pool: &ah_local_db::AnyPool, id: &str) {
+        sqlx::query("INSERT INTO users (id, email) VALUES (?, ?)")
+            .bind(id)
+            .bind(format!("{id}@example.test"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn seed_team(pool: &ah_local_db::AnyPool, id: &str, org_id: &str) {
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, ?, ?, 'active')",
+        )
+        .bind(id)
+        .bind(org_id)
+        .bind(id)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// The AND-gate composes team membership with the org-context authority:
+    /// access to a team-owned resource requires membership IN ADDITION to the
+    /// org-context grant, and membership NEVER widens that grant. Asserts both
+    /// directions.
+    #[tokio::test]
+    async fn test_team_membership_and_gate_composes_with_authority() {
+        let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
+        let org = "11111111-1111-1111-1111-111111111111";
+        let team = "aaaa1111-1111-1111-1111-111111111111";
+        let member = "member-user";
+        let stranger = "stranger-user";
+        seed_org(db.pool(), org).await;
+        seed_user(db.pool(), member).await;
+        seed_user(db.pool(), stranger).await;
+        seed_team(db.pool(), team, org).await;
+        // `member` is a live team member; `stranger` is not.
+        ah_local_db::TeamMemberStore::new(db.pool())
+            .add_member(
+                "mem-1",
+                team,
+                org,
+                member,
+                ah_local_db::TeamRole::Member,
+                None,
+            )
+            .await
+            .expect("add member");
+
+        let tenant = tenant(org);
+
+        // (1) ORG-LEVEL resource (owning_team = None): the AND-gate is a no-op —
+        //     the org-context authority passes through unchanged for anyone.
+        let out = apply_team_membership_gate(
+            &db,
+            Some(&claims(stranger, &[])),
+            &tenant,
+            None,
+            org_grant_authority(),
+        )
+        .await;
+        assert!(
+            out.holds(RequestCategory::TaskSteer),
+            "org-level (team_id NULL) resource: org authority is unrestricted by the team gate"
+        );
+
+        // (2) TEAM-OWNED + MEMBER + org grant ⇒ BOTH conjuncts hold ⇒ authority
+        //     passes through unchanged (access granted).
+        let out = apply_team_membership_gate(
+            &db,
+            Some(&claims(member, &[])),
+            &tenant,
+            Some(team),
+            org_grant_authority(),
+        )
+        .await;
+        assert!(
+            out.holds(RequestCategory::TaskSteer),
+            "team member WITH an org grant reaches the team-owned resource"
+        );
+
+        // (3) TEAM-OWNED + org grant holder who is NOT a member ⇒ DENIED. Membership
+        //     is a required AND-conjunct; the org grant alone is not enough.
+        let out = apply_team_membership_gate(
+            &db,
+            Some(&claims(stranger, &[])),
+            &tenant,
+            Some(team),
+            org_grant_authority(),
+        )
+        .await;
+        assert!(
+            !out.holds(RequestCategory::TaskSteer),
+            "an org-grant holder who is NOT a team member is denied a team-owned resource"
+        );
+        assert!(
+            !out.authenticated && !out.bound_identity,
+            "restricted to fail-closed viewer"
+        );
+
+        // (4) TEAM-OWNED + MEMBER but NO org grant ⇒ still DENIED. Team membership
+        //     NEVER widens authority: it cannot supply a grant the org-context
+        //     authority lacked.
+        let out = apply_team_membership_gate(
+            &db,
+            Some(&claims(member, &[])),
+            &tenant,
+            Some(team),
+            fail_closed_viewer().1,
+        )
+        .await;
+        assert!(
+            !out.holds(RequestCategory::TaskSteer),
+            "a team member WITHOUT an org grant is still denied — membership never widens authority"
+        );
+
+        // (5) TEAM-OWNED + UNAUTHENTICATED ⇒ DENIED (a null principal is no member).
+        let out =
+            apply_team_membership_gate(&db, None, &tenant, Some(team), org_grant_authority()).await;
+        assert!(
+            !out.holds(RequestCategory::TaskSteer),
+            "an unauthenticated caller can never be a team member"
+        );
+
+        // (6) After revoking membership, the previously-allowed member is denied on
+        //     the very next gate evaluation (live membership read).
+        ah_local_db::TeamMemberStore::new(db.pool())
+            .remove_member(team, member)
+            .await
+            .expect("revoke");
+        let out = apply_team_membership_gate(
+            &db,
+            Some(&claims(member, &[])),
+            &tenant,
+            Some(team),
+            org_grant_authority(),
+        )
+        .await;
+        assert!(
+            !out.holds(RequestCategory::TaskSteer),
+            "a revoked member is denied immediately (live team_members read)"
+        );
     }
 }

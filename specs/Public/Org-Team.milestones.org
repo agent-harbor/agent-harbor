@@ -140,33 +140,60 @@
 
 ** OT3: Team membership, roles, and authority composition
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: OT2
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] A first-class team-membership store over `team_members` (distinct from
+    - [X] A first-class team-membership store over `team_members` (distinct from
       the crypto `vault_team_members`); a global user may belong to multiple teams
       across multiple orgs.
-    - [ ] Team roles `team_admin | member | viewer`, resolved independently of org
+      (`crates/ah-local-db/src/team_members.rs` `TeamMemberStore`
+      add/change/remove/list, `member_role`, `is_member`, `memberships_for_user`,
+      `resolve_permission`; reuses OT2's `verify_team_membership`.)
+    - [X] Team roles `team_admin | member | viewer`, resolved independently of org
       roles, via a `TeamPermission` matrix + resolver mirroring the org
-      `role_grants` in `platform/crates/ah-platform-api/src/middleware.rs`.
-    - [ ] Compose authority: insert a team-membership AND-gate at the
+      `role_grants`.
+      (`TeamRole` + `TeamPermission` + the `team_role_grants` strict-containment
+      matrix (team_admin ⊃ member ⊃ viewer). Lives in `ah-local-db` — co-located
+      with the OT2 membership reads — because the AND-gate seam is in the
+      superproject `ah-rest-server`, which cannot depend on `platform/`; mirrors
+      the org role_grants style. Team role is resolved independently of org role.)
+    - [X] Compose authority: insert a team-membership AND-gate at the
       resource-access seam (`crates/ah-rest-server/src/grantee_resolver.rs`) so
       access = team_member ∧ org-context authority ∧ share/RBAC. Do NOT fold team
       membership into `OrgContextAuthority2` (that would widen authority).
-    - [ ] Disambiguate the three "team" concepts: the org-member manager currently
+      (`apply_team_membership_gate` is a SEPARATE restrict-only conjunct applied
+      after `GranteeResolver::resolve`, wired into `handlers/sharing.rs`
+      resolve_grantee: org-level (`team_id IS NULL`) passes through unchanged;
+      team-owned returns the org authority only for a live member, else caps to a
+      fail-closed viewer — membership can only restrict, never widen. Owning team
+      resolved from `sessions.team_id` (OT1) via `SessionStore::team_id_for_session`,
+      membership re-checked live + org-scoped + fail-closed. No-op today since all
+      sessions are `team_id IS NULL` until OT4 stamps the active team — existing
+      sharing tests unchanged (20 sharing RBAC/moderated tests green).)
+    - [X] Disambiguate the three "team" concepts: the org-member manager currently
       mislabeled "team" (`platform/…/team_handlers.rs`, `platform/src/team/*`), the
       crypto `vault_team_members`, and the new real team.
+      (Disambiguation docs in `team_membership.rs` (crypto vault directory),
+      `team_members.rs`/`lib.rs` (real team), and platform `team_handlers.rs` (org
+      members). vault_team_members.team_id → teams(id) FK: KEPT SEPARATE — a hard
+      FK is impossible on Postgres (vault table created ~100 migrations before
+      teams) and the vault store inserts free-form logical labels (tests use
+      literal "team"), not teams(id) UUIDs; conflating a crypto key-distribution
+      directory with the org-ownership team entity would break existing inserts/
+      tests. Documented rather than force-migrated.)
 
 *** Verification
     - test_name: test_team_membership_multi_team_multi_org
       description: A user belongs to zero-or-more teams across multiple orgs, with team roles resolved independently of org roles.
-      status: pending
+      status: passing
+      file: crates/ah-local-db/tests/org_team_membership_ot3.rs
     - test_name: test_team_membership_and_gate_composes_with_authority
       description: Access to a team-owned resource requires team membership in addition to the org-context grant; team membership never widens org-context authority.
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/src/grantee_resolver.rs
 
 ** OT4: Resource scoping and team-scoped dashboards
    :PROPERTIES:

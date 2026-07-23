@@ -44,6 +44,7 @@ pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
 pub mod starting_point_selection;
+pub mod team_members;
 pub mod team_membership;
 pub mod tenant;
 pub mod vm_lifecycle;
@@ -325,9 +326,19 @@ pub use event_spool::{
     SpoolResult, SymmetricKey,
 };
 
-/// Team-membership authority (Durable-Execution-State-and-HA M5 §4): the live DB
-/// membership read internal owner routing re-checks for destructive actions.
+/// Crypto-vault team-membership authority (Durable-Execution-State-and-HA M5 §4):
+/// the live DB membership read internal owner routing re-checks for destructive
+/// actions, over the `vault_team_members` KEY DIRECTORY (free-form `team_id`).
+/// This is NOT the real team-ownership membership — see [`team_members`].
 pub use team_membership::{MembershipError, MembershipResult, TeamMembershipStore};
+
+/// First-class TEAM membership store + team roles (Org-Team OT3): the real
+/// team-ownership relation over `team_members`, distinct from the crypto
+/// `vault_team_members` directory above. Team roles (`team_admin | member |
+/// viewer`) are resolved INDEPENDENTLY of org roles via [`team_members::team_role_grants`].
+pub use team_members::{
+    TeamMemberError, TeamMemberRow, TeamMemberStore, TeamPermission, TeamRole, team_role_grants,
+};
 
 /// Capability-aware placement matcher (M8.f) + Phase E.2 wiring.
 pub use placement::{
