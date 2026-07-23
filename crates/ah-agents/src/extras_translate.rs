@@ -34,11 +34,13 @@
 //! non-file contributions (skill configs, MCP server configs, credential env
 //! mappings) fold into an [`AgentLaunchConfig`] via [`apply_to_launch_config`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use ah_domain_types::{AgentSoftware, ExtraPieceSupport};
-use ah_extras::{Credential, CredentialKind, Extra, InjectTarget, McpServer, Plugin};
+use ah_extras::{
+    Credential, CredentialKind, Extra, InjectTarget, McpServer, Plugin, interpolate_options,
+};
 
 use crate::mcp_config::{McpServerConfig, McpTransportType, write_mcp_config_file};
 use crate::traits::{AgentLaunchConfig, SkillConfig};
@@ -91,6 +93,18 @@ pub enum TranslationError {
         path: PathBuf,
         /// A human-readable cause.
         message: String,
+    },
+
+    /// Resolving or interpolating an Extra's `${options.<key>}` failed (an
+    /// unknown option key, a missing required option, or an unterminated /
+    /// unresolved reference).
+    #[error("option error for extra '{extra}': {source}")]
+    Options {
+        /// The Extra whose options could not be resolved.
+        extra: String,
+        /// The underlying option error.
+        #[source]
+        source: ah_extras::ExtraError,
     },
 }
 
@@ -252,12 +266,30 @@ pub fn translate(
         let extra_name = extra.name().to_string();
         let manifest = &extra.manifest;
 
+        // Resolve `${options.<key>}` values for this Extra (declared defaults;
+        // EX12 threads per-scope/per-task overrides through this same map).
+        // Values interpolate into skill content and MCP-server fields below so
+        // an option reaches the materialized artifact.
+        let option_values = manifest.resolve_options(&BTreeMap::new()).map_err(|source| {
+            TranslationError::Options {
+                extra: extra_name.clone(),
+                source,
+            }
+        })?;
+        let interp = |value: &str| -> Result<String, TranslationError> {
+            interpolate_options(value, &option_values).map_err(|source| TranslationError::Options {
+                extra: extra_name.clone(),
+                source,
+            })
+        };
+
         // --- Skills -------------------------------------------------------
         for skill in &manifest.skills {
             let skill_name = derive_skill_name(&skill.path, source.dir, &extra_name)?;
             match caps.skills {
                 ExtraPieceSupport::Supported { .. } => {
                     let content = read_skill_payload(source.dir, &skill.path, &extra_name)?;
+                    let content = interp(&content)?;
                     outcome.skills.push(SkillConfig {
                         name: skill_name,
                         content,
@@ -278,7 +310,8 @@ pub fn translate(
         for server in &manifest.mcp_servers {
             match caps.mcp {
                 ExtraPieceSupport::Supported { .. } => {
-                    let config = to_mcp_server_config(server);
+                    let server = interpolate_mcp_server(server, &interp)?;
+                    let config = to_mcp_server_config(&server);
                     if agent == AgentSoftware::Goose {
                         outcome.extension_args.extend(goose_extension_args(&config));
                     } else {
@@ -580,6 +613,40 @@ pub(crate) fn front_matter_name(content: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Interpolate `${options.<key>}` references in an MCP server's user-supplied
+/// fields (`url`, `command`, `args`, `env` values, `headers` values) before it
+/// is materialized, so an option value reaches the native MCP artifact.
+fn interpolate_mcp_server(
+    server: &McpServer,
+    interp: &impl Fn(&str) -> Result<String, TranslationError>,
+) -> Result<McpServer, TranslationError> {
+    let mut out = server.clone();
+    if let Some(url) = &server.url {
+        out.url = Some(interp(url)?);
+    }
+    if let Some(command) = &server.command {
+        out.command = Some(interp(command)?);
+    }
+    if let Some(args) = &server.args {
+        out.args = Some(args.iter().map(|a| interp(a)).collect::<Result<Vec<_>, _>>()?);
+    }
+    if let Some(env) = &server.env {
+        let mut mapped = BTreeMap::new();
+        for (key, value) in env {
+            mapped.insert(key.clone(), interp(value)?);
+        }
+        out.env = Some(mapped);
+    }
+    if let Some(headers) = &server.headers {
+        let mut mapped = BTreeMap::new();
+        for (key, value) in headers {
+            mapped.insert(key.clone(), interp(value)?);
+        }
+        out.headers = Some(mapped);
+    }
+    Ok(out)
 }
 
 /// Convert an EX0 [`McpServer`] into the codebase-wide [`McpServerConfig`]

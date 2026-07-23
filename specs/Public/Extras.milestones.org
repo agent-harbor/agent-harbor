@@ -2317,7 +2317,7 @@
 
 ** EX10: Unified Extra Manifest (Superset extra.toml)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EX0
    :complexity: medium
    :END:
@@ -2330,32 +2330,32 @@
    database-backed enablement (EX11) and resolution (EX12) build on.
 
 *** Deliverables
-    - [ ] Add the presentation + classification fields to `ExtraManifest`
+    - [X] Add the presentation + classification fields to `ExtraManifest`
       (`crates/ah-extras/src/schema.rs`), all `deny_unknown_fields`-known:
       `title` (human display name, distinct from the stable `name` id),
       `readme` (path to a long-form markdown doc rendered in the
       Marketplace + settings), and the optional author-side deprecation
       hint `superseded_by` (a replacement Extra ref/URL).
-    - [ ] Add the `[[ui_plugins]]` section: each entry `path = "<dir with
+    - [X] Add the `[[ui_plugins]]` section: each entry `path = "<dir with
       ah-plugin.json>"` referencing one or more Plugin-Framework UI plugins
       (`panel` / `inbox-item` / `activity-feed` / `slot`). `load_extra`
       validates each referenced directory carries a parseable
       `ah-plugin.json` and folds its bytes into the content address.
-    - [ ] Add `affects_sessions`: DERIVED `true` iff the Extra contributes
+    - [X] Add `affects_sessions`: DERIVED `true` iff the Extra contributes
       any `[[skills]]` / `[[mcp_servers]]` / `[[credentials]]` / agent-native
       `[[plugins]]`; a pure `[[ui_plugins]]`-only Extra derives `false`. An
       explicit declaration overrides the derivation; the manifest exposes an
       `affects_sessions()` accessor the resolver consumes.
-    - [ ] Add the `[[options]]` typed schema (`key`, `type`
+    - [X] Add the `[[options]]` typed schema (`key`, `type`
       string|bool|int|enum|secret-ref, `label`, `description`, `default`,
       `enum`, `required`) with validation (unique keys, enum values present
       when `type = enum`) and `${options.<key>}` interpolation into skill
       and MCP-server fields at translation time.
-    - [ ] Fold the Plugin-Framework bundle: a `[[ui_plugins]]` entry
+    - [X] Fold the Plugin-Framework bundle: a `[[ui_plugins]]` entry
       supersedes the standalone `ah-extra.json` envelope, so the
       Plugin-Framework install/enable reduces to the one `extra.toml`
       install path (cross-referenced from `Plugin-Framework.milestones.org`).
-    - [ ] Keep the system specs in sync: the superset manifest end-state is
+    - [X] Keep the system specs in sync: the superset manifest end-state is
       defined in [[file:Extras.md][Extras.md]] §"The superset manifest — one
       workspace add-on unit" and §"One Extra, agent pieces + workspace
       surfaces".
@@ -2364,17 +2364,17 @@
     - test_name: verify_superset_manifest_parses_and_derives_affects_sessions
       file: crates/ah-extras/tests/superset_manifest.rs
       description: A superset extra.toml with title/readme/[[ui_plugins]]/[[options]]/superseded_by parses into the typed model; affects_sessions derives true for an agent-affecting Extra and false for a [[ui_plugins]]-only Extra, and an explicit affects_sessions declaration overrides the derivation.
-      status: pending
+      status: passing
       notes: Unit test over the extended ExtraManifest parser + affects_sessions() accessor; covers a UI-only fixture and an agent-affecting fixture plus the explicit-override case.
     - test_name: verify_ui_plugins_fold_and_options_interpolate
       file: crates/ah-extras/tests/superset_manifest.rs
       description: load_extra over an Extra with a [[ui_plugins]] dir validates the referenced ah-plugin.json and folds it into the content address; ${options.<key>} in an MCP-server field resolves to the option's value (default when unset), and an unknown option key or a missing required option is a reported error.
-      status: pending
+      status: passing
       notes: Exercises the ExtraBundle fold + the options interpolation + required/unknown-option validation over a fixture bundling one UI plugin and two options.
     - test_name: verify_unknown_superset_field_rejected
       file: crates/ah-extras/tests/superset_manifest.rs
       description: The superset manifest stays deny_unknown_fields — a typo'd top-level or per-option field fails as an unknown-field error rather than being silently ignored.
-      status: pending
+      status: passing
       notes: Guards the single-superset invariant (no second manifest format, no silent unknown-field drift).
 
 *** Implementation Details

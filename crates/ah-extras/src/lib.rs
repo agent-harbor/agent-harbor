@@ -51,7 +51,8 @@ pub use provenance::{ExtraProvenance, InstallSource, TrustClass};
 pub use resolver::{EffectiveExtraSet, ExtraRef, resolve};
 pub use revocation::{Revocation, RevocationList};
 pub use schema::{
-    Credential, CredentialKind, Extra, ExtraError, ExtraManifest, InjectTarget, McpServer, Plugin,
-    Pricing, Requires, Skill, VersionIdentity, load_extra,
+    Credential, CredentialKind, Extra, ExtraError, ExtraManifest, ExtraOption, InjectTarget,
+    McpServer, OptionType, OptionValue, Plugin, Pricing, Requires, Skill, UiPlugin,
+    VersionIdentity, interpolate_options, load_extra,
 };
 pub use store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_roots};

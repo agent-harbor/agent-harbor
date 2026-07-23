@@ -296,6 +296,109 @@ pub struct Requires {
     pub credentials: bool,
 }
 
+/// A `[[ui_plugins]]` entry — a reference to a directory holding a
+/// Plugin-Framework `ah-plugin.json` manifest (one or more `panel` /
+/// `inbox-item` / `activity-feed` / `slot` UI plugins).
+///
+/// This is the unification that folds the Plugin-Framework `ah-extra.json`
+/// `ExtraBundle` into `extra.toml`: instead of a separate envelope wrapping a
+/// plugin directory, an Extra references the plugin directory directly. The
+/// directory is **validated** (it must carry a parseable `ah-plugin.json`) by
+/// [`load_extra`], but **not executed** here — the Plugin Host loads it under
+/// EX11's enablement projection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiPlugin {
+    /// Path to the directory containing an `ah-plugin.json`, relative to the
+    /// Extra directory root.
+    pub path: String,
+}
+
+/// The declared type of an [`ExtraOption`] — mirrors the
+/// `string | bool | int | enum | secret-ref` set from
+/// `specs/Public/Extras.md` §"Options & Schema-Driven Dialogs".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OptionType {
+    /// A free-form string value.
+    String,
+    /// A boolean value.
+    Bool,
+    /// An integer value.
+    Int,
+    /// One of a fixed set of `enum` values.
+    Enum,
+    /// A reference to a vault-backed secret (resolved through the vault, never a
+    /// plaintext configuration value).
+    SecretRef,
+}
+
+/// A scalar option value (a `default`), kept as a small `Eq`-able enum so the
+/// whole [`ExtraManifest`] stays `Eq` (a bare `toml::Value` is not `Eq`).
+///
+/// Deserialized untagged: a TOML boolean → [`OptionValue::Bool`], an integer →
+/// [`OptionValue::Int`], a string → [`OptionValue::Str`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OptionValue {
+    /// A boolean default.
+    Bool(bool),
+    /// An integer default.
+    Int(i64),
+    /// A string default.
+    Str(String),
+}
+
+impl OptionValue {
+    /// The value rendered as the string that `${options.<key>}` interpolation
+    /// substitutes into a skill or MCP-server field.
+    pub fn as_interpolation_string(&self) -> String {
+        match self {
+            OptionValue::Bool(b) => b.to_string(),
+            OptionValue::Int(i) => i.to_string(),
+            OptionValue::Str(s) => s.clone(),
+        }
+    }
+}
+
+/// An `[[options]]` entry — one field of the Extra's typed, user-settable
+/// options schema. The schema drives the product's first schema-driven form;
+/// the stored VALUES are `extras.<name>.options.<key>` config keys, and they
+/// interpolate into skill and MCP-server fields via `${options.<key>}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraOption {
+    /// The option key (unique within the Extra; the `<key>` in
+    /// `extras.<name>.options.<key>` and `${options.<key>}`).
+    pub key: String,
+
+    /// The option's declared type.
+    #[serde(rename = "type")]
+    pub option_type: OptionType,
+
+    /// Human-readable label for the schema-driven form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+
+    /// Longer help text for the schema-driven form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+
+    /// The default value used when the option is unset (feeds
+    /// `${options.<key>}` interpolation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<OptionValue>,
+
+    /// The allowed values when `type = enum` (must be non-empty for an enum).
+    #[serde(rename = "enum", default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_values: Vec<String>,
+
+    /// Whether the option must have a value (an override or a default) for the
+    /// Extra to resolve.
+    #[serde(default)]
+    pub required: bool,
+}
+
 /// The parsed `extra.toml` manifest — the typed model.
 ///
 /// This is exactly the on-disk document; [`Extra`] wraps it with a content
@@ -306,11 +409,28 @@ pub struct ExtraManifest {
     /// Short stable identifier for the Extra.
     pub name: String,
 
+    /// Human display name, distinct from the stable [`name`](Self::name) id so a
+    /// display rename never breaks a reference. Optional; UIs fall back to
+    /// `name` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+
     /// Semantic version string (e.g. `1.0.0`).
     pub version: String,
 
     /// One-line human-readable description.
     pub description: String,
+
+    /// Path to a long-form markdown doc (rendered in the Marketplace card and
+    /// the settings detail view), beyond the one-line `description`. A
+    /// file-reference value per the configuration reform.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readme: Option<String>,
+
+    /// Optional author-side deprecation hint: a reference or URL of the
+    /// replacement Extra. Complements the admin-side removal remediation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
 
     /// `[[skills]]` — agent-native skill files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -327,6 +447,22 @@ pub struct ExtraManifest {
     /// `[[plugins]]` — optional agent-native plugins/extensions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<Plugin>,
+
+    /// `[[ui_plugins]]` — Plugin-Framework UI plugin directories folded into the
+    /// superset manifest (the `ah-extra.json` `ExtraBundle` replacement).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_plugins: Vec<UiPlugin>,
+
+    /// `[[options]]` — the typed, user-settable options schema; values
+    /// interpolate into pieces via `${options.<key>}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ExtraOption>,
+
+    /// Whether the Extra affects agent sessions. **Derived** by default (see
+    /// [`affects_sessions`](Self::affects_sessions)); an explicit declaration
+    /// overrides the derivation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affects_sessions: Option<bool>,
 
     /// `[requires]` — capability facets the Extra needs.
     #[serde(default)]
@@ -386,6 +522,65 @@ impl ExtraManifest {
     /// when this is `Some`.
     pub fn paid_sku(&self) -> Option<&str> {
         self.pricing.as_ref().map(|p| p.sku.as_str())
+    }
+
+    /// Whether this Extra affects agent sessions — the classification the
+    /// resolver consumes to decide where the Extra is selectable
+    /// (per-task/per-role vs per-workspace; see `specs/Public/Extras.md`
+    /// §"Enablement Resolution").
+    ///
+    /// **Derived** when [`affects_sessions`](Self::affects_sessions) is unset:
+    /// `true` iff the Extra contributes any agent-affecting piece — a
+    /// `[[skills]]`, `[[mcp_servers]]`, `[[credentials]]`, or agent-native
+    /// `[[plugins]]` entry. A pure `[[ui_plugins]]`-only Extra is
+    /// workspace-surface-only and derives `false`. An explicit declaration
+    /// overrides the derivation.
+    pub fn affects_sessions(&self) -> bool {
+        self.affects_sessions.unwrap_or_else(|| {
+            !self.skills.is_empty()
+                || !self.mcp_servers.is_empty()
+                || !self.credentials.is_empty()
+                || !self.plugins.is_empty()
+        })
+    }
+
+    /// Resolve the effective `${options.<key>}` value map for this Extra from a
+    /// set of per-scope/per-task `overrides`, filling in declared defaults.
+    ///
+    /// - An override for a key the Extra does not declare is an error (an
+    ///   unknown option key).
+    /// - A declared option with neither an override nor a default that is
+    ///   `required` is an error (a missing required option).
+    /// - A declared, non-required option with no value is simply omitted (a
+    ///   `${options.<key>}` reference to it then fails at interpolation).
+    pub fn resolve_options(
+        &self,
+        overrides: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, ExtraError> {
+        let declared: HashSet<&str> = self.options.iter().map(|o| o.key.as_str()).collect();
+        for key in overrides.keys() {
+            if !declared.contains(key.as_str()) {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': unknown option key '{}'",
+                    self.name, key
+                )));
+            }
+        }
+
+        let mut resolved = BTreeMap::new();
+        for opt in &self.options {
+            if let Some(value) = overrides.get(&opt.key) {
+                resolved.insert(opt.key.clone(), value.clone());
+            } else if let Some(default) = &opt.default {
+                resolved.insert(opt.key.clone(), default.as_interpolation_string());
+            } else if opt.required {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': required option '{}' has no value and no default",
+                    self.name, opt.key
+                )));
+            }
+        }
+        Ok(resolved)
     }
 
     fn validate_inner(&self) -> Result<(), ExtraError> {
@@ -497,8 +692,98 @@ impl ExtraManifest {
             }
         }
 
+        // `[[ui_plugins]]` — each `path` is an extra-relative directory that
+        // must stay under the Extra root; duplicate references are rejected.
+        let mut ui_plugin_paths = HashSet::new();
+        for ui_plugin in &self.ui_plugins {
+            validate_relative_payload_path(
+                &format!("extra '{}': ui_plugin path", self.name),
+                &ui_plugin.path,
+            )?;
+            if !ui_plugin_paths.insert(ui_plugin.path.as_str()) {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': ui_plugin path '{}' is referenced more than once",
+                    self.name, ui_plugin.path
+                )));
+            }
+        }
+
+        // `[[options]]` — keys are unique and non-empty; an `enum` option must
+        // enumerate its allowed values, and any default must be one of them.
+        let mut option_keys = HashSet::new();
+        for option in &self.options {
+            if option.key.trim().is_empty() {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': an option has an empty key",
+                    self.name
+                )));
+            }
+            if !option_keys.insert(option.key.as_str()) {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': option key '{}' is not unique within the extra",
+                    self.name, option.key
+                )));
+            }
+            if option.option_type == OptionType::Enum {
+                if option.enum_values.is_empty() {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': option '{}' has type = enum but declares no 'enum' values",
+                        self.name, option.key
+                    )));
+                }
+                if let Some(OptionValue::Str(default)) = &option.default {
+                    if !option.enum_values.contains(default) {
+                        return Err(ExtraError::Validation(format!(
+                            "extra '{}': option '{}' default '{}' is not one of its enum values",
+                            self.name, option.key, default
+                        )));
+                    }
+                }
+            } else if !option.enum_values.is_empty() {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': option '{}' declares 'enum' values but its type is not enum",
+                    self.name, option.key
+                )));
+            }
+        }
+
         Ok(())
     }
+}
+
+/// Interpolate `${options.<key>}` references in `template` against a resolved
+/// option-value map (see [`ExtraManifest::resolve_options`]).
+///
+/// A reference to a key absent from `values` (undeclared, or a declared but
+/// unset non-required option with no default) is a reported error rather than a
+/// silent empty substitution. Used by the EX2 translator seam so an option
+/// value reaches the materialized skill / MCP-server artifact.
+pub fn interpolate_options(
+    template: &str,
+    values: &BTreeMap<String, String>,
+) -> Result<String, ExtraError> {
+    const MARKER: &str = "${options.";
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(pos) = rest.find(MARKER) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + MARKER.len()..];
+        let end = after.find('}').ok_or_else(|| {
+            ExtraError::Validation(format!(
+                "unterminated '${{options.…}}' reference in '{template}'"
+            ))
+        })?;
+        let key = &after[..end];
+        let value = values.get(key).ok_or_else(|| {
+            ExtraError::Validation(format!(
+                "reference to unknown or unset option '{key}' in '{template}'"
+            ))
+        })?;
+        out.push_str(value);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// A blake3-derived version identity for provenance, combining an Extra's
@@ -627,6 +912,37 @@ pub fn load_extra<P: AsRef<Path>>(dir: P) -> Result<Extra, ExtraError> {
         })?;
         payload.push((skill.path.clone(), bytes));
     }
+
+    // Validate each `[[ui_plugins]]` directory carries a parseable
+    // `ah-plugin.json` (the Plugin-Framework manifest) and fold its bytes into
+    // the content address. The plugin is validated but NOT executed here — the
+    // Plugin Host loads it under EX11's enablement projection.
+    for ui_plugin in &manifest.ui_plugins {
+        let plugin_manifest_rel =
+            format!("{}/ah-plugin.json", ui_plugin.path.trim_end_matches('/'));
+        let plugin_manifest_path = dir.join(&ui_plugin.path).join("ah-plugin.json");
+        let bytes =
+            fs::read(&plugin_manifest_path).map_err(|source| ExtraError::MissingPayload {
+                path: plugin_manifest_path.clone(),
+                source,
+            })?;
+        // Parseability: it must be valid JSON with a string `id` (the
+        // Plugin-Framework manifest's stable plugin identifier).
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|source| {
+            ExtraError::Validation(format!(
+                "extra '{}': ui_plugin '{}' has an unparseable ah-plugin.json: {source}",
+                manifest.name, ui_plugin.path
+            ))
+        })?;
+        if parsed.get("id").and_then(serde_json::Value::as_str).is_none() {
+            return Err(ExtraError::Validation(format!(
+                "extra '{}': ui_plugin '{}' ah-plugin.json is missing a string 'id'",
+                manifest.name, ui_plugin.path
+            )));
+        }
+        payload.push((plugin_manifest_rel, bytes));
+    }
+
     // Deterministic order so the content address is stable regardless of
     // manifest declaration order.
     payload.sort_by(|a, b| a.0.cmp(&b.0));
