@@ -16,8 +16,9 @@
 //!   audit-logged); only an admin-gated request re-runs the reload.
 
 use std::collections::BTreeSet;
-use std::path::Path;
-use std::sync::Mutex;
+use std::fs::{File, metadata};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_extras::fragment::{self, ExtrasFragment};
@@ -35,12 +36,47 @@ use ah_rest_server::{Server, ServerConfig, mock_dependencies::MockServerDependen
 use axum::extract::State;
 use axum::{Extension, Json};
 use reqwest::Client;
-use tokio::task::JoinHandle;
+use tokio::{sync::Mutex, task::JoinHandle};
+use uuid::Uuid;
 
 /// Serializes the two tests that mutate the process-global `AH_EXTRAS_MARKETPLACE`
 /// env var — each holds this lock for its whole body so their hermetic registry
 /// directories never race.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+static ENV_LOCK: Mutex<()> = Mutex::const_new(());
+
+/// Keep each test's reload decisions available without flooding routine test
+/// output. On failure, print only the unique log path and size.
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("ah-config-reload-{name}-{}.log", Uuid::new_v4()));
+        let file = File::create(&path).expect("create config-reload test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write config-reload test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = metadata(&self.path).map(|entry| entry.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({} bytes)",
+                self.path.display(),
+                size
+            );
+        }
+    }
+}
 
 /// Set/restore `AH_EXTRAS_MARKETPLACE` for the duration of one test.
 struct MarketplaceEnvGuard {
@@ -182,10 +218,12 @@ fn diff_names(entries: &[ah_rest_api_contract::ConfigReloadDiffEntry]) -> Vec<St
 /// no restart.
 #[tokio::test]
 async fn verify_config_reload_marketplace_subsystem_rescans_and_diffs() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = ENV_LOCK.lock().await;
+    let mut log = TestLog::new("marketplace-rescan-and-diff");
     let tmp = tempfile::tempdir().unwrap();
     let market = tmp.path().join("market");
     let publisher = PublisherIdentity::generate("metacraft");
+    log.record(format!("marketplace={}", market.display()));
 
     // Baseline: a single published Extra so the registry is non-empty.
     publish_extra(&market, &publisher, "spec-review", "1.0.0");
@@ -196,6 +234,7 @@ async fn verify_config_reload_marketplace_subsystem_rescans_and_diffs() {
     // Reload #1 establishes the baseline snapshot: spec-review is `added`.
     let r1 = reload(&base_url, None).await;
     let m1 = marketplace_effect(&r1);
+    log.record(format!("baseline={m1:?}"));
     assert_eq!(
         m1.registry.as_deref(),
         Some(market.display().to_string().as_str())
@@ -215,6 +254,7 @@ async fn verify_config_reload_marketplace_subsystem_rescans_and_diffs() {
     publish_extra(&market, &publisher, "figma-wireframing", "1.0.0");
     let r2 = reload(&base_url, Some("marketplace")).await;
     let m2 = marketplace_effect(&r2);
+    log.record(format!("after_publish={m2:?}"));
     assert_eq!(
         diff_names(&m2.diff.added),
         vec!["figma-wireframing".to_string()]
@@ -251,6 +291,7 @@ async fn verify_config_reload_marketplace_subsystem_rescans_and_diffs() {
     std::fs::remove_dir_all(market.join("figma-wireframing")).unwrap();
     let r3 = reload(&base_url, None).await;
     let m3 = marketplace_effect(&r3);
+    log.record(format!("after_remove={m3:?}"));
     assert_eq!(
         diff_names(&m3.diff.removed),
         vec!["figma-wireframing".to_string()]
@@ -293,6 +334,10 @@ async fn verify_config_reload_marketplace_subsystem_rescans_and_diffs() {
 
     // The effective enabled set now excludes the disabled Extra (the fail-safe).
     let effective = fragment::effective_enabled_set(&fragment_row.document);
+    log.record(format!(
+        "fragment={} enforced={:?} effective={effective:?}",
+        fragment_row.document, fragment_row.enforced
+    ));
     assert!(!effective.contains("figma-wireframing"));
 }
 
@@ -300,10 +345,12 @@ async fn verify_config_reload_marketplace_subsystem_rescans_and_diffs() {
 /// audit-logged); only an admin-gated request re-runs the reload.
 #[tokio::test]
 async fn verify_config_reload_requires_admin() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = ENV_LOCK.lock().await;
+    let mut log = TestLog::new("admin-gate");
     let tmp = tempfile::tempdir().unwrap();
     let market = tmp.path().join("market");
     let publisher = PublisherIdentity::generate("metacraft");
+    log.record(format!("marketplace={}", market.display()));
     publish_extra(&market, &publisher, "spec-review", "1.0.0");
     let _env = MarketplaceEnvGuard::set(&market);
 
@@ -327,6 +374,7 @@ async fn verify_config_reload_requires_admin() {
         Json(ConfigReloadRequest::default()),
     )
     .await;
+    log.record(format!("viewer_denied={denied:?}"));
     assert!(
         matches!(denied, Err(ServerError::Forbidden(_))),
         "non-admin caller must be refused, got: {:?}",
@@ -345,6 +393,7 @@ async fn verify_config_reload_requires_admin() {
         Json(ConfigReloadRequest::default()),
     )
     .await;
+    log.record(format!("anonymous_denied={denied_anon:?}"));
     assert!(
         matches!(denied_anon, Err(ServerError::Forbidden(_))),
         "unauthenticated caller must be refused"
@@ -360,6 +409,7 @@ async fn verify_config_reload_requires_admin() {
         })
         .await
         .unwrap();
+    log.record(format!("audit_denials={denials:?}"));
     assert!(
         denials.len() >= 2,
         "both refusals are audit-logged, found {}",
@@ -384,6 +434,7 @@ async fn verify_config_reload_requires_admin() {
     .expect("admin reload succeeds");
     let effect = allowed.0.subsystems.get("marketplace").expect("marketplace effect present");
     let catalog: BTreeSet<String> = effect.catalog.iter().map(|e| e.name.clone()).collect();
+    log.record(format!("admin_catalog={catalog:?}"));
     assert!(
         catalog.contains("spec-review"),
         "admin reload re-scans the registry: {:?}",
