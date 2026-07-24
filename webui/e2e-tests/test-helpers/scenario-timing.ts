@@ -152,7 +152,25 @@ export class ScenarioTimingValidator {
     let cumulativeDelay = 0;
 
     for (const timelineEvent of this.scenario.timeline) {
-      if ('think' in timelineEvent) {
+      if ('llmResponse' in timelineEvent) {
+        for (const responseElement of timelineEvent.llmResponse) {
+          if (!('think' in responseElement)) {
+            continue;
+          }
+
+          for (const step of responseElement.think) {
+            const [delay, thought] = Array.isArray(step) ? step : [step.relativeTime, step.content];
+            cumulativeDelay += delay;
+            events.push({
+              type: 'thinking',
+              expectedDelay: cumulativeDelay,
+              data: { thought },
+            });
+          }
+        }
+      } else if ('think' in timelineEvent) {
+        // Retain compatibility with recordings written before thinking blocks
+        // moved under the canonical llmResponse response-element envelope.
         for (const [delay, thought] of timelineEvent.think) {
           cumulativeDelay += delay;
           events.push({

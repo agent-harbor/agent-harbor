@@ -69,7 +69,7 @@ test.describe('e2e_platform_nav_items_visible', () => {
 
     const nav = sidebar(page);
     // The platform-injected sections + items are visible.
-    await expect(nav.getByRole('link', { name: 'Team' })).toBeVisible();
+    await expect(nav.getByRole('link', { name: 'Team', exact: true })).toBeVisible();
     await expect(nav.getByRole('link', { name: 'Subscription' })).toBeVisible();
     await expect(nav.getByRole('link', { name: 'Billing' })).toBeVisible();
     // Section dividers from the platform sections are present.
@@ -103,7 +103,7 @@ test.describe('e2e_local_mode_no_platform_nav', () => {
     await expect(nav.getByRole('link', { name: 'Usage' })).toBeVisible();
 
     // The platform-only items are hidden.
-    await expect(nav.getByRole('link', { name: 'Team' })).toHaveCount(0);
+    await expect(nav.getByRole('link', { name: 'Team', exact: true })).toHaveCount(0);
     await expect(nav.getByRole('link', { name: 'Subscription' })).toHaveCount(0);
     await expect(nav.getByRole('link', { name: 'Billing' })).toHaveCount(0);
     // The platform section dividers are absent.
