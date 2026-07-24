@@ -753,7 +753,6 @@ export default function TaskDetailsPage() {
 
   onMount(() => {
     setClientMounted(true);
-    void refetchTaskSessions();
   });
 
   const [branchData] = createResource(
@@ -850,10 +849,6 @@ export default function TaskDetailsPage() {
     },
     clientOnlyResourceOptions,
   );
-
-  onMount(() => {
-    void refetchFeedback();
-  });
 
   const taskListProgress = createMemo(() => {
     const files = milestoneProgress().files;

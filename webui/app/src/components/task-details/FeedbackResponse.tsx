@@ -108,7 +108,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
     const handler = createFeedbackMessageHandler({
       expectedOrigin: SANDBOXED_IFRAME_ORIGIN,
       feedbackId: props.feedbackId,
-      iframeWindow: iframeRef?.contentWindow,
+      iframeWindow: () => iframeRef?.contentWindow,
       onReady: () => {
         iframeRef?.contentWindow?.postMessage(
           {

@@ -23,7 +23,14 @@ export interface FeedbackIframeMessage {
 export interface FeedbackMessageCallbacks {
   expectedOrigin: string;
   feedbackId: string;
-  iframeWindow?: Window | null | undefined;
+  /**
+   * The hosted iframe window, or a resolver for it.
+   *
+   * Use a resolver when hydration can replace the iframe after the message
+   * handler mounts. Resolving for every message keeps the source check bound to
+   * the currently rendered iframe rather than a stale WindowProxy.
+   */
+  iframeWindow?: Window | null | undefined | (() => Window | null | undefined);
   onReady?: () => void;
   onResize?: (size: { width?: number; height?: number }) => void;
   onSubmit: (response: unknown) => void;
@@ -85,7 +92,11 @@ export function createFeedbackMessageHandler(callbacks: FeedbackMessageCallbacks
     if (event.origin !== callbacks.expectedOrigin) {
       return;
     }
-    if (callbacks.iframeWindow && event.source !== callbacks.iframeWindow) {
+    const expectedIframeWindow =
+      typeof callbacks.iframeWindow === 'function'
+        ? callbacks.iframeWindow()
+        : callbacks.iframeWindow;
+    if (callbacks.iframeWindow !== undefined && event.source !== expectedIframeWindow) {
       return;
     }
     if (!isValidFeedbackIframeMessage(event.data, callbacks.feedbackId)) {

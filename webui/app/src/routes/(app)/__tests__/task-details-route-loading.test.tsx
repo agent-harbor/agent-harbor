@@ -354,6 +354,11 @@ describe('TaskDetails route loading', () => {
     expect(screen.getByTestId('session-breadcrumbs').textContent, `log: ${logPath}`).toContain(
       'implementation-session',
     );
+    expect(apiClientMock.getTaskSessions, `log: ${logPath}`).toHaveBeenCalledTimes(1);
+    expect(apiClientMock.listFeedback, `log: ${logPath}`).toHaveBeenCalledTimes(1);
+    expect(apiClientMock.listFeedback, `log: ${logPath}`).toHaveBeenCalledWith('task-loop-1', {
+      status: 'pending',
+    });
   });
 
   it('keeps task context visible while the session graph is slow', async () => {

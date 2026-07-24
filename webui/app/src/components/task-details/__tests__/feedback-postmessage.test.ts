@@ -166,4 +166,49 @@ describe('custom feedback iframe postMessage validation', () => {
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(onSubmit).toHaveBeenCalledWith({ deploy: true });
   });
+
+  it('resolves the current iframe window after hydration replaces it', () => {
+    const onSubmit = vi.fn();
+    const feedbackId = 'fb-hydrated';
+    const serverRenderedWindow = {} as Window;
+    const hydratedWindow = {} as Window;
+    let currentWindow = serverRenderedWindow;
+    const handler = createFeedbackMessageHandler({
+      expectedOrigin: 'null',
+      feedbackId,
+      iframeWindow: () => currentWindow,
+      onSubmit,
+    });
+
+    currentWindow = hydratedWindow;
+    handler(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: serverRenderedWindow,
+        data: {
+          protocol: FEEDBACK_PROTOCOL,
+          version: '1.0.0',
+          type: 'ah.feedback.submit',
+          feedbackId,
+          payload: { response: { stale: true } },
+        },
+      }),
+    );
+    handler(
+      new MessageEvent('message', {
+        origin: 'null',
+        source: hydratedWindow,
+        data: {
+          protocol: FEEDBACK_PROTOCOL,
+          version: '1.0.0',
+          type: 'ah.feedback.submit',
+          feedbackId,
+          payload: { response: { deploy: true } },
+        },
+      }),
+    );
+
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit).toHaveBeenCalledWith({ deploy: true });
+  });
 });
