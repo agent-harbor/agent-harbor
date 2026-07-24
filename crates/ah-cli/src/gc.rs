@@ -2050,7 +2050,7 @@ fn partition_zfs_gc_resources(
             });
             continue;
         }
-        match zfs_resource_creation_time(&resource) {
+        match zfs_resource_creation_time(resource) {
             Some(creation) if cutoff.is_none_or(|cutoff| creation <= cutoff) => {
                 eligible.insert(index);
             }
