@@ -104,6 +104,10 @@ fn init_logging() {
 
 /// Repository `tests/scenarios` directory.
 fn scenarios_dir() -> PathBuf {
+    repository_root().join("tests").join("scenarios")
+}
+
+fn repository_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -111,8 +115,7 @@ fn scenarios_dir() -> PathBuf {
         .unwrap()
         .parent()
         .unwrap()
-        .join("tests")
-        .join("scenarios")
+        .to_path_buf()
 }
 
 /// The `ah <launcher>` subcommand name for this agent.
@@ -202,16 +205,153 @@ fn any_request_body_contains(requests: &[serde_json::Value], needle: &str) -> bo
 /// The outcome of one real `ah <agent>` launch through the proxy.
 struct LaunchOutcome {
     status: Option<i32>,
-    stdout: String,
-    stderr: String,
     requests: Vec<serde_json::Value>,
+    timed_out: bool,
+    log_path: PathBuf,
+}
+
+struct LaunchLog<'a> {
+    agent: AgentType,
+    extra_args: &'a [&'a str],
+    timeout_secs: u64,
+    status: Option<i32>,
+    timed_out: bool,
+    completion_note: &'a str,
+    stdout: &'a str,
+    stderr: &'a str,
+    request_count: usize,
+}
+
+impl LaunchLog<'_> {
+    fn persist(&self) -> Result<PathBuf> {
+        let log_dir = repository_root()
+            .join("target")
+            .join("test-logs")
+            .join("acp-client-runs-scenario")
+            .join("egress-request-domain");
+        std::fs::create_dir_all(&log_dir).context("create EG2b launch log directory")?;
+        let log_path = log_dir.join(format!(
+            "ah-{}-{}-{}.log",
+            launcher_subcommand(self.agent),
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            format!(
+                "agent: {:?}\nargs: {:?}\ntimeout_seconds: {}\ntimed_out: {}\nstatus: {:?}\n\
+                 completion: {}\ncaptured_requests: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                self.agent,
+                self.extra_args,
+                self.timeout_secs,
+                self.timed_out,
+                self.status,
+                self.completion_note,
+                self.request_count,
+                self.stdout,
+                self.stderr,
+            ),
+        )
+        .with_context(|| format!("write EG2b launch log {}", log_path.display()))?;
+        Ok(log_path)
+    }
+}
+
+fn log_hint(path: &Path) -> String {
+    let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("{} ({size} bytes)", path.display())
+}
+
+async fn wait_for_launch(
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+) -> Result<(Option<std::process::ExitStatus>, bool, String)> {
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(result) => {
+            let status = result.context("run ah")?;
+            Ok((Some(status), false, "process exited".to_string()))
+        }
+        Err(_) => {
+            let kill_note = match child.start_kill() {
+                Ok(()) => "kill succeeded".to_string(),
+                Err(error) => format!("kill failed: {error:#}"),
+            };
+            let reap_note = match tokio::time::timeout(Duration::from_secs(10), child.wait()).await
+            {
+                Ok(Ok(status)) => format!("reaped with {status}"),
+                Ok(Err(error)) => format!("reap failed: {error:#}"),
+                Err(_) => "reap timed out after 10s".to_string(),
+            };
+            Ok((None, true, format!("timed out; {kill_note}; {reap_note}")))
+        }
+    }
+}
+
+#[tokio::test]
+async fn timed_out_launch_is_reaped_and_preserves_partial_output() -> Result<()> {
+    let output_dir = TempDir::new().context("create timeout regression output directory")?;
+    let stdout_path = output_dir.path().join("child.stdout");
+    let stderr_path = output_dir.path().join("child.stderr");
+    let mut command = TokioCommand::new("sh");
+    command
+        .args(["-c", "printf partial-output; exec sleep 30"])
+        .stdout(std::process::Stdio::from(std::fs::File::create(
+            &stdout_path,
+        )?))
+        .stderr(std::process::Stdio::from(std::fs::File::create(
+            &stderr_path,
+        )?))
+        .kill_on_drop(true);
+    let mut child = command.spawn().context("spawn timeout regression child")?;
+
+    let (status, timed_out, completion_note) =
+        wait_for_launch(&mut child, Duration::from_millis(100)).await?;
+    let stdout = std::fs::read_to_string(&stdout_path)?;
+    let stderr = std::fs::read_to_string(&stderr_path)?;
+    let log_path = LaunchLog {
+        agent: AgentType::Codex,
+        extra_args: &["timeout-regression"],
+        timeout_secs: 0,
+        status: status.as_ref().and_then(std::process::ExitStatus::code),
+        timed_out,
+        completion_note: &completion_note,
+        stdout: &stdout,
+        stderr: &stderr,
+        request_count: 0,
+    }
+    .persist()?;
+
+    assert!(
+        timed_out,
+        "child unexpectedly exited; log: {}",
+        log_hint(&log_path)
+    );
+    assert_eq!(
+        status, None,
+        "timeout should not report a normal exit status"
+    );
+    assert_eq!(
+        stdout,
+        "partial-output",
+        "partial stdout was not retained; log: {}",
+        log_hint(&log_path)
+    );
+    assert!(
+        child.try_wait()?.is_some(),
+        "timed-out child was not reaped; log: {}",
+        log_hint(&log_path)
+    );
+    let log = std::fs::read_to_string(&log_path)?;
+    assert!(log.contains("timed_out: true"));
+    assert!(log.contains("partial-output"));
+    Ok(())
 }
 
 /// Drive one real `ah <agent>` launch end-to-end through the proxy. `extra_args`
 /// are appended to the base launch flags (e.g. `--allow-dynamic-domains`,
 /// `--no-sandbox`, `--allow-network true`), and `extra_env` adds environment
-/// (e.g. the headless auto-approver gate). Returns the exit status, stdio, and the
-/// captured LLM request bodies.
+/// (e.g. the headless auto-approver gate). Returns the exit status, timeout
+/// state, durable diagnostic-log path, and captured LLM request bodies.
 #[allow(clippy::too_many_arguments)]
 async fn drive_ah_launch(
     agent: AgentType,
@@ -273,44 +413,65 @@ async fn drive_ah_launch(
         // Kill Claude Code's ~120s statsig/telemetry blocking call so the headless
         // launch terminates promptly. Harmless for the other agents.
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
 
-    let child = cmd.spawn().context("spawn ah")?;
-    let output =
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-            .await
-        {
-            Ok(result) => result.context("run ah")?,
-            Err(_) => {
-                orchestrator.cleanup().await.ok();
-                bail!(
-                    "`ah {}` timed out after {timeout_secs}s",
-                    launcher_subcommand(agent)
-                );
-            }
-        };
+    // Redirect into a runtime tempdir instead of pipes. This preserves partial
+    // output even when the launch times out, without risking pipe backpressure
+    // from a verbose real agent. The durable log is written only after the
+    // process has exited or has been killed and reaped.
+    let output_dir = TempDir::new().context("create EG2b launch output directory")?;
+    let stdout_path = output_dir.path().join("ah.stdout");
+    let stderr_path = output_dir.path().join("ah.stderr");
+    cmd.stdout(std::process::Stdio::from(std::fs::File::create(
+        &stdout_path,
+    )?))
+    .stderr(std::process::Stdio::from(std::fs::File::create(
+        &stderr_path,
+    )?));
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    orchestrator.cleanup().await.ok();
+    let mut child = cmd.spawn().context("spawn ah")?;
+    let (status, timed_out, completion_note) =
+        wait_for_launch(&mut child, Duration::from_secs(timeout_secs)).await?;
 
-    info!(
-        "EG2b {:?} launch (args={:?}) exit={:?}",
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let cleanup_note = match orchestrator.cleanup().await {
+        Ok(()) => "proxy cleanup succeeded".to_string(),
+        Err(error) => format!("proxy cleanup failed: {error:#}"),
+    };
+    let requests = collect_captured_requests(capture_root);
+    let completion_note = format!("{completion_note}; {cleanup_note}");
+    let status_code = status.as_ref().and_then(std::process::ExitStatus::code);
+    let log_path = LaunchLog {
         agent,
         extra_args,
-        output.status.code()
+        timeout_secs,
+        status: status_code,
+        timed_out,
+        completion_note: &completion_note,
+        stdout: &stdout,
+        stderr: &stderr,
+        request_count: requests.len(),
+    }
+    .persist()?;
+
+    info!(
+        "EG2b {:?} launch (args={:?}) exit={:?} timed_out={} log={}",
+        agent,
+        extra_args,
+        status_code,
+        timed_out,
+        log_hint(&log_path)
     );
 
     Ok(LaunchOutcome {
-        status: output.status.code(),
-        stdout,
-        stderr,
-        requests: collect_captured_requests(capture_root),
+        status: status_code,
+        requests,
+        timed_out,
+        log_path,
     })
 }
 
@@ -421,10 +582,11 @@ async fn run_preamble_cell(agent: AgentType, ah_bin: &Path) -> Result<()> {
     .await?;
     if off.requests.is_empty() {
         bail!(
-            "{:?}: knob-OFF launch captured no LLM request (exit={:?})\n--stderr--\n{}",
+            "{:?}: knob-OFF launch captured no LLM request (exit={:?}, timed_out={}); log: {}",
             agent,
             off.status,
-            off.stderr
+            off.timed_out,
+            log_hint(&off.log_path)
         );
     }
     for marker in PREAMBLE_MARKERS {
@@ -468,10 +630,11 @@ async fn run_preamble_cell(agent: AgentType, ah_bin: &Path) -> Result<()> {
     .await?;
     if on.requests.is_empty() {
         bail!(
-            "{:?}: knob-ON launch captured no LLM request (exit={:?})\n--stderr--\n{}",
+            "{:?}: knob-ON launch captured no LLM request (exit={:?}, timed_out={}); log: {}",
             agent,
             on.status,
-            on.stderr
+            on.timed_out,
+            log_hint(&on.log_path)
         );
     }
     for marker in PREAMBLE_MARKERS {
@@ -949,22 +1112,29 @@ async fn run_inert_cell(
     curl: &str,
     backend_port: u16,
 ) -> Result<()> {
-    let root = sandbox_visible_tempdir()?;
-    let ah_home = root.path().join("ah-home");
-    let fake_home = root.path().join("home");
-    let workspace = root.path().join("ws");
-    let capture = root.path().join("cap");
-    std::fs::create_dir_all(&ah_home)?;
-    std::fs::create_dir_all(&fake_home)?;
-    std::fs::create_dir_all(&capture)?;
-    init_git_workspace(&workspace)?;
+    // A real-agent process can finish its semantic work and then stall in a
+    // third-party telemetry/shutdown path when the full workspace saturates the
+    // host. Accept a timed-out launch only when its authoritative marker proves
+    // the behavior. If the marker is absent, retry once from entirely fresh
+    // homes/workspace/proxy state before reporting a product failure.
+    for attempt in 1..=2 {
+        let root = sandbox_visible_tempdir()?;
+        let ah_home = root.path().join("ah-home");
+        let fake_home = root.path().join("home");
+        let workspace = root.path().join("ws");
+        let capture = root.path().join("cap");
+        std::fs::create_dir_all(&ah_home)?;
+        std::fs::create_dir_all(&fake_home)?;
+        std::fs::create_dir_all(&capture)?;
+        init_git_workspace(&workspace)?;
 
-    let marker = workspace.join("eg2b-inert-result.txt");
-    let script_path = workspace.join("eg2b-inert-probe.sh");
-    // The script curls the local backend directly. It NEVER calls request-domain:
-    // with --no-sandbox the network is open, so the host is reachable outright.
-    let script = format!(
-        r#"#!/bin/sh
+        let marker = workspace.join("eg2b-inert-result.txt");
+        let script_path = workspace.join("eg2b-inert-probe.sh");
+        // The script curls the local backend directly. It NEVER calls
+        // request-domain: with --no-sandbox the network is open, so the host is
+        // reachable outright.
+        let script = format!(
+            r#"#!/bin/sh
 set -u
 CURL="$1"
 MARK="{marker}"
@@ -975,53 +1145,71 @@ if "$CURL" -s -o /dev/null --connect-timeout 5 "$URL"; then
 fi
 echo "FAIL: backend unreachable even without a sandbox" > "$MARK"; exit 20
 "#,
-        marker = marker.display(),
-        port = backend_port,
-    );
-    std::fs::write(&script_path, script).context("write inert probe script")?;
+            marker = marker.display(),
+            port = backend_port,
+        );
+        std::fs::write(&script_path, script).context("write inert probe script")?;
 
-    let scenario_file = root.path().join("scenario.yaml");
-    let command = format!("sh {} {}", script_path.display(), curl);
-    write_exec_scenario(&scenario_file, &command)?;
+        let scenario_file = root.path().join("scenario.yaml");
+        let command = format!("sh {} {}", script_path.display(), curl);
+        write_exec_scenario(&scenario_file, &command)?;
 
-    let outcome = drive_ah_launch(
-        agent,
-        &ah_home,
-        &fake_home,
-        &workspace,
-        &capture,
-        &scenario_file,
-        "Run the network egress probe",
-        &["--no-sandbox", "--allow-dynamic-domains"],
-        &[],
-        ah_bin,
-        180,
-    )
-    .await?;
+        let outcome = drive_ah_launch(
+            agent,
+            &ah_home,
+            &fake_home,
+            &workspace,
+            &capture,
+            &scenario_file,
+            "Run the network egress probe",
+            &["--no-sandbox", "--allow-dynamic-domains"],
+            &[],
+            ah_bin,
+            180,
+        )
+        .await?;
 
-    let marker_body = std::fs::read_to_string(&marker).unwrap_or_default();
-    if !marker_body.starts_with("OK") {
+        let marker_body = std::fs::read_to_string(&marker).unwrap_or_default();
+        if marker_body.starts_with("OK") {
+            // Even with --no-sandbox the broker was armed
+            // (--allow-dynamic-domains), so the domain preamble is still
+            // injected; the point is the feature is INERT — the host was
+            // reachable with NO request-domain call. The OK marker (written
+            // only if the agent executed the probe) is the definitive signal.
+            info!(
+                "EG2b inert cell {:?}: {} ({} captured request(s); timed_out={}; log={}; no \
+                 sandbox ⇒ feature inert)",
+                agent,
+                marker_body.trim(),
+                outcome.requests.len(),
+                outcome.timed_out,
+                log_hint(&outcome.log_path)
+            );
+            return Ok(());
+        }
+
+        if outcome.timed_out && attempt == 1 {
+            info!(
+                "EG2b inert cell {:?}: first launch timed out without a marker; retrying from \
+                 fresh state; log={}",
+                agent,
+                log_hint(&outcome.log_path)
+            );
+            continue;
+        }
+
         bail!(
             "{:?}: the no-sandbox inert probe did not reach the backend without approval \
-             (marker={:?}). exit={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+             (marker={:?}). exit={:?}, timed_out={}; log: {}",
             agent,
             marker_body.trim(),
             outcome.status,
-            outcome.stdout,
-            outcome.stderr
+            outcome.timed_out,
+            log_hint(&outcome.log_path)
         );
     }
-    // Even with --no-sandbox the broker was armed (--allow-dynamic-domains), so the
-    // domain preamble is still injected; the point is the feature is INERT — the
-    // host was reachable with NO request-domain call. The OK marker (written only
-    // if the agent executed the probe) is the definitive signal.
-    info!(
-        "EG2b inert cell {:?}: {} ({} captured request(s); no sandbox ⇒ feature inert)",
-        agent,
-        marker_body.trim(),
-        outcome.requests.len()
-    );
-    Ok(())
+
+    unreachable!("the bounded EG2b inert retry loop always returns")
 }
 
 /// EG2b test 4 — sandbox-disabled inert case. With `--no-sandbox`, the network is

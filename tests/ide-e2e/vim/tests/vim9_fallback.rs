@@ -909,25 +909,28 @@ async fn run_vim9_json(
 ) -> Result<Value> {
     let repo = repo_root()?;
     let plugin_dir = repo.join("ide-plugins").join("nvim");
-    let tmp_dir = repo.join(".tmp").join("t");
+    // Vim writes its JSON payload synchronously. Keep every process-facing
+    // artifact on the harness's short runtime filesystem so a workspace-wide
+    // build cannot block the editor on a saturated target/ZFS filesystem. The
+    // files are copied to the durable evidence directory after Vim exits (or
+    // after we kill it on timeout).
+    let tmp_dir = harness.temp_dir().join("vim-tmp");
     std::fs::create_dir_all(&tmp_dir)?;
+    let artifacts = Vim9ArtifactPaths::new(harness.temp_dir(), harness.evidence_dir(), script_name);
+    std::fs::create_dir_all(&artifacts.runtime_dir)?;
 
     let script = harness.evidence_dir().join(script_name);
-    let json_path = harness.evidence_dir().join(format!("{script_name}.json"));
-    let log = harness.evidence_dir().join(script_name.replace(".vim", ".log"));
-    let stdout_path = harness.evidence_dir().join(format!("{script_name}.stdout"));
-    let stderr_path = harness.evidence_dir().join(format!("{script_name}.stderr"));
     std::fs::write(
         &script,
         format!(
             "set nomore\nset columns=500\nlet g:agent_harbor_json_output_file = {}\nset runtimepath^={}\nruntime plugin/agent_harbor.vim\n{}",
-            serde_json::to_string(&json_path)?,
+            serde_json::to_string(&artifacts.runtime_json)?,
             plugin_dir.to_string_lossy().replace(' ', "\\ "),
             vim_source
         ),
     )?;
-    let stdout_file = std::fs::File::create(&stdout_path)?;
-    let stderr_file = std::fs::File::create(&stderr_path)?;
+    let stdout_file = std::fs::File::create(&artifacts.runtime_stdout)?;
+    let stderr_file = std::fs::File::create(&artifacts.runtime_stderr)?;
     let mut command = Command::new("vim");
     command
         .arg("--clean")
@@ -950,38 +953,135 @@ async fn run_vim9_json(
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            artifacts.persist(
+                &script,
+                &format!("timed out after {VIM9_HARNESS_TIMEOUT:?}; process killed"),
+            )?;
             bail!(
-                "Vim 9 timed out after {VIM9_HARNESS_TIMEOUT:?}; log: {}",
-                log.display()
+                "Vim 9 timed out after {VIM9_HARNESS_TIMEOUT:?}; process killed; log: {} ({} bytes)",
+                artifacts.evidence_log.display(),
+                std::fs::metadata(&artifacts.evidence_log)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0)
             );
         }
     };
-    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
-    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-    std::fs::write(
-        &log,
-        format!(
-            "status: {status}\nscript: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-            script.display()
-        ),
-    )?;
+    let json_bytes = artifacts.persist(&script, &status.to_string())?;
     if !status.success() {
         bail!(
             "Vim 9 exited with status {status}; log: {} ({} bytes)",
-            log.display(),
-            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+            artifacts.evidence_log.display(),
+            std::fs::metadata(&artifacts.evidence_log)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
         );
     }
-    let json_text = std::fs::read_to_string(&json_path).with_context(|| {
+    let json_text = String::from_utf8(json_bytes).with_context(|| {
         format!(
             "reading Vim 9 JSON payload {}; log: {} ({} bytes)",
-            json_path.display(),
-            log.display(),
-            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+            artifacts.evidence_json.display(),
+            artifacts.evidence_log.display(),
+            std::fs::metadata(&artifacts.evidence_log)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
         )
     })?;
     serde_json::from_str(&json_text)
         .with_context(|| format!("parsing Vim 9 JSON payload: {json_text}"))
+}
+
+struct Vim9ArtifactPaths {
+    runtime_dir: PathBuf,
+    runtime_json: PathBuf,
+    runtime_stdout: PathBuf,
+    runtime_stderr: PathBuf,
+    evidence_json: PathBuf,
+    evidence_stdout: PathBuf,
+    evidence_stderr: PathBuf,
+    evidence_log: PathBuf,
+}
+
+impl Vim9ArtifactPaths {
+    fn new(runtime_root: &Path, evidence_dir: &Path, script_name: &str) -> Self {
+        let runtime_dir = runtime_root.join("vim9-artifacts");
+        Self {
+            runtime_json: runtime_dir.join(format!("{script_name}.json")),
+            runtime_stdout: runtime_dir.join(format!("{script_name}.stdout")),
+            runtime_stderr: runtime_dir.join(format!("{script_name}.stderr")),
+            evidence_json: evidence_dir.join(format!("{script_name}.json")),
+            evidence_stdout: evidence_dir.join(format!("{script_name}.stdout")),
+            evidence_stderr: evidence_dir.join(format!("{script_name}.stderr")),
+            evidence_log: evidence_dir.join(script_name.replace(".vim", ".log")),
+            runtime_dir,
+        }
+    }
+
+    /// Persist raw process artifacts plus a single diagnostic log.
+    ///
+    /// This runs after the editor has exited or been killed, so slow evidence
+    /// storage cannot consume the editor's behavioral timeout. Partial JSON is
+    /// deliberately retained on timeout to show exactly where a synchronous
+    /// Vim `writefile()` stopped.
+    fn persist(&self, script: &Path, status: &str) -> Result<Vec<u8>> {
+        let stdout = std::fs::read(&self.runtime_stdout).unwrap_or_default();
+        let stderr = std::fs::read(&self.runtime_stderr).unwrap_or_default();
+        let json = std::fs::read(&self.runtime_json).unwrap_or_default();
+
+        std::fs::write(&self.evidence_stdout, &stdout)?;
+        std::fs::write(&self.evidence_stderr, &stderr)?;
+        std::fs::write(&self.evidence_json, &json)?;
+        std::fs::write(
+            &self.evidence_log,
+            format!(
+                "status: {status}\nscript: {}\njson_bytes: {}\njson:\n{}\nstdout:\n{}\nstderr:\n{}",
+                script.display(),
+                json.len(),
+                String::from_utf8_lossy(&json),
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr),
+            ),
+        )?;
+
+        Ok(json)
+    }
+}
+
+#[test]
+fn vim9_timeout_artifacts_preserve_partial_process_output() -> Result<()> {
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    let runtime_root = std::env::temp_dir().join(format!("ah-vim9-artifacts-{unique}"));
+    let evidence_dir = repo_root()?
+        .join("target")
+        .join("test-logs")
+        .join("ide-e2e-vim")
+        .join(format!("partial-artifacts-{unique}"));
+    std::fs::create_dir_all(&runtime_root)?;
+    std::fs::create_dir_all(&evidence_dir)?;
+    let script_name = "vim9-partial-output.vim";
+    let script = evidence_dir.join(script_name);
+    std::fs::write(&script, "call writefile([], 'never-reached')\n")?;
+    let artifacts = Vim9ArtifactPaths::new(&runtime_root, &evidence_dir, script_name);
+    std::fs::create_dir_all(&artifacts.runtime_dir)?;
+    std::fs::write(&artifacts.runtime_json, br#"{"partial":true"#)?;
+    std::fs::write(&artifacts.runtime_stdout, b"partial stdout\n")?;
+    std::fs::write(&artifacts.runtime_stderr, b"partial stderr\n")?;
+
+    let json = artifacts.persist(&script, "timed out; process killed")?;
+    let log = std::fs::read_to_string(&artifacts.evidence_log)?;
+    assert_eq!(json, br#"{"partial":true"#);
+    assert_eq!(std::fs::read(&artifacts.evidence_json)?, json);
+    assert!(log.contains("status: timed out; process killed"));
+    assert!(log.contains("json_bytes: 15"));
+    assert!(log.contains(r#"{"partial":true"#));
+    assert!(log.contains("partial stdout"));
+    assert!(log.contains("partial stderr"));
+
+    std::fs::remove_dir_all(&runtime_root)?;
+    Ok(())
 }
 
 fn ensure_vim9_requirements() -> Result<()> {
