@@ -893,6 +893,74 @@ impl TestZfsChildDataset {
         })
     }
 
+    /// Snapshot this child and create a writable sibling clone.
+    ///
+    /// Root callers may invoke ZFS directly. Unprivileged callers route both
+    /// allocations through the same privileged daemon that created the child,
+    /// attaching a complete ephemeral identity in each allocating command.
+    /// The child guard's cleanup closure discovers the snapshot and its
+    /// origin-linked sibling clone, so callers retain one cleanup owner.
+    pub fn create_snapshot_clone(&self) -> Result<PathBuf> {
+        let token = Uuid::new_v4().simple().to_string();
+        let snapshot = format!("{}@ah_test_{token}", self.dataset);
+        let clone = format!("{}_ah_clone_{token}", self.dataset);
+
+        let mount_point = if let Some((client, policy)) = &self.daemon_cleanup {
+            let lease_expires_epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock is before the Unix epoch")?
+                .as_secs()
+                .saturating_add(3_600);
+            let identity = ZfsResourceIdentity {
+                owner: policy.owner.clone(),
+                branch: token.as_bytes().to_vec(),
+                lease_id: token.as_bytes().to_vec(),
+                lease_expires_epoch,
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            };
+            client
+                .snapshot_zfs_owned(&self.dataset, &snapshot, identity.clone())
+                .with_context(|| {
+                    format!("privileged creation of ZFS snapshot '{snapshot}' failed")
+                })?;
+            PathBuf::from(
+                client
+                    .clone_zfs_owned(&snapshot, &clone, identity)
+                    .with_context(|| format!("privileged creation of ZFS clone '{clone}' failed"))?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "privileged ZFS clone '{clone}' did not return a mountpoint"
+                        )
+                    })?,
+            )
+        } else {
+            let runner = SystemZfsCommandRunner;
+            let snapshot_output = runner.run(&["snapshot", &snapshot])?;
+            if !snapshot_output.success {
+                anyhow::bail!(
+                    "failed to create ZFS snapshot '{snapshot}': {}",
+                    snapshot_output.stderr.trim()
+                );
+            }
+            let clone_output = runner.run(&["clone", &snapshot, &clone])?;
+            if !clone_output.success {
+                anyhow::bail!(
+                    "failed to create ZFS clone '{clone}' from '{snapshot}': {}",
+                    clone_output.stderr.trim()
+                );
+            }
+            ensure_dataset_mounted_with_runner(&runner, &clone)?
+        };
+
+        if !mount_point.is_dir() {
+            anyhow::bail!(
+                "ZFS clone '{clone}' returned non-directory mountpoint {}",
+                mount_point.display()
+            );
+        }
+        Ok(mount_point)
+    }
+
     /// Helper to compute the used space for the child dataset mount point (best effort).
     pub fn get_used_space(&self) -> Result<u64> {
         let output = Command::new("df")

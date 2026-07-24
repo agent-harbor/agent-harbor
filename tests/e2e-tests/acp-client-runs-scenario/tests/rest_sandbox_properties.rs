@@ -58,14 +58,76 @@ use acp_client_runs_scenario::RestTaskHarnessBuilder;
 use anyhow::{Context, Result};
 use ci_skip_tracker::{skip, skip_in_ci_result};
 use fs_snapshots_test_harness::{
-    TestZfsChildDataset, ensure_zfs_dataset_mounted, is_zfs_capability_diagnostic,
-    is_zfs_capability_unavailable,
+    TestZfsChildDataset, is_zfs_capability_diagnostic, is_zfs_capability_unavailable,
 };
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tracing::info;
+
+static TEST_LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(test_name: &str) -> Result<Self> {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .context("ACP test crate must be nested below the workspace root")?;
+        let directory = workspace.join("target/test-logs/rest-sandbox-properties");
+        std::fs::create_dir_all(&directory)
+            .with_context(|| format!("create test log directory {}", directory.display()))?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_nanos();
+        let sequence = TEST_LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(
+            "{test_name}-{}-{nanos}-{sequence}.log",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("create unique test log {}", path.display()))?;
+        Ok(Self { path, file })
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) -> Result<()> {
+        writeln!(self.file, "{}", message.as_ref())
+            .with_context(|| format!("write test log {}", self.path.display()))?;
+        self.file
+            .flush()
+            .with_context(|| format!("flush test log {}", self.path.display()))
+    }
+
+    fn failure_hint(&self) -> String {
+        let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} size={size} bytes", self.path.display())
+    }
+
+    fn report_failure(&self, label: &str) {
+        let _ = writeln!(std::io::stderr().lock(), "{label}; {}", self.failure_hint());
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.report_failure("REST sandbox property test panicked");
+        }
+    }
+}
 
 // =============================================================================
 // Environment Detection Helpers
@@ -856,135 +918,189 @@ async fn test_detect_available_sandbox_modes() {
 #[tokio::test]
 async fn test_zfs_snapshot_isolation() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Requires ZFS (Linux only)");
-    }
-
-    if !is_zfs_tooling_available() {
-        skip!(
-            "ZFS tooling is not available. Run `just create-test-filesystems` and \
-             `just start-ah-fs-snapshots-daemon` to set up the test environment."
-        );
-    }
-
-    let pool = zfs_test_pool();
-    info!("Using ZFS pool: {}", pool);
-
-    // Check if test pool exists
-    let pool_check = Command::new("zfs").args(["list", "-H", &pool]).output()?;
-
-    if !pool_check.status.success() {
-        let diagnostic = String::from_utf8_lossy(&pool_check.stderr);
-        let lower = diagnostic.to_ascii_lowercase();
-        if lower.contains("dataset does not exist") || lower.contains("no such pool") {
-            skip!(&format!(
-                "ZFS test pool '{}' not found. Run `just create-test-filesystems`.",
-                pool
-            ));
+    let mut log = TestLog::new("test-zfs-snapshot-isolation")?;
+    let result: Result<()> = async {
+        log.record("stage=environment-check")?;
+        if cfg!(windows) {
+            ci_skip_tracker::skip!("Requires ZFS (Linux only)");
         }
-        if is_zfs_capability_diagnostic(&diagnostic) {
-            skip!(&format!(
-                "ZFS test pool '{}' cannot be inspected on this host: {}",
+
+        if !is_zfs_tooling_available() {
+            skip!(
+                "ZFS tooling is not available. Run `just create-test-filesystems` and \
+                 `just start-ah-fs-snapshots-daemon` to set up the test environment."
+            );
+        }
+
+        let pool = zfs_test_pool();
+        log.record(format!("pool={pool}"))?;
+        info!("Using ZFS pool: {}", pool);
+
+        // Check if test pool exists
+        let pool_check = Command::new("zfs").args(["list", "-H", &pool]).output()?;
+        log.record(format!(
+            "pool_check_status={:?}\npool_check_stdout={}\npool_check_stderr={}",
+            pool_check.status.code(),
+            String::from_utf8_lossy(&pool_check.stdout),
+            String::from_utf8_lossy(&pool_check.stderr)
+        ))?;
+
+        if !pool_check.status.success() {
+            let diagnostic = String::from_utf8_lossy(&pool_check.stderr);
+            let lower = diagnostic.to_ascii_lowercase();
+            if lower.contains("dataset does not exist") || lower.contains("no such pool") {
+                skip!(&format!(
+                    "ZFS test pool '{}' not found. Run `just create-test-filesystems`.",
+                    pool
+                ));
+            }
+            if is_zfs_capability_diagnostic(&diagnostic) {
+                skip!(&format!(
+                    "ZFS test pool '{}' cannot be inspected on this host: {}",
+                    pool,
+                    diagnostic.trim()
+                ));
+            }
+            anyhow::bail!(
+                "failed to inspect ZFS test pool '{}': {}",
                 pool,
                 diagnostic.trim()
-            ));
+            );
         }
-        anyhow::bail!(
-            "failed to inspect ZFS test pool '{}': {}",
-            pool,
-            diagnostic.trim()
+
+        // A successful `zfs create` does not prove the child is mounted:
+        // delegated create permission can coexist with a kernel-level mount
+        // denial. The shared guard validates both states and cleans the child
+        // on every exit.
+        log.record("stage=create-source")?;
+        let source = match TestZfsChildDataset::new("ah_sandbox_test") {
+            Ok(source) => source,
+            Err(error) if is_zfs_capability_unavailable(&error) => {
+                skip!(&format!(
+                    "ZFS child datasets cannot be mounted on this host: {error:#}"
+                ));
+            }
+            Err(error) => {
+                return Err(error).context("failed to create isolated ZFS source dataset");
+            }
+        };
+        let mountpoint = source.mount_point.clone();
+        let source_dataset = source.dataset.clone();
+        log.record(format!(
+            "source_dataset={}\nsource_mountpoint={}",
+            source_dataset,
+            mountpoint.display()
+        ))?;
+
+        info!("Test dataset: {} at {:?}", source.dataset, mountpoint);
+
+        // Create content in source dataset
+        std::fs::write(mountpoint.join("source.txt"), "ZFS source content")?;
+
+        // Snapshot and clone through the shared root-or-daemon path. Delegated
+        // unprivileged `zfs clone` can allocate a dataset but fail its
+        // automatic mount; the owned daemon protocol closes that
+        // partial-allocation gap.
+        log.record("stage=create-snapshot-clone")?;
+        let clone_mount = match source.create_snapshot_clone() {
+            Ok(path) => path,
+            Err(error) if is_zfs_capability_unavailable(&error) => {
+                // A tracked skip is success from the test runner's perspective,
+                // so best-effort Drop cleanup is not sufficient here. The
+                // exact closure cleanup discovers the sibling clone through
+                // its origin.
+                source
+                    .cleanup()
+                    .context("failed to clean unmountable ZFS datasets before skip")?;
+                skip!(&format!(
+                    "ZFS clones cannot be mounted on this host: {error:#}"
+                ));
+            }
+            Err(error) => {
+                let primary = error.context("failed to validate ZFS clone mount");
+                return match source.cleanup() {
+                    Ok(()) => Err(primary),
+                    Err(cleanup_error) => Err(anyhow::anyhow!(
+                        "{primary:#}; additionally failed to clean ZFS datasets: {cleanup_error:#}"
+                    )),
+                };
+            }
+        };
+        log.record(format!("clone_mountpoint={}", clone_mount.display()))?;
+
+        info!("Clone mounted at: {:?}", clone_mount);
+
+        // Verify clone has source content (read-through)
+        assert!(clone_mount.join("source.txt").exists());
+        let clone_content = std::fs::read_to_string(clone_mount.join("source.txt"))?;
+        assert_eq!(clone_content, "ZFS source content");
+
+        // Modify clone (write isolation)
+        std::fs::write(clone_mount.join("source.txt"), "Modified in clone")?;
+        let marker = unique_marker_filename("zfs");
+        std::fs::write(clone_mount.join(&marker), "Clone-only file")?;
+
+        // Verify source is unchanged (isolation verified)
+        let source_content = std::fs::read_to_string(mountpoint.join("source.txt"))?;
+        assert_eq!(
+            source_content, "ZFS source content",
+            "Source should be unchanged"
         );
+        assert!(
+            !mountpoint.join(&marker).exists(),
+            "Marker should not exist in source"
+        );
+        log.record("stage=isolation-verified")?;
+
+        source
+            .cleanup()
+            .context("exact ZFS snapshot-isolation teardown left residue")?;
+        let parent_dataset = format!("{pool}/test_dataset");
+        let inventory = Command::new("zfs")
+            .args([
+                "list",
+                "-H",
+                "-r",
+                "-t",
+                "filesystem,snapshot",
+                "-o",
+                "name",
+                &parent_dataset,
+            ])
+            .output()
+            .context("failed to inventory ZFS test parent after cleanup")?;
+        log.record(format!(
+            "stage=cleanup-complete\ninventory_status={:?}\ninventory_stdout={}\ninventory_stderr={}",
+            inventory.status.code(),
+            String::from_utf8_lossy(&inventory.stdout),
+            String::from_utf8_lossy(&inventory.stderr)
+        ))?;
+        anyhow::ensure!(
+            inventory.status.success(),
+            "failed to inventory ZFS test parent after cleanup: {}",
+            String::from_utf8_lossy(&inventory.stderr).trim()
+        );
+        let source_child_prefix = format!("{source_dataset}/");
+        let source_snapshot_prefix = format!("{source_dataset}@");
+        let source_sibling_prefix = format!("{source_dataset}_");
+        anyhow::ensure!(
+            !String::from_utf8_lossy(&inventory.stdout).lines().any(|name| {
+                name == source_dataset
+                    || name.starts_with(&source_child_prefix)
+                    || name.starts_with(&source_snapshot_prefix)
+                    || name.starts_with(&source_sibling_prefix)
+            }),
+            "ZFS snapshot isolation cleanup left source-owned residue below {parent_dataset}"
+        );
+
+        info!("ZFS snapshot isolation test passed");
+        Ok(())
     }
-
-    // A successful `zfs create` does not prove the child is mounted: delegated
-    // create permission can coexist with a kernel-level mount denial. The
-    // shared guard validates both states and cleans the child on every exit.
-    let source = match TestZfsChildDataset::new("ah_sandbox_test") {
-        Ok(source) => source,
-        Err(error) if is_zfs_capability_unavailable(&error) => {
-            skip!(&format!(
-                "ZFS child datasets cannot be mounted on this host: {error:#}"
-            ));
-        }
-        Err(error) => return Err(error).context("failed to create isolated ZFS source dataset"),
-    };
-    let mountpoint = source.mount_point.clone();
-
-    info!("Test dataset: {} at {:?}", source.dataset, mountpoint);
-
-    // Create content in source dataset
-    std::fs::write(mountpoint.join("source.txt"), "ZFS source content")?;
-
-    // Create snapshot
-    let snapshot_name = format!("{}@workspace_test", source.dataset);
-    let snap_result = Command::new("zfs").args(["snapshot", &snapshot_name]).output()?;
-
-    assert!(
-        snap_result.status.success(),
-        "Failed to create snapshot: {}",
-        String::from_utf8_lossy(&snap_result.stderr)
-    );
-
-    // Create clone from snapshot
-    let clone_name = format!("{}_clone", source.dataset);
-    let clone_result = Command::new("zfs").args(["clone", &snapshot_name, &clone_name]).output()?;
-
-    assert!(
-        clone_result.status.success(),
-        "Failed to create clone: {}",
-        String::from_utf8_lossy(&clone_result.stderr)
-    );
-    let clone_mount = match ensure_zfs_dataset_mounted(&clone_name) {
-        Ok(path) => path,
-        Err(error) if is_zfs_capability_unavailable(&error) => {
-            // A tracked skip is success from the test runner's perspective, so
-            // best-effort Drop cleanup is not sufficient here. The exact
-            // closure cleanup discovers the sibling clone through its origin.
-            source
-                .cleanup()
-                .context("failed to clean unmountable ZFS datasets before skip")?;
-            skip!(&format!(
-                "ZFS clones cannot be mounted on this host: {error:#}"
-            ));
-        }
-        Err(error) => {
-            let primary = error.context("failed to validate ZFS clone mount");
-            return match source.cleanup() {
-                Ok(()) => Err(primary),
-                Err(cleanup_error) => Err(anyhow::anyhow!(
-                    "{primary:#}; additionally failed to clean ZFS datasets: {cleanup_error:#}"
-                )),
-            };
-        }
-    };
-
-    info!("Clone mounted at: {:?}", clone_mount);
-
-    // Verify clone has source content (read-through)
-    assert!(clone_mount.join("source.txt").exists());
-    let clone_content = std::fs::read_to_string(clone_mount.join("source.txt"))?;
-    assert_eq!(clone_content, "ZFS source content");
-
-    // Modify clone (write isolation)
-    std::fs::write(clone_mount.join("source.txt"), "Modified in clone")?;
-    let marker = unique_marker_filename("zfs");
-    std::fs::write(clone_mount.join(&marker), "Clone-only file")?;
-
-    // Verify source is unchanged (isolation verified)
-    let source_content = std::fs::read_to_string(mountpoint.join("source.txt"))?;
-    assert_eq!(
-        source_content, "ZFS source content",
-        "Source should be unchanged"
-    );
-    assert!(
-        !mountpoint.join(&marker).exists(),
-        "Marker should not exist in source"
-    );
-
-    source.cleanup().context("exact ZFS snapshot-isolation teardown left residue")?;
-
-    info!("ZFS snapshot isolation test passed");
-    Ok(())
+    .await;
+    if result.is_err() {
+        log.report_failure("ZFS snapshot isolation test failed");
+    }
+    result.with_context(|| log.failure_hint())
 }
 
 // =============================================================================
