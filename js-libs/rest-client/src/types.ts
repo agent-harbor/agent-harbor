@@ -2405,6 +2405,50 @@ export interface Workspace {
   createdAt: string;
   /** Whether this is the default workspace */
   isDefault: boolean;
+  /**
+   * Org/Team (OT1) sub-scope: the owning team's id, or `null`/absent when the
+   * workspace sits at org-level. Populated by the platform org-workspace list
+   * ({@link OrgWorkspace}); the product workspace list may omit it.
+   */
+  teamId?: string | null;
+}
+
+/**
+ * A workspace row from the platform org-scoped workspace list
+ * (`GET /api/v1/orgs/:orgId/workspaces`). Unlike the product {@link Workspace}
+ * this carries only the fields the team-management UI needs plus the OT1
+ * `teamId` sub-scope, so an admin can SEE which team (if any) owns each
+ * workspace. A `null` `teamId` means org-level.
+ */
+export interface OrgWorkspace {
+  /** Unique workspace identifier */
+  id: string;
+  /** Human-readable workspace name */
+  name: string;
+  /** The owning team's id, or `null` when the workspace is org-level. */
+  teamId: string | null;
+}
+
+/**
+ * An executor as surfaced by the platform team-executor list
+ * (`GET /api/v1/orgs/:orgId/teams/:teamId/executors`) — the executors that reach
+ * a team, tagged with HOW. `scope = "team"` means enrolled specifically for this
+ * team (a matching `team_id`, or an OT5 authorization); `scope = "org"` means
+ * org-enrolled (shared with every team).
+ */
+export interface TeamExecutor {
+  /** Unique executor identifier */
+  id: string;
+  /** Optional display name */
+  name: string | null;
+  /** Machine class ID */
+  machineClass: string;
+  /** Deployment region */
+  region: string;
+  /** Current executor status */
+  status: string;
+  /** `"org"` (shared with every team) or `"team"` (enrolled for this team). */
+  scope: 'org' | 'team';
 }
 
 /**

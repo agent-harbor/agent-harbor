@@ -130,6 +130,8 @@ import type {
   CreateTeamRequest,
   MeResponse,
   MoveWorkspaceRequest,
+  OrgWorkspace,
+  TeamExecutor,
   OrgConfigFragment,
   OrgDeletionJob,
   OrgMember,
@@ -2037,6 +2039,28 @@ export class ApiClient {
     await this.requestWithCookies(
       `/orgs/${encodeURIComponent(orgId)}/teams/${encodeURIComponent(teamId)}/members/${encodeURIComponent(userId)}`,
       { method: 'DELETE' },
+    );
+  }
+
+  /**
+   * Lists the org's workspaces with their OT1 `teamId` sub-scope (READ twin of
+   * {@link moveWorkspace}). Feeds the team-management UI's real assignment view:
+   * a `null` `teamId` means org-level, otherwise the workspace belongs to that
+   * team. Platform-only; cookie-session + admin-gated.
+   */
+  async listOrgWorkspaces(orgId: string): Promise<OrgWorkspace[]> {
+    return this.requestWithCookies(`/orgs/${encodeURIComponent(orgId)}/workspaces`);
+  }
+
+  /**
+   * Lists the executors that reach a team, tagged with `scope` (READ twin of
+   * {@link enrollTeamExecutor}/{@link revokeTeamExecutor}). `scope = "team"` is
+   * enrolled specifically for this team; `scope = "org"` is org-enrolled (shared
+   * with every team). Platform-only; cookie-session + admin-gated.
+   */
+  async listTeamExecutors(orgId: string, teamId: string): Promise<TeamExecutor[]> {
+    return this.requestWithCookies(
+      `/orgs/${encodeURIComponent(orgId)}/teams/${encodeURIComponent(teamId)}/executors`,
     );
   }
 

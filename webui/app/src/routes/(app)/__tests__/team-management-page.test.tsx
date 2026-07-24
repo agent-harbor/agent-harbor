@@ -32,8 +32,15 @@ const TEAM = {
 
 /**
  * Builds a fake `TeamManagementApi` backed by mutable fixtures + `vi.fn()` spies.
- * `listTeamMembers` / `listWorkspaces` read live arrays so a mutation performed
- * by an action is observable on the next (refreshing) read.
+ * The reads (`listTeamMembers` / `listOrgWorkspaces` / `listTeamExecutors`) return
+ * live state so an action's mutation is observable on the next (refreshing) read —
+ * exercising the REAL assignment/enrollment surface, not optimistic tracking.
+ *
+ * Fixtures for the read-side state:
+ *   - workspace `w-1` (Backend) is org-level; `w-2` (Infra) is ALREADY assigned to
+ *     this team → its "in this team" badge must come from the fetched `teamId`.
+ *   - executor `e-1` (std-4) is NOT enrolled; `e-2` (gpu-1) is org-enrolled
+ *     (shared) → its "org-shared" badge must come from the fetched scope.
  */
 function makeApi() {
   const teamMembers = [
@@ -44,13 +51,24 @@ function makeApi() {
     { userId: 'u-alice', email: 'alice@example.com', name: 'Alice', role: 'operator' },
     { userId: 'u-bob', email: 'bob@example.com', name: 'Bob', role: 'operator' },
   ];
+  // Live workspace assignment: w-2 starts in this team, w-1 at org-level.
+  const workspaces: Array<{ id: string; name: string; teamId: string | null }> = [
+    { id: 'w-1', name: 'Backend', teamId: null },
+    { id: 'w-2', name: 'Infra', teamId: TEAM.id },
+  ];
+  // Live per-team executor enrollment scope (id → scope). e-2 is org-shared.
+  const teamEnrollment: Record<string, 'org' | 'team'> = { 'e-2': 'org' };
 
   const listTeamMembers = vi.fn(async () => [...teamMembers]);
   const listMembers = vi.fn(async () => [...orgMembers]);
-  const listWorkspaces = vi.fn(async () => [{ id: 'w-1', name: 'Backend', slug: 'backend' }]);
+  const listOrgWorkspaces = vi.fn(async () => workspaces.map(w => ({ ...w })));
   const listExecutors = vi.fn(async () => [
     { id: 'e-1', name: null, machineClass: 'std-4', region: 'us-east-1', status: 'running' },
+    { id: 'e-2', name: null, machineClass: 'gpu-1', region: 'us-east-1', status: 'running' },
   ]);
+  const listTeamExecutors = vi.fn(async () =>
+    Object.entries(teamEnrollment).map(([id, scope]) => ({ id, scope })),
+  );
   const addTeamMember = vi.fn(
     async (_o: string, _t: string, data: { userId: string; role?: string }) => {
       const src = orgMembers.find(m => m.userId === data.userId)!;
@@ -64,9 +82,18 @@ function makeApi() {
     },
   );
   const inviteToTeam = vi.fn(async () => ({ id: 'inv-1' }));
-  const moveWorkspace = vi.fn(async () => undefined);
-  const enrollTeamExecutor = vi.fn(async () => undefined);
-  const revokeTeamExecutor = vi.fn(async () => undefined);
+  const moveWorkspace = vi.fn(
+    async (_o: string, workspaceId: string, data: { teamId?: string | null }) => {
+      const ws = workspaces.find(w => w.id === workspaceId)!;
+      ws.teamId = data.teamId ?? null;
+    },
+  );
+  const enrollTeamExecutor = vi.fn(async (_o: string, _t: string, executorId: string) => {
+    teamEnrollment[executorId] = 'team';
+  });
+  const revokeTeamExecutor = vi.fn(async (_o: string, _t: string, executorId: string) => {
+    delete teamEnrollment[executorId];
+  });
 
   const api: TeamManagementApi = {
     listTeams: vi.fn(async () => [{ ...TEAM }]),
@@ -80,9 +107,10 @@ function makeApi() {
     listMembers,
     inviteToTeam,
     listExecutors,
+    listTeamExecutors,
     enrollTeamExecutor,
     revokeTeamExecutor,
-    listWorkspaces,
+    listOrgWorkspaces,
     moveWorkspace,
   } as unknown as TeamManagementApi;
 
@@ -91,8 +119,9 @@ function makeApi() {
     spies: {
       listTeamMembers,
       listMembers,
-      listWorkspaces,
+      listOrgWorkspaces,
       listExecutors,
+      listTeamExecutors,
       addTeamMember,
       inviteToTeam,
       moveWorkspace,
@@ -111,8 +140,9 @@ async function renderExpanded() {
   // The panel loads members, then the org roster, workspaces, executors.
   await waitFor(() => expect(screen.getByTestId('add-member')).toBeTruthy());
   await waitFor(() => expect(spies.listMembers).toHaveBeenCalledWith(ORG));
-  await waitFor(() => expect(spies.listWorkspaces).toHaveBeenCalled());
+  await waitFor(() => expect(spies.listOrgWorkspaces).toHaveBeenCalledWith(ORG));
   await waitFor(() => expect(spies.listExecutors).toHaveBeenCalledWith(ORG));
+  await waitFor(() => expect(spies.listTeamExecutors).toHaveBeenCalledWith(ORG, TEAM.id));
   return spies;
 }
 
@@ -161,29 +191,51 @@ describe('verify_team_management_page_expanded_flows', () => {
     await waitFor(() => expect(screen.getByTestId('invite-notice')).toBeTruthy());
   });
 
-  it('moves a workspace into the team and refreshes the workspace list', async () => {
+  it('renders REAL assignment + enrollment state from the fetched reads', async () => {
+    await renderExpanded();
+    // w-2 is assigned to this team in the fixture → its "in this team" badge is
+    // rendered from the fetched `teamId`, before any action (not optimistic).
+    await waitFor(() => expect(screen.getAllByTestId('workspace-in-team-badge').length).toBe(1));
+    // e-2 is org-enrolled → "org-shared"; e-1 is not enrolled → "not enrolled".
+    await waitFor(() => expect(screen.getByTestId('executor-org-shared-badge')).toBeTruthy());
+    expect(screen.getByTestId('executor-not-enrolled-badge')).toBeTruthy();
+    // The org-shared executor's enroll/revoke are both disabled (managed at org level).
+    expect((screen.getByLabelText('Enroll gpu-1') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByLabelText('Revoke gpu-1') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('moves a workspace into the team and reflects the REAL new assignment', async () => {
     const spies = await renderExpanded();
-    const wsCallsBefore = spies.listWorkspaces.mock.calls.length;
-    fireEvent.click(screen.getByTestId('move-workspace-here-button'));
+    const wsCallsBefore = spies.listOrgWorkspaces.mock.calls.length;
+    // Only w-2 is in this team initially.
+    expect(screen.getAllByTestId('workspace-in-team-badge').length).toBe(1);
+    // Move the org-level workspace (Backend / w-1) into the team.
+    fireEvent.click(screen.getByLabelText('Move Backend to this team'));
 
     await waitFor(() =>
       expect(spies.moveWorkspace).toHaveBeenCalledWith(ORG, 'w-1', { teamId: TEAM.id }),
     );
     // Workspace list refreshed after the move.
     await waitFor(() =>
-      expect(spies.listWorkspaces.mock.calls.length).toBeGreaterThan(wsCallsBefore),
+      expect(spies.listOrgWorkspaces.mock.calls.length).toBeGreaterThan(wsCallsBefore),
     );
-    // The optimistic "in this team" badge appears.
-    await waitFor(() => expect(screen.getByTestId('workspace-in-team-badge')).toBeTruthy());
+    // Now BOTH workspaces show "in this team" — from the refreshed REAL teamId.
+    await waitFor(() => expect(screen.getAllByTestId('workspace-in-team-badge').length).toBe(2));
   });
 
-  it('enrolls then revokes an executor for the team', async () => {
+  it('enrolls then revokes an executor and reflects the REAL scope', async () => {
     const spies = await renderExpanded();
-    fireEvent.click(screen.getByTestId('enroll-executor-button'));
+    // e-1 starts NOT enrolled.
+    expect(screen.getByTestId('executor-not-enrolled-badge')).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('Enroll std-4'));
     await waitFor(() => expect(spies.enrollTeamExecutor).toHaveBeenCalledWith(ORG, TEAM.id, 'e-1'));
+    // The enrolled badge appears from the refreshed `listTeamExecutors` scope.
     await waitFor(() => expect(screen.getByTestId('executor-enrolled-badge')).toBeTruthy());
 
-    fireEvent.click(screen.getByTestId('revoke-executor-button'));
+    fireEvent.click(screen.getByLabelText('Revoke std-4'));
     await waitFor(() => expect(spies.revokeTeamExecutor).toHaveBeenCalledWith(ORG, TEAM.id, 'e-1'));
+    // After revoke, e-1 is back to not-enrolled (real refreshed state); the only
+    // remaining scoped executor is the org-shared e-2.
+    await waitFor(() => expect(screen.queryByTestId('executor-enrolled-badge')).toBeNull());
   });
 });
