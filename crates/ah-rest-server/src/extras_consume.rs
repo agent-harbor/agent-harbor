@@ -82,6 +82,34 @@ struct ResolvedExtra {
     dir: PathBuf,
 }
 
+/// The injectable seam that resolves a `secret-ref` option's **reference** (the
+/// name of a vault-backed credential) to its secret value, so a
+/// credential-bearing Extra can be materialized with the real secret threaded
+/// into its `${options.<key>}` interpolation — never storing plaintext in the
+/// org config / database, exactly as the local `ah-cli` launch path resolves a
+/// `secret-ref` option through the device vault
+/// (`ah extras options --resolve` / `open_service_secret_by_name`).
+///
+/// The reference contract mirrors the launch-time injector: a resolver looks up
+/// the credential by its `name` and returns the secret, fail-closed on
+/// missing/ambiguous. Returning `Ok(None)` means "this reference is not
+/// resolvable here" (the consumer fails closed rather than materialize a broken
+/// artifact); returning `Err` propagates a fail-closed error.
+///
+/// **Production boundary.** The REST server process holds no device vault (it has
+/// no `ah-vault` dependency and no interactive unlock), so the executor injects
+/// **no** resolver today: a `secret-ref` option's reference is left in place
+/// (never a plaintext secret) and its resolution is deferred to launch-time
+/// credential injection on the executor host, where the daemon-synced team vault
+/// lives. This seam completes the materialization contract so a deployment that
+/// *can* reach a credential store (a future executor-side service vault) wires a
+/// real resolver here, and so the behavior is verifiable under test.
+pub trait SecretRefResolver: Send + Sync {
+    /// Resolve a `secret-ref` credential `reference` (its vault credential name)
+    /// to the secret value, or `Ok(None)` when it cannot be resolved here.
+    fn resolve(&self, reference: &str) -> Result<Option<String>>;
+}
+
 /// The materialized outcome for one role's effective Extra set.
 #[derive(Debug, Default)]
 pub struct RoleConsumed {
@@ -147,7 +175,8 @@ fn build_option_overrides(
     merged: &Json,
     resolved: &[ResolvedExtra],
     with: &[ExtrasWithEntry],
-) -> BTreeMap<String, BTreeMap<String, String>> {
+    secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
     // Per-task overrides keyed by Extra name.
     let mut per_task: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for entry in with {
@@ -182,11 +211,43 @@ fn build_option_overrides(
                 overrides.insert(key.clone(), value.clone());
             }
         }
+
+        // Resolve `secret-ref` option values (a credential reference name) to
+        // the real secret via the injected resolver, so the credential reaches
+        // the materialized `${options.<key>}` artifact — while the stored config
+        // / database keeps only the reference (never plaintext). A `secret-ref`
+        // whose value is unresolvable fails closed rather than materializing a
+        // broken artifact. With NO resolver (the current server default), the
+        // reference is left in place, deferred to launch-time injection on the
+        // executor — never a plaintext secret in config or on disk.
+        for (key, value) in overrides.iter_mut() {
+            if !item.extra.manifest.option_is_secret_ref(key) {
+                continue;
+            }
+            if let Some(resolver) = secret_ref_resolver {
+                match resolver.resolve(value).with_context(|| {
+                    format!(
+                        "resolving secret-ref option '{key}' of Extra '{name}' → credential \
+                         '{value}'"
+                    )
+                })? {
+                    Some(secret) => *value = secret,
+                    None => {
+                        return Err(anyhow!(
+                            "refusing to materialize: secret-ref option '{key}' of Extra \
+                             '{name}' names credential '{value}', which the credential resolver \
+                             could not resolve (fail-closed, no plaintext written)"
+                        ));
+                    }
+                }
+            }
+        }
+
         if !overrides.is_empty() {
             out.insert(name.to_string(), overrides);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Render a stored option JSON scalar (`string`/`bool`/`int`) as the string form
@@ -264,6 +325,12 @@ pub async fn consume_task_extras(
     version: &str,
     workspace_root: &Path,
     entitlement: &(dyn EntitlementSource + Sync),
+    // Resolves `secret-ref` option references to their vault secret values so a
+    // credential-bearing Extra materializes with the real secret (never
+    // plaintext in config/db). `None` on deployments with no server-reachable
+    // credential store — secret-refs are then left as references, deferred to
+    // launch-time injection on the executor.
+    secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
 ) -> Result<Option<ConsumedExtras>> {
     let merged = merged_config_for_org(db, org_id).await?;
 
@@ -318,7 +385,8 @@ pub async fn consume_task_extras(
 
     let session_extras = enablement.session_extras.clone();
     let resolved = load_resolved(&session_extras, store)?;
-    let option_overrides = build_option_overrides(&merged, &resolved, &request.with);
+    let option_overrides =
+        build_option_overrides(&merged, &resolved, &request.with, secret_ref_resolver)?;
 
     let root = workspace_root.to_path_buf();
     let artifacts = if resolved.is_empty() {
@@ -353,7 +421,8 @@ pub async fn consume_task_extras(
         // `apply_launch_role_extras` reuse of the task option map.
         let mut combined_with = request.with.clone();
         combined_with.extend(role_request.with.iter().cloned());
-        let role_option_overrides = build_option_overrides(&merged, &role_resolved, &combined_with);
+        let role_option_overrides =
+            build_option_overrides(&merged, &role_resolved, &combined_with, secret_ref_resolver)?;
         let role_artifacts = if role_resolved.is_empty() {
             Vec::new()
         } else {

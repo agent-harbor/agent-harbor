@@ -168,9 +168,87 @@ pub fn enforce_entitlement(
     }
 }
 
+/// Map a platform entitlement endpoint HTTP `(status, body)` to an
+/// [`EntitlementDecision`], **fail-closed**. This is the shared, deterministic
+/// wire-shape parser for the PM1 endpoint contract
+/// (`GET /api/v1/orgs/:org/entitlements/:sku`):
+///
+/// - `200` + `{"entitled": true}`  ⇒ [`Entitled`](EntitlementDecision::Entitled).
+/// - `200` + `{"entitled": false, "reason"?}` ⇒ [`NotEntitled`](EntitlementDecision::NotEntitled).
+/// - `403` / `404` (no catalog entry / forbidden org) ⇒ [`NotEntitled`](EntitlementDecision::NotEntitled).
+/// - any other status, or an unparseable / field-missing `200` body
+///   ⇒ [`Unknown`](EntitlementDecision::Unknown) (fail-closed).
+///
+/// Both the CLI launch path and the REST server materialization path map the
+/// platform response through this one function so the two production
+/// [`EntitlementSource`] HTTP clients share a single decision mapping rather than
+/// re-deriving the wire contract.
+pub fn parse_entitlement_response(status: u16, body: &str) -> EntitlementDecision {
+    match status {
+        200 => match serde_json::from_str::<serde_json::Value>(body) {
+            Ok(value) => {
+                let entitled = value.get("entitled").and_then(|v| v.as_bool());
+                let reason = value.get("reason").and_then(|v| v.as_str()).map(|s| s.to_string());
+                match entitled {
+                    Some(true) => EntitlementDecision::Entitled,
+                    Some(false) => EntitlementDecision::NotEntitled {
+                        reason: reason.unwrap_or_else(|| "platform reports no entitlement".into()),
+                    },
+                    None => EntitlementDecision::Unknown {
+                        reason: "platform entitlement response missing `entitled` field".into(),
+                    },
+                }
+            }
+            Err(error) => EntitlementDecision::Unknown {
+                reason: format!("unparseable platform entitlement response: {error}"),
+            },
+        },
+        // A missing catalog entry or a forbidden org is a positive "not entitled".
+        403 | 404 => EntitlementDecision::NotEntitled {
+            reason: format!("platform returned HTTP {status} for the entitlement query"),
+        },
+        other => EntitlementDecision::Unknown {
+            reason: format!("unexpected platform entitlement HTTP status {other}"),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_response_maps_status_and_body_fail_closed() {
+        assert_eq!(
+            parse_entitlement_response(200, r#"{"sku":"x","entitled":true,"reason":null}"#),
+            EntitlementDecision::Entitled
+        );
+        assert!(matches!(
+            parse_entitlement_response(200, r#"{"entitled":false,"reason":"expired"}"#),
+            EntitlementDecision::NotEntitled { reason } if reason == "expired"
+        ));
+        assert!(matches!(
+            parse_entitlement_response(404, ""),
+            EntitlementDecision::NotEntitled { .. }
+        ));
+        assert!(matches!(
+            parse_entitlement_response(403, ""),
+            EntitlementDecision::NotEntitled { .. }
+        ));
+        // Unparseable body / missing field / unexpected status ⇒ Unknown (fail-closed).
+        assert!(matches!(
+            parse_entitlement_response(200, "not json"),
+            EntitlementDecision::Unknown { .. }
+        ));
+        assert!(matches!(
+            parse_entitlement_response(200, r#"{"sku":"x"}"#),
+            EntitlementDecision::Unknown { .. }
+        ));
+        assert!(matches!(
+            parse_entitlement_response(500, ""),
+            EntitlementDecision::Unknown { .. }
+        ));
+    }
 
     #[test]
     fn decision_mapping_entitled_allows_others_refuse() {

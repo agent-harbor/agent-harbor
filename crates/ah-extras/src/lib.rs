@@ -51,6 +51,7 @@ pub use enablement::{
 };
 pub use entitlement::{
     EntitlementDecision, EntitlementSource, InMemoryEntitlementSource, enforce_entitlement,
+    parse_entitlement_response,
 };
 pub use fragment::{
     DisabledExtra, ExtrasFragment, RemovalRemediation, apply_removed_disabled, clear_all,

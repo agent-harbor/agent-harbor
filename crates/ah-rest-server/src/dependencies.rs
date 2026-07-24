@@ -886,12 +886,25 @@ fn build_default_task_executor(
     config: &ServerConfig,
     branch_maintenance_service: Arc<BranchMaintenanceService>,
 ) -> TaskExecutor {
+    // EX9: the real production paid-Extra entitlement source — a thin HTTP client
+    // for the platform entitlement endpoint (`GET /api/v1/orgs/:org/entitlements/:sku`),
+    // based at the platform commercial-API base (`platform.billing-service-url`)
+    // with an optional `AH_PLATFORM_TOKEN` bearer. When no platform is configured
+    // (OSS/local), every paid-Extra query is fail-closed `Unknown` (refused);
+    // free Extras never consult it.
+    let entitlement_source: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+        Arc::new(crate::extras_entitlement::PlatformEntitlementSource::new(
+            config.platform.billing_service_url.clone(),
+            crate::extras_entitlement::platform_token_from_env(),
+        ));
+
     let executor = TaskExecutor::with_agent_env_overrides(
         db,
         session_store,
         config.config_file.clone(),
         config.execution.agent_env_overrides.clone(),
     )
+    .with_entitlement_source(entitlement_source)
     .with_expected_events_bridge(config.execution.expected_events_socket_path.clone())
     .with_provider_native_image_launcher(default_provider_native_image_launcher(
         config.starting_point.as_ref(),

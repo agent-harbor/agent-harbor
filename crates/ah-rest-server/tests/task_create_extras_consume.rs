@@ -163,6 +163,7 @@ async fn verify_task_create_consumes_structured_extras_and_roles() {
         &version,
         &workspace,
         &entitlement,
+        None,
     )
     .await
     .expect("consume task extras")

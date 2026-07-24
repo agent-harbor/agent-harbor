@@ -1033,6 +1033,14 @@ pub struct TaskExecutor {
     /// Populated by the per-session expected-events client task and drained
     /// once at session end by [`Self::flush_proxy_tool_events_to_ahr`].
     proxy_tool_event_buffers: Arc<Mutex<HashMap<String, Vec<ProxyObservedTool>>>>,
+    /// The paid-Extra entitlement source consulted when materializing a task's
+    /// structured `ExtrasRequest` server-side (EX9). Production wires the real
+    /// platform HTTP client
+    /// ([`crate::extras_entitlement::PlatformEntitlementSource`]) via
+    /// [`Self::with_entitlement_source`]; the default is the fail-closed empty
+    /// in-memory source, so a paid Extra is refused unless a real source is
+    /// injected — never an always-allow. Free Extras never consult it.
+    entitlement_source: Arc<dyn ah_extras::EntitlementSource + Send + Sync>,
 }
 
 /// A single tool call the LLM proxy observed in a model response, captured for
@@ -1155,7 +1163,23 @@ impl TaskExecutor {
             agent_env_overrides: Vec::new(),
             enable_proxy_ahr_tool_bridge: false,
             proxy_tool_event_buffers: Arc::new(Mutex::new(HashMap::new())),
+            // Fail-closed default: an empty in-memory source refuses every paid
+            // Extra (free Extras never consult it). Production overrides this with
+            // the real platform HTTP client via `with_entitlement_source`.
+            entitlement_source: Arc::new(ah_extras::InMemoryEntitlementSource::new()),
         }
+    }
+
+    /// Inject the paid-Extra entitlement source consulted during server-side
+    /// Extras materialization (EX9). Production wires the real platform HTTP
+    /// client ([`crate::extras_entitlement::PlatformEntitlementSource`]); the
+    /// default is the fail-closed empty in-memory source.
+    pub fn with_entitlement_source(
+        mut self,
+        source: Arc<dyn ah_extras::EntitlementSource + Send + Sync>,
+    ) -> Self {
+        self.entitlement_source = source;
+        self
     }
 
     /// Enable the proxy -> AHR tool-event bridge for a non-ACP agent that has
@@ -1290,6 +1314,7 @@ impl TaskExecutor {
             agent_env_overrides: self.agent_env_overrides.clone(),
             enable_proxy_ahr_tool_bridge: self.enable_proxy_ahr_tool_bridge,
             proxy_tool_event_buffers: Arc::clone(&self.proxy_tool_event_buffers),
+            entitlement_source: Arc::clone(&self.entitlement_source),
         })
     }
 
@@ -2335,11 +2360,16 @@ impl TaskExecutor {
         let agent = internal_session.session.agent.agent.software;
         let version = agent.extra_translation_capability().verified_version.to_string();
         let store = ah_extras::store::DirExtraStore::new(ah_extras::store::extras_store_roots());
-        // Free Extras never consult the entitlement source; a paid Extra is refused
-        // fail-closed unless positively entitled. The server materialization path
-        // does not open the vault, so an empty in-memory source is a safe default.
-        let entitlement = ah_extras::InMemoryEntitlementSource::new();
-
+        // EX9: consult the INJECTED entitlement source. Production wires the real
+        // platform HTTP client (`with_entitlement_source`); a paid Extra is
+        // materialized only when the org positively holds the SKU and refused
+        // fail-closed otherwise. Free Extras never consult it.
+        //
+        // Credentials: the server process holds no device vault, so no
+        // `secret-ref` resolver is injected here — a `secret-ref` option's
+        // reference is left in place (never a plaintext secret) and resolution is
+        // deferred to launch-time credential injection on the executor host,
+        // where the daemon-synced team vault lives. See `SecretRefResolver`.
         match crate::extras_consume::consume_task_extras(
             &self.db,
             &org_id,
@@ -2348,7 +2378,8 @@ impl TaskExecutor {
             agent,
             &version,
             &workspace_root,
-            &entitlement,
+            self.entitlement_source.as_ref(),
+            None,
         )
         .await
         {
