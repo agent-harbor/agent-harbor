@@ -17,6 +17,10 @@ endpoints:
     scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
   - endpoint: POST /api/v1/extras
     scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
+  - endpoint: GET /api/v1/extras/defaults
+    scenarios: [verify_extras_defaults_get_reads_fragment]
+  - endpoint: PUT /api/v1/extras/defaults
+    scenarios: [verify_extras_defaults_put_writes_fragment]
   - endpoint: POST /api/v1/extras/{param}/webhook
     scenarios: [verified_webhook_is_forwarded_unverified_is_not]
   - endpoint: GET /api/v1/extras/{param}
