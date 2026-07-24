@@ -841,11 +841,12 @@ impl TestFilesystemCapabilities {
         {
             first_authorized_daemon_socket(
                 Self::privileged_agentfs_socket_candidates(),
+                Self::agentfs_socket_responds,
                 |path| {
-                    Self::agentfs_socket_responds(path)
-                        && Self::socket_path_looks_privileged(std::path::Path::new(path))
+                    DaemonClient::with_socket_path(path)
+                        .validate_zfs_owned_protocol(dataset)
+                        .is_ok()
                 },
-                |path| DaemonClient::with_socket_path(path).validate_zfs_dataset(dataset).is_ok(),
             )
         }
 
@@ -1502,6 +1503,41 @@ mod tests {
             selected.as_deref(),
             Some("/run/allowed.sock"),
             "a privileged-looking but unauthorized socket must not satisfy ZFS readiness; log: {}",
+            log_path.display()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn zfs_daemon_selection_rejects_stale_root_daemon() -> anyhow::Result<()> {
+        let log_dir = PathBuf::from("target")
+            .join("test-logs")
+            .join("acp-client-runs-scenario")
+            .join("filesystem-detection");
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "zfs-daemon-selection-rejects-stale-root-daemon-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+
+        let selected = first_authorized_daemon_socket(
+            vec![
+                "/run/stale-root.sock".to_string(),
+                "/run/current-delegated.sock".to_string(),
+            ],
+            |_| true,
+            |path| path.ends_with("current-delegated.sock"),
+        );
+        std::fs::write(
+            &log_path,
+            format!("candidates: stale-root, current-delegated\nselected: {selected:?}\n"),
+        )?;
+
+        assert_eq!(
+            selected.as_deref(),
+            Some("/run/current-delegated.sock"),
+            "ZFS selection must require the current owned protocol instead of preferring a stale root daemon; log: {}",
             log_path.display()
         );
 

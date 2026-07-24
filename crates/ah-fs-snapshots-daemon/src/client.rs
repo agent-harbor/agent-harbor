@@ -558,6 +558,28 @@ impl DaemonClient {
         }
     }
 
+    /// Validate that the daemon supports the owned-ZFS request selectors and
+    /// authorizes the supplied dataset.
+    ///
+    /// Unlike [`Self::validate_zfs_dataset`], this request was introduced with
+    /// the owned mutation protocol. A transport error therefore identifies a
+    /// stale daemon that can answer legacy probes but cannot safely service
+    /// current snapshot lifecycle requests.
+    pub fn validate_zfs_owned_protocol(&self, dataset: &str) -> Result<(), DaemonError> {
+        let response =
+            self.send_request(Request::validate_zfs_owned_protocol(dataset.to_string()))?;
+
+        match response {
+            Response::Success(_) => Ok(()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to validate_zfs_owned_protocol".to_string(),
+            )),
+        }
+    }
+
     pub fn mount_agentfs_fuse(
         &self,
         request: AgentfsFuseMountRequest,

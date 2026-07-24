@@ -109,6 +109,11 @@ pub enum Request {
     /// Unmount a ZFS resource only after the same fail-closed ownership check
     /// used by [`Request::DeleteZfsOwned`].
     UnmountZfsOwned((Vec<u8>, ZfsResourcePolicy)),
+    /// Validate both the dataset allowlist and support for the owned-ZFS
+    /// mutation protocol without changing filesystem state. Clients use this
+    /// selector to reject older daemons that can answer `Ping` and
+    /// `ValidateZfsDataset` but cannot decode the owned mutation selectors.
+    ValidateZfsOwnedProtocol(Vec<u8>),
 }
 
 /// Durable AH identity stamped atomically onto a ZFS snapshot or clone.
@@ -594,6 +599,12 @@ impl Request {
         Self::ValidateZfsDataset(dataset.into_bytes())
     }
 
+    /// Create a request that proves the daemon supports owned-ZFS mutations
+    /// and authorizes the supplied dataset.
+    pub fn validate_zfs_owned_protocol(dataset: String) -> Self {
+        Self::ValidateZfsOwnedProtocol(dataset.into_bytes())
+    }
+
     /// Create a request to recover a wedged AgentFS FSKit stack (kill the hung
     /// extension, force-unmount live AgentHarborFS mounts, reset fskitd).
     pub fn recover_agentfs_wedge() -> Self {
@@ -764,6 +775,7 @@ mod tests {
             (22, Request::ResetFskit(ResetFskitRequest { force: false })),
             (23, Request::ValidateZfsDataset(vec![])),
             (24, Request::recover_agentfs_wedge()),
+            (29, Request::ValidateZfsOwnedProtocol(vec![])),
         ];
         for (selector, request) in requests {
             let encoded = request.as_ssz_bytes();

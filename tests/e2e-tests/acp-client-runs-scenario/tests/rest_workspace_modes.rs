@@ -570,10 +570,10 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     // Connect to daemon for privileged operations. ZFS snapshot/clone needs
     // an actual privileged daemon (started via `sudo`), not the unprivileged
     // auto-spawn the overlay-test bootstrap creates for socket-only callers.
-    let daemon_socket = acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities::privileged_agentfs_daemon_socket_path()
+    let daemon_socket = acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities::privileged_zfs_daemon_socket_path(&source_dataset)
         .unwrap_or_else(|| {
             panic!(
-                "ah-fs-snapshots-daemon not running with privileges. Run 'just start-ah-fs-snapshots-daemon' to start it"
+                "no ah-fs-snapshots-daemon supports owned ZFS operations for {source_dataset}. Run 'just start-ah-fs-snapshots-daemon' to start the current daemon"
             )
         });
     let daemon_client = DaemonClient::with_socket_path(&daemon_socket);

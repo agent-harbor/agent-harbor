@@ -1817,6 +1817,13 @@ impl DaemonState {
                     Err(msg) => Response::error(msg),
                 }
             }
+            Request::ValidateZfsOwnedProtocol(dataset) => {
+                let dataset_str = String::from_utf8_lossy(&dataset).to_string();
+                match self.validate_zfs_dataset(&dataset_str) {
+                    Ok(()) => Response::success(),
+                    Err(msg) => Response::error(msg),
+                }
+            }
         }
     }
 

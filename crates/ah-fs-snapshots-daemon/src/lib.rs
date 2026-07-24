@@ -124,6 +124,20 @@ mod tests {
         }
     }
 
+    /// Test that the owned-ZFS protocol probe encodes the dataset name.
+    #[test]
+    fn test_validate_zfs_owned_protocol_request_creation() {
+        let dataset = "AH_test_zfs/workspace".to_string();
+        let request = Request::validate_zfs_owned_protocol(dataset.clone());
+
+        match request {
+            Request::ValidateZfsOwnedProtocol(ds_bytes) => {
+                assert_eq!(ds_bytes, dataset.into_bytes());
+            }
+            _ => panic!("Expected ValidateZfsOwnedProtocol request variant"),
+        }
+    }
+
     #[test]
     fn test_ping_response() {
         use crate::server::ActiveSessions;
@@ -192,6 +206,50 @@ mod tests {
             }
             other => panic!("disallowed dataset should return an error, got {other:?}"),
         }
+    }
+
+    /// The owned-ZFS capability probe must remain non-mutating while applying
+    /// the same dataset policy as the mutation selectors it advertises.
+    #[test]
+    fn test_validate_zfs_owned_protocol_request_uses_allowlist() {
+        use crate::server::ActiveSessions;
+
+        let _log_path = write_protocol_test_log(
+            "validate-owned-zfs-protocol-allowlist",
+            "verifies the owned-ZFS capability probe applies daemon policy\n",
+        );
+        let state = DaemonState::new_with_options(
+            "info".to_string(),
+            false,
+            std::env::temp_dir(),
+            vec!["pool/allowed".to_string()],
+            vec![],
+            false,
+        );
+
+        let allowed = tokio_test::block_on(state.process_request(
+            Request::validate_zfs_owned_protocol("pool/allowed/work".to_string()),
+            "test-session".to_string(),
+            Vec::new(),
+            ActiveSessions::new(),
+            None,
+        ));
+        assert!(
+            matches!(allowed, Response::Success(_)),
+            "allowed dataset should advertise owned-ZFS support: {allowed:?}"
+        );
+
+        let denied = tokio_test::block_on(state.process_request(
+            Request::validate_zfs_owned_protocol("rpool/userdata/home".to_string()),
+            "test-session".to_string(),
+            Vec::new(),
+            ActiveSessions::new(),
+            None,
+        ));
+        assert!(
+            matches!(denied, Response::Error(_)),
+            "disallowed dataset must not advertise owned-ZFS support: {denied:?}"
+        );
     }
 
     /// Verifies that ZFS clone requests contain correct snapshot and clone names.
