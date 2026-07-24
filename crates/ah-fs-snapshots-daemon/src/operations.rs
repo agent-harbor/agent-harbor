@@ -8,6 +8,7 @@ use crate::interpose_manager::AgentfsInterposeManager;
 use crate::server::{PeerCred, authorize_zfs_mountpoint};
 use crate::types::{
     AgentfsFuseMountRequest, AgentfsInterposeMountHints, AgentfsInterposeMountRequest, Response,
+    ZfsResourceIdentity, ZfsResourcePolicy,
 };
 use libc::geteuid;
 use std::process::{Output, Stdio};
@@ -146,7 +147,31 @@ pub async fn handle_status_agentfs_fuse(manager: &AgentfsFuseManager) -> Respons
 }
 
 pub async fn handle_zfs_clone(snapshot: String, clone: String) -> Response {
+    handle_zfs_clone_inner(snapshot, clone, None).await
+}
+
+/// Create a clone with AH identity properties in the same ZFS transaction.
+pub async fn handle_zfs_clone_owned(
+    snapshot: String,
+    clone: String,
+    identity: ZfsResourceIdentity,
+) -> Response {
+    handle_zfs_clone_inner(snapshot, clone, Some(identity)).await
+}
+
+async fn handle_zfs_clone_inner(
+    snapshot: String,
+    clone: String,
+    identity: Option<ZfsResourceIdentity>,
+) -> Response {
     debug!(operation = "zfs_clone", snapshot = %snapshot, clone = %clone, "Creating ZFS clone");
+
+    // Validate all metadata before probing or allocating through ZFS. An
+    // unsafe lifecycle must not cause even an existence-check shell-out.
+    let properties = match identity.as_ref().map(zfs_identity_properties).transpose() {
+        Ok(properties) => properties,
+        Err(error) => return Response::error(error),
+    };
 
     // Validate that the snapshot exists
     if !zfs_snapshot_exists(&snapshot).await {
@@ -160,8 +185,12 @@ pub async fn handle_zfs_clone(snapshot: String, clone: String) -> Response {
         return Response::error(format!("ZFS dataset {} already exists", clone));
     }
 
-    // Execute zfs clone with elevated privileges
-    match run_privileged_command("zfs", &["clone", &snapshot, &clone]).await {
+    let args = zfs_clone_create_args(&snapshot, &clone, properties.as_ref());
+
+    // The owner/branch/lease properties are arguments to `zfs clone`, not
+    // follow-up `zfs set` calls. A killed daemon therefore cannot leave an
+    // allocated clone in the unidentifiable create-before-tag gap.
+    match run_privileged_command("zfs", &args).await {
         Ok(_) => {
             // Get the mountpoint of the cloned dataset. When the dataset inherits mountpoint
             // values like "legacy" or "none" it won't be mounted automatically, so we mount it
@@ -212,7 +241,31 @@ pub async fn handle_zfs_clone(snapshot: String, clone: String) -> Response {
 }
 
 pub async fn handle_zfs_snapshot(source: String, snapshot: String) -> Response {
+    handle_zfs_snapshot_inner(source, snapshot, None).await
+}
+
+/// Create a snapshot with AH identity properties in the same ZFS transaction.
+pub async fn handle_zfs_snapshot_owned(
+    source: String,
+    snapshot: String,
+    identity: ZfsResourceIdentity,
+) -> Response {
+    handle_zfs_snapshot_inner(source, snapshot, Some(identity)).await
+}
+
+async fn handle_zfs_snapshot_inner(
+    source: String,
+    snapshot: String,
+    identity: Option<ZfsResourceIdentity>,
+) -> Response {
     debug!(operation = "zfs_snapshot", source = %source, snapshot = %snapshot, "Creating ZFS snapshot");
+
+    // See clone handling: reject invalid lifecycle metadata before any ZFS
+    // command, including the source/snapshot existence probes below.
+    let properties = match identity.as_ref().map(zfs_identity_properties).transpose() {
+        Ok(properties) => properties,
+        Err(error) => return Response::error(error),
+    };
 
     // Validate that the source dataset exists
     if !zfs_dataset_exists(&source).await {
@@ -243,14 +296,183 @@ pub async fn handle_zfs_snapshot(source: String, snapshot: String) -> Response {
     // pages.
     sync_source_before_snapshot(&source).await;
 
-    // Execute zfs snapshot with elevated privileges
-    match run_privileged_command("zfs", &["snapshot", &snapshot]).await {
+    let args = zfs_snapshot_create_args(&snapshot, properties.as_ref());
+
+    // As with clone creation, ownership is part of the allocating command.
+    match run_privileged_command("zfs", &args).await {
         Ok(_) => Response::success(),
         Err(e) => {
             error!(operation = "zfs_snapshot", snapshot = %snapshot, error = %e, "Failed to create ZFS snapshot");
             Response::error(format!("Failed to create ZFS snapshot {}: {}", snapshot, e))
         }
     }
+}
+
+fn zfs_identity_field(name: &str, bytes: &[u8]) -> Result<String, String> {
+    let value =
+        std::str::from_utf8(bytes).map_err(|_| format!("invalid {name}: value is not UTF-8"))?;
+    if value.is_empty()
+        || value.len() > 255
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+    {
+        return Err(format!(
+            "invalid {name}: expected 1-255 characters from [A-Za-z0-9_.:-]"
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn zfs_lifecycle(bytes: &[u8]) -> Result<String, String> {
+    let lifecycle = std::str::from_utf8(bytes)
+        .map_err(|_| "invalid ZFS AH lifecycle: value is not UTF-8".to_string())?;
+    if matches!(
+        lifecycle,
+        crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE
+            | crate::types::ZFS_LIFECYCLE_RETAINED_SNAPSHOT
+    ) {
+        Ok(lifecycle.to_string())
+    } else {
+        Err(format!(
+            "invalid ZFS AH lifecycle: expected {:?} or {:?}",
+            crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+            crate::types::ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
+        ))
+    }
+}
+
+fn zfs_identity_properties(identity: &ZfsResourceIdentity) -> Result<[String; 5], String> {
+    let owner = zfs_identity_field("ZFS AH owner", &identity.owner)?;
+    let branch = zfs_identity_field("ZFS AH branch", &identity.branch)?;
+    let lease_id = zfs_identity_field("ZFS AH lease id", &identity.lease_id)?;
+    if identity.lease_expires_epoch == 0 || i64::try_from(identity.lease_expires_epoch).is_err() {
+        return Err(
+            "invalid ZFS AH lease expiry: expected a non-zero signed epoch second".to_string(),
+        );
+    }
+    let lifecycle = zfs_lifecycle(&identity.lifecycle)?;
+
+    Ok([
+        format!("ah:owner={owner}"),
+        format!("ah:branch={branch}"),
+        format!("ah:lease-id={lease_id}"),
+        format!("ah:lease-expires={}", identity.lease_expires_epoch),
+        format!("{}={lifecycle}", crate::types::ZFS_LIFECYCLE_PROPERTY),
+    ])
+}
+
+async fn authorize_zfs_owned_resource(
+    target: &str,
+    policy: &ZfsResourcePolicy,
+) -> Result<(), String> {
+    let owner = zfs_identity_field("ZFS AH owner", &policy.owner)?;
+    let lifecycle = zfs_lifecycle(&policy.lifecycle)?;
+    if lifecycle == crate::types::ZFS_LIFECYCLE_RETAINED_SNAPSHOT && !target.contains('@') {
+        return Err("retained-snapshot lifecycle is valid only for ZFS snapshots".to_string());
+    }
+
+    const PROPERTIES: &str = "ah:owner,ah:branch,ah:lease-id,ah:lease-expires,ah:lifecycle";
+    let output = run_privileged_command(
+        "zfs",
+        &[
+            "get",
+            "-H",
+            "-p",
+            "-o",
+            "property,value,source",
+            PROPERTIES,
+            target,
+        ],
+    )
+    .await
+    .map_err(|error| format!("failed to read AH identity for ZFS target {target}: {error}"))?;
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| format!("invalid non-UTF-8 AH identity for ZFS target {target}"))?;
+    let mut values = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let mut fields = line.split('\t');
+        let Some(property) = fields.next() else {
+            continue;
+        };
+        let value = fields.next().unwrap_or_default();
+        let source = fields.next().unwrap_or_default();
+        if fields.next().is_some() || values.insert(property, (value, source)).is_some() {
+            return Err(format!("malformed AH identity for ZFS target {target}"));
+        }
+    }
+
+    let required = [
+        ("ah:owner", owner.as_str()),
+        ("ah:lifecycle", lifecycle.as_str()),
+    ];
+    for (property, expected) in required {
+        match values.get(property) {
+            Some(&(value, "local")) if value == expected => {}
+            Some(&(_, source)) if source != "local" => {
+                return Err(format!(
+                    "refusing ZFS operation on {target}: {property} is not locally set"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "refusing ZFS operation on {target}: {property} does not match"
+                ));
+            }
+        }
+    }
+    for property in ["ah:branch", "ah:lease-id"] {
+        let Some(&(value, "local")) = values.get(property) else {
+            return Err(format!(
+                "refusing ZFS operation on {target}: {property} is missing or not locally set"
+            ));
+        };
+        zfs_identity_field(property, value.as_bytes())?;
+    }
+    let Some(&(lease_expires, "local")) = values.get("ah:lease-expires") else {
+        return Err(format!(
+            "refusing ZFS operation on {target}: ah:lease-expires is missing or not locally set"
+        ));
+    };
+    if lease_expires.parse::<i64>().ok().filter(|value| *value > 0).is_none() {
+        return Err(format!(
+            "refusing ZFS operation on {target}: ah:lease-expires is invalid"
+        ));
+    }
+    Ok(())
+}
+
+/// Construct an allocating ZFS snapshot command. Keeping the lifecycle
+/// property in this argument vector prevents a create-before-tag crash gap.
+fn zfs_snapshot_create_args<'a>(
+    snapshot: &'a str,
+    properties: Option<&'a [String; 5]>,
+) -> Vec<&'a str> {
+    let mut args = vec!["snapshot"];
+    if let Some(properties) = properties {
+        for property in properties {
+            args.extend(["-o", property.as_str()]);
+        }
+    }
+    args.push(snapshot);
+    args
+}
+
+/// Construct an allocating ZFS clone command. See
+/// [`zfs_snapshot_create_args`] for the atomic metadata invariant.
+fn zfs_clone_create_args<'a>(
+    snapshot: &'a str,
+    clone: &'a str,
+    properties: Option<&'a [String; 5]>,
+) -> Vec<&'a str> {
+    let mut args = vec!["clone"];
+    if let Some(properties) = properties {
+        for property in properties {
+            args.extend(["-o", property.as_str()]);
+        }
+    }
+    args.extend([snapshot, clone]);
+    args
 }
 
 /// Flush dirty pages on the ZFS dataset's mountpoint so they're captured
@@ -328,6 +550,18 @@ async fn sync_source_before_snapshot(source: &str) {
 }
 
 pub async fn handle_zfs_delete(target: String) -> Response {
+    handle_zfs_delete_inner(target).await
+}
+
+/// Delete only a completely and locally identified AH ZFS resource.
+pub async fn handle_zfs_delete_owned(target: String, policy: ZfsResourcePolicy) -> Response {
+    if let Err(error) = authorize_zfs_owned_resource(&target, &policy).await {
+        return Response::error(error);
+    }
+    handle_zfs_delete_inner(target).await
+}
+
+async fn handle_zfs_delete_inner(target: String) -> Response {
     debug!(operation = "zfs_delete", target = %target, "Deleting ZFS dataset");
 
     // `zfs destroy` handles both filesystems and snapshots. Use the matching
@@ -342,8 +576,9 @@ pub async fn handle_zfs_delete(target: String) -> Response {
         return Response::error(format!("ZFS target {} does not exist", target));
     }
 
-    // Execute zfs destroy with elevated privileges
-    match run_privileged_command("zfs", &["destroy", "-r", &target]).await {
+    // Delete exactly the object whose identity and policy were validated by the
+    // owned handler. Recursive destroy could remove unvalidated descendants.
+    match run_privileged_command("zfs", &["destroy", &target]).await {
         Ok(_) => Response::success(),
         Err(e) => {
             error!(operation = "zfs_delete", target = %target, error = %e, "Failed to delete ZFS dataset");
@@ -458,6 +693,18 @@ pub async fn handle_zfs_set_mountpoint(dataset: String, mountpoint: String) -> R
 /// Handle unmounting a ZFS dataset.
 /// This is used during cleanup to unmount clones before destroying them.
 pub async fn handle_zfs_unmount(dataset: String) -> Response {
+    handle_zfs_unmount_inner(dataset).await
+}
+
+/// Unmount only a completely and locally identified AH ZFS resource.
+pub async fn handle_zfs_unmount_owned(dataset: String, policy: ZfsResourcePolicy) -> Response {
+    if let Err(error) = authorize_zfs_owned_resource(&dataset, &policy).await {
+        return Response::error(error);
+    }
+    handle_zfs_unmount_inner(dataset).await
+}
+
+async fn handle_zfs_unmount_inner(dataset: String) -> Response {
     debug!(operation = "zfs_unmount", dataset = %dataset, "Unmounting ZFS dataset");
 
     // Check if the dataset is mounted
@@ -472,9 +719,10 @@ pub async fn handle_zfs_unmount(dataset: String) -> Response {
             mounted_str == "yes"
         }
         Err(e) => {
-            // If we can't check, assume not mounted and return success
-            debug!(operation = "zfs_unmount", dataset = %dataset, error = %e, "Could not check if dataset is mounted, assuming not mounted");
-            return Response::success();
+            error!(operation = "zfs_unmount", dataset = %dataset, error = %e, "Could not determine whether ZFS dataset is mounted");
+            return Response::error(format!(
+                "Failed to determine whether ZFS dataset {dataset} is mounted: {e}"
+            ));
         }
     };
 
@@ -816,6 +1064,8 @@ pub async fn zfs_dataset_exists(dataset: &str) -> bool {
 mod security_regression_tests {
     use super::*;
 
+    static ZFS_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     struct EnvVarGuard {
         key: &'static str,
         previous: Option<std::ffi::OsString>,
@@ -858,16 +1108,301 @@ mod security_regression_tests {
     }
 
     #[test]
-    fn zfs_delete_handler_uses_snapshot_lookup_for_snapshot_targets() {
-        use std::os::unix::fs::PermissionsExt;
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn zfs_owned_creation_properties_are_complete_and_validated() {
+        let log = write_zfs_operation_test_log(
+            "owned-creation-properties",
+            "verifies each ZFS allocation receives complete atomic AH ownership and lease properties\n",
+        );
+        let properties = zfs_identity_properties(&ZfsResourceIdentity {
+            owner: b"ah-local".to_vec(),
+            branch: b"session-42".to_vec(),
+            lease_id: b"lease-42".to_vec(),
+            lease_expires_epoch: 1_700_000_000,
+            lifecycle: crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        })
+        .expect("valid identity properties");
+        assert_eq!(
+            properties,
+            [
+                "ah:owner=ah-local".to_string(),
+                "ah:branch=session-42".to_string(),
+                "ah:lease-id=lease-42".to_string(),
+                "ah:lease-expires=1700000000".to_string(),
+                "ah:lifecycle=ephemeral-workspace".to_string(),
+            ],
+            "atomic ZFS properties changed; log={}",
+            log.display()
+        );
+        let snapshot_args = zfs_snapshot_create_args("pool/work@ah_snapshot_1", Some(&properties));
+        let clone_args = zfs_clone_create_args(
+            "pool/work@ah_snapshot_1",
+            "pool/work-ah_clone_1",
+            Some(&properties),
+        );
+        assert_eq!(
+            snapshot_args,
+            vec![
+                "snapshot",
+                "-o",
+                "ah:owner=ah-local",
+                "-o",
+                "ah:branch=session-42",
+                "-o",
+                "ah:lease-id=lease-42",
+                "-o",
+                "ah:lease-expires=1700000000",
+                "-o",
+                "ah:lifecycle=ephemeral-workspace",
+                "pool/work@ah_snapshot_1",
+            ],
+            "snapshot lifecycle must be passed to the allocating command; log={}",
+            log.display()
+        );
+        assert_eq!(
+            clone_args.last(),
+            Some(&"pool/work-ah_clone_1"),
+            "clone target changed; log={}",
+            log.display()
+        );
+        assert!(
+            clone_args
+                .windows(2)
+                .any(|args| args == ["-o", "ah:lifecycle=ephemeral-workspace"]),
+            "clone lifecycle must be passed to the allocating command; log={}",
+            log.display()
+        );
+        let error = zfs_identity_properties(&ZfsResourceIdentity {
+            owner: b"ah-local".to_vec(),
+            branch: b"branch".to_vec(),
+            lease_id: Vec::new(),
+            lease_expires_epoch: 1,
+            lifecycle: crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        })
+        .expect_err("partial lease identity must be rejected");
+        assert!(
+            error.contains("lease id"),
+            "unexpected validation error; log={}",
+            log.display()
+        );
+        let retained = zfs_identity_properties(&ZfsResourceIdentity {
+            owner: b"ah-local".to_vec(),
+            branch: b"branch".to_vec(),
+            lease_id: b"lease".to_vec(),
+            lease_expires_epoch: 1,
+            lifecycle: crate::types::ZFS_LIFECYCLE_RETAINED_SNAPSHOT.as_bytes().to_vec(),
+        })
+        .expect("retained SnapshotRef lifecycle is valid");
+        assert_eq!(
+            retained.last().map(String::as_str),
+            Some("ah:lifecycle=retained-snapshot"),
+            "retained lifecycle must be an atomic zfs -o property; log={}",
+            log.display()
+        );
+        let unsafe_lifecycle = zfs_identity_properties(&ZfsResourceIdentity {
+            owner: b"ah-local".to_vec(),
+            branch: b"branch".to_vec(),
+            lease_id: b"lease".to_vec(),
+            lease_expires_epoch: 1,
+            lifecycle: b"retained-snapshot;zfs destroy pool".to_vec(),
+        })
+        .expect_err("unknown lifecycle must be rejected before command execution");
+        assert!(
+            unsafe_lifecycle.contains("lifecycle"),
+            "unexpected lifecycle validation error; log={}",
+            log.display()
+        );
+    }
 
-        let _guard = ENV_LOCK.lock().expect("environment lock");
+    #[test]
+    fn zfs_owned_creation_rejects_invalid_lifecycle_before_any_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.lock().expect("environment lock");
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         std::fs::create_dir_all(&fake_bin).expect("create fake bin");
         let fake_zfs = fake_bin.join("zfs");
-        let argv_log = temp.path().join("zfs-argv.log");
+        let argv_log = write_zfs_operation_test_log(
+            "invalid-lifecycle-before-command",
+            "verifies invalid lifecycle values reject before all ZFS commands\n",
+        );
+        std::fs::write(
+            &fake_zfs,
+            "#!/bin/sh\nprintf 'zfs invoked\\n' >> \"$AH_FAKE_ZFS_ARGV_LOG\"\nexit 1\n",
+        )
+        .expect("write fake zfs");
+        let mut permissions =
+            std::fs::metadata(&fake_zfs).expect("fake zfs metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("chmod fake zfs");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &argv_log);
+        for lifecycle in [
+            Vec::new(),
+            b"unknown-lifecycle".to_vec(),
+            b"ephemeral-workspace\0".to_vec(),
+            b"ephemeral-workspace\n".to_vec(),
+            b"-oah:owner=attacker".to_vec(),
+        ] {
+            let snapshot_response = tokio_test::block_on(handle_zfs_snapshot_owned(
+                "pool/work".to_string(),
+                "pool/work@ah_session_test".to_string(),
+                ZfsResourceIdentity {
+                    owner: b"ah-local".to_vec(),
+                    branch: b"branch".to_vec(),
+                    lease_id: b"lease".to_vec(),
+                    lease_expires_epoch: 1,
+                    lifecycle: lifecycle.clone(),
+                },
+            ));
+            let clone_response = tokio_test::block_on(handle_zfs_clone_owned(
+                "pool/work@ah_session_test".to_string(),
+                "pool/work-ah_clone_test".to_string(),
+                ZfsResourceIdentity {
+                    owner: b"ah-local".to_vec(),
+                    branch: b"branch".to_vec(),
+                    lease_id: b"lease".to_vec(),
+                    lease_expires_epoch: 1,
+                    lifecycle: lifecycle.clone(),
+                },
+            ));
+            let delete_response = tokio_test::block_on(handle_zfs_delete_owned(
+                "pool/work@ah_session_test".to_string(),
+                ZfsResourcePolicy {
+                    owner: b"ah-local".to_vec(),
+                    lifecycle: lifecycle.clone(),
+                },
+            ));
+            let unmount_response = tokio_test::block_on(handle_zfs_unmount_owned(
+                "pool/work-ah_clone_test".to_string(),
+                ZfsResourcePolicy {
+                    owner: b"ah-local".to_vec(),
+                    lifecycle,
+                },
+            ));
+            assert!(
+                matches!(snapshot_response, Response::Error(_))
+                    && matches!(clone_response, Response::Error(_))
+                    && matches!(delete_response, Response::Error(_))
+                    && matches!(unmount_response, Response::Error(_)),
+                "invalid lifecycle must fail in every owned ZFS handler; log={}",
+                argv_log.display()
+            );
+        }
+        let argv = std::fs::read_to_string(&argv_log).expect("read argv log");
+        assert!(
+            !argv.contains("zfs invoked"),
+            "invalid lifecycle invoked zfs before validation: {argv:?}; log={}",
+            argv_log.display()
+        );
+    }
+
+    #[test]
+    fn zfs_owned_creation_passes_complete_exact_argv_to_allocating_commands() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.lock().expect("environment lock");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let argv_log = write_zfs_operation_test_log(
+            "owned-creation-exact-argv",
+            "captures every fake ZFS argv for owned snapshot and clone creation\n",
+        );
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do
+  printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"
+done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "list" ] && [ "$2" = "pool/work" ]; then exit 0; fi
+if [ "$1" = "list" ] && [ "$2" = "-t" ] && [ "$3" = "snapshot" ]; then
+  [ "$4" = "pool/work@owned-snapshot" ] && exit 1
+  exit 0
+fi
+if [ "$1" = "list" ] && [ "$2" = "pool/work-owned-clone" ]; then exit 1; fi
+if [ "$1" = "get" ]; then printf '/mnt/owned\n'; exit 0; fi
+if [ "$1" = "snapshot" ] || [ "$1" = "clone" ]; then exit 0; fi
+exit 1
+"#,
+        )
+        .expect("write fake zfs");
+        let mut permissions =
+            std::fs::metadata(&fake_zfs).expect("fake zfs metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zfs, permissions).expect("chmod fake zfs");
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &argv_log);
+        let snapshot_identity = ZfsResourceIdentity {
+            owner: b"ah-local".to_vec(),
+            branch: b"session-42".to_vec(),
+            lease_id: b"lease-42".to_vec(),
+            lease_expires_epoch: 1_700_000_000,
+            lifecycle: crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let clone_identity = ZfsResourceIdentity {
+            lifecycle: crate::types::ZFS_LIFECYCLE_RETAINED_SNAPSHOT.as_bytes().to_vec(),
+            ..snapshot_identity.clone()
+        };
+
+        assert!(matches!(
+            tokio_test::block_on(handle_zfs_snapshot_owned(
+                "pool/work".to_string(),
+                "pool/work@owned-snapshot".to_string(),
+                snapshot_identity,
+            )),
+            Response::Success(_)
+        ));
+        assert!(matches!(
+            tokio_test::block_on(handle_zfs_clone_owned(
+                "pool/work@owned-clone-source".to_string(),
+                "pool/work-owned-clone".to_string(),
+                clone_identity,
+            )),
+            Response::SuccessWithMountpoint(_)
+        ));
+
+        let argv = std::fs::read_to_string(&argv_log).expect("read fake zfs argv");
+        let commands: Vec<_> = argv.lines().filter(|line| line.starts_with("zfs\t")).collect();
+        assert!(
+            commands.contains(&"zfs\tsnapshot\t-o\tah:owner=ah-local\t-o\tah:branch=session-42\t-o\tah:lease-id=lease-42\t-o\tah:lease-expires=1700000000\t-o\tah:lifecycle=ephemeral-workspace\tpool/work@owned-snapshot"),
+            "owned snapshot argv was not exact; argv:\n{argv}\nlog={}",
+            argv_log.display()
+        );
+        assert!(
+            commands.contains(&"zfs\tclone\t-o\tah:owner=ah-local\t-o\tah:branch=session-42\t-o\tah:lease-id=lease-42\t-o\tah:lease-expires=1700000000\t-o\tah:lifecycle=retained-snapshot\tpool/work@owned-clone-source\tpool/work-owned-clone"),
+            "owned clone argv was not exact; argv:\n{argv}\nlog={}",
+            argv_log.display()
+        );
+        assert!(
+            commands.iter().all(|line| !line.starts_with("zfs\tset\t")),
+            "owned creation performed a forbidden post-create zfs set; argv:\n{argv}\nlog={}",
+            argv_log.display()
+        );
+    }
+
+    #[test]
+    fn zfs_owned_delete_uses_exact_non_recursive_argv() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.lock().expect("environment lock");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let argv_log = write_zfs_operation_test_log(
+            "zfs-owned-delete-exact-argv",
+            "verifies owned deletion authorizes local properties and destroys one exact target\n",
+        );
         let expected_snapshot = "pool/work@ah_session_delete";
         let fake_zfs_script = format!(
             r#"#!/bin/sh
@@ -876,10 +1411,18 @@ for arg in "$@"; do
   printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"
 done
 printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "get" ]; then
+  printf 'ah:owner\tah-local\tlocal\n'
+  printf 'ah:branch\tsession-42\tlocal\n'
+  printf 'ah:lease-id\tlease-42\tlocal\n'
+  printf 'ah:lease-expires\t1700000000\tlocal\n'
+  printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+  exit 0
+fi
 if [ "$1" = "list" ] && [ "$2" = "-t" ] && [ "$3" = "snapshot" ] && [ "$4" = "{expected_snapshot}" ]; then
   exit 0
 fi
-if [ "$1" = "destroy" ] && [ "$2" = "-r" ] && [ "$3" = "{expected_snapshot}" ]; then
+if [ "$1" = "destroy" ] && [ "$2" = "{expected_snapshot}" ] && [ "$#" -eq 2 ]; then
   exit 0
 fi
 printf 'unexpected zfs args:' >&2
@@ -901,13 +1444,13 @@ exit 1
         path.push(std::env::var_os("PATH").unwrap_or_default());
         let _path_guard = EnvVarGuard::set_os("PATH", path);
         let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &argv_log);
-        let test_log = write_zfs_operation_test_log(
-            "zfs-delete-snapshot-lookup",
-            "verifies DeleteZfs checks snapshot-shaped targets with \
-                 `zfs list -t snapshot` before destroy\n",
-        );
-
-        let response = tokio_test::block_on(handle_zfs_delete(expected_snapshot.to_string()));
+        let response = tokio_test::block_on(handle_zfs_delete_owned(
+            expected_snapshot.to_string(),
+            ZfsResourcePolicy {
+                owner: b"ah-local".to_vec(),
+                lifecycle: crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+        ));
 
         match response {
             Response::Success(_) => {}
@@ -915,7 +1458,7 @@ exit 1
                 panic!(
                     "snapshot delete should succeed through fake zfs; error={}; log={}",
                     String::from_utf8_lossy(&message),
-                    test_log.display()
+                    argv_log.display()
                 );
             }
             other => panic!("unexpected response from snapshot delete: {other:?}"),
@@ -928,9 +1471,92 @@ exit 1
             "snapshot delete must probe snapshot existence, not filesystem existence; argv:\n{argv}"
         );
         assert!(
-            argv.lines()
-                .any(|line| line == format!("zfs\tdestroy\t-r\t{expected_snapshot}")),
-            "snapshot delete must destroy the requested snapshot; argv:\n{argv}"
+            argv.lines().any(|line| line == format!("zfs\tdestroy\t{expected_snapshot}")),
+            "snapshot delete must destroy only the requested snapshot; argv:\n{argv}"
+        );
+        assert!(
+            argv.lines().all(|line| !line.starts_with("zfs\tdestroy\t-r\t")),
+            "owned deletion must never request recursive destroy; argv:\n{argv}"
+        );
+    }
+
+    #[test]
+    fn zfs_owned_unmount_probe_failure_is_not_reported_as_success() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.lock().expect("environment lock");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let fake_sudo = fake_bin.join("sudo");
+        let argv_log = write_zfs_operation_test_log(
+            "zfs-owned-unmount-probe-failure",
+            "A mounted-state control-plane failure must remain an error and issue no unmount.\n",
+        );
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do
+  printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"
+done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "get" ] && [ "$3" = "-p" ]; then
+  printf 'ah:owner\tah-local\tlocal\n'
+  printf 'ah:branch\tsession-42\tlocal\n'
+  printf 'ah:lease-id\tlease-42\tlocal\n'
+  printf 'ah:lease-expires\t1700000000\tlocal\n'
+  printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+  exit 0
+fi
+printf 'simulated mounted-state probe failure\n' >&2
+exit 1
+"#,
+        )
+        .expect("write fake zfs");
+        std::fs::write(
+            &fake_sudo,
+            "#!/bin/sh\nprintf 'sudo' >> \"$AH_FAKE_ZFS_ARGV_LOG\"\nfor arg in \"$@\"; do printf '\\t%s' \"$arg\" >> \"$AH_FAKE_ZFS_ARGV_LOG\"; done\nprintf '\\n' >> \"$AH_FAKE_ZFS_ARGV_LOG\"\nexit 1\n",
+        )
+        .expect("write fake sudo");
+        for executable in [&fake_zfs, &fake_sudo] {
+            let mut permissions =
+                std::fs::metadata(executable).expect("fake executable metadata").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(executable, permissions).expect("chmod fake executable");
+        }
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &argv_log);
+
+        let response = tokio_test::block_on(handle_zfs_unmount_owned(
+            "pool/work-ah_clone_42".to_string(),
+            ZfsResourcePolicy {
+                owner: b"ah-local".to_vec(),
+                lifecycle: crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+        ));
+
+        let Response::Error(message) = response else {
+            panic!(
+                "mounted-state probe failure must fail closed; log={}",
+                argv_log.display()
+            );
+        };
+        assert!(
+            String::from_utf8_lossy(&message).contains("Failed to determine whether ZFS dataset"),
+            "unexpected error: {}; log={}",
+            String::from_utf8_lossy(&message),
+            argv_log.display()
+        );
+        let argv = std::fs::read_to_string(&argv_log).expect("read fake ZFS argv");
+        assert!(
+            argv.lines().all(|line| !line.contains("\tunmount\t")),
+            "probe failure must not attempt unmount: {argv}; log={}",
+            argv_log.display()
         );
     }
 

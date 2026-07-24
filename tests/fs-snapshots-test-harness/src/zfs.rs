@@ -8,6 +8,7 @@
 //! snapshot provider end-to-end in the same way the original Rust tests did.
 
 use anyhow::{Context, Result};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,6 +28,309 @@ pub struct ZfsHarnessEnvironment {
 struct ZfsPoolInfo {
     pool_name: String,
     device_file: PathBuf,
+}
+
+#[derive(Debug)]
+struct ZfsCommandOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+trait ZfsCommandRunner {
+    fn run(&self, args: &[&str]) -> Result<ZfsCommandOutput>;
+}
+
+struct SystemZfsCommandRunner;
+
+impl ZfsCommandRunner for SystemZfsCommandRunner {
+    fn run(&self, args: &[&str]) -> Result<ZfsCommandOutput> {
+        let output = Command::new("zfs")
+            .args(args)
+            .output()
+            .with_context(|| format!("failed to invoke zfs {}", args.join(" ")))?;
+        Ok(ZfsCommandOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopedZfsResourceKind {
+    Dataset,
+    Snapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScopedZfsResource {
+    name: String,
+    kind: ScopedZfsResourceKind,
+}
+
+fn resource_dataset(name: &str) -> &str {
+    name.split_once('@').map_or(name, |(dataset, _)| dataset)
+}
+
+fn dataset_is_within(dataset: &str, root: &str) -> bool {
+    dataset == root || dataset.strip_prefix(root).is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+fn dataset_is_strict_child(dataset: &str, parent: &str) -> bool {
+    dataset != parent && dataset_is_within(dataset, parent)
+}
+
+fn parse_scoped_zfs_inventory(output: &str) -> Result<Vec<ScopedZfsResource>> {
+    let mut seen = HashSet::new();
+    let mut resources = Vec::new();
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let name = line.trim();
+        if name.split_whitespace().count() != 1 || !seen.insert(name.to_string()) {
+            anyhow::bail!("malformed or duplicate ZFS test inventory row {name:?}");
+        }
+        resources.push(ScopedZfsResource {
+            name: name.to_string(),
+            kind: if name.contains('@') {
+                ScopedZfsResourceKind::Snapshot
+            } else {
+                ScopedZfsResourceKind::Dataset
+            },
+        });
+    }
+    Ok(resources)
+}
+
+fn parse_zfs_origins(output: &str) -> Result<HashMap<String, String>> {
+    let mut origins = HashMap::new();
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 2 || fields[0].is_empty() || origins.contains_key(fields[0]) {
+            anyhow::bail!("malformed or duplicate ZFS clone-origin row {line:?}");
+        }
+        if !fields[1].is_empty() && fields[1] != "-" {
+            origins.insert(fields[0].to_string(), fields[1].to_string());
+        }
+    }
+    Ok(origins)
+}
+
+fn scoped_zfs_cleanup_order(
+    parent: &str,
+    root: &str,
+    inventory: &[ScopedZfsResource],
+    origins: &HashMap<String, String>,
+) -> Result<Vec<ScopedZfsResource>> {
+    if parent.is_empty()
+        || root.is_empty()
+        || parent.contains('@')
+        || root.contains('@')
+        || !dataset_is_strict_child(root, parent)
+    {
+        anyhow::bail!(
+            "refusing ZFS test cleanup outside a strict child of configured parent {parent:?}: {root:?}"
+        );
+    }
+
+    let inventory_names: HashSet<&str> = inventory.iter().map(|item| item.name.as_str()).collect();
+    let mut closure_roots = BTreeSet::from([root.to_string()]);
+    let mut target_names = HashSet::new();
+
+    loop {
+        let mut changed = false;
+        for resource in inventory {
+            let dataset = resource_dataset(&resource.name);
+            if closure_roots.iter().any(|closure| dataset_is_within(dataset, closure))
+                && target_names.insert(resource.name.clone())
+            {
+                changed = true;
+            }
+        }
+        for (clone, origin) in origins {
+            if target_names.contains(origin)
+                && dataset_is_strict_child(clone, parent)
+                && inventory_names.contains(clone.as_str())
+                && closure_roots.insert(clone.clone())
+            {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let targets: Vec<ScopedZfsResource> = inventory
+        .iter()
+        .filter(|resource| target_names.contains(&resource.name))
+        .cloned()
+        .collect();
+    if targets
+        .iter()
+        .any(|resource| !dataset_is_strict_child(resource_dataset(&resource.name), parent))
+    {
+        anyhow::bail!("computed ZFS test cleanup closure escaped configured parent {parent:?}");
+    }
+
+    // Build a dependency DAG where every edge points from the resource that
+    // must be deleted first to the resource that depends on its absence.
+    let mut edges: Vec<HashSet<usize>> = vec![HashSet::new(); targets.len()];
+    let mut indegree = vec![0usize; targets.len()];
+    let by_name: HashMap<&str, usize> = targets
+        .iter()
+        .enumerate()
+        .map(|(index, resource)| (resource.name.as_str(), index))
+        .collect();
+    for (left_index, left) in targets.iter().enumerate() {
+        if left.kind == ScopedZfsResourceKind::Snapshot {
+            if let Some(&dataset_index) = by_name.get(resource_dataset(&left.name)) {
+                if edges[left_index].insert(dataset_index) {
+                    indegree[dataset_index] += 1;
+                }
+            }
+        }
+        if left.kind == ScopedZfsResourceKind::Dataset {
+            for (right_index, right) in targets.iter().enumerate() {
+                if right.kind == ScopedZfsResourceKind::Dataset
+                    && dataset_is_strict_child(&left.name, &right.name)
+                    && edges[left_index].insert(right_index)
+                {
+                    indegree[right_index] += 1;
+                }
+            }
+            if let Some(origin) = origins.get(&left.name) {
+                if let Some(&origin_index) = by_name.get(origin.as_str()) {
+                    if edges[left_index].insert(origin_index) {
+                        indegree[origin_index] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<(std::cmp::Reverse<usize>, String, usize)> = targets
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| indegree[*index] == 0)
+        .map(|(index, resource)| {
+            (
+                std::cmp::Reverse(resource_dataset(&resource.name).matches('/').count()),
+                resource.name.clone(),
+                index,
+            )
+        })
+        .collect();
+    let mut order = Vec::with_capacity(targets.len());
+    while let Some(item) = ready.pop_first() {
+        let index = item.2;
+        order.push(targets[index].clone());
+        let mut dependants: Vec<usize> = edges[index].iter().copied().collect();
+        dependants.sort_unstable();
+        for dependant in dependants {
+            indegree[dependant] -= 1;
+            if indegree[dependant] == 0 {
+                let resource = &targets[dependant];
+                ready.insert((
+                    std::cmp::Reverse(resource_dataset(&resource.name).matches('/').count()),
+                    resource.name.clone(),
+                    dependant,
+                ));
+            }
+        }
+    }
+    if order.len() != targets.len() {
+        anyhow::bail!("cyclic ZFS test cleanup dependency graph; refusing mutation");
+    }
+    Ok(order)
+}
+
+fn cleanup_scoped_zfs_test_dataset_with_runner(
+    parent: &str,
+    root: &str,
+    runner: &dyn ZfsCommandRunner,
+) -> Result<()> {
+    // Validate the caller-supplied scope before invoking even a read command.
+    if !dataset_is_strict_child(root, parent) || parent.contains('@') || root.contains('@') {
+        anyhow::bail!("refusing unscoped ZFS test cleanup for {root:?} under {parent:?}");
+    }
+    let list_args = [
+        "list",
+        "-H",
+        "-p",
+        "-r",
+        "-t",
+        "filesystem,snapshot",
+        "-o",
+        "name",
+        parent,
+    ];
+    let inventory_output = runner.run(&list_args)?;
+    if !inventory_output.success {
+        anyhow::bail!(
+            "failed to inventory configured ZFS test parent {parent}: {}",
+            inventory_output.stderr.trim()
+        );
+    }
+    let origin_args = [
+        "get",
+        "-H",
+        "-p",
+        "-o",
+        "name,value",
+        "-t",
+        "filesystem",
+        "-r",
+        "origin",
+        parent,
+    ];
+    let origin_output = runner.run(&origin_args)?;
+    if !origin_output.success {
+        anyhow::bail!(
+            "failed to inventory ZFS clone origins: {}",
+            origin_output.stderr.trim()
+        );
+    }
+    let inventory = parse_scoped_zfs_inventory(&inventory_output.stdout)?;
+    let origins = parse_zfs_origins(&origin_output.stdout)?;
+    let order = scoped_zfs_cleanup_order(parent, root, &inventory, &origins)?;
+
+    let target_names: HashSet<String> =
+        order.iter().map(|resource| resource.name.clone()).collect();
+    for resource in order {
+        if resource.kind == ScopedZfsResourceKind::Dataset {
+            // Best-effort exact unmount; `zfs destroy` is the authoritative
+            // operation and reports a busy target without widening scope.
+            let _ = runner.run(&["unmount", &resource.name]);
+        }
+        let output = runner.run(&["destroy", &resource.name])?;
+        if !output.success {
+            anyhow::bail!(
+                "exact ZFS test cleanup failed for {}: {}",
+                resource.name,
+                output.stderr.trim()
+            );
+        }
+    }
+    let confirmation = runner.run(&list_args)?;
+    if !confirmation.success {
+        anyhow::bail!(
+            "failed to confirm ZFS test cleanup under configured parent {parent}: {}",
+            confirmation.stderr.trim()
+        );
+    }
+    let remaining = parse_scoped_zfs_inventory(&confirmation.stdout)?;
+    if let Some(resource) = remaining.iter().find(|resource| target_names.contains(&resource.name))
+    {
+        anyhow::bail!(
+            "exact ZFS test cleanup left target {} under configured parent {parent}",
+            resource.name
+        );
+    }
+    Ok(())
+}
+
+fn cleanup_scoped_zfs_test_dataset(parent: &str, root: &str) -> Result<()> {
+    cleanup_scoped_zfs_test_dataset_with_runner(parent, root, &SystemZfsCommandRunner)
 }
 
 impl ZfsHarnessEnvironment {
@@ -91,7 +395,7 @@ impl ZfsHarnessEnvironment {
             .status()
             .context("failed to invoke zfs set mountpoint")?;
         if !mount_status.success() {
-            let _ = Command::new("zfs").arg("destroy").arg("-r").arg(&dataset_name).status();
+            let _ = Command::new("zfs").args(["destroy", &dataset_name]).status();
             let _ = Command::new("zpool").arg("destroy").arg(pool_name).status();
             anyhow::bail!("zfs set mountpoint failed");
         }
@@ -131,7 +435,7 @@ impl ZfsHarnessEnvironment {
 
     fn cleanup_pool(&self, pool: &ZfsPoolInfo) -> Result<()> {
         let dataset = format!("{}/test_dataset", pool.pool_name);
-        let _ = Command::new("zfs").arg("destroy").arg("-r").arg(&dataset).status();
+        cleanup_scoped_zfs_test_dataset(&pool.pool_name, &dataset)?;
 
         Command::new("zpool")
             .arg("destroy")
@@ -261,28 +565,10 @@ pub fn get_zfs_test_mount_point() -> Result<PathBuf> {
     Ok(PathBuf::from(mountpoint))
 }
 
-/// An isolated child dataset within the shared `AH_test_zfs/test_dataset`.
-///
-/// This replaces `ZfsHarnessEnvironment` for tests that use the shared dev daemon.
-/// Instead of creating a separate ZFS pool, this creates a child dataset within
-/// the test dataset, ensuring all operations stay within the daemon's allowed
-/// dataset prefix.
-///
-/// The child dataset is recursively destroyed on drop.
-#[derive(Debug)]
-pub struct TestZfsChildDataset {
-    /// Full ZFS dataset name (e.g., `AH_test_zfs/test_dataset/sp_zfs_list_12345`).
-    pub dataset: String,
-    /// Filesystem mount point of the child dataset.
-    pub mount_point: PathBuf,
-    armed: bool,
-}
-
 /// A host capability needed by a ZFS integration test is unavailable.
 ///
 /// Callers may convert only this typed error into a tracked test skip. Other
-/// errors (malformed command output, invariant failures, or failed cleanup)
-/// remain hard failures so product defects are not hidden as environment gaps.
+/// errors, including failed cleanup, remain hard failures.
 #[derive(Debug, Error)]
 #[error("ZFS test capability unavailable: {reason}")]
 pub struct ZfsCapabilityUnavailable {
@@ -292,48 +578,6 @@ pub struct ZfsCapabilityUnavailable {
 /// Return whether a ZFS harness error represents a genuine host capability gap.
 pub fn is_zfs_capability_unavailable(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ZfsCapabilityUnavailable>().is_some()
-}
-
-#[derive(Debug)]
-struct ZfsCommandResult {
-    success: bool,
-    stdout: String,
-    stderr: String,
-}
-
-trait ZfsCommandRunner {
-    fn run(&mut self, args: &[&str]) -> Result<ZfsCommandResult>;
-}
-
-struct SystemZfsCommandRunner;
-
-impl ZfsCommandRunner for SystemZfsCommandRunner {
-    fn run(&mut self, args: &[&str]) -> Result<ZfsCommandResult> {
-        let output = Command::new("zfs")
-            .args(args)
-            .output()
-            .with_context(|| format!("failed to run `zfs {}`", args.join(" ")))?;
-        Ok(ZfsCommandResult {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
-    }
-}
-
-fn query_zfs_property(
-    runner: &mut impl ZfsCommandRunner,
-    dataset: &str,
-    property: &str,
-) -> Result<String> {
-    let output = runner.run(&["get", "-H", "-o", "value", property, dataset])?;
-    if !output.success {
-        anyhow::bail!(
-            "failed to query ZFS {property} for '{dataset}': {}",
-            output.stderr.trim()
-        );
-    }
-    Ok(output.stdout.trim().to_string())
 }
 
 /// Return whether a ZFS diagnostic describes a genuine host capability gap.
@@ -356,8 +600,23 @@ pub fn is_zfs_capability_diagnostic(stderr: &str) -> bool {
     .any(|needle| diagnostic.contains(needle))
 }
 
+fn query_zfs_property(
+    runner: &dyn ZfsCommandRunner,
+    dataset: &str,
+    property: &str,
+) -> Result<String> {
+    let output = runner.run(&["get", "-H", "-o", "value", property, dataset])?;
+    if !output.success {
+        anyhow::bail!(
+            "failed to query ZFS {property} for '{dataset}': {}",
+            output.stderr.trim()
+        );
+    }
+    Ok(output.stdout.trim().to_string())
+}
+
 fn ensure_dataset_mounted_with_runner(
-    runner: &mut impl ZfsCommandRunner,
+    runner: &dyn ZfsCommandRunner,
     dataset: &str,
 ) -> Result<PathBuf> {
     let mountpoint = query_zfs_property(runner, dataset, "mountpoint")?;
@@ -368,8 +627,7 @@ fn ensure_dataset_mounted_with_runner(
     let mut mounted = query_zfs_property(runner, dataset, "mounted")?;
     let mut mount_result = None;
     if mounted != "yes" {
-        let mount = runner.run(&["mount", dataset])?;
-        mount_result = Some(mount);
+        mount_result = Some(runner.run(&["mount", dataset])?);
         mounted = query_zfs_property(runner, dataset, "mounted")?;
     }
 
@@ -403,23 +661,22 @@ fn ensure_dataset_mounted_with_runner(
     Ok(mount_point)
 }
 
-fn destroy_dataset_with_runner(runner: &mut impl ZfsCommandRunner, dataset: &str) -> Result<()> {
-    let output = runner.run(&["destroy", "-r", dataset])?;
-    if !output.success {
-        anyhow::bail!(
-            "failed to destroy ZFS test dataset '{dataset}': {}",
-            output.stderr.trim()
-        );
-    }
-    Ok(())
-}
-
-fn cleanup_created_dataset_after_error(
-    runner: &mut impl ZfsCommandRunner,
+fn cleanup_new_dataset_after_error(
+    runner: &dyn ZfsCommandRunner,
     dataset: &str,
     error: anyhow::Error,
 ) -> anyhow::Error {
-    match destroy_dataset_with_runner(runner, dataset) {
+    let cleanup = runner.run(&["destroy", dataset]).and_then(|output| {
+        if output.success {
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "exact destroy of newly-created ZFS dataset '{dataset}' failed: {}",
+                output.stderr.trim()
+            )
+        }
+    });
+    match cleanup {
         Ok(()) => error,
         Err(cleanup_error) => anyhow::anyhow!(
             "{error:#}; additionally failed to clean ZFS dataset '{dataset}': {cleanup_error:#}"
@@ -428,7 +685,7 @@ fn cleanup_created_dataset_after_error(
 }
 
 fn create_child_dataset_with_runner(
-    runner: &mut impl ZfsCommandRunner,
+    runner: &dyn ZfsCommandRunner,
     parent_dataset: &str,
     unique_name: &str,
 ) -> Result<TestZfsChildDataset> {
@@ -452,16 +709,35 @@ fn create_child_dataset_with_runner(
 
     let mount_point = match ensure_dataset_mounted_with_runner(runner, &dataset) {
         Ok(path) => path,
-        Err(error) => {
-            return Err(cleanup_created_dataset_after_error(runner, &dataset, error));
-        }
+        Err(error) => return Err(cleanup_new_dataset_after_error(runner, &dataset, error)),
     };
 
     Ok(TestZfsChildDataset {
         dataset,
         mount_point,
-        armed: true,
+        parent_dataset: parent_dataset.to_string(),
+        cleaned: false,
     })
+}
+
+/// An isolated child dataset within the shared `AH_test_zfs/test_dataset`.
+///
+/// This replaces `ZfsHarnessEnvironment` for tests that use the shared dev daemon.
+/// Instead of creating a separate ZFS pool, this creates a child dataset within
+/// the test dataset, ensuring all operations stay within the daemon's allowed
+/// dataset prefix.
+///
+/// The complete test-owned closure is discovered and destroyed one exact
+/// resource at a time on drop. External clones are deleted before their origin
+/// snapshots, descendants before parents, and no recursive destroy is used.
+#[derive(Debug)]
+pub struct TestZfsChildDataset {
+    /// Full ZFS dataset name (e.g., `AH_test_zfs/test_dataset/sp_zfs_list_12345`).
+    pub dataset: String,
+    /// Filesystem mount point of the child dataset.
+    pub mount_point: PathBuf,
+    parent_dataset: String,
+    cleaned: bool,
 }
 
 impl TestZfsChildDataset {
@@ -470,13 +746,12 @@ impl TestZfsChildDataset {
     /// Requires the shared test filesystem to be available (via `just create-test-filesystems`)
     /// and the current user to have delegated ZFS permissions on the test dataset.
     pub fn new(name: &str) -> Result<Self> {
-        // This validates that the shared parent itself is mounted before trying
-        // to create a child. Child mountability is checked independently below:
-        // delegated `zfs create` can succeed while the kernel denies mounting.
+        // Validate the shared parent independently. A successful child create
+        // does not prove the child itself can be mounted by this user.
         let _parent_mount = get_zfs_test_mount_point()?;
         let parent_dataset = test_zfs_dataset_path();
         let unique_name = format!("{name}_{}", Uuid::new_v4().simple());
-        create_child_dataset_with_runner(&mut SystemZfsCommandRunner, &parent_dataset, &unique_name)
+        create_child_dataset_with_runner(&SystemZfsCommandRunner, &parent_dataset, &unique_name)
     }
 
     /// Helper to compute the used space for the child dataset mount point (best effort).
@@ -504,13 +779,13 @@ impl TestZfsChildDataset {
         Ok(0)
     }
 
-    /// Destroy the child dataset now and report cleanup failures.
-    ///
-    /// Drop remains an unwind/early-return fallback, but successful tests use
-    /// this method so cleanup is part of the asserted result.
-    pub fn destroy(mut self) -> Result<()> {
-        destroy_dataset_with_runner(&mut SystemZfsCommandRunner, &self.dataset)?;
-        self.armed = false;
+    /// Reclaim the complete test-owned ZFS closure and report failures to the
+    /// test. Dropping the guard remains a best-effort fallback for panic/error
+    /// exits, but successful tests should call this method so leaked residue is
+    /// a hard failure rather than a warning.
+    pub fn cleanup(mut self) -> Result<()> {
+        cleanup_scoped_zfs_test_dataset(&self.parent_dataset, &self.dataset)?;
+        self.cleaned = true;
         Ok(())
     }
 }
@@ -520,13 +795,21 @@ impl TestZfsChildDataset {
 /// This is used for clones, which are created separately from the source child
 /// dataset and therefore need their own mount-capability check.
 pub fn ensure_zfs_dataset_mounted(dataset: &str) -> Result<PathBuf> {
-    ensure_dataset_mounted_with_runner(&mut SystemZfsCommandRunner, dataset)
+    ensure_dataset_mounted_with_runner(&SystemZfsCommandRunner, dataset)
 }
 
 impl Drop for TestZfsChildDataset {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = Command::new("zfs").args(["destroy", "-r", &self.dataset]).status();
+        if self.cleaned {
+            return;
+        }
+        if let Err(error) = cleanup_scoped_zfs_test_dataset(&self.parent_dataset, &self.dataset) {
+            tracing::warn!(
+                dataset = %self.dataset,
+                parent = %self.parent_dataset,
+                error = %error,
+                "exact ZFS test-scope cleanup left discoverable residue"
+            );
         }
     }
 }
@@ -557,16 +840,40 @@ pub fn zfs_available() -> bool {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    struct FakeZfsRunner {
-        responses: VecDeque<ZfsCommandResult>,
-        commands: Vec<String>,
+    struct ScriptedZfsRunner {
+        responses: Mutex<VecDeque<ZfsCommandOutput>>,
+        calls: Mutex<Vec<Vec<String>>>,
     }
 
-    impl ZfsCommandRunner for FakeZfsRunner {
-        fn run(&mut self, args: &[&str]) -> Result<ZfsCommandResult> {
-            self.commands.push(format!("zfs {}", args.join(" ")));
+    impl ScriptedZfsRunner {
+        fn new(responses: impl IntoIterator<Item = ZfsCommandOutput>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into_iter().collect()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.calls.lock().expect("scripted ZFS calls mutex").clone()
+        }
+
+        fn exhausted(&self) -> bool {
+            self.responses.lock().expect("scripted ZFS responses mutex").is_empty()
+        }
+    }
+
+    impl ZfsCommandRunner for ScriptedZfsRunner {
+        fn run(&self, args: &[&str]) -> Result<ZfsCommandOutput> {
+            self.calls
+                .lock()
+                .expect("scripted ZFS calls mutex")
+                .push(args.iter().map(|arg| (*arg).to_string()).collect());
             self.responses
+                .lock()
+                .expect("scripted ZFS responses mutex")
                 .pop_front()
                 .ok_or_else(|| anyhow::anyhow!("unexpected command: zfs {}", args.join(" ")))
         }
@@ -576,115 +883,402 @@ mod tests {
         success: bool,
         stdout: impl Into<String>,
         stderr: impl Into<String>,
-    ) -> ZfsCommandResult {
-        ZfsCommandResult {
+    ) -> ZfsCommandOutput {
+        ZfsCommandOutput {
             success,
             stdout: stdout.into(),
             stderr: stderr.into(),
         }
     }
 
-    fn write_zfs_test_log(test_name: &str, contents: &str) -> PathBuf {
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("test harness must be nested below the workspace root");
-        let log_dir = workspace.join("target/test-logs/fs-snapshots-test-harness");
-        std::fs::create_dir_all(&log_dir).expect("create ZFS test log directory");
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX_EPOCH")
-            .as_nanos();
-        let path = log_dir.join(format!("{test_name}-{}-{unique}.log", std::process::id()));
-        std::fs::write(&path, contents).expect("write ZFS test log");
+    struct FakeZfsRunner {
+        inventory: String,
+        origins: String,
+        fail_destroy: Option<String>,
+        fail_inventory_call: Option<u64>,
+        fail_origin: bool,
+        inventory_calls: AtomicU64,
+        calls: Mutex<Vec<Vec<String>>>,
+        destroyed: Mutex<HashSet<String>>,
+    }
+
+    impl FakeZfsRunner {
+        fn new(inventory: &str, origins: &str) -> Self {
+            Self {
+                inventory: inventory.to_string(),
+                origins: origins.to_string(),
+                fail_destroy: None,
+                fail_inventory_call: None,
+                fail_origin: false,
+                inventory_calls: AtomicU64::new(0),
+                calls: Mutex::new(Vec::new()),
+                destroyed: Mutex::new(HashSet::new()),
+            }
+        }
+
+        fn failing_destroy(mut self, target: &str) -> Self {
+            self.fail_destroy = Some(target.to_string());
+            self
+        }
+
+        fn failing_inventory_call(mut self, call: u64) -> Self {
+            self.fail_inventory_call = Some(call);
+            self
+        }
+
+        fn failing_origin(mut self) -> Self {
+            self.fail_origin = true;
+            self
+        }
+
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.calls.lock().expect("fake ZFS calls mutex").clone()
+        }
+    }
+
+    impl ZfsCommandRunner for FakeZfsRunner {
+        fn run(&self, args: &[&str]) -> Result<ZfsCommandOutput> {
+            self.calls
+                .lock()
+                .expect("fake ZFS calls mutex")
+                .push(args.iter().map(|arg| (*arg).to_string()).collect());
+            let (success, stdout, stderr) =
+                if args.first() == Some(&"list") && args.contains(&"filesystem,snapshot") {
+                    let call = self.inventory_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                    if self.fail_inventory_call == Some(call) {
+                        (
+                            false,
+                            String::new(),
+                            "simulated scoped inventory failure".to_string(),
+                        )
+                    } else {
+                        let destroyed = self.destroyed.lock().expect("fake ZFS destroyed mutex");
+                        let inventory = self
+                            .inventory
+                            .lines()
+                            .filter(|line| !destroyed.contains(line.trim()))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        (true, format!("{inventory}\n"), String::new())
+                    }
+                } else if args.first() == Some(&"get") {
+                    if self.fail_origin {
+                        (
+                            false,
+                            String::new(),
+                            "simulated scoped origin inventory failure".to_string(),
+                        )
+                    } else {
+                        (true, self.origins.clone(), String::new())
+                    }
+                } else if args.first() == Some(&"destroy")
+                    && self.fail_destroy.as_deref() == args.get(1).copied()
+                {
+                    (
+                        false,
+                        String::new(),
+                        "simulated exact destroy failure".to_string(),
+                    )
+                } else {
+                    if args.first() == Some(&"destroy") {
+                        self.destroyed
+                            .lock()
+                            .expect("fake ZFS destroyed mutex")
+                            .insert(args[1].to_string());
+                    }
+                    (true, String::new(), String::new())
+                };
+            Ok(ZfsCommandOutput {
+                success,
+                stdout,
+                stderr,
+            })
+        }
+    }
+
+    fn write_test_log(name: &str, calls: &[Vec<String>]) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/fs-snapshots-test-harness-zfs");
+        std::fs::create_dir_all(&dir).expect("create ZFS harness test log directory");
+        let path = dir.join(format!(
+            "{name}-{}-{}.log",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let body = calls
+            .iter()
+            .map(|call| format!("zfs\t{}", call.join("\t")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, format!("{body}\n")).expect("write ZFS harness test log");
         path
     }
 
     #[test]
-    fn child_create_success_but_mounted_no_is_unavailable_and_destroyed() {
+    fn child_mount_capability_errors_cleanup_exactly_without_hiding_other_failures() {
         let mount = tempfile::tempdir().expect("create fake ZFS mountpoint");
-        let dataset = "pool/tests/child";
-        let mut runner = FakeZfsRunner {
-            responses: VecDeque::from([
-                output(true, "", ""),
-                output(true, format!("{}\n", mount.path().display()), ""),
-                output(true, "no\n", ""),
-                output(false, "", "Insufficient privileges"),
-                output(true, "no\n", ""),
-                output(true, "", ""),
-            ]),
-            commands: Vec::new(),
-        };
+        let capability_runner = ScriptedZfsRunner::new([
+            output(true, "", ""),
+            output(true, format!("{}\n", mount.path().display()), ""),
+            output(true, "no\n", ""),
+            output(false, "", "Insufficient privileges"),
+            output(true, "no\n", ""),
+            output(true, "", ""),
+        ]);
+        let capability_error =
+            create_child_dataset_with_runner(&capability_runner, "pool/tests", "child")
+                .expect_err("unmounted child must not be returned as usable");
 
-        let result = create_child_dataset_with_runner(&mut runner, "pool/tests", "child");
-        let error = result.expect_err("unmounted child must not be returned as usable");
-        let mut unknown_mount_runner = FakeZfsRunner {
-            responses: VecDeque::from([
-                output(true, "", ""),
-                output(true, format!("{}\n", mount.path().display()), ""),
-                output(true, "no\n", ""),
-                output(false, "", "I/O error while mounting dataset"),
-                output(true, "no\n", ""),
-                output(true, "", ""),
-            ]),
-            commands: Vec::new(),
-        };
+        let unknown_mount_runner = ScriptedZfsRunner::new([
+            output(true, "", ""),
+            output(true, format!("{}\n", mount.path().display()), ""),
+            output(true, "no\n", ""),
+            output(false, "", "I/O error while mounting dataset"),
+            output(true, "no\n", ""),
+            output(true, "", ""),
+        ]);
         let unknown_mount_error =
-            create_child_dataset_with_runner(&mut unknown_mount_runner, "pool/tests", "io-child")
+            create_child_dataset_with_runner(&unknown_mount_runner, "pool/tests", "io-child")
                 .expect_err("unknown mount failures must remain hard errors");
-        let mut unknown_create_runner = FakeZfsRunner {
-            responses: VecDeque::from([output(false, "", "dataset quota exceeded")]),
-            commands: Vec::new(),
-        };
-        let unknown_create_error = create_child_dataset_with_runner(
-            &mut unknown_create_runner,
-            "pool/tests",
-            "quota-child",
-        )
-        .expect_err("unknown create failures must remain hard errors");
-        let transcript = format!(
-            "capability_case_commands:\n{}\ncapability_error:\n{error:#}\n\n\
-             unknown_mount_commands:\n{}\nunknown_mount_error:\n{unknown_mount_error:#}\n\n\
-             unknown_create_commands:\n{}\nunknown_create_error:\n{unknown_create_error:#}\n",
-            runner.commands.join("\n"),
-            unknown_mount_runner.commands.join("\n"),
-            unknown_create_runner.commands.join("\n"),
-        );
-        let log = write_zfs_test_log("zfs-child-mount-state", &transcript);
-        let size = std::fs::metadata(&log).map(|meta| meta.len()).unwrap_or(0);
-        let hint = format!("test log available at {} ({size} bytes)", log.display());
-        let expected_cleanup = format!("zfs destroy -r {dataset}");
 
+        let unknown_create_runner =
+            ScriptedZfsRunner::new([output(false, "", "dataset quota exceeded")]);
+        let unknown_create_error =
+            create_child_dataset_with_runner(&unknown_create_runner, "pool/tests", "quota-child")
+                .expect_err("unknown create failures must remain hard errors");
+
+        let mut calls = capability_runner.calls();
+        calls.extend(unknown_mount_runner.calls());
+        calls.extend(unknown_create_runner.calls());
+        let log = write_test_log("child-mount-capability", &calls);
         assert!(
-            is_zfs_capability_unavailable(&error),
-            "unmounted delegated child must be classified as a capability gap; {hint}"
+            is_zfs_capability_unavailable(&capability_error),
+            "delegated mount denial must remain a typed capability error; log={}",
+            log.display()
         );
         assert_eq!(
-            runner.commands.last().map(String::as_str),
-            Some(expected_cleanup.as_str()),
-            "failed mount validation must destroy the created dataset; {hint}"
+            capability_runner.calls().last(),
+            Some(&vec!["destroy".to_string(), "pool/tests/child".to_string()]),
+            "failed validation must use an exact, nonrecursive destroy; log={}",
+            log.display()
         );
         assert!(
-            runner.responses.is_empty(),
-            "the regression must exercise every simulated command; {hint}"
+            capability_runner.exhausted(),
+            "the capability regression did not exercise every command; log={}",
+            log.display()
         );
         assert!(
             !is_zfs_capability_unavailable(&unknown_mount_error),
-            "I/O mount failures must not become capability skips; {hint}"
+            "I/O mount failures must not become capability skips; log={}",
+            log.display()
         );
         assert_eq!(
-            unknown_mount_runner.commands.last().map(String::as_str),
-            Some("zfs destroy -r pool/tests/io-child"),
-            "unknown mount failures must still clean their dataset; {hint}"
+            unknown_mount_runner.calls().last(),
+            Some(&vec![
+                "destroy".to_string(),
+                "pool/tests/io-child".to_string()
+            ]),
+            "unknown mount failures still require exact cleanup; log={}",
+            log.display()
         );
         assert!(
             !is_zfs_capability_unavailable(&unknown_create_error),
-            "quota/create failures must not become capability skips; {hint}"
+            "quota failures must not become capability skips; log={}",
+            log.display()
         );
         assert_eq!(
-            unknown_create_runner.commands,
-            vec!["zfs create pool/tests/quota-child".to_string()],
-            "failed create must not claim or destroy a dataset it never created; {hint}"
+            unknown_create_runner.calls(),
+            vec![vec![
+                "create".to_string(),
+                "pool/tests/quota-child".to_string()
+            ]],
+            "a failed create must not destroy a dataset it never created; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn exact_test_scope_cleanup_orders_clone_before_origin_without_recursive_destroy() {
+        let parent = "rpool/AH_test_zfs/test_dataset";
+        let root = "rpool/AH_test_zfs/test_dataset/sp_zfs_build_42_100_0";
+        let snapshot = format!("{root}@clean-build");
+        let clone = format!("{root}-ah_clone_workspace");
+        let coincidental_clone = format!("{root}-ah_clone_wrong-origin");
+        let unrelated = format!("{parent}/unrelated");
+        let runner = FakeZfsRunner::new(
+            &format!("{parent}\n{root}\n{snapshot}\n{clone}\n{coincidental_clone}\n{unrelated}\n"),
+            &format!(
+                "{root}\t-\n{clone}\t{snapshot}\n{coincidental_clone}\t{unrelated}@manual\n{unrelated}\t-\n"
+            ),
+        );
+
+        cleanup_scoped_zfs_test_dataset_with_runner(parent, root, &runner)
+            .expect("exact scoped cleanup");
+
+        let calls = runner.calls();
+        let log = write_test_log("exact-order", &calls);
+        assert_eq!(
+            calls,
+            vec![
+                vec![
+                    "list",
+                    "-H",
+                    "-p",
+                    "-r",
+                    "-t",
+                    "filesystem,snapshot",
+                    "-o",
+                    "name",
+                    parent,
+                ],
+                vec![
+                    "get",
+                    "-H",
+                    "-p",
+                    "-o",
+                    "name,value",
+                    "-t",
+                    "filesystem",
+                    "-r",
+                    "origin",
+                    parent,
+                ],
+                vec!["unmount", clone.as_str()],
+                vec!["destroy", clone.as_str()],
+                vec!["destroy", snapshot.as_str()],
+                vec!["unmount", root],
+                vec!["destroy", root],
+                vec![
+                    "list",
+                    "-H",
+                    "-p",
+                    "-r",
+                    "-t",
+                    "filesystem,snapshot",
+                    "-o",
+                    "name",
+                    parent,
+                ],
+            ],
+            "cleanup argv/order changed; log={}",
+            log.display()
+        );
+        assert!(
+            calls.iter().all(|call| !(call.first() == Some(&"destroy".to_string())
+                && call.iter().any(|arg| arg == "-r" || arg == "-R"))),
+            "destructive recursion is forbidden; log={}",
+            log.display()
+        );
+        assert!(
+            calls.iter().all(|call| {
+                call.first().is_none_or(|command| command != "destroy")
+                    || (!call.iter().any(|arg| arg == &unrelated)
+                        && !call.iter().any(|arg| arg == &coincidental_clone))
+            }),
+            "unrelated or wrong-origin sibling entered cleanup closure; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn exact_test_scope_cleanup_stops_before_origin_when_clone_destroy_fails() {
+        let parent = "rpool/AH_test_zfs/test_dataset";
+        let root = "rpool/AH_test_zfs/test_dataset/ah_sandbox_test_42_100_0";
+        let snapshot = format!("{root}@workspace_test");
+        let clone = format!("{root}_clone");
+        let runner = FakeZfsRunner::new(
+            &format!("{parent}\n{root}\n{snapshot}\n{clone}\n"),
+            &format!("{root}\t-\n{clone}\t{snapshot}\n"),
+        )
+        .failing_destroy(&clone);
+
+        let error = cleanup_scoped_zfs_test_dataset_with_runner(parent, root, &runner)
+            .expect_err("clone deletion failure must abort exact closure cleanup");
+
+        let calls = runner.calls();
+        let log = write_test_log("clone-failure", &calls);
+        assert!(
+            error.to_string().contains("simulated exact destroy failure"),
+            "unexpected error {error}; log={}",
+            log.display()
+        );
+        assert!(
+            calls.iter().any(|call| call == &["destroy", clone.as_str()]),
+            "clone destroy was not attempted; log={}",
+            log.display()
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|call| call != &["destroy", snapshot.as_str()] && call != &["destroy", root]),
+            "origin or source was attempted after clone failure; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn exact_test_scope_cleanup_rejects_parent_or_sibling_before_any_zfs_command() {
+        let parent = "rpool/AH_test_zfs/test_dataset";
+        for root in [parent, "rpool/AH_test_zfs/unrelated"] {
+            let runner = FakeZfsRunner::new("", "");
+            cleanup_scoped_zfs_test_dataset_with_runner(parent, root, &runner)
+                .expect_err("unscoped cleanup must fail closed");
+            let calls = runner.calls();
+            let log = write_test_log("scope-rejection", &calls);
+            assert!(
+                calls.is_empty(),
+                "scope rejection invoked zfs for {root}; log={}",
+                log.display()
+            );
+        }
+    }
+
+    #[test]
+    fn exact_test_scope_cleanup_propagates_inventory_and_origin_failures() {
+        let parent = "rpool/AH_test_zfs/test_dataset";
+        let root = "rpool/AH_test_zfs/test_dataset/sp_zfs_list_42_100_0";
+        let inventory = format!("{parent}\n{root}\n");
+
+        for (name, runner) in [
+            (
+                "initial-inventory-failure",
+                FakeZfsRunner::new(&inventory, "").failing_inventory_call(1),
+            ),
+            (
+                "origin-inventory-failure",
+                FakeZfsRunner::new(&inventory, "").failing_origin(),
+            ),
+        ] {
+            let error = cleanup_scoped_zfs_test_dataset_with_runner(parent, root, &runner)
+                .expect_err("control-plane inventory failure must fail cleanup closed");
+            let calls = runner.calls();
+            let log = write_test_log(name, &calls);
+            assert!(
+                error.to_string().contains("inventory"),
+                "unexpected error {error}; log={}",
+                log.display()
+            );
+            assert!(
+                calls.iter().all(|call| call.first().is_none_or(|arg| arg != "destroy")),
+                "inventory failure reached destructive command; log={}",
+                log.display()
+            );
+        }
+
+        let runner = FakeZfsRunner::new(&inventory, "").failing_inventory_call(2);
+        let error = cleanup_scoped_zfs_test_dataset_with_runner(parent, root, &runner)
+            .expect_err("confirmation inventory failure must not report successful cleanup");
+        let calls = runner.calls();
+        let log = write_test_log("confirmation-inventory-failure", &calls);
+        assert!(
+            error.to_string().contains("confirm ZFS test cleanup"),
+            "unexpected error {error}; log={}",
+            log.display()
+        );
+        assert!(
+            calls.iter().any(|call| call == &["destroy", root]),
+            "confirmation failure case never performed exact cleanup; log={}",
+            log.display()
         );
     }
 }

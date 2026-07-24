@@ -246,12 +246,34 @@ impl DaemonClient {
         }
     }
 
-    /// Create a ZFS snapshot.
+    /// Send the legacy unowned snapshot selector.
+    ///
+    /// Retained for wire-compatibility tests. Current daemons reject this
+    /// request; production callers must use [`Self::snapshot_zfs_owned`].
     pub fn snapshot_zfs(&self, source: &str, snapshot: &str) -> Result<(), DaemonError> {
-        let response = self.send_request(Request::snapshot_zfs(
+        self.snapshot_zfs_request(Request::snapshot_zfs(
             source.to_string(),
             snapshot.to_string(),
-        ))?;
+        ))
+    }
+
+    /// Create a ZFS snapshot with ownership/lease properties in the creation
+    /// command, closing the create-before-metadata crash window.
+    pub fn snapshot_zfs_owned(
+        &self,
+        source: &str,
+        snapshot: &str,
+        identity: crate::types::ZfsResourceIdentity,
+    ) -> Result<(), DaemonError> {
+        self.snapshot_zfs_request(Request::snapshot_zfs_owned(
+            source.to_string(),
+            snapshot.to_string(),
+            identity,
+        ))
+    }
+
+    fn snapshot_zfs_request(&self, request: Request) -> Result<(), DaemonError> {
+        let response = self.send_request(request)?;
 
         match response {
             Response::Success(_) => Ok(()),
@@ -264,10 +286,31 @@ impl DaemonClient {
         }
     }
 
-    /// Clone a ZFS snapshot.
+    /// Send the legacy unowned clone selector.
+    ///
+    /// Retained for wire-compatibility tests. Current daemons reject this
+    /// request; production callers must use [`Self::clone_zfs_owned`].
     pub fn clone_zfs(&self, snapshot: &str, clone: &str) -> Result<Option<String>, DaemonError> {
-        let response =
-            self.send_request(Request::clone_zfs(snapshot.to_string(), clone.to_string()))?;
+        self.clone_zfs_request(Request::clone_zfs(snapshot.to_string(), clone.to_string()))
+    }
+
+    /// Create a ZFS clone with ownership/lease properties in the creation
+    /// command, closing the create-before-metadata crash window.
+    pub fn clone_zfs_owned(
+        &self,
+        snapshot: &str,
+        clone: &str,
+        identity: crate::types::ZfsResourceIdentity,
+    ) -> Result<Option<String>, DaemonError> {
+        self.clone_zfs_request(Request::clone_zfs_owned(
+            snapshot.to_string(),
+            clone.to_string(),
+            identity,
+        ))
+    }
+
+    fn clone_zfs_request(&self, request: Request) -> Result<Option<String>, DaemonError> {
+        let response = self.send_request(request)?;
 
         match response {
             Response::Success(_) => Ok(None),
@@ -283,10 +326,28 @@ impl DaemonClient {
         }
     }
 
-    /// Delete a ZFS dataset.
+    /// Send the legacy unowned delete selector.
+    ///
+    /// Retained for wire-compatibility tests. Current daemons reject this
+    /// request; production callers must use [`Self::delete_zfs_owned`].
     pub fn delete_zfs(&self, target: &str) -> Result<(), DaemonError> {
         let response = self.send_request(Request::delete_zfs(target.to_string()))?;
 
+        self.zfs_delete_response(response)
+    }
+
+    /// Delete a ZFS resource only when its complete local AH identity matches
+    /// the expected owner and lifecycle.
+    pub fn delete_zfs_owned(
+        &self,
+        target: &str,
+        policy: crate::types::ZfsResourcePolicy,
+    ) -> Result<(), DaemonError> {
+        let response = self.send_request(Request::delete_zfs_owned(target.to_string(), policy))?;
+        self.zfs_delete_response(response)
+    }
+
+    fn zfs_delete_response(&self, response: Response) -> Result<(), DaemonError> {
         match response {
             Response::Success(_) => Ok(()),
             Response::Error(msg) => Err(DaemonError::DaemonError(
@@ -298,15 +359,29 @@ impl DaemonClient {
         }
     }
 
-    /// Set the mountpoint on a ZFS dataset and mount it.
+    /// Unmount a ZFS resource only when its complete local AH identity matches
+    /// the expected owner and lifecycle.
+    pub fn unmount_zfs_owned(
+        &self,
+        target: &str,
+        policy: crate::types::ZfsResourcePolicy,
+    ) -> Result<(), DaemonError> {
+        let response = self.send_request(Request::unmount_zfs_owned(target.to_string(), policy))?;
+        match response {
+            Response::Success(_) => Ok(()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to owned ZFS unmount".to_string(),
+            )),
+        }
+    }
+
+    /// Send the legacy unowned mountpoint selector.
     ///
-    /// This handles the case where a ZFS clone inherits `mountpoint=legacy` from its
-    /// parent dataset. The daemon will:
-    /// 1. Create the mount directory if it doesn't exist
-    /// 2. Set the mountpoint property on the dataset
-    /// 3. Mount the dataset if it's not already mounted
-    ///
-    /// Returns the mountpoint path on success.
+    /// Retained for wire-compatibility tests. Current daemons reject this
+    /// request; owned clone creation handles legacy mountpoints internally.
     pub fn set_mountpoint_zfs(
         &self,
         dataset: &str,
@@ -328,10 +403,10 @@ impl DaemonClient {
         }
     }
 
-    /// Unmount a ZFS dataset.
+    /// Send the legacy unowned unmount selector.
     ///
-    /// This is used during cleanup to unmount clones before destroying them.
-    /// If the dataset is not mounted, this succeeds silently.
+    /// Retained for wire-compatibility tests. Current daemons reject this
+    /// request; production callers must use [`Self::unmount_zfs_owned`].
     pub fn unmount_zfs(&self, dataset: &str) -> Result<(), DaemonError> {
         let response = self.send_request(Request::unmount_zfs(dataset.to_string()))?;
 

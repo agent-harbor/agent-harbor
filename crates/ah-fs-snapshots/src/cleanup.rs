@@ -30,7 +30,7 @@
 //! mirroring the M0–M4 "pure core, thin runtime wiring" split.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_local_db::AnyPool;
 use ah_local_db::quarantine::QuarantineStore;
@@ -201,6 +201,13 @@ pub fn compute_cleanup_candidates(
 ) -> Vec<CleanupCandidate> {
     let mut out = Vec::new();
     for input in inputs {
+        // ZFS resources are authorized only as an exact clone/origin closure.
+        // A notification item is independently selectable, so this generic
+        // surface cannot preserve that invariant. The reconciler and
+        // `ah gc zfs-snapshots` own ZFS cleanup instead.
+        if input.kind == ResourceProviderKind::Zfs {
+            continue;
+        }
         let plan = classify(&input.intents, &input.discovered);
         // Matched intent ↔ resource: abandoned or reclaimable.
         for (ii, ri) in &plan.matched {
@@ -293,6 +300,9 @@ pub async fn collect_cleanup_candidates(
 
     for provider in providers {
         let kind = provider.kind();
+        if kind == ResourceProviderKind::Zfs {
+            continue;
+        }
         let discovered = provider
             .inventory(&cfg.reconcile.deployment_id)
             .await
@@ -725,15 +735,38 @@ fn provider_for(
 /// [`select_candidates`]) via the providers, **children before parents**. The
 /// input is destroyed in the given order and each outcome is recorded, so the
 /// observed order is exactly the destruction order.
+///
+/// ZFS is deliberately rejected before any mutation: independently selectable
+/// candidates cannot prove an exact clone/origin closure. ZFS cleanup belongs
+/// to the durable reconciler or the closure-validating `ah gc zfs-snapshots`
+/// path.
 pub async fn run_cleanup_on_candidates(
     ordered: &[CleanupCandidate],
     providers: &[Box<dyn ResourceProvider>],
 ) -> anyhow::Result<Vec<CleanupExecution>> {
+    for candidate in ordered {
+        if candidate.provider == ResourceProviderKind::Zfs
+            || candidate.resource.kind == ResourceProviderKind::Zfs
+        {
+            anyhow::bail!(
+                "refusing independently selectable ZFS cleanup; use an exact closure cleanup path"
+            );
+        }
+        if candidate.provider != candidate.resource.kind {
+            anyhow::bail!(
+                "cleanup candidate provider mismatch for {}",
+                candidate.identity
+            );
+        }
+        if provider_for(providers, candidate.provider).is_none() {
+            anyhow::bail!("no provider registered for {:?}", candidate.provider);
+        }
+    }
+
     let mut out = Vec::with_capacity(ordered.len());
     for c in ordered {
-        let Some(provider) = provider_for(providers, c.provider) else {
-            anyhow::bail!("no provider registered for {:?}", c.provider);
-        };
+        let provider = provider_for(providers, c.provider)
+            .expect("provider presence was validated before cleanup");
         let outcome = provider.destroy(&c.resource).await?;
         out.push(CleanupExecution {
             provider: c.provider,
@@ -744,13 +777,124 @@ pub async fn run_cleanup_on_candidates(
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ZfsClosureKey {
+    deployment_id: String,
+    branch_id: String,
+    lease_id: String,
+    lease_expires_epoch: u64,
+}
+
+fn zfs_closure_key(resource: &DiscoveredResource) -> anyhow::Result<ZfsClosureKey> {
+    let deployment_id = resource
+        .deployment_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing ZFS closure without deployment ownership for {}",
+                resource.identity
+            )
+        })?;
+    let branch_id = resource
+        .owning_branch_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing ZFS closure without branch ownership for {}",
+                resource.identity
+            )
+        })?;
+    let lease_id =
+        resource.lease_id.as_deref().filter(|value| !value.is_empty()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing ZFS closure without lease ownership for {}",
+                resource.identity
+            )
+        })?;
+    let lease_expires_epoch = resource
+        .lease_expires_at
+        .and_then(|expiry| expiry.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .filter(|expiry| *expiry > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing ZFS closure without positive lease expiry for {}",
+                resource.identity
+            )
+        })?;
+
+    Ok(ZfsClosureKey {
+        deployment_id: deployment_id.to_string(),
+        branch_id: branch_id.to_string(),
+        lease_id: lease_id.to_string(),
+        lease_expires_epoch,
+    })
+}
+
+/// Group ZFS resources by their complete durable ownership tuple and validate
+/// that every group is exactly one clone plus one origin snapshot. This is a
+/// structural preflight only; [`ResourceProvider::destroy_all`] revalidates
+/// current properties, creation evidence, and the clone's exact origin before
+/// mutation.
+fn validated_zfs_closures(
+    resources: &[DiscoveredResource],
+) -> anyhow::Result<Vec<Vec<DiscoveredResource>>> {
+    let mut groups: Vec<Vec<DiscoveredResource>> = Vec::new();
+    let mut group_indexes: HashMap<ZfsClosureKey, usize> = HashMap::new();
+    let mut identities = HashSet::new();
+
+    for resource in resources.iter().filter(|resource| resource.kind == ResourceProviderKind::Zfs) {
+        if !identities.insert(resource.identity.clone()) {
+            anyhow::bail!(
+                "refusing duplicate ZFS resource identity {}",
+                resource.identity
+            );
+        }
+        if !matches!(resource.resource_kind.as_str(), "clone" | "snapshot") {
+            anyhow::bail!(
+                "refusing unsupported ZFS resource kind {:?} for {}",
+                resource.resource_kind,
+                resource.identity
+            );
+        }
+        let key = zfs_closure_key(resource)?;
+        let next_index = groups.len();
+        let index = *group_indexes.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            next_index
+        });
+        groups[index].push(resource.clone());
+    }
+
+    for group in &groups {
+        let clone_count = group.iter().filter(|resource| resource.resource_kind == "clone").count();
+        let snapshot_count =
+            group.iter().filter(|resource| resource.resource_kind == "snapshot").count();
+        if group.len() != 2 || clone_count != 1 || snapshot_count != 1 {
+            anyhow::bail!(
+                "refusing incomplete or ambiguous ZFS closure for lease {}",
+                group
+                    .first()
+                    .and_then(|resource| resource.lease_id.as_deref())
+                    .unwrap_or("<missing>")
+            );
+        }
+    }
+
+    Ok(groups)
+}
+
 /// Reap a branch's **transitive resource closure** across all providers,
 /// **children before parents** — the engine behind `ah branch rm`.
 ///
 /// Inventories every provider for `deployment_id`, keeps the resources whose R3
-/// owning-branch id is `branch_id`, orders the whole set by teardown rank
-/// (children first), and destroys each via its provider. Idempotent throughout.
-/// Returns the observed destruction order.
+/// owning-branch id is `branch_id`, and validates the deployment boundary before
+/// any mutation. Non-ZFS resources are destroyed individually. ZFS resources
+/// are grouped by their complete durable ownership tuple and handed to
+/// [`ResourceProvider::destroy_all`] as an exact clone/origin pair. Idempotent
+/// throughout. Returns the observed destruction order.
 pub async fn reap_branch_closure(
     branch_id: &str,
     deployment_id: &str,
@@ -762,17 +906,68 @@ pub async fn reap_branch_closure(
         let inv = provider.inventory(deployment_id).await?;
         for res in inv {
             if res.owning_branch_id.as_deref() == Some(branch_id) {
+                if res.kind != provider.kind() {
+                    anyhow::bail!(
+                        "provider {:?} returned mismatched resource kind {:?}",
+                        provider.kind(),
+                        res.kind
+                    );
+                }
+                if res.deployment_id.as_deref() != Some(deployment_id) {
+                    anyhow::bail!(
+                        "refusing branch cleanup across deployment boundary for {}",
+                        res.identity
+                    );
+                }
                 closure.push(res);
             }
         }
     }
     // Children before parents (global order by rank; stable within rank).
     let ordered = order_children_before_parents(closure);
+    let zfs_closures = validated_zfs_closures(&ordered)?;
+    let mut zfs_group_by_identity = HashMap::new();
+    for (index, group) in zfs_closures.iter().enumerate() {
+        for resource in group {
+            zfs_group_by_identity.insert(resource.identity.clone(), index);
+        }
+    }
+    for resource in &ordered {
+        if provider_for(providers, resource.kind).is_none() {
+            anyhow::bail!("no provider registered for {:?}", resource.kind);
+        }
+    }
+
     let mut out = Vec::with_capacity(ordered.len());
+    let mut destroyed_zfs_groups = HashSet::new();
     for res in ordered {
-        let Some(provider) = provider_for(providers, res.kind) else {
-            anyhow::bail!("no provider registered for {:?}", res.kind);
-        };
+        let provider = provider_for(providers, res.kind)
+            .expect("provider presence was validated before branch cleanup");
+        if res.kind == ResourceProviderKind::Zfs {
+            let group_index = *zfs_group_by_identity
+                .get(&res.identity)
+                .expect("validated ZFS resource belongs to a closure");
+            if !destroyed_zfs_groups.insert(group_index) {
+                continue;
+            }
+            let group = &zfs_closures[group_index];
+            let outcomes = provider.destroy_all(group).await?;
+            let expected: HashSet<&str> =
+                group.iter().map(|resource| resource.identity.as_str()).collect();
+            let observed: HashSet<&str> =
+                outcomes.iter().map(|(identity, _)| identity.as_str()).collect();
+            if outcomes.len() != group.len() || observed != expected {
+                anyhow::bail!("ZFS provider returned an inconsistent closure cleanup result");
+            }
+            out.extend(
+                outcomes.into_iter().map(|(identity, outcome)| CleanupExecution {
+                    provider: ResourceProviderKind::Zfs,
+                    identity,
+                    outcome,
+                }),
+            );
+            continue;
+        }
         let identity = res.identity.clone();
         let kind = res.kind;
         let outcome = provider.destroy(&res).await?;
@@ -785,14 +980,15 @@ pub async fn reap_branch_closure(
     Ok(out)
 }
 
-/// The unified `ah gc` surface over the providers: inventory every provider for
-/// `deployment_id`, apply the creation-time **age guard**, and **preview by
+/// The unified `ah gc` surface over non-ZFS providers: inventory each provider
+/// for `deployment_id`, apply the creation-time **age guard**, and **preview by
 /// default** (`apply == false` never destroys). In `apply` mode, resources whose
 /// disposition is [`GcDisposition::Delete`] are destroyed children-before-parents.
 ///
 /// This shares the same provider `destroy` path the inbox multi-select action
-/// and `ah branch rm` invoke, subsuming `ah gc zfs-snapshots` + the FSKit
-/// cleanup flow behind one provider-aware surface.
+/// invokes. ZFS is intentionally excluded: its deletion policy also requires
+/// expired-lease evidence and an exact clone/origin closure, which the
+/// specialized `ah gc zfs-snapshots` path validates.
 pub async fn gc_providers(
     providers: &[Box<dyn ResourceProvider>],
     deployment_id: &str,
@@ -802,6 +998,9 @@ pub async fn gc_providers(
 ) -> anyhow::Result<GcReport> {
     let mut discovered: Vec<DiscoveredResource> = Vec::new();
     for provider in providers {
+        if provider.kind() == ResourceProviderKind::Zfs {
+            continue;
+        }
         discovered.extend(provider.inventory(deployment_id).await?);
     }
     // Order children before parents so an apply run tears down in a safe order.

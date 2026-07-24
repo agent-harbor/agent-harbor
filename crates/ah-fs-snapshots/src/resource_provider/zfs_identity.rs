@@ -20,19 +20,25 @@
 //! - **`ah-owner` (R3.2)** is a ZFS **user property** `ah:owner=<deployment>`
 //!   (plus `ah:branch=<branch>` as the authoritative, exact copy of the branch
 //!   id), set with `zfs clone -o` / `zfs set`. Inventory reads it via
-//!   `zfs list -o …,ah:branch,ah:owner`; a resource whose name matches an AH
-//!   marker but whose property is unset is still adopted by name (a leaked or
-//!   legacy resource), which is the DB-less-discovery property R3 requires.
+//!   `zfs list -o …,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle`.
+//!   Lifecycle is authoritative: `ephemeral-workspace` members may form a
+//!   teardown closure, while `retained-snapshot` means a protected SnapshotRef.
+//!   A name
+//!   is never ownership proof: incomplete or absent properties fail closed and
+//!   are left for an explicitly scoped operator/test recovery path.
 
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use ah_fs_snapshots_daemon::types::{
+    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZFS_LIFECYCLE_PROPERTY, ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
+};
 use ah_fs_snapshots_traits::{Error, Result};
 
 use super::{
-    CommandRunner, DestroyOutcome, DiscoveredResource, OwnerTags, ProviderHealth, ResourceHandle,
-    ResourcePlan, ResourceProvider, ResourceProviderKind, SystemCommandRunner, is_absent_error,
-    validate_embeddable_branch_id,
+    CommandRunner, DestroyOutcome, DiscoveredResource, OwnerTags, ProviderHealth,
+    ReestablishTarget, ResourceHandle, ResourcePlan, ResourceProvider, ResourceProviderKind,
+    SystemCommandRunner, is_absent_error, validate_embeddable_branch_id,
 };
 
 /// Marker for a temporary (per-session) AH clone dataset.
@@ -48,6 +54,15 @@ pub const ZFS_SESSION_MARKER: &str = "ah_session_";
 pub const ZFS_OWNER_PROPERTY: &str = "ah:owner";
 /// ZFS user property carrying the exact owning-branch id (R3.1, authoritative).
 pub const ZFS_BRANCH_PROPERTY: &str = "ah:branch";
+/// ZFS user property carrying the identity shared by a resource closure.
+pub const ZFS_LEASE_ID_PROPERTY: &str = "ah:lease-id";
+/// ZFS user property carrying the lease deadline as a Unix epoch second.
+pub const ZFS_LEASE_EXPIRES_PROPERTY: &str = "ah:lease-expires";
+/// Stable lifecycle values shared with the daemon protocol.
+pub use ah_fs_snapshots_daemon::types::{
+    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE as ZFS_EPHEMERAL_WORKSPACE,
+    ZFS_LIFECYCLE_RETAINED_SNAPSHOT as ZFS_RETAINED_SNAPSHOT,
+};
 
 /// The two kinds of AH ZFS clone dataset distinguished by the naming
 /// convention.
@@ -143,7 +158,7 @@ pub fn parse_zfs_list_output(output: &str) -> Vec<ZfsListEntry> {
 }
 
 /// One row of the richer inventory query
-/// `zfs list -H -p -o name,ah:branch,ah:owner,creation -t <type>`. Tab
+/// `zfs list -H -p -o name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation -t <type>`. Tab
 /// separated (`-H`); unset user properties come back as `-`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZfsInventoryRow {
@@ -153,8 +168,35 @@ pub struct ZfsInventoryRow {
     pub branch_property: Option<String>,
     /// The `ah:owner` user property, or `None` when unset (`-`).
     pub owner_property: Option<String>,
+    /// Shared resource-closure lease identity, or `None` when unset.
+    pub lease_id_property: Option<String>,
+    /// Lease deadline epoch second, when present and parseable.
+    pub lease_expires_epoch: Option<i64>,
+    /// Explicit lifecycle/purpose. Missing or unknown property values are
+    /// intentionally indistinguishable here so recovery fails closed.
+    pub lifecycle: Option<ZfsLifecycle>,
     /// The `creation` epoch seconds, when parseable.
     pub creation_epoch: Option<i64>,
+    /// Whether the row had the exact seven-column shape requested from ZFS.
+    pub metadata_well_formed: bool,
+}
+
+/// Valid ZFS resource lifecycle values. Dataset names never substitute for
+/// this metadata when deciding ownership or deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZfsLifecycle {
+    EphemeralWorkspace,
+    RetainedSnapshot,
+}
+
+impl ZfsLifecycle {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE => Some(Self::EphemeralWorkspace),
+            ZFS_LIFECYCLE_RETAINED_SNAPSHOT => Some(Self::RetainedSnapshot),
+            _ => None,
+        }
+    }
 }
 
 fn zfs_prop(field: Option<&str>) -> Option<String> {
@@ -164,7 +206,7 @@ fn zfs_prop(field: Option<&str>) -> Option<String> {
     }
 }
 
-/// Parse `zfs list -H -p -o name,ah:branch,ah:owner,creation` output (tab
+/// Parse `zfs list -H -p -o name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation` output (tab
 /// separated).
 pub fn parse_zfs_inventory_output(output: &str) -> Vec<ZfsInventoryRow> {
     output
@@ -173,19 +215,45 @@ pub fn parse_zfs_inventory_output(output: &str) -> Vec<ZfsInventoryRow> {
             if line.trim().is_empty() {
                 return None;
             }
-            let mut fields = line.split('\t');
-            let name = fields.next()?.trim();
+            let fields: Vec<&str> = line.split('\t').collect();
+            let name = fields.first()?.trim();
             if name.is_empty() {
                 return None;
             }
-            let branch_property = zfs_prop(fields.next());
-            let owner_property = zfs_prop(fields.next());
-            let creation_epoch = fields.next().and_then(|v| v.trim().parse::<i64>().ok());
+            let branch_property = zfs_prop(fields.get(1).copied());
+            let owner_property = zfs_prop(fields.get(2).copied());
+            // Older/partial rows are accepted only so callers can report
+            // incomplete metadata. They can never pass the lifecycle gate.
+            let has_lease_columns = fields.len() >= 6;
+            let lease_id_property =
+                has_lease_columns.then(|| zfs_prop(fields.get(3).copied())).flatten();
+            let lease_expires_epoch = has_lease_columns
+                .then(|| fields.get(4).and_then(|v| v.trim().parse::<i64>().ok()))
+                .flatten();
+            let has_lifecycle_column = fields.len() >= 7;
+            let lifecycle = has_lifecycle_column
+                .then(|| zfs_prop(fields.get(5).copied()))
+                .flatten()
+                .as_deref()
+                .and_then(ZfsLifecycle::parse);
+            let creation_index = if has_lifecycle_column {
+                6
+            } else if has_lease_columns {
+                5
+            } else {
+                3
+            };
+            let creation_epoch =
+                fields.get(creation_index).and_then(|v| v.trim().parse::<i64>().ok());
             Some(ZfsInventoryRow {
                 name: name.to_string(),
                 branch_property,
                 owner_property,
+                lease_id_property,
+                lease_expires_epoch,
+                lifecycle,
                 creation_epoch,
+                metadata_well_formed: fields.len() == 7,
             })
         })
         .collect()
@@ -194,35 +262,47 @@ pub fn parse_zfs_inventory_output(output: &str) -> Vec<ZfsInventoryRow> {
 /// Map an inventory row to a [`DiscoveredResource`] when it is AH-owned for
 /// `deployment_id`.
 ///
-/// A row is included when either (a) its `ah:owner` property equals
-/// `deployment_id`, or (b) its name matches an AH marker and the property is
-/// unset (a leaked/legacy resource adopted by name — the DB-less R3 fallback).
-/// A row whose `ah:owner` is set to a *different* deployment is skipped.
-/// Returns `None` for rows that are not AH resources at all.
+/// A row is included only when its `ah:owner` property equals
+/// `deployment_id`. Names are an identity aid, never an ownership proof: an
+/// administrator may legitimately create a dataset with an AH-looking name.
+/// The old untagged resources predate durable ownership and require the
+/// explicitly scoped test-cleanup path rather than automatic recovery.
 pub fn zfs_row_to_discovered(
     row: &ZfsInventoryRow,
     deployment_id: &str,
 ) -> Option<DiscoveredResource> {
     let is_snapshot = row.name.contains('@');
-    let (resource_kind, teardown_rank, name_branch) = if is_snapshot {
-        ("snapshot", 1u8, zfs_snapshot_owning_branch(&row.name))
-    } else if zfs_clone_base_dataset(&row.name).is_some() {
-        ("clone", 0u8, zfs_clone_owning_branch(&row.name))
-    } else {
-        return None;
+    let (resource_kind, teardown_rank) = match (is_snapshot, row.lifecycle?) {
+        (false, ZfsLifecycle::EphemeralWorkspace) => ("clone", 0u8),
+        (true, ZfsLifecycle::EphemeralWorkspace) => ("snapshot", 1u8),
+        // Retained SnapshotRefs are visible to explicit snapshot GC, not to
+        // the intent-less resource reconciler's teardown inventory.
+        (_, ZfsLifecycle::RetainedSnapshot) => return None,
     };
 
-    // Ownership gate (R3.2): a foreign deployment's resource is not ours.
-    match row.owner_property.as_deref() {
-        Some(owner) if owner != deployment_id => return None,
-        _ => {}
+    // Ownership gate (R3.2): missing or foreign ownership is not ours.
+    if row.owner_property.as_deref() != Some(deployment_id) {
+        return None;
     }
 
-    // R3.1: prefer the exact `ah:branch` property, fall back to the name.
-    let owning_branch_id = row.branch_property.clone().or(name_branch);
+    // A name cannot fill missing lifecycle/ownership metadata. This keeps
+    // partial or legacy rows out of automatic recovery and deletion.
+    let owning_branch_id = row.branch_property.clone().filter(|branch| !branch.is_empty());
+    if owning_branch_id.is_none()
+        || row.lease_id_property.as_deref().is_none_or(str::is_empty)
+        || row.lease_expires_epoch.is_none_or(|expiry| expiry <= 0)
+        || row.creation_epoch.is_none_or(|creation| creation <= 0)
+        || !row.metadata_well_formed
+    {
+        return None;
+    }
 
     let creation_time = row
         .creation_epoch
+        .and_then(|e| u64::try_from(e).ok())
+        .map(|e| UNIX_EPOCH + Duration::from_secs(e));
+    let lease_expires_at = row
+        .lease_expires_epoch
         .and_then(|e| u64::try_from(e).ok())
         .map(|e| UNIX_EPOCH + Duration::from_secs(e));
 
@@ -232,6 +312,8 @@ pub fn zfs_row_to_discovered(
         identity: row.name.clone(),
         owning_branch_id,
         deployment_id: row.owner_property.clone(),
+        lease_id: row.lease_id_property.clone(),
+        lease_expires_at,
         creation_time,
         teardown_rank,
     })
@@ -243,7 +325,7 @@ pub fn zfs_row_to_discovered(
 pub struct ZfsResourceProvider {
     runner: Arc<dyn CommandRunner>,
     /// The base dataset new branch clones/snapshots are created under.
-    base_dataset: String,
+    base_dataset: Option<String>,
 }
 
 impl ZfsResourceProvider {
@@ -251,7 +333,7 @@ impl ZfsResourceProvider {
     pub fn new(base_dataset: impl Into<String>) -> Self {
         Self {
             runner: Arc::new(SystemCommandRunner),
-            base_dataset: base_dataset.into(),
+            base_dataset: Some(base_dataset.into()),
         }
     }
 
@@ -259,13 +341,242 @@ impl ZfsResourceProvider {
     pub fn with_runner(base_dataset: impl Into<String>, runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             runner,
-            base_dataset: base_dataset.into(),
+            base_dataset: Some(base_dataset.into()),
         }
     }
 
-    fn zfs_exists(&self, name: &str) -> bool {
-        self.runner.run("zfs", &["list", "-H", "-o", "name", name]).success
+    /// Create an inventory-only provider for durable, property-tagged AH ZFS
+    /// resources. This lets crash recovery find resources created under any
+    /// allowed dataset without turning an AH-looking name into ownership.
+    pub fn recovery() -> Self {
+        Self {
+            runner: Arc::new(SystemCommandRunner),
+            base_dataset: None,
+        }
     }
+
+    fn exact_resource_exists(&self, name: &str) -> Result<bool> {
+        if name.trim().is_empty() {
+            return Err(Error::provider("refusing empty ZFS existence probe"));
+        }
+        let out = self.runner.run("zfs", &["list", "-H", "-o", "name", name]);
+        if out.success {
+            Ok(true)
+        } else if is_absent_error(&out.stderr) {
+            Ok(false)
+        } else {
+            Err(Error::provider(format!(
+                "zfs exact existence probe for {name} failed: {}",
+                out.stderr.trim()
+            )))
+        }
+    }
+
+    fn local_identity(&self, name: &str) -> Result<Option<LocalZfsIdentity>> {
+        let out = self.runner.run(
+            "zfs",
+            &[
+                "get",
+                "-H",
+                "-p",
+                "-o",
+                "property,value,source",
+                "ah:owner,ah:branch,ah:lease-id,ah:lease-expires,ah:lifecycle",
+                name,
+            ],
+        );
+        if !out.success {
+            if is_absent_error(&out.stderr) {
+                return Ok(None);
+            }
+            return Err(Error::provider(format!(
+                "zfs get AH identity for {name} failed: {}",
+                out.stderr.trim()
+            )));
+        }
+        parse_local_zfs_identity(&out.stdout, name).map(Some)
+    }
+
+    fn require_local_identity(&self, name: &str, expected: &LocalZfsIdentity) -> Result<()> {
+        let actual = self.local_identity(name)?.ok_or_else(|| {
+            Error::provider(format!(
+                "ZFS resource {name} disappeared during identity validation"
+            ))
+        })?;
+        if &actual != expected {
+            return Err(Error::provider(format!(
+                "refusing to adopt ZFS resource {name}: locally-set AH identity does not match"
+            )));
+        }
+        Ok(())
+    }
+
+    fn local_origin(&self, clone: &str) -> Result<Option<String>> {
+        let out = self.runner.run("zfs", &["get", "-H", "-p", "-o", "value", "origin", clone]);
+        if !out.success {
+            if is_absent_error(&out.stderr) {
+                return Ok(None);
+            }
+            return Err(Error::provider(format!(
+                "zfs get origin for {clone} failed: {}",
+                out.stderr.trim()
+            )));
+        }
+        let mut origins = out.stdout.lines();
+        let origin = origins.next().unwrap_or_default().trim();
+        if origins.next().is_some() {
+            return Err(Error::provider(format!(
+                "refusing ZFS clone {clone}: origin query returned multiple values"
+            )));
+        }
+        if origin.is_empty() || origin == "-" {
+            return Err(Error::provider(format!(
+                "refusing ZFS clone {clone}: origin is missing"
+            )));
+        }
+        Ok(Some(origin.to_string()))
+    }
+
+    fn local_creation_epoch(&self, name: &str) -> Result<Option<u64>> {
+        let out = self.runner.run(
+            "zfs",
+            &[
+                "get",
+                "-H",
+                "-p",
+                "-o",
+                "property,value,source",
+                "creation",
+                name,
+            ],
+        );
+        if !out.success {
+            if is_absent_error(&out.stderr) {
+                return Ok(None);
+            }
+            return Err(Error::provider(format!(
+                "zfs get creation for {name} failed: {}",
+                out.stderr.trim()
+            )));
+        }
+        parse_local_zfs_creation(&out.stdout, name).map(Some)
+    }
+
+    fn dataset_is_managed(&self, dataset: &str) -> bool {
+        self.base_dataset.as_deref().is_some_and(|base_dataset| {
+            dataset == base_dataset
+                || dataset.strip_prefix(base_dataset).is_some_and(|suffix| suffix.starts_with('/'))
+        })
+    }
+
+    fn resource_is_managed(&self, name: &str) -> bool {
+        if self.base_dataset.is_none() {
+            true
+        } else if let Some((dataset, _)) = name.split_once('@') {
+            self.dataset_is_managed(dataset)
+        } else {
+            zfs_clone_base_dataset(name)
+                .is_some_and(|(dataset, _)| self.dataset_is_managed(dataset))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalZfsIdentity {
+    owner: String,
+    branch: String,
+    lease_id: String,
+    lease_expires_epoch: u64,
+    lifecycle: ZfsLifecycle,
+}
+
+fn parse_local_zfs_identity(output: &str, name: &str) -> Result<LocalZfsIdentity> {
+    let mut values = std::collections::HashMap::new();
+    for line in output.lines() {
+        let mut fields = line.split('\t');
+        let property = fields.next().unwrap_or_default();
+        let value = fields.next().unwrap_or_default();
+        let source = fields.next().unwrap_or_default();
+        if property.is_empty()
+            || fields.next().is_some()
+            || values.insert(property, (value, source)).is_some()
+        {
+            return Err(Error::provider(format!(
+                "malformed local AH identity returned for ZFS resource {name}"
+            )));
+        }
+    }
+
+    let expected_properties = [
+        ZFS_OWNER_PROPERTY,
+        ZFS_BRANCH_PROPERTY,
+        ZFS_LEASE_ID_PROPERTY,
+        ZFS_LEASE_EXPIRES_PROPERTY,
+        ZFS_LIFECYCLE_PROPERTY,
+    ];
+    if values.len() != expected_properties.len()
+        || expected_properties.iter().any(|property| !values.contains_key(property))
+    {
+        return Err(Error::provider(format!(
+            "incomplete or unexpected local AH identity returned for ZFS resource {name}"
+        )));
+    }
+
+    let local_value = |property: &str| -> Result<&str> {
+        match values.get(property) {
+            Some(&(value, "local")) if !value.is_empty() && value != "-" => Ok(value),
+            Some(&(_, source)) if source != "local" => Err(Error::provider(format!(
+                "refusing ZFS resource {name}: {property} is inherited rather than locally set"
+            ))),
+            _ => Err(Error::provider(format!(
+                "refusing ZFS resource {name}: {property} is missing"
+            ))),
+        }
+    };
+    let lifecycle = ZfsLifecycle::parse(local_value(ZFS_LIFECYCLE_PROPERTY)?).ok_or_else(|| {
+        Error::provider(format!(
+            "refusing ZFS resource {name}: unknown {ZFS_LIFECYCLE_PROPERTY}"
+        ))
+    })?;
+    let lease_expires_epoch = local_value(ZFS_LEASE_EXPIRES_PROPERTY)?
+        .parse::<u64>()
+        .ok()
+        .filter(|value| *value > 0 && i64::try_from(*value).is_ok())
+        .ok_or_else(|| {
+            Error::provider(format!(
+                "refusing ZFS resource {name}: invalid {ZFS_LEASE_EXPIRES_PROPERTY}"
+            ))
+        })?;
+    Ok(LocalZfsIdentity {
+        owner: local_value(ZFS_OWNER_PROPERTY)?.to_string(),
+        branch: local_value(ZFS_BRANCH_PROPERTY)?.to_string(),
+        lease_id: local_value(ZFS_LEASE_ID_PROPERTY)?.to_string(),
+        lease_expires_epoch,
+        lifecycle,
+    })
+}
+
+fn parse_local_zfs_creation(output: &str, name: &str) -> Result<u64> {
+    let mut lines = output.lines();
+    let line = lines.next().unwrap_or_default();
+    if lines.next().is_some() {
+        return Err(Error::provider(format!(
+            "malformed creation authority returned for ZFS resource {name}"
+        )));
+    }
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.len() != 3 || fields[0] != "creation" || fields[2] != "-" {
+        return Err(Error::provider(format!(
+            "refusing ZFS resource {name}: creation is missing or has an unexpected source"
+        )));
+    }
+    fields[1]
+        .parse::<u64>()
+        .ok()
+        .filter(|value| *value > 0 && i64::try_from(*value).is_ok())
+        .ok_or_else(|| {
+            Error::provider(format!("refusing ZFS resource {name}: creation is invalid"))
+        })
 }
 
 #[async_trait::async_trait]
@@ -277,39 +588,150 @@ impl ResourceProvider for ZfsResourceProvider {
     fn plan(&self, branch_id: &str) -> ResourcePlan {
         // A branch clone is the branch's durable resource; its parent snapshot
         // is planned implicitly with the matching name.
-        let planned_name = plan_clone_name(&self.base_dataset, branch_id);
+        let planned_name = plan_clone_name(
+            self.base_dataset.as_deref().unwrap_or("ah-recovery-only"),
+            branch_id,
+        );
         ResourcePlan {
             branch_id: branch_id.to_string(),
             kind: ResourceProviderKind::Zfs,
             resource_kind: "clone".to_string(),
             planned_name,
-            idempotency_token: format!("zfs:clone:{}:{}", self.base_dataset, branch_id),
+            idempotency_token: format!(
+                "zfs:clone:{}:{branch_id}",
+                self.base_dataset.as_deref().unwrap_or("ah-recovery-only")
+            ),
         }
     }
 
     async fn create(&self, plan: &ResourcePlan, owner: &OwnerTags) -> Result<ResourceHandle> {
+        let base_dataset = self
+            .base_dataset
+            .as_deref()
+            .ok_or_else(|| Error::provider("ZFS recovery provider cannot allocate resources"))?;
         validate_embeddable_branch_id(&plan.branch_id)?;
         let clone = plan.planned_name.clone();
-        let snapshot = plan_snapshot_name(&self.base_dataset, &plan.branch_id);
+        let snapshot = plan_snapshot_name(base_dataset, &plan.branch_id);
+        let lease_id = plan.idempotency_token.clone();
+        let identity_matches_allocation = |identity: &LocalZfsIdentity| {
+            identity.owner == owner.deployment_id
+                && identity.branch == owner.branch_id
+                && identity.lease_id == lease_id
+                && identity.lifecycle == ZfsLifecycle::EphemeralWorkspace
+        };
 
-        // Idempotent (R2): if the clone already exists, do not re-allocate.
-        if !self.zfs_exists(&clone) {
-            // Snapshot the base (idempotent — a pre-existing snapshot is fine).
-            if !self.zfs_exists(&snapshot) {
-                let r = self.runner.run("zfs", &["snapshot", &snapshot]);
-                if !r.success && !is_absent_error(&r.stderr) {
-                    // "already exists" races are benign; anything else is fatal.
-                    if !r.stderr.to_ascii_lowercase().contains("exists") {
+        // A replay adopts the positive expiry already stamped on the first
+        // closure member. Recomputing it would make the same allocation intent
+        // fail identity validation or silently extend its lease.
+        let clone_existed = self.exact_resource_exists(&clone)?;
+        let snapshot_existed = !clone_existed && self.exact_resource_exists(&snapshot)?;
+        let mut replayed = clone_existed || snapshot_existed;
+        let expected_identity = if clone_existed {
+            let clone_identity = self.local_identity(&clone)?.ok_or_else(|| {
+                Error::provider(format!("ZFS clone {clone} disappeared during replay"))
+            })?;
+            if !identity_matches_allocation(&clone_identity) {
+                return Err(Error::provider(format!(
+                    "refusing to adopt ZFS resource {clone}: locally-set AH identity does not match"
+                )));
+            }
+            let snapshot_identity = self.local_identity(&snapshot)?.ok_or_else(|| {
+                Error::provider(format!(
+                    "refusing to adopt incomplete ZFS closure: origin snapshot {snapshot} is missing"
+                ))
+            })?;
+            if snapshot_identity != clone_identity
+                || self.local_origin(&clone)?.as_deref() != Some(snapshot.as_str())
+            {
+                return Err(Error::provider(format!(
+                    "refusing to adopt ZFS clone {clone}: origin snapshot identity or relation does not match"
+                )));
+            }
+            clone_identity
+        } else if snapshot_existed {
+            let snapshot_identity = self.local_identity(&snapshot)?.ok_or_else(|| {
+                Error::provider(format!("ZFS snapshot {snapshot} disappeared during replay"))
+            })?;
+            if !identity_matches_allocation(&snapshot_identity) {
+                return Err(Error::provider(format!(
+                    "refusing to adopt ZFS resource {snapshot}: locally-set AH identity does not match"
+                )));
+            }
+            snapshot_identity
+        } else {
+            let lease_expires_epoch = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .saturating_add(24 * 60 * 60);
+            let identity = LocalZfsIdentity {
+                owner: owner.deployment_id.clone(),
+                branch: owner.branch_id.clone(),
+                lease_id: lease_id.clone(),
+                lease_expires_epoch,
+                lifecycle: ZfsLifecycle::EphemeralWorkspace,
+            };
+            let owner_prop = format!("{ZFS_OWNER_PROPERTY}={}", identity.owner);
+            let branch_prop = format!("{ZFS_BRANCH_PROPERTY}={}", identity.branch);
+            let lease_id_prop = format!("{ZFS_LEASE_ID_PROPERTY}={}", identity.lease_id);
+            let lease_expires_prop = format!(
+                "{ZFS_LEASE_EXPIRES_PROPERTY}={}",
+                identity.lease_expires_epoch
+            );
+            let lifecycle_prop = format!("{ZFS_LIFECYCLE_PROPERTY}={ZFS_EPHEMERAL_WORKSPACE}");
+            let r = self.runner.run(
+                "zfs",
+                &[
+                    "snapshot",
+                    "-o",
+                    &owner_prop,
+                    "-o",
+                    &branch_prop,
+                    "-o",
+                    &lease_id_prop,
+                    "-o",
+                    &lease_expires_prop,
+                    "-o",
+                    &lifecycle_prop,
+                    &snapshot,
+                ],
+            );
+            if !r.success {
+                if r.stderr.to_ascii_lowercase().contains("exists") {
+                    replayed = true;
+                    let existing = self.local_identity(&snapshot)?.ok_or_else(|| {
+                        Error::provider(format!(
+                            "ZFS snapshot {snapshot} disappeared after allocation collision"
+                        ))
+                    })?;
+                    if !identity_matches_allocation(&existing) {
                         return Err(Error::provider(format!(
-                            "zfs snapshot {snapshot} failed: {}",
-                            r.stderr.trim()
+                            "refusing to adopt ZFS snapshot collision {snapshot}: locally-set AH identity does not match"
                         )));
                     }
+                    existing
+                } else {
+                    return Err(Error::provider(format!(
+                        "zfs snapshot {snapshot} failed: {}",
+                        r.stderr.trim()
+                    )));
                 }
+            } else {
+                identity
             }
-            // Clone with the R3 owner properties stamped atomically.
-            let owner_prop = format!("{ZFS_OWNER_PROPERTY}={}", owner.deployment_id);
-            let branch_prop = format!("{ZFS_BRANCH_PROPERTY}={}", owner.branch_id);
+        };
+
+        // An already-complete replay was fully validated above.
+        if !clone_existed {
+            let owner_prop = format!("{ZFS_OWNER_PROPERTY}={}", expected_identity.owner);
+            let branch_prop = format!("{ZFS_BRANCH_PROPERTY}={}", expected_identity.branch);
+            let lease_id_prop = format!("{ZFS_LEASE_ID_PROPERTY}={}", expected_identity.lease_id);
+            let lease_expires_prop = format!(
+                "{ZFS_LEASE_EXPIRES_PROPERTY}={}",
+                expected_identity.lease_expires_epoch
+            );
+            let lifecycle_prop = format!("{ZFS_LIFECYCLE_PROPERTY}={ZFS_EPHEMERAL_WORKSPACE}");
+            // Clone with the same complete ownership closure stamped atomically.
             let r = self.runner.run(
                 "zfs",
                 &[
@@ -318,34 +740,42 @@ impl ResourceProvider for ZfsResourceProvider {
                     &owner_prop,
                     "-o",
                     &branch_prop,
+                    "-o",
+                    &lease_id_prop,
+                    "-o",
+                    &lease_expires_prop,
+                    "-o",
+                    &lifecycle_prop,
                     &snapshot,
                     &clone,
                 ],
             );
-            if !r.success && !r.stderr.to_ascii_lowercase().contains("exists") {
+            if !r.success {
+                if r.stderr.to_ascii_lowercase().contains("exists") {
+                    replayed = true;
+                    self.require_local_identity(&clone, &expected_identity)?;
+                    if self.local_origin(&clone)?.as_deref() != Some(snapshot.as_str()) {
+                        return Err(Error::provider(format!(
+                            "refusing to adopt ZFS clone {clone}: origin does not match {snapshot}"
+                        )));
+                    }
+                } else {
+                    return Err(Error::provider(format!(
+                        "zfs clone {snapshot} -> {clone} failed: {}",
+                        r.stderr.trim()
+                    )));
+                }
+            }
+        }
+
+        if replayed {
+            self.require_local_identity(&snapshot, &expected_identity)?;
+            self.require_local_identity(&clone, &expected_identity)?;
+            if self.local_origin(&clone)?.as_deref() != Some(snapshot.as_str()) {
                 return Err(Error::provider(format!(
-                    "zfs clone {snapshot} -> {clone} failed: {}",
-                    r.stderr.trim()
+                    "refusing to adopt ZFS clone {clone}: origin does not match {snapshot}"
                 )));
             }
-        } else {
-            // Ensure the R3 owner properties are present on a pre-existing clone.
-            let _ = self.runner.run(
-                "zfs",
-                &[
-                    "set",
-                    &format!("{ZFS_OWNER_PROPERTY}={}", owner.deployment_id),
-                    &clone,
-                ],
-            );
-            let _ = self.runner.run(
-                "zfs",
-                &[
-                    "set",
-                    &format!("{ZFS_BRANCH_PROPERTY}={}", owner.branch_id),
-                    &clone,
-                ],
-            );
         }
 
         Ok(ResourceHandle {
@@ -370,7 +800,7 @@ impl ResourceProvider for ZfsResourceProvider {
                     "-t",
                     resource_type,
                     "-o",
-                    "name,ah:branch,ah:owner,creation",
+                    "name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation",
                 ],
             );
             if !out.success {
@@ -384,9 +814,38 @@ impl ResourceProvider for ZfsResourceProvider {
                     out.stderr.trim()
                 )));
             }
-            for row in parse_zfs_inventory_output(&out.stdout) {
-                if let Some(res) = zfs_row_to_discovered(&row, deployment_id) {
-                    discovered.push(res);
+            let rows = parse_zfs_inventory_output(&out.stdout);
+            let mut names = std::collections::HashSet::new();
+            if rows.iter().any(|row| !names.insert(row.name.clone())) {
+                return Err(Error::provider(format!(
+                    "duplicate ZFS {resource_type} inventory row"
+                )));
+            }
+            for row in rows {
+                // Name-only recovery is intentionally available only inside
+                // this provider's configured AH dataset tree. A user-created
+                // `*-ah_clone_*` elsewhere in the pool is never ours to reap.
+                if !self.resource_is_managed(&row.name) {
+                    continue;
+                }
+                if !row.metadata_well_formed {
+                    continue;
+                }
+                let Some(actual) = self.local_identity(&row.name)? else {
+                    continue;
+                };
+                let local_creation = self.local_creation_epoch(&row.name)?;
+                let row_matches_local = row.owner_property.as_deref() == Some(&actual.owner)
+                    && row.branch_property.as_deref() == Some(&actual.branch)
+                    && row.lease_id_property.as_deref() == Some(&actual.lease_id)
+                    && row.lease_expires_epoch == i64::try_from(actual.lease_expires_epoch).ok()
+                    && row.lifecycle == Some(actual.lifecycle)
+                    && row.creation_epoch.and_then(|value| u64::try_from(value).ok())
+                        == local_creation;
+                if row_matches_local {
+                    if let Some(res) = zfs_row_to_discovered(&row, deployment_id) {
+                        discovered.push(res);
+                    }
                 }
             }
         }
@@ -394,11 +853,81 @@ impl ResourceProvider for ZfsResourceProvider {
     }
 
     async fn destroy(&self, target: &DiscoveredResource) -> Result<DestroyOutcome> {
-        // Children (clones) unmount first; snapshots destroy directly. `-r`
-        // handles a clone's own child snapshots.
+        if target.resource_kind == "retained-snapshot" {
+            return Err(Error::snapshot_cleanup(format!(
+                "refusing reconciler deletion of retained ZFS snapshot {}",
+                target.identity
+            )));
+        }
+        let expected_kind_matches = match target.resource_kind.as_str() {
+            "clone" => !target.identity.contains('@'),
+            "snapshot" => target.identity.contains('@'),
+            _ => false,
+        };
+        if !expected_kind_matches {
+            return Err(Error::snapshot_cleanup(format!(
+                "refusing ZFS deletion with inconsistent resource kind for {}",
+                target.identity
+            )));
+        }
+        let Some(actual) = self.local_identity(&target.identity)? else {
+            return Ok(DestroyOutcome::AlreadyGone);
+        };
+        let lease_expires_epoch = target
+            .lease_expires_at
+            .and_then(|expiry| expiry.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs());
+        let expected = match (
+            target.deployment_id.as_ref(),
+            target.owning_branch_id.as_ref(),
+            target.lease_id.as_ref(),
+            lease_expires_epoch,
+        ) {
+            (Some(owner), Some(branch), Some(lease_id), Some(lease_expires_epoch)) => {
+                LocalZfsIdentity {
+                    owner: owner.clone(),
+                    branch: branch.clone(),
+                    lease_id: lease_id.clone(),
+                    lease_expires_epoch,
+                    lifecycle: ZfsLifecycle::EphemeralWorkspace,
+                }
+            }
+            _ => {
+                return Err(Error::snapshot_cleanup(format!(
+                    "refusing ZFS deletion without complete durable identity for {}",
+                    target.identity
+                )));
+            }
+        };
+        if actual != expected {
+            return Err(Error::snapshot_cleanup(format!(
+                "refusing ZFS deletion after local identity changed for {}",
+                target.identity
+            )));
+        }
+        let expected_creation = target
+            .creation_time
+            .and_then(|creation| creation.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .filter(|creation| *creation > 0)
+            .ok_or_else(|| {
+                Error::snapshot_cleanup(format!(
+                    "refusing ZFS deletion without positive creation evidence for {}",
+                    target.identity
+                ))
+            })?;
+        if self.local_creation_epoch(&target.identity)? != Some(expected_creation) {
+            return Err(Error::snapshot_cleanup(format!(
+                "refusing ZFS deletion after creation evidence changed for {}",
+                target.identity
+            )));
+        }
+
+        // Exact targets only. Descendants are never authorized by this
+        // resource's identity and therefore must never be recursively removed.
         let args: Vec<&str> = if target.resource_kind == "clone" {
             let _ = self.runner.run("zfs", &["unmount", &target.identity]);
-            vec!["destroy", "-r", &target.identity]
+            vec!["destroy", &target.identity]
         } else {
             vec!["destroy", &target.identity]
         };
@@ -415,6 +944,132 @@ impl ResourceProvider for ZfsResourceProvider {
                 out.stderr.trim()
             )))
         }
+    }
+
+    async fn destroy_all(
+        &self,
+        resources: &[DiscoveredResource],
+    ) -> Result<Vec<(String, DestroyOutcome)>> {
+        let clone = resources.iter().find(|resource| resource.resource_kind == "clone");
+        let snapshot = resources.iter().find(|resource| resource.resource_kind == "snapshot");
+        if resources.len() != 2 || clone.is_none() || snapshot.is_none() {
+            return Err(Error::snapshot_cleanup(
+                "refusing to destroy mixed or incomplete ZFS resource closure",
+            ));
+        }
+        let clone = clone.expect("checked above");
+        let snapshot = snapshot.expect("checked above");
+        let expected = |resource: &DiscoveredResource| -> Result<LocalZfsIdentity> {
+            let lease_expires_epoch = resource
+                .lease_expires_at
+                .and_then(|expiry| expiry.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .filter(|expiry| *expiry > 0);
+            match (
+                resource.deployment_id.as_ref(),
+                resource.owning_branch_id.as_ref(),
+                resource.lease_id.as_ref(),
+                lease_expires_epoch,
+            ) {
+                (Some(owner), Some(branch), Some(lease_id), Some(lease_expires_epoch))
+                    if !owner.is_empty() && !branch.is_empty() && !lease_id.is_empty() =>
+                {
+                    Ok(LocalZfsIdentity {
+                        owner: owner.clone(),
+                        branch: branch.clone(),
+                        lease_id: lease_id.clone(),
+                        lease_expires_epoch,
+                        lifecycle: ZfsLifecycle::EphemeralWorkspace,
+                    })
+                }
+                _ => Err(Error::snapshot_cleanup(
+                    "refusing to destroy ZFS closure without complete positive identity",
+                )),
+            }
+        };
+        let clone_expected = expected(clone)?;
+        let snapshot_expected = expected(snapshot)?;
+        if clone_expected != snapshot_expected {
+            return Err(Error::snapshot_cleanup(
+                "refusing to destroy ZFS closure with mixed member identity",
+            ));
+        }
+
+        let clone_actual = self.local_identity(&clone.identity)?;
+        let snapshot_actual = self.local_identity(&snapshot.identity)?;
+        match (clone_actual, snapshot_actual) {
+            (None, None) => {
+                return Ok(vec![
+                    (clone.identity.clone(), DestroyOutcome::AlreadyGone),
+                    (snapshot.identity.clone(), DestroyOutcome::AlreadyGone),
+                ]);
+            }
+            (Some(clone_actual), Some(snapshot_actual))
+                if clone_actual == clone_expected && snapshot_actual == snapshot_expected =>
+            {
+                let expected_creation = |resource: &DiscoveredResource| {
+                    resource
+                        .creation_time
+                        .and_then(|creation| creation.duration_since(UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_secs())
+                        .filter(|creation| *creation > 0)
+                        .ok_or_else(|| {
+                            Error::snapshot_cleanup(
+                                "refusing to destroy ZFS closure without positive creation evidence",
+                            )
+                        })
+                };
+                let clone_creation = expected_creation(clone)?;
+                let snapshot_creation = expected_creation(snapshot)?;
+                if self.local_creation_epoch(&clone.identity)? != Some(clone_creation)
+                    || self.local_creation_epoch(&snapshot.identity)? != Some(snapshot_creation)
+                    || self.local_origin(&clone.identity)?.as_deref()
+                        != Some(snapshot.identity.as_str())
+                {
+                    return Err(Error::snapshot_cleanup(
+                        "refusing to destroy ZFS closure after creation or origin mismatch",
+                    ));
+                }
+            }
+            _ => {
+                return Err(Error::snapshot_cleanup(
+                    "refusing to destroy ZFS closure after identity or origin mismatch",
+                ));
+            }
+        }
+
+        let clone_outcome = self.destroy(clone).await?;
+        let snapshot_outcome = self.destroy(snapshot).await?;
+        Ok(vec![
+            (clone.identity.clone(), clone_outcome),
+            (snapshot.identity.clone(), snapshot_outcome),
+        ])
+    }
+
+    async fn durable_data_present(&self, target: &ReestablishTarget) -> Result<bool> {
+        let mut candidates = Vec::new();
+        if let Some(identity) = target.identity.as_deref().filter(|value| !value.trim().is_empty())
+        {
+            candidates.push(identity.to_string());
+        }
+        if !target.planned_name.trim().is_empty()
+            && !candidates.iter().any(|name| name == &target.planned_name)
+        {
+            candidates.push(target.planned_name.clone());
+        }
+        if let Some((dataset, _)) = zfs_clone_base_dataset(&target.planned_name) {
+            let snapshot = plan_snapshot_name(dataset, &target.branch_id);
+            if !candidates.iter().any(|name| name == &snapshot) {
+                candidates.push(snapshot);
+            }
+        }
+
+        for candidate in candidates {
+            if self.exact_resource_exists(&candidate)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn health(&self) -> ProviderHealth {
@@ -437,7 +1092,22 @@ pub fn zfs_owner_properties(owner: &OwnerTags) -> Vec<String> {
 mod tests {
     use super::super::CommandResult;
     use super::*;
+    use std::collections::HashSet;
     use std::sync::Mutex;
+
+    fn test_log(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after UNIX_EPOCH")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ah-test-zfs-identity-{name}-{}-{nanos}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, format!("zfs identity regression: {name}\n"))
+            .expect("write test log");
+        path
+    }
 
     /// A fake `zfs` runner that records the argument vectors it was asked to
     /// run and replies with scripted results, so provider logic is exercised
@@ -446,9 +1116,23 @@ mod tests {
         calls: Mutex<Vec<Vec<String>>>,
         /// stdout returned for `zfs list …` inventory queries.
         list_stdout: String,
+        /// stdout returned for exact `zfs get` identity validation.
+        get_stdout: String,
+        /// Optional per-target identity responses for mixed-closure tests.
+        get_stdout_by_name: std::collections::HashMap<String, String>,
+        /// stdout returned for exact clone-origin validation.
+        origin_stdout: String,
+        /// stdout returned for exact creation-time validation.
+        creation_stdout: String,
+        /// When set, exact existence probes succeed only for these names.
+        existing_names: Option<HashSet<String>>,
+        /// Exact existence probes that must fail with a control-plane error.
+        existence_errors: std::collections::HashMap<String, String>,
         /// When true, every `zfs list <name>` existence probe reports "absent"
         /// and every `zfs destroy` reports "dataset does not exist".
         everything_absent: bool,
+        /// Exact destroy targets that should fail after being recorded.
+        fail_destroy_targets: HashSet<String>,
     }
 
     impl FakeZfs {
@@ -456,7 +1140,14 @@ mod tests {
             Self {
                 calls: Mutex::new(Vec::new()),
                 list_stdout: String::new(),
+                get_stdout: String::new(),
+                get_stdout_by_name: std::collections::HashMap::new(),
+                origin_stdout: String::new(),
+                creation_stdout: "creation\t1700000000\t-\n".to_string(),
+                existing_names: None,
+                existence_errors: std::collections::HashMap::new(),
                 everything_absent: false,
+                fail_destroy_targets: HashSet::new(),
             }
         }
         fn absent() -> Self {
@@ -485,12 +1176,44 @@ mod tests {
                     stderr: String::new(),
                 };
             }
+            if args.first() == Some(&"get") {
+                return if self.everything_absent {
+                    CommandResult::failure("dataset does not exist")
+                } else if args.contains(&"origin") {
+                    CommandResult {
+                        success: true,
+                        stdout: self.origin_stdout.clone(),
+                        stderr: String::new(),
+                    }
+                } else if args.contains(&"creation") {
+                    CommandResult {
+                        success: true,
+                        stdout: self.creation_stdout.clone(),
+                        stderr: String::new(),
+                    }
+                } else {
+                    CommandResult {
+                        success: true,
+                        stdout: args
+                            .last()
+                            .and_then(|name| self.get_stdout_by_name.get(*name))
+                            .cloned()
+                            .unwrap_or_else(|| self.get_stdout.clone()),
+                        stderr: String::new(),
+                    }
+                };
+            }
             if args.first() == Some(&"destroy") {
                 return if self.everything_absent {
                     CommandResult::failure(format!(
                         "cannot open '{}': dataset does not exist",
                         args.last().unwrap()
                     ))
+                } else if args
+                    .last()
+                    .is_some_and(|target| self.fail_destroy_targets.contains(*target))
+                {
+                    CommandResult::failure("simulated exact destroy failure")
                 } else {
                     CommandResult {
                         success: true,
@@ -501,7 +1224,14 @@ mod tests {
             }
             if joined.starts_with("list ") {
                 // existence probe: `zfs list -H -o name <name>`
-                return if self.everything_absent {
+                if let Some(error) = args.last().and_then(|name| self.existence_errors.get(*name)) {
+                    return CommandResult::failure(error.clone());
+                }
+                let target_exists = self
+                    .existing_names
+                    .as_ref()
+                    .is_none_or(|names| args.last().is_some_and(|name| names.contains(*name)));
+                return if self.everything_absent || !target_exists {
                     CommandResult::failure("dataset does not exist")
                 } else {
                     CommandResult {
@@ -555,14 +1285,19 @@ mod tests {
 
         // 3. Round-trip through inventory: feed a `zfs list` fixture containing
         //    the planned names back through the provider's inventory parse and
-        //    recover the same branch id. One row has the `ah:owner`/`ah:branch`
-        //    properties (authoritative); the snapshot row has them unset (`-`)
-        //    and is adopted by name alone.
+        //    recover the same branch id from complete durable ownership.
         let deployment = "deployment-xyz";
         let mut runner = FakeZfs::new();
         runner.list_stdout = format!(
-            "{clone}\t{branch}\t{deployment}\t1700000100\n",
+            "{clone}\t{branch}\t{deployment}\tlease-1\t1700000200\t{ZFS_EPHEMERAL_WORKSPACE}\t1700000000\n",
             clone = plan.planned_name
+        );
+        runner.get_stdout = format!(
+            "ah:owner\t{deployment}\tlocal\n\
+             ah:branch\t{branch}\tlocal\n\
+             ah:lease-id\tlease-1\tlocal\n\
+             ah:lease-expires\t1700000200\tlocal\n\
+             ah:lifecycle\t{ZFS_EPHEMERAL_WORKSPACE}\tlocal\n"
         );
         let clone_provider =
             ZfsResourceProvider::with_runner("tank/agent-harbor/work", Arc::new(runner));
@@ -578,15 +1313,168 @@ mod tests {
             "a clone is a child, destroyed before its snapshot"
         );
 
-        // A snapshot row with UNSET properties is still adopted by name (R3
-        // DB-less discovery).
-        let snap_rows = parse_zfs_inventory_output(&format!("{snapshot}\t-\t-\t1700000000\n"));
+        // An untagged AH-looking snapshot is not recovered automatically: a
+        // user may use the same spelling, so name-only deletion is unsafe.
+        let snap_rows =
+            parse_zfs_inventory_output(&format!("{snapshot}\t-\t-\t-\t-\t-\t1700000000\n"));
+        assert!(zfs_row_to_discovered(&snap_rows[0], deployment).is_none());
+
+        let snap_rows = parse_zfs_inventory_output(&format!(
+            "{snapshot}\t{branch}\t{deployment}\tlease-1\t1700000200\t{ZFS_EPHEMERAL_WORKSPACE}\t1700000000\n"
+        ));
         let snap = zfs_row_to_discovered(&snap_rows[0], deployment).expect("snapshot discovered");
         assert_eq!(snap.owning_branch_id.as_deref(), Some(branch));
-        assert_eq!(snap.deployment_id, None);
+        assert_eq!(snap.deployment_id.as_deref(), Some(deployment));
         assert_eq!(
             snap.teardown_rank, 1,
             "a snapshot is a parent, destroyed after its clone"
+        );
+        let retained_rows = parse_zfs_inventory_output(&format!(
+            "{snapshot}\t{branch}\t{deployment}\tretained-lease\t1700000200\t{ZFS_RETAINED_SNAPSHOT}\t1700000000\n"
+        ));
+        assert!(
+            zfs_row_to_discovered(&retained_rows[0], deployment).is_none(),
+            "retained SnapshotRefs must not enter reconciler teardown inventory"
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_resource_provider_stamps_ephemeral_lifecycle_in_atomic_create_commands() {
+        let _log = std::fs::File::create(format!(
+            "/tmp/ah-test-zfs-atomic-lifecycle-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after UNIX_EPOCH")
+                .as_nanos(),
+        ))
+        .expect("create test log");
+        let runner = Arc::new(FakeZfs::absent());
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+        let plan = provider.plan("branch-1");
+        provider
+            .create(
+                &plan,
+                &OwnerTags {
+                    branch_id: "branch-1".to_string(),
+                    deployment_id: "ah-local".to_string(),
+                },
+            )
+            .await
+            .expect("atomic ZFS allocation");
+        let allocations: Vec<Vec<String>> = runner
+            .recorded()
+            .into_iter()
+            .filter(|call| matches!(call.get(1).map(String::as_str), Some("snapshot" | "clone")))
+            .collect();
+        assert_eq!(allocations.len(), 2);
+        for command in allocations {
+            assert!(
+                command
+                    .windows(2)
+                    .any(|args| args == ["-o", "ah:lifecycle=ephemeral-workspace"]),
+                "lifecycle must be part of the allocating zfs command: {command:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_fails_closed_when_exact_existence_probe_fails() {
+        let log = test_log("create-existence-probe-failure");
+        let mut fake = FakeZfs::new();
+        let clone = plan_clone_name("tank/work", "branch-1");
+        fake.existence_errors.insert(
+            clone.clone(),
+            "cannot open 'tank/work-ah_branch_branch-1': permission denied".to_string(),
+        );
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+        let plan = provider.plan("branch-1");
+
+        let error = provider
+            .create(
+                &plan,
+                &OwnerTags {
+                    deployment_id: "ah-local".to_string(),
+                    branch_id: "branch-1".to_string(),
+                },
+            )
+            .await
+            .expect_err("uncertain exact existence must stop allocation");
+
+        assert!(
+            error.to_string().contains("exact existence probe"),
+            "unexpected error: {error}; log={}",
+            log.display()
+        );
+        let calls = runner.recorded();
+        assert_eq!(
+            calls,
+            vec![vec![
+                "zfs".to_string(),
+                "list".to_string(),
+                "-H".to_string(),
+                "-o".to_string(),
+                "name".to_string(),
+                clone,
+            ]],
+            "probe failure must issue no snapshot or clone command; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_resource_provider_never_retags_a_name_collision() {
+        let log = test_log("name-collision-not-retagged");
+        let mut fake = FakeZfs::new();
+        fake.get_stdout = "ah:owner\tother-deployment\tlocal\n\
+                           ah:branch\tother-branch\tlocal\n\
+                           ah:lease-id\tother-lease\tlocal\n\
+                           ah:lease-expires\t1700000000\tlocal\n\
+                           ah:lifecycle\tephemeral-workspace\tlocal\n"
+            .to_string();
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+        let plan = provider.plan("branch-1");
+        let error = provider
+            .create(
+                &plan,
+                &OwnerTags {
+                    branch_id: "branch-1".to_string(),
+                    deployment_id: "ah-local".to_string(),
+                },
+            )
+            .await
+            .expect_err("foreign name collision must fail closed");
+        assert!(
+            error.to_string().contains("refusing to adopt"),
+            "unexpected collision error: {error}; log={}",
+            log.display()
+        );
+        assert!(
+            !runner
+                .recorded()
+                .iter()
+                .any(|call| call.get(1).map(String::as_str) == Some("set")),
+            "a matching name must never be retagged into AH ownership; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn local_identity_parser_rejects_inherited_lifecycle_authority() {
+        let log = test_log("inherited-lifecycle-rejected");
+        let output = "ah:owner\tah-local\tlocal\n\
+                      ah:branch\tbranch\tlocal\n\
+                      ah:lease-id\tlease\tlocal\n\
+                      ah:lease-expires\t1700000000\tlocal\n\
+                      ah:lifecycle\tephemeral-workspace\tinherited from tank/work\n";
+        let error = parse_local_zfs_identity(output, "tank/work/child")
+            .expect_err("inherited lifecycle must not authorize deletion");
+        assert!(
+            error.to_string().contains("inherited"),
+            "unexpected inherited-property error: {error}; log={}",
+            log.display()
         );
     }
 
@@ -603,6 +1491,8 @@ mod tests {
             identity: "tank/work-ah_branch_b1".to_string(),
             owning_branch_id: Some("b1".to_string()),
             deployment_id: Some("dep".to_string()),
+            lease_id: Some("lease-1".to_string()),
+            lease_expires_at: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_200)),
             creation_time: None,
             teardown_rank: 0,
         };
@@ -612,6 +1502,8 @@ mod tests {
             identity: "tank/work@ah_snapshot_b1".to_string(),
             owning_branch_id: Some("b1".to_string()),
             deployment_id: Some("dep".to_string()),
+            lease_id: Some("lease-1".to_string()),
+            lease_expires_at: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_200)),
             creation_time: None,
             teardown_rank: 1,
         };
@@ -645,19 +1537,50 @@ mod tests {
             ]
         );
 
-        // The recorded `zfs destroy` calls confirm the clone was destroyed
-        // strictly before the snapshot.
-        let destroys: Vec<String> = runner
+        // The identity probes confirm destroy_all visits the clone before the
+        // snapshot even though both have already disappeared. No unchecked
+        // destroy command may run after an absent identity probe.
+        let probes: Vec<String> = runner
             .recorded()
             .into_iter()
-            .filter(|call| call.get(1).map(String::as_str) == Some("destroy"))
+            .filter(|call| call.get(1).map(String::as_str) == Some("get"))
             .map(|call| call.last().cloned().unwrap_or_default())
             .collect();
-        let clone_pos = destroys.iter().position(|d| d.contains("-ah_branch_b1"));
-        let snap_pos = destroys.iter().position(|d| d.contains("@ah_snapshot_b1"));
+        assert_eq!(
+            probes,
+            vec!["tank/work-ah_branch_b1", "tank/work@ah_snapshot_b1"],
+            "clone (child) must be checked before snapshot (parent)"
+        );
         assert!(
-            clone_pos < snap_pos,
-            "clone (child) must be destroyed before snapshot (parent): {destroys:?}"
+            !runner
+                .recorded()
+                .iter()
+                .any(|call| call.get(1).map(String::as_str) == Some("destroy")),
+            "an absent identity probe must not be followed by an unchecked destroy"
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_probe_finds_snapshot_when_strict_inventory_omits_the_closure() {
+        let log = test_log("durable-probe-snapshot-only-closure");
+        let branch = "branch-1";
+        let clone = plan_clone_name("tank/work", branch);
+        let snapshot = plan_snapshot_name("tank/work", branch);
+        let mut fake = FakeZfs::new();
+        fake.existing_names = Some([snapshot.clone()].into_iter().collect());
+        let provider = ZfsResourceProvider::with_runner("tank/work", Arc::new(fake));
+        let target = ReestablishTarget {
+            branch_id: branch.to_string(),
+            deployment_id: "ah-local".to_string(),
+            identity: Some(clone.clone()),
+            planned_name: clone,
+            resource_kind: "clone".to_string(),
+        };
+
+        assert!(
+            provider.durable_data_present(&target).await.expect("exact durable-data probe"),
+            "an origin snapshot that survives its clone must keep the durable intent non-terminal; log={}",
+            log.display()
         );
     }
 
@@ -685,8 +1608,429 @@ mod tests {
 
     #[test]
     fn foreign_deployment_rows_are_skipped() {
-        let rows = parse_zfs_inventory_output("tank/x-ah_branch_b1\tb1\tOTHER_DEP\t1700000000\n");
+        let rows = parse_zfs_inventory_output(
+            "tank/x-ah_branch_b1\tb1\tOTHER_DEP\tlease\t1700000000\tephemeral-workspace\t1700000000\n",
+        );
         assert!(zfs_row_to_discovered(&rows[0], "MY_DEP").is_none());
         assert!(zfs_row_to_discovered(&rows[0], "OTHER_DEP").is_some());
+    }
+
+    #[test]
+    fn inventory_parser_fails_closed_for_partial_or_unknown_lifecycle_rows() {
+        let _log = std::fs::File::create(format!(
+            "/tmp/ah-test-zfs-inventory-lifecycle-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after UNIX_EPOCH")
+                .as_nanos(),
+        ))
+        .expect("create test log");
+        let rows = parse_zfs_inventory_output(
+            "tank/work@ah_session_keep\tbranch\tdep\tlease\t1\tretained-snapshot\t2\n\
+             tank/work@ah_snapshot_old\tbranch\tdep\tlease\t1\t-\t2\n\
+             tank/work@ah_snapshot_unknown\tbranch\tdep\tlease\t1\tunsafe\t2\n\
+             tank/work@ah_snapshot_legacy\tbranch\tdep\tlease\t1\t2\n",
+        );
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].lifecycle, Some(ZfsLifecycle::RetainedSnapshot));
+        assert!(rows[1].lifecycle.is_none());
+        assert!(rows[2].lifecycle.is_none());
+        assert!(rows[3].lifecycle.is_none());
+        assert!(zfs_row_to_discovered(&rows[1], "dep").is_none());
+        assert!(zfs_row_to_discovered(&rows[2], "dep").is_none());
+        assert!(zfs_row_to_discovered(&rows[3], "dep").is_none());
+    }
+
+    fn local_identity_fixture(expiry: &str) -> String {
+        format!(
+            "ah:owner\tah-local\tlocal\n\
+             ah:branch\tbranch-1\tlocal\n\
+             ah:lease-id\tzfs:clone:tank/work:branch-1\tlocal\n\
+             ah:lease-expires\t{expiry}\tlocal\n\
+             ah:lifecycle\tephemeral-workspace\tlocal\n"
+        )
+    }
+
+    fn closure_member(kind: &str, identity: &str) -> DiscoveredResource {
+        DiscoveredResource {
+            kind: ResourceProviderKind::Zfs,
+            resource_kind: kind.to_string(),
+            identity: identity.to_string(),
+            owning_branch_id: Some("branch-1".to_string()),
+            deployment_id: Some("ah-local".to_string()),
+            lease_id: Some("zfs:clone:tank/work:branch-1".to_string()),
+            lease_expires_at: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_200)),
+            creation_time: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            teardown_rank: if kind == "clone" { 0 } else { 1 },
+        }
+    }
+
+    #[tokio::test]
+    async fn allocation_replay_reuses_snapshot_lease_expiry_verbatim() {
+        let log = test_log("replay-stable-expiry");
+        let snapshot = "tank/work@ah_snapshot_branch-1";
+        let clone = "tank/work-ah_branch_branch-1";
+        let mut fake = FakeZfs::new();
+        fake.existing_names = Some(HashSet::from([snapshot.to_string()]));
+        fake.get_stdout = local_identity_fixture("1700000200");
+        fake.origin_stdout = format!("{snapshot}\n");
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+        let plan = provider.plan("branch-1");
+
+        provider
+            .create(
+                &plan,
+                &OwnerTags {
+                    branch_id: "branch-1".to_string(),
+                    deployment_id: "ah-local".to_string(),
+                },
+            )
+            .await
+            .expect("snapshot-only replay must complete the closure");
+
+        let allocations: Vec<Vec<String>> = runner
+            .recorded()
+            .into_iter()
+            .filter(|call| matches!(call.get(1).map(String::as_str), Some("snapshot" | "clone")))
+            .collect();
+        assert_eq!(
+            allocations,
+            vec![vec![
+                "zfs",
+                "clone",
+                "-o",
+                "ah:owner=ah-local",
+                "-o",
+                "ah:branch=branch-1",
+                "-o",
+                "ah:lease-id=zfs:clone:tank/work:branch-1",
+                "-o",
+                "ah:lease-expires=1700000200",
+                "-o",
+                "ah:lifecycle=ephemeral-workspace",
+                snapshot,
+                clone,
+            ]],
+            "replay must preserve the literal persisted expiry; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_clone_replay_rejects_wrong_origin_without_allocation() {
+        let log = test_log("replay-wrong-origin-no-command");
+        let snapshot = "tank/work@ah_snapshot_branch-1";
+        let clone = "tank/work-ah_branch_branch-1";
+        let mut fake = FakeZfs::new();
+        fake.existing_names = Some(HashSet::from([snapshot.to_string(), clone.to_string()]));
+        fake.get_stdout = local_identity_fixture("1700000200");
+        fake.origin_stdout = "tank/work@unrelated\n".to_string();
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+
+        let error = provider
+            .create(
+                &provider.plan("branch-1"),
+                &OwnerTags {
+                    branch_id: "branch-1".to_string(),
+                    deployment_id: "ah-local".to_string(),
+                },
+            )
+            .await
+            .expect_err("wrong origin must fail closed");
+        assert!(error.to_string().contains("origin snapshot identity or relation"));
+        assert!(
+            !runner.recorded().iter().any(|call| {
+                matches!(
+                    call.get(1).map(String::as_str),
+                    Some("snapshot" | "clone" | "destroy" | "unmount")
+                )
+            }),
+            "wrong-origin replay must issue no mutating command; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_clone_replay_rejects_origin_identity_mismatch_without_allocation() {
+        let log = test_log("replay-origin-identity-mismatch-no-command");
+        let snapshot = "tank/work@ah_snapshot_branch-1";
+        let clone = "tank/work-ah_branch_branch-1";
+        let mut fake = FakeZfs::new();
+        fake.existing_names = Some(HashSet::from([snapshot.to_string(), clone.to_string()]));
+        fake.get_stdout = local_identity_fixture("1700000200");
+        fake.get_stdout_by_name.insert(
+            snapshot.to_string(),
+            local_identity_fixture("1700000200").replace(
+                "ah:branch\tbranch-1\tlocal",
+                "ah:branch\tdifferent-branch\tlocal",
+            ),
+        );
+        fake.origin_stdout = format!("{snapshot}\n");
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+
+        provider
+            .create(
+                &provider.plan("branch-1"),
+                &OwnerTags {
+                    branch_id: "branch-1".to_string(),
+                    deployment_id: "ah-local".to_string(),
+                },
+            )
+            .await
+            .expect_err("origin identity mismatch must fail closed");
+        assert!(
+            !runner.recorded().iter().any(|call| {
+                matches!(
+                    call.get(1).map(String::as_str),
+                    Some("snapshot" | "clone" | "destroy" | "unmount")
+                )
+            }),
+            "identity-mismatched replay must issue no mutating command; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn reconciler_inventory_rejects_inherited_authority_before_discovery() {
+        let log = test_log("inventory-inherited-authority");
+        let mut fake = FakeZfs::new();
+        fake.list_stdout = "tank/work-ah_branch_branch-1\tbranch-1\tah-local\tzfs:clone:tank/work:branch-1\t1700000200\tephemeral-workspace\t1700000000\n".to_string();
+        fake.get_stdout = local_identity_fixture("1700000200").replace(
+            "ah:owner\tah-local\tlocal",
+            "ah:owner\tah-local\tinherited from tank",
+        );
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+
+        let error = provider
+            .inventory("ah-local")
+            .await
+            .expect_err("inherited deletion authority must not enter reconciler grouping");
+        assert!(error.to_string().contains("inherited"));
+        assert!(
+            !runner.recorded().iter().any(|call| {
+                matches!(call.get(1).map(String::as_str), Some("destroy" | "unmount"))
+            }),
+            "inventory rejection must not mutate ZFS; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn local_identity_rejects_zero_negative_and_malformed_expiry() {
+        let log = test_log("invalid-expiries");
+        for expiry in ["0", "-1", "not-an-epoch", "9223372036854775808"] {
+            let error = parse_local_zfs_identity(&local_identity_fixture(expiry), "tank/work")
+                .expect_err("invalid expiry must fail closed");
+            assert!(
+                error.to_string().contains("invalid ah:lease-expires"),
+                "expiry={expiry}; error={error}; log={}",
+                log.display()
+            );
+        }
+    }
+
+    #[test]
+    fn local_authority_parsers_reject_duplicate_received_default_and_ambiguous_rows() {
+        let log = test_log("local-authority-adversarial-parser");
+        for source in ["received", "default"] {
+            let output = local_identity_fixture("1700000200").replace(
+                "ah:owner\tah-local\tlocal",
+                &format!("ah:owner\tah-local\t{source}"),
+            );
+            assert!(
+                parse_local_zfs_identity(&output, "tank/work").is_err(),
+                "source={source}; log={}",
+                log.display()
+            );
+        }
+
+        let duplicate = format!(
+            "{}ah:owner\tah-local\tlocal\n",
+            local_identity_fixture("1700000200")
+        );
+        assert!(
+            parse_local_zfs_identity(&duplicate, "tank/work").is_err(),
+            "duplicate authority row must fail; log={}",
+            log.display()
+        );
+        assert!(
+            parse_local_zfs_identity(
+                &local_identity_fixture("1700000200").replace(
+                    "ah:branch\tbranch-1\tlocal",
+                    "ah:branch\tbranch-1\tlocal\textra",
+                ),
+                "tank/work",
+            )
+            .is_err(),
+            "extra tab field must fail; log={}",
+            log.display()
+        );
+
+        for creation in [
+            "creation\t0\t-\n",
+            "creation\t-1\t-\n",
+            "creation\t9223372036854775808\t-\n",
+            "creation\t1700000000\tdefault\n",
+            "creation\t1700000000\t-\ncreation\t1700000000\t-\n",
+        ] {
+            assert!(
+                parse_local_zfs_creation(creation, "tank/work").is_err(),
+                "creation={creation:?}; log={}",
+                log.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciler_inventory_rejects_duplicate_rows_before_authority_commands() {
+        let log = test_log("inventory-duplicate-exact-no-mutation");
+        let row = "tank/work-ah_branch_branch-1\tbranch-1\tah-local\tlease\t1700000200\tephemeral-workspace\t1700000000\n";
+        let mut fake = FakeZfs::new();
+        fake.list_stdout = format!("{row}{row}");
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+
+        provider
+            .inventory("ah-local")
+            .await
+            .expect_err("duplicate rows must fail closed");
+        assert_eq!(
+            runner.recorded(),
+            vec![vec![
+                "zfs",
+                "list",
+                "-H",
+                "-p",
+                "-t",
+                "filesystem",
+                "-o",
+                "name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation",
+            ]],
+            "duplicate inventory must stop before any authority or mutation command; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_all_rejects_mixed_closure_before_any_zfs_command() {
+        let log = test_log("destroy-all-mixed-no-command");
+        let runner = Arc::new(FakeZfs::new());
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+        let clone = closure_member("clone", "tank/work-ah_branch_branch-1");
+        let mut snapshot = closure_member("snapshot", "tank/work@ah_snapshot_branch-1");
+        snapshot.lease_id = Some("different-lease".to_string());
+
+        provider
+            .destroy_all(&[clone, snapshot])
+            .await
+            .expect_err("mixed closure must fail closed");
+        assert!(
+            runner.recorded().is_empty(),
+            "mixed closure must issue no command at all; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_all_rejects_creation_mismatch_before_mutation() {
+        let log = test_log("destroy-all-creation-mismatch-no-mutation");
+        let clone_name = "tank/work-ah_branch_branch-1";
+        let snapshot_name = "tank/work@ah_snapshot_branch-1";
+        let mut fake = FakeZfs::new();
+        fake.get_stdout = local_identity_fixture("1700000200");
+        fake.creation_stdout = "creation\t1700000001\t-\n".to_string();
+        fake.origin_stdout = format!("{snapshot_name}\n");
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+
+        provider
+            .destroy_all(&[
+                closure_member("clone", clone_name),
+                closure_member("snapshot", snapshot_name),
+            ])
+            .await
+            .expect_err("creation mismatch must fail whole-closure preflight");
+        assert!(
+            !runner.recorded().iter().any(|call| {
+                matches!(call.get(1).map(String::as_str), Some("unmount" | "destroy"))
+            }),
+            "creation mismatch must issue no mutating command; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_all_uses_exact_non_recursive_clone_then_origin_commands() {
+        let log = test_log("destroy-all-exact-argv");
+        let clone_name = "tank/work-ah_branch_branch-1";
+        let snapshot_name = "tank/work@ah_snapshot_branch-1";
+        let mut fake = FakeZfs::new();
+        fake.get_stdout = local_identity_fixture("1700000200");
+        fake.origin_stdout = format!("{snapshot_name}\n");
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+
+        provider
+            .destroy_all(&[
+                closure_member("snapshot", snapshot_name),
+                closure_member("clone", clone_name),
+            ])
+            .await
+            .expect("valid exact closure deletion");
+        let mutations: Vec<Vec<String>> = runner
+            .recorded()
+            .into_iter()
+            .filter(|call| matches!(call.get(1).map(String::as_str), Some("unmount" | "destroy")))
+            .collect();
+        assert_eq!(
+            mutations,
+            vec![
+                vec!["zfs", "unmount", clone_name],
+                vec!["zfs", "destroy", clone_name],
+                vec!["zfs", "destroy", snapshot_name],
+            ],
+            "valid teardown must be exact, clone-first, and non-recursive; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_all_clone_failure_never_attempts_snapshot_destroy() {
+        let log = test_log("destroy-all-clone-failure-preserves-origin");
+        let clone_name = "tank/work-ah_branch_branch-1";
+        let snapshot_name = "tank/work@ah_snapshot_branch-1";
+        let mut fake = FakeZfs::new();
+        fake.get_stdout = local_identity_fixture("1700000200");
+        fake.origin_stdout = format!("{snapshot_name}\n");
+        fake.fail_destroy_targets.insert(clone_name.to_string());
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::with_runner("tank/work", runner.clone());
+
+        provider
+            .destroy_all(&[
+                closure_member("snapshot", snapshot_name),
+                closure_member("clone", clone_name),
+            ])
+            .await
+            .expect_err("clone failure must fail closure teardown");
+        let mutations: Vec<Vec<String>> = runner
+            .recorded()
+            .into_iter()
+            .filter(|call| matches!(call.get(1).map(String::as_str), Some("unmount" | "destroy")))
+            .collect();
+        assert_eq!(
+            mutations,
+            vec![
+                vec!["zfs", "unmount", clone_name],
+                vec!["zfs", "destroy", clone_name],
+            ],
+            "snapshot destroy must not be attempted after clone failure; log={}",
+            log.display()
+        );
     }
 }

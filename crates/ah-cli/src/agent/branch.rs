@@ -917,6 +917,8 @@ mod tests {
             identity: identity.to_string(),
             owning_branch_id: branch.map(str::to_string),
             deployment_id: dep.map(str::to_string),
+            lease_id: None,
+            lease_expires_at: None,
             creation_time: ct,
             teardown_rank: 0,
         }

@@ -1771,6 +1771,11 @@ test-fs-snapshots: build-daemon-tests
 test-fs-snapshots-unit:
     cargo test --package ah-fs-snapshots
 
+# Verify that test-residue cleanup stays within the configured ZFS scope and
+# never widens an exact destroy into a recursive operation.
+test-zfs-cleanup-scope:
+    scripts/tests/test-zfs-cleanup-scope.sh
+
 # Run all spec linting/validation in one go
 lint-specs:
     scripts/lint-specs.sh

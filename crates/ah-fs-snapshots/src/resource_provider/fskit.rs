@@ -269,6 +269,8 @@ impl FskitResourceProvider {
                     owning_branch_id: att.owning_branch_id,
                     // ah-owner is the cache-dir scope, not a per-deployment tag.
                     deployment_id: None,
+                    lease_id: None,
+                    lease_expires_at: None,
                     creation_time,
                     // An attachment (child of the backing image, parent of a
                     // mount): mount=0, attachment=1, image=2.
@@ -630,6 +632,8 @@ mod tests {
             identity: "/dev/disk9".to_string(),
             owning_branch_id: Some("b".to_string()),
             deployment_id: None,
+            lease_id: None,
+            lease_expires_at: None,
             creation_time: None,
             teardown_rank: 1,
         };

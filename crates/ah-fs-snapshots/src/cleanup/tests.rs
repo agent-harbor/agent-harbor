@@ -12,7 +12,7 @@
 use super::*;
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_fs_snapshots_traits::Result as ProviderResult;
 use ah_notification_routing::model::{
@@ -41,6 +41,7 @@ struct FakeProvider {
     kind: ResourceProviderKind,
     inventory: Arc<Mutex<Vec<DiscoveredResource>>>,
     destroyed: Arc<Mutex<Vec<String>>>,
+    destroy_all_calls: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 impl FakeProvider {
@@ -49,10 +50,14 @@ impl FakeProvider {
             kind,
             inventory: Arc::new(Mutex::new(inv)),
             destroyed: Arc::new(Mutex::new(Vec::new())),
+            destroy_all_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
     fn destroyed(&self) -> Vec<String> {
         self.destroyed.lock().unwrap().clone()
+    }
+    fn destroy_all_calls(&self) -> Vec<Vec<String>> {
+        self.destroy_all_calls.lock().unwrap().clone()
     }
 }
 
@@ -98,9 +103,38 @@ impl ResourceProvider for FakeProvider {
             DestroyOutcome::AlreadyGone
         })
     }
+    async fn destroy_all(
+        &self,
+        resources: &[DiscoveredResource],
+    ) -> ProviderResult<Vec<(String, DestroyOutcome)>> {
+        self.destroy_all_calls
+            .lock()
+            .unwrap()
+            .push(resources.iter().map(|resource| resource.identity.clone()).collect());
+        let mut ordered = resources.to_vec();
+        ordered.sort_by_key(|resource| resource.teardown_rank);
+        let mut outcomes = Vec::with_capacity(ordered.len());
+        for resource in ordered {
+            let outcome = self.destroy(&resource).await?;
+            outcomes.push((resource.identity, outcome));
+        }
+        Ok(outcomes)
+    }
     async fn health(&self) -> ProviderHealth {
         ProviderHealth::Ok
     }
+}
+
+fn write_cleanup_test_log(name: &str, details: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join("ah-fs-snapshots-cleanup-tests");
+    std::fs::create_dir_all(&dir).expect("create cleanup test log directory");
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after UNIX_EPOCH")
+        .as_nanos();
+    let path = dir.join(format!("{name}-{}-{unique}.log", std::process::id()));
+    std::fs::write(&path, details).expect("write cleanup test log");
+    path
 }
 
 fn mk_res(
@@ -117,9 +151,21 @@ fn mk_res(
         identity: identity.to_string(),
         owning_branch_id: branch.map(str::to_string),
         deployment_id: Some("dep".to_string()),
+        lease_id: None,
+        lease_expires_at: None,
         creation_time,
         teardown_rank: rank,
     }
+}
+
+fn with_zfs_lease(
+    mut resource: DiscoveredResource,
+    lease_id: &str,
+    lease_expires_epoch: u64,
+) -> DiscoveredResource {
+    resource.lease_id = Some(lease_id.to_string());
+    resource.lease_expires_at = Some(UNIX_EPOCH + Duration::from_secs(lease_expires_epoch));
+    resource
 }
 
 fn candidate(
@@ -205,7 +251,7 @@ fn compute_candidates_classifies_abandoned_reclaimable_and_quarantined() {
     // A reclaimable-leak resource: matched to an intent whose owner is gone
     // WAY past the salvage window.
     let leak = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "clone",
         "pool/leak",
         Some("b-leak"),
@@ -225,7 +271,7 @@ fn compute_candidates_classifies_abandoned_reclaimable_and_quarantined() {
 
     // An abandoned-branch resource: owner idle 10h (> 7h abandonment) but < 24h salvage.
     let aband = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "clone",
         "pool/aband",
         Some("b-aband"),
@@ -245,7 +291,7 @@ fn compute_candidates_classifies_abandoned_reclaimable_and_quarantined() {
 
     // A live, recent branch: owner idle only 1h — NOT a candidate.
     let live = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "clone",
         "pool/live",
         Some("b-live"),
@@ -265,7 +311,7 @@ fn compute_candidates_classifies_abandoned_reclaimable_and_quarantined() {
 
     // A quarantined orphan: no intent, created 2h ago (> 1h age guard), seen in 2 scans.
     let orphan = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool/orphan",
         None,
@@ -274,7 +320,7 @@ fn compute_candidates_classifies_abandoned_reclaimable_and_quarantined() {
     );
 
     let inputs = vec![CandidateProviderInput {
-        kind: ResourceProviderKind::Zfs,
+        kind: ResourceProviderKind::AgentfsFuse,
         discovered: vec![leak.clone(), aband.clone(), live.clone(), orphan.clone()],
         intents: vec![leak_intent, aband_intent, live_intent],
         scan_counts: [("pool/orphan".to_string(), 2u32)].into_iter().collect(),
@@ -305,12 +351,61 @@ fn compute_candidates_classifies_abandoned_reclaimable_and_quarantined() {
 }
 
 #[test]
+fn compute_candidates_never_surfaces_zfs_for_individual_cleanup() {
+    let now = SystemTime::now();
+    let log = write_cleanup_test_log(
+        "compute-candidates-never-surfaces-zfs",
+        "ZFS candidates must remain on closure-authorized cleanup paths.\n",
+    );
+    let matched = mk_res(
+        ResourceProviderKind::Zfs,
+        "clone",
+        "pool/work",
+        Some("stale-branch"),
+        0,
+        Some(now - Duration::from_secs(48 * 3600)),
+    );
+    let orphan = mk_res(
+        ResourceProviderKind::Zfs,
+        "snapshot",
+        "pool/work@owned-but-intentless",
+        Some("orphan-branch"),
+        1,
+        Some(now - Duration::from_secs(48 * 3600)),
+    );
+    let inputs = vec![CandidateProviderInput {
+        kind: ResourceProviderKind::Zfs,
+        discovered: vec![matched, orphan],
+        intents: vec![IntentView {
+            intent_id: "stale-intent".to_string(),
+            branch_id: "stale-branch".to_string(),
+            identity: Some("pool/work".to_string()),
+            planned_name: "pool/work".to_string(),
+            token: "stale-token".to_string(),
+            has_identity: true,
+            owner_last_seen: now - Duration::from_secs(48 * 3600),
+            desired_terminated: false,
+        }],
+        scan_counts: [("pool/work@owned-but-intentless".to_string(), 10)].into_iter().collect(),
+        markers: Default::default(),
+    }];
+
+    let candidates = compute_cleanup_candidates(&inputs, &CleanupConfig::new("dep"), now);
+
+    assert!(
+        candidates.is_empty(),
+        "matched and unknown ZFS resources require an exact closure-validating path; log={}",
+        log.display()
+    );
+}
+
+#[test]
 fn compute_candidates_respects_quarantine_age_guard_and_markers() {
     let now = SystemTime::now();
     let cfg = CleanupConfig::new("dep");
     // Under-age orphan (created 5 min ago; age guard 1h) → not a candidate.
     let young = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool/young",
         None,
@@ -319,7 +414,7 @@ fn compute_candidates_respects_quarantine_age_guard_and_markers() {
     );
     // Old orphan but a restore marker is set → held, not surfaced.
     let marked = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool/marked",
         None,
@@ -327,7 +422,7 @@ fn compute_candidates_respects_quarantine_age_guard_and_markers() {
         Some(now - Duration::from_secs(7200)),
     );
     let inputs = vec![CandidateProviderInput {
-        kind: ResourceProviderKind::Zfs,
+        kind: ResourceProviderKind::AgentfsFuse,
         discovered: vec![young, marked],
         intents: vec![],
         scan_counts: [
@@ -497,20 +592,20 @@ async fn collect_cleanup_candidates_surfaces_quarantined_orphan_from_ledger() {
 
     // An AH-owned orphan created 2h ago (past the 1h age guard), no intent.
     let orphan = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool@orphan",
         None,
         1,
         Some(now - Duration::from_secs(7200)),
     );
-    let provider = FakeProvider::new(ResourceProviderKind::Zfs, vec![orphan.clone()]);
+    let provider = FakeProvider::new(ResourceProviderKind::AgentfsFuse, vec![orphan.clone()]);
     let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider)];
 
     // Record it as seen across two DISTINCT scans so scan_count reaches 2.
     let qstore = QuarantineStore::new(db.pool());
     let obs = ObservedUnknown {
-        orchestrator: ResourceProviderKind::Zfs.as_tag().to_string(),
+        orchestrator: ResourceProviderKind::AgentfsFuse.as_tag().to_string(),
         vm_id: "pool@orphan".to_string(),
         owner: "dep".to_string(),
         lease_id: None,
@@ -532,7 +627,7 @@ async fn collect_cleanup_candidates_surfaces_quarantined_orphan_from_ledger() {
     let db2 = Database::open_in_memory().await.expect("open db2");
     let q2 = QuarantineStore::new(db2.pool());
     q2.record_seen(&obs, "scan-1").await.expect("seen once");
-    let provider2 = FakeProvider::new(ResourceProviderKind::Zfs, vec![orphan]);
+    let provider2 = FakeProvider::new(ResourceProviderKind::AgentfsFuse, vec![orphan]);
     let providers2: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider2)];
     let cands2 = collect_cleanup_candidates(db2.pool(), &providers2, &cfg, now)
         .await
@@ -660,10 +755,10 @@ async fn e2e_inbox_multiselect_cleanup_executes_on_selected_subset() {
     let (router, store, _tmp) = fresh_router().await;
     let scope = "local";
 
-    // Three candidates across a ZFS provider: a clone (child, rank 0) + its
-    // snapshot (parent, rank 1) for branch A, and an unrelated orphan for branch B.
+    // Three candidates across a generic provider: a child (rank 0) + its
+    // parent (rank 1) for branch A, and an unrelated resource for branch B.
     let clone_a = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "clone",
         "pool/a-clone",
         Some("A"),
@@ -671,7 +766,7 @@ async fn e2e_inbox_multiselect_cleanup_executes_on_selected_subset() {
         None,
     );
     let snap_a = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool/a@snap",
         Some("A"),
@@ -679,7 +774,7 @@ async fn e2e_inbox_multiselect_cleanup_executes_on_selected_subset() {
         None,
     );
     let orphan_b = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool/b@snap",
         Some("B"),
@@ -687,7 +782,7 @@ async fn e2e_inbox_multiselect_cleanup_executes_on_selected_subset() {
         None,
     );
     let provider = FakeProvider::new(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         vec![clone_a.clone(), snap_a.clone(), orphan_b.clone()],
     );
     let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
@@ -779,6 +874,50 @@ async fn e2e_inbox_multiselect_cleanup_executes_on_selected_subset() {
     );
 }
 
+#[tokio::test]
+async fn inbox_cleanup_rejects_zfs_before_any_mutation() {
+    let log = write_cleanup_test_log(
+        "inbox-cleanup-rejects-zfs",
+        "A mixed candidate list must fail before the first generic resource is destroyed.\n",
+    );
+    let generic = candidate(
+        ResourceProviderKind::AgentfsFuse,
+        "generic-first",
+        0,
+        CleanupReason::ReclaimableLeak,
+    );
+    let zfs = candidate(
+        ResourceProviderKind::Zfs,
+        "pool/work",
+        1,
+        CleanupReason::ReclaimableLeak,
+    );
+    let generic_provider = FakeProvider::new(
+        ResourceProviderKind::AgentfsFuse,
+        vec![generic.resource.clone()],
+    );
+    let zfs_provider = FakeProvider::new(ResourceProviderKind::Zfs, vec![zfs.resource.clone()]);
+    let providers: Vec<Box<dyn ResourceProvider>> = vec![
+        Box::new(generic_provider.clone()),
+        Box::new(zfs_provider.clone()),
+    ];
+
+    let error = run_cleanup_on_candidates(&[generic, zfs], &providers)
+        .await
+        .expect_err("individually selectable ZFS cleanup must be rejected");
+
+    assert!(
+        error.to_string().contains("exact closure cleanup"),
+        "unexpected rejection: {error}; log={}",
+        log.display()
+    );
+    assert!(
+        generic_provider.destroyed().is_empty() && zfs_provider.destroyed().is_empty(),
+        "preflight failure must occur before any mutation; log={}",
+        log.display()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // M5 verification: ah branch rm reaps the full resource closure
 // ---------------------------------------------------------------------------
@@ -831,21 +970,29 @@ async fn e2e_branch_rm_reaps_full_resource_closure() {
     let zfs = FakeProvider::new(
         ResourceProviderKind::Zfs,
         vec![
-            mk_res(
-                ResourceProviderKind::Zfs,
-                "snapshot",
-                "pool@feat1",
-                Some("feat-1"),
-                1,
-                None,
+            with_zfs_lease(
+                mk_res(
+                    ResourceProviderKind::Zfs,
+                    "snapshot",
+                    "pool@feat1",
+                    Some("feat-1"),
+                    1,
+                    None,
+                ),
+                "lease-feat1",
+                2_000_000_000,
             ),
-            mk_res(
-                ResourceProviderKind::Zfs,
-                "clone",
-                "pool/feat1",
-                Some("feat-1"),
-                0,
-                None,
+            with_zfs_lease(
+                mk_res(
+                    ResourceProviderKind::Zfs,
+                    "clone",
+                    "pool/feat1",
+                    Some("feat-1"),
+                    0,
+                    None,
+                ),
+                "lease-feat1",
+                2_000_000_000,
             ),
         ],
     );
@@ -870,6 +1017,11 @@ async fn e2e_branch_rm_reaps_full_resource_closure() {
     // Children before parents WITHIN each provider (ranks ascending).
     assert_eq!(fskit_order, vec!["mnt-feat1", "att-feat1", "img-feat1"]);
     assert_eq!(zfs_order, vec!["pool/feat1", "pool@feat1"]);
+    assert_eq!(
+        zfs.destroy_all_calls(),
+        vec![vec!["pool/feat1".to_string(), "pool@feat1".to_string()]],
+        "ZFS closure must be submitted through one closure-validating call"
+    );
 
     // Globally, the observed order is rank-ascending (children before parents).
     let ranks: Vec<u8> = executed
@@ -890,6 +1042,97 @@ async fn e2e_branch_rm_reaps_full_resource_closure() {
     assert!(executed.iter().all(|e| e.outcome == DestroyOutcome::Destroyed));
 }
 
+#[tokio::test]
+async fn branch_rm_rejects_incomplete_zfs_closure_before_any_mutation() {
+    let log = write_cleanup_test_log(
+        "branch-rm-rejects-incomplete-zfs",
+        "An incomplete ZFS closure must prevent all branch cleanup mutation.\n",
+    );
+    let generic_resource = mk_res(
+        ResourceProviderKind::AgentfsFuse,
+        "attachment",
+        "generic-resource",
+        Some("feat-1"),
+        0,
+        None,
+    );
+    let incomplete_clone = with_zfs_lease(
+        mk_res(
+            ResourceProviderKind::Zfs,
+            "clone",
+            "pool/feat1",
+            Some("feat-1"),
+            0,
+            None,
+        ),
+        "lease-feat1",
+        2_000_000_000,
+    );
+    let generic = FakeProvider::new(ResourceProviderKind::AgentfsFuse, vec![generic_resource]);
+    let zfs = FakeProvider::new(ResourceProviderKind::Zfs, vec![incomplete_clone]);
+    let providers: Vec<Box<dyn ResourceProvider>> =
+        vec![Box::new(generic.clone()), Box::new(zfs.clone())];
+
+    let error = reap_branch_closure("feat-1", "dep", &providers)
+        .await
+        .expect_err("incomplete ZFS closure must fail closed");
+
+    assert!(
+        error.to_string().contains("incomplete or ambiguous ZFS closure"),
+        "unexpected rejection: {error}; log={}",
+        log.display()
+    );
+    assert!(
+        generic.destroyed().is_empty()
+            && zfs.destroyed().is_empty()
+            && zfs.destroy_all_calls().is_empty(),
+        "closure preflight must happen before every provider mutation; log={}",
+        log.display()
+    );
+}
+
+#[tokio::test]
+async fn branch_rm_rejects_cross_deployment_resource_before_any_mutation() {
+    let log = write_cleanup_test_log(
+        "branch-rm-rejects-cross-deployment",
+        "A same-named branch from another deployment must stop cleanup before mutation.\n",
+    );
+    let local = mk_res(
+        ResourceProviderKind::AgentfsFuse,
+        "attachment",
+        "local-resource",
+        Some("feat-1"),
+        0,
+        None,
+    );
+    let mut foreign = mk_res(
+        ResourceProviderKind::AgentfsFuse,
+        "attachment",
+        "foreign-resource",
+        Some("feat-1"),
+        0,
+        None,
+    );
+    foreign.deployment_id = Some("other-deployment".to_string());
+    let provider = FakeProvider::new(ResourceProviderKind::AgentfsFuse, vec![local, foreign]);
+    let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
+
+    let error = reap_branch_closure("feat-1", "dep", &providers)
+        .await
+        .expect_err("cross-deployment resource must fail closed");
+
+    assert!(
+        error.to_string().contains("deployment boundary"),
+        "unexpected rejection: {error}; log={}",
+        log.display()
+    );
+    assert!(
+        provider.destroyed().is_empty(),
+        "ownership preflight must happen before every mutation; log={}",
+        log.display()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // M5 verification: ah gc previews by default and respects the age guard
 // ---------------------------------------------------------------------------
@@ -904,7 +1147,7 @@ async fn test_gc_preview_by_default_respects_age_guard() {
 
     // old: 3h old (deletable); young: 5m old (protected); unknown: no creation time (protected).
     let old = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool@old",
         None,
@@ -912,7 +1155,7 @@ async fn test_gc_preview_by_default_respects_age_guard() {
         Some(now - 3 * hour),
     );
     let young = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool@young",
         None,
@@ -920,7 +1163,7 @@ async fn test_gc_preview_by_default_respects_age_guard() {
         Some(now - Duration::from_secs(300)),
     );
     let unknown = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool@unknown",
         None,
@@ -928,7 +1171,7 @@ async fn test_gc_preview_by_default_respects_age_guard() {
         None,
     );
     let provider = FakeProvider::new(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         vec![old.clone(), young.clone(), unknown.clone()],
     );
     let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
@@ -962,6 +1205,50 @@ async fn test_gc_preview_by_default_respects_age_guard() {
     assert!(inv.iter().any(|r| r.identity == "pool@unknown"));
 }
 
+#[tokio::test]
+async fn unified_gc_never_mutates_zfs_without_closure_authority() {
+    let now = SystemTime::now();
+    let log = write_cleanup_test_log(
+        "unified-gc-excludes-zfs",
+        "Age alone is not ZFS deletion authority; specialized GC validates leases and origins.\n",
+    );
+    let old_zfs = with_zfs_lease(
+        mk_res(
+            ResourceProviderKind::Zfs,
+            "clone",
+            "pool/work",
+            Some("branch"),
+            0,
+            Some(now - Duration::from_secs(7 * 24 * 3600)),
+        ),
+        "active-lease",
+        2_000_000_000,
+    );
+    let provider = FakeProvider::new(ResourceProviderKind::Zfs, vec![old_zfs]);
+    let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
+
+    let report = gc_providers(&providers, "dep", Duration::from_secs(3600), now, true)
+        .await
+        .expect("generic GC safely excludes ZFS");
+
+    assert!(
+        report.entries.is_empty() && report.to_delete().is_empty(),
+        "generic GC must not claim ZFS deletion authority; log={}",
+        log.display()
+    );
+    assert!(
+        provider.destroyed().is_empty() && provider.destroy_all_calls().is_empty(),
+        "generic GC must not mutate ZFS under --apply; log={}",
+        log.display()
+    );
+    assert_eq!(
+        provider.inventory("dep").await.unwrap().len(),
+        1,
+        "ZFS resource remains for the specialized closure-validating path; log={}",
+        log.display()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // M10 verification: the daemon's live reconcile → publish loop + inbox-response
 // consumer, driven against a REAL on-disk NotificationStore + real router + real
@@ -975,11 +1262,11 @@ async fn test_gc_preview_by_default_respects_age_guard() {
 // ---------------------------------------------------------------------------
 
 /// Seed the quarantine store so `identity` is a surfaced orphan: two DISTINCT
-/// scans (reaches the scan threshold) for the ZFS provider.
+/// scans (reaches the scan threshold) for the generic AgentFS FUSE provider.
 async fn seed_orphan_scans(qstore: &ah_local_db::quarantine::QuarantineStore<'_>, identity: &str) {
     use ah_local_db::quarantine::ObservedUnknown;
     let obs = ObservedUnknown {
-        orchestrator: ResourceProviderKind::Zfs.as_tag().to_string(),
+        orchestrator: ResourceProviderKind::AgentfsFuse.as_tag().to_string(),
         vm_id: identity.to_string(),
         owner: "dep".to_string(),
         lease_id: None,
@@ -1018,7 +1305,7 @@ async fn e2e_daemon_publishes_cleanup_candidates_to_live_inbox() {
 
     // Fake substrate provider; inventory starts with orphan1 only.
     let orphan1 = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool@orphan1",
         None,
@@ -1026,14 +1313,14 @@ async fn e2e_daemon_publishes_cleanup_candidates_to_live_inbox() {
         Some(now - Duration::from_secs(7200)),
     );
     let orphan2 = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool@orphan2",
         None,
         1,
         Some(now - Duration::from_secs(7200)),
     );
-    let provider = FakeProvider::new(ResourceProviderKind::Zfs, vec![orphan1]);
+    let provider = FakeProvider::new(ResourceProviderKind::AgentfsFuse, vec![orphan1]);
     let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
 
     let cfg = CleanupConfig::new("dep");
@@ -1152,7 +1439,7 @@ async fn e2e_inbox_response_executes_multiselect_cleanup_live() {
     // and an unrelated branch B orphan (rank 1). All past the age guard + scan
     // threshold, so `collect_cleanup_candidates` surfaces all three.
     let child = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "clone",
         "pool/a-clone",
         Some("A"),
@@ -1160,7 +1447,7 @@ async fn e2e_inbox_response_executes_multiselect_cleanup_live() {
         Some(now - Duration::from_secs(7200)),
     );
     let parent = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool/a@snap",
         Some("A"),
@@ -1168,7 +1455,7 @@ async fn e2e_inbox_response_executes_multiselect_cleanup_live() {
         Some(now - Duration::from_secs(7200)),
     );
     let orphan_b = mk_res(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         "snapshot",
         "pool/b@snap",
         Some("B"),
@@ -1179,7 +1466,7 @@ async fn e2e_inbox_response_executes_multiselect_cleanup_live() {
         seed_orphan_scans(&qstore, id).await;
     }
     let provider = FakeProvider::new(
-        ResourceProviderKind::Zfs,
+        ResourceProviderKind::AgentfsFuse,
         vec![child.clone(), parent.clone(), orphan_b.clone()],
     );
     let providers: Vec<Box<dyn ResourceProvider>> = vec![Box::new(provider.clone())];
@@ -1214,7 +1501,7 @@ async fn e2e_inbox_response_executes_multiselect_cleanup_live() {
     // parent (the daemon-side consumer picks it up and executes it).
     let selection_value = serde_json::json!({
         "action": "cleanup_selected",
-        "selected_item_ids": ["zfs:pool/a-clone", "zfs:pool/a@snap"],
+        "selected_item_ids": ["agentfs-fuse:pool/a-clone", "agentfs-fuse:pool/a@snap"],
     });
     let resolved = record_level_triggered_response(
         &store,

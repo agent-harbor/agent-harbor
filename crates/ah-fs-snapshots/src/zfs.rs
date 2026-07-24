@@ -4,6 +4,10 @@
 //! ZFS snapshot provider implementation for Agent Harbor.
 
 use ah_fs_snapshots_daemon::client::{DaemonClient, DaemonError};
+use ah_fs_snapshots_daemon::types::{
+    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZFS_LIFECYCLE_RETAINED_SNAPSHOT, ZfsResourceIdentity,
+    ZfsResourcePolicy,
+};
 use ah_fs_snapshots_traits::{
     FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotProviderKind,
     SnapshotRef, WorkingCopyMode,
@@ -25,6 +29,8 @@ enum ZfsDaemonDatasetAccess {
 }
 
 impl ZfsProvider {
+    const DEFAULT_LEASE_TTL_SECS: u64 = 24 * 60 * 60;
+
     /// Create a new ZFS provider.
     pub fn new() -> Self {
         Self {
@@ -611,6 +617,37 @@ impl ZfsProvider {
         format!("ah_{}_{}", std::process::id(), timestamp)
     }
 
+    fn resource_identity(resource_id: &str, lifecycle: &str) -> ZfsResourceIdentity {
+        let owner = Self::resource_owner();
+        let ttl = std::env::var("AH_ZFS_LEASE_TTL_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|ttl| *ttl > 0)
+            .unwrap_or(Self::DEFAULT_LEASE_TTL_SECS);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        ZfsResourceIdentity {
+            owner: owner.into_bytes(),
+            branch: resource_id.as_bytes().to_vec(),
+            lease_id: resource_id.as_bytes().to_vec(),
+            lease_expires_epoch: now.saturating_add(ttl),
+            lifecycle: lifecycle.as_bytes().to_vec(),
+        }
+    }
+
+    fn resource_owner() -> String {
+        std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string())
+    }
+
+    fn resource_policy(lifecycle: &str) -> ZfsResourcePolicy {
+        ZfsResourcePolicy {
+            owner: Self::resource_owner().into_bytes(),
+            lifecycle: lifecycle.as_bytes().to_vec(),
+        }
+    }
+
     /// Find the dataset that contains the given path.
     fn find_dataset_for_path(&self, path: &Path) -> Result<String> {
         let output = std::process::Command::new("zfs")
@@ -730,18 +767,19 @@ enum ZfsCleanupAction {
 }
 
 trait ZfsCleanupExecutor {
-    fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction) -> Result<()>;
+    fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction, lifecycle: &str) -> Result<()>;
 }
 
 impl ZfsCleanupExecutor for DaemonClient {
-    fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction) -> Result<()> {
+    fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction, lifecycle: &str) -> Result<()> {
         match action {
             ZfsCleanupAction::Unmount(dataset) => {
-                self.unmount_zfs(dataset).map_err(|err| {
-                    ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
-                        "failed to unmount ZFS dataset {dataset}: {err}"
-                    ))
-                })?;
+                self.unmount_zfs_owned(dataset, ZfsProvider::resource_policy(lifecycle))
+                    .map_err(|err| {
+                        ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                            "failed to unmount ZFS dataset {dataset}: {err}"
+                        ))
+                    })?;
             }
             ZfsCleanupAction::RemoveDirectory(path) => match std::fs::remove_dir_all(path) {
                 Ok(()) => {}
@@ -754,11 +792,13 @@ impl ZfsCleanupExecutor for DaemonClient {
                 }
             },
             ZfsCleanupAction::Delete(target) => {
-                self.delete_zfs(target).map_err(|err| {
-                    ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
-                        "failed to delete ZFS target {target}: {err}"
-                    ))
-                })?;
+                self.delete_zfs_owned(target, ZfsProvider::resource_policy(lifecycle)).map_err(
+                    |err| {
+                        ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                            "failed to delete ZFS target {target}: {err}"
+                        ))
+                    },
+                )?;
             }
         }
         Ok(())
@@ -776,29 +816,24 @@ fn zfs_clone_cleanup_actions(clone: &str) -> Vec<ZfsCleanupAction> {
     actions
 }
 
-fn zfs_owned_clone_id(clone: &str) -> bool {
-    let clone = clone.trim();
-    !clone.is_empty() && ZfsProvider::zfs_clone_suffix(clone).is_some()
-}
-
 fn zfs_partial_cleanup_plan(
     snapshot_to_delete: Option<&str>,
     clone_to_delete: Option<&str>,
 ) -> Result<Vec<ZfsCleanupAction>> {
     let mut actions = Vec::new();
     if let Some(clone) = clone_to_delete {
-        if !zfs_owned_clone_id(clone) {
-            return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                "Invalid ZFS cleanup clone token: {clone}"
-            )));
+        if clone.trim().is_empty() {
+            return Err(ah_fs_snapshots_traits::Error::provider(
+                "Invalid empty ZFS ephemeral workspace clone token",
+            ));
         }
         actions.extend(zfs_clone_cleanup_actions(clone));
     }
     if let Some(snapshot) = snapshot_to_delete {
-        if !zfs_owned_snapshot_id(snapshot) {
-            return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                "Invalid ZFS cleanup snapshot token: {snapshot}"
-            )));
+        if snapshot.trim().is_empty() {
+            return Err(ah_fs_snapshots_traits::Error::provider(
+                "Invalid empty ZFS ephemeral workspace snapshot token",
+            ));
         }
         actions.push(ZfsCleanupAction::Delete(snapshot.to_string()));
     }
@@ -813,31 +848,42 @@ fn zfs_branch_cleanup_plan(clone: &str) -> Result<Vec<ZfsCleanupAction>> {
     zfs_partial_cleanup_plan(None, Some(clone))
 }
 
-fn zfs_owned_snapshot_id(snapshot: &str) -> bool {
-    let Some((dataset, snapshot_name)) = snapshot.split_once('@') else {
-        return false;
-    };
-    !dataset.trim().is_empty()
-        && (snapshot_name.starts_with("ah_snapshot_") || snapshot_name.starts_with("ah_session_"))
-}
-
 fn zfs_snapshot_cleanup_plan(snapshot: &str) -> Result<Vec<ZfsCleanupAction>> {
-    if !zfs_owned_snapshot_id(snapshot) {
-        return Err(ah_fs_snapshots_traits::Error::provider(format!(
-            "Invalid ZFS cleanup token: {snapshot}"
-        )));
+    if snapshot.trim().is_empty() {
+        return Err(ah_fs_snapshots_traits::Error::provider(
+            "Invalid empty ZFS retained snapshot token",
+        ));
     }
     Ok(vec![ZfsCleanupAction::Delete(snapshot.to_string())])
+}
+
+fn validate_zfs_snapshot_client_lifecycle(snap: &SnapshotRef) -> Result<()> {
+    if snap
+        .meta
+        .get("zfs_lifecycle")
+        .is_some_and(|lifecycle| lifecycle != ZFS_LIFECYCLE_RETAINED_SNAPSHOT)
+    {
+        return Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(
+            "refusing to delete ZFS snapshot with conflicting client lifecycle metadata",
+        ));
+    }
+    Ok(())
 }
 
 fn execute_zfs_cleanup_plan<E: ZfsCleanupExecutor + ?Sized>(
     executor: &E,
     actions: &[ZfsCleanupAction],
+    lifecycle: &str,
 ) -> Result<()> {
     let mut failures = Vec::new();
     for action in actions {
-        if let Err(error) = executor.execute_zfs_cleanup_action(action) {
+        if let Err(error) = executor.execute_zfs_cleanup_action(action, lifecycle) {
             failures.push(format!("{action:?}: {error}"));
+            // The origin snapshot is authorized as part of the closure, but it
+            // must never be attempted while its exact clone still exists.
+            if matches!(action, ZfsCleanupAction::Delete(_)) {
+                break;
+            }
         }
     }
     if failures.is_empty() {
@@ -900,7 +946,9 @@ impl<E: ZfsCleanupExecutor + ?Sized> Drop for PartialZfsCleanup<'_, E> {
                 actions = ?plan,
                 "rolling back partially prepared ZFS resources"
             );
-            if let Err(error) = execute_zfs_cleanup_plan(self.executor, &plan) {
+            if let Err(error) =
+                execute_zfs_cleanup_plan(self.executor, &plan, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE)
+            {
                 tracing::warn!(
                     error = %error,
                     actions = ?plan,
@@ -1085,28 +1133,43 @@ impl FsSnapshotProvider for ZfsProvider {
                 let unique_id = ah_fs_snapshots_traits::generate_unique_id();
                 let snapshot_name = format!("{}@ah_snapshot_{}", dataset, unique_id);
                 let clone_name = format!("{}-ah_clone_{}", dataset, unique_id);
+                let resource_identity =
+                    Self::resource_identity(&unique_id, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE);
+                // Crash-leak root cause: this guard only runs during Rust unwinding/Drop.
+                // SIGKILL or host loss between either ZFS create and cleanup-token handoff
+                // bypasses it, so both resources also need durable substrate identity that
+                // the startup/periodic reconciler can discover without this process.
                 let mut partial_cleanup = PartialZfsCleanup::new(&self.daemon_client);
 
                 // Create snapshot via daemon
                 tracing::debug!("Requesting ZFS snapshot {} -> {}", dataset, snapshot_name);
-                self.daemon_client.snapshot_zfs(&dataset, &snapshot_name).map_err(|e| {
-                    ah_fs_snapshots_traits::Error::provider(format!(
-                        "Failed to create ZFS snapshot: {}",
-                        e
-                    ))
-                })?;
+                self.daemon_client
+                    .snapshot_zfs_owned(&dataset, &snapshot_name, resource_identity.clone())
+                    .map_err(|e| {
+                        ah_fs_snapshots_traits::Error::provider(format!(
+                            "Failed to create ZFS snapshot: {}",
+                            e
+                        ))
+                    })?;
                 partial_cleanup.track_snapshot(snapshot_name.clone());
 
                 // Create clone via daemon
                 tracing::debug!("Requesting ZFS clone {} -> {}", snapshot_name, clone_name);
-                partial_cleanup.track_clone(clone_name.clone());
-                let mountpoint = match self.daemon_client.clone_zfs(&snapshot_name, &clone_name) {
-                    Ok(mountpoint) => mountpoint,
+                let mountpoint = match self.daemon_client.clone_zfs_owned(
+                    &snapshot_name,
+                    &clone_name,
+                    resource_identity,
+                ) {
+                    Ok(mountpoint) => {
+                        partial_cleanup.track_clone(clone_name.clone());
+                        mountpoint
+                    }
                     Err(err) => {
                         let message = err.to_string();
                         if message.to_ascii_lowercase().contains("already mounted")
                             || message.contains("could not be mounted")
                         {
+                            partial_cleanup.track_clone(clone_name.clone());
                             tracing::warn!(
                                 clone = %clone_name,
                                 error = %message,
@@ -1173,9 +1236,18 @@ impl FsSnapshotProvider for ZfsProvider {
         let snapshot_name = format!("{}@ah_session_{}", dataset, unique_id);
 
         // Create snapshot via daemon
-        self.daemon_client.snapshot_zfs(&dataset, &snapshot_name).map_err(|e| {
-            ah_fs_snapshots_traits::Error::provider(format!("Failed to create ZFS snapshot: {}", e))
-        })?;
+        self.daemon_client
+            .snapshot_zfs_owned(
+                &dataset,
+                &snapshot_name,
+                Self::resource_identity(&unique_id, ZFS_LIFECYCLE_RETAINED_SNAPSHOT),
+            )
+            .map_err(|e| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to create ZFS snapshot: {}",
+                    e
+                ))
+            })?;
 
         // Find the dataset mountpoint to calculate workspace_path relative to it.
         // This is needed because ZFS snapshots are dataset-level, not workspace-level.
@@ -1192,6 +1264,10 @@ impl FsSnapshotProvider for ZfsProvider {
             ws.exec_path.to_string_lossy().to_string(),
         );
         meta.insert("timestamp".to_string(), chrono::Utc::now().to_rfc3339());
+        meta.insert(
+            "zfs_lifecycle".to_string(),
+            ZFS_LIFECYCLE_RETAINED_SNAPSHOT.to_string(),
+        );
         if !workspace_relpath.as_os_str().is_empty() {
             meta.insert(
                 "workspace_relpath".to_string(),
@@ -1280,17 +1356,26 @@ impl FsSnapshotProvider for ZfsProvider {
                     .or_else(|| snap.id.split('@').next().map(|s| s.to_string()))
                     .unwrap_or_default();
                 let clone_name = format!("{}-ah_branch_{}", dataset, unique_id);
+                let resource_identity =
+                    Self::resource_identity(&unique_id, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE);
                 let mut partial_cleanup = PartialZfsCleanup::new(&self.daemon_client);
-                partial_cleanup.track_clone(clone_name.clone());
 
                 // Create clone from the snapshot via daemon
-                let mountpoint = match self.daemon_client.clone_zfs(&snap.id, &clone_name) {
-                    Ok(mountpoint) => mountpoint,
+                let mountpoint = match self.daemon_client.clone_zfs_owned(
+                    &snap.id,
+                    &clone_name,
+                    resource_identity,
+                ) {
+                    Ok(mountpoint) => {
+                        partial_cleanup.track_clone(clone_name.clone());
+                        mountpoint
+                    }
                     Err(err) => {
                         let message = err.to_string();
                         if message.to_ascii_lowercase().contains("already mounted")
                             || message.contains("could not be mounted")
                         {
+                            partial_cleanup.track_clone(clone_name.clone());
                             tracing::warn!(
                                 clone = %clone_name,
                                 error = %message,
@@ -1461,12 +1546,9 @@ impl FsSnapshotProvider for ZfsProvider {
         // (Session-Analytics M2). The snapshot id is the fully-qualified
         // ZFS snapshot name (`dataset@snap`), the same identifier
         // `snapshot_usage` queries via `zfs list`.
-        self.daemon_client.delete_zfs(&snap.id).map_err(|err| {
-            ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
-                "failed to destroy ZFS snapshot {}: {err}",
-                snap.id
-            ))
-        })
+        validate_zfs_snapshot_client_lifecycle(snap)?;
+        let plan = zfs_snapshot_cleanup_plan(&snap.id)?;
+        execute_zfs_cleanup_plan(&self.daemon_client, &plan, ZFS_LIFECYCLE_RETAINED_SNAPSHOT)
     }
 
     fn cleanup(&self, token: &str) -> Result<()> {
@@ -1480,14 +1562,22 @@ impl FsSnapshotProvider for ZfsProvider {
                 let snapshot = parts[2];
                 let clone = parts[3];
                 let plan = zfs_cow_cleanup_plan(snapshot, clone)?;
-                execute_zfs_cleanup_plan(&self.daemon_client, &plan)?;
+                execute_zfs_cleanup_plan(
+                    &self.daemon_client,
+                    &plan,
+                    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                )?;
             }
             Ok(())
         } else if token.starts_with("zfs:branch:") {
             // Format: zfs:branch:clone_name
             let clone = token.strip_prefix("zfs:branch:").unwrap_or(token);
             let plan = zfs_branch_cleanup_plan(clone)?;
-            execute_zfs_cleanup_plan(&self.daemon_client, &plan)?;
+            execute_zfs_cleanup_plan(
+                &self.daemon_client,
+                &plan,
+                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+            )?;
             Ok(())
         } else if token.starts_with("zfs:reuse:") {
             // Format: zfs:reuse:branch_id
@@ -1496,10 +1586,6 @@ impl FsSnapshotProvider for ZfsProvider {
                 token = %token,
                 "Skipping cleanup for reused ZFS clone (persistence intended)"
             );
-            Ok(())
-        } else if zfs_owned_snapshot_id(token) {
-            let plan = zfs_snapshot_cleanup_plan(token)?;
-            execute_zfs_cleanup_plan(&self.daemon_client, &plan)?;
             Ok(())
         } else {
             Err(ah_fs_snapshots_traits::Error::provider(format!(
@@ -1529,7 +1615,11 @@ mod tests {
     }
 
     impl ZfsCleanupExecutor for RecordingZfsCleanupExecutor {
-        fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction) -> Result<()> {
+        fn execute_zfs_cleanup_action(
+            &self,
+            action: &ZfsCleanupAction,
+            _lifecycle: &str,
+        ) -> Result<()> {
             self.actions.lock().expect("cleanup actions mutex").push(action.clone());
             Ok(())
         }
@@ -1556,7 +1646,11 @@ mod tests {
     }
 
     impl ZfsCleanupExecutor for FailingZfsCleanupExecutor {
-        fn execute_zfs_cleanup_action(&self, action: &ZfsCleanupAction) -> Result<()> {
+        fn execute_zfs_cleanup_action(
+            &self,
+            action: &ZfsCleanupAction,
+            _lifecycle: &str,
+        ) -> Result<()> {
             self.actions.lock().expect("cleanup actions mutex").push(action.clone());
             match action {
                 ZfsCleanupAction::Unmount(_) if self.fail_unmount => Err(
@@ -1588,6 +1682,38 @@ mod tests {
     fn test_zfs_provider_creation() {
         let provider = ZfsProvider::new();
         assert_eq!(provider.kind(), SnapshotProviderKind::Zfs);
+    }
+
+    #[test]
+    fn zfs_workspace_and_snapshotref_identities_have_distinct_lifecycles() {
+        let _log_path = write_test_log(
+            "workspace-and-snapshotref-lifecycles",
+            "verifies ephemeral workspace and branch-clone identities remain distinct from retained SnapshotRef identities\n",
+        );
+        let workspace =
+            ZfsProvider::resource_identity("workspace-closure", ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE);
+        let retained =
+            ZfsProvider::resource_identity("snapshotref", ZFS_LIFECYCLE_RETAINED_SNAPSHOT);
+        let branch_clone = ZfsProvider::resource_identity(
+            "branch-from-snapshot",
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+        );
+
+        assert_eq!(
+            workspace.lifecycle,
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes(),
+            "workspace closure members must be ephemeral"
+        );
+        assert_eq!(
+            retained.lifecycle,
+            ZFS_LIFECYCLE_RETAINED_SNAPSHOT.as_bytes(),
+            "SnapshotRef snapshots must remain retained"
+        );
+        assert_eq!(
+            branch_clone.lifecycle,
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes(),
+            "branch clone from a retained SnapshotRef must be ephemeral"
+        );
     }
 
     /// Verifies that non-ZFS paths report zero capability score.
@@ -1788,7 +1914,7 @@ mod tests {
         let plan = zfs_branch_cleanup_plan(clone).expect("AH-owned clone is cleanable");
         let executor = FailingZfsCleanupExecutor::new(true, true);
 
-        let error = execute_zfs_cleanup_plan(&executor, &plan)
+        let error = execute_zfs_cleanup_plan(&executor, &plan, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE)
             .expect_err("failed unmount/delete actions must make cleanup fail");
 
         assert_eq!(executor.actions(), plan);
@@ -1800,6 +1926,32 @@ mod tests {
         assert!(
             message.contains("simulated delete failure"),
             "cleanup error should include delete failure: {message}"
+        );
+    }
+
+    #[test]
+    fn zfs_cow_cleanup_stops_before_origin_after_clone_delete_failure() {
+        let log = write_test_log(
+            "cow-clone-failure-preserves-origin",
+            "failed exact clone deletion must suppress the origin delete action\n",
+        );
+        let clone = "pool/work-ah_clone_failure";
+        let snapshot = "pool/work@origin";
+        let plan = zfs_cow_cleanup_plan(snapshot, clone).expect("valid closure plan");
+        let executor = FailingZfsCleanupExecutor::new(false, true);
+
+        execute_zfs_cleanup_plan(&executor, &plan, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE)
+            .expect_err("clone deletion failure must fail cleanup");
+
+        assert_eq!(
+            executor.actions(),
+            vec![
+                ZfsCleanupAction::Unmount(clone.to_string()),
+                ZfsCleanupAction::RemoveDirectory(ZfsProvider::temporary_clone_mountpoint(clone)),
+                ZfsCleanupAction::Delete(clone.to_string()),
+            ],
+            "origin delete must not be attempted; log={}",
+            log.display()
         );
     }
 
@@ -1904,95 +2056,78 @@ mod tests {
         );
     }
 
-    /// Verifies branch cleanup cannot be used as a privileged arbitrary ZFS
-    /// dataset destroy capability by supplying a non-AH clone name.
+    /// Cleanup plans are authorized by their internally-generated lifecycle
+    /// token, not a clone name spelling. The daemon allowlist remains the
+    /// command boundary for the target itself.
     #[test]
-    fn zfs_branch_cleanup_rejects_non_ah_clone_ids() {
+    fn zfs_branch_cleanup_does_not_infer_lifecycle_from_clone_name() {
         let _log_path = write_test_log(
-            "branch-cleanup-rejects-non-ah-clone",
-            "verifies arbitrary ZFS datasets are rejected before cleanup actions are planned\n",
+            "branch-cleanup-no-name-lifecycle",
+            "verifies branch cleanup token lifecycle, not clone spelling, selects teardown\n",
         );
         let clone = "pool/important_dataset";
-
-        let result = zfs_branch_cleanup_plan(clone);
-
-        assert!(
-            result.is_err(),
-            "non-AH clone names must not produce destructive cleanup actions"
-        );
-        assert!(
-            ZfsProvider::new().cleanup(&format!("zfs:branch:{clone}")).is_err(),
-            "public cleanup must reject non-AH ZFS branch cleanup tokens"
+        let actions = zfs_branch_cleanup_plan(clone).expect("lifecycle token plans clone cleanup");
+        assert_eq!(
+            actions,
+            vec![
+                ZfsCleanupAction::Unmount(clone.to_string()),
+                ZfsCleanupAction::Delete(clone.to_string()),
+            ],
+            "clone spelling must not be used as lifecycle authority"
         );
     }
 
-    /// Verifies CoW cleanup validates both the AH-owned snapshot and AH-owned
-    /// clone before planning any unmount/delete operations.
+    /// CoW closure membership is carried by the `zfs:cow:` token emitted at
+    /// allocation, not inferred from either member's name.
     #[test]
-    fn zfs_cow_cleanup_rejects_non_ah_snapshot_or_clone_ids() {
+    fn zfs_cow_cleanup_does_not_infer_lifecycle_from_member_names() {
         let _log_path = write_test_log(
-            "cow-cleanup-rejects-non-ah-targets",
-            "verifies arbitrary ZFS snapshot or clone ids cannot be cleaned by token\n",
+            "cow-cleanup-no-name-lifecycle",
+            "verifies CoW lifecycle token retains clone-before-origin ordering\n",
         );
-
-        assert!(
-            zfs_cow_cleanup_plan("pool/work@manual_backup", "pool/work-ah_clone_owned").is_err(),
-            "non-AH snapshots must not be accepted in CoW cleanup tokens"
+        let actions = zfs_cow_cleanup_plan("pool/work@manual_backup", "pool/important_dataset")
+            .expect("lifecycle token plans ephemeral closure");
+        assert_eq!(
+            actions.last(),
+            Some(&ZfsCleanupAction::Delete(
+                "pool/work@manual_backup".to_string()
+            ))
         );
         assert!(
-            zfs_cow_cleanup_plan("pool/work@ah_snapshot_owned", "pool/important_dataset").is_err(),
-            "non-AH clone names must not be accepted in CoW cleanup tokens"
-        );
-        assert!(
-            ZfsProvider::new()
-                .cleanup("zfs:cow:pool/work@ah_snapshot_owned:pool/important_dataset")
-                .is_err(),
-            "public cleanup must reject CoW tokens with non-AH clone names"
+            matches!(actions.first(), Some(ZfsCleanupAction::Unmount(target)) if target == "pool/important_dataset")
         );
     }
 
-    /// Verifies that starting-point deletion can hand the stored raw ZFS
-    /// snapshot ID back to `cleanup()` and still destroy the AH-owned snapshot.
+    /// Retained snapshot cleanup receives lifecycle from `SnapshotRef` metadata
+    /// rather than classifying a raw snapshot ID by its name.
     #[test]
-    fn zfs_cleanup_accepts_ah_owned_raw_snapshot_ids() {
+    fn zfs_retained_snapshot_cleanup_plan_does_not_classify_names() {
         let _log_path = write_test_log(
-            "raw-snapshot-cleanup",
-            "verifies raw AH-owned snapshot IDs from starting-point metadata \
-             map to a destructive cleanup action\n",
+            "retained-snapshot-cleanup-no-name-lifecycle",
+            "verifies retained snapshot plans accept opaque identifiers supplied by SnapshotRef metadata\n",
         );
-        let snapshot = "pool/work@ah_session_deadbeef";
-        let actions = zfs_snapshot_cleanup_plan(snapshot).expect("AH-owned snapshot is cleanable");
+        let snapshot = "pool/work@manual-label";
+        let actions =
+            zfs_snapshot_cleanup_plan(snapshot).expect("retained snapshot identifier is nonempty");
 
         assert_eq!(
             actions,
             vec![ZfsCleanupAction::Delete(snapshot.to_string())]
         );
-        assert!(
-            !ZfsProvider::new()
-                .cleanup(snapshot)
-                .is_err_and(|error| error.to_string().contains("Invalid ZFS cleanup token")),
-            "public cleanup must route AH-owned raw snapshot IDs to deletion instead of rejecting them"
-        );
     }
 
-    /// Verifies the raw-snapshot cleanup compatibility path does not become an
-    /// arbitrary snapshot destroy capability.
+    /// Empty lifecycle tokens are rejected before an action can be planned.
     #[test]
-    fn zfs_cleanup_rejects_non_ah_raw_snapshot_ids() {
+    fn zfs_retained_snapshot_cleanup_rejects_empty_identifier() {
         let _log_path = write_test_log(
-            "raw-snapshot-cleanup-rejects-non-ah",
-            "verifies arbitrary user snapshots are not accepted as cleanup tokens\n",
+            "retained-snapshot-cleanup-empty-identifier",
+            "verifies empty retained SnapshotRef identifiers are rejected\n",
         );
-
-        let result = zfs_snapshot_cleanup_plan("pool/work@manual_backup");
+        let result = zfs_snapshot_cleanup_plan("");
 
         assert!(
             result.is_err(),
-            "manual snapshots must not be cleanable by raw ID"
-        );
-        assert!(
-            ZfsProvider::new().cleanup("pool/work@manual_backup").is_err(),
-            "public cleanup must reject non-AH raw snapshot IDs"
+            "empty retained identifier must not produce a delete action"
         );
     }
 
@@ -2159,5 +2294,35 @@ tmpfs on /run type tmpfs (rw,nosuid,nodev,mode=755)
         let mounts = super::parse_zfs_mounts_from_output(output);
 
         assert!(mounts.is_empty());
+    }
+
+    #[test]
+    fn listed_snapshot_without_client_lifecycle_reaches_authoritative_cleanup() {
+        let log = write_test_log(
+            "listed-snapshot-without-client-lifecycle",
+            "missing client metadata must not preempt the daemon local-property check\n",
+        );
+        let mut snap = SnapshotRef {
+            id: "pool/work@listed".to_string(),
+            label: Some("listed".to_string()),
+            provider: SnapshotProviderKind::Zfs,
+            meta: HashMap::new(),
+        };
+        validate_zfs_snapshot_client_lifecycle(&snap).unwrap_or_else(|error| {
+            panic!(
+                "missing metadata must reach authoritative cleanup: {error}; log={}",
+                log.display()
+            )
+        });
+
+        snap.meta.insert(
+            "zfs_lifecycle".to_string(),
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.to_string(),
+        );
+        assert!(
+            validate_zfs_snapshot_client_lifecycle(&snap).is_err(),
+            "explicit conflicting metadata must add protection; log={}",
+            log.display()
+        );
     }
 }

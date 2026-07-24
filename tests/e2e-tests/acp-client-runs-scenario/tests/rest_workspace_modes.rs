@@ -67,7 +67,7 @@ use anyhow::{Context, Result};
 use ci_skip_tracker::{skip, skip_in_ci_result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tracing::{info, warn};
 
@@ -510,20 +510,24 @@ async fn test_workspace_overlay() -> Result<()> {
 #[tokio::test]
 async fn test_workspace_zfs_snapshot() -> Result<()> {
     use ah_fs_snapshots_daemon::client::DaemonClient;
+    use ah_fs_snapshots_daemon::types::{
+        ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsResourceIdentity, ZfsResourcePolicy,
+    };
 
     struct ZfsWorkspaceCleanup {
         client: DaemonClient,
         clone_name: String,
         snapshot_name: String,
+        policy: ZfsResourcePolicy,
         mountpoint: PathBuf,
         source_file: PathBuf,
     }
 
     impl Drop for ZfsWorkspaceCleanup {
         fn drop(&mut self) {
-            let _ = self.client.unmount_zfs(&self.clone_name);
-            let _ = self.client.delete_zfs(&self.clone_name);
-            let _ = self.client.delete_zfs(&self.snapshot_name);
+            let _ = self.client.unmount_zfs_owned(&self.clone_name, self.policy.clone());
+            let _ = self.client.delete_zfs_owned(&self.clone_name, self.policy.clone());
+            let _ = self.client.delete_zfs_owned(&self.snapshot_name, self.policy.clone());
             let _ = std::fs::remove_dir(&self.mountpoint);
             let _ = std::fs::remove_file(&self.source_file);
         }
@@ -573,41 +577,48 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
             )
         });
     let daemon_client = DaemonClient::with_socket_path(&daemon_socket);
+    let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+    let lease_expires_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after UNIX_EPOCH")
+        .as_secs()
+        .saturating_add(3600);
+    let identity = ZfsResourceIdentity {
+        owner: owner.as_bytes().to_vec(),
+        branch: test_name.as_bytes().to_vec(),
+        lease_id: test_name.as_bytes().to_vec(),
+        lease_expires_epoch,
+        lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+    };
+    let policy = ZfsResourcePolicy {
+        owner: owner.into_bytes(),
+        lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+    };
 
     // Create snapshot using daemon
     let snapshot_name = format!("{}@{}", source_dataset, test_name);
     daemon_client
-        .snapshot_zfs(&source_dataset, &snapshot_name)
+        .snapshot_zfs_owned(&source_dataset, &snapshot_name, identity.clone())
         .map_err(|e| anyhow::anyhow!("Failed to create ZFS snapshot: {}", e))?;
 
     info!("Created snapshot: {}", snapshot_name);
 
     // Create clone from snapshot using daemon
     let clone_name = format!("{}/{}_clone", source_dataset, test_name);
-    daemon_client
-        .clone_zfs(&snapshot_name, &clone_name)
-        .map_err(|e| anyhow::anyhow!("Failed to create ZFS clone: {}", e))?;
+    let clone_mount = daemon_client
+        .clone_zfs_owned(&snapshot_name, &clone_name, identity)
+        .map_err(|e| anyhow::anyhow!("Failed to create ZFS clone: {}", e))?
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("ZFS clone did not return a mountpoint"))?;
 
     info!("Created clone: {}", clone_name);
-
-    // Set mountpoint for clone and get the path. The daemon constrains
-    // `SetMountpointZfs` to the configured ZFS mount-root allowlist (default
-    // /tmp/ah-zfs-clones) so attacker-controlled peers cannot mount their
-    // clone over sensitive host directories. Stage the test mountpoint
-    // strictly inside that root.
-    std::fs::create_dir_all("/tmp/ah-zfs-clones").ok();
-    let clone_mount_str = format!("/tmp/ah-zfs-clones/test_{}", std::process::id());
-    let clone_mount_result = daemon_client
-        .set_mountpoint_zfs(&clone_name, &clone_mount_str)
-        .map_err(|e| anyhow::anyhow!("Failed to set ZFS mountpoint: {}", e))?;
-
-    let clone_mount = PathBuf::from(&clone_mount_result);
     info!("Clone mounted at: {:?}", clone_mount);
 
     let _cleanup = ZfsWorkspaceCleanup {
         client: DaemonClient::with_socket_path(&daemon_socket),
         clone_name: clone_name.clone(),
         snapshot_name: snapshot_name.clone(),
+        policy,
         mountpoint: clone_mount.clone(),
         source_file: source_file.clone(),
     };

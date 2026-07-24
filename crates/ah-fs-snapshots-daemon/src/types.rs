@@ -9,8 +9,10 @@ use ssz_derive::{Decode, Encode};
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[ssz(enum_behaviour = "union")]
 pub enum Request {
-    Ping(Vec<u8>),                     // empty vec for ping
-    ListZfsSnapshots(Vec<u8>),         // dataset
+    Ping(Vec<u8>),             // empty vec for ping
+    ListZfsSnapshots(Vec<u8>), // dataset
+    // Legacy ZFS mutation selectors remain decodable for wire compatibility,
+    // but the daemon rejects them because they carry no durable AH identity.
     CloneZfs((Vec<u8>, Vec<u8>)),      // (snapshot, clone)
     SnapshotZfs((Vec<u8>, Vec<u8>)),   // (source, snapshot)
     DeleteZfs(Vec<u8>),                // target
@@ -26,10 +28,11 @@ pub enum Request {
     MountAgentfsInterposeWithHints((AgentfsInterposeMountRequest, AgentfsInterposeMountHints)),
     /// macOS-only: launch a sandboxed process via the privileged daemon trampoline.
     LaunchAgentfsSandbox(MacosLaunchRequest),
-    /// Set mountpoint on a ZFS dataset and mount it (for legacy mountpoint handling).
-    /// Tuple: (dataset, mountpoint) - sets the mountpoint property and mounts the dataset.
+    /// Legacy unowned mountpoint mutation. Retained only to decode selector 16;
+    /// the daemon rejects it.
     SetMountpointZfs((Vec<u8>, Vec<u8>)),
-    /// Unmount a ZFS dataset.
+    /// Legacy unowned unmount. Retained only to decode selector 17; the daemon
+    /// rejects it.
     UnmountZfs(Vec<u8>),
     /// Query btrfs qgroup usage for a subvolume path (`btrfs qgroup show -e
     /// --raw -f <path>`). Returns a `BtrfsQgroupUsage((excl, rfer))` response
@@ -93,7 +96,60 @@ pub enum Request {
     /// recovery sudo-free. Reuses `Response::Success`/`Error`. Lives at the end
     /// of the union to preserve byte-stable selectors for earlier variants.
     RecoverAgentfsWedge(RecoverAgentfsWedgeRequest),
+    /// Create a ZFS snapshot with AH ownership and lease properties applied by
+    /// the same `zfs snapshot` command. Appended to preserve existing union
+    /// selectors.
+    SnapshotZfsOwned((Vec<u8>, Vec<u8>, ZfsResourceIdentity)),
+    /// Create a ZFS clone with AH ownership and lease properties applied by
+    /// the same `zfs clone` command. Appended to preserve existing selectors.
+    CloneZfsOwned((Vec<u8>, Vec<u8>, ZfsResourceIdentity)),
+    /// Delete a ZFS resource only after its locally-set AH ownership and
+    /// lifecycle properties match this policy. Appended for selector stability.
+    DeleteZfsOwned((Vec<u8>, ZfsResourcePolicy)),
+    /// Unmount a ZFS resource only after the same fail-closed ownership check
+    /// used by [`Request::DeleteZfsOwned`].
+    UnmountZfsOwned((Vec<u8>, ZfsResourcePolicy)),
 }
+
+/// Durable AH identity stamped atomically onto a ZFS snapshot or clone.
+///
+/// The snapshot and clone in one temporary workspace carry the same values so
+/// inventory can reconstruct their teardown closure after creator death.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct ZfsResourceIdentity {
+    /// AH deployment owner (`ah:owner`).
+    pub owner: Vec<u8>,
+    /// Owning local branch/session identity (`ah:branch`).
+    pub branch: Vec<u8>,
+    /// Stable identity shared by the snapshot and clone (`ah:lease-id`).
+    pub lease_id: Vec<u8>,
+    /// Unix epoch second through which an intent-less create is protected.
+    pub lease_expires_epoch: u64,
+    /// Explicit lifecycle/purpose (`ah:lifecycle`). This is deliberately a
+    /// byte string so the daemon can reject empty, unknown, and unsafe values
+    /// before it invokes `zfs`; do not infer lifecycle from a dataset name.
+    pub lifecycle: Vec<u8>,
+}
+
+/// Minimum authority required for a destructive operation on an AH ZFS
+/// resource. The daemon additionally requires complete, locally-set branch and
+/// lease properties on the target before it executes the operation.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct ZfsResourcePolicy {
+    /// Expected AH deployment owner (`ah:owner`).
+    pub owner: Vec<u8>,
+    /// Expected explicit lifecycle (`ah:lifecycle`).
+    pub lifecycle: Vec<u8>,
+}
+
+/// ZFS user property that classifies an AH resource's deletion lifecycle.
+pub const ZFS_LIFECYCLE_PROPERTY: &str = "ah:lifecycle";
+/// A temporary workspace snapshot/clone closure. These resources may be
+/// reclaimed after their lease and normal GC safety checks expire.
+pub const ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE: &str = "ephemeral-workspace";
+/// A user-visible `SnapshotRef` time-travel snapshot. It is retained unless
+/// the caller explicitly opts into session-snapshot cleanup.
+pub const ZFS_LIFECYCLE_RETAINED_SNAPSHOT: &str = "retained-snapshot";
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[ssz(enum_behaviour = "union")]
@@ -438,8 +494,28 @@ impl Request {
         Self::SnapshotZfs((source.into_bytes(), snapshot.into_bytes()))
     }
 
+    pub fn snapshot_zfs_owned(
+        source: String,
+        snapshot: String,
+        identity: ZfsResourceIdentity,
+    ) -> Self {
+        Self::SnapshotZfsOwned((source.into_bytes(), snapshot.into_bytes(), identity))
+    }
+
+    pub fn clone_zfs_owned(snapshot: String, clone: String, identity: ZfsResourceIdentity) -> Self {
+        Self::CloneZfsOwned((snapshot.into_bytes(), clone.into_bytes(), identity))
+    }
+
     pub fn delete_zfs(target: String) -> Self {
         Self::DeleteZfs(target.into_bytes())
+    }
+
+    pub fn delete_zfs_owned(target: String, policy: ZfsResourcePolicy) -> Self {
+        Self::DeleteZfsOwned((target.into_bytes(), policy))
+    }
+
+    pub fn unmount_zfs_owned(target: String, policy: ZfsResourcePolicy) -> Self {
+        Self::UnmountZfsOwned((target.into_bytes(), policy))
     }
 
     pub fn clone_btrfs(source: String, destination: String) -> Self {
@@ -564,5 +640,206 @@ impl Response {
 
     pub fn elevated_result(result: ElevatedResult) -> Self {
         Self::ElevatedResult(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ssz::{Decode, Encode};
+
+    fn test_log() -> std::path::PathBuf {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after UNIX_EPOCH")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ah-test-zfs-request-ssz-{}-{now}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, "legacy selectors and lifecycle roundtrip\n")
+            .expect("write test log");
+        path
+    }
+
+    /// Request variants up through RecoverAgentfsWedge predate the owned ZFS
+    /// requests on the current development line. Their union selectors must
+    /// remain byte-stable forever.
+    #[test]
+    fn request_ssz_legacy_selectors_and_lifecycle_roundtrip() {
+        let log = test_log();
+        let fuse = AgentfsFuseMountRequest {
+            mount_point: vec![],
+            uid: 0,
+            gid: 0,
+            allow_other: false,
+            allow_root: false,
+            auto_unmount: false,
+            writeback_cache: false,
+            mount_timeout_ms: 0,
+            backstore: AgentfsFuseBackstore::InMemory(vec![]),
+            materialization_mode: AgentfsMaterializationMode::Lazy(vec![]),
+        };
+        let interpose = AgentfsInterposeMountRequest {
+            repo_root: vec![],
+            uid: 0,
+            gid: 0,
+            mount_timeout_ms: 0,
+        };
+        let macos = MacosLaunchRequest {
+            argv: vec![],
+            env: vec![],
+            workdir: vec![],
+            chroot: vec![],
+            uid: 0,
+            gid: 0,
+            allow_read: vec![],
+            allow_write: vec![],
+            allow_exec: vec![],
+            deny_read: vec![],
+            allow_unix_sockets: vec![],
+            allow_network: false,
+            allow_file_map: false,
+            mmap_exec_policy: 0,
+            mmap_exec_allowlist: vec![],
+            harden_process: false,
+            apply_seatbelt: false,
+            session_socket: vec![],
+            stdio_mode: 0,
+            fd_count: 0,
+            apply_chroot: false,
+        };
+        let elevated = RunElevatedRequest {
+            argv: vec![],
+            env: vec![],
+            workdir: vec![],
+            run_as_uid: 0,
+            run_as_gid: 0,
+            decision_token: vec![],
+            canonical_command: vec![],
+            stdio_mode: 0,
+            fd_count: 0,
+            session_socket: vec![],
+        };
+        // These selectors are intentionally literals, not derived from this
+        // vector's position: inserting a request before an existing variant
+        // must fail this compatibility test.
+        let requests = vec![
+            (0, Request::Ping(vec![])),
+            (1, Request::ListZfsSnapshots(vec![])),
+            (2, Request::CloneZfs((vec![], vec![]))),
+            (3, Request::SnapshotZfs((vec![], vec![]))),
+            (4, Request::DeleteZfs(vec![])),
+            (5, Request::CloneBtrfs((vec![], vec![]))),
+            (6, Request::SnapshotBtrfs((vec![], vec![]))),
+            (7, Request::DeleteBtrfs(vec![])),
+            (8, Request::MountAgentfsFuse(fuse)),
+            (9, Request::UnmountAgentfsFuse(vec![])),
+            (10, Request::StatusAgentfsFuse(vec![])),
+            (11, Request::MountAgentfsInterpose(interpose.clone())),
+            (12, Request::UnmountAgentfsInterpose(vec![])),
+            (13, Request::StatusAgentfsInterpose(vec![])),
+            (
+                14,
+                Request::MountAgentfsInterposeWithHints((
+                    interpose,
+                    AgentfsInterposeMountHints::default(),
+                )),
+            ),
+            (15, Request::LaunchAgentfsSandbox(macos)),
+            (16, Request::SetMountpointZfs((vec![], vec![]))),
+            (17, Request::UnmountZfs(vec![])),
+            (18, Request::QgroupShowBtrfs(vec![])),
+            (19, Request::ZfsListSnapshot(vec![])),
+            (
+                20,
+                Request::RegisterDecisionToken(DecisionTokenRegistration {
+                    decision_token: vec![],
+                    canonical_command: vec![],
+                    run_as_uid: 0,
+                    run_as_gid: 0,
+                }),
+            ),
+            (21, Request::RunElevated(elevated)),
+            (22, Request::ResetFskit(ResetFskitRequest { force: false })),
+            (23, Request::ValidateZfsDataset(vec![])),
+            (24, Request::recover_agentfs_wedge()),
+        ];
+        for (selector, request) in requests {
+            let encoded = request.as_ssz_bytes();
+            assert_eq!(
+                encoded.first().copied(),
+                Some(selector),
+                "selector changed; log={}",
+                log.display()
+            );
+            assert_eq!(
+                Request::from_ssz_bytes(&encoded).expect("decode legacy request"),
+                request
+            );
+        }
+        for (lifecycle, snapshot_selector, clone_selector, delete_selector, unmount_selector) in [
+            (ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, 25, 26, 27, 28),
+            (ZFS_LIFECYCLE_RETAINED_SNAPSHOT, 25, 26, 27, 28),
+        ] {
+            let identity = ZfsResourceIdentity {
+                owner: b"ah-local".to_vec(),
+                branch: b"branch".to_vec(),
+                lease_id: b"lease".to_vec(),
+                lease_expires_epoch: 1,
+                lifecycle: lifecycle.as_bytes().to_vec(),
+            };
+            let requests = [
+                (
+                    Request::snapshot_zfs_owned(
+                        "pool/work".to_string(),
+                        "pool/work@snap".to_string(),
+                        identity.clone(),
+                    ),
+                    snapshot_selector,
+                ),
+                (
+                    Request::clone_zfs_owned(
+                        "pool/work@snap".to_string(),
+                        "pool/work-clone".to_string(),
+                        identity,
+                    ),
+                    clone_selector,
+                ),
+                (
+                    Request::delete_zfs_owned(
+                        "pool/work@snap".to_string(),
+                        ZfsResourcePolicy {
+                            owner: b"ah-local".to_vec(),
+                            lifecycle: lifecycle.as_bytes().to_vec(),
+                        },
+                    ),
+                    delete_selector,
+                ),
+                (
+                    Request::unmount_zfs_owned(
+                        "pool/work-clone".to_string(),
+                        ZfsResourcePolicy {
+                            owner: b"ah-local".to_vec(),
+                            lifecycle: lifecycle.as_bytes().to_vec(),
+                        },
+                    ),
+                    unmount_selector,
+                ),
+            ];
+            for (request, selector) in requests {
+                let encoded = request.as_ssz_bytes();
+                assert_eq!(
+                    encoded.first().copied(),
+                    Some(selector),
+                    "owned selector changed; log={}",
+                    log.display()
+                );
+                assert_eq!(
+                    Request::from_ssz_bytes(&encoded).expect("decode owned request"),
+                    request
+                );
+            }
+        }
     }
 }

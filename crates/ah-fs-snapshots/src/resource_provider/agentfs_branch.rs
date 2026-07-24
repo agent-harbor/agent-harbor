@@ -146,6 +146,8 @@ impl ResourceProvider for AgentFsBranchProvider {
                 // Every branch this host's control transport lists belongs to
                 // this host's deployment (R3.2).
                 deployment_id: Some(deployment_id.to_string()),
+                lease_id: None,
+                lease_expires_at: None,
                 creation_time: None,
                 teardown_rank: 0,
             })

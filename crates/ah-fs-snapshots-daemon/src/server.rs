@@ -7,9 +7,9 @@ use crate::operations::{
     handle_btrfs_clone, handle_btrfs_delete, handle_btrfs_qgroup_show, handle_btrfs_snapshot,
     handle_mount_agentfs_fuse, handle_recover_agentfs_wedge, handle_reset_fskit,
     handle_status_agentfs_fuse, handle_status_agentfs_interpose, handle_unmount_agentfs_fuse,
-    handle_unmount_agentfs_interpose, handle_zfs_clone, handle_zfs_delete,
-    handle_zfs_list_snapshot, handle_zfs_list_snapshots, handle_zfs_set_mountpoint,
-    handle_zfs_snapshot, handle_zfs_unmount,
+    handle_unmount_agentfs_interpose, handle_zfs_clone_owned, handle_zfs_delete_owned,
+    handle_zfs_list_snapshot, handle_zfs_list_snapshots, handle_zfs_snapshot_owned,
+    handle_zfs_unmount_owned,
 };
 use crate::types::{
     AgentfsFuseMountRequest, AgentfsInterposeMountHints, AgentfsInterposeMountRequest, Request,
@@ -1554,18 +1554,15 @@ impl DaemonState {
                 }
                 handle_zfs_list_snapshots(dataset_str).await
             }
-            Request::CloneZfs((snapshot, clone)) => {
-                let snapshot_str = String::from_utf8_lossy(&snapshot).to_string();
-                let clone_str = String::from_utf8_lossy(&clone).to_string();
-                if let Err(msg) = self.validate_zfs_dataset(&snapshot_str) {
-                    return Response::error(msg);
-                }
-                if let Err(msg) = self.validate_zfs_dataset(&clone_str) {
-                    return Response::error(msg);
-                }
-                handle_zfs_clone(snapshot_str, clone_str).await
-            }
-            Request::SnapshotZfs((source, snapshot)) => {
+            Request::CloneZfs(_)
+            | Request::SnapshotZfs(_)
+            | Request::DeleteZfs(_)
+            | Request::SetMountpointZfs(_)
+            | Request::UnmountZfs(_) => Response::error(
+                "legacy unowned ZFS mutation request is disabled; use an owned ZFS request"
+                    .to_string(),
+            ),
+            Request::SnapshotZfsOwned((source, snapshot, identity)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
                 let snapshot_str = String::from_utf8_lossy(&snapshot).to_string();
                 if let Err(msg) = self.validate_zfs_dataset(&source_str) {
@@ -1574,44 +1571,32 @@ impl DaemonState {
                 if let Err(msg) = self.validate_zfs_dataset(&snapshot_str) {
                     return Response::error(msg);
                 }
-                handle_zfs_snapshot(source_str, snapshot_str).await
+                handle_zfs_snapshot_owned(source_str, snapshot_str, identity).await
             }
-            Request::DeleteZfs(target) => {
+            Request::CloneZfsOwned((snapshot, clone, identity)) => {
+                let snapshot_str = String::from_utf8_lossy(&snapshot).to_string();
+                let clone_str = String::from_utf8_lossy(&clone).to_string();
+                if let Err(msg) = self.validate_zfs_dataset(&snapshot_str) {
+                    return Response::error(msg);
+                }
+                if let Err(msg) = self.validate_zfs_dataset(&clone_str) {
+                    return Response::error(msg);
+                }
+                handle_zfs_clone_owned(snapshot_str, clone_str, identity).await
+            }
+            Request::DeleteZfsOwned((target, policy)) => {
                 let target_str = String::from_utf8_lossy(&target).to_string();
                 if let Err(msg) = self.validate_zfs_dataset(&target_str) {
                     return Response::error(msg);
                 }
-                handle_zfs_delete(target_str).await
+                handle_zfs_delete_owned(target_str, policy).await
             }
-            Request::SetMountpointZfs((dataset, mountpoint)) => {
-                let dataset_str = String::from_utf8_lossy(&dataset).to_string();
-                let mountpoint_str = String::from_utf8_lossy(&mountpoint).to_string();
-                if let Err(msg) = self.validate_zfs_dataset(&dataset_str) {
-                    return Response::error(msg);
-                }
-                // SECURITY: refuse mountpoint paths that are not under a
-                // configured ZFS mount-root allowlist. The privileged daemon
-                // must never accept attacker-controlled mountpoint paths like
-                // `/etc/sudoers.d` because mounting a peer-writable clone over
-                // such a location is a local privilege escalation.
-                if let Err(msg) = authorize_zfs_mountpoint(&mountpoint_str) {
-                    warn!(
-                        operation = "set_mountpoint_zfs_denied",
-                        dataset = %dataset_str,
-                        mountpoint = %mountpoint_str,
-                        reason = %msg,
-                        "Rejected ZFS mountpoint outside allowed staging roots"
-                    );
-                    return Response::error(msg);
-                }
-                handle_zfs_set_mountpoint(dataset_str, mountpoint_str).await
-            }
-            Request::UnmountZfs(dataset) => {
+            Request::UnmountZfsOwned((dataset, policy)) => {
                 let dataset_str = String::from_utf8_lossy(&dataset).to_string();
                 if let Err(msg) = self.validate_zfs_dataset(&dataset_str) {
                     return Response::error(msg);
                 }
-                handle_zfs_unmount(dataset_str).await
+                handle_zfs_unmount_owned(dataset_str, policy).await
             }
             Request::CloneBtrfs((source, destination)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
@@ -4273,6 +4258,49 @@ mod security_regression_tests {
         )
     }
 
+    #[tokio::test]
+    async fn legacy_zfs_mutation_selectors_fail_closed() {
+        let log_path = write_zfs_security_test_log(
+            "legacy-zfs-mutation-selectors-fail-closed",
+            "Legacy selectors remain decodable but must never reach privileged ZFS mutation.\n",
+        );
+        let state = state_with_allowlist(vec![], vec![], true);
+        let requests = [
+            Request::clone_zfs("pool/work@snap".to_string(), "pool/work-clone".to_string()),
+            Request::snapshot_zfs("pool/work".to_string(), "pool/work@snap".to_string()),
+            Request::delete_zfs("pool/work".to_string()),
+            Request::set_mountpoint_zfs(
+                "pool/work".to_string(),
+                "/tmp/ah-zfs-clones/work".to_string(),
+            ),
+            Request::unmount_zfs("pool/work".to_string()),
+        ];
+
+        for (index, request) in requests.into_iter().enumerate() {
+            let response = state
+                .process_request(
+                    request,
+                    format!("legacy-zfs-{index}"),
+                    Vec::new(),
+                    ActiveSessions::new(),
+                    None,
+                )
+                .await;
+            let Response::Error(message) = response else {
+                panic!(
+                    "legacy mutation selector {index} did not fail closed; log={}",
+                    log_path.display()
+                );
+            };
+            let message = String::from_utf8_lossy(&message);
+            assert!(
+                message.contains("legacy unowned ZFS mutation request is disabled"),
+                "unexpected denial for selector {index}: {message}; log={}",
+                log_path.display()
+            );
+        }
+    }
+
     /// `..` traversal that previously slipped through the lexical
     /// `starts_with` check must be rejected, even though it lexically
     /// "starts with" the allowed prefix after the `/allowed/` segment.
@@ -4343,7 +4371,7 @@ mod security_regression_tests {
         assert!(state.validate_btrfs_path("/x/../etc").is_err());
     }
 
-    fn write_zfs_mountpoint_test_log(test_name: &str, details: &str) -> std::path::PathBuf {
+    fn write_zfs_security_test_log(test_name: &str, details: &str) -> std::path::PathBuf {
         let dir = std::path::PathBuf::from("target/test-logs/ah-fs-snapshots-daemon");
         std::fs::create_dir_all(&dir).expect("create test log directory");
         let nanos = std::time::SystemTime::now()
@@ -4365,7 +4393,7 @@ mod security_regression_tests {
     /// the dataset name itself passed the allowlist check.
     #[test]
     fn zfs_mountpoint_rejects_arbitrary_host_paths() {
-        let log_path = write_zfs_mountpoint_test_log(
+        let log_path = write_zfs_security_test_log(
             "zfs-mountpoint-rejects-arbitrary-host-paths",
             "verifies SetMountpointZfs authorizer refuses attacker-supplied mountpoints \
              outside the configured staging roots\n",
@@ -4419,7 +4447,7 @@ mod security_regression_tests {
     /// outside the allowlist and is refused.
     #[test]
     fn zfs_mountpoint_rejects_symlink_escape() {
-        let log_path = write_zfs_mountpoint_test_log(
+        let log_path = write_zfs_security_test_log(
             "zfs-mountpoint-rejects-symlink-escape",
             "verifies SetMountpointZfs authorizer canonicalizes the candidate path \
              so symlinks cannot widen the staging-root boundary\n",

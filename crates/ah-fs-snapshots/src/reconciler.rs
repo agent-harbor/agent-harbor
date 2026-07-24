@@ -51,7 +51,9 @@
 //!    across `>= min_scans` durable inventory scans (tracked by
 //!    [`QuarantineStore`](ah_local_db::quarantine::QuarantineStore)) AND meet a
 //!    minimum creation-time age, honours restore/migration markers, and only
-//!    then — after an operator alert — destroys it.
+//!    then — after an operator alert — destroys it. Unknown ZFS resources with
+//!    complete substrate lease metadata are held for operator recovery instead;
+//!    an expired lease is evidence, not ownership or termination authority.
 //! 5. **Degraded→recover.** [`decide_health_action`] escalates a provider
 //!    reporting [`ProviderHealth::Degraded`] to its `recover()` (the M0 FSKit
 //!    reset) and **skips destruction** that pass, so a wedged control plane
@@ -74,7 +76,8 @@ use ah_local_db::resource_intents::{
 };
 
 use crate::resource_provider::{
-    DiscoveredResource, ProviderHealth, RecoverOutcome, ResourceProvider, ResourceProviderKind,
+    DiscoveredResource, ProviderHealth, RecoverOutcome, ReestablishTarget, ResourceProvider,
+    ResourceProviderKind,
 };
 
 // ---------------------------------------------------------------------------
@@ -163,8 +166,17 @@ pub struct IntentView {
 
 /// Whether `res` is the substrate realization of `intent`: it matches by
 /// recorded identity, by planned name (before the R2 write-back), or by the R3
-/// owning-branch id recovered from the substrate.
+/// owning-branch id recovered from the substrate. Every ZFS match path also
+/// requires the discovered `ah:branch` and `ah:lease-id` to equal the durable
+/// intent branch and token, so an identity/name collision cannot adopt or tear
+/// down a resource from another closure.
 pub fn intent_matches_resource(intent: &IntentView, res: &DiscoveredResource) -> bool {
+    if res.kind == ResourceProviderKind::Zfs
+        && (res.owning_branch_id.as_deref() != Some(intent.branch_id.as_str())
+            || res.lease_id.as_deref() != Some(intent.token.as_str()))
+    {
+        return false;
+    }
     if let Some(id) = &intent.identity {
         if id == &res.identity {
             return true;
@@ -193,16 +205,15 @@ pub struct MatchPlan {
 }
 
 /// Pair discovered resources to intents (each resource to at most one intent),
-/// classifying the leftovers. Pure and order-deterministic.
+/// classifying the leftovers. One intent may own multiple resources: a ZFS
+/// workspace intent owns both its clone and origin snapshot. Pure and
+/// order-deterministic.
 pub fn classify(intents: &[IntentView], discovered: &[DiscoveredResource]) -> MatchPlan {
     let mut matched = Vec::new();
-    let mut resource_taken = vec![false; discovered.len()];
     let mut intent_matched = vec![false; intents.len()];
-    for (ii, intent) in intents.iter().enumerate() {
-        for (ri, res) in discovered.iter().enumerate() {
-            if resource_taken[ri] {
-                continue;
-            }
+    let mut resource_taken = vec![false; discovered.len()];
+    for (ri, res) in discovered.iter().enumerate() {
+        for (ii, intent) in intents.iter().enumerate() {
             if intent_matches_resource(intent, res) {
                 matched.push((ii, ri));
                 resource_taken[ri] = true;
@@ -219,6 +230,25 @@ pub fn classify(intents: &[IntentView], discovered: &[DiscoveredResource]) -> Ma
         unmatched_intents,
         unknown_resources,
     }
+}
+
+/// A substrate lease is live only when both identity and a future deadline are
+/// present. Callers must separately reject partial records before relying on
+/// this predicate.
+pub fn resource_lease_is_live(res: &DiscoveredResource, now: SystemTime) -> bool {
+    res.lease_id.as_deref().is_some_and(|id| !id.is_empty())
+        && res.lease_expires_at.is_some_and(|deadline| deadline > now)
+}
+
+/// A resource stamped by the crash-safe allocator has a complete owner,
+/// branch, lease id, and lease deadline. Incomplete records are never inferred
+/// to be expired: the reconciler holds them for operator repair rather than
+/// risking deletion of a partially tagged user resource.
+pub fn resource_has_complete_lease_identity(res: &DiscoveredResource) -> bool {
+    res.deployment_id.as_deref().is_some_and(|owner| !owner.is_empty())
+        && res.owning_branch_id.as_deref().is_some_and(|branch| !branch.is_empty())
+        && res.lease_id.as_deref().is_some_and(|lease| !lease.is_empty())
+        && res.lease_expires_at.is_some()
 }
 
 /// Why an intent is being reaped.
@@ -259,6 +289,12 @@ pub fn decide_reap(intent: &IntentView, now: SystemTime, salvage_window: Duratio
 /// Why an unknown resource is being held in quarantine rather than destroyed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuarantineHold {
+    /// Ownership metadata was only partly written or manually modified. It is
+    /// deliberately not reaped from name/age alone.
+    IncompleteLeaseMetadata,
+    /// A complete ZFS substrate lease expired without a durable owner intent.
+    /// Expiry is quarantine evidence only and never authorizes destruction.
+    ExpiredLease,
     /// Not yet observed in enough distinct inventory scans.
     InsufficientScans {
         /// Distinct scans observed so far.
@@ -282,6 +318,8 @@ pub enum QuarantineHold {
 impl std::fmt::Display for QuarantineHold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::IncompleteLeaseMetadata => write!(f, "incomplete durable lease metadata"),
+            Self::ExpiredLease => write!(f, "expired substrate lease without durable owner intent"),
             Self::InsufficientScans { have, need } => {
                 write!(f, "observed in {have}/{need} required scans")
             }
@@ -470,7 +508,12 @@ pub struct ReconcileReport {
 pub struct Reconciler {
     config: ReconcileConfig,
     scan_seq: AtomicU64,
+    /// Unique per reconciler process/instance so a restart never reuses a
+    /// quarantine scan id when tests or callers supply the same logical clock.
+    scan_instance_id: String,
 }
+
+static NEXT_RECONCILER_SCAN_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 impl Reconciler {
     /// Create a reconciler with the given config.
@@ -478,6 +521,11 @@ impl Reconciler {
         Self {
             config,
             scan_seq: AtomicU64::new(0),
+            scan_instance_id: format!(
+                "{}-{}",
+                system_time_millis(SystemTime::now()),
+                NEXT_RECONCILER_SCAN_INSTANCE.fetch_add(1, Ordering::SeqCst)
+            ),
         }
     }
 
@@ -497,7 +545,11 @@ impl Reconciler {
         // A distinct, monotonic per-pass token so the durable quarantine store
         // counts each pass once (and never double-counts within a pass).
         let seq = self.scan_seq.fetch_add(1, Ordering::SeqCst);
-        let scan_id = format!("scan-{seq}-{}", system_time_millis(now));
+        let scan_id = format!(
+            "scan-{}-{seq}-{}",
+            self.scan_instance_id,
+            system_time_millis(now)
+        );
 
         let mut report = ReconcileReport::default();
         for provider in providers {
@@ -568,8 +620,11 @@ impl Reconciler {
 
         // --- 4. Match discovered resources to intents. ------------------------
         let plan = classify(&intents, &discovered);
-        let matched_resource_for_intent: std::collections::HashMap<usize, usize> =
-            plan.matched.iter().copied().collect();
+        let mut matched_resources_for_intent: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (ii, ri) in &plan.matched {
+            matched_resources_for_intent.entry(*ii).or_default().push(*ri);
+        }
 
         // --- 4b. Owner-liveness refresh for self-owned resources (M16). -------
         // For a provider where inventory presence IS owner liveness (a logical
@@ -592,12 +647,26 @@ impl Reconciler {
         let reap_intents: Vec<usize> = intents
             .iter()
             .enumerate()
-            .filter(|(_, intent)| {
-                matches!(
-                    decide_reap(intent, now, self.config.salvage_window),
-                    ReapDecision::Reap(_)
-                )
-            })
+            .filter(
+                |(ii, intent)| match decide_reap(intent, now, self.config.salvage_window) {
+                    // A durable termination request is authoritative even when a
+                    // matched substrate lease remains live. The request, rather
+                    // than lease expiry, is the basis for this teardown.
+                    ReapDecision::Reap(ReapReason::DesiredTerminated) => true,
+                    ReapDecision::Reap(ReapReason::OwnerGonePastSalvage { .. }) => {
+                        // A complete live ZFS lease prevents a stale-owner reap;
+                        // partial records do not become liveness proof.
+                        !matched_resources_for_intent.get(ii).is_some_and(|resources| {
+                            resources.iter().any(|ri| {
+                                let resource = &discovered[*ri];
+                                resource_has_complete_lease_identity(resource)
+                                    && resource_lease_is_live(resource, now)
+                            })
+                        })
+                    }
+                    ReapDecision::Keep => false,
+                },
+            )
             .map(|(i, _)| i)
             .collect();
         let reap_set: HashSet<usize> = reap_intents.iter().copied().collect();
@@ -605,15 +674,23 @@ impl Reconciler {
         // --- 5. Adopt matched intents that are NOT being reaped. --------------
         // Resource present + owner alive: renew last_seen; ensure running (R2
         // write-back if the identity had not been recorded).
-        for (ii, ri) in &plan.matched {
+        for (ii, resources) in &matched_resources_for_intent {
             if reap_set.contains(ii) {
                 continue;
             }
             let intent = &intents[*ii];
-            let res = &discovered[*ri];
             if intent.has_identity {
                 store.renew_last_seen(&intent.intent_id).await?;
             } else {
+                let ri = resources
+                    .iter()
+                    .copied()
+                    .find(|ri| discovered[*ri].identity == intent.planned_name)
+                    .or_else(|| {
+                        resources.iter().copied().min_by_key(|ri| discovered[*ri].teardown_rank)
+                    })
+                    .expect("matched intent has at least one resource");
+                let res = &discovered[ri];
                 store.record_identity(&intent.intent_id, &res.identity).await?;
             }
             report.adopted_intents.push(intent.intent_id.clone());
@@ -626,33 +703,65 @@ impl Reconciler {
 
         // --- 6a. Reap intents whose owner is gone past the salvage window. ----
         // Destroy first; confirm-before-terminal happens in step 7.
-        let mut pending_reap: Vec<(String, Option<String>)> = Vec::new();
+        let mut pending_reap: Vec<(String, Vec<String>, ReestablishTarget)> = Vec::new();
         for ii in &reap_intents {
             let intent = &intents[*ii];
             store.mark_terminating(&intent.intent_id).await?;
-            let identity = if let Some(ri) = matched_resource_for_intent.get(ii) {
-                let res = &discovered[*ri];
-                provider.destroy(res).await.map_err(|e| {
+            let target = ReestablishTarget {
+                branch_id: intent.branch_id.clone(),
+                deployment_id: self.config.deployment_id.clone(),
+                identity: intent.identity.clone(),
+                planned_name: intent.planned_name.clone(),
+                resource_kind: raw[*ii].resource_kind.clone(),
+            };
+            let identities = if let Some(resources) = matched_resources_for_intent.get(ii) {
+                let closure: Vec<DiscoveredResource> =
+                    resources.iter().map(|ri| discovered[*ri].clone()).collect();
+                provider.destroy_all(&closure).await.map_err(|e| {
                     anyhow::anyhow!(
-                        "provider {} destroy {} failed: {e}",
+                        "provider {} destroy closure for {} failed: {e}",
                         kind.as_tag(),
-                        res.identity
+                        intent.intent_id
                     )
                 })?;
-                Some(res.identity.clone())
+                closure.into_iter().map(|res| res.identity).collect()
             } else {
                 // The resource is already absent from inventory; nothing to
                 // destroy — it will confirm gone directly.
-                None
+                Vec::new()
             };
-            pending_reap.push((intent.intent_id.clone(), identity));
+            pending_reap.push((intent.intent_id.clone(), identities, target));
         }
 
         // --- 6b. Quarantine unknown (AH-owned, intent-less) resources. --------
         let qstore = QuarantineStore::new(pool);
-        let mut pending_destroy: Vec<String> = Vec::new();
+        let mut pending_destroy = Vec::new();
         for ri in &plan.unknown_resources {
             let res = &discovered[*ri];
+            if kind == ResourceProviderKind::Zfs {
+                if !resource_has_complete_lease_identity(res) {
+                    report.held.push(HeldResource {
+                        identity: res.identity.clone(),
+                        reason: QuarantineHold::IncompleteLeaseMetadata.to_string(),
+                    });
+                    continue;
+                }
+                if resource_lease_is_live(res, now) {
+                    report.held.push(HeldResource {
+                        identity: res.identity.clone(),
+                        reason: format!(
+                            "active substrate lease {}",
+                            res.lease_id.as_deref().unwrap_or("<missing>")
+                        ),
+                    });
+                    continue;
+                }
+                report.held.push(HeldResource {
+                    identity: res.identity.clone(),
+                    reason: QuarantineHold::ExpiredLease.to_string(),
+                });
+                continue;
+            }
             // Record/confirm this observation durably (>= min_scans tracking).
             let obs = ObservedUnknown {
                 orchestrator: kind.as_tag().to_string(),
@@ -710,8 +819,17 @@ impl Reconciler {
             let post = provider.inventory(&self.config.deployment_id).await.map_err(|e| {
                 anyhow::anyhow!("provider {} confirm-inventory failed: {e}", kind.as_tag())
             })?;
-            for (intent_id, identity) in pending_reap {
-                let gone = identity.as_deref().map(|id| confirm_absent(id, &post)).unwrap_or(true);
+            for (intent_id, identities, target) in pending_reap {
+                let absent_from_inventory = identities.iter().all(|id| confirm_absent(id, &post));
+                let durable_data_present =
+                    provider.durable_data_present(&target).await.map_err(|e| {
+                        anyhow::anyhow!(
+                            "provider {} exact confirmation for {} failed: {e}",
+                            kind.as_tag(),
+                            intent_id
+                        )
+                    })?;
+                let gone = absent_from_inventory && !durable_data_present;
                 if gone {
                     // Compose with M1: terminal state only after confirmation.
                     store.mark_terminated(&intent_id, true).await?;
@@ -769,6 +887,8 @@ mod tests {
             identity: identity.to_string(),
             owning_branch_id: branch.map(str::to_string),
             deployment_id: None,
+            lease_id: None,
+            lease_expires_at: None,
             creation_time: ct,
             teardown_rank: 1,
         }
@@ -821,6 +941,49 @@ mod tests {
         assert_eq!(plan.matched, vec![(0, 0)]);
         assert_eq!(plan.unmatched_intents, vec![1]);
         assert_eq!(plan.unknown_resources, vec![1]);
+    }
+
+    #[test]
+    fn zfs_recorded_identity_collision_requires_exact_branch_and_lease() {
+        let log = write_zfs_recovery_test_log(
+            "recorded-identity-closure-matching",
+            "recorded ZFS identity collisions require the exact durable branch and lease\n",
+        );
+        let intent = intent(
+            "current",
+            "intent-branch",
+            Some("pool/current-clone"),
+            "planned",
+        );
+        assert_zfs_collision_match_matrix(&intent, "pool/current-clone", &log);
+    }
+
+    #[test]
+    fn zfs_planned_name_collision_requires_exact_branch_and_lease() {
+        let log = write_zfs_recovery_test_log(
+            "planned-name-closure-matching",
+            "planned ZFS name collisions require the exact durable branch and lease\n",
+        );
+        let intent = intent("current", "intent-branch", None, "pool/planned-clone");
+        assert_zfs_collision_match_matrix(&intent, "pool/planned-clone", &log);
+    }
+
+    #[test]
+    fn zfs_branch_fallback_requires_exact_branch_and_lease() {
+        let log = write_zfs_recovery_test_log(
+            "branch-fallback-closure-matching",
+            "ZFS branch fallback requires the exact durable branch and lease\n",
+        );
+        let intent = intent(
+            "current",
+            "intent-branch",
+            Some("pool/recorded-resource"),
+            "pool/planned-resource",
+        );
+
+        // This identity matches neither the R2 identity nor the R1 planned
+        // name, so the matrix can succeed only through the R3 branch fallback.
+        assert_zfs_collision_match_matrix(&intent, "pool/unrelated-resource", &log);
     }
 
     #[test]
@@ -939,6 +1102,7 @@ mod tests {
         kind: ResourceProviderKind,
         health: ProviderHealth,
         handle: FakeHandle,
+        durable_data_present: bool,
     }
 
     impl FakeProvider {
@@ -947,10 +1111,15 @@ mod tests {
                 kind,
                 health: ProviderHealth::Ok,
                 handle,
+                durable_data_present: false,
             }
         }
         fn degraded(mut self, reason: &str) -> Self {
             self.health = ProviderHealth::Degraded(reason.to_string());
+            self
+        }
+        fn with_durable_data_present(mut self) -> Self {
+            self.durable_data_present = true;
             self
         }
     }
@@ -1004,6 +1173,9 @@ mod tests {
             self.handle.recover_calls.fetch_add(1, Ordering::SeqCst);
             Ok(RecoverOutcome::Recovered("fake reset".to_string()))
         }
+        async fn durable_data_present(&self, _target: &ReestablishTarget) -> ProviderResult<bool> {
+            Ok(self.durable_data_present)
+        }
     }
 
     /// Seed a branch + a `running` intent whose recorded identity is `identity`.
@@ -1034,6 +1206,480 @@ mod tests {
 
     fn cfg() -> ReconcileConfig {
         ReconcileConfig::new("dep-test")
+    }
+
+    fn zfs_pair_resource(
+        identity: &str,
+        resource_kind: &str,
+        teardown_rank: u8,
+        lease_expires_at: Option<SystemTime>,
+        lease_id: Option<&str>,
+    ) -> DiscoveredResource {
+        DiscoveredResource {
+            kind: ResourceProviderKind::Zfs,
+            resource_kind: resource_kind.to_string(),
+            identity: identity.to_string(),
+            owning_branch_id: Some("session-after-kill".to_string()),
+            deployment_id: Some("dep-test".to_string()),
+            lease_id: lease_id.map(str::to_string),
+            lease_expires_at,
+            creation_time: Some(SystemTime::now() - Duration::from_secs(7200)),
+            teardown_rank,
+        }
+    }
+
+    fn assert_zfs_collision_match_matrix(
+        intent: &IntentView,
+        identity: &str,
+        log: &std::path::Path,
+    ) {
+        let cases = [
+            (
+                Some("other-branch"),
+                Some("tok-current"),
+                false,
+                "wrong branch",
+            ),
+            (
+                Some("intent-branch"),
+                Some("other-lease"),
+                false,
+                "wrong lease",
+            ),
+            (None, Some("tok-current"), false, "missing branch"),
+            (Some("intent-branch"), None, false, "missing lease"),
+            (
+                Some("intent-branch"),
+                Some("tok-current"),
+                true,
+                "exact closure",
+            ),
+        ];
+
+        for (branch, lease, expected_match, label) in cases {
+            let mut resource = zfs_pair_resource(
+                identity,
+                "clone",
+                0,
+                Some(SystemTime::now() + Duration::from_secs(3600)),
+                lease,
+            );
+            resource.owning_branch_id = branch.map(str::to_string);
+
+            assert_eq!(
+                intent_matches_resource(intent, &resource),
+                expected_match,
+                "{label} matcher result; log={}",
+                log.display()
+            );
+            let plan = classify(std::slice::from_ref(intent), &[resource]);
+            if expected_match {
+                assert_eq!(plan.matched, vec![(0, 0)], "{label}; log={}", log.display());
+                assert!(
+                    plan.unknown_resources.is_empty(),
+                    "{label}; log={}",
+                    log.display()
+                );
+            } else {
+                assert!(
+                    plan.matched.is_empty(),
+                    "{label} must not be adopted or selected for intent teardown; log={}",
+                    log.display()
+                );
+                assert_eq!(
+                    plan.unknown_resources,
+                    vec![0],
+                    "{label} stays outside the intent closure; log={}",
+                    log.display()
+                );
+            }
+        }
+    }
+
+    fn write_zfs_recovery_test_log(name: &str, details: &str) -> std::path::PathBuf {
+        static NEXT_ZFS_RECOVERY_TEST_LOG: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::path::Path::new("target/test-logs/ah-fs-snapshots-zfs-recovery");
+        std::fs::create_dir_all(dir).expect("create ZFS recovery test log directory");
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("system time after Unix epoch")
+            .as_nanos();
+        let sequence = NEXT_ZFS_RECOVERY_TEST_LOG.fetch_add(1, Ordering::SeqCst);
+        let path = dir.join(format!(
+            "{name}-{}-{unique}-{sequence}.log",
+            std::process::id()
+        ));
+        std::fs::write(&path, details).expect("write ZFS recovery test log");
+        path
+    }
+
+    #[tokio::test]
+    async fn zfs_expired_unknown_pair_is_held_across_durable_scans() {
+        let log = write_zfs_recovery_test_log(
+            "expired-unknown-held",
+            "an expired complete ZFS lease without a durable owner intent is held indefinitely\n",
+        );
+        let db = Database::open_in_memory().await.expect("open durable quarantine DB");
+        let now = SystemTime::now();
+        let clone = "rpool/AH_test_zfs/test_dataset-ah_clone_session-after-kill";
+        let snapshot = "rpool/AH_test_zfs/test_dataset@ah_snapshot_session-after-kill";
+        let handle = FakeHandle::new(vec![
+            zfs_pair_resource(
+                clone,
+                "clone",
+                0,
+                Some(now - Duration::from_secs(1)),
+                Some("lease-after-kill"),
+            ),
+            zfs_pair_resource(
+                snapshot,
+                "snapshot",
+                1,
+                Some(now - Duration::from_secs(1)),
+                Some("lease-after-kill"),
+            ),
+        ]);
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
+            ResourceProviderKind::Zfs,
+            handle.clone(),
+        ))];
+
+        // New reconciler instances model restarts. Repeated durable scans must
+        // never convert substrate lease expiry into deletion authority.
+        for pass in 0..12 {
+            let report = Reconciler::new(cfg())
+                .reconcile_once(db.pool(), &providers, now)
+                .await
+                .unwrap_or_else(|error| panic!("durable recovery scan {pass} failed: {error}"));
+            assert_eq!(
+                report.providers[0].held.len(),
+                2,
+                "expired clone and snapshot remain held; log={}",
+                log.display()
+            );
+        }
+        assert!(
+            handle.destroyed().is_empty(),
+            "expired complete unknown ZFS closure must never be destroy_all'd; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_recovery_protects_active_and_partial_leases() {
+        let log = write_zfs_recovery_test_log(
+            "active-and-partial-protection",
+            "active and incomplete ZFS lease records must survive every recovery scan\n",
+        );
+        let db = Database::open_in_memory().await.expect("open durable quarantine DB");
+        let now = SystemTime::now();
+        let handle = FakeHandle::new(vec![
+            zfs_pair_resource(
+                "rpool/AH_test_zfs/test_dataset-ah_clone_live",
+                "clone",
+                0,
+                Some(now + Duration::from_secs(3600)),
+                Some("lease-live"),
+            ),
+            zfs_pair_resource(
+                "rpool/AH_test_zfs/test_dataset@ah_snapshot_partial",
+                "snapshot",
+                1,
+                None,
+                None,
+            ),
+        ]);
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
+            ResourceProviderKind::Zfs,
+            handle.clone(),
+        ))];
+
+        for pass in 0..3 {
+            let report = Reconciler::new(cfg())
+                .reconcile_once(db.pool(), &providers, now)
+                .await
+                .unwrap_or_else(|error| panic!("recovery pass {pass} failed: {error}"));
+            assert_eq!(
+                report.providers[0].held.len(),
+                2,
+                "both records held; log={}",
+                log.display()
+            );
+        }
+        assert!(
+            handle.destroyed().is_empty(),
+            "active/partial resources must not be destroyed; log={}",
+            log.display()
+        );
+    }
+
+    async fn seed_running_zfs_intent(
+        store: &ResourceIntentStore,
+        branch: &str,
+        token: &str,
+        planned_name: &str,
+    ) -> String {
+        store.ensure_branch(branch).await.expect("ensure branch");
+        let plan = ResourceIntentPlan {
+            branch_id: branch.to_string(),
+            provider: LedgerProvider::Zfs,
+            resource_kind: "clone".to_string(),
+            planned_name: planned_name.to_string(),
+            idempotency_token: token.to_string(),
+        };
+        let identity = planned_name.to_string();
+        store
+            .provision(&plan, move |_intent| {
+                let identity = identity.clone();
+                async move { Ok(identity) }
+            })
+            .await
+            .expect("provision ZFS intent")
+            .id
+    }
+
+    #[tokio::test]
+    async fn zfs_matched_stale_intent_reaps_full_closure_clone_before_snapshot() {
+        let log = write_zfs_recovery_test_log(
+            "matched-stale-closure-reap",
+            "a matched stale ZFS intent may reap its owned clone and origin snapshot\n",
+        );
+        let db = Database::open_in_memory().await.expect("open durable ZFS DB");
+        let store = ResourceIntentStore::new(db.pool());
+        let clone = "rpool/AH_test_zfs/test_dataset-ah_clone_stale-session";
+        let snapshot = "rpool/AH_test_zfs/test_dataset@ah_snapshot_stale-session";
+        let intent_id =
+            seed_running_zfs_intent(&store, "stale-session", "lease-stale", clone).await;
+        let now = SystemTime::now();
+        let mut snapshot_resource = zfs_pair_resource(
+            snapshot,
+            "snapshot",
+            1,
+            Some(now - Duration::from_secs(1)),
+            Some("lease-stale"),
+        );
+        snapshot_resource.owning_branch_id = Some("stale-session".to_string());
+        let mut clone_resource = zfs_pair_resource(
+            clone,
+            "clone",
+            0,
+            Some(now - Duration::from_secs(1)),
+            Some("lease-stale"),
+        );
+        clone_resource.owning_branch_id = Some("stale-session".to_string());
+        let handle = FakeHandle::new(vec![clone_resource, snapshot_resource]);
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
+            ResourceProviderKind::Zfs,
+            handle.clone(),
+        ))];
+
+        let far_future = now + Duration::from_secs(48 * 3600);
+        Reconciler::new(cfg())
+            .reconcile_once(db.pool(), &providers, far_future)
+            .await
+            .expect("reap matched stale ZFS intent");
+
+        assert_eq!(
+            handle.destroyed(),
+            vec![clone.to_string(), snapshot.to_string()],
+            "matched closure is destroyed child before parent; log={}",
+            log.display()
+        );
+        let intent = store
+            .get(&intent_id)
+            .await
+            .expect("get ZFS intent")
+            .expect("ZFS intent remains in ledger");
+        assert_eq!(
+            intent.state,
+            ResourceIntentState::Terminated,
+            "matched closure is terminal only after confirmation; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_matched_live_lease_defers_only_stale_owner_reaping() {
+        let log = write_zfs_recovery_test_log(
+            "matched-live-lease-defers-owner-reap",
+            "a complete live ZFS lease defers stale-owner reaping without changing the intent\n",
+        );
+        let db = Database::open_in_memory().await.expect("open durable ZFS DB");
+        let store = ResourceIntentStore::new(db.pool());
+        let clone = "rpool/AH_test_zfs/test_dataset-ah_clone_live-owner";
+        let snapshot = "rpool/AH_test_zfs/test_dataset@ah_snapshot_live-owner";
+        let intent_id =
+            seed_running_zfs_intent(&store, "live-owner", "lease-live-owner", clone).await;
+        let now = SystemTime::now();
+        let mut snapshot_resource = zfs_pair_resource(
+            snapshot,
+            "snapshot",
+            1,
+            Some(now + Duration::from_secs(72 * 3600)),
+            Some("lease-live-owner"),
+        );
+        snapshot_resource.owning_branch_id = Some("live-owner".to_string());
+        let handle = FakeHandle::new(vec![
+            zfs_pair_resource(
+                clone,
+                "clone",
+                0,
+                Some(now + Duration::from_secs(72 * 3600)),
+                Some("lease-live-owner"),
+            ),
+            snapshot_resource,
+        ]);
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
+            ResourceProviderKind::Zfs,
+            handle.clone(),
+        ))];
+
+        let far_future = now + Duration::from_secs(48 * 3600);
+        let report = Reconciler::new(cfg())
+            .reconcile_once(db.pool(), &providers, far_future)
+            .await
+            .expect("live lease defers stale-owner reap");
+
+        assert!(
+            handle.destroyed().is_empty(),
+            "a live closure lease protects the stale owner; log={}",
+            log.display()
+        );
+        assert!(
+            report.providers[0].reaped.is_empty(),
+            "the report must not claim a deferred intent was reaped; log={}",
+            log.display()
+        );
+        let intent = store
+            .get(&intent_id)
+            .await
+            .expect("get ZFS intent")
+            .expect("ZFS intent remains in ledger");
+        assert_eq!(
+            intent.state,
+            ResourceIntentState::Running,
+            "the deferred intent stays running; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_desired_termination_reaps_a_matched_live_lease_closure() {
+        let log = write_zfs_recovery_test_log(
+            "desired-termination-live-lease",
+            "a durable termination request authorizes matched live-lease closure teardown\n",
+        );
+        let db = Database::open_in_memory().await.expect("open durable ZFS DB");
+        let store = ResourceIntentStore::new(db.pool());
+        let clone = "rpool/AH_test_zfs/test_dataset-ah_clone_terminate-live";
+        let snapshot = "rpool/AH_test_zfs/test_dataset@ah_snapshot_terminate-live";
+        let intent_id =
+            seed_running_zfs_intent(&store, "terminate-live", "lease-terminate-live", clone).await;
+        store.mark_terminating(&intent_id).await.expect("request durable termination");
+        let now = SystemTime::now();
+        let mut snapshot_resource = zfs_pair_resource(
+            snapshot,
+            "snapshot",
+            1,
+            Some(now + Duration::from_secs(3600)),
+            Some("lease-terminate-live"),
+        );
+        snapshot_resource.owning_branch_id = Some("terminate-live".to_string());
+        let mut clone_resource = zfs_pair_resource(
+            clone,
+            "clone",
+            0,
+            Some(now + Duration::from_secs(3600)),
+            Some("lease-terminate-live"),
+        );
+        clone_resource.owning_branch_id = Some("terminate-live".to_string());
+        let handle = FakeHandle::new(vec![clone_resource, snapshot_resource]);
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(FakeProvider::new(
+            ResourceProviderKind::Zfs,
+            handle.clone(),
+        ))];
+
+        let report = Reconciler::new(cfg())
+            .reconcile_once(db.pool(), &providers, now)
+            .await
+            .expect("reap explicitly terminated ZFS intent");
+
+        assert_eq!(
+            handle.destroyed(),
+            vec![clone.to_string(), snapshot.to_string()],
+            "explicit termination destroys the full closure child before parent; log={}",
+            log.display()
+        );
+        assert_eq!(
+            report.providers[0].reaped,
+            vec![ReapedIntent {
+                intent_id: intent_id.clone(),
+                confirmed_gone: true,
+            }],
+            "the report records confirmed terminal teardown; log={}",
+            log.display()
+        );
+        let intent = store
+            .get(&intent_id)
+            .await
+            .expect("get ZFS intent")
+            .expect("ZFS intent remains in ledger");
+        assert_eq!(
+            intent.state,
+            ResourceIntentState::Terminated,
+            "terminal state follows post-destroy confirmation; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn zfs_uninventoried_durable_resource_never_confirms_terminal() {
+        let log = write_zfs_recovery_test_log(
+            "uninventoried-durable-not-terminal",
+            "strict inventory omission must not falsely discharge a durable ZFS intent\n",
+        );
+        let db = Database::open_in_memory().await.expect("open durable ZFS DB");
+        let store = ResourceIntentStore::new(db.pool());
+        let clone = "rpool/AH_test_zfs/test_dataset-ah_branch_uninventoried";
+        let intent_id =
+            seed_running_zfs_intent(&store, "uninventoried", "lease-uninventoried", clone).await;
+        let handle = FakeHandle::new(Vec::new());
+        let providers: [Box<dyn ResourceProvider>; 1] = [Box::new(
+            FakeProvider::new(ResourceProviderKind::Zfs, handle.clone())
+                .with_durable_data_present(),
+        )];
+
+        let now = SystemTime::now() + Duration::from_secs(48 * 3600);
+        let report = Reconciler::new(cfg())
+            .reconcile_once(db.pool(), &providers, now)
+            .await
+            .expect("fail-closed unmatched reconciliation");
+
+        assert!(
+            handle.destroyed().is_empty(),
+            "a resource omitted from strict inventory cannot be destroyed without validated identity; log={}",
+            log.display()
+        );
+        assert_eq!(
+            report.providers[0].reaped,
+            vec![ReapedIntent {
+                intent_id: intent_id.clone(),
+                confirmed_gone: false,
+            }],
+            "the durable probe must prevent false absence confirmation; log={}",
+            log.display()
+        );
+        let intent = store
+            .get(&intent_id)
+            .await
+            .expect("get ZFS intent")
+            .expect("ZFS intent remains in ledger");
+        assert_eq!(
+            intent.state,
+            ResourceIntentState::Terminating,
+            "durable residue keeps the intent retryable and non-terminal; log={}",
+            log.display()
+        );
     }
 
     /// M3 verification: an FSKit attachment with no intent is inventoried and

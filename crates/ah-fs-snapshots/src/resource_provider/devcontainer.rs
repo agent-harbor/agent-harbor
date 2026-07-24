@@ -128,6 +128,8 @@ impl DevcontainerResourceProvider {
                 identity: row.id,
                 owning_branch_id: row.owning_branch_id,
                 deployment_id: row.deployment_id,
+                lease_id: None,
+                lease_expires_at: None,
                 creation_time: None,
                 teardown_rank: 0,
             })
@@ -309,6 +311,8 @@ mod tests {
             identity: "ah-devcontainer-b1".to_string(),
             owning_branch_id: Some("b1".to_string()),
             deployment_id: Some("dep-A".to_string()),
+            lease_id: None,
+            lease_expires_at: None,
             creation_time: None,
             teardown_rank: 0,
         };

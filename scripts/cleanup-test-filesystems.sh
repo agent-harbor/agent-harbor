@@ -8,6 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
+source "$SCRIPT_DIR/lib/zfs-test-cleanup.sh"
 
 is_interactive_terminal() {
   [ -t 0 ] && [ -t 1 ]
@@ -104,23 +105,44 @@ offer_fskit_recovery() {
 }
 
 echo "Cleaning up test filesystems..."
+ZFS_CLEANUP_FAILED=0
 
 # Clean up ZFS — handle both native and file-backed modes.
 if command -v zfs >/dev/null 2>&1; then
+  if [ -n "${AH_ZFS_TEST_DATASET:-}" ]; then
+    SHARED_ZFS_TEST_DATASET="$AH_ZFS_TEST_DATASET"
+  elif [ -n "${AH_ZFS_NATIVE_PARENT:-}" ]; then
+    SHARED_ZFS_TEST_DATASET="$AH_ZFS_NATIVE_PARENT/$ZFS_POOL/test_dataset"
+  else
+    SHARED_ZFS_TEST_DATASET="$ZFS_POOL/test_dataset"
+  fi
+  if ! cleanup_legacy_zfs_workspace_pairs_exact "$SHARED_ZFS_TEST_DATASET"; then
+    ZFS_CLEANUP_FAILED=1
+  fi
+  if ! cleanup_scoped_zfs_test_residue_exact "$SHARED_ZFS_TEST_DATASET"; then
+    ZFS_CLEANUP_FAILED=1
+  fi
+
   # Clean up native dataset if it exists.
   if [ -n "${AH_ZFS_NATIVE_PARENT:-}" ]; then
     NATIVE_DATASET="$AH_ZFS_NATIVE_PARENT/$ZFS_POOL"
     if zfs list "$NATIVE_DATASET" >/dev/null 2>&1; then
-      echo "Destroying native ZFS dataset $NATIVE_DATASET..."
-      sudo zfs destroy -r "$NATIVE_DATASET" 2>/dev/null || true
+      echo "Destroying native ZFS test tree $NATIVE_DATASET one exact resource at a time..."
+      if ! destroy_zfs_test_tree_exact "$NATIVE_DATASET"; then
+        ZFS_CLEANUP_FAILED=1
+      fi
     fi
   fi
 
   # Also clean up file-backed pool if it exists (leftover from old setup).
   if zpool list "$ZFS_POOL" >/dev/null 2>&1; then
     echo "Destroying file-backed ZFS pool $ZFS_POOL..."
-    sudo zfs destroy -r "$ZFS_POOL" 2>/dev/null || true
-    sudo zpool destroy "$ZFS_POOL" 2>/dev/null || true
+    if ! destroy_zfs_test_tree_exact "$ZFS_POOL"; then
+      ZFS_CLEANUP_FAILED=1
+    fi
+    if ! sudo zpool destroy "$ZFS_POOL" 2>/dev/null; then
+      ZFS_CLEANUP_FAILED=1
+    fi
   fi
 
   # Remove backing file if present.
@@ -298,6 +320,11 @@ if ! rm -rf "$CACHE_DIR"; then
     echo "ERROR: Failed to remove $CACHE_DIR after cleanup." >&2
     exit 1
   fi
+fi
+
+if [ "$ZFS_CLEANUP_FAILED" -ne 0 ]; then
+  echo "ERROR: exact ZFS test cleanup left residue; see warnings above." >&2
+  exit 1
 fi
 
 echo "Cleanup complete."

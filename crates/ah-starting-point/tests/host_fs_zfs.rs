@@ -132,6 +132,7 @@ async fn test_host_fs_provider_list_zfs() {
     let list = provider.list(repo_url).await.unwrap();
     assert_eq!(list.len(), 1, "list should contain exactly one entry");
     assert_eq!(list[0].kind, StartingPointKind::CleanClone);
+    child.cleanup().expect("exact ZFS list-test teardown must leave no residue");
 }
 
 /// Create a clean clone starting point backed by ZFS and verify metadata.
@@ -167,6 +168,7 @@ async fn test_host_fs_provider_create_clean_clone_zfs() {
     // Should be findable by repo URL and commit.
     let found = provider.find(repo_url, &commit, None).await.unwrap();
     assert!(found.is_some(), "should find the created starting point");
+    child.cleanup().expect("exact ZFS clone-test teardown must leave no residue");
 }
 
 /// Create a clean build starting point backed by ZFS and verify the build
@@ -201,6 +203,7 @@ async fn test_host_fs_provider_create_clean_build_zfs() {
 
     assert_eq!(sp.kind, StartingPointKind::CleanBuild);
     assert_eq!(sp.base_commit, commit);
+    child.cleanup().expect("exact ZFS build-test teardown must leave no residue");
 }
 
 /// Prepare a workspace from a ZFS-backed clean clone and verify the on-disk
@@ -245,4 +248,7 @@ async fn test_host_fs_provider_prepare_workspace_zfs() {
         !workspace.cleanup_token.is_empty(),
         "should have a cleanup token"
     );
+    child
+        .cleanup()
+        .expect("exact ZFS workspace-test teardown must leave no residue");
 }

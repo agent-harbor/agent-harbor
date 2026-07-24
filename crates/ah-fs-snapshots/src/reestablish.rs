@@ -275,7 +275,7 @@ impl Reconciler {
                     // Confirm-before-terminal: re-probe that the data really is
                     // gone (and no handle materialized) before the terminal
                     // write. If it reappeared, leave the intent `terminating`.
-                    let reappeared = provider
+                    let inventory_reappeared = provider
                         .inventory(deployment_id)
                         .await
                         .map_err(|e| {
@@ -285,8 +285,16 @@ impl Reconciler {
                             )
                         })?
                         .iter()
-                        .any(|d| reestablish_matches(&target, d))
-                        || provider.durable_data_present(&target).await.unwrap_or(false);
+                        .any(|d| reestablish_matches(&target, d));
+                    let durable_data_reappeared =
+                        provider.durable_data_present(&target).await.map_err(|e| {
+                            anyhow::anyhow!(
+                                "provider {} confirmation probe for {} failed: {e}",
+                                kind.as_tag(),
+                                target.branch_id
+                            )
+                        })?;
+                    let reappeared = inventory_reappeared || durable_data_reappeared;
                     if reappeared {
                         tracing::warn!(
                             provider = kind.as_tag(),
@@ -492,6 +500,7 @@ mod tests {
         ResourceIntentPlan, ResourceIntentStore, ResourceProvider as LedgerProvider,
     };
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     // ------------------------------------------------------------------
@@ -552,6 +561,10 @@ mod tests {
         reestablish_calls: Arc<Mutex<Vec<String>>>,
         /// Substrate identities that had `destroy()` called on them.
         destroy_calls: Arc<Mutex<Vec<String>>>,
+        /// Number of durable-data probes issued by the startup pass.
+        durable_probe_calls: Arc<AtomicUsize>,
+        /// Optional zero-based call index from which probes fail.
+        durable_probe_failure_after: Arc<Mutex<Option<usize>>>,
     }
 
     impl FakeState {
@@ -563,6 +576,8 @@ mod tests {
                 )),
                 reestablish_calls: Arc::new(Mutex::new(Vec::new())),
                 destroy_calls: Arc::new(Mutex::new(Vec::new())),
+                durable_probe_calls: Arc::new(AtomicUsize::new(0)),
+                durable_probe_failure_after: Arc::new(Mutex::new(None)),
             }
         }
         /// Model a reboot: every ephemeral handle is wiped; durable data stays.
@@ -574,6 +589,9 @@ mod tests {
         }
         fn is_established(&self, branch: &str) -> bool {
             self.established.lock().unwrap().contains(branch)
+        }
+        fn fail_durable_probe_after(&self, successful_calls: usize) {
+            *self.durable_probe_failure_after.lock().unwrap() = Some(successful_calls);
         }
     }
 
@@ -596,6 +614,8 @@ mod tests {
                 identity: format!("disk-{branch}"),
                 owning_branch_id: Some(branch.to_string()),
                 deployment_id: None,
+                lease_id: None,
+                lease_expires_at: None,
                 creation_time: None,
                 teardown_rank: 1,
             }
@@ -648,6 +668,18 @@ mod tests {
             Ok(RecoverOutcome::NotSupported)
         }
         async fn durable_data_present(&self, target: &ReestablishTarget) -> ProviderResult<bool> {
+            let call = self.state.durable_probe_calls.fetch_add(1, Ordering::SeqCst);
+            if self
+                .state
+                .durable_probe_failure_after
+                .lock()
+                .unwrap()
+                .is_some_and(|failure_after| call >= failure_after)
+            {
+                return Err(ah_fs_snapshots_traits::Error::provider(
+                    "simulated durable-data probe failure",
+                ));
+            }
             Ok(self.state.durable_data.lock().unwrap().contains(&target.branch_id))
         }
         async fn reestablish(
@@ -787,6 +819,49 @@ mod tests {
             intent.state,
             ResourceIntentState::Terminated,
             "an intent whose durable data is gone is reaped to terminated"
+        );
+    }
+
+    #[tokio::test]
+    async fn reestablish_confirmation_error_never_marks_intent_terminal() {
+        let log_dir = std::path::Path::new("target/test-logs/ah-fs-snapshots-reestablish");
+        std::fs::create_dir_all(log_dir).expect("create reestablish test log directory");
+        let log = log_dir.join(format!(
+            "confirmation-error-nonterminal-{}-{}.log",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .expect("system time after Unix epoch")
+                .as_nanos()
+        ));
+        std::fs::write(
+            &log,
+            "the second durable-data probe fails after initial absence\n",
+        )
+        .expect("write reestablish test log");
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        let intent_id = seed_running_intent(&store, "b-uncertain").await;
+        let state = FakeState::new(&[], &[]);
+        state.fail_durable_probe_after(1);
+        let providers: [Box<dyn ResourceProvider>; 1] =
+            [Box::new(FakeReestablishProvider::new(state))];
+
+        let error = Reconciler::new(cfg())
+            .reestablish_once(db.pool(), &providers, SystemTime::now())
+            .await
+            .expect_err("failed confirmation must stop terminal transition");
+        assert!(
+            error.to_string().contains("confirmation probe"),
+            "unexpected error: {error}; log={}",
+            log.display()
+        );
+        let intent = store.get(&intent_id).await.expect("get intent").expect("intent present");
+        assert_eq!(
+            intent.state,
+            ResourceIntentState::Terminating,
+            "uncertain absence must remain retryable, never terminal; log={}",
+            log.display()
         );
     }
 }

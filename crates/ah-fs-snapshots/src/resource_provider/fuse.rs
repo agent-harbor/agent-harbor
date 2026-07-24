@@ -132,6 +132,8 @@ impl FuseResourceProvider {
                     identity: m.mount_point,
                     owning_branch_id: m.owning_branch_id,
                     deployment_id: None,
+                    lease_id: None,
+                    lease_expires_at: None,
                     creation_time,
                     teardown_rank: 0,
                 }
@@ -293,6 +295,8 @@ mod tests {
             identity: "/x/.cache/agent-harbor/agentfs-fuse-b".to_string(),
             owning_branch_id: Some("b".to_string()),
             deployment_id: None,
+            lease_id: None,
+            lease_expires_at: None,
             creation_time: None,
             teardown_rank: 0,
         };

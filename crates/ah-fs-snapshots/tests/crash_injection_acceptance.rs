@@ -173,6 +173,8 @@ impl ResourceProvider for FakeProvider {
             identity: identity.clone(),
             owning_branch_id: Some(owner.branch_id.clone()),
             deployment_id: Some(owner.deployment_id.clone()),
+            lease_id: None,
+            lease_expires_at: None,
             creation_time: Some(SystemTime::now()),
             teardown_rank: 1,
         });
@@ -231,6 +233,8 @@ impl ResourceProvider for FakeProvider {
                     identity: identity.clone(),
                     owning_branch_id: Some(target.branch_id.clone()),
                     deployment_id: Some(target.deployment_id.clone()),
+                    lease_id: None,
+                    lease_expires_at: None,
                     creation_time: Some(SystemTime::now()),
                     teardown_rank: 1,
                 });
@@ -263,6 +267,8 @@ fn res(identity: &str, branch: Option<&str>, ct: Option<SystemTime>) -> Discover
         identity: identity.to_string(),
         owning_branch_id: branch.map(str::to_string),
         deployment_id: Some(DEPLOYMENT.to_string()),
+        lease_id: None,
+        lease_expires_at: None,
         creation_time: ct,
         teardown_rank: 1,
     }

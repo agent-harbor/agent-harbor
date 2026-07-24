@@ -164,6 +164,13 @@ pub struct DiscoveredResource {
     pub owning_branch_id: Option<String>,
     /// The AH deployment id recovered from the substrate (R3.2), when present.
     pub deployment_id: Option<String>,
+    /// Durable substrate lease identity shared by all members of one resource
+    /// closure (for ZFS, the temporary clone and its origin snapshot).
+    pub lease_id: Option<String>,
+    /// Lease deadline recorded by the substrate. An intent-less resource is
+    /// protected until this time; missing/malformed metadata receives no live
+    /// protection and must pass the normal quarantine scan/age gates.
+    pub lease_expires_at: Option<SystemTime>,
     /// The resource's creation time, for the reaper's age guard.
     pub creation_time: Option<SystemTime>,
     /// Teardown ordering rank: **lower is destroyed first** (children before
@@ -291,7 +298,6 @@ pub fn is_absent_error(stderr: &str) -> bool {
         "not currently mounted",
         "no matching",
         "could not find",
-        "cannot open", // zfs: "cannot open 'x': dataset does not exist"
         "no mount point",
         "is not attached",
     ]
@@ -487,7 +493,8 @@ pub fn validate_embeddable_branch_id(branch_id: &str) -> Result<()> {
 /// - **AgentFS-FSKit** — macOS only (the FSKit control plane).
 /// - **AgentFS-FUSE** — all Unix hosts (mount-table inventory is cheap and
 ///   non-destructive on a host with no AH FUSE mounts).
-/// - **ZFS** — only when `AH_ZFS_BASE_DATASET` names the AH base dataset.
+/// - **ZFS** — always for property-tagged recovery; `AH_ZFS_BASE_DATASET`
+///   additionally enables allocation planning for that dataset.
 /// - **devcontainer** — only when `AH_ENABLE_DEVCONTAINER_RECLAIM` is set (the
 ///   Docker reclaim path is opt-in).
 ///
@@ -524,11 +531,12 @@ pub fn local_resource_providers_with_branch_control(
         providers.push(Box::new(FuseResourceProvider::new()));
     }
 
-    if let Ok(base) = std::env::var("AH_ZFS_BASE_DATASET") {
-        if !base.trim().is_empty() {
-            providers.push(Box::new(ZfsResourceProvider::new(base)));
-        }
-    }
+    let zfs_provider = std::env::var("AH_ZFS_BASE_DATASET")
+        .ok()
+        .filter(|base| !base.trim().is_empty())
+        .map(ZfsResourceProvider::new)
+        .unwrap_or_else(ZfsResourceProvider::recovery);
+    providers.push(Box::new(zfs_provider));
 
     if std::env::var_os("AH_ENABLE_DEVCONTAINER_RECLAIM").is_some() {
         providers.push(Box::new(DevcontainerResourceProvider::new()));
@@ -552,6 +560,8 @@ mod tests {
             identity: identity.to_string(),
             owning_branch_id: None,
             deployment_id: None,
+            lease_id: None,
+            lease_expires_at: None,
             creation_time: None,
             teardown_rank: rank,
         }
@@ -579,6 +589,18 @@ mod tests {
 
     #[test]
     fn absent_error_classification() {
+        let log_dir = std::path::Path::new("target/test-logs/ah-fs-snapshots-provider");
+        std::fs::create_dir_all(log_dir).expect("create provider test log directory");
+        let log = log_dir.join(format!(
+            "absent-error-classification-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after Unix epoch")
+                .as_nanos()
+        ));
+        std::fs::write(&log, "classifying absent and authorization failures\n")
+            .expect("write provider test log");
         assert!(is_absent_error(
             "cannot open 'tank/x': dataset does not exist"
         ));
@@ -590,6 +612,11 @@ mod tests {
             "hdiutil: detach: /dev/disk9 is not attached"
         ));
         assert!(!is_absent_error("permission denied"));
+        assert!(
+            !is_absent_error("cannot open 'tank/x': permission denied"),
+            "a ZFS authorization failure must never confirm absence; log={}",
+            log.display()
+        );
         assert!(!is_absent_error("device busy"));
     }
 

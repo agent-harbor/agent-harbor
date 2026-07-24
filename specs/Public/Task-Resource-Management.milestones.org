@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: ALL MILESTONES COMPLETED (M0–M17). M11 + M12 were closed on the Linux x86_64 + Incus CI host, which also raised M8 and M9 to COMPLETED. M11's three STONITH rungs all RUN + PASS: the mock-cloud sim + multiprocess fence, the Moto rung against a REAL Moto EC2 mock (fixing a latent blocking-reqwest runtime-drop panic that had kept it from ever executing), and the real-boot Incus rung with a GENUINE native `ah server` process in a real Incus container (the binary is made runnable in a plain Ubuntu container by bind-mounting the NixOS host /nix/store read-only — the sanctioned incus-file-push alternative). M12's two gates RUN + PASS: the takeover/dual-fence backbone over REAL ephemeral HA-Postgres (open_db() gates on DATABASE_URL; scripts/with-ephemeral-postgres.sh; per-gate id namespacing) via the exact production crash_recovery_pass, plus a live two-container Incus cell of two REAL `ah server` replicas with a genuine shard-owner kill -9. Zero-residue leak scans on every path. ONE honest, documented product limitation remains (not a test gap): the daemon's crash-recovery loop is sqlite-per-replica by design (runtime.rs opens sqlite:{lease_db_path}), so the peer takeover is driven by crash_recovery_pass over the shared Postgres HOST-side rather than by an in-container replica's own loop — binding that loop to shared Postgres is an out-of-scope product change. No further milestone work outstanding.
-  :last_updated: 2026-07-12
-  :current_milestone: M17
-  :executive_summary: Planning campaign to generalize crash-tight resource lifecycle (R1–R3 + reaper) to all local providers; FSKit prevention + reboot-free reset already landed as code/scripts.
+  :next_steps: Complete M19 before claiming crash-tight ZFS lifecycle: route the normal non-AgentFS `ah branch create` / `WorkspacePrepareArgs` allocation paths through a matching M1 ResourceIntent before ZFS allocation, wire confirmed cleanup to terminal intent state, and renew owner heartbeat plus substrate lease for every healthy unbounded session while making a crashed owner reclaimable within a bounded interval. Then complete M20 with a genuine SIGKILL after a production real-ZFS allocation boundary, fresh-process reconciliation, and zero-residue before/after inventory. The four root-only ZFS/Btrfs tests that self-reported success after graceful skips are not acceptance evidence.
+  :last_updated: 2026-07-24
+  :current_milestone: M19
+  :executive_summary: M18 completed the ZFS substrate safety layer: allocation atomically stamps five validated ZFS-only properties, exact probes plus automatic reconciliation and manual GC fail closed, legacy unowned daemon mutations are rejected, and the daemon destroys each validated object exactly and non-recursively while pair cleanup is child-before-parent. Generic independently selectable cleanup and age-only GC exclude ZFS. The end-to-end lifecycle is not complete: non-AgentFS production branch allocation and ordinary cleanup still lack durable intent authorization, ZFS owner heartbeat/lease renewal is not wired, and no genuine killed-process/live-ZFS zero-residue acceptance test exists.
   :END:
 
 * Introduction
@@ -269,8 +269,11 @@
       table + livefsd registry; identity via cache-dir path + the
       ~agentfs-fskit-<id>~ prefix; ~recover~ = the M0 daemon reset.
     - [x] ZFS/Btrfs provider: inventory + naming-convention identity
-      (~-ah_branch_<id>~ / ~ah_snapshot_<id>~), aligning the existing
-      ~ah gc zfs-snapshots~ behavior with the contract.
+      (~-ah_branch_<id>~ / ~ah_snapshot_<id>~). ZFS additionally requires its
+      five ZFS-only ownership properties (~ah:owner~, ~ah:branch~,
+      ~ah:lease-id~, ~ah:lease-expires~, ~ah:lifecycle~). The only valid ZFS
+      lifecycle values are exactly ~ephemeral-workspace~ and
+      ~retained-snapshot~; these properties are not Btrfs metadata.
     - [x] AgentFS-FUSE and devcontainer providers implement the same contract.
     - [x] Documented per-provider identity mechanism table matching the specs.
 
@@ -287,14 +290,17 @@
       description: destroy() on an already-gone resource succeeds and destroys children before parents
       status: passing
       file: crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs
+    - test_name: zfs_owned_creation_properties_are_complete_and_validated
+      description: Atomic ZFS allocation validates and supplies owner, branch, lease ID, expiry, and the exact ephemeral-workspace or retained-snapshot lifecycle; partial or invalid identity is rejected before invoking zfs
+      status: passing
+      file: crates/ah-fs-snapshots-daemon/src/operations.rs
 
 *** Implementation Details
     The contract and all four local providers live in a new
     ~resource_provider~ module tree in the ~ah-fs-snapshots~ crate. That crate
     is the natural home: it already depends on ~ah-fs-snapshots-daemon~ (so the
     FSKit provider's ~recover~ can call ~DaemonClient::reset_fskitd~ from M0) and
-    is depended on by ~ah-cli~ (so ~ah gc zfs-snapshots~ can share the ZFS
-    naming parse). No new crate was created. The trait is intentionally small
+    is depended on by ~ah-cli~. No new crate was created. The trait is intentionally small
     and deliberately independent of the M1 ledger (~ah-local-db~); the
     reconciler that wires the two together is M3.
 
@@ -322,7 +328,8 @@
       | Provider      | Owning branch (R3.1)                                      | ~ah-owner~ (R3.2)                     | Inventory source                                      |
       | ------------- | -------------------------------------------------------- | ------------------------------------- | ----------------------------------------------------- |
       | AgentFS-FSKit | backing-path component ~agentfs-fskit-<branch>~          | backing image under the AH cache dir  | ~hdiutil info -plist~ (+ ~mount(8)~ + livefsd registry) |
-      | ZFS / Btrfs   | name ~…-ah_branch_<branch>~ / ~@ah_snapshot_<branch>~    | ~ah:owner=<deployment>~ user property | ~zfs list -H -p -o name,ah:branch,ah:owner,creation~  |
+      | ZFS           | name ~…-ah_branch_<branch>~ / ~@ah_snapshot_<branch>~    | five ZFS-only user properties: ~ah:owner~, ~ah:branch~, ~ah:lease-id~, ~ah:lease-expires~, ~ah:lifecycle~ | ~zfs list -H -p -o name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation~ |
+      | Btrfs         | name ~…-ah_branch_<branch>~                              | AH-managed path/name boundary; no ZFS user properties | Btrfs subvolume inventory |
       | AgentFS-FUSE  | mount-path component ~agentfs-fuse-<branch>~            | mount under the AH cache dir          | mount table (~mount(8)~ / ~/proc/mounts~)             |
       | devcontainer  | container label ~ah-branch=<branch>~                    | container label ~ah-owner=<deployment>~ | ~docker ps --filter label=ah-owner=<deployment>~    |
 
@@ -342,19 +349,26 @@
       surfaces the descriptor-exhaustion signal (F2) via a pure
       ~fskit_health_from_probe~.
 
-    - *ZFS/Btrfs (~resource_provider/zfs_identity.rs~).* This module is the
+    - *ZFS (~resource_provider/zfs_identity.rs~).* This module is the
       *canonical* source of truth for the AH ZFS naming convention:
       ~zfs_clone_base_dataset~, ~parse_zfs_list_output~,
       ~zfs_clone_owning_branch~, ~zfs_snapshot_owning_branch~, and the richer
-      ~parse_zfs_inventory_output~/~zfs_row_to_discovered~ (which read the
-      ~ah:owner~/~ah:branch~ user properties and fall back to name-parse for a
-      leaked/legacy resource). ~ah gc zfs-snapshots~ (~crates/ah-cli/src/gc.rs~)
-      was refactored to *delegate* its ~parse_zfs_list_output~ and
-      ~zfs_clone_base_dataset~ to these functions, so the reaper and the GC
-      command can never drift — sharing, not forking. ~create~ issues a real,
-      idempotent ~zfs snapshot~ + ~zfs clone -o ah:owner=… -o ah:branch=…~
-      sequence; ~destroy~ unmounts clones then ~zfs destroy -r~, treating
-      "dataset does not exist" as idempotent success.
+      ~parse_zfs_inventory_output~/~zfs_row_to_discovered~. Inventory accepts a
+      ZFS resource only when all five ZFS-only properties are locally set and valid and
+      ~ah:owner~ equals the local deployment; names are never ownership proof.
+      The allocated members receive the same complete
+      ~ah:owner~/~ah:branch~/~ah:lease-id~/~ah:lease-expires~/~ah:lifecycle~
+      identity in their respective ~zfs snapshot -o~ and ~zfs clone -o~
+      allocating commands. The lifecycle is ~ephemeral-workspace~ for temporary
+      workspace members and ~retained-snapshot~ for a user-visible ~SnapshotRef~.
+      Missing, inherited, malformed, or unknown properties fail closed. ~ah gc
+      zfs-snapshots~ (~crates/ah-cli/src/gc.rs~) performs its own exact authority
+      query and applies the same fail-closed policy; it does not use the naming
+      parser as deletion authority. Automatic destroy validates a complete
+      matching two-member closure and exact clone origin, then uses exact
+      non-recursive ~zfs destroy <clone>~ before ~zfs destroy <snapshot>~;
+      "dataset does not exist" is idempotent success only when the closure
+      checks allow the operation.
 
     - *AgentFS-FUSE (~resource_provider/fuse.rs~) and devcontainer
       (~resource_provider/devcontainer.rs~).* Thinner but real (no
@@ -395,16 +409,15 @@
       cache-dir/~agentfs-fskit-<id>~ identity, ~recover~ → M0 daemon reset, and
       the FSKit verification test.
     - ~crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs~ — the
-      canonical ZFS naming parse (shared with ~ah gc zfs-snapshots~), the ZFS
-      provider, and the naming-roundtrip + destroy-idempotency verification
-      tests.
+      ZFS provider, strict local-property/origin validation, inventory mapping,
+      exact closure deletion, and its verification tests.
     - ~crates/ah-fs-snapshots/src/resource_provider/fuse.rs~ /
       ~devcontainer.rs~ — the AgentFS-FUSE and devcontainer providers.
     - ~crates/ah-fs-snapshots/src/lib.rs~ — ~pub mod resource_provider~.
     - ~crates/ah-fs-snapshots/Cargo.toml~ — the ~roxmltree~ dependency.
-    - ~crates/ah-cli/src/gc.rs~ — ~parse_zfs_list_output~ /
-      ~zfs_clone_base_dataset~ refactored to delegate to the canonical
-      functions in ~ah-fs-snapshots~ (share, not fork).
+    - ~crates/ah-cli/src/gc.rs~ — the separate operator-authorized ZFS GC
+      inventory, strict authority parser, closure matching, age/lease gates,
+      and exact non-recursive deletion order.
 
 ** M3: Local reconciler / reaper
    :PROPERTIES:
@@ -442,9 +455,14 @@
       serving new work" as spec §4 requires.
     - [x] Inventory-match: adopt resources by intent id or R3 identity;
       renew last_seen; reap intents whose owner is gone past the salvage window.
-    - [x] Quarantine unknown (AH-owned but no intent) resources: require ≥2
-      scans + a creation-time age guard; honor restore/migration markers; alert;
-      only then destroy.
+    - [x] Quarantine unknown non-ZFS (AH-owned but no intent) resources: require
+      ≥2 scans + a creation-time age guard; honor restore/migration markers;
+      alert; only then destroy.
+    - [x] ZFS recovery is registered even without ~AH_ZFS_BASE_DATASET~ for
+      inventory-only, property-tagged recovery. Any ZFS resource without a
+      matching durable intent is held indefinitely by automatic reconciliation:
+      a future lease protects it, an expired lease is evidence only, and missing
+      or invalid metadata never falls back to a name or age.
     - [x] On provider ~health = Degraded~ (e.g. FSKit descriptor exhaustion),
       invoke ~recover~ (M0) rather than destroying branches.
     - [x] Confirm-before-terminal on every deletion.
@@ -460,6 +478,18 @@
       file: crates/ah-fs-snapshots/src/reconciler.rs
     - test_name: test_reaper_escalates_to_recover_on_degraded_health
       description: A degraded FSKit control plane triggers recover() instead of branch deletion
+      status: passing
+      file: crates/ah-fs-snapshots/src/reconciler.rs
+    - test_name: zfs_expired_unknown_pair_is_held_across_durable_scans
+      description: Repeated fresh reconciler instances hold a complete expired ZFS clone/snapshot pair indefinitely when no matching durable intent exists; expiry never becomes automatic deletion authority
+      status: passing
+      file: crates/ah-fs-snapshots/src/reconciler.rs
+    - test_name: zfs_recovery_protects_active_and_partial_leases
+      description: Active ZFS leases and incomplete ZFS lease metadata remain held across repeated recovery passes
+      status: passing
+      file: crates/ah-fs-snapshots/src/reconciler.rs
+    - test_name: zfs_matched_stale_intent_reaps_full_closure_clone_before_snapshot
+      description: A matching durable ZFS intent whose stale-owner gates authorize teardown destroys its exact closure clone first and origin snapshot second
       status: passing
       file: crates/ah-fs-snapshots/src/reconciler.rs
 
@@ -521,6 +551,26 @@
       deterministic in tests. A monotonic per-pass ~scan_id~ drives the durable
       quarantine scan counter (and de-dupes repeated observations within one
       pass).
+    - *ZFS substrate recovery hardening (2026-07-15).* The ZFS provider is
+      always registered for inventory-only recovery; ~AH_ZFS_BASE_DATASET~
+      remains allocation configuration. ZFS allocation stamps all five ZFS-only locally
+      validated properties atomically, and automatic inventory/deletion rejects
+      missing, inherited, malformed, unknown, or mixed identity. A ZFS resource
+      can be reaped automatically only through a matching durable intent whose
+      termination/stale-owner gates authorize teardown. A complete expired ZFS
+      resource with no matching intent is held indefinitely; it does not enter
+      the generic quarantine deletion path. ~ah gc zfs-snapshots --apply~ is a
+      separate operator-authorized surface. It requires local deployment
+      ownership, complete expired lease identity, and a valid age. An ephemeral
+      workspace additionally requires exact clone origin and matching closure
+      identity; a retained snapshot is a standalone candidate requiring
+      ~--include-session-snapshots~, with no clone/origin pair requirement. The
+      daemon destroys each authorized target exactly and non-recursively; pair
+      cleanup is child-before-parent and stops before the origin on clone-delete
+      failure. Historical untagged resources are never adopted or deleted by
+      production name matching. The test cleanup script has a pair-level
+      interrupted-workspace backstop and separately tears down its configured
+      test dataset/pool.
     - *Inventory-match / adopt.* Per provider the engine inventories once
       (scoped to ~ah-owner=<deployment>~), loads the provider's *active* intents
       (~ResourceIntentStore::list_active~ — ~creating|running|terminating~),
@@ -536,8 +586,8 @@
       confirming re-inventory — advanced to ~terminated~ via M1's
       ~mark_terminated(confirm_gone=true)~. If the resource is *not* confirmed
       gone the intent is left ~terminating~ (never optimistically terminal).
-    - *Quarantine unknowns (never delete on first sight).* An AH-owned resource
-      with no matching intent is recorded durably via the existing
+    - *Quarantine unknown non-ZFS resources (never delete on first sight).* An
+      AH-owned non-ZFS resource with no matching intent is recorded durably via the existing
       ~ah-local-db::quarantine::QuarantineStore~ (the ~unknown_resource_quarantine~
       table — reused, not forked, sharing the ≥2-scan + alert + delete-marker
       semantics already shipped for the HA reconciler; keyed here by
@@ -545,15 +595,16 @@
       holds it until it has ≥ ~min_scans~ distinct scans AND meets ~min_age~ and
       has no restore/migration marker; only then is an operator alert emitted
       (~mark_alerted~, before deletion) and the resource ~destroy~ed, with the
-      same confirm-before-terminal re-inventory gating the ~mark_deleted~.
+      same confirm-before-terminal re-inventory gating the ~mark_deleted~. ZFS
+      unknowns bypass this deletion path and are held indefinitely, as described
+      above.
     - *Degraded → recover.* Before any destruction the engine probes
       ~provider.health()~; ~Degraded~ escalates to ~provider.recover()~ (the M0
       FSKit daemon reset) and *skips all destruction that pass*, so a wedged
       control plane can never cause live branches to be deleted. Non-destructive
       adoption/renew still runs.
 
-    *Tests (all run and pass on this host; no ~#[ignore]~, fake-driven, no live
-    substrate).* The three M3 verifications are driven by a fake
+    *Tests (fake-driven, no live substrate).* The M3 verifications are driven by a fake
     ~ResourceProvider~ whose ~inventory~ is an in-memory list, whose ~destroy~
     records the call and removes the resource (so the confirming re-inventory
     sees it gone), and whose ~health~/~recover~ are configurable — composed with
@@ -567,18 +618,20 @@
     asserts a ~Degraded~ provider calls ~recover()~ each pass and never
     ~destroy()~. An additional ~test_reaper_reaps_intent_past_salvage_and_confirms_gone~
     covers the reap-past-salvage + confirm-before-terminal path end to end
-    (intent reaches ~terminated~ only after the resource is confirmed gone). Run:
-    ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots -E
-    'test(reconciler)'~ → 9 passed.
+    (intent reaches ~terminated~ only after the resource is confirmed gone).
+    Current package-level results are recorded in M18; none of these fake-driven
+    tests is live-ZFS acceptance.
 
 *** Outstanding Tasks
-    - None. The reconcile pass is wired into the long-running privileged daemon
-      (~crates/ah-cli/src/daemon/runtime.rs~, ~run_unified_server~): the awaited
-      ~Reconciler::reconcile_once~ startup pass runs at ~runtime.rs:453~ *before
-      serving new work* — before the REST bind/spawn (~runtime.rs:476~/1411), the
-      IPC accept loop, and the readiness signal — then on a periodic timer, per
-      provider. The "before serving new work" invariant (spec §4) is satisfied on
-      every surface.
+    - The M3 engine and startup/periodic scheduler are complete for intents that
+      actually exist. Production ZFS safety is not complete until M19 wires the
+      normal non-AgentFS branch/session allocation path to a matching pre-create
+      intent and a live owner heartbeat/lease renewal. Without that wiring, the
+      raw ~FsSnapshotProvider~ can leave a property-stamped closure with no
+      matching intent after a hard crash, and automatic reconciliation will
+      correctly hold it rather than delete it.
+    - M20 must prove the resulting path with a real killed process and live ZFS;
+      the current M3 tests use injected/fake providers and are not that evidence.
 
 *** Key Source Files
     - ~crates/ah-fs-snapshots/src/reconciler.rs~ — the ~Reconciler~ engine
@@ -692,8 +745,9 @@
       ~terminating~, never optimistically terminal).
     - *Daemon-lifecycle wiring (also completes M3's scheduler).*
       ~spawn_local_reconciler(pool, config, interval)~ builds the local providers
-      (~local_resource_providers~ — FSKit on macOS, FUSE on Unix, ZFS when
-      ~AH_ZFS_BASE_DATASET~ is set, devcontainer when
+      (~local_resource_providers~ — FSKit on macOS, FUSE on Unix, ZFS always
+      for property-tagged recovery with ~AH_ZFS_BASE_DATASET~ enabling allocation,
+      devcontainer when
       ~AH_ENABLE_DEVCONTAINER_RECLAIM~ is set), runs the startup re-establishment
       pass, then the startup reconcile pass (both awaited), and finally spawns the
       periodic ~reconcile_once~ timer. It is invoked from
@@ -803,8 +857,9 @@
       with a creation-time age guard (~gc_providers~ / pure
       ~decide_gc_disposition~), sharing the provider ~destroy~ paths the inbox
       action + ~ah branch rm~ invoke. Coexists with (does not yet delete)
-      ~ah gc zfs-snapshots~; the ZFS naming/age-guard logic is already shared via
-      M2's ~zfs_identity~.
+      ~ah gc zfs-snapshots~. The latter remains a separate operator-authorized
+      surface with the stricter property/origin/closure gates recorded in M18;
+      name parsing is not deletion authority.
 
 *** Verification
     - test_name: e2e_cleanup_candidate_surfaces_as_level_triggered_inbox_item
@@ -879,12 +934,14 @@
       ~remaining_after_cleanup~ (the live mirror after a subset is acted on),
       ~run_cleanup_on_candidates~ (destroy the ordered subset via the providers).
     - *Branch closure + GC.* ~reap_branch_closure(branch, deployment, providers)~
-      inventories every provider, keeps the branch's R3-owned resources, orders
-      the whole set children-before-parents, and destroys each via its provider.
+      inventories every provider and keeps deployment-scoped R3-owned branch
+      resources. Non-ZFS resources are destroyed children-before-parents; ZFS
+      is submitted only as a validated complete clone/origin closure.
       ~gc_providers(providers, deployment, min_age, now, apply)~ is the unified
-      ~ah gc~: inventory every provider, apply the pure ~decide_gc_disposition~
-      age guard, PREVIEW by default (~apply=false~ never destroys), and in apply
-      mode destroy the past-guard resources children-before-parents.
+      non-ZFS ~ah gc~: inventory each non-ZFS provider, apply the pure
+      ~decide_gc_disposition~ age guard, PREVIEW by default (~apply=false~ never
+      destroys), and in apply mode destroy the past-guard resources
+      children-before-parents.
     - *Branch listing.* Ledger ~ResourceIntentStore::list_branches~ →
       ~BranchRecord~; pure ~classify_branch_activity~/~branch_listing~ compute
       per-branch age/idle + the abandoned flag.
@@ -939,10 +996,12 @@
       the substrate resources (idempotent) but does not itself advance the
       matching M1 intent rows to ~terminated~ (the periodic reconciler does that
       via confirm-before-terminal on its next pass). A follow-up can fold the
-      ledger ~mark_terminated(confirm_gone=true)~ into the interactive ~rm~ path.
-    - *~ah gc~ subsumption.* ~ah gc resources~ is the unified surface but
-      ~ah gc zfs-snapshots~ is retained (not removed) for backward compatibility;
-      collapsing them fully is a follow-up.
+      ledger ~mark_terminated(confirm_gone=true)~ into the interactive ~rm~ path;
+      production ZFS cleanup composition is tracked in M19.
+    - *ZFS cleanup separation.* ~ah gc resources~ remains the unified surface
+      for non-ZFS providers. ZFS is deliberately excluded because an age guard
+      cannot replace lease and exact clone/origin closure authority;
+      ~ah gc zfs-snapshots~ remains the operator-authorized ZFS surface.
 
 *** Key Source Files
     - ~crates/ah-fs-snapshots/src/cleanup.rs~ — the cleanup engine: candidate
@@ -1066,19 +1125,21 @@
    :END:
 
 *** Goal
-    Turn the failure-mode catalog (Task-Resource-Management.md §3) into an
-    automated fault-injection suite that proves no resource leaks and correct
-    reaping under each failure, as the campaign's acceptance gate.
+    Turn the failure-mode catalog (Task-Resource-Management.md §3) into a
+    deterministic in-process fault-injection suite over the real ledger and
+    reconciler with a controllable fake substrate. This validates decision and
+    state-transition behavior; it is not live-substrate/process-kill acceptance.
 
 *** Deliverables
-    - [x] Fault-injection harness: kill the agent/holder mid-branch, force
+    - [x] Fault-injection harness: simulate a stopped owner heartbeat, force
       teardown out of order, simulate reboot, drop the DB / restore to an earlier
-      point, and crash mid-create. All five failure modes are exercised end to
-      end in ~crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs~,
+      point, and simulate a crash boundary mid-create. All five models are
+      exercised in ~crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs~,
       composing the *real* M1 ledger, the *real* M3 reconciler engine + M4
       re-establishment pass, and the *real* durable ~QuarantineStore~ against a
       controllable in-memory fake substrate (the same fake-provider pattern the
-      M3/M4 tests use). No ~#[ignore]~, no stubs, no trivialized assertions.
+      M3/M4 tests use). No ~#[ignore]~ and no trivialized assertions, but the
+      substrate and the owner failure are simulated in-process.
     - [x] Each scenario asserts: no orphaned resource remains undiscoverable (the
       M2 inventory / R3 identity always finds it), the reaper reclaims it *when
       appropriate* (destroy + confirm-before-terminal), and no live / intent-
@@ -1091,7 +1152,7 @@
 
 *** Verification
     - test_name: e2e_no_leak_on_agent_oom_kill_midbranch
-      description: Killing the holder mid-branch (stale owning-branch heartbeat past the salvage window) leaves resources the reaper reclaims (destroy + confirm-before-terminal); the branch record persists and a co-resident still-heartbeating branch is adopted, never reaped
+      description: In-process fake-provider test backdates one owning-branch heartbeat past the salvage window; reconciliation reclaims that fake resource and preserves a fresh neighbour. It does not spawn or SIGKILL an allocating process and does not use ZFS.
       status: passing
       file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
     - test_name: e2e_no_leak_on_crash_after_substrate_create
@@ -1112,7 +1173,7 @@
       file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
 
 *** Implementation Details
-    The acceptance gate is a single integration-test harness,
+    The deterministic composition suite is a single integration-test harness,
     ~crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs~, deliberately
     placed in ~ah-fs-snapshots~ because that crate is the one that already
     composes *both* contracts the catalog exercises: the M2
@@ -1134,18 +1195,19 @@
     handle. This is the same fake pattern the M3 reconciler and M4 reestablish
     tests use, lifted to the integration boundary.
 
-    *How each failure is injected (§3 catalog rows) and what it asserts.*
-    - *Agent/holder OOM-killed mid-branch (§3 row 1).*
+    *How each failure is modelled (§3 catalog rows) and what it asserts.*
+    - *Agent/holder OOM-kill model (§3 row 1).*
       ~e2e_no_leak_on_agent_oom_kill_midbranch~ seeds two branches, each with a
-      ~running~ intent + its live resource, then injects the fault by rewriting
-      the OOM-killed branch's ownership-root ~last_seen~ to 48h ago (DB time, via
+      ~running~ intent + its fake resource, then models the fault by rewriting
+      one branch's ownership-root ~last_seen~ to 48h ago (DB time, via
       ~db_now_plus~) — the "session heartbeat stops" the catalog names — while
       the live branch keeps a fresh heartbeat. With the default 24h salvage
       window, one reconcile pass reaps *only* the abandoned branch's resource
       (~destroy~ then ~mark_terminated(confirm_gone=true)~), asserts the branch
       *record persists* (~branch_exists~ still true — only the resource is
       reclaimed), and asserts the live branch's intent stays ~running~ and its
-      resource is untouched (adopted).
+      resource is untouched (adopted). No process is spawned or killed, no
+      production allocator boundary is crossed, and no live ZFS closure exists.
     - *Crash after substrate create, before R2 write-back (§3 row 6).*
       ~e2e_no_leak_on_crash_after_substrate_create~ uses an *on-disk* SQLite DB
       as the crash proxy (mirroring the M1 ledger's own crash test): commit the
@@ -1194,7 +1256,8 @@
     reused). No production code was modified for M7; the milestone is a pure
     composition of M1–M5 through their existing public contracts.
 
-    *No M1–M5 gap exposed.* Every invariant held without weakening any
+    *No M1–M5 decision-core gap exposed by this fake harness.* Every asserted
+    invariant held without weakening any
     assertion. The composed reconciler correctly (a) reaps a stale-heartbeat
     branch's resource while preserving its ownership-root record and untouched
     live neighbours, (b) adopts a crash-orphaned resource by R3 tag rather than
@@ -1203,24 +1266,20 @@
     (e) holds PITR orphans quarantine-only. No scenario required a change to
     M1–M5 to pass.
 
-    *Tests (all run and pass on this host; no ~#[ignore]~, fake-driven, no live
-    substrate).* Run:
+    *Recorded focused result (fake-driven, no live substrate).* Run:
     ~scripts/run-test-suite.sh cargo nextest run -p ah-fs-snapshots --test
     crash_injection_acceptance~ → ~Summary: 5 tests run: 5 passed, 0 skipped~.
-    ~cargo check --workspace~ is clean and ~cargo clippy -p ah-fs-snapshots
-    --tests~ is warning-free.
 
 *** Outstanding Tasks
-    - None. All five failure modes from the §3 catalog are exercised end to end
-      and all five verification tests pass; the three named M7 verifications
-      (~e2e_no_leak_on_agent_oom_kill_midbranch~,
-      ~e2e_no_leak_on_crash_after_substrate_create~,
-      ~e2e_db_restore_quarantine_no_autodelete~) plus the reboot and
-      force-teardown scenarios assert the three invariants with no weakening.
+    - The deterministic fake-substrate M7 scope is complete, but live acceptance
+      remains outstanding in M20. In particular,
+      ~e2e_no_leak_on_agent_oom_kill_midbranch~ is not a genuine SIGKILL and is
+      not evidence that a process killed after a production ZFS allocation is
+      recovered without residue.
 
 *** Key Source Files
     - ~crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs~ — the full
-      M7 acceptance harness: the controllable ~Substrate~ + ~FakeProvider~, the
+      M7 deterministic harness: the controllable ~Substrate~ + ~FakeProvider~, the
       ~backdate_branch_heartbeat~ fault injector, and all five fault-injection
       scenarios composing the real M1 ledger, M3 reconciler, M4 re-establishment
       pass, and the durable ~QuarantineStore~.
@@ -2071,6 +2130,11 @@
     intent-first, and reap-eligible. Implements Task-Resource-Management.md
     §R1–R3 for the branch entry point.
 
+    *Historical scope clarification.* M13/M16 close this contract for logical
+    AgentFS branch allocation over the control transport. They do not wrap the
+    provider-agnostic non-AgentFS ~WorkspacePrepareArgs~ path. That production
+    ZFS/Btrfs gap is tracked by M19.
+
 *** Deliverables
     - [x] R1 (persist-intent-before-allocation): ~create_branch~ writes a
       ~provision~ intent (owning-branch id + provider + target path) to the
@@ -2374,15 +2438,17 @@
    :depends_on: M13 M16
    :complexity: large
    :external_prereqs: CLI.md Configuration.md
-   :note: The `[branch]` hook SECURITY items landed (persisted per-command consent keyed by command-text hash + scope; interactive TTY prompt with non-TTY fail-closed; macOS Seatbelt sandbox-confinement of an untrusted post-create; third-party-grant refusal; `ah config --explain-security`). The final deliverable — COMPLETE REMOVAL of `ah agent workspace prepare` — is now done: the clap subcommand is gone (invoking it is rejected), all three production callers already spawn `ah branch create` (agent start, local_task_manager, review), and `ah branch create` reuses the extracted `WorkspacePrepareArgs::prepare` core internally. `ah agent workspace cleanup` is retained as the teardown counterpart. CLI.md already documented the removal; code and docs are now consistent.
+   :note: The `[branch]` hook SECURITY items landed (persisted per-command consent keyed by command-text hash + scope; interactive TTY prompt with non-TTY fail-closed; macOS Seatbelt sandbox-confinement of an untrusted post-create; third-party-grant refusal; `ah config --explain-security`). The final M17 unification deliverable — COMPLETE REMOVAL of `ah agent workspace prepare` — is done: the clap subcommand is gone (invoking it is rejected), all three production callers spawn `ah branch create` (agent start, local_task_manager, review), and `ah branch create` reuses the extracted `WorkspacePrepareArgs::prepare` core internally. `ah agent workspace cleanup` is retained as the teardown counterpart. This does not imply R1 coverage for non-AgentFS providers: `run_local` provisions an intent only on the AgentFS branch, while ZFS/Btrfs/Git call `WorkspacePrepareArgs::prepare` directly; M19 owns that gap.
    :END:
 
 *** Goal
     Implement the CLI.md / Configuration.md redesign that makes ~ah branch~ the
     provider-agnostic branch+workspace command and removes ~ah agent workspace
     prepare~. ~ah branch create~ becomes the script-first provisioning primitive
-    (any provider) that also records the durable R1 obligation and runs the new
-    ~[branch]~ lifecycle hooks; every former ~workspace prepare~ caller migrates.
+    (any provider) and runs the new ~[branch]~ lifecycle hooks; every former
+    ~workspace prepare~ caller migrates. Durable R1 obligation recording in M17
+    applies to the AgentFS path only; provider-agnostic non-AgentFS coverage is
+    pending in M19.
 
 *** Deliverables
     - [x] ~ah branch create~ superset: --fs-snapshots / --working-copy / --cwd /
@@ -2474,6 +2540,247 @@
       status: passing
       file: crates/ah-cli/tests/branch_create_m17_tests.rs
       note: all three production callers already spawn `ah branch create` (crates/ah-cli/src/agent/start.rs, crates/ah-core/src/local_task_manager.rs, crates/ah-cli/src/review.rs); the clap subcommand is deleted and `ah branch create` reuses the shared `WorkspacePrepareArgs::prepare` core; `ah agent workspace cleanup` retained.
+
+** M18: ZFS substrate metadata, reconciler, and GC hardening
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1 M2 M3 M17
+   :complexity: large
+   :END:
+
+*** Goal
+    Make every new ZFS allocation self-describing at the allocation boundary and
+    make every automatic or operator-authorized destructive path fail closed.
+    This milestone hardens substrate identity and deletion safety; it does not
+    claim that all production callers persist intent or renew liveness.
+
+*** Deliverables
+    - [x] The privileged daemon validates and atomically stamps exactly five ZFS
+      user properties in the allocating ~zfs snapshot -o~ / ~zfs clone -o~
+      command: ~ah:owner~, ~ah:branch~, ~ah:lease-id~,
+      ~ah:lease-expires~, and ~ah:lifecycle~. Lifecycle accepts exactly
+      ~ephemeral-workspace~ or ~retained-snapshot~.
+    - [x] The raw ~FsSnapshotProvider~ ZFS paths use
+      ~ephemeral-workspace~ for temporary workspace members and branch clones,
+      and ~retained-snapshot~ for user-visible ~SnapshotRef~ snapshots.
+    - [x] ZFS inventory/reconciliation and ~ah gc zfs-snapshots~ reject missing,
+      inherited, malformed, duplicate, or unknown authority properties. No
+      production path adopts or deletes historical untagged resources from an
+      AH-looking name.
+    - [x] Automatic reconciliation holds any complete expired ZFS resource with
+      no matching durable intent indefinitely. Lease expiry is evidence, not
+      deletion authority; ZFS unknowns do not graduate through generic
+      quarantine into automatic deletion.
+    - [x] Automatic matched-intent teardown and manual GC validate complete
+      matching identity and, for an ephemeral closure, the clone's exact origin
+      and counterpart. The daemon destroys one validated target per exact
+      non-recursive command; client pair cleanup is clone before origin and
+      stops before the origin if clone deletion fails. Retained snapshots are
+      standalone manual-GC candidates requiring ~--include-session-snapshots~
+      plus exact local owner, lease, expiry, creation-time, and age gates; no
+      clone/origin pair is required.
+    - [x] Generic inbox cleanup and age-only ~ah gc resources~ never surface or
+      mutate ZFS resources. ~ah branch rm~ validates deployment ownership and
+      submits exactly one complete clone/origin closure to the ZFS provider
+      rather than issuing independently selectable member deletes.
+    - [x] Exact existence and confirmation probes distinguish absence from
+      control-plane errors, and manual GC revalidates complete authority
+      immediately before mutation. Legacy unowned SSZ mutation selectors remain
+      decodable at their original discriminants but the privileged dispatcher
+      rejects them; owned unmount also fails closed when mounted-state probing
+      fails.
+    - [x] The test-only name-based cleanup in
+      ~scripts/cleanup-test-filesystems.sh~ is a pair-level backstop for complete
+      interrupted workspace pairs under the configured shared dataset. The
+      script also performs configured native-dataset/file-backed-pool teardown;
+      neither path is production recovery authority.
+
+*** Verification
+    - test_name: zfs_resource_provider_stamps_ephemeral_lifecycle_in_atomic_create_commands
+      description: ResourceProvider snapshot and clone allocation include the complete ephemeral identity in the allocating commands
+      status: passing
+      file: crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs
+    - test_name: zfs_gc_rejects_clone_origin_identity_mismatch_without_commands
+      description: Manual GC refuses a clone/origin pair whose complete closure identity does not match
+      status: passing
+      file: crates/ah-cli/src/gc.rs
+    - test_name: zfs_gc_lifecycle_protects_retained_snapshots_until_explicitly_included
+      description: Retained SnapshotRefs require the explicit include flag and remain subject to the normal safety gates
+      status: passing
+      file: crates/ah-cli/src/gc.rs
+    - test_name: zfs_gc_apply_revalidates_authority_before_mutation
+      description: An authority change after candidate selection prevents clone mutation and protects the origin snapshot
+      status: passing
+      file: crates/ah-cli/src/gc.rs
+    - test_name: legacy_zfs_mutation_selectors_fail_closed
+      description: Every legacy unowned ZFS mutation selector is decoded by the production dispatcher and rejected without mutation
+      status: passing
+      file: crates/ah-fs-snapshots-daemon/src/server.rs
+    - test_name: create_fails_closed_when_exact_existence_probe_fails
+      description: A non-absence exact ZFS probe error stops replay/allocation before snapshot or clone commands
+      status: passing
+      file: crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs
+    - test_name: inbox_cleanup_rejects_zfs_before_any_mutation
+      description: A crafted independently selectable ZFS cleanup candidate is rejected before any provider mutation
+      status: passing
+      file: crates/ah-fs-snapshots/src/cleanup/tests.rs
+    - test_name: zfs_uninventoried_durable_resource_never_confirms_terminal
+      description: Exact durable probing prevents strict-inventory omission from falsely terminating an intent
+      status: passing
+      file: crates/ah-fs-snapshots/src/reconciler.rs
+
+    Deterministic results on 2026-07-24:
+    - ~just test-rust-package ah-fs-snapshots~: 178 passed, 0 failed, 0
+      nextest-skipped. Four root-only tests
+      (~test_zfs_snapshot_integration~, ~test_btrfs_snapshot_integration~,
+      ~test_zfs_provider_matrix~, ~test_btrfs_provider_matrix~) returned early
+      through their graceful-skip branches, so this run is not live-substrate
+      acceptance evidence.
+    - ~just test-rust-single zfs_gc~: 26 passed, 0 failed, 0 ignored.
+    - ~just test-rust-package ah-fs-snapshots-daemon~: 133 passed, 0
+      failed, 0 nextest-skipped. Six pre-existing optional live-daemon tests
+      returned early because no daemon socket was present; they are not M18
+      acceptance evidence. The owned-operation and production-dispatcher
+      regressions executed normally.
+    - ~just test-zfs-cleanup-scope~: passed with no skipped cases.
+
+*** Key Source Files
+    - ~crates/ah-fs-snapshots-daemon/src/types.rs~, ~client.rs~, ~server.rs~,
+      ~operations.rs~ — SSZ identity/policy, client/server routing, five-property
+      validation, atomic allocation, and fail-closed privileged deletion.
+    - ~crates/ah-fs-snapshots/src/zfs.rs~ — production ~FsSnapshotProvider~
+      allocation and cleanup-token path for CoW workspaces, branches from
+      snapshots, and retained ~SnapshotRef~ snapshots.
+    - ~crates/ah-fs-snapshots/src/resource_provider/zfs_identity.rs~ — strict
+      local authority parsing, inventory, idempotent allocation replay, exact
+      origin/closure checks, and non-recursive child-before-parent teardown.
+    - ~crates/ah-fs-snapshots/src/reconciler.rs~ and ~reestablish.rs~ — matching
+      intent rules, indefinite hold for intent-less ZFS resources, and startup +
+      periodic registration.
+    - ~crates/ah-cli/src/gc.rs~ — operator-authorized preview/apply GC and
+      retained-snapshot include gate.
+    - ~scripts/cleanup-test-filesystems.sh~ — exact test-dataset residue cleanup;
+      never production ownership inference.
+
+** M19: Production ZFS write-ahead, cleanup, and owner renewal
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M18
+   :complexity: large
+   :END:
+
+*** Goal
+    Close I1/I2/I3 on every real production branch/session path that can allocate
+    these ZFS resources, including the provider-agnostic non-AgentFS path. A
+    matching M1 intent must exist before ZFS allocation, normal cleanup must
+    discharge it only after confirmed absence, and healthy sessions must renew
+    liveness for an unbounded lifetime while crashed sessions become reclaimable
+    in bounded time.
+
+*** Deliverables
+    - [ ] Change ~BranchCreateArgs::run_local~ in
+      ~crates/ah-cli/src/rest_branch_cmd.rs~ so the non-AgentFS branch no longer
+      calls ~WorkspacePrepareArgs::prepare~ directly. Commit the branch root and
+      ZFS ~ResourceIntent~ before any ~prepare_writable_workspace~ or
+      ~branch_from_snapshot~ allocation, and pass the exact branch/token identity
+      through to the allocating ZFS commands.
+    - [ ] Cover every production caller that reaches the shared prepare core,
+      including ~ah branch create~ spawned from ~agent/start.rs~,
+      ~ah-core/src/local_task_manager.rs~, and ~review.rs~, plus restored-starting-
+      point and ordinary CoW/isolated paths. A hard crash after either allocation
+      command must leave both a matching durable intent and discoverable
+      substrate identity.
+    - [ ] Wire normal cleanup (~WorkspaceCleanupArgs::run~ and the real
+      branch/session teardown callers) through ~mark_terminating~, exact ZFS
+      cleanup, confirming inventory/list-back, and
+      ~mark_terminated(confirm_gone=true)~. Preserve retryable non-terminal state
+      on partial failure.
+    - [ ] Wire production owner heartbeat and ZFS lease renewal to the actual
+      branch/session lifetime. A healthy session may run longer than every fixed
+      TTL without becoming reap-eligible; loss of the owner heartbeat must make
+      a crashed session reclaimable within an explicitly bounded salvage/lease
+      interval. Renewal and teardown must be race-safe.
+    - [ ] Add automated regressions for crash boundaries, allocation replay,
+      cleanup retry/confirmation, heartbeat beyond nominal TTL, stopped
+      heartbeat, and renewal-versus-delete races.
+
+*** Verification
+    - test_name: production_zfs_intent_precedes_substrate_allocation
+      description: Every production non-AgentFS ZFS path persists a matching durable intent before the first snapshot or clone command
+      status: pending
+      file: crates/ah-cli/src/rest_branch_cmd.rs
+    - test_name: production_zfs_cleanup_confirms_absence_before_terminal
+      description: Normal teardown remains retryable after partial failure and reaches terminal state only after exact absence confirmation
+      status: pending
+      file: crates/ah-cli/src/agent/workspace.rs
+    - test_name: zfs_lease_renewal_preserves_live_owner_and_reclaims_stopped_owner
+      description: Renewal protects a healthy session beyond the nominal TTL while stopped renewal permits bounded crash reclamation
+      status: pending
+      file: crates/ah-cli/src/daemon/runtime.rs
+
+*** Critical Gap
+    Today ~run_local~ calls ~provision_agentfs_branch_with_obligation~ only when
+    ~create_uses_agentfs~ is true. Its non-AgentFS branch invokes
+    ~WorkspacePrepareArgs::prepare~ directly, which calls the raw
+    ~FsSnapshotProvider~. ~ZfsProvider::resource_identity~ stamps a generated
+    fixed-expiry identity, but that identity can have no matching M1 intent after
+    a hard crash. No production loop renews the owning ~resource_branches~ row or
+    the ZFS lease for this workspace. M18 therefore makes such a closure safe to
+    inventory and hold, not automatically reclaimable.
+    Ordinary ~WorkspaceCleanupArgs::run~ still authorizes raw
+    ~FsSnapshotProvider::cleanup~ from its cleanup token rather than a matching
+    durable intent transition. M18 makes each owned daemon deletion exact and
+    non-recursive and stops pair cleanup before the origin on clone failure, but
+    it does not supply the missing durable cleanup authorization or confirmed
+    terminal transition. M19 remains pending until both allocation and cleanup
+    are bound to durable intent state.
+
+** M20: Genuine killed-process live-ZFS acceptance and zero residue
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M19
+   :complexity: large
+   :END:
+
+*** Goal
+    Prove the completed production lifecycle at a real process and real ZFS
+    boundary. Fake providers, backdated rows, self-reported graceful skips, and
+    manual cleanup are not acceptance evidence.
+
+*** Deliverables
+    - [ ] In a root-capable live-ZFS lane, launch the production non-AgentFS
+      ~ah branch create~ path and deterministically SIGKILL the allocating
+      process after the real snapshot/clone closure exists but before cleanup or
+      successful handoff.
+    - [ ] Start a fresh production daemon/reconciler process against the durable
+      ledger, allow the bounded owner/lease policy to authorize reclamation, and
+      prove the exact clone is destroyed before its exact origin snapshot with
+      no recursive destroy.
+    - [ ] Capture before/after ~zfs list~ inventory and assert zero residual
+      datasets/snapshots for the test closure. Also prove unrelated, partial,
+      foreign, unknown, and retained resources remain untouched.
+    - [ ] Run a healthy production session beyond the nominal lease TTL while
+      heartbeats/renewals continue and prove it is never reaped; then stop/kill
+      the owner and prove bounded reclamation.
+    - [ ] Make the four root-only ZFS/Btrfs integration/matrix tests execute their
+      live bodies in the acceptance lane. A graceful return must be reported as
+      missing prerequisites, not counted as acceptance success.
+
+*** Verification
+    - test_name: live_zfs_sigkill_reconciliation_leaves_zero_residue
+      description: A production allocator killed after real ZFS allocation is reclaimed by a fresh process with exact ordering and zero scoped residue
+      status: pending
+      file: crates/ah-fs-snapshots/tests/crash_injection_acceptance.rs
+    - test_name: live_zfs_acceptance_preserves_foreign_partial_and_retained_resources
+      description: Root-capable acceptance proves the target closure is removed while unrelated, partial, foreign, unknown, and retained resources survive
+      status: pending
+      file: tests/fs-snapshots-test-harness/src/zfs.rs
+
+*** Acceptance Status
+    - [ ] ~e2e_no_leak_on_agent_oom_kill_midbranch~ does not satisfy this
+      milestone: it backdates a heartbeat in-process against a fake FSKit
+      provider and never sends SIGKILL to a process that allocated a real ZFS
+      closure.
 
 
 * References

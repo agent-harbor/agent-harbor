@@ -844,63 +844,6 @@ async fn test_detect_available_sandbox_modes() {
 // ZFS Snapshot Mode Tests
 // =============================================================================
 
-/// Own a sibling ZFS clone until it is explicitly destroyed. The source child
-/// dataset cannot recursively destroy a dependent sibling clone, so this guard
-/// must be declared after the source and cleaned first.
-struct ZfsCloneGuard {
-    dataset: String,
-    armed: bool,
-}
-
-impl ZfsCloneGuard {
-    fn new(dataset: String) -> Self {
-        Self {
-            dataset,
-            armed: true,
-        }
-    }
-
-    fn destroy(mut self) -> Result<()> {
-        let output = Command::new("zfs")
-            .args(["destroy", "-r", &self.dataset])
-            .output()
-            .with_context(|| format!("failed to destroy ZFS clone '{}'", self.dataset))?;
-        anyhow::ensure!(
-            output.status.success(),
-            "failed to destroy ZFS clone '{}': {}",
-            self.dataset,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        self.armed = false;
-        Ok(())
-    }
-}
-
-impl Drop for ZfsCloneGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = Command::new("zfs").args(["destroy", "-r", &self.dataset]).output();
-        }
-    }
-}
-
-/// Destroy dependent ZFS test datasets in the only valid order while retaining
-/// every cleanup failure. The source is attempted even if clone cleanup fails
-/// so a hard assertion path cannot silently leak both resources.
-fn destroy_zfs_clone_then_source(clone: ZfsCloneGuard, source: TestZfsChildDataset) -> Result<()> {
-    let clone_result = clone.destroy();
-    let source_result = source.destroy();
-    match (clone_result, source_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(clone_error), Ok(())) => Err(clone_error),
-        (Ok(()), Err(source_error)) => Err(source_error),
-        (Err(clone_error), Err(source_error)) => anyhow::bail!(
-            "failed to clean ZFS clone: {clone_error:#}; additionally failed to clean source: \
-             {source_error:#}"
-        ),
-    }
-}
-
 /// Test ZFS snapshot workspace mode isolation.
 ///
 /// ZFS clones provide instant, space-efficient workspace isolation with
@@ -991,15 +934,14 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
         "Failed to create clone: {}",
         String::from_utf8_lossy(&clone_result.stderr)
     );
-    let clone_guard = ZfsCloneGuard::new(clone_name.clone());
     let clone_mount = match ensure_zfs_dataset_mounted(&clone_name) {
         Ok(path) => path,
         Err(error) if is_zfs_capability_unavailable(&error) => {
             // A tracked skip is success from the test runner's perspective, so
-            // best-effort Drop cleanup is not sufficient here. Destroy the
-            // dependent sibling clone first, then its source, and let either
-            // cleanup error override the capability skip.
-            destroy_zfs_clone_then_source(clone_guard, source)
+            // best-effort Drop cleanup is not sufficient here. The exact
+            // closure cleanup discovers the sibling clone through its origin.
+            source
+                .cleanup()
                 .context("failed to clean unmountable ZFS datasets before skip")?;
             skip!(&format!(
                 "ZFS clones cannot be mounted on this host: {error:#}"
@@ -1007,7 +949,7 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
         }
         Err(error) => {
             let primary = error.context("failed to validate ZFS clone mount");
-            return match destroy_zfs_clone_then_source(clone_guard, source) {
+            return match source.cleanup() {
                 Ok(()) => Err(primary),
                 Err(cleanup_error) => Err(anyhow::anyhow!(
                     "{primary:#}; additionally failed to clean ZFS datasets: {cleanup_error:#}"
@@ -1039,10 +981,7 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
         "Marker should not exist in source"
     );
 
-    // A clone is a sibling with a dependency on the source snapshot, so the
-    // cleanup order is observable and must be checked rather than left to a
-    // best-effort recursive destroy.
-    destroy_zfs_clone_then_source(clone_guard, source)?;
+    source.cleanup().context("exact ZFS snapshot-isolation teardown left residue")?;
 
     info!("ZFS snapshot isolation test passed");
     Ok(())
