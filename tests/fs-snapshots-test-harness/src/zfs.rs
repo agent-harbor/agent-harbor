@@ -7,11 +7,16 @@
 //! temporary pools inside the external harness process and exercise the ZFS
 //! snapshot provider end-to-end in the same way the original Rust tests did.
 
+use ah_fs_snapshots_daemon::client::DaemonClient;
+use ah_fs_snapshots_daemon::types::{
+    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsResourceIdentity, ZfsResourcePolicy,
+};
 use anyhow::{Context, Result};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use thiserror::Error;
 use uuid::Uuid;
@@ -244,11 +249,11 @@ fn scoped_zfs_cleanup_order(
     Ok(order)
 }
 
-fn cleanup_scoped_zfs_test_dataset_with_runner(
+fn scoped_zfs_cleanup_order_with_runner(
     parent: &str,
     root: &str,
     runner: &dyn ZfsCommandRunner,
-) -> Result<()> {
+) -> Result<Vec<ScopedZfsResource>> {
     // Validate the caller-supplied scope before invoking even a read command.
     if !dataset_is_strict_child(root, parent) || parent.contains('@') || root.contains('@') {
         anyhow::bail!("refusing unscoped ZFS test cleanup for {root:?} under {parent:?}");
@@ -292,8 +297,15 @@ fn cleanup_scoped_zfs_test_dataset_with_runner(
     }
     let inventory = parse_scoped_zfs_inventory(&inventory_output.stdout)?;
     let origins = parse_zfs_origins(&origin_output.stdout)?;
-    let order = scoped_zfs_cleanup_order(parent, root, &inventory, &origins)?;
+    scoped_zfs_cleanup_order(parent, root, &inventory, &origins)
+}
 
+fn cleanup_scoped_zfs_test_dataset_with_runner(
+    parent: &str,
+    root: &str,
+    runner: &dyn ZfsCommandRunner,
+) -> Result<()> {
+    let order = scoped_zfs_cleanup_order_with_runner(parent, root, runner)?;
     let target_names: HashSet<String> =
         order.iter().map(|resource| resource.name.clone()).collect();
     for resource in order {
@@ -311,7 +323,17 @@ fn cleanup_scoped_zfs_test_dataset_with_runner(
             );
         }
     }
-    let confirmation = runner.run(&list_args)?;
+    let confirmation = runner.run(&[
+        "list",
+        "-H",
+        "-p",
+        "-r",
+        "-t",
+        "filesystem,snapshot",
+        "-o",
+        "name",
+        parent,
+    ])?;
     if !confirmation.success {
         anyhow::bail!(
             "failed to confirm ZFS test cleanup under configured parent {parent}: {}",
@@ -663,18 +685,40 @@ fn ensure_dataset_mounted_with_runner(
 
 fn cleanup_new_dataset_after_error(
     runner: &dyn ZfsCommandRunner,
+    parent_dataset: &str,
     dataset: &str,
     error: anyhow::Error,
 ) -> anyhow::Error {
     let cleanup = runner.run(&["destroy", dataset]).and_then(|output| {
-        if output.success {
-            Ok(())
-        } else {
+        if !output.success {
             anyhow::bail!(
                 "exact destroy of newly-created ZFS dataset '{dataset}' failed: {}",
                 output.stderr.trim()
             )
         }
+        let inventory = runner.run(&[
+            "list",
+            "-H",
+            "-p",
+            "-r",
+            "-t",
+            "filesystem,snapshot",
+            "-o",
+            "name",
+            parent_dataset,
+        ])?;
+        if !inventory.success {
+            anyhow::bail!(
+                "failed to confirm cleanup below ZFS parent '{parent_dataset}': {}",
+                inventory.stderr.trim()
+            );
+        }
+        if inventory.stdout.lines().any(|name| name.trim() == dataset) {
+            anyhow::bail!(
+                "exact destroy reported success but newly-created ZFS dataset '{dataset}' remains"
+            );
+        }
+        Ok(())
     });
     match cleanup {
         Ok(()) => error,
@@ -692,6 +736,25 @@ fn create_child_dataset_with_runner(
     let dataset = format!("{parent_dataset}/{unique_name}");
     let create = runner.run(&["create", &dataset])?;
     if !create.success {
+        // OpenZFS can allocate the filesystem and then return nonzero because
+        // the caller lacks privilege for the automatic mount. That is a
+        // partial success, not a failed allocation, and must be reclaimed
+        // before the capability error is returned.
+        if create.stderr.to_ascii_lowercase().contains("filesystem successfully created") {
+            let error: anyhow::Error = ZfsCapabilityUnavailable {
+                reason: format!(
+                    "child dataset '{dataset}' was allocated but this host cannot mount it: {}",
+                    create.stderr.trim()
+                ),
+            }
+            .into();
+            return Err(cleanup_new_dataset_after_error(
+                runner,
+                parent_dataset,
+                &dataset,
+                error,
+            ));
+        }
         if is_zfs_capability_diagnostic(&create.stderr) {
             return Err(ZfsCapabilityUnavailable {
                 reason: format!(
@@ -709,13 +772,21 @@ fn create_child_dataset_with_runner(
 
     let mount_point = match ensure_dataset_mounted_with_runner(runner, &dataset) {
         Ok(path) => path,
-        Err(error) => return Err(cleanup_new_dataset_after_error(runner, &dataset, error)),
+        Err(error) => {
+            return Err(cleanup_new_dataset_after_error(
+                runner,
+                parent_dataset,
+                &dataset,
+                error,
+            ));
+        }
     };
 
     Ok(TestZfsChildDataset {
         dataset,
         mount_point,
         parent_dataset: parent_dataset.to_string(),
+        daemon_cleanup: None,
         cleaned: false,
     })
 }
@@ -737,6 +808,7 @@ pub struct TestZfsChildDataset {
     /// Filesystem mount point of the child dataset.
     pub mount_point: PathBuf,
     parent_dataset: String,
+    daemon_cleanup: Option<(DaemonClient, ZfsResourcePolicy)>,
     cleaned: bool,
 }
 
@@ -751,7 +823,74 @@ impl TestZfsChildDataset {
         let _parent_mount = get_zfs_test_mount_point()?;
         let parent_dataset = test_zfs_dataset_path();
         let unique_name = format!("{name}_{}", Uuid::new_v4().simple());
-        create_child_dataset_with_runner(&SystemZfsCommandRunner, &parent_dataset, &unique_name)
+        if is_root() {
+            return create_child_dataset_with_runner(
+                &SystemZfsCommandRunner,
+                &parent_dataset,
+                &unique_name,
+            );
+        }
+
+        let client = DaemonClient::new();
+        if !client.socket_exists() {
+            return Err(ZfsCapabilityUnavailable {
+                reason: "the privileged filesystem snapshots daemon is not running".to_string(),
+            }
+            .into());
+        }
+        client
+            .validate_zfs_owned_create_protocol(&parent_dataset)
+            .with_context(|| {
+            format!(
+                "filesystem snapshots daemon does not support or authorize owned ZFS child creation below '{parent_dataset}'"
+            )
+        })?;
+
+        let dataset = format!("{parent_dataset}/{unique_name}");
+        let lease_id = Uuid::new_v4().simple().to_string();
+        let lease_expires_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_secs()
+            .saturating_add(3_600);
+        let identity = ZfsResourceIdentity {
+            owner: b"ah-test-harness".to_vec(),
+            branch: unique_name.as_bytes().to_vec(),
+            lease_id: lease_id.as_bytes().to_vec(),
+            lease_expires_epoch,
+            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+        let policy = ZfsResourcePolicy {
+            owner: identity.owner.clone(),
+            lifecycle: identity.lifecycle.clone(),
+        };
+        let mount_point = PathBuf::from(
+            client
+                .create_zfs_owned(&dataset, identity)
+                .with_context(|| format!("privileged creation of ZFS child '{dataset}' failed"))?,
+        );
+        if !mount_point.is_dir() {
+            let cleanup =
+                client.delete_zfs_owned(&dataset, policy.clone()).map_err(anyhow::Error::from);
+            return match cleanup {
+                Ok(()) => Err(anyhow::anyhow!(
+                    "privileged ZFS create returned non-directory mountpoint {}",
+                    mount_point.display()
+                )),
+                Err(cleanup_error) => Err(anyhow::anyhow!(
+                    "privileged ZFS create returned non-directory mountpoint {}; additionally failed to clean '{dataset}': {cleanup_error:#}",
+                    mount_point.display()
+                )),
+            };
+        }
+
+        Ok(Self {
+            dataset,
+            mount_point,
+            parent_dataset,
+            daemon_cleanup: Some((client, policy)),
+            cleaned: false,
+        })
     }
 
     /// Helper to compute the used space for the child dataset mount point (best effort).
@@ -784,9 +923,75 @@ impl TestZfsChildDataset {
     /// exits, but successful tests should call this method so leaked residue is
     /// a hard failure rather than a warning.
     pub fn cleanup(mut self) -> Result<()> {
-        cleanup_scoped_zfs_test_dataset(&self.parent_dataset, &self.dataset)?;
+        self.cleanup_resources()?;
         self.cleaned = true;
         Ok(())
+    }
+
+    fn cleanup_resources(&self) -> Result<()> {
+        let mut unmount_errors = Vec::new();
+        if let Some((client, root_policy)) = &self.daemon_cleanup {
+            match scoped_zfs_cleanup_order_with_runner(
+                &self.parent_dataset,
+                &self.dataset,
+                &SystemZfsCommandRunner,
+            ) {
+                Ok(order) => {
+                    for resource in order {
+                        if resource.kind != ScopedZfsResourceKind::Dataset {
+                            continue;
+                        }
+                        let policy = if resource.name == self.dataset {
+                            Some(root_policy.clone())
+                        } else {
+                            let owner = query_zfs_property(
+                                &SystemZfsCommandRunner,
+                                &resource.name,
+                                "ah:owner",
+                            );
+                            let lifecycle = query_zfs_property(
+                                &SystemZfsCommandRunner,
+                                &resource.name,
+                                "ah:lifecycle",
+                            );
+                            match (owner, lifecycle) {
+                                (Ok(owner), Ok(lifecycle))
+                                    if owner != "-"
+                                        && lifecycle == ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE =>
+                                {
+                                    Some(ZfsResourcePolicy {
+                                        owner: owner.into_bytes(),
+                                        lifecycle: lifecycle.into_bytes(),
+                                    })
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(policy) = policy {
+                            if let Err(error) = client.unmount_zfs_owned(&resource.name, policy) {
+                                unmount_errors.push(format!("{}: {error}", resource.name));
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    unmount_errors.push(format!("failed to inventory owned closure: {error:#}"));
+                }
+            }
+        }
+        match cleanup_scoped_zfs_test_dataset(&self.parent_dataset, &self.dataset) {
+            Ok(()) => Ok(()),
+            Err(cleanup_error) => {
+                if !unmount_errors.is_empty() {
+                    Err(anyhow::anyhow!(
+                        "privileged unmount failures: {}; exact cleanup also failed: {cleanup_error:#}",
+                        unmount_errors.join("; ")
+                    ))
+                } else {
+                    Err(cleanup_error)
+                }
+            }
+        }
     }
 }
 
@@ -803,7 +1008,7 @@ impl Drop for TestZfsChildDataset {
         if self.cleaned {
             return;
         }
-        if let Err(error) = cleanup_scoped_zfs_test_dataset(&self.parent_dataset, &self.dataset) {
+        if let Err(error) = self.cleanup_resources() {
             tracing::warn!(
                 dataset = %self.dataset,
                 parent = %self.parent_dataset,
@@ -1024,6 +1229,7 @@ mod tests {
             output(false, "", "Insufficient privileges"),
             output(true, "no\n", ""),
             output(true, "", ""),
+            output(true, "pool/tests\n", ""),
         ]);
         let capability_error =
             create_child_dataset_with_runner(&capability_runner, "pool/tests", "child")
@@ -1036,6 +1242,7 @@ mod tests {
             output(false, "", "I/O error while mounting dataset"),
             output(true, "no\n", ""),
             output(true, "", ""),
+            output(true, "pool/tests\n", ""),
         ]);
         let unknown_mount_error =
             create_child_dataset_with_runner(&unknown_mount_runner, "pool/tests", "io-child")
@@ -1047,18 +1254,48 @@ mod tests {
             create_child_dataset_with_runner(&unknown_create_runner, "pool/tests", "quota-child")
                 .expect_err("unknown create failures must remain hard errors");
 
+        let partial_create_runner = ScriptedZfsRunner::new([
+            output(
+                false,
+                "",
+                "filesystem successfully created, but it may only be mounted by root",
+            ),
+            output(true, "", ""),
+            output(true, "pool/tests\n", ""),
+        ]);
+        let partial_create_error =
+            create_child_dataset_with_runner(&partial_create_runner, "pool/tests", "partial-child")
+                .expect_err("partial create must be reclaimed before returning");
+
+        let lying_cleanup_runner = ScriptedZfsRunner::new([
+            output(
+                false,
+                "",
+                "filesystem successfully created, but it may only be mounted by root",
+            ),
+            output(true, "", ""),
+            output(true, "pool/tests\npool/tests/residue-child\n", ""),
+        ]);
+        let lying_cleanup_error =
+            create_child_dataset_with_runner(&lying_cleanup_runner, "pool/tests", "residue-child")
+                .expect_err("successful destroy status must not hide discoverable residue");
+
         let mut calls = capability_runner.calls();
         calls.extend(unknown_mount_runner.calls());
         calls.extend(unknown_create_runner.calls());
+        calls.extend(partial_create_runner.calls());
+        calls.extend(lying_cleanup_runner.calls());
         let log = write_test_log("child-mount-capability", &calls);
         assert!(
             is_zfs_capability_unavailable(&capability_error),
             "delegated mount denial must remain a typed capability error; log={}",
             log.display()
         );
-        assert_eq!(
-            capability_runner.calls().last(),
-            Some(&vec!["destroy".to_string(), "pool/tests/child".to_string()]),
+        assert!(
+            capability_runner
+                .calls()
+                .iter()
+                .any(|call| call == &["destroy", "pool/tests/child"]),
             "failed validation must use an exact, nonrecursive destroy; log={}",
             log.display()
         );
@@ -1072,12 +1309,11 @@ mod tests {
             "I/O mount failures must not become capability skips; log={}",
             log.display()
         );
-        assert_eq!(
-            unknown_mount_runner.calls().last(),
-            Some(&vec![
-                "destroy".to_string(),
-                "pool/tests/io-child".to_string()
-            ]),
+        assert!(
+            unknown_mount_runner
+                .calls()
+                .iter()
+                .any(|call| call == &["destroy", "pool/tests/io-child"]),
             "unknown mount failures still require exact cleanup; log={}",
             log.display()
         );
@@ -1093,6 +1329,27 @@ mod tests {
                 "pool/tests/quota-child".to_string()
             ]],
             "a failed create must not destroy a dataset it never created; log={}",
+            log.display()
+        );
+        assert!(
+            is_zfs_capability_unavailable(&partial_create_error),
+            "reclaimed mount-denied partial create should retain its capability type; log={}",
+            log.display()
+        );
+        assert!(
+            partial_create_runner
+                .calls()
+                .iter()
+                .any(|call| call == &["destroy", "pool/tests/partial-child"]),
+            "mount-denied partial create was not exactly reclaimed; log={}",
+            log.display()
+        );
+        assert!(
+            !is_zfs_capability_unavailable(&lying_cleanup_error)
+                && lying_cleanup_error
+                    .to_string()
+                    .contains("reported success but newly-created ZFS dataset"),
+            "discoverable residue must turn a capability skip into a hard failure: {lying_cleanup_error:#}; log={}",
             log.display()
         );
     }

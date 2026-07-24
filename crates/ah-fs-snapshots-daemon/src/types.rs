@@ -114,11 +114,22 @@ pub enum Request {
     /// selector to reject older daemons that can answer `Ping` and
     /// `ValidateZfsDataset` but cannot decode the owned mutation selectors.
     ValidateZfsOwnedProtocol(Vec<u8>),
+    /// Create and mount a child ZFS filesystem with AH ownership and lease
+    /// properties applied by the allocating command. The daemon derives the
+    /// mountpoint from the configured parent dataset and returns it to the
+    /// caller. Appended to preserve all existing union selectors.
+    CreateZfsOwned((Vec<u8>, ZfsResourceIdentity)),
+    /// Validate support for [`Request::CreateZfsOwned`] and the dataset
+    /// allowlist without allocating anything. This separate selector lets
+    /// callers reject daemons that support the earlier owned snapshot/clone
+    /// protocol but predate owned child-filesystem creation.
+    ValidateZfsOwnedCreateProtocol(Vec<u8>),
 }
 
-/// Durable AH identity stamped atomically onto a ZFS snapshot or clone.
+/// Durable AH identity stamped atomically onto a ZFS filesystem, snapshot, or
+/// clone.
 ///
-/// The snapshot and clone in one temporary workspace carry the same values so
+/// Related resources in one temporary workspace carry correlated values so
 /// inventory can reconstruct their teardown closure after creator death.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 pub struct ZfsResourceIdentity {
@@ -511,6 +522,16 @@ impl Request {
         Self::CloneZfsOwned((snapshot.into_bytes(), clone.into_bytes(), identity))
     }
 
+    pub fn create_zfs_owned(dataset: String, identity: ZfsResourceIdentity) -> Self {
+        Self::CreateZfsOwned((dataset.into_bytes(), identity))
+    }
+
+    /// Create a request that proves the daemon supports owned child-dataset
+    /// creation and authorizes the supplied parent dataset.
+    pub fn validate_zfs_owned_create_protocol(dataset: String) -> Self {
+        Self::ValidateZfsOwnedCreateProtocol(dataset.into_bytes())
+    }
+
     pub fn delete_zfs(target: String) -> Self {
         Self::DeleteZfs(target.into_bytes())
     }
@@ -776,6 +797,7 @@ mod tests {
             (23, Request::ValidateZfsDataset(vec![])),
             (24, Request::recover_agentfs_wedge()),
             (29, Request::ValidateZfsOwnedProtocol(vec![])),
+            (31, Request::ValidateZfsOwnedCreateProtocol(vec![])),
         ];
         for (selector, request) in requests {
             let encoded = request.as_ssz_bytes();
@@ -853,5 +875,26 @@ mod tests {
                 );
             }
         }
+        let create = Request::create_zfs_owned(
+            "pool/work/child".to_string(),
+            ZfsResourceIdentity {
+                owner: b"ah-local".to_vec(),
+                branch: b"branch".to_vec(),
+                lease_id: b"lease".to_vec(),
+                lease_expires_epoch: 1,
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+            },
+        );
+        let encoded = create.as_ssz_bytes();
+        assert_eq!(
+            encoded.first().copied(),
+            Some(30),
+            "owned create selector changed; log={}",
+            log.display()
+        );
+        assert_eq!(
+            Request::from_ssz_bytes(&encoded).expect("decode owned create request"),
+            create
+        );
     }
 }

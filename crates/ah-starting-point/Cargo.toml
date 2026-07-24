@@ -89,7 +89,9 @@ required-features = ["test-support"]
 name = "host_fs_git"
 
 # Integration test: HostFsStartingPointProvider with ZFS backend.
-# Requires ZFS tooling and root privileges; skips gracefully at runtime.
+# Requires ZFS tooling plus root privileges or a current privileged
+# filesystem-snapshots daemon. Only genuine host capability gaps are tracked
+# as skips; setup, protocol, and cleanup failures fail the test.
 # Run with: cargo test -p ah-starting-point --test host_fs_zfs
 [[test]]
 name = "host_fs_zfs"

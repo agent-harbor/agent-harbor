@@ -138,6 +138,24 @@ mod tests {
         }
     }
 
+    /// Test that the owned-create protocol probe encodes the parent dataset.
+    #[test]
+    fn test_validate_zfs_owned_create_protocol_request_creation() {
+        let _log_path = write_protocol_test_log(
+            "validate-owned-zfs-create-protocol-construction",
+            "verifies the selector-31 capability probe preserves its parent dataset\n",
+        );
+        let dataset = "AH_test_zfs/workspace".to_string();
+        let request = Request::validate_zfs_owned_create_protocol(dataset.clone());
+
+        match request {
+            Request::ValidateZfsOwnedCreateProtocol(ds_bytes) => {
+                assert_eq!(ds_bytes, dataset.into_bytes());
+            }
+            _ => panic!("Expected ValidateZfsOwnedCreateProtocol request variant"),
+        }
+    }
+
     #[test]
     fn test_ping_response() {
         use crate::server::ActiveSessions;
@@ -238,6 +256,17 @@ mod tests {
             matches!(allowed, Response::Success(_)),
             "allowed dataset should advertise owned-ZFS support: {allowed:?}"
         );
+        let create_allowed = tokio_test::block_on(state.process_request(
+            Request::validate_zfs_owned_create_protocol("pool/allowed/work".to_string()),
+            "test-session".to_string(),
+            Vec::new(),
+            ActiveSessions::new(),
+            None,
+        ));
+        assert!(
+            matches!(create_allowed, Response::Success(_)),
+            "allowed dataset should advertise owned-create support: {create_allowed:?}"
+        );
 
         let denied = tokio_test::block_on(state.process_request(
             Request::validate_zfs_owned_protocol("rpool/userdata/home".to_string()),
@@ -249,6 +278,17 @@ mod tests {
         assert!(
             matches!(denied, Response::Error(_)),
             "disallowed dataset must not advertise owned-ZFS support: {denied:?}"
+        );
+        let create_denied = tokio_test::block_on(state.process_request(
+            Request::validate_zfs_owned_create_protocol("rpool/userdata/home".to_string()),
+            "test-session".to_string(),
+            Vec::new(),
+            ActiveSessions::new(),
+            None,
+        ));
+        assert!(
+            matches!(create_denied, Response::Error(_)),
+            "disallowed dataset must not advertise owned-create support: {create_denied:?}"
         );
     }
 

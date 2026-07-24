@@ -69,6 +69,10 @@ impl StartingPointProvider for TestProvider {
         anyhow::bail!("not implemented")
     }
 
+    async fn cleanup_workspace(&self, _workspace: &PreparedWorkspace) -> Result<()> {
+        Ok(())
+    }
+
     async fn delete(&self, _id: &StartingPointId) -> Result<()> {
         Ok(())
     }

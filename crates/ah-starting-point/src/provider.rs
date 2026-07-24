@@ -122,6 +122,14 @@ pub trait StartingPointProvider: Send + Sync {
         working_copy_mode: WorkingCopyMode,
     ) -> Result<PreparedWorkspace>;
 
+    /// Reclaim a workspace returned by [`Self::prepare_workspace`].
+    ///
+    /// Callers must invoke this on every completion and error path. The
+    /// provider owns the cleanup-token format and may need privileged
+    /// filesystem operations, so deleting `exec_path` directly is neither
+    /// portable nor sufficient for snapshot-backed workspaces.
+    async fn cleanup_workspace(&self, workspace: &PreparedWorkspace) -> Result<()>;
+
     /// Delete a starting point and reclaim storage.
     ///
     /// Removes the starting point's backing snapshot and metadata.

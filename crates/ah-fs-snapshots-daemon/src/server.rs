@@ -7,9 +7,9 @@ use crate::operations::{
     handle_btrfs_clone, handle_btrfs_delete, handle_btrfs_qgroup_show, handle_btrfs_snapshot,
     handle_mount_agentfs_fuse, handle_recover_agentfs_wedge, handle_reset_fskit,
     handle_status_agentfs_fuse, handle_status_agentfs_interpose, handle_unmount_agentfs_fuse,
-    handle_unmount_agentfs_interpose, handle_zfs_clone_owned, handle_zfs_delete_owned,
-    handle_zfs_list_snapshot, handle_zfs_list_snapshots, handle_zfs_snapshot_owned,
-    handle_zfs_unmount_owned,
+    handle_unmount_agentfs_interpose, handle_zfs_clone_owned, handle_zfs_create_owned,
+    handle_zfs_delete_owned, handle_zfs_list_snapshot, handle_zfs_list_snapshots,
+    handle_zfs_snapshot_owned, handle_zfs_unmount_owned,
 };
 use crate::types::{
     AgentfsFuseMountRequest, AgentfsInterposeMountHints, AgentfsInterposeMountRequest, Request,
@@ -1439,6 +1439,37 @@ impl DaemonState {
         ))
     }
 
+    /// Validate an allocating filesystem target.
+    ///
+    /// Snapshot and clone operations intentionally accept `@` and the
+    /// provider's sibling `-ah_clone_*` convention. A plain filesystem create
+    /// is narrower: it may allocate only a strict child of an allowlisted
+    /// dataset. This prevents a peer from turning a create request into a new
+    /// sibling filesystem merely because other ZFS operations allow clone
+    /// names there.
+    fn validate_zfs_child_dataset(&self, dataset: &str) -> Result<(), String> {
+        self.validate_zfs_dataset(dataset)?;
+        if dataset.contains('@') {
+            return Err(format!(
+                "ZFS filesystem create target {dataset:?} must not contain a snapshot suffix"
+            ));
+        }
+        if self.allowed_zfs_datasets.is_empty() {
+            return Ok(());
+        }
+        if self
+            .allowed_zfs_datasets
+            .iter()
+            .any(|allowed| dataset.starts_with(&format!("{allowed}/")))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "ZFS filesystem create target {dataset:?} must be a strict child of an allowed dataset"
+            ))
+        }
+    }
+
     /// Check if a Btrfs path is allowed by the configured restrictions.
     ///
     /// A path is allowed if it equals an allowed prefix, or starts with an
@@ -1572,6 +1603,13 @@ impl DaemonState {
                     return Response::error(msg);
                 }
                 handle_zfs_snapshot_owned(source_str, snapshot_str, identity).await
+            }
+            Request::CreateZfsOwned((dataset, identity)) => {
+                let dataset_str = String::from_utf8_lossy(&dataset).to_string();
+                if let Err(msg) = self.validate_zfs_child_dataset(&dataset_str) {
+                    return Response::error(msg);
+                }
+                handle_zfs_create_owned(dataset_str, identity, peer_cred).await
             }
             Request::CloneZfsOwned((snapshot, clone, identity)) => {
                 let snapshot_str = String::from_utf8_lossy(&snapshot).to_string();
@@ -1818,6 +1856,13 @@ impl DaemonState {
                 }
             }
             Request::ValidateZfsOwnedProtocol(dataset) => {
+                let dataset_str = String::from_utf8_lossy(&dataset).to_string();
+                match self.validate_zfs_dataset(&dataset_str) {
+                    Ok(()) => Response::success(),
+                    Err(msg) => Response::error(msg),
+                }
+            }
+            Request::ValidateZfsOwnedCreateProtocol(dataset) => {
                 let dataset_str = String::from_utf8_lossy(&dataset).to_string();
                 match self.validate_zfs_dataset(&dataset_str) {
                     Ok(()) => Response::success(),
@@ -4356,6 +4401,32 @@ mod security_regression_tests {
         assert!(state.validate_zfs_dataset("pool/ok@snap1").is_ok());
         assert!(state.validate_zfs_dataset("pool/ok/child").is_ok());
         assert!(state.validate_zfs_dataset("pool/ok-ah_clone_42").is_ok());
+    }
+
+    #[test]
+    fn zfs_owned_create_requires_strict_allowlisted_child() {
+        let log = write_zfs_security_test_log(
+            "owned-create-strict-child",
+            "verifies filesystem allocation cannot reuse snapshot/clone allowlist suffixes\n",
+        );
+        let state = state_with_allowlist(vec!["pool/ok".to_string()], vec![], false);
+        assert!(
+            state.validate_zfs_child_dataset("pool/ok/child").is_ok(),
+            "strict child was rejected; log={}",
+            log.display()
+        );
+        for target in [
+            "pool/ok",
+            "pool/ok@snapshot",
+            "pool/ok-ah_clone_42",
+            "pool/outside/child",
+        ] {
+            assert!(
+                state.validate_zfs_child_dataset(target).is_err(),
+                "non-child create target {target:?} was accepted; log={}",
+                log.display()
+            );
+        }
     }
 
     /// In non-dev / non-unrestricted mode with no allowlist, the daemon

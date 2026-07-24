@@ -464,6 +464,12 @@ impl StartingPointProvider for VmStartingPointProvider {
         Ok(ws)
     }
 
+    async fn cleanup_workspace(&self, workspace: &PreparedWorkspace) -> Result<()> {
+        self.fs
+            .cleanup(&workspace.cleanup_token)
+            .context("cleanup prepared workspace in VM failed")
+    }
+
     async fn delete(&self, id: &StartingPointId) -> Result<()> {
         let mut guard = self.records.lock().expect("records mutex poisoned");
         if guard.remove(id).is_none() {

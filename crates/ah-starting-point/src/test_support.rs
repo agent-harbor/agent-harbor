@@ -250,6 +250,10 @@ impl StartingPointProvider for InMemoryStartingPointProvider {
         })
     }
 
+    async fn cleanup_workspace(&self, _workspace: &PreparedWorkspace) -> Result<()> {
+        Ok(())
+    }
+
     async fn delete(&self, id: &StartingPointId) -> Result<()> {
         let mut entries = self.entries.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
 

@@ -309,6 +309,52 @@ impl DaemonClient {
         ))
     }
 
+    /// Create and mount an owned ZFS child filesystem.
+    ///
+    /// The daemon applies the complete identity in the allocating `zfs create`
+    /// command, validates the target against its child-dataset allowlist, and
+    /// returns the resulting mountpoint.
+    pub fn create_zfs_owned(
+        &self,
+        dataset: &str,
+        identity: crate::types::ZfsResourceIdentity,
+    ) -> Result<String, DaemonError> {
+        let response =
+            self.send_request(Request::create_zfs_owned(dataset.to_string(), identity))?;
+        match response {
+            Response::SuccessWithMountpoint(mountpoint) => {
+                Ok(String::from_utf8_lossy(&mountpoint).to_string())
+            }
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to owned ZFS create".to_string(),
+            )),
+        }
+    }
+
+    /// Validate that the daemon supports owned child-dataset creation and
+    /// authorizes the supplied parent dataset.
+    ///
+    /// This probe is newer than [`Self::validate_zfs_owned_protocol`], so it
+    /// rejects daemons that can service owned snapshots and clones but cannot
+    /// decode [`crate::types::Request::CreateZfsOwned`].
+    pub fn validate_zfs_owned_create_protocol(&self, dataset: &str) -> Result<(), DaemonError> {
+        let response = self.send_request(Request::validate_zfs_owned_create_protocol(
+            dataset.to_string(),
+        ))?;
+        match response {
+            Response::Success(_) => Ok(()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to validate_zfs_owned_create_protocol".to_string(),
+            )),
+        }
+    }
+
     fn clone_zfs_request(&self, request: Request) -> Result<Option<String>, DaemonError> {
         let response = self.send_request(request)?;
 
@@ -897,6 +943,13 @@ mod tests {
 
         let validate_req = Request::validate_zfs_dataset("pool/work".to_string());
         assert!(matches!(validate_req, Request::ValidateZfsDataset(_)));
+
+        let validate_create_req =
+            Request::validate_zfs_owned_create_protocol("pool/work".to_string());
+        assert!(matches!(
+            validate_create_req,
+            Request::ValidateZfsOwnedCreateProtocol(_)
+        ));
 
         let recover_req = Request::recover_agentfs_wedge();
         assert!(matches!(recover_req, Request::RecoverAgentfsWedge(_)));

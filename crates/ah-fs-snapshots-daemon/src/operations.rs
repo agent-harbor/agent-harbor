@@ -168,7 +168,7 @@ async fn handle_zfs_clone_inner(
 
     // Validate all metadata before probing or allocating through ZFS. An
     // unsafe lifecycle must not cause even an existence-check shell-out.
-    let properties = match identity.as_ref().map(zfs_identity_properties).transpose() {
+    let properties = match identity.as_ref().map(zfs_dataset_identity_properties).transpose() {
         Ok(properties) => properties,
         Err(error) => return Response::error(error),
     };
@@ -221,10 +221,17 @@ async fn handle_zfs_clone_inner(
                     }
                     Err(e) => {
                         error!(operation = "zfs_clone", clone = %clone, snapshot = %snapshot, error = %e, "Failed to mount ZFS clone");
-                        Response::error(format!(
-                            "ZFS clone created but could not be mounted: {}",
-                            e
-                        ))
+                        let provenance = identity.as_ref().map_or(
+                            ZfsAllocationProvenance::UnownedRequest,
+                            ZfsAllocationProvenance::OwnedRequest,
+                        );
+                        zfs_allocation_error_with_cleanup(
+                            "ZFS clone was created but could not be mounted",
+                            &clone,
+                            e,
+                            provenance,
+                        )
+                        .await
                     }
                 }
             }
@@ -232,12 +239,206 @@ async fn handle_zfs_clone_inner(
         Err(e) => {
             error!(operation = "zfs_clone", clone = %clone, snapshot = %snapshot, error = %e, "Failed to create ZFS clone");
             debug!(operation = "zfs_clone", clone = %clone, error = %e, "Returning error to client for clone");
-            Response::error(format!(
-                "Failed to create ZFS clone {} from {}: {}",
-                clone, snapshot, e
-            ))
+            let provenance = identity.as_ref().map_or(
+                ZfsAllocationProvenance::UnownedRequest,
+                ZfsAllocationProvenance::OwnedRequest,
+            );
+            zfs_allocation_error_with_cleanup(
+                &format!("Failed to create ZFS clone {clone} from {snapshot}"),
+                &clone,
+                e,
+                provenance,
+            )
+            .await
         }
     }
+}
+
+/// Create an owned child filesystem and return its inherited mountpoint.
+///
+/// Creation runs in the privileged daemon because OpenZFS may allocate a
+/// delegated filesystem and then reject the unprivileged automatic mount. The
+/// complete AH identity is attached by the same `zfs create` command so a
+/// daemon crash cannot leave an unidentifiable allocation behind.
+pub async fn handle_zfs_create_owned(
+    dataset: String,
+    identity: ZfsResourceIdentity,
+    peer_cred: Option<PeerCred>,
+) -> Response {
+    debug!(operation = "zfs_create", dataset = %dataset, "Creating owned ZFS filesystem");
+
+    let properties = match zfs_dataset_identity_properties(&identity) {
+        Ok(properties) => properties,
+        Err(error) => return Response::error(error),
+    };
+    if zfs_dataset_exists(&dataset).await {
+        return Response::error(format!("ZFS dataset {dataset} already exists"));
+    }
+
+    let args = zfs_dataset_create_args(&dataset, &properties);
+    if let Err(error) = run_privileged_command("zfs", &args).await {
+        return zfs_allocation_error_with_cleanup(
+            &format!("Failed to create ZFS dataset {dataset}"),
+            &dataset,
+            error,
+            ZfsAllocationProvenance::OwnedRequest(&identity),
+        )
+        .await;
+    }
+
+    let mountpoint = match mounted_zfs_path(&dataset).await {
+        Ok(mountpoint) => mountpoint,
+        Err(error) => {
+            return zfs_allocation_error_with_cleanup(
+                "ZFS dataset was created but is not usable",
+                &dataset,
+                error,
+                ZfsAllocationProvenance::OwnedRequest(&identity),
+            )
+            .await;
+        }
+    };
+
+    if let Some(peer) = peer_cred {
+        if let Err(error) = chown_mounted_directory(&mountpoint, peer.uid, peer.gid) {
+            return zfs_allocation_error_with_cleanup(
+                "ZFS dataset was created but ownership could not be assigned",
+                &dataset,
+                error,
+                ZfsAllocationProvenance::OwnedRequest(&identity),
+            )
+            .await;
+        }
+    }
+
+    Response::success_with_mountpoint(mountpoint)
+}
+
+async fn mounted_zfs_path(dataset: &str) -> Result<String, String> {
+    let mountpoint = get_zfs_mountpoint(dataset).await?;
+    let mountpoint = mountpoint.trim();
+    if mountpoint.is_empty() || matches!(mountpoint, "-" | "legacy" | "none") {
+        return Err(format!(
+            "ZFS dataset {dataset} has unusable mountpoint {mountpoint:?}"
+        ));
+    }
+
+    let mounted =
+        run_privileged_command("zfs", &["get", "-H", "-o", "value", "mounted", dataset]).await?;
+    let mounted = String::from_utf8(mounted.stdout)
+        .map_err(|_| format!("ZFS dataset {dataset} returned non-UTF-8 mounted state"))?;
+    if mounted.trim() != "yes" {
+        return Err(format!(
+            "ZFS dataset {dataset} remains mounted={:?} after creation",
+            mounted.trim()
+        ));
+    }
+    if !std::path::Path::new(mountpoint).is_dir() {
+        return Err(format!(
+            "ZFS dataset {dataset} reports mounted=yes but mountpoint {mountpoint} is not a directory"
+        ));
+    }
+    Ok(mountpoint.to_string())
+}
+
+enum ZfsAllocationProvenance<'a> {
+    /// Cleanup is permitted only after matching every local AH identity
+    /// property to this request. Revalidation is required even after an
+    /// allocating command succeeded because the target can be replaced before
+    /// a later mount or ownership failure is handled.
+    OwnedRequest(&'a ZfsResourceIdentity),
+    /// Legacy unowned allocation cannot distinguish its resource from a
+    /// same-name replacement created concurrently.
+    UnownedRequest,
+}
+
+async fn zfs_allocation_error_with_cleanup(
+    context: &str,
+    target: &str,
+    error: String,
+    provenance: ZfsAllocationProvenance<'_>,
+) -> Response {
+    if !zfs_resource_exists(target).await {
+        return Response::error(format!("{context}: {error}"));
+    }
+
+    match provenance {
+        ZfsAllocationProvenance::OwnedRequest(identity) => {
+            match zfs_resource_matches_identity(target, identity).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Response::error(format!(
+                        "{context}: {error}; a same-name ZFS resource exists but its complete local AH identity does not match this request, so cleanup was refused"
+                    ));
+                }
+                Err(identity_error) => {
+                    return Response::error(format!(
+                        "{context}: {error}; a same-name ZFS resource exists but its AH identity could not be verified, so cleanup was refused: {identity_error}"
+                    ));
+                }
+            }
+        }
+        ZfsAllocationProvenance::UnownedRequest => {
+            return Response::error(format!(
+                "{context}: {error}; a same-name ZFS resource exists but this legacy request has no identity with which to prove ownership, so cleanup was refused"
+            ));
+        }
+    }
+
+    match run_privileged_command("zfs", &["destroy", target]).await {
+        Ok(_) if !zfs_resource_exists(target).await => Response::error(format!(
+            "{context}: {error}; partial allocation was reclaimed"
+        )),
+        Ok(_) => Response::error(format!(
+            "{context}: {error}; exact cleanup reported success but ZFS resource {target} remains"
+        )),
+        Err(cleanup_error) => Response::error(format!(
+            "{context}: {error}; additionally failed to destroy partial ZFS resource {target}: {cleanup_error}"
+        )),
+    }
+}
+
+fn chown_mounted_directory(path: &str, uid: u32, gid: u32) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| {
+            format!("failed to open ZFS mountpoint {path:?} without symlinks: {error}")
+        })?;
+    let result = unsafe { libc::fchown(directory.as_raw_fd(), uid, gid) };
+    if result != 0 {
+        return Err(format!(
+            "failed to assign ZFS mountpoint {path:?} to {uid}:{gid}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let descriptor_metadata = directory
+        .metadata()
+        .map_err(|error| format!("failed to stat opened ZFS mountpoint {path:?}: {error}"))?;
+    let path_metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("failed to revalidate ZFS mountpoint {path:?}: {error}"))?;
+    if path_metadata.file_type().is_symlink()
+        || !path_metadata.is_dir()
+        || descriptor_metadata.dev() != path_metadata.dev()
+        || descriptor_metadata.ino() != path_metadata.ino()
+    {
+        return Err(format!(
+            "ZFS mountpoint {path:?} changed while ownership was assigned"
+        ));
+    }
+    if descriptor_metadata.uid() != uid || descriptor_metadata.gid() != gid {
+        return Err(format!(
+            "ZFS mountpoint {path:?} retained ownership {}:{} instead of {uid}:{gid}",
+            descriptor_metadata.uid(),
+            descriptor_metadata.gid()
+        ));
+    }
+    Ok(())
 }
 
 pub async fn handle_zfs_snapshot(source: String, snapshot: String) -> Response {
@@ -303,7 +504,17 @@ async fn handle_zfs_snapshot_inner(
         Ok(_) => Response::success(),
         Err(e) => {
             error!(operation = "zfs_snapshot", snapshot = %snapshot, error = %e, "Failed to create ZFS snapshot");
-            Response::error(format!("Failed to create ZFS snapshot {}: {}", snapshot, e))
+            let provenance = identity.as_ref().map_or(
+                ZfsAllocationProvenance::UnownedRequest,
+                ZfsAllocationProvenance::OwnedRequest,
+            );
+            zfs_allocation_error_with_cleanup(
+                &format!("Failed to create ZFS snapshot {snapshot}"),
+                &snapshot,
+                e,
+                provenance,
+            )
+            .await
         }
     }
 }
@@ -362,6 +573,18 @@ fn zfs_identity_properties(identity: &ZfsResourceIdentity) -> Result<[String; 5]
     ])
 }
 
+fn zfs_dataset_identity_properties(identity: &ZfsResourceIdentity) -> Result<[String; 5], String> {
+    let lifecycle = zfs_lifecycle(&identity.lifecycle)?;
+    if lifecycle != crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE {
+        return Err(format!(
+            "invalid ZFS filesystem lifecycle: expected {:?}; {:?} is valid only for snapshots",
+            crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+            crate::types::ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
+        ));
+    }
+    zfs_identity_properties(identity)
+}
+
 async fn authorize_zfs_owned_resource(
     target: &str,
     policy: &ZfsResourcePolicy,
@@ -372,6 +595,61 @@ async fn authorize_zfs_owned_resource(
         return Err("retained-snapshot lifecycle is valid only for ZFS snapshots".to_string());
     }
 
+    let values = read_zfs_identity(target).await?;
+
+    let required = [
+        ("ah:owner", owner.as_str()),
+        ("ah:lifecycle", lifecycle.as_str()),
+    ];
+    for (property, expected) in required {
+        match values.get(property) {
+            Some((value, source)) if source == "local" && value == expected => {}
+            Some((_, source)) if source != "local" => {
+                return Err(format!(
+                    "refusing ZFS operation on {target}: {property} is not locally set"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "refusing ZFS operation on {target}: {property} does not match"
+                ));
+            }
+        }
+    }
+    for property in ["ah:branch", "ah:lease-id"] {
+        let Some((value, source)) = values.get(property) else {
+            return Err(format!(
+                "refusing ZFS operation on {target}: {property} is missing or not locally set"
+            ));
+        };
+        if source != "local" {
+            return Err(format!(
+                "refusing ZFS operation on {target}: {property} is missing or not locally set"
+            ));
+        }
+        zfs_identity_field(property, value.as_bytes())?;
+    }
+    let Some((lease_expires, source)) = values.get("ah:lease-expires") else {
+        return Err(format!(
+            "refusing ZFS operation on {target}: ah:lease-expires is missing or not locally set"
+        ));
+    };
+    if source != "local" {
+        return Err(format!(
+            "refusing ZFS operation on {target}: ah:lease-expires is missing or not locally set"
+        ));
+    }
+    if lease_expires.parse::<i64>().ok().filter(|value| *value > 0).is_none() {
+        return Err(format!(
+            "refusing ZFS operation on {target}: ah:lease-expires is invalid"
+        ));
+    }
+    Ok(())
+}
+
+async fn read_zfs_identity(
+    target: &str,
+) -> Result<std::collections::HashMap<String, (String, String)>, String> {
     const PROPERTIES: &str = "ah:owner,ah:branch,ah:lease-id,ah:lease-expires,ah:lifecycle";
     let output = run_privileged_command(
         "zfs",
@@ -397,49 +675,36 @@ async fn authorize_zfs_owned_resource(
         };
         let value = fields.next().unwrap_or_default();
         let source = fields.next().unwrap_or_default();
-        if fields.next().is_some() || values.insert(property, (value, source)).is_some() {
+        if fields.next().is_some()
+            || values
+                .insert(
+                    property.to_string(),
+                    (value.to_string(), source.to_string()),
+                )
+                .is_some()
+        {
             return Err(format!("malformed AH identity for ZFS target {target}"));
         }
     }
+    Ok(values)
+}
 
-    let required = [
-        ("ah:owner", owner.as_str()),
-        ("ah:lifecycle", lifecycle.as_str()),
-    ];
-    for (property, expected) in required {
-        match values.get(property) {
-            Some(&(value, "local")) if value == expected => {}
-            Some(&(_, source)) if source != "local" => {
-                return Err(format!(
-                    "refusing ZFS operation on {target}: {property} is not locally set"
-                ));
-            }
-            _ => {
-                return Err(format!(
-                    "refusing ZFS operation on {target}: {property} does not match"
-                ));
-            }
+async fn zfs_resource_matches_identity(
+    target: &str,
+    identity: &ZfsResourceIdentity,
+) -> Result<bool, String> {
+    let expected = zfs_identity_properties(identity)?;
+    let actual = read_zfs_identity(target).await?;
+    for assignment in expected {
+        let Some((property, expected_value)) = assignment.split_once('=') else {
+            return Err("internal error: malformed expected ZFS identity property".to_string());
+        };
+        match actual.get(property) {
+            Some((value, source)) if source == "local" && value == expected_value => {}
+            _ => return Ok(false),
         }
     }
-    for property in ["ah:branch", "ah:lease-id"] {
-        let Some(&(value, "local")) = values.get(property) else {
-            return Err(format!(
-                "refusing ZFS operation on {target}: {property} is missing or not locally set"
-            ));
-        };
-        zfs_identity_field(property, value.as_bytes())?;
-    }
-    let Some(&(lease_expires, "local")) = values.get("ah:lease-expires") else {
-        return Err(format!(
-            "refusing ZFS operation on {target}: ah:lease-expires is missing or not locally set"
-        ));
-    };
-    if lease_expires.parse::<i64>().ok().filter(|value| *value > 0).is_none() {
-        return Err(format!(
-            "refusing ZFS operation on {target}: ah:lease-expires is invalid"
-        ));
-    }
-    Ok(())
+    Ok(true)
 }
 
 /// Construct an allocating ZFS snapshot command. Keeping the lifecycle
@@ -472,6 +737,16 @@ fn zfs_clone_create_args<'a>(
         }
     }
     args.extend([snapshot, clone]);
+    args
+}
+
+/// Construct an allocating ZFS filesystem command with atomic AH identity.
+fn zfs_dataset_create_args<'a>(dataset: &'a str, properties: &'a [String; 5]) -> Vec<&'a str> {
+    let mut args = vec!["create"];
+    for property in properties {
+        args.extend(["-o", property.as_str()]);
+    }
+    args.push(dataset);
     args
 }
 
@@ -1060,6 +1335,14 @@ pub async fn zfs_dataset_exists(dataset: &str) -> bool {
     run_privileged_command("zfs", &["list", dataset]).await.is_ok()
 }
 
+async fn zfs_resource_exists(target: &str) -> bool {
+    if target.contains('@') {
+        zfs_snapshot_exists(target).await
+    } else {
+        zfs_dataset_exists(target).await
+    }
+}
+
 #[cfg(test)]
 mod security_regression_tests {
     use super::*;
@@ -1139,6 +1422,7 @@ mod security_regression_tests {
             "pool/work-ah_clone_1",
             Some(&properties),
         );
+        let create_args = zfs_dataset_create_args("pool/work/child", &properties);
         assert_eq!(
             snapshot_args,
             vec![
@@ -1169,6 +1453,25 @@ mod security_regression_tests {
                 .windows(2)
                 .any(|args| args == ["-o", "ah:lifecycle=ephemeral-workspace"]),
             "clone lifecycle must be passed to the allocating command; log={}",
+            log.display()
+        );
+        assert_eq!(
+            create_args,
+            vec![
+                "create",
+                "-o",
+                "ah:owner=ah-local",
+                "-o",
+                "ah:branch=session-42",
+                "-o",
+                "ah:lease-id=lease-42",
+                "-o",
+                "ah:lease-expires=1700000000",
+                "-o",
+                "ah:lifecycle=ephemeral-workspace",
+                "pool/work/child",
+            ],
+            "filesystem identity must be passed to the allocating command; log={}",
             log.display()
         );
         let error = zfs_identity_properties(&ZfsResourceIdentity {
@@ -1269,6 +1572,17 @@ mod security_regression_tests {
                     lifecycle: lifecycle.clone(),
                 },
             ));
+            let create_response = tokio_test::block_on(handle_zfs_create_owned(
+                "pool/work/child".to_string(),
+                ZfsResourceIdentity {
+                    owner: b"ah-local".to_vec(),
+                    branch: b"branch".to_vec(),
+                    lease_id: b"lease".to_vec(),
+                    lease_expires_epoch: 1,
+                    lifecycle: lifecycle.clone(),
+                },
+                None,
+            ));
             let delete_response = tokio_test::block_on(handle_zfs_delete_owned(
                 "pool/work@ah_session_test".to_string(),
                 ZfsResourcePolicy {
@@ -1286,17 +1600,213 @@ mod security_regression_tests {
             assert!(
                 matches!(snapshot_response, Response::Error(_))
                     && matches!(clone_response, Response::Error(_))
+                    && matches!(create_response, Response::Error(_))
                     && matches!(delete_response, Response::Error(_))
                     && matches!(unmount_response, Response::Error(_)),
                 "invalid lifecycle must fail in every owned ZFS handler; log={}",
                 argv_log.display()
             );
         }
+        let retained_identity = ZfsResourceIdentity {
+            owner: b"ah-local".to_vec(),
+            branch: b"branch".to_vec(),
+            lease_id: b"lease".to_vec(),
+            lease_expires_epoch: 1,
+            lifecycle: crate::types::ZFS_LIFECYCLE_RETAINED_SNAPSHOT.as_bytes().to_vec(),
+        };
+        assert!(
+            matches!(
+                tokio_test::block_on(handle_zfs_clone_owned(
+                    "pool/work@snapshot".to_string(),
+                    "pool/work-clone".to_string(),
+                    retained_identity.clone(),
+                )),
+                Response::Error(_)
+            ) && matches!(
+                tokio_test::block_on(handle_zfs_create_owned(
+                    "pool/work/child".to_string(),
+                    retained_identity,
+                    None,
+                )),
+                Response::Error(_)
+            ),
+            "retained-snapshot lifecycle must be rejected for filesystem allocations; log={}",
+            argv_log.display()
+        );
         let argv = std::fs::read_to_string(&argv_log).expect("read argv log");
         assert!(
             !argv.contains("zfs invoked"),
             "invalid lifecycle invoked zfs before validation: {argv:?}; log={}",
             argv_log.display()
+        );
+    }
+
+    #[test]
+    fn failed_owned_create_cleans_only_an_exact_identity_match() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ZFS_TEST_ENV_LOCK.lock().expect("environment lock");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_zfs = fake_bin.join("zfs");
+        let fake_sudo = fake_bin.join("sudo");
+        let allocation_state = temp.path().join("allocation-destroyed");
+        let argv_log = write_zfs_operation_test_log(
+            "failed-owned-create-identity-guard",
+            "A failed allocation may destroy a same-name target only after every local AH identity property matches.\n",
+        );
+        std::fs::write(
+            &fake_zfs,
+            r#"#!/bin/sh
+printf 'zfs' >> "$AH_FAKE_ZFS_ARGV_LOG"
+for arg in "$@"; do
+  printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_ARGV_LOG"
+done
+printf '\n' >> "$AH_FAKE_ZFS_ARGV_LOG"
+if [ "$1" = "list" ] && [ "$2" = "pool/work/child" ]; then
+  [ ! -e "$AH_FAKE_ZFS_ALLOCATION_STATE" ]
+  exit
+fi
+if [ "$1" = "get" ]; then
+  printf 'ah:owner\t%s\tlocal\n' "$AH_FAKE_ZFS_OWNER"
+  printf 'ah:branch\tsession-42\tlocal\n'
+  printf 'ah:lease-id\tlease-42\tlocal\n'
+  printf 'ah:lease-expires\t1700000000\tlocal\n'
+  printf 'ah:lifecycle\tephemeral-workspace\tlocal\n'
+  exit 0
+fi
+if [ "$1" = "destroy" ] && [ "$2" = "pool/work/child" ] && [ "$#" -eq 2 ]; then
+  : > "$AH_FAKE_ZFS_ALLOCATION_STATE"
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .expect("write fake zfs");
+        std::fs::write(
+            &fake_sudo,
+            "#!/bin/sh\nprintf 'sudo' >> \"$AH_FAKE_ZFS_ARGV_LOG\"\nfor arg in \"$@\"; do printf '\\t%s' \"$arg\" >> \"$AH_FAKE_ZFS_ARGV_LOG\"; done\nprintf '\\n' >> \"$AH_FAKE_ZFS_ARGV_LOG\"\nexit 1\n",
+        )
+        .expect("write fake sudo");
+        for executable in [&fake_zfs, &fake_sudo] {
+            let mut permissions =
+                std::fs::metadata(executable).expect("fake executable metadata").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(executable, permissions).expect("chmod fake executable");
+        }
+
+        let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let _path_guard = EnvVarGuard::set_os("PATH", path);
+        let _log_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ARGV_LOG", &argv_log);
+        let _state_guard = EnvVarGuard::set_path("AH_FAKE_ZFS_ALLOCATION_STATE", &allocation_state);
+        let _owner_guard =
+            EnvVarGuard::set_os("AH_FAKE_ZFS_OWNER", std::ffi::OsString::from("other-owner"));
+        let identity = ZfsResourceIdentity {
+            owner: b"ah-local".to_vec(),
+            branch: b"session-42".to_vec(),
+            lease_id: b"lease-42".to_vec(),
+            lease_expires_epoch: 1_700_000_000,
+            lifecycle: crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
+        };
+
+        let foreign_response = tokio_test::block_on(zfs_allocation_error_with_cleanup(
+            "failed allocation",
+            "pool/work/child",
+            "simulated create failure".to_string(),
+            ZfsAllocationProvenance::OwnedRequest(&identity),
+        ));
+        let Response::Error(foreign_message) = foreign_response else {
+            panic!(
+                "foreign same-name allocation must return an error; log={}",
+                argv_log.display()
+            );
+        };
+        assert!(
+            String::from_utf8_lossy(&foreign_message).contains("identity does not match"),
+            "unexpected foreign-allocation diagnostic: {}; log={}",
+            String::from_utf8_lossy(&foreign_message),
+            argv_log.display()
+        );
+        assert!(
+            !allocation_state.exists(),
+            "foreign same-name allocation was destroyed; log={}",
+            argv_log.display()
+        );
+
+        std::env::set_var("AH_FAKE_ZFS_OWNER", "ah-local");
+        let matching_response = tokio_test::block_on(zfs_allocation_error_with_cleanup(
+            "failed allocation",
+            "pool/work/child",
+            "simulated partial create".to_string(),
+            ZfsAllocationProvenance::OwnedRequest(&identity),
+        ));
+        let Response::Error(matching_message) = matching_response else {
+            panic!(
+                "reclaimed partial allocation must preserve the primary error; log={}",
+                argv_log.display()
+            );
+        };
+        assert!(
+            String::from_utf8_lossy(&matching_message).contains("partial allocation was reclaimed"),
+            "matching partial allocation was not reclaimed: {}; log={}",
+            String::from_utf8_lossy(&matching_message),
+            argv_log.display()
+        );
+        assert!(
+            allocation_state.exists(),
+            "matching partial allocation did not receive exact cleanup; log={}",
+            argv_log.display()
+        );
+        let argv = std::fs::read_to_string(&argv_log).expect("read fake ZFS argv");
+        assert_eq!(
+            argv.lines().filter(|line| *line == "zfs\tdestroy\tpool/work/child").count(),
+            1,
+            "cleanup must issue one exact destroy only after identity confirmation; argv:\n{argv}\nlog={}",
+            argv_log.display()
+        );
+    }
+
+    #[test]
+    fn zfs_mountpoint_ownership_rejects_symlink_redirect() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target = temp.path().join("unrelated-target");
+        let redirect = temp.path().join("reported-zfs-mountpoint");
+        std::fs::create_dir(&target).expect("create unrelated target");
+        symlink(&target, &redirect).expect("create mountpoint redirect");
+        let before = std::fs::metadata(&target).expect("stat unrelated target");
+        let log = write_zfs_operation_test_log(
+            "zfs-mountpoint-fchown-no-symlink",
+            &format!(
+                "redirect={}\ntarget={}\ntarget_uid={}\ntarget_gid={}\n",
+                redirect.display(),
+                target.display(),
+                before.uid(),
+                before.gid()
+            ),
+        );
+
+        let error = chown_mounted_directory(
+            redirect.to_str().expect("UTF-8 temp path"),
+            before.uid(),
+            before.gid(),
+        )
+        .expect_err("descriptor-based ownership must reject a symlink mountpoint");
+        let after = std::fs::metadata(&target).expect("restat unrelated target");
+        assert!(
+            error.contains("without symlinks"),
+            "unexpected symlink rejection: {error}; log={}",
+            log.display()
+        );
+        assert_eq!(
+            (after.uid(), after.gid()),
+            (before.uid(), before.gid()),
+            "redirect target ownership changed; log={}",
+            log.display()
         );
     }
 
@@ -1349,10 +1859,7 @@ exit 1
             lease_expires_epoch: 1_700_000_000,
             lifecycle: crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
         };
-        let clone_identity = ZfsResourceIdentity {
-            lifecycle: crate::types::ZFS_LIFECYCLE_RETAINED_SNAPSHOT.as_bytes().to_vec(),
-            ..snapshot_identity.clone()
-        };
+        let clone_identity = snapshot_identity.clone();
 
         assert!(matches!(
             tokio_test::block_on(handle_zfs_snapshot_owned(
@@ -1379,7 +1886,7 @@ exit 1
             argv_log.display()
         );
         assert!(
-            commands.contains(&"zfs\tclone\t-o\tah:owner=ah-local\t-o\tah:branch=session-42\t-o\tah:lease-id=lease-42\t-o\tah:lease-expires=1700000000\t-o\tah:lifecycle=retained-snapshot\tpool/work@owned-clone-source\tpool/work-owned-clone"),
+            commands.contains(&"zfs\tclone\t-o\tah:owner=ah-local\t-o\tah:branch=session-42\t-o\tah:lease-id=lease-42\t-o\tah:lease-expires=1700000000\t-o\tah:lifecycle=ephemeral-workspace\tpool/work@owned-clone-source\tpool/work-owned-clone"),
             "owned clone argv was not exact; argv:\n{argv}\nlog={}",
             argv_log.display()
         );

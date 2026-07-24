@@ -742,6 +742,16 @@ impl StartingPointProvider for HostFsStartingPointProvider {
         Ok(workspace)
     }
 
+    async fn cleanup_workspace(&self, workspace: &PreparedWorkspace) -> Result<()> {
+        self.fs_provider.cleanup(&workspace.cleanup_token).map_err(|error| {
+            anyhow::anyhow!(
+                "failed to clean prepared workspace {} with provider {:?}: {error}",
+                workspace.exec_path.display(),
+                workspace.provider
+            )
+        })
+    }
+
     /// Delete a starting point and reclaim storage.
     ///
     /// Removes the starting point from the in-memory metadata store and
