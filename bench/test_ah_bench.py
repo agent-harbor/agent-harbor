@@ -12,6 +12,7 @@ import unittest
 import uuid
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -365,6 +366,61 @@ class ProviderRuntimeAvailabilityTests(LoggedBenchTestCase):
         self.assertFalse(available, self.failure_hint())
         self.assertIn("not mounted as Btrfs", reason)
         self.assertIn("ext2/ext3", reason)
+
+    def test_btrfs_root_inode_survives_unprivileged_tree_search(self) -> None:
+        permission_denied = ah_bench.subprocess.CompletedProcess(
+            args=[],
+            returncode=1,
+            stdout="",
+            stderr="ERROR: Could not search B-tree: Operation not permitted\n",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.object(
+                    ah_bench.subprocess,
+                    "run",
+                    return_value=permission_denied,
+                ),
+                patch.object(
+                    ah_bench.Path,
+                    "stat",
+                    return_value=SimpleNamespace(st_ino=256),
+                ),
+            ):
+                available, reason = ah_bench._btrfs_root_is_subvolume(root)
+
+        self.log(f"available={available}\nreason={reason}")
+        self.assertTrue(available, self.failure_hint())
+        self.assertIn("inode 256", reason, self.failure_hint())
+        self.assertIn("Operation not permitted", reason, self.failure_hint())
+
+    def test_btrfs_non_root_inode_rejects_failed_tree_search(self) -> None:
+        permission_denied = ah_bench.subprocess.CompletedProcess(
+            args=[],
+            returncode=1,
+            stdout="",
+            stderr="ERROR: Could not search B-tree: Operation not permitted\n",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.object(
+                    ah_bench.subprocess,
+                    "run",
+                    return_value=permission_denied,
+                ),
+                patch.object(
+                    ah_bench.Path,
+                    "stat",
+                    return_value=SimpleNamespace(st_ino=4096),
+                ),
+            ):
+                available, reason = ah_bench._btrfs_root_is_subvolume(root)
+
+        self.log(f"available={available}\nreason={reason}")
+        self.assertFalse(available, self.failure_hint())
+        self.assertIn("expected 256", reason, self.failure_hint())
 
     def test_list_providers_reports_actual_root_absence(self) -> None:
         output = io.StringIO()

@@ -2858,14 +2858,8 @@ def _test_fs_root_availability(
                     f"configured Btrfs root {root} is not mounted as Btrfs "
                     f"(detected {detail}); {setup_hint}"
                 )
-            subvolume = subprocess.run(
-                ["btrfs", "subvolume", "show", str(root)],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if subvolume.returncode != 0:
-                detail = subvolume.stderr.strip() or f"exit={subvolume.returncode}"
+            is_subvolume, detail = _btrfs_root_is_subvolume(root)
+            if not is_subvolume:
                 return False, (
                     f"configured Btrfs root {root} is not a usable subvolume "
                     f"({detail}); {setup_hint}"
@@ -2877,6 +2871,35 @@ def _test_fs_root_availability(
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, f"could not inspect required {description} at {root}: {e}; {setup_hint}"
     return True, f"benchmark root={root}"
+
+
+def _btrfs_root_is_subvolume(root: Path) -> tuple[bool, str]:
+    """Validate a Btrfs subvolume without requiring privileged tree search.
+
+    ``btrfs subvolume show`` is the preferred check, but recent kernels can
+    reject its tree-search ioctl with ``EPERM`` for an otherwise writable
+    subvolume. Btrfs reserves inode 256 for every subvolume root, so callers
+    that have already verified the filesystem type can use that invariant as
+    a conservative fallback:
+    https://btrfs.readthedocs.io/en/latest/Subvolumes.html
+    """
+    subvolume = subprocess.run(
+        ["btrfs", "subvolume", "show", str(root)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if subvolume.returncode == 0:
+        return True, "validated by btrfs subvolume show"
+
+    detail = subvolume.stderr.strip() or f"exit={subvolume.returncode}"
+    try:
+        inode = root.stat().st_ino
+    except OSError as error:
+        return False, f"{detail}; could not inspect root inode: {error}"
+    if inode == 256:
+        return True, f"validated by Btrfs root inode 256 after: {detail}"
+    return False, f"{detail}; root inode is {inode}, expected 256"
 
 
 def _snapshot_supervisor_availability() -> tuple[bool, str]:

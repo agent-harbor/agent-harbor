@@ -6224,10 +6224,14 @@ bench-ah-self-host-all *args:
 bench-providers:
     python3 bench/ah_bench.py --list-providers
 
+# Run the benchmark harness regressions before committing harness changes.
+test-bench-harness:
+    python3 -m unittest discover -s bench -p 'test_*.py'
+
 # Nim compiler bootstrap (Nim ≈ 5–15 min cold).
 # Recreates upstream's build_all.sh: csources clone, csources build (stage0
 # nim via gcc), koch compile, koch boot -d:release, koch tools.
-bench-nim *args:
+bench-nim *args: test-bench-harness
     python3 bench/ah_bench.py \
       --projects nim-bootstrap \
       --run-script bench/scripts/builtin/bench-nim-bootstrap.sh \
