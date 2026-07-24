@@ -210,6 +210,8 @@ describe('M6: SSR Content Validation', () => {
       draft: () => drafts[0] || createDraft(),
       prompt: () => drafts[0]?.prompt || '',
       schedulePromptSave: vi.fn(),
+      onPromptKeyDown: vi.fn(),
+      onPromptFocus: vi.fn(),
       registerPromptTextarea: vi.fn(),
       selectedRepository: () => drafts[0]?.repo || null,
       selectedBranch: () => drafts[0]?.repo?.branch || '',
@@ -221,6 +223,8 @@ describe('M6: SSR Content Validation', () => {
       isSubmitting: () => false,
       submit: vi.fn(),
       removeDraft: vi.fn(),
+      launchExtras: () => [],
+      applyLaunchOptions: vi.fn(),
       isSelected: () => false,
       saveStatus: () => 'saved' as const,
       specSuggestionsProps: () => ({
