@@ -17,6 +17,10 @@ use url::Url;
 use crate::auth::AuthConfig;
 use crate::error::{RestClientError, RestClientResult};
 use crate::sse::SessionEventStream;
+use crate::team::{
+    AddTeamMemberRequest, ChangeTeamMemberRoleRequest, CreateTeamRequest, MoveWorkspaceRequest,
+    RenameTeamRequest, Team, TeamInvitation, TeamInvitationRequest, TeamMember,
+};
 
 const AHR_CONTENT_TYPE: &str = "application/vnd.ah.ahr";
 const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
@@ -1438,6 +1442,145 @@ impl RestClient {
             to_mode: to_mode.map(|s| s.to_string()),
         };
         self.patch(&url, &body).await
+    }
+
+    // ----------------------------------------------------------------
+    // Commercial-platform TEAM management (Org-Team OT7)
+    //
+    // Thin typed wrappers over the platform team-management endpoints
+    // (`platform/crates/ah-platform-api/src/team_management_handlers.rs`),
+    // served under `/api/v1/orgs/:org_id/teams…`. Every endpoint is
+    // org-admin-gated server-side and authenticates the client's bearer/API-key
+    // (the same auth this client already applies). The `org` argument is the
+    // path `org_id`; team/user/workspace/executor ids are path segments.
+    // ----------------------------------------------------------------
+
+    /// `GET /api/v1/orgs/:org/teams` — list the org's active teams (+ member counts).
+    pub async fn list_teams(&self, org: &str) -> RestClientResult<Vec<Team>> {
+        let url = format!("/api/v1/orgs/{}/teams", org);
+        self.get(&url).await
+    }
+
+    /// `POST /api/v1/orgs/:org/teams` — create a team in the org.
+    pub async fn create_team(
+        &self,
+        org: &str,
+        request: &CreateTeamRequest,
+    ) -> RestClientResult<Team> {
+        let url = format!("/api/v1/orgs/{}/teams", org);
+        self.post(&url, request).await
+    }
+
+    /// `PATCH /api/v1/orgs/:org/teams/:team` — rename a team.
+    pub async fn rename_team(
+        &self,
+        org: &str,
+        team: &str,
+        request: &RenameTeamRequest,
+    ) -> RestClientResult<Team> {
+        let url = format!("/api/v1/orgs/{}/teams/{}", org, team);
+        self.patch(&url, request).await
+    }
+
+    /// `DELETE /api/v1/orgs/:org/teams/:team` — soft-delete a team.
+    pub async fn delete_team(&self, org: &str, team: &str) -> RestClientResult<()> {
+        let url = format!("/api/v1/orgs/{}/teams/{}", org, team);
+        self.delete(&url).await
+    }
+
+    /// `GET /api/v1/orgs/:org/teams/:team/members` — list a team's members.
+    pub async fn list_team_members(
+        &self,
+        org: &str,
+        team: &str,
+    ) -> RestClientResult<Vec<TeamMember>> {
+        let url = format!("/api/v1/orgs/{}/teams/{}/members", org, team);
+        self.get(&url).await
+    }
+
+    /// `POST /api/v1/orgs/:org/teams/:team/members` — add (or reactivate) an
+    /// existing org member to the team.
+    pub async fn add_team_member(
+        &self,
+        org: &str,
+        team: &str,
+        request: &AddTeamMemberRequest,
+    ) -> RestClientResult<TeamMember> {
+        let url = format!("/api/v1/orgs/{}/teams/{}/members", org, team);
+        self.post(&url, request).await
+    }
+
+    /// `PATCH /api/v1/orgs/:org/teams/:team/members/:user` — change a member's role.
+    pub async fn change_team_member_role(
+        &self,
+        org: &str,
+        team: &str,
+        user: &str,
+        request: &ChangeTeamMemberRoleRequest,
+    ) -> RestClientResult<TeamMember> {
+        let url = format!("/api/v1/orgs/{}/teams/{}/members/{}", org, team, user);
+        self.patch(&url, request).await
+    }
+
+    /// `DELETE /api/v1/orgs/:org/teams/:team/members/:user` — remove a member.
+    pub async fn remove_team_member(
+        &self,
+        org: &str,
+        team: &str,
+        user: &str,
+    ) -> RestClientResult<()> {
+        let url = format!("/api/v1/orgs/{}/teams/{}/members/{}", org, team, user);
+        self.delete(&url).await
+    }
+
+    /// `PATCH /api/v1/orgs/:org/workspaces/:workspace/team` — move a workspace
+    /// between teams (an absent/`None` `team_id` moves it back to org level).
+    pub async fn move_workspace_team(
+        &self,
+        org: &str,
+        workspace: &str,
+        request: &MoveWorkspaceRequest,
+    ) -> RestClientResult<()> {
+        let url = format!("/api/v1/orgs/{}/workspaces/{}/team", org, workspace);
+        self.patch(&url, request).await
+    }
+
+    /// `POST /api/v1/orgs/:org/teams/:team/executors/:executor` — enroll
+    /// (authorize) an org executor to serve the team (OT5). Idempotent.
+    pub async fn enroll_team_executor(
+        &self,
+        org: &str,
+        team: &str,
+        executor: &str,
+    ) -> RestClientResult<()> {
+        let url = format!("/api/v1/orgs/{}/teams/{}/executors/{}", org, team, executor);
+        self.post_empty(&url).await
+    }
+
+    /// `DELETE /api/v1/orgs/:org/teams/:team/executors/:executor` — revoke a
+    /// team executor enrollment.
+    pub async fn revoke_team_executor(
+        &self,
+        org: &str,
+        team: &str,
+        executor: &str,
+    ) -> RestClientResult<()> {
+        let url = format!("/api/v1/orgs/{}/teams/{}/executors/{}", org, team, executor);
+        self.delete(&url).await
+    }
+
+    /// `POST /api/v1/orgs/:org/team/invitations` — invite a NEW person by email
+    /// directly onto a first-class team. Mirrors the TS client's `inviteToTeam`:
+    /// it posts the shared org-invitation endpoint with `teamId`/`teamRole`
+    /// filled so the invitee becomes BOTH an org member AND a team member on
+    /// accept.
+    pub async fn invite_to_team(
+        &self,
+        org: &str,
+        request: &TeamInvitationRequest,
+    ) -> RestClientResult<TeamInvitation> {
+        let url = format!("/api/v1/orgs/{}/team/invitations", org);
+        self.post(&url, request).await
     }
 
     // ----------------------------------------------------------------

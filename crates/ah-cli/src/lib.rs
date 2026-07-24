@@ -78,6 +78,7 @@ pub mod starting_points;
 pub mod system;
 pub mod table_utils;
 pub mod task;
+pub mod team_cmd;
 pub mod test_config;
 pub mod threads;
 pub(crate) mod tmux_binary;
@@ -359,6 +360,9 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: system::SystemCommands,
     },
+    /// Team administration (commercial platform): teams, members, workspace
+    /// ownership, and executor enrollment under `/api/v1/orgs/:org/teams…`.
+    Team(team_cmd::TeamArgs),
     /// VM management commands
     Vm(vm::VmArgs),
     /// Voice pipeline debugging commands
@@ -624,6 +628,7 @@ impl Cli {
             Some(Commands::Session { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
             Some(Commands::System { .. }) => {}
+            Some(Commands::Team(_)) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}
             Some(Commands::Workspace(_)) => {}

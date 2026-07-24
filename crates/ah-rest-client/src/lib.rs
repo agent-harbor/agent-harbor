@@ -19,10 +19,12 @@ pub mod client;
 pub mod error;
 pub mod network_config;
 pub mod sse;
+pub mod team;
 
 pub use auth::*;
 pub use client::*;
 pub use error::*;
+pub use team::*;
 
 use ah_client_api::{ClientApi, ClientApiError, ClientApiResult};
 use ah_rest_api_contract::*;
