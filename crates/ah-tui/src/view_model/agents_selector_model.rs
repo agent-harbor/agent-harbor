@@ -10589,6 +10589,12 @@ impl ViewModel {
                                 self.needs_redraw = true;
                             }
                         }
+                        SettingsTab::Teams => {
+                            if field_index < settings_dialog.teams.teams.len() {
+                                settings_dialog.teams.selected = field_index;
+                                self.needs_redraw = true;
+                            }
+                        }
                     }
                 }
             }

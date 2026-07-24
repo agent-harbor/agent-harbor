@@ -100,6 +100,14 @@ fn test_tab_navigation_forward() {
         "Should move to Extras tab (log: {log_hint})"
     );
 
+    state.next_tab();
+    writeln!(log, "After next_tab: {:?}", state.active_tab).expect("write log");
+    assert_eq!(
+        state.active_tab,
+        SettingsTab::Teams,
+        "Should move to Teams tab (log: {log_hint})"
+    );
+
     // Wrap around to first tab
     state.next_tab();
     writeln!(log, "After next_tab (wrap): {:?}", state.active_tab).expect("write log");
@@ -126,8 +134,16 @@ fn test_tab_navigation_backward() {
     writeln!(log, "After previous_tab: {:?}", state.active_tab).expect("write log");
     assert_eq!(
         state.active_tab,
+        SettingsTab::Teams,
+        "Should wrap to Teams tab (log: {log_hint})"
+    );
+
+    state.previous_tab();
+    writeln!(log, "After previous_tab: {:?}", state.active_tab).expect("write log");
+    assert_eq!(
+        state.active_tab,
         SettingsTab::Extras,
-        "Should wrap to Extras tab (log: {log_hint})"
+        "Should move to Extras tab (log: {log_hint})"
     );
 
     state.previous_tab();
@@ -325,8 +341,8 @@ fn test_tab_enum_helpers() {
     let tab = SettingsTab::General;
     assert_eq!(tab.display_name(), "General");
     assert_eq!(tab.next(), SettingsTab::KeyboardShortcuts);
-    // The Extras tab (EX17) is the last tab in the cycle, so General wraps to it.
-    assert_eq!(tab.previous(), SettingsTab::Extras);
+    // The Teams tab (OT7) is the last tab in the cycle, so General wraps to it.
+    assert_eq!(tab.previous(), SettingsTab::Teams);
 
     let tab = SettingsTab::KeyboardShortcuts;
     assert_eq!(tab.display_name(), "Keyboard Shortcuts");
@@ -338,9 +354,16 @@ fn test_tab_enum_helpers() {
 
     let tab = SettingsTab::Extras;
     assert_eq!(tab.display_name(), "Extras");
-    assert_eq!(tab.next(), SettingsTab::General);
+    // Extras now precedes the Teams tab (OT7) in the cycle.
+    assert_eq!(tab.next(), SettingsTab::Teams);
     assert_eq!(tab.previous(), SettingsTab::ActiveAgents);
-    assert_eq!(SettingsTab::all().len(), 5);
+
+    let tab = SettingsTab::Teams;
+    assert_eq!(tab.display_name(), "Teams");
+    assert_eq!(tab.next(), SettingsTab::General);
+    assert_eq!(tab.previous(), SettingsTab::Extras);
+
+    assert_eq!(SettingsTab::all().len(), 6);
 }
 
 /// Verifies that dialog state correctly hydrates general tab fields from a Settings object.
@@ -1897,6 +1920,8 @@ record-sessions = true
         agent: AgentSettingsTabState::default(),
         active_agents: ActiveAgentsTabState::default(),
         extras: ExtrasTabState::default(),
+        teams: Default::default(),
+        pending_team_intent: None,
         has_unsaved_changes: false,
         project_root: Some(project_root.clone()),
         save_confirmation: None,
@@ -2337,7 +2362,9 @@ fn verify_tui_extras_settings_tab_in_cycle() {
         "Extras tab must be in SettingsTab::all() (log: {log_hint})"
     );
     assert_eq!(SettingsTab::ActiveAgents.next(), SettingsTab::Extras);
-    assert_eq!(SettingsTab::Extras.next(), SettingsTab::General);
+    // Extras now precedes the Teams tab (OT7); Teams wraps back to General.
+    assert_eq!(SettingsTab::Extras.next(), SettingsTab::Teams);
+    assert_eq!(SettingsTab::Teams.next(), SettingsTab::General);
     assert_eq!(SettingsTab::Extras.previous(), SettingsTab::ActiveAgents);
 
     let settings = create_test_settings();
@@ -2462,5 +2489,320 @@ fn verify_tui_extras_settings_tab_in_cycle() {
     assert!(
         state.has_unsaved_changes,
         "Toggling an Extra must mark unsaved changes (log: {log_hint})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// OT7 — the commercial team-management tab
+// ---------------------------------------------------------------------------
+
+use ah_rest_client::team::{Team, TeamMember};
+use ah_tui::view_model::team_management::{
+    TEAM_UNAVAILABLE_NOTICE, TeamApi, TeamApiError, TeamIntent, TeamsTabState, perform_team_intent,
+    teams_refresh,
+};
+use std::sync::{Arc, Mutex};
+
+fn ot7_team(id: &str, name: &str, count: i64) -> Team {
+    Team {
+        id: id.to_string(),
+        name: name.to_string(),
+        slug: name.to_lowercase().replace(' ', "-"),
+        status: "active".to_string(),
+        member_count: count,
+    }
+}
+
+fn ot7_member(user: &str, role: &str) -> TeamMember {
+    TeamMember {
+        user_id: user.to_string(),
+        email: format!("{user}@example.com"),
+        name: Some(format!("User {user}")),
+        role: role.to_string(),
+    }
+}
+
+/// A fake [`TeamApi`] serving a scripted in-memory org and recording calls, so
+/// the team tab is exercised without a live commercial platform. When
+/// `unavailable` is set every call reports the admin-gated surface as
+/// unavailable (403/404/501 → `TeamApiError::Unavailable`), driving the notice.
+#[derive(Default, Clone)]
+struct FakeTeamApi {
+    teams: Arc<Mutex<Vec<Team>>>,
+    members: Arc<Mutex<Vec<TeamMember>>>,
+    calls: Arc<Mutex<Vec<String>>>,
+    unavailable: bool,
+}
+
+#[async_trait::async_trait]
+impl TeamApi for FakeTeamApi {
+    async fn list_teams(&self, _org: &str) -> Result<Vec<Team>, TeamApiError> {
+        self.calls.lock().unwrap().push("list_teams".to_string());
+        if self.unavailable {
+            return Err(TeamApiError::Unavailable("gated".to_string()));
+        }
+        Ok(self.teams.lock().unwrap().clone())
+    }
+    async fn create_team(&self, _org: &str, name: &str) -> Result<Team, TeamApiError> {
+        self.calls.lock().unwrap().push(format!("create_team:{name}"));
+        if self.unavailable {
+            return Err(TeamApiError::Unavailable("gated".to_string()));
+        }
+        let t = ot7_team(&format!("team-{name}"), name, 0);
+        self.teams.lock().unwrap().push(t.clone());
+        Ok(t)
+    }
+    async fn rename_team(&self, _org: &str, team: &str, name: &str) -> Result<Team, TeamApiError> {
+        self.calls.lock().unwrap().push(format!("rename_team:{team}:{name}"));
+        let mut teams = self.teams.lock().unwrap();
+        if let Some(t) = teams.iter_mut().find(|t| t.id == team) {
+            t.name = name.to_string();
+            return Ok(t.clone());
+        }
+        Err(TeamApiError::Other("no such team".to_string()))
+    }
+    async fn delete_team(&self, _org: &str, team: &str) -> Result<(), TeamApiError> {
+        self.calls.lock().unwrap().push(format!("delete_team:{team}"));
+        self.teams.lock().unwrap().retain(|t| t.id != team);
+        Ok(())
+    }
+    async fn list_team_members(
+        &self,
+        _org: &str,
+        team: &str,
+    ) -> Result<Vec<TeamMember>, TeamApiError> {
+        self.calls.lock().unwrap().push(format!("list_team_members:{team}"));
+        if self.unavailable {
+            return Err(TeamApiError::Unavailable("gated".to_string()));
+        }
+        Ok(self.members.lock().unwrap().clone())
+    }
+    async fn add_team_member(
+        &self,
+        _org: &str,
+        team: &str,
+        user_id: &str,
+        role: Option<&str>,
+    ) -> Result<TeamMember, TeamApiError> {
+        self.calls.lock().unwrap().push(format!("add_team_member:{team}:{user_id}"));
+        let m = ot7_member(user_id, role.unwrap_or("member"));
+        self.members.lock().unwrap().push(m.clone());
+        Ok(m)
+    }
+    async fn change_team_member_role(
+        &self,
+        _org: &str,
+        team: &str,
+        user: &str,
+        role: &str,
+    ) -> Result<TeamMember, TeamApiError> {
+        self.calls.lock().unwrap().push(format!("change_role:{team}:{user}:{role}"));
+        let mut members = self.members.lock().unwrap();
+        if let Some(m) = members.iter_mut().find(|m| m.user_id == user) {
+            m.role = role.to_string();
+            return Ok(m.clone());
+        }
+        Err(TeamApiError::Other("no such member".to_string()))
+    }
+    async fn remove_team_member(
+        &self,
+        _org: &str,
+        team: &str,
+        user: &str,
+    ) -> Result<(), TeamApiError> {
+        self.calls.lock().unwrap().push(format!("remove_member:{team}:{user}"));
+        self.members.lock().unwrap().retain(|m| m.user_id != user);
+        Ok(())
+    }
+}
+
+/// Render the settings dialog on the Teams tab and return its text buffer.
+fn render_teams_tab_text(state: &SettingsDialogState) -> String {
+    use ah_tui::view::HitTestRegistry;
+    use ah_tui::view::Theme;
+    use ah_tui::view::dialogs::render_settings_dialog;
+    use ah_tui::view_model::MouseAction;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
+    let mut hit_registry: HitTestRegistry<MouseAction> = HitTestRegistry::new();
+    let area = ratatui::layout::Rect::new(0, 0, 120, 40);
+    terminal
+        .draw(|f| {
+            render_settings_dialog(f, area, state, &Theme::default(), &mut hit_registry);
+        })
+        .expect("render");
+    let buffer = terminal.backend().buffer().clone();
+    let mut text = String::new();
+    for y in 0..40 {
+        for x in 0..120 {
+            text.push_str(buffer[(x, y)].symbol());
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// OT7 — the commercial team-management tab lists teams from a fake team API,
+/// expands a team into its member roster, performs admin actions (create team /
+/// change member role) that invoke the right API call and refresh the model, and
+/// degrades to a concise notice when the admin-gated endpoints are unavailable.
+#[tokio::test]
+async fn verify_tui_team_tab_lists_and_edits() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("team_tab_lists_and_edits");
+    let log_hint = log_path.display().to_string();
+
+    // (0) The Teams tab is wired into the cycle.
+    assert!(
+        SettingsTab::all().contains(&SettingsTab::Teams),
+        "Teams tab must be in SettingsTab::all() (log: {log_hint})"
+    );
+
+    // A fake org with one team + a two-member roster.
+    let api = FakeTeamApi::default();
+    api.teams.lock().unwrap().push(ot7_team("t-platform", "Platform", 2));
+    api.members.lock().unwrap().push(ot7_member("u1", "team_admin"));
+    api.members.lock().unwrap().push(ot7_member("u2", "member"));
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+    state.active_tab = SettingsTab::Teams;
+    state.teams = TeamsTabState::new(Some("org1".to_string()));
+
+    // (1) Refresh loads the team list.
+    teams_refresh(&mut state.teams, &api).await;
+    assert_eq!(
+        state.teams.teams.len(),
+        1,
+        "one team should load (log: {log_hint})"
+    );
+    assert!(
+        !state.teams.is_gated(),
+        "should not be gated (log: {log_hint})"
+    );
+
+    let text = render_teams_tab_text(&state);
+    writeln!(log, "rendered team list:\n{text}").expect("write log");
+    assert!(
+        text.contains("Team Management"),
+        "Teams tab must render its header (log: {log_hint})"
+    );
+    assert!(
+        text.contains("Platform"),
+        "Teams tab must render the team name (log: {log_hint})"
+    );
+    assert!(
+        text.contains("2 members"),
+        "Teams tab must render the member count (log: {log_hint})"
+    );
+
+    // (2) Enter expands the selected team → the roster loads and renders.
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    assert!(state.handle_key_event(&enter, &settings));
+    let intent = state.take_pending_team_intent().expect("expand intent");
+    assert_eq!(
+        intent,
+        TeamIntent::Expand("t-platform".to_string()),
+        "Enter must request expanding the selected team (log: {log_hint})"
+    );
+    perform_team_intent(&mut state.teams, &api, intent).await;
+    assert_eq!(
+        state.teams.members.len(),
+        2,
+        "roster should load for the expanded team (log: {log_hint})"
+    );
+
+    let text = render_teams_tab_text(&state);
+    writeln!(log, "rendered roster:\n{text}").expect("write log");
+    assert!(
+        text.contains("u1@example.com"),
+        "expanded roster must render member emails (log: {log_hint})"
+    );
+    assert!(
+        text.contains("team_admin"),
+        "expanded roster must render member roles (log: {log_hint})"
+    );
+
+    // (3) Admin action: create a team. Press 'c', type a name, Enter.
+    let c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty());
+    assert!(state.handle_key_event(&c, &settings));
+    assert!(
+        state.teams.input.is_some(),
+        "'c' must open the create-team prompt (log: {log_hint})"
+    );
+    for ch in "payments".chars() {
+        let k = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty());
+        assert!(state.handle_key_event(&k, &settings));
+    }
+    assert!(state.handle_key_event(&enter, &settings));
+    let intent = state.take_pending_team_intent().expect("create intent");
+    assert_eq!(
+        intent,
+        TeamIntent::CreateTeam("payments".to_string()),
+        "Enter must submit the typed team name (log: {log_hint})"
+    );
+    perform_team_intent(&mut state.teams, &api, intent).await;
+
+    // The create call went to the API and the model refreshed with the new team.
+    assert!(
+        api.calls.lock().unwrap().iter().any(|c| c == "create_team:payments"),
+        "create action must invoke create_team (log: {log_hint})"
+    );
+    assert!(
+        state.teams.teams.iter().any(|t| t.name == "payments"),
+        "the team list must refresh to include the new team (log: {log_hint})"
+    );
+
+    // (4) Admin action: cycle the selected member's role (team_admin → member).
+    // The first member (u1) is selected by default.
+    let r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::empty());
+    assert!(state.handle_key_event(&r, &settings));
+    let intent = state.take_pending_team_intent().expect("role intent");
+    assert_eq!(
+        intent,
+        TeamIntent::ChangeRole {
+            team: "t-platform".to_string(),
+            user: "u1".to_string(),
+            role: "member".to_string(),
+        },
+        "'r' must cycle the selected member's role team_admin → member (log: {log_hint})"
+    );
+    perform_team_intent(&mut state.teams, &api, intent).await;
+    assert!(
+        api.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "change_role:t-platform:u1:member"),
+        "role change must invoke change_team_member_role (log: {log_hint})"
+    );
+    // The refreshed roster reflects the new role.
+    assert!(
+        state.teams.members.iter().any(|m| m.user_id == "u1" && m.role == "member"),
+        "the roster must refresh to reflect the changed role (log: {log_hint})"
+    );
+
+    // (5) Graceful gating: an unavailable (admin-gated) API renders the notice.
+    let gated_api = FakeTeamApi {
+        unavailable: true,
+        ..Default::default()
+    };
+    let mut gated = SettingsDialogState::new(&settings, None);
+    gated.active_tab = SettingsTab::Teams;
+    gated.teams = TeamsTabState::new(Some("org1".to_string()));
+    teams_refresh(&mut gated.teams, &gated_api).await;
+    assert!(
+        gated.teams.is_gated(),
+        "an Unavailable response must gate the tab (log: {log_hint})"
+    );
+    assert_eq!(gated.teams.notice.as_deref(), Some(TEAM_UNAVAILABLE_NOTICE));
+    let text = render_teams_tab_text(&gated);
+    writeln!(log, "rendered gated notice:\n{text}").expect("write log");
+    assert!(
+        text.contains("commercial deployment"),
+        "gated Teams tab must render the unavailable notice (log: {log_hint})"
     );
 }

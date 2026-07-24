@@ -107,6 +107,12 @@ pub enum SettingsTab {
     /// per-scope Extras default editors, driven by the `extras_defaults`
     /// view-model (scope picker + enabled set + disabled badges).
     Extras,
+    /// Commercial team-management surface (Org-Team OT7): the TUI mirror of the
+    /// WebUI `<PlatformOnly feature="teams">` team admin. Lists the org's teams
+    /// with per-team roster expansion + create/rename/delete/add/role/remove
+    /// admin actions, driven by the `team_management` view-model. Degrades to a
+    /// concise notice when the admin-gated endpoints are unavailable.
+    Teams,
 }
 
 impl SettingsTab {
@@ -118,6 +124,7 @@ impl SettingsTab {
             SettingsTab::AgentSettings => "Agent Settings",
             SettingsTab::ActiveAgents => "Active Agents",
             SettingsTab::Extras => "Extras",
+            SettingsTab::Teams => "Teams",
         }
     }
 
@@ -129,6 +136,7 @@ impl SettingsTab {
             SettingsTab::AgentSettings,
             SettingsTab::ActiveAgents,
             SettingsTab::Extras,
+            SettingsTab::Teams,
         ]
     }
 
@@ -139,18 +147,20 @@ impl SettingsTab {
             SettingsTab::KeyboardShortcuts => SettingsTab::AgentSettings,
             SettingsTab::AgentSettings => SettingsTab::ActiveAgents,
             SettingsTab::ActiveAgents => SettingsTab::Extras,
-            SettingsTab::Extras => SettingsTab::General,
+            SettingsTab::Extras => SettingsTab::Teams,
+            SettingsTab::Teams => SettingsTab::General,
         }
     }
 
     /// Get previous tab (wraps around)
     pub fn previous(&self) -> SettingsTab {
         match self {
-            SettingsTab::General => SettingsTab::Extras,
+            SettingsTab::General => SettingsTab::Teams,
             SettingsTab::KeyboardShortcuts => SettingsTab::General,
             SettingsTab::AgentSettings => SettingsTab::KeyboardShortcuts,
             SettingsTab::ActiveAgents => SettingsTab::AgentSettings,
             SettingsTab::Extras => SettingsTab::ActiveAgents,
+            SettingsTab::Teams => SettingsTab::Extras,
         }
     }
 }
@@ -613,6 +623,14 @@ pub struct SettingsDialogState {
     pub active_agents: ActiveAgentsTabState,
     /// Extras default-set editor tab state (EX17)
     pub extras: ExtrasTabState,
+    /// Commercial team-management tab state (OT7). Holds the org's teams +
+    /// roster + gating notice; REST access goes through the injectable
+    /// `team_management::TeamApi` seam performed by the TUI loop / tests.
+    pub teams: crate::view_model::team_management::TeamsTabState,
+    /// The most recent Teams-tab admin action produced by a keybinding, awaiting
+    /// the loop to perform it via `team_management::perform_team_intent`. Drained
+    /// by the caller each turn (`take_pending_team_intent`).
+    pub pending_team_intent: Option<crate::view_model::team_management::TeamIntent>,
     /// Whether there are unsaved changes
     pub has_unsaved_changes: bool,
     /// Project root directory (needed for project/repo-user scopes)
@@ -634,6 +652,8 @@ impl SettingsDialogState {
             agent: AgentSettingsTabState::from_settings(settings),
             active_agents: ActiveAgentsTabState::default(),
             extras: ExtrasTabState::default(),
+            teams: crate::view_model::team_management::TeamsTabState::default(),
+            pending_team_intent: None,
             has_unsaved_changes: false,
             project_root,
             save_confirmation: None,
@@ -961,6 +981,10 @@ impl SettingsDialogState {
             SettingsTab::Extras => {
                 self.extras.select_previous_row();
             }
+            SettingsTab::Teams => {
+                // Team-list / roster navigation is handled by the Teams
+                // view-model's own key handler (`handle_teams_tab_key`).
+            }
         }
     }
 
@@ -1007,6 +1031,10 @@ impl SettingsDialogState {
                 } else {
                     self.scope_selector_focused = true;
                 }
+            }
+            SettingsTab::Teams => {
+                // Team-list / roster navigation is handled by the Teams
+                // view-model's own key handler (`handle_teams_tab_key`).
             }
         }
     }
@@ -1541,6 +1569,7 @@ impl SettingsDialogState {
             SettingsTab::AgentSettings => self.handle_agent_tab_key(key),
             SettingsTab::ActiveAgents => self.handle_active_agents_tab_key(key),
             SettingsTab::Extras => self.handle_extras_tab_key(key),
+            SettingsTab::Teams => self.handle_teams_tab_key(key),
         }
     }
 
@@ -1973,6 +2002,50 @@ impl SettingsDialogState {
         }
     }
 
+    /// Handle key events in the Teams (commercial team-management) tab (OT7).
+    ///
+    /// Navigation + admin keybindings are handled by the `team_management`
+    /// view-model. When a keybinding produces an async admin action, it is
+    /// stashed in `pending_team_intent` for the loop to perform via
+    /// `team_management::perform_team_intent` (mirroring the Share popup's
+    /// synchronous-key / async-apply split). When the surface is gated
+    /// (unavailable / non-admin) the view-model renders a notice instead.
+    fn handle_teams_tab_key(&mut self, key: &KeyEvent) -> bool {
+        use ratatui::crossterm::event::KeyCode;
+
+        // When the footer scope selector is focused, arrow keys cycle scopes.
+        if self.scope_selector_focused {
+            match key.code {
+                KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
+                    self.cycle_scope(false);
+                    return true;
+                }
+                KeyCode::Right | KeyCode::Char('l') if key.modifiers.is_empty() => {
+                    self.cycle_scope(true);
+                    return true;
+                }
+                KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                    self.scope_selector_focused = false;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        if let Some(intent) = self.teams.handle_key(*key) {
+            self.pending_team_intent = Some(intent);
+        }
+        true
+    }
+
+    /// Take the pending Teams-tab admin action, if any. The TUI loop drains this
+    /// each turn and performs it via `team_management::perform_team_intent`.
+    pub fn take_pending_team_intent(
+        &mut self,
+    ) -> Option<crate::view_model::team_management::TeamIntent> {
+        self.pending_team_intent.take()
+    }
+
     /// Handle key capture for keyboard shortcuts
     fn handle_shortcut_capture_key(&mut self, key: &KeyEvent) -> bool {
         use ratatui::crossterm::event::KeyCode;
@@ -2089,9 +2162,12 @@ mod tests {
             SettingsTab::AgentSettings
         );
         assert_eq!(SettingsTab::AgentSettings.next(), SettingsTab::ActiveAgents);
-        assert_eq!(SettingsTab::ActiveAgents.next(), SettingsTab::General);
+        // ActiveAgents → Extras (EX17) → Teams (OT7) → wraps to General.
+        assert_eq!(SettingsTab::ActiveAgents.next(), SettingsTab::Extras);
+        assert_eq!(SettingsTab::Extras.next(), SettingsTab::Teams);
+        assert_eq!(SettingsTab::Teams.next(), SettingsTab::General);
 
-        assert_eq!(SettingsTab::General.previous(), SettingsTab::ActiveAgents);
+        assert_eq!(SettingsTab::General.previous(), SettingsTab::Teams);
         assert_eq!(
             SettingsTab::KeyboardShortcuts.previous(),
             SettingsTab::General

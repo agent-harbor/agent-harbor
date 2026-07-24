@@ -177,6 +177,9 @@ pub fn render_settings_dialog(
         SettingsTab::Extras => {
             render_extras_tab(frame, layout[1], settings_state, theme, hit_registry)
         }
+        SettingsTab::Teams => {
+            render_teams_tab(frame, layout[1], settings_state, theme, hit_registry)
+        }
     }
 
     // Render footer with scope selector
@@ -929,6 +932,130 @@ fn render_extras_tab(
         lines.push(Line::from(vec![Span::styled(
             format!("    {}", extras.editor.effective.join(", ")),
             Style::default().fg(theme.text),
+        )]));
+    }
+
+    let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+    frame.render_widget(content, area);
+}
+
+/// Render the commercial team-management tab (OT7): the team list (name / slug /
+/// member count) with per-team roster expansion (name / email / role) and the
+/// admin-action key hints. When the surface is gated (unavailable / non-admin)
+/// a concise notice is rendered instead of erroring.
+fn render_teams_tab(
+    frame: &mut Frame,
+    area: Rect,
+    settings_state: &SettingsDialogState,
+    theme: &Theme,
+    _hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
+) {
+    let teams = &settings_state.teams;
+
+    let mut lines = vec![
+        Line::from(
+            Span::styled("Team Management", Style::default().fg(theme.primary))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::from(""),
+    ];
+
+    // Graceful gating: a concise notice mirroring the WebUI PlatformOnly fallback.
+    if let Some(notice) = &teams.notice {
+        lines.push(Line::from(vec![Span::styled(
+            format!("  {notice}"),
+            Style::default().fg(theme.warning).italic(),
+        )]));
+        let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+        frame.render_widget(content, area);
+        return;
+    }
+
+    lines.push(Line::from(vec![Span::styled(
+        "  ↑/↓ select · Enter expand · c create · e rename · x delete · a add · r role · d remove",
+        Style::default().fg(theme.muted).italic(),
+    )]));
+    lines.push(Line::from(""));
+
+    if teams.teams.is_empty() {
+        lines.push(Line::from(vec![Span::styled(
+            "  No teams yet — press 'c' to create one.",
+            Style::default().fg(theme.muted).italic(),
+        )]));
+    } else {
+        for (i, team) in teams.teams.iter().enumerate() {
+            let is_selected = i == teams.selected && !teams.roster_focused;
+            let is_expanded = teams.expanded == Some(i);
+            let marker = if is_expanded { "▼" } else { "▶" };
+            let label_style = if is_selected {
+                Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.text)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {marker} "), Style::default().fg(theme.muted)),
+                Span::styled(team.name.clone(), label_style),
+                Span::styled(
+                    format!("  ({})  {} members", team.slug, team.member_count),
+                    Style::default().fg(theme.muted),
+                ),
+            ]));
+
+            // Expanded roster (name / email / role).
+            if is_expanded {
+                if teams.members.is_empty() {
+                    lines.push(Line::from(vec![Span::styled(
+                        "      (no members)",
+                        Style::default().fg(theme.muted).italic(),
+                    )]));
+                } else {
+                    for (mi, member) in teams.members.iter().enumerate() {
+                        let member_selected = teams.roster_focused && mi == teams.member_selected;
+                        let name = member.name.clone().unwrap_or_else(|| member.user_id.clone());
+                        let row_style = if member_selected {
+                            Style::default()
+                                .fg(theme.bg)
+                                .bg(theme.primary)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.text)
+                        };
+                        lines.push(Line::from(vec![
+                            Span::styled("      • ", Style::default().fg(theme.muted)),
+                            Span::styled(name, row_style),
+                            Span::styled(
+                                format!("  <{}>  ", member.email),
+                                Style::default().fg(theme.muted),
+                            ),
+                            Span::styled(member.role.clone(), Style::default().fg(theme.success)),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+
+    // The active text prompt (create / rename / add-member), if any.
+    if let Some(input) = &teams.input {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {} ", input.kind.prompt()),
+                Style::default().fg(theme.primary),
+            ),
+            Span::styled(
+                format!("{}_", input.buffer),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    // A transient status / action-feedback line.
+    if let Some(status) = &teams.status {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![Span::styled(
+            format!("  {status}"),
+            Style::default().fg(theme.muted).italic(),
         )]));
     }
 

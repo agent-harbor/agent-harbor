@@ -80,6 +80,7 @@ pub mod sudo_approval_model;
 pub mod task_entry;
 pub mod task_execution;
 pub mod task_title;
+pub mod team_management;
 pub mod token_usage;
 
 // Re-export the main types
@@ -135,6 +136,10 @@ pub use task_entry::{SubmissionState, TaskEntryControlsViewModel, TaskEntryViewM
 pub use task_execution::{
     AgentActivityRow, AgentQuestionRow, InboxBucket, TaskCardType, TaskExecutionFocusState,
     TaskExecutionInfoViewModel, TaskExecutionViewModel, TaskMetadataViewModel,
+};
+pub use team_management::{
+    TEAM_UNAVAILABLE_NOTICE, TeamApi, TeamApiError, TeamInput, TeamInputKind, TeamIntent, TeamRole,
+    TeamsTabState, perform_team_intent, team_load_roster, teams_refresh,
 };
 pub use token_usage::TokenUsageVM;
 
