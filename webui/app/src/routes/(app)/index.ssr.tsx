@@ -101,9 +101,9 @@ export const route = {
       return;
     }
 
-    // Read tenant_id and project_id from URL query params for E2E test isolation
+    // Read org_id and project_id from URL query params for E2E test isolation
     const searchParams = new URLSearchParams(location.search);
-    const tenantId = searchParams.get('tenant_id') || undefined;
+    const tenantId = searchParams.get('org_id') || undefined;
     const projectId = searchParams.get('project_id') || undefined;
     // Org-Team OT4: the active team is selected via the `team` query param (the
     // switcher below sets it), mirroring the `tenant_id` param.
@@ -124,10 +124,10 @@ export const route = {
 } satisfies RouteDefinition;
 
 export default function Dashboard() {
-  // Read tenant_id and project_id from URL query params
+  // Read org_id and project_id from URL query params
   const [searchParams, setSearchParams] = useSearchParams();
   const tenantId = () => {
-    const value = searchParams['tenant_id'];
+    const value = searchParams['org_id'];
     return Array.isArray(value) ? value[0] : value;
   };
   const projectId = () => {

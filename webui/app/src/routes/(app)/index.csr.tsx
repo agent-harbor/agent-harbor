@@ -30,7 +30,7 @@ export const route = {
 export default function Dashboard() {
   const [searchParams] = useSearchParams();
   const tenantId = () => {
-    const value = searchParams['tenant_id'];
+    const value = searchParams['org_id'];
     return Array.isArray(value) ? value[0] : value;
   };
   const projectId = () => {

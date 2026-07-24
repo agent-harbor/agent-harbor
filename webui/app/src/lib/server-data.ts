@@ -149,7 +149,7 @@ function transformApiSession(apiSession: Record<string, unknown>): Session {
 
   return {
     id: raw.id ?? '',
-    tenantId: raw.tenantId ?? raw.tenant_id,
+    tenantId: raw.tenantId ?? raw.org_id ?? raw.tenant_id,
     projectId: raw.projectId ?? raw.project_id,
     status: raw.status ?? 'queued',
     createdAt,
@@ -185,7 +185,7 @@ export async function getSessions(params?: {
     const queryParams = new URLSearchParams();
     if (params?.status) queryParams.append('status', params.status);
     if (params?.projectId) queryParams.append('project_id', params.projectId);
-    if (params?.tenantId) queryParams.append('tenant_id', params.tenantId);
+    if (params?.tenantId) queryParams.append('org_id', params.tenantId);
     if (params?.page) queryParams.append('page', params.page.toString());
     if (params?.perPage) queryParams.append('perPage', params.perPage.toString());
 
