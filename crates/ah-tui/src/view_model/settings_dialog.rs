@@ -128,6 +128,37 @@ impl SettingsTab {
         }
     }
 
+    /// Get a label that fits inside a tab cell of `cell_width` columns.
+    ///
+    /// The settings dialog remains usable at an 80-column terminal width,
+    /// where the full labels no longer fit after adding the Extras and Teams
+    /// tabs. Reserve one blank column on either side whenever possible so
+    /// adjacent labels stay visually distinct.
+    pub fn display_name_for_width(&self, cell_width: u16) -> &'static str {
+        let available_width = cell_width.saturating_sub(2) as usize;
+        let compact_name = match self {
+            SettingsTab::General => "General",
+            SettingsTab::KeyboardShortcuts => "Shortcuts",
+            SettingsTab::AgentSettings => "Agent",
+            SettingsTab::ActiveAgents => "Active",
+            SettingsTab::Extras => "Extras",
+            SettingsTab::Teams => "Teams",
+        };
+        let minimal_name = match self {
+            SettingsTab::General => "Gen",
+            SettingsTab::KeyboardShortcuts => "Key",
+            SettingsTab::AgentSettings => "Agt",
+            SettingsTab::ActiveAgents => "Act",
+            SettingsTab::Extras => "Ext",
+            SettingsTab::Teams => "Tms",
+        };
+
+        [self.display_name(), compact_name, minimal_name]
+            .into_iter()
+            .find(|name| name.len() <= available_width)
+            .unwrap_or("")
+    }
+
     /// Get all tabs in order
     pub fn all() -> Vec<SettingsTab> {
         vec![

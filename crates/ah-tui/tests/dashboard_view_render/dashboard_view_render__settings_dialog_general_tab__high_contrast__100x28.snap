@@ -6,9 +6,9 @@ expression: snapshot
 ║  ╭──────────╮                                                                                      ║
 ║╭─┤ N╭┤ Settings ├────────────────────────────────────────────────────────────────────────────╮────╮║
 ║│ ╰──│                                                                                        │    │║
-║│  De│        General        Keyboard Shortcuts     Agent Settings        Active Agents       │    │║
+║│  De│     General      Shortcuts       Agent         Active        Extras         Teams      │    │║
 ║│    │                                                                                        │    │║
-║│    │ ────────────────────────────────────────────────────────────────────────────────────   │    │║
+║│    │ ────────────────────────────────────────────────────────────────────────────────────── │    │║
 ║│    │ General Options                                                                        │    │║
 ║│    │                                                                                        │    │║
 ║│ ╭──│   Theme               catppuccin-mocha         Visual theme for the TUI                │ ─╮ │║

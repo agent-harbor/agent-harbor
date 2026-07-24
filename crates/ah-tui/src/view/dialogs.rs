@@ -205,12 +205,19 @@ fn render_settings_tabs(
 ) {
     let tabs = SettingsTab::all();
     let tab_count = tabs.len();
-    let tab_width = area.width / tab_count as u16;
+    if tab_count == 0 {
+        return;
+    }
 
     for (i, tab) in tabs.iter().enumerate() {
         let is_active = *tab == settings_state.active_tab;
+        // Derive both edges from the full width so integer-division remainder
+        // columns are distributed across the tabs instead of left unused.
+        let start = (u32::from(area.width) * i as u32 / tab_count as u32) as u16;
+        let end = (u32::from(area.width) * (i + 1) as u32 / tab_count as u32) as u16;
+        let tab_width = end.saturating_sub(start);
         let tab_area = Rect {
-            x: area.x + (i as u16 * tab_width),
+            x: area.x.saturating_add(start),
             y: area.y,
             width: tab_width,
             height: area.height,
@@ -230,7 +237,7 @@ fn render_settings_tabs(
 
         let tab_block = Block::default().borders(Borders::BOTTOM).border_style(border_style);
 
-        let tab_paragraph = Paragraph::new(tab.display_name())
+        let tab_paragraph = Paragraph::new(tab.display_name_for_width(tab_width))
             .alignment(Alignment::Center)
             .style(tab_style)
             .block(tab_block);

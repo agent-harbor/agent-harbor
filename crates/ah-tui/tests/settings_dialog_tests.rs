@@ -366,6 +366,32 @@ fn test_tab_enum_helpers() {
     assert_eq!(SettingsTab::all().len(), 6);
 }
 
+/// Verifies narrow settings dialogs use distinct labels that fit their cells.
+#[test]
+fn test_settings_tab_labels_fit_narrow_dialog_cells() {
+    let (mut log, log_path) = common::create_test_log("tab_labels_narrow");
+    let log_hint = log_path.display().to_string();
+    // An 80-column terminal gives the six settings tabs cells of 11–12
+    // columns after the modal border and padding are removed.
+    let narrow_cell_width = 11;
+    let available_label_width = usize::from(narrow_cell_width - 2);
+    let labels: Vec<_> = SettingsTab::all()
+        .into_iter()
+        .map(|tab| tab.display_name_for_width(narrow_cell_width))
+        .collect();
+
+    writeln!(log, "Narrow tab labels: {labels:?}").expect("write log");
+    assert_eq!(
+        labels,
+        vec!["General", "Shortcuts", "Agent", "Active", "Extras", "Teams"],
+        "narrow labels must remain unambiguous (log: {log_hint})"
+    );
+    assert!(
+        labels.iter().all(|label| label.len() <= available_label_width),
+        "every label must preserve spacing within its tab cell (log: {log_hint})"
+    );
+}
+
 /// Verifies that dialog state correctly hydrates general tab fields from a Settings object.
 #[test]
 fn test_load_from_settings() {
