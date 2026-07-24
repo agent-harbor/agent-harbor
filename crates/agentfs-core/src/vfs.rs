@@ -7759,7 +7759,7 @@ impl FsCore {
         offset: u64,
         data: &[u8],
     ) -> FsResult<usize> {
-        let (node_id, stream_name, handle_path) = {
+        let (node_id, stream_name, handle_path, append) = {
             let handles = self.handles.lock().unwrap();
             let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
 
@@ -7772,6 +7772,7 @@ impl FsCore {
                         handle.node_id,
                         Self::get_stream_name(handle).to_string(),
                         handle.path.clone(),
+                        options.append,
                     )
                 }
                 HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
@@ -7799,7 +7800,13 @@ impl FsCore {
         let _branches = self.branches.lock().unwrap();
         let _branch = _branches.get(&current_branch_id).ok_or(FsError::NotFound)?;
 
-        let content_to_write = {
+        // Serialize data placement with stream metadata. In append mode the
+        // caller-provided offset is only advisory: POSIX O_APPEND requires
+        // selecting the current EOF and writing there as one atomic operation.
+        // Keeping copy-on-write, EOF selection, storage mutation, and size
+        // update under the node lock also prevents concurrent first writes from
+        // cloning the same shared stream twice and losing one clone.
+        let written = {
             let mut nodes = self.nodes.lock().unwrap();
             let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
 
@@ -7817,25 +7824,10 @@ impl FsCore {
                     }
                     entry.mark_dirty();
 
-                    entry.content_id
-                }
-                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
-                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
-            }
-        };
+                    let effective_offset = if append { entry.size } else { offset };
+                    let written = self.storage.write(entry.content_id, effective_offset, data)?;
+                    entry.size = std::cmp::max(entry.size, effective_offset + written as u64);
 
-        let written = self.storage.write(content_to_write, offset, data)?;
-
-        {
-            let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
-
-            match &mut node.kind {
-                NodeKind::File { streams } => {
-                    if let Some(stream) = streams.get_mut(&stream_name) {
-                        let new_size = std::cmp::max(stream.size, offset + written as u64);
-                        stream.size = new_size;
-                    }
                     let (sec, nsec) = Self::current_time_components();
                     node.times.mtime = sec;
                     node.times.mtime_nsec = nsec;
@@ -7844,10 +7836,13 @@ impl FsCore {
                     if let Some(user_ref) = user.as_ref() {
                         Self::clear_setid_bits_after_unprivileged_write(node, user_ref);
                     }
+
+                    written
                 }
-                _ => return Err(FsError::InvalidArgument),
+                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
             }
-        }
+        };
 
         #[cfg(feature = "events")]
         if written > 0 {

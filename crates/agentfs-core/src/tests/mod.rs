@@ -83,6 +83,90 @@ fn rw() -> OpenOptions {
     }
 }
 
+#[test]
+fn concurrent_append_uses_current_eof_atomically() {
+    use std::sync::{Arc, Barrier};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let core = Arc::new(test_core());
+    let pid = PID::new(42);
+    let initial = core
+        .create(&pid, Path::new("/append.log"), &rw_create())
+        .expect("create append target");
+    core.close(&pid, initial).expect("close create handle");
+
+    let append_options = OpenOptions {
+        read: false,
+        write: true,
+        create: false,
+        truncate: false,
+        append: true,
+        share: vec![ShareMode::Read, ShareMode::Write],
+        stream: None,
+    };
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            core.open(&pid, Path::new("/append.log"), &append_options)
+                .expect("open append handle")
+        })
+        .collect();
+    let barrier = Arc::new(Barrier::new(handles.len()));
+    let workers: Vec<_> = handles
+        .into_iter()
+        .enumerate()
+        .map(|(index, handle)| {
+            let core = Arc::clone(&core);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let marker = format!("T{index}|");
+                barrier.wait();
+                let written =
+                    core.write(&pid, handle, 0, marker.as_bytes()).expect("append marker");
+                core.close(&pid, handle).expect("close append handle");
+                assert_eq!(written, marker.len());
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().expect("append worker should not panic");
+    }
+
+    let read_handle = core.open(&pid, Path::new("/append.log"), &ro()).expect("open appended file");
+    let mut bytes = vec![0; 128];
+    let count = core.read(&pid, read_handle, 0, &mut bytes).expect("read appended file");
+    core.close(&pid, read_handle).expect("close read handle");
+    bytes.truncate(count);
+    let content = String::from_utf8(bytes).expect("append output is UTF-8");
+
+    let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-logs/agentfs-core");
+    std::fs::create_dir_all(&log_dir).expect("create append test log directory");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after UNIX epoch")
+        .as_nanos();
+    let log_path = log_dir.join(format!(
+        "concurrent-append-{}-{nonce}.log",
+        std::process::id()
+    ));
+    std::fs::write(&log_path, format!("content={content:?}\n")).expect("write append test log");
+
+    assert_eq!(
+        content.len(),
+        8 * 3,
+        "every append must contribute exactly one marker; log={}",
+        log_path.display()
+    );
+    for index in 0..8 {
+        assert_eq!(
+            content.matches(&format!("T{index}|")).count(),
+            1,
+            "marker T{index}| must appear exactly once; log={}",
+            log_path.display()
+        );
+    }
+}
+
 use std::path::Path;
 
 /// Create a test core with overlay enabled
