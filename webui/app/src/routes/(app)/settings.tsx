@@ -1266,7 +1266,7 @@ function parseOptionsInput(raw: string): Record<string, string> {
  * See `specs/Public/Extras-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
  * Default Editors".
  */
-function ExtrasDefaultEditors() {
+export function ExtrasDefaultEditors() {
   const [scope, setScope] = createSignal<ExtraOptionsScope>('org');
   const [defaults, { refetch }] = createResource<ExtraDefaultsResponse, ExtraOptionsScope>(
     scope,

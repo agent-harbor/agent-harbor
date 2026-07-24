@@ -202,6 +202,8 @@ describe('M8: Draft Card Component Tests', () => {
       isSubmitting: () => false,
       submit,
       removeDraft,
+      launchExtras: () => [],
+      applyLaunchOptions: vi.fn(),
       specSuggestionsProps: () => ({
         items: [],
         status: 'idle' as const,

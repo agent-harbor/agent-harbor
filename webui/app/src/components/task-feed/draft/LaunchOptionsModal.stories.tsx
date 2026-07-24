@@ -6,7 +6,49 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { LaunchOptionsModal, type LaunchOptions } from './LaunchOptionsModal';
+import {
+  LaunchOptionsModal,
+  type LaunchOptions,
+  type LaunchExtraOption,
+} from './LaunchOptionsModal';
+
+/**
+ * Session-affecting Extras offered as per-task toggles (EX13/EX17). Includes a
+ * default-enabled Extra, a default-off Extra with a schema-driven option field,
+ * and a `[[ui_plugins]]`-only workspace surface the dialog must filter out.
+ */
+const OFFERED_EXTRAS: LaunchExtraOption[] = [
+  {
+    name: 'spec-review',
+    title: 'Spec Review',
+    affectsSessions: true,
+    enabledByDefault: true,
+  },
+  {
+    name: 'figma-wireframing',
+    title: 'Figma Wireframing',
+    affectsSessions: true,
+    enabledByDefault: false,
+    optionsSchema: [
+      { key: 'window', type: 'string', label: 'Window', default: '14d' },
+      {
+        key: 'fidelity',
+        type: 'enum',
+        label: 'Fidelity',
+        enum: ['low', 'medium', 'high'],
+        default: 'medium',
+      },
+    ],
+    storedOptions: { window: '14d' },
+  },
+  // `[[ui_plugins]]`-only workspace surface — never offered as a per-task toggle.
+  {
+    name: 'dashboard-panel',
+    title: 'Dashboard Panel',
+    affectsSessions: false,
+    enabledByDefault: false,
+  },
+];
 
 export default {
   title: 'Task Feed/LaunchOptionsModal',
@@ -36,6 +78,21 @@ export const Default: Story = {
     isOpen: true,
     onClose: () => console.log('Close'),
     onApply: (options: LaunchOptions) => console.log('Apply:', options),
+  },
+};
+
+/**
+ * The per-task Extras toggle section populated (EX13/EX17). Session-affecting
+ * Extras are offered as toggles; the default-off `figma-wireframing` reveals its
+ * schema-driven option fields (a text `window` + an enum `fidelity`) once enabled,
+ * while the `[[ui_plugins]]`-only `dashboard-panel` is filtered out.
+ */
+export const WithExtras: Story = {
+  args: {
+    isOpen: true,
+    onClose: () => console.log('Close'),
+    onApply: (options: LaunchOptions) => console.log('Apply:', options),
+    extras: OFFERED_EXTRAS,
   },
 };
 

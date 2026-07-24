@@ -17,11 +17,22 @@ import {
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
 
-import type { DraftTask, DraftCreate, DraftUpdate, CreateTaskRequest } from '../lib/api';
+import type {
+  DraftTask,
+  DraftCreate,
+  DraftUpdate,
+  CreateTaskRequest,
+  ExtrasRequest,
+  ExtraEnablementEntry,
+} from '../lib/api';
 import { apiClient } from '../lib/api';
 import { useFocus } from './FocusContext';
 import { useDraftPromptAutoSave } from '../components/task-feed/draft/useDraftPromptAutoSave';
 import type { AgentSelection } from '../components/task-feed/draft/ModelMultiSelect';
+import type {
+  LaunchExtraOption,
+  LaunchOptions,
+} from '../components/task-feed/draft/LaunchOptionsModal';
 import { SpecSuggestionsVM } from '~/viewmodel/spec-suggestions-vm';
 import type { SpecSuggestionsProps } from '~/viewmodel/draft-card-vm';
 import {
@@ -50,11 +61,36 @@ const createFallbackDraft = (): DraftTask => ({
   updatedAt: new Date().toISOString(),
 });
 
+/**
+ * Projects the effective enablement union (`GET /api/v1/extras/defaults`) into the
+ * session-affecting Extras the launch dialog offers as per-task toggles
+ * (EX13/EX17). Only `affects_sessions = true` entries are eligible per-task — a
+ * `[[ui_plugins]]`-only workspace surface is filtered out. Each offered Extra is
+ * `enabledByDefault` (it is in the effective set) and carries its stored option
+ * overrides as the per-task placeholders/defaults.
+ */
+const mapEffectiveToLaunchExtras = (effective: ExtraEnablementEntry[]): LaunchExtraOption[] =>
+  effective
+    .filter(entry => entry.affectsSessions !== false && entry.state !== 'disabled')
+    .map(entry => ({
+      name: entry.name,
+      ...(entry.title !== undefined ? { title: entry.title } : {}),
+      affectsSessions: true,
+      enabledByDefault: true,
+      ...(entry.options !== undefined ? { storedOptions: entry.options } : {}),
+    }));
+
 // DraftContext provides CRUD operations for drafts
 // Draft data itself comes from route-level fetching via props (progressive enhancement)
 interface DraftContextValue {
   error: () => string | null;
   drafts: () => DraftTask[];
+  /**
+   * The session-affecting Extras offered as per-task toggles in the launch dialog
+   * (EX13/EX17), sourced once from the effective enablement union. Empty until the
+   * fetch resolves (or when none are session-affecting).
+   */
+  availableExtras: () => LaunchExtraOption[];
   setInitialDrafts: (drafts: DraftTask[] | undefined) => void;
   requestDraftsRefresh: () => void;
   handleDraftTaskCreated: (draft: DraftTask, taskId: string) => Promise<void>;
@@ -89,6 +125,22 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
     return await getLiveStore();
   });
   const [refreshTrigger, setRefreshTrigger] = createSignal(0);
+  // Offered per-task Extras (EX13/EX17): fetch the effective enablement union once
+  // (client-only) and project its session-affecting members into launch toggles.
+  const [offeredExtras] = createResource(async () => {
+    if (isServer) {
+      return [] as LaunchExtraOption[];
+    }
+    try {
+      const defaults = await apiClient.getExtraDefaults('org');
+      return mapEffectiveToLaunchExtras(defaults.effective ?? []);
+    } catch {
+      // The launch dialog degrades gracefully when the enablement set is
+      // unreadable — it simply offers no per-task Extras toggles.
+      return [] as LaunchExtraOption[];
+    }
+  });
+  const availableExtras = (): LaunchExtraOption[] => offeredExtras() ?? [];
   let draftCallbacks: {
     onTaskCreated?: (taskId: string) => void;
     onDraftRemoved?: (draftId: string) => void;
@@ -252,6 +304,7 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   const value: DraftContextValue = {
     error,
     drafts,
+    availableExtras,
     setInitialDrafts,
     requestDraftsRefresh,
     handleDraftTaskCreated,
@@ -292,6 +345,14 @@ export type DraftCardState = {
   isSubmitting: () => boolean;
   submit: () => Promise<void>;
   removeDraft: () => Promise<void>;
+  /** Session-affecting Extras offered as per-task toggles in the launch dialog. */
+  launchExtras: () => LaunchExtraOption[];
+  /**
+   * Applies the launch dialog: stashes the per-task Extras request the dialog
+   * assembled (EX13/EX17) then submits, so the created task's `CreateTaskRequest`
+   * carries `extras` through the standard create path.
+   */
+  applyLaunchOptions: (options: LaunchOptions) => void;
   specSuggestionsProps: () => SpecSuggestionsProps;
 };
 
@@ -301,6 +362,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   const { setDraftFocus, updateDraftAgentCount, keyboardSelectedIndex } = useFocus();
   const {
     drafts,
+    availableExtras,
     updateDraft,
     removeDraft,
     createTaskFromDraft,
@@ -310,6 +372,11 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
 
   const [isSubmitting, setIsSubmitting] = createSignal(false);
   const [AgentSelections, setAgentSelections] = createSignal<AgentSelection[]>([]);
+  // The per-task Extras request assembled by the launch dialog (EX13/EX17),
+  // stashed by applyLaunchOptions so submit() threads it onto CreateTaskRequest.
+  const [pendingLaunchExtras, setPendingLaunchExtras] = createSignal<ExtrasRequest | undefined>(
+    undefined,
+  );
   let textareaRef: HTMLTextAreaElement | undefined;
 
   const draft = createMemo(() => getDraft());
@@ -394,11 +461,15 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
       if (!repository) {
         throw new Error('No repository selected');
       }
+      const launchExtras = pendingLaunchExtras();
       const taskData = buildDraftTaskRequest({
         prompt: autoSave.prompt(),
         repository,
         branch: selectedBranch(),
         agents,
+        // Per-task Extras from the launch dialog (EX13/EX17), threaded onto the
+        // standard create request. buildDraftTaskRequest drops it when empty.
+        ...(launchExtras !== undefined ? { extras: launchExtras } : {}),
       });
 
       // Include selected spec file paths as context files
@@ -416,6 +487,16 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+  /**
+   * Apply the launch dialog: capture the per-task Extras request the dialog
+   * assembled (EX13/EX17), then run the standard submit so the created task's
+   * `CreateTaskRequest` carries `extras` through the real create path.
+   */
+  const applyLaunchOptions = (options: LaunchOptions) => {
+    setPendingLaunchExtras(options.extras);
+    void submit();
   };
 
   const handlePromptKeyDown = (event: KeyboardEvent) => {
@@ -563,6 +644,8 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     isSubmitting,
     submit,
     removeDraft: remove,
+    launchExtras: availableExtras,
+    applyLaunchOptions,
     specSuggestionsProps,
   };
 };

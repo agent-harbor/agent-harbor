@@ -37,6 +37,7 @@ import type { FocusState } from '../../state/types';
 const mockDraftValue = {
   error: () => null,
   drafts: () => [] as never[],
+  availableExtras: () => [],
   setInitialDrafts: () => {},
   requestDraftsRefresh: () => {},
   handleDraftTaskCreated: async () => {},

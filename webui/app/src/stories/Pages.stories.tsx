@@ -192,6 +192,8 @@ const createDraftViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCar
     onSubmit: overrides?.onSubmit ?? (() => {}),
     onRemove: overrides?.onRemove ?? (() => {}),
     validationErrors: overrides?.validationErrors ?? [],
+    launchExtras: overrides?.launchExtras ?? [],
+    onApplyLaunchOptions: overrides?.onApplyLaunchOptions ?? (() => {}),
     specSuggestions: overrides?.specSuggestions ?? {
       items: [],
       status: 'idle' as const,

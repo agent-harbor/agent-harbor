@@ -41,6 +41,10 @@ import type { CreateTaskRequest, DraftTask } from '../api.js';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus.js';
 import type { AgentSelection } from '../components/task-feed/draft/ModelMultiSelect.js';
 import type { DraftRepository } from '../components/task-feed/draft/draftCardUtils.js';
+import type {
+  LaunchExtraOption,
+  LaunchOptions,
+} from '../components/task-feed/draft/LaunchOptionsModal.js';
 import type { DraftSaveState } from '../state/types/index.js';
 import type { SpecSuggestionItem } from './spec-suggestions-vm.js';
 
@@ -404,6 +408,23 @@ export interface DraftCardViewProps {
   /** Validation error messages to display (empty array = no errors) */
   validationErrors: string[];
 
+  // -- Launch options (EX13/EX17 per-task Extras) --
+
+  /**
+   * Session-affecting Extras offered as per-task toggles in the launch dialog
+   * (EX13/EX17). Passed straight to the {@link LaunchOptionsModal}; empty when no
+   * offered Extra is available, which degrades to the modal simply not rendering
+   * the Extras section.
+   */
+  launchExtras: LaunchExtraOption[];
+
+  /**
+   * Called when the launch dialog is applied. The supplied {@link LaunchOptions}
+   * carry the structured per-task `extras` request the consumer threads onto the
+   * `CreateTaskRequest` for this task.
+   */
+  onApplyLaunchOptions: (options: LaunchOptions) => void;
+
   // -- Spec suggestions --
 
   /** Spec suggestions panel state and callbacks */
@@ -485,6 +506,21 @@ export interface DraftCardVMConfig {
 
   /** Called when the remove (X) button is clicked */
   onRemove: () => void;
+
+  // -- Launch options (EX13/EX17 per-task Extras) --
+
+  /**
+   * Session-affecting Extras offered as per-task toggles in the launch dialog.
+   * Optional — defaults to an empty list (the modal simply omits the Extras
+   * section) so a caller that does not surface Extras keeps working unchanged.
+   */
+  launchExtras?: LaunchExtraOption[];
+
+  /**
+   * Called when the launch dialog is applied (carries the per-task Extras).
+   * Optional — defaults to a no-op for callers that do not wire the launch path.
+   */
+  onApplyLaunchOptions?: (options: LaunchOptions) => void;
 
   // -- Spec suggestions --
 
@@ -701,6 +737,18 @@ export class DraftCardVM {
     return this.config.onRemove;
   }
 
+  // -- Launch options (EX13/EX17 per-task Extras) --
+
+  /** Session-affecting Extras offered as per-task toggles in the launch dialog. */
+  get launchExtras(): LaunchExtraOption[] {
+    return this.config.launchExtras ?? [];
+  }
+
+  /** Launch-dialog apply handler (carries the per-task Extras). Defaults no-op. */
+  get onApplyLaunchOptions(): (options: LaunchOptions) => void {
+    return this.config.onApplyLaunchOptions ?? (() => {});
+  }
+
   // -- Spec suggestions (pass-through) --
 
   /** Spec suggestions panel state and callbacks. */
@@ -747,6 +795,8 @@ export class DraftCardVM {
       onSubmit: this.onSubmit,
       onRemove: this.onRemove,
       validationErrors: this.validationErrors,
+      launchExtras: this.launchExtras,
+      onApplyLaunchOptions: this.onApplyLaunchOptions,
       specSuggestions: this.specSuggestions,
     };
   }
@@ -792,6 +842,12 @@ export interface DraftCardVMFactoryOptions {
   onAgentSelectionsChange: (selections: AgentSelection[]) => void;
   onSubmit: () => void;
   onRemove: () => void;
+
+  /** Session-affecting Extras offered as per-task toggles in the launch dialog. */
+  launchExtras?: LaunchExtraOption[];
+
+  /** Called when the launch dialog is applied (carries the per-task Extras). */
+  onApplyLaunchOptions?: (options: LaunchOptions) => void;
 
   /** Spec suggestions panel state and callbacks */
   specSuggestions: SpecSuggestionsProps;
@@ -865,6 +921,10 @@ export function createDraftCardVMFromState(
     onAgentSelectionsChange: options.onAgentSelectionsChange,
     onSubmit: options.onSubmit,
     onRemove: options.onRemove,
+    ...(options.launchExtras !== undefined ? { launchExtras: options.launchExtras } : {}),
+    ...(options.onApplyLaunchOptions !== undefined
+      ? { onApplyLaunchOptions: options.onApplyLaunchOptions }
+      : {}),
     specSuggestions: options.specSuggestions,
   };
 

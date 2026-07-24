@@ -285,7 +285,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       <LaunchOptionsModal
         isOpen={showOptions()}
         onClose={() => setShowOptions(false)}
-        onApply={options => console.log('Launch options:', options)}
+        extras={props.launchExtras}
+        onApply={options => props.onApplyLaunchOptions(options)}
       />
     </article>
   );

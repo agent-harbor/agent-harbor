@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import type { CreateTaskRequest, DraftTask, DraftUpdate } from '../../../api.js';
+import type { CreateTaskRequest, DraftTask, DraftUpdate, ExtrasRequest } from '../../../api.js';
 import type { AgentSelection } from './ModelMultiSelect.js';
 
 export type DraftRepository = {
@@ -84,6 +84,15 @@ export const buildDraftTaskRequest = (input: {
   repository: DraftRepository;
   branch: string;
   agents: DraftTask['agents'];
+  /**
+   * The per-task Extra overrides assembled from the launch dialog's EX13/EX17
+   * Extras toggles. Threaded straight onto {@link CreateTaskRequest.extras} so a
+   * task launched with per-task Extras selected carries them to the server. Only
+   * attached when it actually deviates from the layered `[extras] default` set
+   * (i.e. carries a `with` or `without` entry) — an empty request stays absent so
+   * the server falls through to the layered defaults exactly as before.
+   */
+  extras?: ExtrasRequest;
 }): CreateTaskRequest => {
   const primaryAgent = input.agents[0];
   if (!primaryAgent) {
@@ -93,7 +102,7 @@ export const buildDraftTaskRequest = (input: {
     throw new Error('Selected Git repository has no URL');
   }
 
-  return {
+  const request: CreateTaskRequest = {
     prompt: input.prompt,
     repo:
       input.repository.mode === 'none'
@@ -117,4 +126,21 @@ export const buildDraftTaskRequest = (input: {
       flavor: 'native',
     },
   };
+
+  if (extrasRequestHasEntries(input.extras)) {
+    request.extras = input.extras;
+  }
+
+  return request;
 };
+
+/**
+ * Whether a {@link ExtrasRequest} actually carries a per-task override — a `with`
+ * selector or a `without` removal. An empty request (the default when no offered
+ * Extra deviates from its default) contributes nothing and is left off the
+ * task-create request so the server keeps using the layered `[extras] default`.
+ */
+export const extrasRequestHasEntries = (
+  extras: ExtrasRequest | undefined,
+): extras is ExtrasRequest =>
+  (extras?.with?.length ?? 0) > 0 || (extras?.without?.length ?? 0) > 0;

@@ -64,6 +64,7 @@ const mockSessionValue = {
 const mockDraftValue = {
   error: () => null,
   drafts: () => [] as never[],
+  availableExtras: () => [],
   setInitialDrafts: () => {},
   requestDraftsRefresh: () => {},
   handleDraftTaskCreated: async () => {},

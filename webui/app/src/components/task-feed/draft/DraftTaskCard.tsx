@@ -87,6 +87,8 @@ const DraftTaskCardContent = (props: {
       onRemove: () => {
         void state.removeDraft();
       },
+      launchExtras: state.launchExtras(),
+      onApplyLaunchOptions: state.applyLaunchOptions,
       specSuggestions: state.specSuggestionsProps(),
     });
     return vm.viewProps;
