@@ -633,6 +633,15 @@ impl Server {
             )
             .route("/extras/install", post(handlers::extras::install_extra))
             .route("/extras/publish", post(handlers::extras::publish_extra))
+            // Per-scope Extras-default editors (EX17) — read/write a scope's
+            // enabled Extra set + option overrides in the EX11 `extras` config
+            // fragment. Backs the WebUI defaults editors + the launch dialog's
+            // offered-extras fetch. GET is read-open; PUT is admin-gated.
+            .route(
+                "/extras/defaults",
+                get(handlers::extras_defaults::get_extra_defaults)
+                    .put(handlers::extras_defaults::set_extra_defaults),
+            )
             // Plugin Framework (EXPERIMENTAL): the signature-verified inbound
             // webhook route for the `webhook` capability. Inert unless
             // `experimental.plugins` is enabled; delegates HMAC verification to

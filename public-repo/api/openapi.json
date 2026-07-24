@@ -3216,6 +3216,134 @@
           }
         }
       },
+      "ExtraDefaultsResponse": {
+        "type": "object",
+        "description": "Response for `GET /api/v1/extras/defaults?scope=…` — a scope's enabled set\n(each entry carrying its `state` + option overrides) plus the computed\neffective UNION(org, team, workspace, repo). Mirrors the TS\n`ExtraDefaultsResponse`.",
+        "required": [
+          "scope",
+          "enabled"
+        ],
+        "properties": {
+          "effective": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ExtraEnablementEntry"
+            },
+            "description": "The computed effective UNION set across org/team/workspace/repo."
+          },
+          "enabled": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExtraEnablementEntry"
+            },
+            "description": "The Extras enabled AT this scope (with per-scope option overrides + state)."
+          },
+          "repoId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The repo id, when the scope is `repo`."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ExtraOptionsScope",
+            "description": "The scope that was read."
+          },
+          "workspaceId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The workspace id, when the scope is `workspace`."
+          }
+        }
+      },
+      "ExtraEnablementEntry": {
+        "type": "object",
+        "description": "One entry of a per-scope enabled set (or the effective UNION): the effective\nstate of an offered Extra, carrying its per-scope option overrides and — when\ndisabled (EX16) — the remediation the WebUI/TUI render as a disabled card.\nMirrors the TS `ExtraEnablementEntry` (camelCase serde).",
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "affectsSessions": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The derived `affects_sessions` classification (EX10), when known (sourced\nfrom the catalog manifest, not the config fragment)."
+          },
+          "disabledReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the Extra was disabled (`extras.<name>.disabled-reason`), when disabled."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extra name (the `extras.<name>` key segment)."
+          },
+          "options": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The Extra's stored option overrides at the scope this entry belongs to\n(`extras.<name>.options.<key>`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "remediation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The inline remediation message string (`extras.<name>.remediation`)."
+          },
+          "remediationFile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The remediation file reference (`extras.<name>.remediation-file`)."
+          },
+          "remediationMarkdown": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The pre-rendered remediation markdown (`extras.<name>.disabled-md`), when\nthe server resolved it."
+          },
+          "state": {
+            "$ref": "#/components/schemas/ExtraEnablementState",
+            "description": "`enabled` or `disabled`."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable title, when known (sourced from the catalog manifest, not\nthe config fragment)."
+          }
+        }
+      },
+      "ExtraEnablementState": {
+        "type": "string",
+        "description": "An Extra's enablement state on a per-scope defaults surface. A `disabled`\nentry is the EX16 admin removal → disabled fail-safe, carrying remediation.",
+        "enum": [
+          "enabled",
+          "disabled"
+        ]
+      },
       "ExtraInfo": {
         "type": "object",
         "description": "An Extra's parsed manifest summary — the payload of `GET /api/v1/extras/{name}`.",
@@ -3308,6 +3436,16 @@
             "description": "The egress endpoint for `http`/`sse` transports (the network the Extra\nreaches) — part of the capability-audit surface."
           }
         }
+      },
+      "ExtraOptionsScope": {
+        "type": "string",
+        "description": "The scope an Extras-defaults edit lands in — the EX11 database fragment tiers\n(`org` | `team` | `workspace` | `repo`). Mirrors the TS `ExtraOptionsScope`.",
+        "enum": [
+          "org",
+          "team",
+          "workspace",
+          "repo"
+        ]
       },
       "ExtrasListResponse": {
         "type": "object",
@@ -11445,6 +11583,49 @@
               "minimum": 0
             },
             "description": "Working copy mode used (e.g., \"overlay\", \"git_worktree\", \"snapshot\", \"in_place\")"
+          }
+        }
+      },
+      "SetExtraDefaultsRequest": {
+        "type": "object",
+        "description": "Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a\nscope's enabled set (removals win). Each `add` entry is the structured\n[`ExtrasWithEntry`] (`{ name, version?, options? }`), so an add can carry the\nper-scope `extras.<name>.options.<key>` overrides in one write. Mirrors the\nTS `SetExtraDefaultsRequest`.",
+        "required": [
+          "scope"
+        ],
+        "properties": {
+          "add": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExtrasWithEntry"
+            },
+            "description": "Extras to add to (or update in) the scope's enabled set."
+          },
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Extra names to remove from the scope's enabled set (removals win)."
+          },
+          "repoId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The repo id, when the scope is `repo`."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ExtraOptionsScope",
+            "description": "The scope the edit lands in."
+          },
+          "workspaceId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The workspace id, when the scope is `workspace`."
           }
         }
       },

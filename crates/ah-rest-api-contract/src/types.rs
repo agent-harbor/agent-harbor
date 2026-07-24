@@ -5908,6 +5908,158 @@ pub struct MarketplaceBrowseResponse {
 }
 
 // =============================================================================
+// Per-scope Extras-default editors (EX17) — `GET/PUT /api/v1/extras/defaults`
+// =============================================================================
+// The per-scope enabled-set surface: read a scope's enabled Extras (each entry
+// carrying its `state` + option overrides) plus the computed effective UNION,
+// and edit the set (add/remove) — writing the `extras.<name>.enabled`
+// (+ `extras.<name>.options.<key>`) keys of the EX11 `extras` config fragment at
+// that scope. Mirrors the TS `js-libs/rest-client` types + API.md §Extras. The
+// `extras.<name>.disabled` fail-safe state (EX16) rides along on each entry so a
+// disabled Extra surfaces its remediation card rather than being silently
+// omitted.
+
+/// The scope an Extras-defaults edit lands in — the EX11 database fragment tiers
+/// (`org` | `team` | `workspace` | `repo`). Mirrors the TS `ExtraOptionsScope`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ExtraOptionsScope {
+    /// The organization scope (the foundation tier; scope key is empty).
+    #[default]
+    Org,
+    /// The team scope (an intra-org refinement above the org tier).
+    Team,
+    /// The workspace scope.
+    Workspace,
+    /// The repository scope.
+    Repo,
+}
+
+impl ExtraOptionsScope {
+    /// The lowercase wire token for this scope (`org` | `team` | `workspace` |
+    /// `repo`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExtraOptionsScope::Org => "org",
+            ExtraOptionsScope::Team => "team",
+            ExtraOptionsScope::Workspace => "workspace",
+            ExtraOptionsScope::Repo => "repo",
+        }
+    }
+
+    /// Parse a scope token, returning `None` for an unknown value.
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "org" => Some(ExtraOptionsScope::Org),
+            "team" => Some(ExtraOptionsScope::Team),
+            "workspace" => Some(ExtraOptionsScope::Workspace),
+            "repo" => Some(ExtraOptionsScope::Repo),
+            _ => None,
+        }
+    }
+}
+
+/// An Extra's enablement state on a per-scope defaults surface. A `disabled`
+/// entry is the EX16 admin removal → disabled fail-safe, carrying remediation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ExtraEnablementState {
+    /// `extras.<name>.enabled = true` and not admin-disabled.
+    Enabled,
+    /// `extras.<name>.disabled = true` (the pinned admin fail-safe).
+    Disabled,
+}
+
+/// One entry of a per-scope enabled set (or the effective UNION): the effective
+/// state of an offered Extra, carrying its per-scope option overrides and — when
+/// disabled (EX16) — the remediation the WebUI/TUI render as a disabled card.
+/// Mirrors the TS `ExtraEnablementEntry` (camelCase serde).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtraEnablementEntry {
+    /// The Extra name (the `extras.<name>` key segment).
+    pub name: String,
+    /// Human-readable title, when known (sourced from the catalog manifest, not
+    /// the config fragment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The derived `affects_sessions` classification (EX10), when known (sourced
+    /// from the catalog manifest, not the config fragment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affects_sessions: Option<bool>,
+    /// `enabled` or `disabled`.
+    pub state: ExtraEnablementState,
+    /// Why the Extra was disabled (`extras.<name>.disabled-reason`), when disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    /// The inline remediation message string (`extras.<name>.remediation`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    /// The remediation file reference (`extras.<name>.remediation-file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation_file: Option<String>,
+    /// The pre-rendered remediation markdown (`extras.<name>.disabled-md`), when
+    /// the server resolved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation_markdown: Option<String>,
+    /// The Extra's stored option overrides at the scope this entry belongs to
+    /// (`extras.<name>.options.<key>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Response for `GET /api/v1/extras/defaults?scope=…` — a scope's enabled set
+/// (each entry carrying its `state` + option overrides) plus the computed
+/// effective UNION(org, team, workspace, repo). Mirrors the TS
+/// `ExtraDefaultsResponse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtraDefaultsResponse {
+    /// The scope that was read.
+    pub scope: ExtraOptionsScope,
+    /// The workspace id, when the scope is `workspace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<i64>,
+    /// The repo id, when the scope is `repo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<i64>,
+    /// The Extras enabled AT this scope (with per-scope option overrides + state).
+    pub enabled: Vec<ExtraEnablementEntry>,
+    /// The computed effective UNION set across org/team/workspace/repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective: Option<Vec<ExtraEnablementEntry>>,
+}
+
+/// Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a
+/// scope's enabled set (removals win). Each `add` entry is the structured
+/// [`ExtrasWithEntry`] (`{ name, version?, options? }`), so an add can carry the
+/// per-scope `extras.<name>.options.<key>` overrides in one write. Mirrors the
+/// TS `SetExtraDefaultsRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SetExtraDefaultsRequest {
+    /// The scope the edit lands in.
+    pub scope: ExtraOptionsScope,
+    /// The workspace id, when the scope is `workspace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<i64>,
+    /// The repo id, when the scope is `repo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<i64>,
+    /// Extras to add to (or update in) the scope's enabled set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add: Vec<ExtrasWithEntry>,
+    /// Extra names to remove from the scope's enabled set (removals win).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<String>,
+}
+
+// =============================================================================
 // General config reload surface (EX15) — `POST /api/v1/config/reload`
 // =============================================================================
 // The admin-gated general server-configuration reload: it reloads server

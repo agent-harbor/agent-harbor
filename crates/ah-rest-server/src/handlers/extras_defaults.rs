@@ -1,0 +1,388 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The per-scope Extras-defaults editor surface (EX17) —
+//! `GET/PUT /api/v1/extras/defaults`.
+//!
+//! This is the server side of the WebUI per-scope defaults editors + the launch
+//! dialog's offered-extras fetch. Both read/write the **EX11 `extras` named
+//! config fragment** (CFG3 `config_fragments`, per `(org_id, scope, scope_key,
+//! "extras")`) — the SAME subtree the resolver reads and the same write seam the
+//! per-tenant plugin enablement control plane
+//! ([`crate::plugin_tenancy::set_plugin_enabled_in_config`]) and the EX16 config
+//! reload ([`crate::handlers::config_reload`]) use. No bespoke extras store is
+//! invented here.
+//!
+//! - **GET** reads the enabled set AT the requested scope (`extras.<name>.enabled
+//!   = true`, each entry carrying its `extras.<name>.options.<key>` overrides and
+//!   the EX16 `extras.<name>.disabled` fail-safe state) from the single scope
+//!   fragment, plus the computed effective UNION resolved across the scopes via
+//!   [`crate::config::resolve_session_config`].
+//! - **PUT** read-modify-writes the scope fragment: `add` sets
+//!   `extras.<name>.enabled = true` (+ any option overrides), `remove` sets
+//!   `extras.<name>.enabled = false` (removals win), preserving every unrelated
+//!   key and the fragment's `enforced` pins — so a pinned-disabled Extra (EX16)
+//!   is never resurrected by a higher-scope enable. It then re-reads and returns
+//!   the updated view.
+//!
+//! See `specs/Public/Extras.md` §"Configuration-Backed Enablement" and
+//! `specs/Public/REST-Service/API.md` §"Extras".
+
+use std::collections::BTreeMap;
+
+use ah_extras::fragment::{self, FRAGMENT_NAME};
+use ah_local_db::{ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment, TeamContext};
+use ah_rest_api_contract::{
+    ExtraDefaultsResponse, ExtraEnablementEntry, ExtraEnablementState, ExtraOptionsScope,
+    SetExtraDefaultsRequest,
+};
+use axum::extract::{Query, State};
+use axum::{Extension, Json};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::config::{DbLayerSelectors, resolve_session_config};
+use crate::error::{ServerError, ServerResult};
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
+use crate::security_audit::SecurityAuditLogger;
+use crate::state::AppState;
+
+/// Query parameters for `GET /api/v1/extras/defaults`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtraDefaultsQuery {
+    /// The scope to read (`org` | `team` | `workspace` | `repo`).
+    pub scope: String,
+    /// The workspace id, when the scope is `workspace`.
+    pub workspace_id: Option<i64>,
+    /// The repo id, when the scope is `repo`.
+    pub repo_id: Option<i64>,
+}
+
+/// Parse a scope token into the typed contract enum, returning a `400` for an
+/// unknown value.
+fn parse_scope(token: &str) -> ServerResult<ExtraOptionsScope> {
+    ExtraOptionsScope::parse(token)
+        .ok_or_else(|| ServerError::BadRequest(format!("unknown extras-defaults scope '{token}'")))
+}
+
+/// Whether the authenticated principal may write the per-scope Extras defaults.
+/// Mirrors the config-reload gate posture (EX15): an org owner / admin (or a
+/// platform admin) is authorized; every other role — and an unauthenticated
+/// caller carrying no role — is refused.
+fn principal_is_admin(principal: &AuthenticatedTenantPrincipal) -> bool {
+    principal.role.as_deref().is_some_and(|role| {
+        matches!(role, "owner" | "admin" | "platform_admin")
+            || ah_platform_api::middleware::role_grants(
+                role,
+                ah_platform_api::middleware::Permission::ManageExecutors,
+            )
+    })
+}
+
+/// Map a contract scope + the `workspaceId` / `repoId` selectors onto the CFG3
+/// fragment scope + scope_key. The org scope key is empty; the team scope key is
+/// the caller's active team (from the OT2 [`TeamContext`], `None` ⇒ org-level);
+/// the workspace/repo keys are the numeric ids stringified.
+fn resolve_scope(
+    scope: ExtraOptionsScope,
+    team_ctx: &TeamContext,
+    workspace_id: Option<i64>,
+    repo_id: Option<i64>,
+) -> ServerResult<(FragmentScope, String)> {
+    match scope {
+        ExtraOptionsScope::Org => Ok((FragmentScope::Org, String::new())),
+        ExtraOptionsScope::Team => Ok((
+            FragmentScope::Team,
+            team_ctx.team().map(|t| t.as_str().to_string()).unwrap_or_default(),
+        )),
+        ExtraOptionsScope::Workspace => {
+            let id = workspace_id.ok_or_else(|| {
+                ServerError::BadRequest("scope=workspace requires workspaceId".to_string())
+            })?;
+            Ok((FragmentScope::Workspace, id.to_string()))
+        }
+        ExtraOptionsScope::Repo => {
+            let id = repo_id
+                .ok_or_else(|| ServerError::BadRequest("scope=repo requires repoId".to_string()))?;
+            Ok((FragmentScope::Repo, id.to_string()))
+        }
+    }
+}
+
+/// Read an optional string field off one Extra's per-extra object.
+fn str_field(entry: &Value, key: &str) -> Option<String> {
+    entry.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+/// Extract the `extras.<name>.options.<key>` overrides as a `key → stringified
+/// value` map, or `None` when the Extra carries no options.
+fn options_map(entry: &Value) -> Option<BTreeMap<String, String>> {
+    let opts = entry.get("options")?.as_object()?;
+    if opts.is_empty() {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for (key, value) in opts {
+        let stringified = match value {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        out.insert(key.clone(), stringified);
+    }
+    Some(out)
+}
+
+/// Build one enablement entry from an Extra's per-extra object in an
+/// `extras`-rooted document. A `disabled = true` marker (EX16) surfaces the
+/// remediation the WebUI renders as a disabled card.
+fn entry_from_value(name: &str, entry: &Value) -> ExtraEnablementEntry {
+    let disabled = entry.get("disabled").and_then(|d| d.as_bool()).unwrap_or(false);
+    ExtraEnablementEntry {
+        name: name.to_string(),
+        // Title / affects_sessions are catalog-manifest facts, not config keys;
+        // they are surfaced by the enablement-list endpoint, not the fragment.
+        title: str_field(entry, "title"),
+        affects_sessions: None,
+        state: if disabled {
+            ExtraEnablementState::Disabled
+        } else {
+            ExtraEnablementState::Enabled
+        },
+        disabled_reason: str_field(entry, "disabled-reason"),
+        remediation: str_field(entry, "remediation"),
+        remediation_file: str_field(entry, "remediation-file"),
+        remediation_markdown: str_field(entry, "disabled-md"),
+        options: options_map(entry),
+    }
+}
+
+/// The enablement entries carried by an `extras`-rooted document: every Extra
+/// with `enabled = true` (the enabled set) plus every `disabled = true` marker
+/// (EX16 — never silently omitted). Works on a single scope fragment (the
+/// at-scope set) and on the merged document (the effective UNION) alike.
+fn document_entries(document: &Value) -> Vec<ExtraEnablementEntry> {
+    let mut out = Vec::new();
+    if let Some(obj) = document.get("extras").and_then(|e| e.as_object()) {
+        for (name, entry) in obj {
+            let enabled = entry.get("enabled").and_then(|e| e.as_bool()).unwrap_or(false);
+            let disabled = entry.get("disabled").and_then(|d| d.as_bool()).unwrap_or(false);
+            if enabled || disabled {
+                out.push(entry_from_value(name, entry));
+            }
+        }
+    }
+    out
+}
+
+/// Point the file/env/CLI config layers at non-existent paths so the effective
+/// UNION reflects ONLY the database `extras` fragments (the editable per-scope
+/// defaults) — the same DB-only projection the plugin-enablement rehydration
+/// uses.
+fn db_only_paths() -> config_core::paths::Paths {
+    config_core::paths::Paths {
+        system: std::path::PathBuf::from("/nonexistent/ah-extras-defaults-system.toml"),
+        user: std::path::PathBuf::from("/nonexistent/ah-extras-defaults-user.toml"),
+        repo: None,
+        repo_user: None,
+        cli_config: None,
+    }
+}
+
+/// Assemble the [`ExtraDefaultsResponse`] for a scope: the at-scope enabled set
+/// (from the single scope fragment) + the computed effective UNION (from the
+/// merged database configuration). Shared by GET (read) and PUT (re-read).
+async fn build_defaults_response(
+    db: &Database,
+    team_ctx: &TeamContext,
+    scope: ExtraOptionsScope,
+    workspace_id: Option<i64>,
+    repo_id: Option<i64>,
+) -> ServerResult<ExtraDefaultsResponse> {
+    let org_id = team_ctx.org_id().as_str().to_string();
+    let (frag_scope, scope_key) = resolve_scope(scope, team_ctx, workspace_id, repo_id)?;
+
+    // The enabled set AT this scope: the single scope fragment, read directly.
+    let store = ConfigFragmentsStore::new(db.pool());
+    let at_scope_doc = store
+        .get_fragment(&org_id, frag_scope, &scope_key, FRAGMENT_NAME)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to read extras fragment: {err}")))?
+        .map(|f| f.document)
+        .unwrap_or_else(|| json!({ "extras": {} }));
+    let enabled = document_entries(&at_scope_doc);
+
+    // The effective UNION across org/team/workspace/repo: merge the database
+    // fragment layers for the selectors in play (org always; team/workspace/repo
+    // when selected) and read the merged `extras` subtree by construction.
+    let paths = db_only_paths();
+    let workspace_key = workspace_id.map(|id| id.to_string());
+    let repo_key = repo_id.map(|id| id.to_string());
+    let selectors = DbLayerSelectors {
+        org_id: &org_id,
+        team_key: team_ctx.team().map(|t| t.as_str()),
+        workspace_key: workspace_key.as_deref(),
+        repo_key: repo_key.as_deref(),
+    };
+    let resolved = resolve_session_config(db, &selectors, &paths, None).await.map_err(|err| {
+        ServerError::Internal(format!("failed to resolve effective config: {err}"))
+    })?;
+    let effective = document_entries(&resolved.json);
+
+    Ok(ExtraDefaultsResponse {
+        scope,
+        workspace_id: matches!(scope, ExtraOptionsScope::Workspace)
+            .then_some(workspace_id)
+            .flatten(),
+        repo_id: matches!(scope, ExtraOptionsScope::Repo).then_some(repo_id).flatten(),
+        enabled,
+        effective: Some(effective),
+    })
+}
+
+/// `GET /api/v1/extras/defaults?scope=org|team|workspace|repo[&workspaceId=…|&repoId=…]`
+///
+/// Read a scope's enabled Extra set (each entry carrying its per-scope option
+/// overrides + EX16 disabled state) plus the computed effective UNION across
+/// scopes. Backed by the EX11 `extras` config fragment.
+#[utoipa::path(
+    get,
+    path = "/api/v1/extras/defaults",
+    params(
+        ("scope" = String, Query, description = "The scope to read: org | team | workspace | repo"),
+        ("workspaceId" = Option<i64>, Query, description = "The workspace id, when scope=workspace"),
+        ("repoId" = Option<i64>, Query, description = "The repo id, when scope=repo")
+    ),
+    responses(
+        (status = 200, description = "The scope's enabled set + the effective union", body = ExtraDefaultsResponse),
+        (status = 400, description = "Unknown scope or a missing required selector")
+    ),
+    tag = "extras"
+)]
+pub async fn get_extra_defaults(
+    Extension(team_ctx): Extension<TeamContext>,
+    State(state): State<AppState>,
+    Query(query): Query<ExtraDefaultsQuery>,
+) -> ServerResult<Json<ExtraDefaultsResponse>> {
+    let scope = parse_scope(&query.scope)?;
+    let resp = build_defaults_response(
+        &state.db,
+        &team_ctx,
+        scope,
+        query.workspace_id,
+        query.repo_id,
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+/// `PUT /api/v1/extras/defaults`
+///
+/// Add/remove Extras from a scope's enabled set (removals win) — writing the
+/// `extras.<name>.enabled` (+ `extras.<name>.options.<key>`) keys of the EX11
+/// `extras` config fragment at the chosen scope (read-modify-write, preserving
+/// unrelated keys + pins), then re-read and return the updated view.
+///
+/// Admin-gated (consistent with the EX15 config reload): a non-admin (or
+/// unauthenticated) caller is refused with `403` and the denial is audit-logged.
+#[utoipa::path(
+    put,
+    path = "/api/v1/extras/defaults",
+    request_body = SetExtraDefaultsRequest,
+    responses(
+        (status = 200, description = "The updated scope set + effective union", body = ExtraDefaultsResponse),
+        (status = 400, description = "Unknown scope or a missing required selector"),
+        (status = 403, description = "Caller is not an administrator")
+    ),
+    tag = "extras"
+)]
+pub async fn set_extra_defaults(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Json(req): Json<SetExtraDefaultsRequest>,
+) -> ServerResult<Json<ExtraDefaultsResponse>> {
+    if !principal_is_admin(&principal) {
+        // Audit-log the refusal (mirrors the config-reload denial posture)
+        // before returning 403, so a non-admin write attempt is durably recorded.
+        let subject = principal.user_id.as_deref().unwrap_or("anonymous");
+        let logger = SecurityAuditLogger::new(&state.db, team_ctx.tenant());
+        let _ = logger
+            .log_authz_failure(
+                "unknown",
+                subject,
+                "/api/v1/extras/defaults",
+                "extras.defaults.write",
+                "caller is not an administrator",
+            )
+            .await;
+        return Err(ServerError::Forbidden(
+            "writing extras defaults requires an administrator".to_string(),
+        ));
+    }
+
+    let org_id = team_ctx.org_id().as_str().to_string();
+    let (frag_scope, scope_key) =
+        resolve_scope(req.scope, &team_ctx, req.workspace_id, req.repo_id)?;
+
+    // Read-modify-write the scope fragment: start from the existing document +
+    // pins (or an empty `extras` document), mutate only the touched per-extra
+    // keys, and upsert. This is the same seam the plugin-enablement control plane
+    // and the EX16 reload use — no second extras store.
+    let store = ConfigFragmentsStore::new(state.db.pool());
+    let existing = store
+        .get_fragment(&org_id, frag_scope, &scope_key, FRAGMENT_NAME)
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to read extras fragment: {err}")))?;
+    let (mut document, enforced) = existing
+        .map(|f| (f.document, f.enforced))
+        .unwrap_or_else(|| (json!({ "extras": {} }), Vec::new()));
+
+    // Apply adds first, then removes — so a name that is both added and removed is
+    // left disabled (removals win).
+    for add in &req.add {
+        let entry = fragment::per_extra_entry(&mut document, &add.name);
+        entry.insert("enabled".to_string(), Value::Bool(true));
+        if let Some(options) = &add.options {
+            if !options.is_empty() {
+                let opts = entry
+                    .entry("options".to_string())
+                    .or_insert_with(|| Value::Object(Default::default()))
+                    .as_object_mut()
+                    .expect("options subtree is an object");
+                for (key, value) in options {
+                    opts.insert(key.clone(), Value::String(value.clone()));
+                }
+            }
+        }
+    }
+    for name in &req.remove {
+        let entry = fragment::per_extra_entry(&mut document, name);
+        entry.insert("enabled".to_string(), Value::Bool(false));
+    }
+
+    store
+        .upsert_fragment(
+            &org_id,
+            &NewConfigFragment {
+                scope: frag_scope,
+                scope_key: scope_key.clone(),
+                fragment_name: FRAGMENT_NAME.to_string(),
+                document,
+                enforced,
+                updated_by: principal.user_id.clone(),
+            },
+        )
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to write extras fragment: {err}")))?;
+
+    let resp = build_defaults_response(
+        &state.db,
+        &team_ctx,
+        req.scope,
+        req.workspace_id,
+        req.repo_id,
+    )
+    .await?;
+    Ok(Json(resp))
+}

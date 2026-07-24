@@ -32,6 +32,7 @@ pub mod executor_enrollment;
 pub mod executor_features;
 pub mod executors;
 pub mod extras;
+pub mod extras_defaults;
 pub mod feedback;
 pub mod file_content;
 pub mod github_oauth;
