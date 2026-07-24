@@ -51,7 +51,7 @@ use ah_rest_api_contract::{
     RuntimeType, Session, SessionEvent, SessionLogLevel, SessionStatus, SessionToolStatus,
     SnapshotReference, StartingPointSelection,
 };
-use ah_snapshot_service::{SnapshotRequest, take_snapshot};
+use ah_snapshot_service::SnapshotRequest;
 use ah_starting_point::branch_maintenance::{
     BranchMaintenanceKey, BranchMaintenanceOutcome, BranchMaintenancePolicy,
     BranchMaintenanceService, RefreshTrigger,
@@ -3435,20 +3435,27 @@ impl TaskExecutor {
                                                                     &workspace_path,
                                                                 );
                                                             request.label = Some(label.clone());
-                                                            if let Err(e) =
-                                                                take_snapshot(request).await
+                                                            match crate::auto_snapshot::take_session_snapshot(
+                                                                &session_id_clone,
+                                                                request,
+                                                            )
+                                                            .await
                                                             {
-                                                                warn!(
-                                                                    session_id = %session_id_clone,
-                                                                    error = %e,
-                                                                    "Failed to create filtered snapshot"
-                                                                );
-                                                            } else {
-                                                                info!(
-                                                                    session_id = %session_id_clone,
-                                                                    label = %label,
-                                                                    "Created filtered snapshot for FileModification"
-                                                                );
+                                                                Ok(Some(_)) => {
+                                                                    info!(
+                                                                        session_id = %session_id_clone,
+                                                                        label = %label,
+                                                                        "Created filtered snapshot for FileModification"
+                                                                    );
+                                                                }
+                                                                Ok(None) => {}
+                                                                Err(e) => {
+                                                                    warn!(
+                                                                        session_id = %session_id_clone,
+                                                                        error = %e,
+                                                                        "Failed to create filtered snapshot"
+                                                                    );
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -4412,6 +4419,26 @@ impl TaskExecutor {
         Ok(true)
     }
 
+    async fn cleanup_session_snapshots(&self, session: &Session) -> Result<()> {
+        let workspace = Path::new(&session.workspace.mount_path);
+        let deleted = crate::auto_snapshot::cleanup_session_snapshots(&session.id, workspace)
+            .await
+            .with_context(|| {
+                format!(
+                    "clean filesystem snapshots for session '{}' before workspace teardown",
+                    session.id
+                )
+            })?;
+        if deleted > 0 {
+            info!(
+                session_id = %session.id,
+                deleted,
+                "Released session filesystem snapshots"
+            );
+        }
+        Ok(())
+    }
+
     /// Stop a running task
     pub async fn stop_task(&self, session_id: &str) -> Result<()> {
         let Some(session) = self.session_store.get_session(session_id).await? else {
@@ -4439,6 +4466,7 @@ impl TaskExecutor {
         if terminal {
             self.cleanup_session_socket(session_id).await;
             self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_session_snapshots(&session.session).await?;
             self.cleanup_provisioned_workspace(session_id).await?;
             self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
                 .await?;
@@ -4456,6 +4484,7 @@ impl TaskExecutor {
 
         // Clean up command trace bridge if it exists
         self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_session_snapshots(&session.session).await?;
         self.cleanup_provisioned_workspace(session_id).await?;
         self.cleanup_provider_native_image_launch(session_id).await?;
 
@@ -4496,6 +4525,7 @@ impl TaskExecutor {
         if terminal {
             self.cleanup_session_socket(session_id).await;
             self.cleanup_command_trace_bridge(session_id).await;
+            self.cleanup_session_snapshots(&session.session).await?;
             self.cleanup_provisioned_workspace(session_id).await?;
             self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(session_id)
                 .await?;
@@ -4511,6 +4541,7 @@ impl TaskExecutor {
 
         self.cleanup_session_socket(session_id).await;
         self.cleanup_command_trace_bridge(session_id).await;
+        self.cleanup_session_snapshots(&session.session).await?;
         self.cleanup_provisioned_workspace(session_id).await?;
         self.cleanup_provider_native_image_launch(session_id).await?;
 
@@ -5554,8 +5585,8 @@ impl TaskExecutor {
         request.label = Some(label.clone());
 
         // Take the snapshot
-        match take_snapshot(request).await {
-            Ok(result) => {
+        match crate::auto_snapshot::take_session_snapshot(session_id, request).await {
+            Ok(Some(result)) => {
                 info!(
                     session_id = %session_id,
                     snapshot_id = %result.snapshot.id,
@@ -5565,6 +5596,7 @@ impl TaskExecutor {
                     "Created filtered snapshot"
                 );
             }
+            Ok(None) => {}
             Err(e) => {
                 warn!(
                     session_id = %session_id,

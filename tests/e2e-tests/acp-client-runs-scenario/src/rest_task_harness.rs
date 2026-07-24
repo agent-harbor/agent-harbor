@@ -1437,15 +1437,14 @@ impl RestTaskHarness {
     /// then use this boundary to verify that task-scoped resources are reclaimed
     /// before the next cell starts.
     pub async fn shutdown_runtime(&mut self) -> Result<()> {
-        if let (Some(client), Some(session_id)) = (&self.rest_client, &self.session_id) {
-            if let Err(error) = client.stop_session(session_id, Some("test cleanup")).await {
-                warn!(
-                    session_id = %session_id,
-                    error = %error,
-                    "failed to stop REST session during harness cleanup"
-                );
-            }
-        }
+        let stop_result =
+            if let (Some(client), Some(session_id)) = (&self.rest_client, &self.session_id) {
+                client.stop_session(session_id, Some("test cleanup")).await.with_context(|| {
+                    format!("failed to stop REST session {session_id} during harness cleanup")
+                })
+            } else {
+                Ok(())
+            };
 
         self.task_manager = None;
         self.rest_client = None;
@@ -1457,7 +1456,7 @@ impl RestTaskHarness {
         }
 
         self.server_addr = None;
-        Ok(())
+        stop_result
     }
 
     // ── Multi-participant (session-sharing / org-context RBAC) support ──────────

@@ -16,8 +16,9 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
+use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 const MAX_DIFF_BYTES: usize = 64 * 1024;
@@ -30,11 +31,65 @@ struct SnapshotState {
     last_snapshot: Option<SnapshotRef>,
     /// Tracks which snapshot captured the most recent write for a file.
     file_snapshots: HashMap<String, SnapshotRef>,
+    /// Every reclaimable snapshot created for this session.
+    snapshots: Vec<SnapshotRef>,
+    /// Snapshot operations that registered before lifecycle teardown began.
+    in_flight: usize,
+    /// Prevents late event delivery from recreating snapshots during teardown.
+    closing: bool,
+    notify: Arc<Notify>,
 }
 
 fn snapshot_state() -> &'static Mutex<HashMap<String, SnapshotState>> {
     static STATE: OnceLock<Mutex<HashMap<String, SnapshotState>>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct SnapshotPermit {
+    session_id: String,
+    finished: bool,
+}
+
+impl SnapshotPermit {
+    fn begin(session_id: &str) -> Option<Self> {
+        let mut guard = snapshot_state().lock().expect("snapshot state poisoned");
+        let state = guard.entry(session_id.to_string()).or_default();
+        if state.closing {
+            return None;
+        }
+        state.in_flight += 1;
+        Some(Self {
+            session_id: session_id.to_string(),
+            finished: false,
+        })
+    }
+
+    fn finish(mut self, snapshot: SnapshotRef, file_key: Option<String>) {
+        let mut guard = snapshot_state().lock().expect("snapshot state poisoned");
+        if let Some(state) = guard.get_mut(&self.session_id) {
+            state.last_snapshot = Some(snapshot.clone());
+            if let Some(file_key) = file_key {
+                state.file_snapshots.insert(file_key, snapshot.clone());
+            }
+            state.snapshots.push(snapshot);
+            state.in_flight = state.in_flight.saturating_sub(1);
+            state.notify.notify_waiters();
+        }
+        self.finished = true;
+    }
+}
+
+impl Drop for SnapshotPermit {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut guard = snapshot_state().lock().expect("snapshot state poisoned");
+        if let Some(state) = guard.get_mut(&self.session_id) {
+            state.in_flight = state.in_flight.saturating_sub(1);
+            state.notify.notify_waiters();
+        }
+    }
 }
 
 /// Return true when the incoming event should trigger an automatic snapshot.
@@ -97,18 +152,23 @@ pub async fn create_snapshot(
         return Ok(None);
     }
 
+    let Some(permit) = SnapshotPermit::begin(&session.id) else {
+        debug!(
+            session_id = %session.id,
+            "Skipping auto snapshot because session teardown has begun"
+        );
+        return Ok(None);
+    };
     let result = take_snapshot(request).await?;
     let snapshot = result.snapshot.clone();
-
-    {
-        let mut guard = snapshot_state().lock().expect("snapshot state poisoned");
-        let entry = guard.entry(session.id.clone()).or_default();
-        entry.last_snapshot = Some(snapshot.clone());
-        if let SessionEvent::FileEdit(edit) = event {
+    let file_key = match event {
+        SessionEvent::FileEdit(edit) => {
             let normalized = normalize_path(&workspace, &bytes_to_path(&edit.file_path));
-            entry.file_snapshots.insert(normalized.display().to_string(), snapshot.clone());
+            Some(normalized.display().to_string())
         }
-    }
+        _ => None,
+    };
+    permit.finish(snapshot, file_key);
 
     info!(
         session_id = %session.id,
@@ -134,6 +194,94 @@ pub async fn create_snapshot(
     });
 
     Ok(diff_event)
+}
+
+/// Create and retain a snapshot under the session lifecycle barrier.
+///
+/// Callers outside the automatic event hook must use this wrapper so explicit
+/// stop/cancel cannot race a background snapshot into a workspace being
+/// destroyed. `None` means teardown already began and no snapshot was created.
+pub async fn take_session_snapshot(
+    session_id: &str,
+    request: SnapshotRequest,
+) -> Result<Option<ah_snapshot_service::SnapshotResult>> {
+    let Some(permit) = SnapshotPermit::begin(session_id) else {
+        debug!(
+            session_id,
+            "Skipping filesystem snapshot because session teardown has begun"
+        );
+        return Ok(None);
+    };
+    let result = take_snapshot(request).await?;
+    permit.finish(result.snapshot.clone(), None);
+    Ok(Some(result))
+}
+
+/// Reclaim snapshots owned by a session before its provisioned workspace.
+///
+/// Snapshot creation registers before doing provider work. Teardown first
+/// closes the session to new snapshots, waits for registered operations, and
+/// then destroys reclaimable snapshots in reverse creation order. Failed
+/// deletions remain tracked so a repeated stop/cancel can retry safely.
+pub async fn cleanup_session_snapshots(session_id: &str, workspace: &Path) -> Result<usize> {
+    let notify = {
+        let mut guard = snapshot_state().lock().expect("snapshot state poisoned");
+        let state = guard.entry(session_id.to_string()).or_default();
+        state.closing = true;
+        state.notify.clone()
+    };
+
+    loop {
+        let notified = notify.notified();
+        let in_flight = snapshot_state()
+            .lock()
+            .expect("snapshot state poisoned")
+            .get(session_id)
+            .map_or(0, |state| state.in_flight);
+        if in_flight == 0 {
+            break;
+        }
+        notified.await;
+    }
+
+    let snapshots = snapshot_state()
+        .lock()
+        .expect("snapshot state poisoned")
+        .get(session_id)
+        .map(|state| state.snapshots.clone())
+        .unwrap_or_default();
+
+    let mut deleted = 0;
+    for snapshot in snapshots.into_iter().rev() {
+        match &snapshot.provider {
+            SnapshotProviderKind::Zfs | SnapshotProviderKind::Btrfs => {
+                let provider = provider_for_kind(workspace, snapshot.provider.clone())?;
+                provider.delete_snapshot(&snapshot)?;
+                deleted += 1;
+            }
+            // Git snapshots are commits in a provider-owned shadow repository,
+            // while AgentFS snapshots are reclaimed with their branch. Neither
+            // provider exposes individual deletion through FsSnapshotProvider.
+            SnapshotProviderKind::AgentFs
+            | SnapshotProviderKind::Git
+            | SnapshotProviderKind::Auto
+            | SnapshotProviderKind::Disable => {}
+        }
+
+        let mut guard = snapshot_state().lock().expect("snapshot state poisoned");
+        if let Some(state) = guard.get_mut(session_id) {
+            state.snapshots.retain(|tracked| {
+                tracked.id != snapshot.id || tracked.provider != snapshot.provider
+            });
+        }
+    }
+
+    let mut guard = snapshot_state().lock().expect("snapshot state poisoned");
+    if let Some(state) = guard.get_mut(session_id) {
+        state.last_snapshot = None;
+        state.file_snapshots.clear();
+    }
+    Ok(deleted)
 }
 
 fn build_label(session: &Session, event: &SessionEvent) -> String {
@@ -339,6 +487,7 @@ mod tests {
     use ah_rest_api_contract::{Session, SessionEvent};
     use serde_json::json;
     use std::fs;
+    use tokio::time::{Duration, timeout};
 
     fn write_test_log(test_name: &str, body: &str) -> PathBuf {
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -356,6 +505,78 @@ mod tests {
         ));
         fs::write(&log_path, body).expect("write auto-snapshot test log");
         log_path
+    }
+
+    #[tokio::test]
+    async fn cleanup_waits_for_registered_snapshot_and_rejects_late_work() {
+        let session_id = format!(
+            "snapshot-lifecycle-{}",
+            ah_fs_snapshots::generate_unique_id()
+        );
+        let log_path = write_test_log(
+            "cleanup-waits-for-registered-snapshot",
+            &format!("session_id={session_id}\nstate=started\n"),
+        );
+        let permit = SnapshotPermit::begin(&session_id).expect("register snapshot operation");
+        let cleanup_session_id = session_id.clone();
+        let mut cleanup = tokio::spawn(async move {
+            cleanup_session_snapshots(&cleanup_session_id, Path::new(".")).await
+        });
+
+        timeout(Duration::from_secs(1), async {
+            loop {
+                let closing = snapshot_state()
+                    .lock()
+                    .expect("snapshot state poisoned")
+                    .get(&session_id)
+                    .is_some_and(|state| state.closing);
+                if closing {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "cleanup did not close the snapshot lifecycle; log={}",
+                log_path.display()
+            )
+        });
+
+        assert!(
+            SnapshotPermit::begin(&session_id).is_none(),
+            "late snapshots must be rejected after teardown starts; log={}",
+            log_path.display()
+        );
+        assert!(
+            timeout(Duration::from_millis(20), &mut cleanup).await.is_err(),
+            "cleanup must wait for the registered snapshot operation; log={}",
+            log_path.display()
+        );
+
+        drop(permit);
+        let deleted = timeout(Duration::from_secs(1), cleanup)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "cleanup did not resume after snapshot completion; log={}",
+                    log_path.display()
+                )
+            })
+            .expect("cleanup task should not panic")
+            .expect("cleanup should succeed");
+        fs::write(
+            &log_path,
+            format!("session_id={session_id}\nlate_snapshot_rejected=true\ndeleted={deleted}\n"),
+        )
+        .expect("write snapshot lifecycle test log");
+        assert_eq!(
+            deleted,
+            0,
+            "the synthetic in-flight operation created no snapshot; log={}",
+            log_path.display()
+        );
     }
 
     /// Verifies diff events are emitted after a second file edit in the workspace.
