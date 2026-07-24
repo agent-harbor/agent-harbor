@@ -11,8 +11,10 @@
 # cited path opens the file in the diff sidebar.
 name: click-to-open-webui
 timeline:
-  - think:
-      - [100, 'Edited src/foo.rs during this pass; the change is complete.']
+  - llmResponse:
+      - think:
+          - relativeTime: 100
+            content: 'Edited src/foo.rs during this pass; the change is complete.'
   - agentEdits:
       path: src/foo.rs
       linesAdded: 3
