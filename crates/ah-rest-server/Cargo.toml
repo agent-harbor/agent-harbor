@@ -222,13 +222,13 @@ reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "blocking",
 ] }
+rusqlite = { workspace = true }
+rust-embed = { workspace = true }
 # Blocking HTTP client for the server-side paid-Extra entitlement check (EX9).
 # `ureq` (unlike `reqwest::blocking`) carries no nested tokio runtime, so the
 # synchronous `EntitlementSource::is_entitled` seam is safe to call from inside
 # the executor's async materialization task.
 ureq = { workspace = true }
-rusqlite = { workspace = true }
-rust-embed = { workspace = true }
 
 # Serialization
 serde = { workspace = true }

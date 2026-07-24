@@ -142,5 +142,4 @@ export const buildDraftTaskRequest = (input: {
  */
 export const extrasRequestHasEntries = (
   extras: ExtrasRequest | undefined,
-): extras is ExtrasRequest =>
-  (extras?.with?.length ?? 0) > 0 || (extras?.without?.length ?? 0) > 0;
+): extras is ExtrasRequest => (extras?.with?.length ?? 0) > 0 || (extras?.without?.length ?? 0) > 0;
