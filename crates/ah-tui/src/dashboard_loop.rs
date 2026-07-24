@@ -26,7 +26,12 @@ use crate::{
     view::{
         self, HitTestRegistry, TuiDependencies, header, modals, plugin_feed::PluginSurfaceFeed,
     },
-    view_model::{MouseAction, Msg as ViewModelMsg, ViewModel, input::InputState},
+    view_model::{
+        MouseAction, Msg as ViewModelMsg, ViewModel,
+        input::InputState,
+        settings_dialog::{SettingsDialogState, SettingsTab},
+        team_management::{TeamApi, perform_team_intent, teams_refresh},
+    },
 };
 
 /// Run the dashboard application with injected dependencies
@@ -107,6 +112,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // plugin surface auto-populates. `None` on the default product (flag off or no
     // server address configured) so the dashboard is byte-identical.
     let plugin_feed = resolve_plugin_feed();
+
+    // Commercial team-management (Org-Team OT7): resolve the live `TeamApi` seam
+    // + acting org so the Settings dialog's Teams tab lists/edits teams against
+    // the running platform. `None` when there is no remote server / org
+    // configured (a purely-local TUI), which gates the tab to its notice. The
+    // env-based resolution mirrors `resolve_plugin_feed` above (the loop holds
+    // only an `Arc<dyn TaskManager>`, not a `RestClient`).
+    let team_ctx = resolve_team_context();
 
     // Experimental Plugin Framework (X9a): a gated integration-test seam that opens
     // the Analytics screen at startup so the live plugin surface auto-populates
@@ -337,6 +350,16 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                             break;
                         }
 
+                        // OT7: drive the Settings dialog's Teams tab against the live
+                        // platform. If the key opened/entered the Teams tab, this lists
+                        // teams; if a keybinding produced an admin `TeamIntent`, this
+                        // performs it via the `TeamApi` seam and refreshes the model. A
+                        // no-op for every non-Teams key. Degrades to the gated notice
+                        // when there is no live team context.
+                        if drive_settings_teams_tab(&mut view_model, team_ctx.as_ref()).await {
+                            view_model.needs_redraw = true;
+                        }
+
                         refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
                     }
                     Event::Mouse(mouse_event) => {
@@ -541,6 +564,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     }
                 }
 
+                // OT7: lazily list the Teams tab's teams once the tab is shown,
+                // covering entry paths that don't run the key arm (e.g. a mouse
+                // click on the tab). Cheap after the first sync — it returns
+                // immediately once loaded and no admin intent is pending.
+                if drive_settings_teams_tab(&mut view_model, team_ctx.as_ref()).await {
+                    view_model.needs_redraw = true;
+                }
+
                 if view_model.take_exit_request() {
                     break;
                 }
@@ -676,6 +707,110 @@ fn resolve_plugin_feed() -> Option<PluginSurfaceFeed> {
     // (byte-identical to the single-tenant/default path).
     let tenant = std::env::var("AH_PLUGIN_TENANT").ok().filter(|t| !t.is_empty());
     Some(PluginSurfaceFeed::connect(addr, tenant))
+}
+
+/// Live team-management context for the Settings dialog's Teams tab (Org-Team
+/// OT7): the injectable [`TeamApi`] seam (backed by `ah_rest_client::RestClient`
+/// in production, a fake in tests) plus the acting org id. `None` gates the tab
+/// to its unavailable notice.
+pub struct TeamContext {
+    /// The async REST seam the Teams tab drives (list / create / rename / delete
+    /// / add-member / change-role / remove-member).
+    pub api: Arc<dyn TeamApi>,
+    /// The acting org id every team call scopes to (`AH_PLATFORM_ORG`).
+    pub org: String,
+}
+
+/// Resolve the live [`TeamContext`] for the Teams tab from the environment,
+/// mirroring how `resolve_plugin_feed` resolves the plugin surface from env: the
+/// dashboard loop holds only an `Arc<dyn TaskManager>`, not a `RestClient`, so it
+/// rebuilds a client from the same canonical env the REST-backed `ah` commands
+/// use — the base URL (`AH_REMOTE_SERVER` / `AH_REST_BASE_URL`), the acting org
+/// (`AH_PLATFORM_ORG`, as `ah team` resolves it), and the API key (`AH_API_KEY`).
+/// Returns `None` (⇒ gated notice) whenever the base URL or org is absent (a
+/// purely-local TUI with no platform), so the default product is unaffected.
+fn resolve_team_context() -> Option<TeamContext> {
+    let base_url = std::env::var("AH_REMOTE_SERVER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("AH_REST_BASE_URL").ok().filter(|s| !s.trim().is_empty()))?;
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return None;
+    }
+    let org = std::env::var("AH_PLATFORM_ORG").ok().filter(|s| !s.trim().is_empty())?;
+
+    let auth = match std::env::var("AH_API_KEY").ok().filter(|s| !s.trim().is_empty()) {
+        Some(key) => ah_rest_client::AuthConfig::with_api_key(key),
+        None => ah_rest_client::AuthConfig::default(),
+    };
+    let client = ah_rest_client::RestClient::from_url(&base_url, auth).ok()?;
+    Some(TeamContext {
+        api: Arc::new(client),
+        org,
+    })
+}
+
+/// Drive the Settings dialog's Teams tab (Org-Team OT7) against the live server.
+/// This is the single entry point the dashboard loop calls after each key event
+/// and on tick while the Settings modal is open; it is the same function tests
+/// exercise, so the loop's live dispatch is verified without a real terminal.
+///
+/// A no-op (returns `false`) unless the Settings dialog is open on the Teams tab.
+/// Otherwise it either performs a pending admin [`TeamIntent`] (produced by a
+/// keybinding) or lazily lists teams the first time the tab is shown, refreshing
+/// the model and returning `true` when something changed (the caller redraws).
+pub async fn drive_settings_teams_tab(
+    view_model: &mut ViewModel,
+    team_ctx: Option<&TeamContext>,
+) -> bool {
+    let Some(dialog) = view_model.settings_dialog.as_mut() else {
+        return false;
+    };
+    drive_teams_tab_dialog(dialog, team_ctx).await
+}
+
+/// The Teams-tab dispatch for a single [`SettingsDialogState`], factored out of
+/// [`drive_settings_teams_tab`] so it is directly testable (the dashboard loop
+/// only adds the `view_model.settings_dialog` lookup around it). Mirrors the
+/// Share popup's synchronous-key / async-apply split: key handling produced a
+/// [`crate::view_model::team_management::TeamIntent`]; here we run it via the
+/// seam and refresh, degrading to the gated notice when there is no live server.
+pub async fn drive_teams_tab_dialog(
+    dialog: &mut SettingsDialogState,
+    team_ctx: Option<&TeamContext>,
+) -> bool {
+    if dialog.active_tab != SettingsTab::Teams {
+        return false;
+    }
+
+    // A keybinding just produced an admin action — perform it first.
+    if let Some(intent) = dialog.take_pending_team_intent() {
+        dialog.teams_synced = true;
+        match team_ctx {
+            Some(ctx) => {
+                dialog.teams.org = Some(ctx.org.clone());
+                perform_team_intent(&mut dialog.teams, ctx.api.as_ref(), intent).await;
+            }
+            None => dialog.teams.apply_gated(),
+        }
+        return true;
+    }
+
+    // Lazily list teams the first time the tab is shown (reset on every tab
+    // switch by `next_tab`/`previous_tab`, so re-entering re-fetches).
+    if !dialog.teams_synced {
+        dialog.teams_synced = true;
+        match team_ctx {
+            Some(ctx) => {
+                dialog.teams.org = Some(ctx.org.clone());
+                teams_refresh(&mut dialog.teams, ctx.api.as_ref()).await;
+            }
+            None => dialog.teams.apply_gated(),
+        }
+        return true;
+    }
+
+    false
 }
 
 /// Open the Analytics screen at startup and attach the live plugin surface — a

@@ -631,6 +631,11 @@ pub struct SettingsDialogState {
     /// the loop to perform it via `team_management::perform_team_intent`. Drained
     /// by the caller each turn (`take_pending_team_intent`).
     pub pending_team_intent: Option<crate::view_model::team_management::TeamIntent>,
+    /// Whether the live dashboard loop has already loaded the Teams tab's team
+    /// list for the current visit to that tab (OT7). The loop lazily lists teams
+    /// the first time the tab is shown and resets this on every tab switch, so
+    /// re-entering the tab re-fetches. Not persisted to config.
+    pub teams_synced: bool,
     /// Whether there are unsaved changes
     pub has_unsaved_changes: bool,
     /// Project root directory (needed for project/repo-user scopes)
@@ -654,6 +659,7 @@ impl SettingsDialogState {
             extras: ExtrasTabState::default(),
             teams: crate::view_model::team_management::TeamsTabState::default(),
             pending_team_intent: None,
+            teams_synced: false,
             has_unsaved_changes: false,
             project_root,
             save_confirmation: None,
@@ -939,11 +945,15 @@ impl SettingsDialogState {
     /// Navigate to next tab
     pub fn next_tab(&mut self) {
         self.active_tab = self.active_tab.next();
+        // Re-fetch the Teams tab's live list the next time it is shown (OT7).
+        self.teams_synced = false;
     }
 
     /// Navigate to previous tab
     pub fn previous_tab(&mut self) {
         self.active_tab = self.active_tab.previous();
+        // Re-fetch the Teams tab's live list the next time it is shown (OT7).
+        self.teams_synced = false;
     }
 
     /// Navigate up within the current tab

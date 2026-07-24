@@ -1922,6 +1922,7 @@ record-sessions = true
         extras: ExtrasTabState::default(),
         teams: Default::default(),
         pending_team_intent: None,
+        teams_synced: false,
         has_unsaved_changes: false,
         project_root: Some(project_root.clone()),
         save_confirmation: None,
@@ -2805,4 +2806,118 @@ async fn verify_tui_team_tab_lists_and_edits() {
         text.contains("commercial deployment"),
         "gated Teams tab must render the unavailable notice (log: {log_hint})"
     );
+}
+
+/// OT7 — the **live dashboard loop** drives the Teams tab through the `TeamApi`
+/// seam. This exercises `dashboard_loop::drive_teams_tab_dialog` — the exact
+/// function `run_dashboard` calls after each key event / on tick — with an
+/// injected fake `TeamApi`, proving that: (1) entering the tab lists teams via
+/// the seam, (2) a keybinding-produced `TeamIntent` is drained and performed by
+/// the loop (the fake receives the call) and the model refreshes, and (3) with
+/// no live team context the loop degrades to the gated notice instead of
+/// crashing. `run_dashboard` itself is only PTY-testable (crossterm does not
+/// deliver keys under the test PTY, so those tests are `#[ignore]`d); this is the
+/// smallest real assertion that the intent reaches the seam through the loop.
+#[tokio::test]
+async fn verify_dashboard_drives_team_intent() {
+    use ah_tui::dashboard_loop::{TeamContext, drive_teams_tab_dialog};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("dashboard_drives_team_intent");
+    let log_hint = log_path.display().to_string();
+
+    // A fake org served by the injected `TeamApi` seam (no live platform).
+    let fake = FakeTeamApi::default();
+    fake.teams.lock().unwrap().push(ot7_team("t-platform", "Platform", 2));
+    let ctx = TeamContext {
+        api: Arc::new(fake.clone()),
+        org: "org1".to_string(),
+    };
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+    state.active_tab = SettingsTab::Teams;
+
+    // (1) The loop's first pass over the Teams tab lists teams via the seam.
+    let changed = drive_teams_tab_dialog(&mut state, Some(&ctx)).await;
+    assert!(
+        changed,
+        "loop's initial Teams-tab sync must report a change (log: {log_hint})"
+    );
+    assert!(
+        fake.calls.lock().unwrap().iter().any(|c| c == "list_teams"),
+        "loop must list teams through the TeamApi seam (log: {log_hint})"
+    );
+    assert_eq!(
+        state.teams.teams.len(),
+        1,
+        "loop must populate the team list from the seam (log: {log_hint})"
+    );
+    assert_eq!(
+        state.teams.org.as_deref(),
+        Some("org1"),
+        "loop must scope the tab to the acting org (log: {log_hint})"
+    );
+    assert!(
+        !state.teams.is_gated(),
+        "a live team context must not gate the tab (log: {log_hint})"
+    );
+    assert!(
+        state.teams_synced,
+        "loop must mark the tab synced after the first load (log: {log_hint})"
+    );
+
+    // (2) A keybinding produces a create-team intent (the dialog-level key path,
+    // as the ViewModel routes Teams keys to `handle_teams_tab_key`). The loop's
+    // next pass drains that pending intent and performs it via the seam.
+    let c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty());
+    assert!(state.handle_key_event(&c, &settings));
+    for ch in "payments".chars() {
+        let k = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty());
+        assert!(state.handle_key_event(&k, &settings));
+    }
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    assert!(state.handle_key_event(&enter, &settings));
+    assert!(
+        state.pending_team_intent.is_some(),
+        "the create-team keybinding must stage a pending TeamIntent (log: {log_hint})"
+    );
+
+    let changed = drive_teams_tab_dialog(&mut state, Some(&ctx)).await;
+    assert!(
+        changed,
+        "loop must report a change after performing the intent (log: {log_hint})"
+    );
+    assert!(
+        state.pending_team_intent.is_none(),
+        "loop must drain the pending TeamIntent (log: {log_hint})"
+    );
+    assert!(
+        fake.calls.lock().unwrap().iter().any(|c| c == "create_team:payments"),
+        "loop must perform the create action through the seam (log: {log_hint})"
+    );
+    assert!(
+        state.teams.teams.iter().any(|t| t.name == "payments"),
+        "loop must refresh the team list after the action (log: {log_hint})"
+    );
+    writeln!(
+        log,
+        "calls after loop drive: {:?}",
+        fake.calls.lock().unwrap()
+    )
+    .expect("write log");
+
+    // (3) No live team context → the loop degrades to the gated notice.
+    let mut gated = SettingsDialogState::new(&settings, None);
+    gated.active_tab = SettingsTab::Teams;
+    let changed = drive_teams_tab_dialog(&mut gated, None).await;
+    assert!(
+        changed,
+        "loop must report a change when gating the tab (log: {log_hint})"
+    );
+    assert!(
+        gated.teams.is_gated(),
+        "no team context must gate the tab, not crash (log: {log_hint})"
+    );
+    assert_eq!(gated.teams.notice.as_deref(), Some(TEAM_UNAVAILABLE_NOTICE));
 }
