@@ -57,7 +57,7 @@ function makeApi() {
     { id: 'w-2', name: 'Infra', teamId: TEAM.id },
   ];
   // Live per-team executor enrollment scope (id → scope). e-2 is org-shared.
-  const teamEnrollment: Record<string, 'org' | 'team'> = { 'e-2': 'org' };
+  let teamEnrollment: Record<string, 'org' | 'team'> = { 'e-2': 'org' };
 
   const listTeamMembers = vi.fn(async () => [...teamMembers]);
   const listMembers = vi.fn(async () => [...orgMembers]);
@@ -92,7 +92,9 @@ function makeApi() {
     teamEnrollment[executorId] = 'team';
   });
   const revokeTeamExecutor = vi.fn(async (_o: string, _t: string, executorId: string) => {
-    delete teamEnrollment[executorId];
+    teamEnrollment = Object.fromEntries(
+      Object.entries(teamEnrollment).filter(([id]) => id !== executorId),
+    );
   });
 
   const api: TeamManagementApi = {

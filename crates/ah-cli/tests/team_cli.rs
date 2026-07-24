@@ -24,7 +24,7 @@ use axum::{
     Json, Router,
     extract::{OriginalUri, State},
     http::{Method, StatusCode},
-    routing::{delete, get, patch, post},
+    routing::{get, patch, post},
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
