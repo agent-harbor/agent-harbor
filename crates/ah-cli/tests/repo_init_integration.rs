@@ -9,6 +9,7 @@
 
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -544,26 +545,65 @@ fn recorded_pid_belongs_to_state(_pid: i32, _state_dir: &Path) -> bool {
 
 #[cfg(unix)]
 fn terminate_process_tree(root_pid: i32) {
-    let pids = process_tree_pids(root_pid);
+    // Stop the owned root before walking the tree. Without this barrier, a
+    // shell can fork another child after the `ps` snapshot and before it
+    // receives TERM, leaving that child with the test's output descriptors.
+    signal_process(root_pid, "STOP");
+    let pids = freeze_process_tree(root_pid);
 
-    for pid in pids.iter().rev() {
+    for pid in &pids {
         signal_process(*pid, "TERM");
     }
+    for pid in pids.iter().filter(|pid| **pid != root_pid) {
+        signal_process(*pid, "CONT");
+    }
+    signal_process(root_pid, "CONT");
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if pids.iter().all(|pid| !process_exists(*pid)) {
+        if pids.iter().all(|pid| !process_is_running(*pid)) {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let pids = process_tree_pids(root_pid);
-    for pid in pids.iter().rev() {
-        if process_exists(*pid) {
+    let mut remaining = pids;
+    remaining.extend(process_tree_pids(root_pid));
+    remaining.sort_unstable();
+    remaining.dedup();
+    for pid in remaining.iter().rev() {
+        if process_is_running(*pid) {
             signal_process(*pid, "KILL");
+            signal_process(*pid, "CONT");
         }
     }
+}
+
+#[cfg(unix)]
+fn freeze_process_tree(root_pid: i32) -> Vec<i32> {
+    let mut frozen = HashSet::new();
+    let mut stable_scans = 0;
+
+    while stable_scans < 2 {
+        let pids = process_tree_pids(root_pid);
+        let mut found_new = false;
+        for pid in pids {
+            if frozen.insert(pid) {
+                signal_process(pid, "STOP");
+                found_new = true;
+            }
+        }
+        if found_new {
+            stable_scans = 0;
+        } else {
+            stable_scans += 1;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut pids = frozen.into_iter().collect::<Vec<_>>();
+    pids.sort_unstable();
+    pids
 }
 
 #[cfg(unix)]
@@ -620,6 +660,22 @@ fn process_exists(pid: i32) -> bool {
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn process_is_running(pid: i32) -> bool {
+    let Ok(output) = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    output
+        .stdout
+        .split(|byte| byte.is_ascii_whitespace())
+        .find(|state| !state.is_empty())
+        .is_some_and(|state| !state.starts_with(b"Z"))
 }
 
 #[cfg(unix)]
@@ -1161,14 +1217,39 @@ fn repo_init_stalled_launch_retry_preserves_absolute_headroom() {
 #[test]
 fn repo_init_cleanup_reaps_recorded_background_agent() {
     let state = TempDir::new().expect("temp fake tmux state");
-    let mut child = Command::new("sh")
-        .args(["-c", "sleep 60 & wait"])
+    let log_dir = persistent_log_dir("repo-init-cleanup-reaps-recorded-background-agent");
+    let log_path = log_dir.join("cleanup.log");
+    let descendant_pids_path = state.path().join("descendant-pids");
+    let mut command = Command::new("sh");
+    command
+        .args([
+            "-c",
+            r#"
+while :; do
+    sleep 60 &
+    printf '%s\n' "$!" >> "$AH_TEST_TMUX_STATE_DIR/descendant-pids"
+    sleep 0.01
+done
+"#,
+        ])
         .env("AH_TEST_TMUX_STATE_DIR", state.path())
-        .spawn()
-        .expect("spawn background agent fixture");
+        .process_group(0);
+    let mut child = command.spawn().expect("spawn background agent fixture");
     let pid = child.id() as i32;
     std::fs::write(state.path().join("last-agent-pid"), pid.to_string())
         .expect("write recorded pid");
+
+    let spawn_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < spawn_deadline {
+        let spawned = std::fs::read_to_string(&descendant_pids_path)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        if spawned >= 5 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     terminate_recorded_background_agent(state.path());
 
@@ -1181,13 +1262,45 @@ fn repo_init_cleanup_reaps_recorded_background_agent() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    if !exited {
-        let _ = child.kill();
+
+    let descendant_pids = std::fs::read_to_string(&descendant_pids_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.parse::<i32>().ok())
+        .collect::<Vec<_>>();
+    let survivors = descendant_pids
+        .iter()
+        .copied()
+        .filter(|pid| process_is_running(*pid))
+        .collect::<Vec<_>>();
+    std::fs::write(
+        &log_path,
+        format!(
+            "root_pid={pid}\nroot_exited={exited}\ndescendant_pids={descendant_pids:?}\nsurvivors={survivors:?}\n"
+        ),
+    )
+    .expect("write cleanup regression log");
+
+    // SAFETY: `process_group(0)` made the fixture root the leader of an
+    // isolated group whose ID is `pid`; this fallback cannot target the test.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
     }
     let _ = child.wait();
 
     assert!(
         exited,
-        "cleanup must terminate recorded fake-tmux background process {pid}"
+        "cleanup must terminate recorded fake-tmux background process {pid}; log={}",
+        log_path.display()
+    );
+    assert!(
+        descendant_pids.len() >= 5,
+        "fixture must create enough descendants to exercise the spawn race; log={}",
+        log_path.display()
+    );
+    assert!(
+        survivors.is_empty(),
+        "cleanup left recorded descendants running: {survivors:?}; log={}",
+        log_path.display()
     );
 }
