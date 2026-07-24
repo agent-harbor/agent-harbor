@@ -492,12 +492,11 @@
         postInstall = ''
           wrapProgram $out/bin/ah --set-default AH_SANDBOX_TOOLS_DIR ${sandbox-tools}
         ''
-        # Only x86_64-linux ships the bundled static-musl remote-session daemon
-        # (the musl build targets x86_64 only; aarch64-linux uses the on-target
-        # `--daemon-url` download path). Gating on isx86_64 keeps the aarch64
-        # closure evaluable — referencing the x86_64-only musl package on
-        # aarch64 otherwise fails evaluation (meta.platforms).
-        + pkgs.lib.optionalString (isLinux && isx86_64) ''
+        # Linux packages ship the static-musl daemon built for their own host
+        # architecture. The derivation below supports both x86_64 and aarch64,
+        # so every Linux image can provision remote sessions without an
+        # architecture-specific download fallback.
+        + pkgs.lib.optionalString isLinux ''
           mkdir -p $out/libexec/agent-harbor
           cp ${ah-remote-session-daemon-musl}/bin/ah-remote-session-daemon \
             $out/libexec/agent-harbor/${remoteSessionDaemonArtifact}
