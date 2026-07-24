@@ -23,7 +23,7 @@
  *   },
  * ]);
  *
- * await page.goto(`/?tenant_id=${context.tenantId}`);
+ * await page.goto(`/?org_id=${context.tenantId}`);
  * // ... assertions ...
  * await context.cleanup();
  * ```
@@ -237,7 +237,7 @@ export class TestContext {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        tenant_id: this.tenantId,
+        org_id: this.tenantId,
         project_id: this.projectId,
         method: config.method,
         url_pattern:
@@ -363,7 +363,7 @@ export class TestContext {
 
       return {
         id: sessionId,
-        tenant_id: this.tenantId,
+        org_id: this.tenantId,
         project_id: this.projectId,
         task: session.task || {
           prompt: (session as any).prompt || 'Test task',
@@ -409,7 +409,7 @@ export class TestContext {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        tenant_id: this.tenantId,
+        org_id: this.tenantId,
         project_id: this.projectId,
         sessions: fullSessions,
         drafts: [],
@@ -444,7 +444,7 @@ export class TestContext {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        tenant_id: this.tenantId,
+        org_id: this.tenantId,
         project_id: this.projectId,
         session_id: input.sessionId,
         workspace_dir: input.workspaceDir,
@@ -595,7 +595,7 @@ export class TestContext {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        tenant_id: this.tenantId,
+        org_id: this.tenantId,
         project_id: this.projectId,
         sessions: [],
         drafts: fullDrafts,
@@ -630,7 +630,7 @@ export class TestContext {
    */
   async verifyRequest(matcher: RequestMatcher): Promise<CapturedRequest[]> {
     const params = new URLSearchParams({
-      tenant_id: this.tenantId,
+      org_id: this.tenantId,
     });
     if (this.projectId !== undefined) {
       params.append('project_id', this.projectId);
@@ -661,7 +661,7 @@ export class TestContext {
    */
   async cleanup(): Promise<void> {
     const params = new URLSearchParams({
-      tenant_id: this.tenantId,
+      org_id: this.tenantId,
     });
     if (this.projectId !== undefined) {
       params.append('project_id', this.projectId);
@@ -679,7 +679,7 @@ export class TestContext {
   /**
    * Get query parameters to append to page URLs
    *
-   * Returns an object with tenant_id and project_id that can be used
+   * Returns an object with org_id and project_id that can be used
    * with URLSearchParams or appended to URLs manually.
    *
    * @returns Query parameters object
@@ -689,12 +689,12 @@ export class TestContext {
    * const params = context.getQueryParams();
    * await page.goto(`/?${new URLSearchParams(params)}`);
    * // or
-   * await page.goto(`/?tenant_id=${params.tenant_id}&project_id=${params.project_id}`);
+   * await page.goto(`/?org_id=${params.org_id}&project_id=${params.project_id}`);
    * ```
    */
   getQueryParams(): Record<string, string> {
     const params: Record<string, string> = {
-      tenant_id: this.tenantId,
+      org_id: this.tenantId,
     };
     if (this.projectId !== undefined) {
       params.project_id = this.projectId;

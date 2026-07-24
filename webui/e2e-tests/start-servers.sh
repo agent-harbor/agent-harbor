@@ -105,14 +105,14 @@ echo "Mock REST API server bound on port $MOCK_API_PORT (MOCK_API_BASE_URL=$MOCK
 # Probe a Mock Control endpoint (/__mock__/*), NOT /api/v1/sessions:
 # /__mock__/* only exists on our mock, so a 200 confirms our process (not some
 # foreign server) is answering on the discovered port. /__mock__/requests
-# requires a tenant_id query param (it 400s without one), so we pass a probe
-# tenant to elicit a clean 200.
+# requires an org_id query param (it 400s without one), so we pass a probe
+# org to elicit a clean 200.
 MOCK_READY=""
 for i in {1..10}; do
   if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
     break
   fi
-  if curl -s -o /dev/null -w "%{http_code}" "$MOCK_API_BASE_URL/__mock__/requests?tenant_id=__readiness_probe__" 2>/dev/null | grep -qE "200|405"; then
+  if curl -s -o /dev/null -w "%{http_code}" "$MOCK_API_BASE_URL/__mock__/requests?org_id=__readiness_probe__" 2>/dev/null | grep -qE "200|405"; then
     MOCK_READY=1
     echo "Mock REST API server ready!"
     break
