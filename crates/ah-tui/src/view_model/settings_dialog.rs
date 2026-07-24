@@ -548,12 +548,88 @@ pub struct ExtrasTabState {
     /// The `extras.<name>.enabled` keys a REMOVE cleared (mirrors
     /// `fragment_key_for_remove`).
     pub pending_removes: Vec<String>,
+    /// The gating notice when the Extras defaults surface is unavailable (no live
+    /// server / org, or the endpoint is gated). Mirrors `TeamsTabState::notice`.
+    pub notice: Option<String>,
+    /// A transient one-line status / action-feedback message (load / save errors,
+    /// "updated"). Mirrors `TeamsTabState::status`.
+    pub status: Option<String>,
 }
 
 impl ExtrasTabState {
     /// Number of navigable rows (the enabled + disabled entries for the scope).
     pub fn row_count(&self) -> usize {
         self.editor.entries.len()
+    }
+
+    /// Whether the tab is currently gated to the unavailable notice.
+    pub fn is_gated(&self) -> bool {
+        self.notice.is_some()
+    }
+
+    /// Whether there are accumulated fragment-key edits awaiting a PUT.
+    pub fn has_pending(&self) -> bool {
+        !self.pending_edits.is_empty() || !self.pending_removes.is_empty()
+    }
+
+    /// Gate the tab: hide the enabled set and show the unavailable notice, and drop
+    /// any accumulated edits (they cannot be persisted without a live surface).
+    /// Mirrors `TeamsTabState::apply_gated`.
+    pub fn apply_gated(&mut self) {
+        self.editor.entries.clear();
+        self.editor.effective.clear();
+        self.selected_row = 0;
+        self.disabled_by_user.clear();
+        self.pending_edits.clear();
+        self.pending_removes.clear();
+        self.notice =
+            Some(crate::view_model::extras_defaults::EXTRAS_UNAVAILABLE_NOTICE.to_string());
+    }
+
+    /// Replace the enabled set + effective union from a fresh server read, mapping
+    /// each REST entry (with its EX16 disabled state + options) into the view-model
+    /// and clearing the per-session overlay + pending edits. Mirrors
+    /// `TeamsTabState::apply_teams`.
+    pub fn apply_defaults(
+        &mut self,
+        scope: crate::view_model::extras_defaults::ExtraDefaultsScope,
+        resp: ah_rest_api_contract::ExtraDefaultsResponse,
+    ) {
+        use crate::view_model::extras_defaults::entry_from_rest;
+
+        self.editor.scope = Some(scope);
+        self.editor.entries = resp.enabled.into_iter().map(entry_from_rest).collect();
+        self.editor.effective =
+            resp.effective.unwrap_or_default().into_iter().map(|e| e.name).collect();
+        self.selected_row = 0;
+        self.disabled_by_user.clear();
+        self.pending_edits.clear();
+        self.pending_removes.clear();
+        self.notice = None;
+        self.status = None;
+    }
+
+    /// Drain the accumulated fragment-key edits into the structured
+    /// [`ExtrasEdits`](crate::view_model::extras_defaults::ExtrasEdits) a PUT takes,
+    /// returning `None` when nothing is pending. Mirrors the Teams tab's
+    /// `take_pending_team_intent` drain.
+    pub fn take_pending_intent(
+        &mut self,
+    ) -> Option<crate::view_model::extras_defaults::ExtrasEdits> {
+        if !self.has_pending() {
+            return None;
+        }
+        let intent = crate::view_model::extras_defaults::pending_edits_to_intent(
+            &self.pending_edits,
+            &self.pending_removes,
+        );
+        self.pending_edits.clear();
+        self.pending_removes.clear();
+        if intent.is_empty() {
+            None
+        } else {
+            Some(intent)
+        }
     }
 
     /// The currently selected entry, if any.
@@ -667,6 +743,11 @@ pub struct SettingsDialogState {
     /// the first time the tab is shown and resets this on every tab switch, so
     /// re-entering the tab re-fetches. Not persisted to config.
     pub teams_synced: bool,
+    /// Whether the live dashboard loop has already loaded the Extras tab's per-scope
+    /// defaults for the current visit to that tab (EX17). Mirrors `teams_synced`:
+    /// the loop lazily loads the effective set the first time the tab is shown and
+    /// resets this on every tab switch, so re-entering re-fetches. Not persisted.
+    pub extras_synced: bool,
     /// Whether there are unsaved changes
     pub has_unsaved_changes: bool,
     /// Project root directory (needed for project/repo-user scopes)
@@ -691,6 +772,7 @@ impl SettingsDialogState {
             teams: crate::view_model::team_management::TeamsTabState::default(),
             pending_team_intent: None,
             teams_synced: false,
+            extras_synced: false,
             has_unsaved_changes: false,
             project_root,
             save_confirmation: None,
@@ -976,15 +1058,17 @@ impl SettingsDialogState {
     /// Navigate to next tab
     pub fn next_tab(&mut self) {
         self.active_tab = self.active_tab.next();
-        // Re-fetch the Teams tab's live list the next time it is shown (OT7).
+        // Re-fetch the Teams / Extras tab's live state the next time it is shown.
         self.teams_synced = false;
+        self.extras_synced = false;
     }
 
     /// Navigate to previous tab
     pub fn previous_tab(&mut self) {
         self.active_tab = self.active_tab.previous();
-        // Re-fetch the Teams tab's live list the next time it is shown (OT7).
+        // Re-fetch the Teams / Extras tab's live state the next time it is shown.
         self.teams_synced = false;
+        self.extras_synced = false;
     }
 
     /// Navigate up within the current tab
@@ -2085,6 +2169,16 @@ impl SettingsDialogState {
         &mut self,
     ) -> Option<crate::view_model::team_management::TeamIntent> {
         self.pending_team_intent.take()
+    }
+
+    /// Take the pending Extras-tab edit set, if any (EX17). The TUI loop drains this
+    /// each turn and persists it via `extras_defaults::perform_extras_edits`. Mirrors
+    /// `take_pending_team_intent`; here the fragment-key projection accumulated on
+    /// `self.extras` is drained into the structured PUT edit set.
+    pub fn take_pending_extras_intent(
+        &mut self,
+    ) -> Option<crate::view_model::extras_defaults::ExtrasEdits> {
+        self.extras.take_pending_intent()
     }
 
     /// Handle key capture for keyboard shortcuts

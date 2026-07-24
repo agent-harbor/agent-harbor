@@ -1949,6 +1949,7 @@ record-sessions = true
         teams: Default::default(),
         pending_team_intent: None,
         teams_synced: false,
+        extras_synced: false,
         has_unsaved_changes: false,
         project_root: Some(project_root.clone()),
         save_confirmation: None,
@@ -2946,4 +2947,272 @@ async fn verify_dashboard_drives_team_intent() {
         "no team context must gate the tab, not crash (log: {log_hint})"
     );
     assert_eq!(gated.teams.notice.as_deref(), Some(TEAM_UNAVAILABLE_NOTICE));
+}
+
+// ---------------------------------------------------------------------------
+// EX17 — the Extras defaults tab wired into the live dashboard loop
+// ---------------------------------------------------------------------------
+
+use ah_rest_api_contract::{
+    ExtraDefaultsResponse, ExtraEnablementEntry, ExtraEnablementState, ExtrasWithEntry,
+};
+use ah_tui::view_model::extras_defaults::{
+    EXTRAS_UNAVAILABLE_NOTICE, ExtraDefaultsScope, ExtrasApi, ExtrasApiError,
+};
+
+/// Build an enabled REST Extras entry (with optional per-scope option overrides).
+fn ex17_entry(
+    name: &str,
+    options: Option<std::collections::BTreeMap<String, String>>,
+) -> ExtraEnablementEntry {
+    ExtraEnablementEntry {
+        name: name.to_string(),
+        title: None,
+        affects_sessions: None,
+        state: ExtraEnablementState::Enabled,
+        disabled_reason: None,
+        remediation: None,
+        remediation_file: None,
+        remediation_markdown: None,
+        options,
+    }
+}
+
+/// A fake [`ExtrasApi`] serving a scripted in-memory scope and recording the
+/// add/remove edit set the tab PUTs, so the Extras tab is exercised through the
+/// loop's drive function without a live server. `unavailable` reports the surface
+/// as gated, driving the notice.
+#[derive(Default, Clone)]
+struct FakeExtrasApi {
+    enabled: Arc<Mutex<Vec<ExtraEnablementEntry>>>,
+    calls: Arc<Mutex<Vec<String>>>,
+    last_add: Arc<Mutex<Vec<ExtrasWithEntry>>>,
+    last_remove: Arc<Mutex<Vec<String>>>,
+    unavailable: bool,
+}
+
+impl FakeExtrasApi {
+    fn response(&self, scope: ExtraDefaultsScope) -> ExtraDefaultsResponse {
+        // Snapshot under a single lock: locking `self.enabled` twice in one struct
+        // literal would hold the first guard across the second lock (temporaries
+        // live to end of statement) and deadlock the non-reentrant mutex.
+        let enabled = self.enabled.lock().unwrap().clone();
+        ExtraDefaultsResponse {
+            scope: scope.to_rest(),
+            workspace_id: None,
+            repo_id: None,
+            enabled: enabled.clone(),
+            effective: Some(enabled),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ExtrasApi for FakeExtrasApi {
+    async fn get_extra_defaults(
+        &self,
+        scope: ExtraDefaultsScope,
+        _scope_key: Option<i64>,
+    ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
+        self.calls.lock().unwrap().push("get".to_string());
+        if self.unavailable {
+            return Err(ExtrasApiError::Unavailable("gated".to_string()));
+        }
+        Ok(self.response(scope))
+    }
+
+    async fn set_extra_defaults(
+        &self,
+        add: Vec<ExtrasWithEntry>,
+        remove: Vec<String>,
+        scope: ExtraDefaultsScope,
+        _scope_key: Option<i64>,
+    ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
+        self.calls.lock().unwrap().push("set".to_string());
+        if self.unavailable {
+            return Err(ExtrasApiError::Unavailable("gated".to_string()));
+        }
+        *self.last_add.lock().unwrap() = add.clone();
+        *self.last_remove.lock().unwrap() = remove.clone();
+        {
+            let mut enabled = self.enabled.lock().unwrap();
+            enabled.retain(|e| !remove.contains(&e.name));
+            for a in &add {
+                if let Some(existing) = enabled.iter_mut().find(|e| e.name == a.name) {
+                    if let Some(o) = &a.options {
+                        existing.options = Some(o.clone());
+                    }
+                } else {
+                    enabled.push(ex17_entry(&a.name, a.options.clone()));
+                }
+            }
+        }
+        Ok(self.response(scope))
+    }
+}
+
+/// EX17 — the **live dashboard loop** drives the Extras tab through the `ExtrasApi`
+/// seam. This exercises `dashboard_loop::drive_extras_tab_dialog` — the exact
+/// function `run_dashboard` calls after each key event / on tick — with an injected
+/// fake `ExtrasApi`, proving that: (1) entering the tab loads the per-scope defaults
+/// via the seam, (2) keybinding-produced fragment edits (a toggle-off + an option
+/// override) are drained and PUT by the loop (the fake receives the add/remove set)
+/// and the model reloads, and (3) with no live context the loop degrades to the
+/// gated notice instead of crashing. Mirrors `verify_dashboard_drives_team_intent`.
+// Multi-thread runtime: the loop drive nests `#[async_trait]` boxed futures
+// (perform -> set -> refresh -> get) and the test `FakeExtrasApi` uses a
+// std::sync::Mutex; a single-worker current-thread runtime starves on that
+// combination, whereas the production dashboard loop runs multi-threaded (and
+// the real ExtrasApi holds no lock across .await).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_dashboard_drives_extras_intent() {
+    use ah_tui::dashboard_loop::{ExtrasContext, drive_extras_tab_dialog};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let (mut log, log_path) = common::create_test_log("dashboard_drives_extras_intent");
+    let log_hint = log_path.display().to_string();
+
+    // (0) The Extras tab is wired into the cycle.
+    assert!(
+        SettingsTab::all().contains(&SettingsTab::Extras),
+        "Extras tab must be in SettingsTab::all() (log: {log_hint})"
+    );
+
+    // A fake scope served by the injected `ExtrasApi` seam (no live server).
+    let fake = FakeExtrasApi::default();
+    fake.enabled.lock().unwrap().push(ex17_entry("figma-wireframing", None));
+    fake.enabled.lock().unwrap().push(ex17_entry("repo-stats", None));
+    let ctx = ExtrasContext {
+        api: Arc::new(fake.clone()),
+        org: "org1".to_string(),
+    };
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+    state.active_tab = SettingsTab::Extras;
+
+    // (1) The loop's first pass over the Extras tab loads the defaults via the seam.
+    let changed = drive_extras_tab_dialog(&mut state, Some(&ctx)).await;
+    assert!(
+        changed,
+        "loop's initial Extras-tab sync must report a change (log: {log_hint})"
+    );
+    assert!(
+        fake.calls.lock().unwrap().iter().any(|c| c == "get"),
+        "loop must load Extras defaults through the seam (log: {log_hint})"
+    );
+    assert_eq!(
+        state.extras.editor.entries.len(),
+        2,
+        "loop must populate the enabled set from the seam (log: {log_hint})"
+    );
+    assert!(
+        !state.extras.is_gated(),
+        "a live Extras context must not gate the tab (log: {log_hint})"
+    );
+    assert!(
+        state.extras_synced,
+        "loop must mark the tab synced after the first load (log: {log_hint})"
+    );
+
+    // (2) Keybindings accumulate the fragment projection: move to `repo-stats` and
+    // toggle it OFF (Space), then set a per-scope option override on the selected
+    // `figma-wireframing` row. The loop's next pass drains + PUTs both.
+    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+    assert!(state.handle_key_event(&down, &settings));
+    assert_eq!(
+        state.extras.selected_row, 1,
+        "Down must move the row cursor to repo-stats (log: {log_hint})"
+    );
+    let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
+    assert!(state.handle_key_event(&space, &settings));
+    assert!(
+        !state.extras.is_row_enabled("repo-stats"),
+        "Space must toggle repo-stats off (log: {log_hint})"
+    );
+
+    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::empty());
+    assert!(state.handle_key_event(&up, &settings));
+    assert_eq!(
+        state.extras.selected_row, 0,
+        "Up must move the row cursor back to figma-wireframing (log: {log_hint})"
+    );
+    // Set an option override on the selected figma row (records the
+    // `extras.<name>.options.<key>` fragment edit).
+    assert!(state.extras.set_selected_option("project", "storefront"));
+    assert!(
+        state.extras.has_pending(),
+        "the keybinding edits must be pending before the loop persists them (log: {log_hint})"
+    );
+
+    let changed = drive_extras_tab_dialog(&mut state, Some(&ctx)).await;
+    assert!(
+        changed,
+        "loop must report a change after persisting the edits (log: {log_hint})"
+    );
+    assert!(
+        !state.extras.has_pending(),
+        "loop must drain the pending Extras edits (log: {log_hint})"
+    );
+    assert!(
+        fake.calls.lock().unwrap().iter().any(|c| c == "set"),
+        "loop must PUT the Extras edits through the seam (log: {log_hint})"
+    );
+
+    // The PUT carried the add entry WITH the option override …
+    let add = fake.last_add.lock().unwrap().clone();
+    let figma = add.iter().find(|e| e.name == "figma-wireframing").unwrap_or_else(|| {
+        panic!("PUT must add/update figma-wireframing (log: {log_hint})");
+    });
+    assert_eq!(
+        figma.options.as_ref().and_then(|o| o.get("project")).map(String::as_str),
+        Some("storefront"),
+        "the add entry must carry the option override (log: {log_hint})"
+    );
+    // … and the remove of the toggled-off Extra.
+    assert!(
+        fake.last_remove.lock().unwrap().contains(&"repo-stats".to_string()),
+        "the PUT must remove the toggled-off Extra (log: {log_hint})"
+    );
+
+    // The model reloaded from the seam: repo-stats is gone, figma keeps the option.
+    assert!(
+        state.extras.editor.entries.iter().all(|e| e.name != "repo-stats"),
+        "loop must reload the enabled set after the PUT (log: {log_hint})"
+    );
+    let reloaded_figma = state
+        .extras
+        .editor
+        .entries
+        .iter()
+        .find(|e| e.name == "figma-wireframing")
+        .expect("figma still enabled after reload");
+    assert_eq!(
+        reloaded_figma.options.get("project").map(String::as_str),
+        Some("storefront"),
+        "the reloaded entry must reflect the persisted option (log: {log_hint})"
+    );
+    writeln!(
+        log,
+        "calls after loop drive: {:?}",
+        fake.calls.lock().unwrap()
+    )
+    .expect("write log");
+
+    // (3) No live Extras context → the loop degrades to the gated notice.
+    let mut gated = SettingsDialogState::new(&settings, None);
+    gated.active_tab = SettingsTab::Extras;
+    let changed = drive_extras_tab_dialog(&mut gated, None).await;
+    assert!(
+        changed,
+        "loop must report a change when gating the tab (log: {log_hint})"
+    );
+    assert!(
+        gated.extras.is_gated(),
+        "no Extras context must gate the tab, not crash (log: {log_hint})"
+    );
+    assert_eq!(
+        gated.extras.notice.as_deref(),
+        Some(EXTRAS_UNAVAILABLE_NOTICE)
+    );
 }

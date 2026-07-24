@@ -16,7 +16,14 @@
 //! `specs/Public/Extras-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
 //! Default Editors".
 
+use ah_rest_api_contract::{
+    ExtraDefaultsResponse, ExtraEnablementState, ExtraOptionsScope, ExtrasWithEntry,
+    SetExtraDefaultsRequest,
+};
+use async_trait::async_trait;
 use std::collections::BTreeMap;
+
+use crate::view_model::settings_dialog::ExtrasTabState;
 
 /// The scope a default-set edit lands in — the EX11 `extras` fragment tiers.
 /// Matches the REST client `ExtraOptionsScope` (`org|team|workspace|repo`); the
@@ -82,6 +89,17 @@ impl ExtraDefaultsScope {
             ExtraDefaultsScope::Team => ExtraDefaultsScope::Org,
             ExtraDefaultsScope::Workspace => ExtraDefaultsScope::Team,
             ExtraDefaultsScope::Repo => ExtraDefaultsScope::Workspace,
+        }
+    }
+
+    /// The shared REST-client scope enum (`org|team|workspace|repo`) this picker
+    /// tier maps to for the `GET`/`PUT /api/v1/extras/defaults` seam.
+    pub fn to_rest(&self) -> ExtraOptionsScope {
+        match self {
+            ExtraDefaultsScope::Org => ExtraOptionsScope::Org,
+            ExtraDefaultsScope::Team => ExtraOptionsScope::Team,
+            ExtraDefaultsScope::Workspace => ExtraOptionsScope::Workspace,
+            ExtraDefaultsScope::Repo => ExtraOptionsScope::Repo,
         }
     }
 }
@@ -228,12 +246,444 @@ pub fn fragment_key_for_remove(name: &str) -> String {
     format!("extras.{name}.enabled")
 }
 
+// =============================================================================
+// EX17 — the live `ExtrasApi` seam (mirror of `team_management::TeamApi`)
+// =============================================================================
+//
+// The Extras tab loads + persists per-scope defaults against a real server the
+// same way the Teams tab loads + edits teams: through an injectable async seam
+// backed by `ah_rest_client::RestClient` in production and a fake in tests. Key
+// handling stays synchronous (it accumulates the `extras.<name>.enabled` /
+// `.options.<key>` fragment projection into `ExtrasTabState`); the async apply is
+// the pair of free functions ([`extras_refresh`] / [`perform_extras_edits`]) the
+// dashboard loop and tests drive.
+
+/// The concise gating notice shown when the Extras defaults surface is not
+/// available (no live server / org context, or the endpoint is gated). Mirrors
+/// the Teams tab's `TEAM_UNAVAILABLE_NOTICE`.
+pub const EXTRAS_UNAVAILABLE_NOTICE: &str =
+    "Extras defaults require a running server with an org context.";
+
+/// Error surfaced by the [`ExtrasApi`] seam. `Unavailable` is the graceful-gating
+/// signal (endpoint gated/absent — 403/404/501 — or no server/org context) and
+/// renders as the [`EXTRAS_UNAVAILABLE_NOTICE`]; `Other` is a transient/unexpected
+/// failure surfaced on the status line without hiding the tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtrasApiError {
+    /// The Extras defaults surface is not available for this deployment / caller.
+    Unavailable(String),
+    /// A transient / unexpected error performing the request.
+    Other(String),
+}
+
+/// Map a `RestClientError` to an [`ExtrasApiError`], routing the gating status
+/// codes (403 / 404 / 501) and auth failures to `Unavailable` so the tab degrades
+/// to its notice instead of erroring.
+impl From<ah_rest_client::RestClientError> for ExtrasApiError {
+    fn from(err: ah_rest_client::RestClientError) -> Self {
+        use ah_rest_client::RestClientError;
+        match &err {
+            RestClientError::ServerError { status, .. } => {
+                let code = status.as_u16();
+                if code == 403 || code == 404 || code == 501 {
+                    ExtrasApiError::Unavailable(err.to_string())
+                } else {
+                    ExtrasApiError::Other(err.to_string())
+                }
+            }
+            RestClientError::Auth(_) => ExtrasApiError::Unavailable(err.to_string()),
+            _ => ExtrasApiError::Other(err.to_string()),
+        }
+    }
+}
+
+/// The async seam the Extras tab drives. Backed by `ah_rest_client::RestClient` in
+/// production (the impl below) and a fake in tests. Each method maps 1:1 onto the
+/// typed `ah-rest-client` extras method — no reimplemented HTTP.
+#[async_trait]
+pub trait ExtrasApi: Send + Sync {
+    /// Read a scope's effective enabled set + per-scope option overrides (+ the
+    /// computed effective UNION). `scope_key` is the workspace/repo id for the
+    /// finer scopes (`None` for org/team, which carry no numeric key).
+    async fn get_extra_defaults(
+        &self,
+        scope: ExtraDefaultsScope,
+        scope_key: Option<i64>,
+    ) -> Result<ExtraDefaultsResponse, ExtrasApiError>;
+
+    /// Add/remove Extras at a scope (removals win), each add carrying its
+    /// per-scope option overrides, and return the updated view.
+    async fn set_extra_defaults(
+        &self,
+        add: Vec<ExtrasWithEntry>,
+        remove: Vec<String>,
+        scope: ExtraDefaultsScope,
+        scope_key: Option<i64>,
+    ) -> Result<ExtraDefaultsResponse, ExtrasApiError>;
+}
+
+/// Split a scope key into the `(workspace_id, repo_id)` pair the REST client takes:
+/// the key is the workspace id at `Workspace`, the repo id at `Repo`, and unused at
+/// the `Org`/`Team` tiers.
+fn split_scope_key(scope: ExtraDefaultsScope, key: Option<i64>) -> (Option<i64>, Option<i64>) {
+    match scope {
+        ExtraDefaultsScope::Workspace => (key, None),
+        ExtraDefaultsScope::Repo => (None, key),
+        _ => (None, None),
+    }
+}
+
+#[async_trait]
+impl ExtrasApi for ah_rest_client::RestClient {
+    async fn get_extra_defaults(
+        &self,
+        scope: ExtraDefaultsScope,
+        scope_key: Option<i64>,
+    ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
+        let (workspace_id, repo_id) = split_scope_key(scope, scope_key);
+        Ok(ah_rest_client::RestClient::get_extra_defaults(
+            self,
+            scope.to_rest(),
+            workspace_id,
+            repo_id,
+        )
+        .await?)
+    }
+
+    async fn set_extra_defaults(
+        &self,
+        add: Vec<ExtrasWithEntry>,
+        remove: Vec<String>,
+        scope: ExtraDefaultsScope,
+        scope_key: Option<i64>,
+    ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
+        let (workspace_id, repo_id) = split_scope_key(scope, scope_key);
+        let request = SetExtraDefaultsRequest {
+            scope: scope.to_rest(),
+            workspace_id,
+            repo_id,
+            add,
+            remove,
+        };
+        Ok(ah_rest_client::RestClient::set_extra_defaults(self, &request).await?)
+    }
+}
+
+/// The structured add/remove edit set a `PUT /api/v1/extras/defaults` takes,
+/// reconstructed from the accumulated fragment-key projection. This is the Extras
+/// analog of `team_management::TeamIntent` — the discrete async action the loop
+/// drains and performs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtrasEdits {
+    /// Extras to add to (or update in) the scope's enabled set, with options.
+    pub add: Vec<ExtrasWithEntry>,
+    /// Extra names to remove from the scope's enabled set.
+    pub remove: Vec<String>,
+}
+
+impl ExtrasEdits {
+    /// Whether this edit set carries nothing to apply.
+    pub fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.remove.is_empty()
+    }
+}
+
+/// Reconstruct the structured [`ExtrasEdits`] a PUT takes from the accumulated
+/// `extras.<name>.enabled` / `extras.<name>.options.<key>` fragment-key projection
+/// the Extras tab keybindings produce. Adds are grouped by Extra name (first-seen
+/// order) with their option overrides; removes are the names whose `enabled` key
+/// was cleared. When a name is BOTH re-enabled and removed in the same batch (a
+/// toggle-off-then-on), the add supersedes so the PUT reflects the user's final
+/// intent — a raw remove would otherwise win server-side (removals win).
+pub fn pending_edits_to_intent(
+    pending_edits: &[(String, String)],
+    pending_removes: &[String],
+) -> ExtrasEdits {
+    let mut order: Vec<String> = Vec::new();
+    let mut options: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+
+    fn ensure(
+        order: &mut Vec<String>,
+        options: &mut BTreeMap<String, BTreeMap<String, String>>,
+        name: &str,
+    ) {
+        if !options.contains_key(name) {
+            order.push(name.to_string());
+            options.insert(name.to_string(), BTreeMap::new());
+        }
+    }
+
+    for (key, value) in pending_edits {
+        let Some(rest) = key.strip_prefix("extras.") else {
+            continue;
+        };
+        if let Some(name) = rest.strip_suffix(".enabled") {
+            ensure(&mut order, &mut options, name);
+        } else if let Some((name, opt_key)) = rest.split_once(".options.") {
+            ensure(&mut order, &mut options, name);
+            if let Some(opts) = options.get_mut(name) {
+                opts.insert(opt_key.to_string(), value.clone());
+            }
+        }
+    }
+
+    let add: Vec<ExtrasWithEntry> = order
+        .iter()
+        .map(|name| {
+            let opts = options.get(name).cloned().unwrap_or_default();
+            ExtrasWithEntry {
+                name: name.clone(),
+                version: None,
+                options: if opts.is_empty() { None } else { Some(opts) },
+            }
+        })
+        .collect();
+
+    let added: std::collections::BTreeSet<&String> = order.iter().collect();
+    let mut remove: Vec<String> = Vec::new();
+    for key in pending_removes {
+        if let Some(name) = key.strip_prefix("extras.").and_then(|r| r.strip_suffix(".enabled")) {
+            let name = name.to_string();
+            // The final re-enable supersedes an earlier remove of the same Extra.
+            if !added.contains(&name) && !remove.contains(&name) {
+                remove.push(name);
+            }
+        }
+    }
+
+    ExtrasEdits { add, remove }
+}
+
+/// (Re)load the effective enabled set + options at the tab's current scope into
+/// [`ExtrasTabState`], gating on `Unavailable`. Mirrors `teams_refresh`.
+pub async fn extras_refresh(state: &mut ExtrasTabState, api: &dyn ExtrasApi) {
+    let scope = state.editor.scope.unwrap_or(ExtraDefaultsScope::Org);
+    match api.get_extra_defaults(scope, None).await {
+        Ok(resp) => state.apply_defaults(scope, resp),
+        Err(ExtrasApiError::Unavailable(_)) => state.apply_gated(),
+        Err(ExtrasApiError::Other(e)) => {
+            state.status = Some(format!("Failed to load Extras defaults: {e}"))
+        }
+    }
+}
+
+/// PUT a drained [`ExtrasEdits`] set to the current scope, then reload the scope so
+/// the tab reflects the persisted state. Mirrors `perform_team_intent`.
+pub async fn perform_extras_edits(
+    state: &mut ExtrasTabState,
+    api: &dyn ExtrasApi,
+    intent: ExtrasEdits,
+) {
+    let scope = state.editor.scope.unwrap_or(ExtraDefaultsScope::Org);
+    match api.set_extra_defaults(intent.add, intent.remove, scope, None).await {
+        Ok(_) => {
+            state.status = Some("Extras defaults updated".to_string());
+            extras_refresh(state, api).await;
+        }
+        Err(ExtrasApiError::Unavailable(_)) => state.apply_gated(),
+        Err(ExtrasApiError::Other(e)) => {
+            state.status = Some(format!("Failed to update Extras defaults: {e}"))
+        }
+    }
+}
+
+/// Convert a REST `ExtraEnablementEntry` into the view-model [`ExtraDefaultEntry`],
+/// mapping the EX16 disabled state + its remediation. Used by
+/// `ExtrasTabState::apply_defaults`.
+pub fn entry_from_rest(entry: ah_rest_api_contract::ExtraEnablementEntry) -> ExtraDefaultEntry {
+    let state = match entry.state {
+        ExtraEnablementState::Enabled => ExtraEntryState::Enabled,
+        ExtraEnablementState::Disabled => ExtraEntryState::Disabled {
+            reason: entry.disabled_reason,
+            remediation: entry.remediation_markdown.or(entry.remediation),
+        },
+    };
+    ExtraDefaultEntry {
+        name: entry.name,
+        title: entry.title,
+        state,
+        options: entry.options.unwrap_or_default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view_model::settings_dialog::ExtrasTabState;
+    use std::sync::{Arc, Mutex};
 
     fn opts(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// Build an enabled REST entry (with optional per-scope option overrides) for
+    /// the fake seam.
+    fn rest_entry(
+        name: &str,
+        options: Option<BTreeMap<String, String>>,
+    ) -> ah_rest_api_contract::ExtraEnablementEntry {
+        ah_rest_api_contract::ExtraEnablementEntry {
+            name: name.to_string(),
+            title: None,
+            affects_sessions: None,
+            state: ExtraEnablementState::Enabled,
+            disabled_reason: None,
+            remediation: None,
+            remediation_file: None,
+            remediation_markdown: None,
+            options,
+        }
+    }
+
+    /// A fake [`ExtrasApi`] serving a scripted in-memory scope + recording calls, so
+    /// the Extras tab is exercised without a live server. `unavailable` reports the
+    /// surface as gated (drives the notice).
+    #[derive(Default, Clone)]
+    struct FakeExtrasApi {
+        enabled: Arc<Mutex<Vec<ah_rest_api_contract::ExtraEnablementEntry>>>,
+        effective: Arc<Mutex<Vec<ah_rest_api_contract::ExtraEnablementEntry>>>,
+        calls: Arc<Mutex<Vec<String>>>,
+        last_add: Arc<Mutex<Vec<ExtrasWithEntry>>>,
+        last_remove: Arc<Mutex<Vec<String>>>,
+        unavailable: bool,
+    }
+
+    impl FakeExtrasApi {
+        fn response(&self, scope: ExtraDefaultsScope) -> ExtraDefaultsResponse {
+            ExtraDefaultsResponse {
+                scope: scope.to_rest(),
+                workspace_id: None,
+                repo_id: None,
+                enabled: self.enabled.lock().unwrap().clone(),
+                effective: Some(self.effective.lock().unwrap().clone()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ExtrasApi for FakeExtrasApi {
+        async fn get_extra_defaults(
+            &self,
+            scope: ExtraDefaultsScope,
+            _scope_key: Option<i64>,
+        ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
+            self.calls.lock().unwrap().push("get".to_string());
+            if self.unavailable {
+                return Err(ExtrasApiError::Unavailable("gated".to_string()));
+            }
+            Ok(self.response(scope))
+        }
+
+        async fn set_extra_defaults(
+            &self,
+            add: Vec<ExtrasWithEntry>,
+            remove: Vec<String>,
+            scope: ExtraDefaultsScope,
+            _scope_key: Option<i64>,
+        ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
+            self.calls.lock().unwrap().push("set".to_string());
+            if self.unavailable {
+                return Err(ExtrasApiError::Unavailable("gated".to_string()));
+            }
+            *self.last_add.lock().unwrap() = add.clone();
+            *self.last_remove.lock().unwrap() = remove.clone();
+            {
+                let mut enabled = self.enabled.lock().unwrap();
+                enabled.retain(|e| !remove.contains(&e.name));
+                for a in &add {
+                    if let Some(existing) = enabled.iter_mut().find(|e| e.name == a.name) {
+                        if let Some(o) = &a.options {
+                            existing.options = Some(o.clone());
+                        }
+                    } else {
+                        enabled.push(rest_entry(&a.name, a.options.clone()));
+                    }
+                }
+            }
+            Ok(self.response(scope))
+        }
+    }
+
+    #[test]
+    fn scope_maps_to_rest_enum() {
+        assert_eq!(ExtraDefaultsScope::Org.to_rest(), ExtraOptionsScope::Org);
+        assert_eq!(ExtraDefaultsScope::Repo.to_rest(), ExtraOptionsScope::Repo);
+    }
+
+    #[test]
+    fn pending_projection_reconstructs_add_with_options_and_remove() {
+        let edits = vec![
+            (
+                "extras.figma-wireframing.enabled".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "extras.figma-wireframing.options.project".to_string(),
+                "storefront".to_string(),
+            ),
+        ];
+        let removes = vec!["extras.legacy-linter.enabled".to_string()];
+        let intent = pending_edits_to_intent(&edits, &removes);
+        assert_eq!(intent.add.len(), 1);
+        assert_eq!(intent.add[0].name, "figma-wireframing");
+        assert_eq!(
+            intent.add[0].options.as_ref().unwrap().get("project").map(String::as_str),
+            Some("storefront")
+        );
+        assert_eq!(intent.remove, vec!["legacy-linter".to_string()]);
+    }
+
+    #[test]
+    fn toggle_off_then_on_supersedes_the_remove() {
+        // A toggle-off-then-on records BOTH a remove and a re-enable of the same
+        // Extra; the add must win so the removals-win server rule doesn't clobber it.
+        let edits = vec![(
+            "extras.figma-wireframing.enabled".to_string(),
+            "true".to_string(),
+        )];
+        let removes = vec!["extras.figma-wireframing.enabled".to_string()];
+        let intent = pending_edits_to_intent(&edits, &removes);
+        assert!(intent.remove.is_empty());
+        assert_eq!(intent.add.len(), 1);
+        assert_eq!(intent.add[0].name, "figma-wireframing");
+    }
+
+    #[tokio::test]
+    async fn refresh_loads_then_perform_persists() {
+        let fake = FakeExtrasApi::default();
+        fake.enabled.lock().unwrap().push(rest_entry(
+            "figma-wireframing",
+            Some(opts(&[("project", "storefront")])),
+        ));
+        fake.effective.lock().unwrap().push(rest_entry("org-wide-guardrails", None));
+
+        let mut state = ExtrasTabState::default();
+        extras_refresh(&mut state, &fake).await;
+        assert!(!state.is_gated());
+        assert_eq!(state.editor.entries.len(), 1);
+        assert_eq!(state.editor.entries[0].name, "figma-wireframing");
+        assert!(state.editor.effective.contains(&"org-wide-guardrails".to_string()));
+
+        // Persisting an add reaches the seam and reloads the tab.
+        let intent = ExtrasEdits {
+            add: vec![ExtrasWithEntry::name("repo-stats")],
+            remove: vec![],
+        };
+        perform_extras_edits(&mut state, &fake, intent).await;
+        assert!(fake.calls.lock().unwrap().iter().any(|c| c == "set"));
+        assert!(state.editor.entries.iter().any(|e| e.name == "repo-stats"));
+    }
+
+    #[tokio::test]
+    async fn unavailable_gates_to_notice() {
+        let fake = FakeExtrasApi {
+            unavailable: true,
+            ..Default::default()
+        };
+        let mut state = ExtrasTabState::default();
+        extras_refresh(&mut state, &fake).await;
+        assert!(state.is_gated());
+        assert_eq!(state.notice.as_deref(), Some(EXTRAS_UNAVAILABLE_NOTICE));
     }
 
     #[test]

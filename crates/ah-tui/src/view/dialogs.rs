@@ -843,6 +843,19 @@ fn render_extras_tab(
         Line::from(""),
     ];
 
+    // When the Extras defaults surface is gated (no live server / org, or the
+    // endpoint is unavailable) render the concise notice instead of the editor —
+    // mirroring the Teams tab's gating.
+    if let Some(notice) = &extras.notice {
+        lines.push(Line::from(vec![Span::styled(
+            format!("  {notice}"),
+            Style::default().fg(theme.warning).italic(),
+        )]));
+        let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+        frame.render_widget(content, area);
+        return;
+    }
+
     // Scope picker row (org|team|workspace|repo), highlighting the selection.
     let mut scope_spans = vec![Span::styled("  Scope: ", Style::default().fg(theme.muted))];
     for scope in ExtraDefaultsScope::all() {
