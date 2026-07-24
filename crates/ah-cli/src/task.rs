@@ -3405,20 +3405,44 @@ mod tests {
     }
 
     struct ZfsSnapshotCleanup {
-        snapshot_ids: Vec<String>,
+        snapshots: Vec<ah_fs_snapshots::SnapshotRef>,
     }
 
     impl ZfsSnapshotCleanup {
-        fn new(snapshot_ids: Vec<String>) -> Self {
-            Self { snapshot_ids }
+        fn new(snapshots: Vec<ah_fs_snapshots::SnapshotRef>) -> Self {
+            Self { snapshots }
+        }
+
+        fn cleanup(mut self) -> Result<()> {
+            use ah_fs_snapshots::FsSnapshotProvider;
+
+            let provider = ah_fs_snapshots::ZfsProvider::new();
+            while let Some(snapshot) = self.snapshots.last() {
+                provider.delete_snapshot(snapshot).map_err(|error| {
+                    anyhow::anyhow!(
+                        "failed to delete test ZFS snapshot {}: {}",
+                        snapshot.id,
+                        error
+                    )
+                })?;
+                self.snapshots.pop();
+            }
+            Ok(())
         }
     }
 
     impl Drop for ZfsSnapshotCleanup {
         fn drop(&mut self) {
+            use ah_fs_snapshots::FsSnapshotProvider;
+
             let provider = ah_fs_snapshots::ZfsProvider::new();
-            for snapshot_id in &self.snapshot_ids {
-                let _ = provider.cleanup(snapshot_id);
+            for snapshot in self.snapshots.drain(..).rev() {
+                if let Err(error) = provider.delete_snapshot(&snapshot) {
+                    eprintln!(
+                        "failed to delete test ZFS snapshot {} during unwind: {}",
+                        snapshot.id, error
+                    );
+                }
             }
         }
     }
@@ -6595,9 +6619,9 @@ exit {}
             .into_iter()
             .filter(|snapshot| !baseline_snapshot_ids.contains(&snapshot.snapshot.id))
             .collect();
-        let cleanup_ids: Vec<String> =
-            new_snapshots.iter().map(|snapshot| snapshot.snapshot.id.clone()).collect();
-        let _snapshot_cleanup = ZfsSnapshotCleanup::new(cleanup_ids);
+        let cleanup_snapshots: Vec<_> =
+            new_snapshots.iter().map(|snapshot| snapshot.snapshot.clone()).collect();
+        let snapshot_cleanup = ZfsSnapshotCleanup::new(cleanup_snapshots);
 
         eprintln!(
             "Found {} new ZFS snapshots for the session (baseline={}, log={})",
@@ -6634,6 +6658,13 @@ exit {}
                 "Snapshot should have a valid creation timestamp"
             );
         }
+
+        snapshot_cleanup.cleanup()?;
+        let final_snapshot_ids = zfs_snapshot_ids_for(&repo_dir)?;
+        assert_eq!(
+            final_snapshot_ids, baseline_snapshot_ids,
+            "the checkpoint integration test must restore the exact baseline ZFS snapshot inventory"
+        );
 
         // Cleanup: remove the test directory
         let _ = std::fs::remove_dir_all(&repo_dir);
