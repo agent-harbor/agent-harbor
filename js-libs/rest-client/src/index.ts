@@ -587,10 +587,7 @@ export {
   remediationMarkdown,
   buildDisabledCard,
 } from './extras-disabled-card.js';
-export type {
-  ExtraStateBadge,
-  DisabledExtraCard,
-} from './extras-disabled-card.js';
+export type { ExtraStateBadge, DisabledExtraCard } from './extras-disabled-card.js';
 
 // EX13 — the schema-driven options form model (settings + launch dialogs)
 export {

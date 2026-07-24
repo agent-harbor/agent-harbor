@@ -118,7 +118,9 @@ describe('verify_extras_defaults_and_reload_round_trip', () => {
     const [url, init] = fetchMock.mock.calls[0]!;
     expect(url).toBe('http://localhost:8080/api/v1/config/reload');
     expect((init as RequestInit).method).toBe('POST');
-    expect(JSON.parse((init as RequestInit).body as string)).toEqual({ subsystems: ['marketplace'] });
+    expect(JSON.parse((init as RequestInit).body as string)).toEqual({
+      subsystems: ['marketplace'],
+    });
   });
 
   it('reloads all subsystems when none are named (empty body)', async () => {

@@ -42,9 +42,7 @@ function pieceSummary(extra: MarketplaceExtraSummary): {
 }
 
 export function MarketplaceFramework() {
-  const [catalog, { mutate: mutateCatalog }] = createResource(() =>
-    apiClient.browseMarketplace(),
-  );
+  const [catalog, { mutate: mutateCatalog }] = createResource(() => apiClient.browseMarketplace());
   const [effective, { refetch: refetchEffective }] = createResource<ExtrasListResponse>(() =>
     apiClient.listExtras(),
   );
@@ -123,8 +121,8 @@ export function MarketplaceFramework() {
         <div>
           <h1 class="text-2xl font-bold text-heading">Marketplace</h1>
           <p class="mt-1 text-sm text-secondary">
-            Browse the offered catalog and install an Extra in-product. Installing lands the
-            Extra's agent pieces and its workspace UI surfaces under the one install path.
+            Browse the offered catalog and install an Extra in-product. Installing lands the Extra's
+            agent pieces and its workspace UI surfaces under the one install path.
           </p>
         </div>
         <div class="flex items-center gap-2">
@@ -190,7 +188,10 @@ export function MarketplaceFramework() {
                           </Show>
                         </div>
                         <p class="mt-1 text-xs text-secondary">{extra.description}</p>
-                        <div class="mt-2 flex flex-wrap gap-1.5" data-testid={`pieces-${extra.name}`}>
+                        <div
+                          class="mt-2 flex flex-wrap gap-1.5"
+                          data-testid={`pieces-${extra.name}`}
+                        >
                           <For each={pieces.agent}>
                             {p => (
                               <span class="rounded bg-brand/15 px-1.5 py-0.5 text-[11px] text-brand">
@@ -244,9 +245,7 @@ export function MarketplaceFramework() {
 
       <div class="rounded-xl border border-default bg-surface-overlay p-4">
         <h2 class="text-sm font-semibold text-heading">Effective default Extras</h2>
-        <p class="mt-1 text-xs text-secondary">
-          The layered enabled set installs reflect into.
-        </p>
+        <p class="mt-1 text-xs text-secondary">The layered enabled set installs reflect into.</p>
         <div class="mt-2 flex flex-wrap gap-1.5" data-testid="effective-set">
           <For
             each={effective()?.default ?? []}

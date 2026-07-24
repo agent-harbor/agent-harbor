@@ -12,11 +12,7 @@ import { Show, For, createSignal } from 'solid-js';
 import { SchedulingSubSection } from './SchedulingSubSection.js';
 import type { SchedulingVM } from '../../../viewmodel/scheduling-vm.js';
 import { buildOptionsForm } from '@agent-harbor/rest-client';
-import type {
-  ExtraOptionSchema,
-  ExtrasRequest,
-  ExtrasWithEntry,
-} from '@agent-harbor/rest-client';
+import type { ExtraOptionSchema, ExtrasRequest, ExtrasWithEntry } from '@agent-harbor/rest-client';
 
 /**
  * One Extra the launch dialog offers as a PER-TASK session toggle (EX13/EX17).
@@ -341,7 +337,9 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                           </div>
                           {/* EX13 schema-driven per-task option overrides, shown
                               only while the Extra is enabled for this task. */}
-                          <Show when={extraEnabled(extra) && (extra.optionsSchema?.length ?? 0) > 0}>
+                          <Show
+                            when={extraEnabled(extra) && (extra.optionsSchema?.length ?? 0) > 0}
+                          >
                             <div class="space-y-2 border-l border-bdr pl-3">
                               <For each={buildOptionsForm(extra.optionsSchema ?? [])}>
                                 {field => (

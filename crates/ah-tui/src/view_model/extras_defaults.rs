@@ -1,3 +1,6 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! EX17 — the TUI mirror of the WebUI per-scope Extras **default editors**.
 //!
 //! Mirrors `webui/app/src/routes/(app)/settings.tsx` `ExtrasDefaultEditors`: a

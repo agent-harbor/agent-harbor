@@ -1292,8 +1292,7 @@ function ExtrasDefaultEditors() {
     setError(null);
     try {
       const options = parseOptionsInput(newOptions());
-      const entry =
-        Object.keys(options).length > 0 ? { name, options } : { name };
+      const entry = Object.keys(options).length > 0 ? { name, options } : { name };
       await apiClient.setExtraDefaults({ scope: scope(), add: [entry] });
       setNewName('');
       setNewOptions('');

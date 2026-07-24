@@ -123,7 +123,7 @@ fn verify_removal_pins_disabled_key_with_remediation() {
     // The org pin held during the merge: `disabled` stays `true`.
     assert_eq!(resolved.json["extras"][NAME]["disabled"], J::Bool(true));
     // And the Extra is therefore absent from the effective enabled set.
-    assert!(!effective_enabled_set(&resolved.json).contains(&NAME.to_string()));
+    assert!(!effective_enabled_set(&resolved.json).contains(NAME));
 
     // ── Re-add clears the disabled keys (enabling key resumes governing) ────
     let (mut document, mut enforced) = (document, enforced);
@@ -136,7 +136,7 @@ fn verify_removal_pins_disabled_key_with_remediation() {
     assert!(!enforced.contains(&disabled_key(NAME)));
     // The enabling key is retained → the Extra is enabled again.
     assert_eq!(document["extras"][NAME]["enabled"], J::Bool(true));
-    assert!(effective_enabled_set(&document).contains(&NAME.to_string()));
+    assert!(effective_enabled_set(&document).contains(NAME));
 
     // ── Explicit removal clears BOTH the disabled keys and the enabling key ──
     // Re-disable, then explicitly remove.

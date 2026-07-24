@@ -25,8 +25,9 @@ const getUserPreferences = vi.hoisted(() => vi.fn());
 const getVoiceTtsBackends = vi.hoisted(() => vi.fn());
 
 vi.mock('~/lib/api', async () => {
-  const actual =
-    await vi.importActual<typeof import('@agent-harbor/rest-client')>('@agent-harbor/rest-client');
+  const actual = await vi.importActual<typeof import('@agent-harbor/rest-client')>(
+    '@agent-harbor/rest-client',
+  );
   return {
     // The real EX16 disabled-card model — the editor surfaces genuine cards.
     buildDisabledCard: actual.buildDisabledCard,

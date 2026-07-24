@@ -155,9 +155,7 @@ describe('verify_webui_marketplace_install_over_unified_model', () => {
     fireEvent.click(screen.getByText('Reload catalog'));
 
     // The admin-gated general config reload targets the marketplace subsystem.
-    await waitFor(() =>
-      expect(reloadConfig).toHaveBeenCalledWith({ subsystems: ['marketplace'] }),
-    );
+    await waitFor(() => expect(reloadConfig).toHaveBeenCalledWith({ subsystems: ['marketplace'] }));
     // Browse now reflects the reloaded offered catalog (EX15).
     await waitFor(() => expect(screen.getByText('Repository Stats')).toBeTruthy());
   });

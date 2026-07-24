@@ -22,7 +22,13 @@ import { TeamManagementPage } from '@agent-harbor/platform-contract/team';
 import type { TeamManagementApi } from '@agent-harbor/platform-contract/team';
 
 const ORG = 'org-1';
-const TEAM = { id: 't-1', name: 'Platform Team', slug: 'platform-team', status: 'active', memberCount: 1 };
+const TEAM = {
+  id: 't-1',
+  name: 'Platform Team',
+  slug: 'platform-team',
+  status: 'active',
+  memberCount: 1,
+};
 
 /**
  * Builds a fake `TeamManagementApi` backed by mutable fixtures + `vi.fn()` spies.
@@ -41,17 +47,22 @@ function makeApi() {
 
   const listTeamMembers = vi.fn(async () => [...teamMembers]);
   const listMembers = vi.fn(async () => [...orgMembers]);
-  const listWorkspaces = vi.fn(async () => [
-    { id: 'w-1', name: 'Backend', slug: 'backend' },
-  ]);
+  const listWorkspaces = vi.fn(async () => [{ id: 'w-1', name: 'Backend', slug: 'backend' }]);
   const listExecutors = vi.fn(async () => [
     { id: 'e-1', name: null, machineClass: 'std-4', region: 'us-east-1', status: 'running' },
   ]);
-  const addTeamMember = vi.fn(async (_o: string, _t: string, data: { userId: string; role?: string }) => {
-    const src = orgMembers.find(m => m.userId === data.userId)!;
-    teamMembers.push({ userId: src.userId, email: src.email, name: src.name, role: data.role ?? 'member' });
-    return teamMembers[teamMembers.length - 1];
-  });
+  const addTeamMember = vi.fn(
+    async (_o: string, _t: string, data: { userId: string; role?: string }) => {
+      const src = orgMembers.find(m => m.userId === data.userId)!;
+      teamMembers.push({
+        userId: src.userId,
+        email: src.email,
+        name: src.name,
+        role: data.role ?? 'member',
+      });
+      return teamMembers[teamMembers.length - 1];
+    },
+  );
   const inviteToTeam = vi.fn(async () => ({ id: 'inv-1' }));
   const moveWorkspace = vi.fn(async () => undefined);
   const enrollTeamExecutor = vi.fn(async () => undefined);
@@ -129,9 +140,7 @@ describe('verify_team_management_page_expanded_flows', () => {
       }),
     );
     // Roster refreshed (listTeamMembers re-fetched after the add).
-    await waitFor(() =>
-      expect(spies.listTeamMembers.mock.calls.length).toBeGreaterThan(roLen),
-    );
+    await waitFor(() => expect(spies.listTeamMembers.mock.calls.length).toBeGreaterThan(roLen));
   });
 
   it('invites a brand-new person by email into the org and the team', async () => {
@@ -171,14 +180,10 @@ describe('verify_team_management_page_expanded_flows', () => {
   it('enrolls then revokes an executor for the team', async () => {
     const spies = await renderExpanded();
     fireEvent.click(screen.getByTestId('enroll-executor-button'));
-    await waitFor(() =>
-      expect(spies.enrollTeamExecutor).toHaveBeenCalledWith(ORG, TEAM.id, 'e-1'),
-    );
+    await waitFor(() => expect(spies.enrollTeamExecutor).toHaveBeenCalledWith(ORG, TEAM.id, 'e-1'));
     await waitFor(() => expect(screen.getByTestId('executor-enrolled-badge')).toBeTruthy());
 
     fireEvent.click(screen.getByTestId('revoke-executor-button'));
-    await waitFor(() =>
-      expect(spies.revokeTeamExecutor).toHaveBeenCalledWith(ORG, TEAM.id, 'e-1'),
-    );
+    await waitFor(() => expect(spies.revokeTeamExecutor).toHaveBeenCalledWith(ORG, TEAM.id, 'e-1'));
   });
 });

@@ -74,9 +74,9 @@ describe('verify_disabled_ui_plugin_renders_remediation_card', () => {
       '## Panel removed\nInstall the replacement Extra from the marketplace.',
     );
     // File set but markdown not yet resolved → fall back to the inline string.
-    expect(
-      remediationMarkdown({ ...DISABLED_UI_PLUGIN, remediationMarkdown: undefined }),
-    ).toBe('inline fallback');
+    expect(remediationMarkdown({ ...DISABLED_UI_PLUGIN, remediationMarkdown: undefined })).toBe(
+      'inline fallback',
+    );
     // No file → the inline remediation string.
     expect(remediationMarkdown(DISABLED_SESSION)).toBe(
       'Navigate to https://example.com/extras/figma to install the replacement.',
@@ -106,9 +106,7 @@ describe('verify_disabled_ui_plugin_renders_remediation_card', () => {
     const listBody = { extras: [ENABLED, DISABLED_SESSION, DISABLED_UI_PLUGIN] };
     const fetchMock = vi.fn(async () => jsonResponse(listBody));
 
-    const response = await (fetchMock as typeof fetch)(
-      'http://localhost:8080/api/v1/extras',
-    );
+    const response = await (fetchMock as typeof fetch)('http://localhost:8080/api/v1/extras');
     const raw = (await response.json()) as { extras: ExtraEnablementEntry[] };
     const cards = raw.extras
       .map(buildDisabledCard)

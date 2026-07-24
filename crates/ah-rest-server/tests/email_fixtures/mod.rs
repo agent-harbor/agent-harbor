@@ -161,7 +161,7 @@ impl MailpitFixture {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let log_path = log_dir.join(format!("mailpit-{http_port}-{stamp}.log"));
 
-        let child = Command::new(&bin)
+        let child = Command::new(bin)
             .arg("--smtp")
             .arg(&smtp_bind)
             .arg("--listen")
