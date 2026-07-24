@@ -50,6 +50,13 @@ struct Args {
     /// Symbols for scenario rule evaluation (KEY=VAL). Repeatable.
     #[arg(long = "scenario-define", value_name = "KEY=VAL", action = clap::ArgAction::Append)]
     scenario_defines: Vec<String>,
+
+    /// Disable automatic scenario discovery from ./tests/scenarios/webui.
+    ///
+    /// Explicit --scenario arguments and AH_SCENARIO_DIR still take precedence.
+    /// This is useful for callers that need the mock-control session store.
+    #[arg(long)]
+    no_default_scenarios: bool,
 }
 
 #[tokio::main]
@@ -86,10 +93,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         playback.scenario_files = args.scenarios.clone();
     } else if let Ok(env_path) = std::env::var("AH_SCENARIO_DIR") {
         playback.scenario_files.push(PathBuf::from(env_path));
-    } else if let Ok(cwd) = std::env::current_dir() {
-        let default_dir = cwd.join("tests/scenarios/webui");
-        if default_dir.exists() {
-            playback.scenario_files.push(default_dir);
+    } else if !args.no_default_scenarios {
+        if let Ok(cwd) = std::env::current_dir() {
+            let default_dir = cwd.join("tests/scenarios/webui");
+            if default_dir.exists() {
+                playback.scenario_files.push(default_dir);
+            }
         }
     }
 

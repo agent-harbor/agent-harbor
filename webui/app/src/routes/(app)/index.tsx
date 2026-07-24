@@ -59,7 +59,7 @@ export default function Dashboard() {
   const tasksData = createAsync(async () => {
     // Tasks (and drafts) are NOT tenant-partitioned in the mock server
     // (unlike sessions, which mock_control_store isolates by URL
-    // `?tenant_id=`). If a test-supplied tenant_id is present in the URL,
+    // `?org_id=`). If a test-supplied org_id is present in the URL,
     // real product data would leak across parallel Playwright workers —
     // visual-regression/toast-visual specs were seeing task cards created
     // by unrelated tests (e.g. m10/m17 POST /tasks against the shared

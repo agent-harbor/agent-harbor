@@ -55,6 +55,7 @@ target/debug/mock_server \
   --bind 127.0.0.1:0 \
   --cors \
   --log-level info \
+  --no-default-scenarios \
   >"$TEST_RUN_DIR/mock-api-server.log" 2>&1 &
 MOCK_API_PID=$!
 cd webui/e2e-tests

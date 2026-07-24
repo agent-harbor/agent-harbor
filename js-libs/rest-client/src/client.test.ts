@@ -87,7 +87,7 @@ describe('ApiClient', () => {
 
     const [url] = fetchMock.mock.calls[0] ?? [];
     expect(url).toBe(
-      'http://example.test/api/v1/sessions?status=running&tenant_id=tenant-e2e&project_id=project-e2e&task_id=task-1&page=2&perPage=50',
+      'http://example.test/api/v1/sessions?status=running&org_id=tenant-e2e&project_id=project-e2e&task_id=task-1&page=2&perPage=50',
     );
   });
 

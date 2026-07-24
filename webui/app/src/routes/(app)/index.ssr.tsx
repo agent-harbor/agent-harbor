@@ -51,8 +51,8 @@ const getTeamsData = cache(async () => {
 }, 'user-teams');
 
 // Tasks and drafts are NOT tenant-partitioned in the mock server (unlike
-// sessions, which mock_control_store isolates by URL `?tenant_id=`). If a
-// test-supplied tenant_id is present in the URL, real product data would leak
+// sessions, which mock_control_store isolates by URL `?org_id=`). If a
+// test-supplied org_id is present in the URL, real product data would leak
 // across parallel Playwright workers (see webui/e2e-tests investigations —
 // tenants like `test-vr-base-*`, `test-toast-visual-*` were seeing task cards
 // created by other tests running against the shared default tenant). Return an
@@ -106,7 +106,7 @@ export const route = {
     const tenantId = searchParams.get('org_id') || undefined;
     const projectId = searchParams.get('project_id') || undefined;
     // Org-Team OT4: the active team is selected via the `team` query param (the
-    // switcher below sets it), mirroring the `tenant_id` param.
+    // switcher below sets it), alongside the `org_id` param.
     const activeTeam = searchParams.get('team') || undefined;
 
     // SSR mode: Preload dashboard data to ensure it is cached before component renders
