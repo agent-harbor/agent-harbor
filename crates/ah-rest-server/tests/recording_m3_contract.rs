@@ -20,7 +20,6 @@
 //! remains focused on its original framing contract.
 
 use std::{
-    net::TcpListener,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -45,7 +44,7 @@ use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::task::JoinHandle;
+use tokio::{net::TcpListener, task::JoinHandle};
 
 const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
 const TEST_JWT_SECRET: &str = "test-secret-key-for-jwt-signing-do-not-use-in-production";
@@ -115,9 +114,8 @@ impl Harness {
 }
 
 async fn spawn_server(deployment_mode: DeploymentMode, recordings_dir: &Path) -> Harness {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
-    drop(listener);
 
     let config = ServerConfig {
         bind_addr: addr,
@@ -133,9 +131,10 @@ async fn spawn_server(deployment_mode: DeploymentMode, recordings_dir: &Path) ->
     let db = state.db.clone();
     let session_store = Arc::clone(&state.session_store);
     let server = Server::with_state(config, state).await.expect("server build");
+    let server = server.bind_with_listener(listener).await.expect("attach pre-bound listener");
     let base_url = format!("http://{addr}");
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        server.serve().await.expect("server run");
         for abort in abort_handles.drain(..) {
             abort.abort();
         }
