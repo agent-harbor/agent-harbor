@@ -2148,16 +2148,17 @@ impl LlmApiProxy {
             hold.hold_until_released(crate::scenario::CHILD_RESPONSE_HOLD_TIMEOUT).await;
         }
 
-        // A normal worker must be allowed to initialize and execute tools; only
-        // its terminal response is held until the parent calls wait_agent.
-        let (response, post_response_hold) = {
+        // A normal worker must be allowed to initialize and execute tools.
+        // Scenarios may add a bounded settling delay only to its terminal
+        // response so concurrent parent/child event delivery is deterministic.
+        let (response, terminal_delay) = {
             let mut player = player.write().await;
             let response = player.play_request(request).await?;
-            let hold = player.request_post_response_hold_handle(request, &response);
-            (response, hold)
+            let delay = player.request_terminal_response_delay(request, &response);
+            (response, delay)
         };
-        if let Some(hold) = post_response_hold {
-            hold.hold_until_released(crate::scenario::CHILD_RESPONSE_HOLD_TIMEOUT).await;
+        if let Some(delay) = terminal_delay {
+            tokio::time::sleep(delay).await;
         }
         Ok(response)
     }

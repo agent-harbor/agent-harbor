@@ -144,38 +144,23 @@ use ah_scenario_format::{
 use chrono::Utc;
 use uuid::Uuid;
 
-/// Point at which a held child response can be released.
-#[derive(Clone, Copy, Debug)]
-enum ChildResponseRelease {
-    /// Release as soon as the parent is served the configured manager tool.
-    OnTriggerTurn,
-    /// Keep the child live through the manager-tool execution and release it
-    /// when the parent's following model turn is served.
-    AfterTriggerTurn,
-}
-
-/// Cross-session synchronization for fast worker and disposable child roles.
+/// Cross-session synchronization for disposable child roles.
 ///
-/// Codex manager tools and child turns run concurrently. A fast worker can
-/// finish before the parent receives its `spawn_agent` result, while a
-/// disposable child can finish before the parent executes `interrupt_agent`.
-/// Holding the worker's terminal response, or the disposable child's first
-/// response, at a scenario-selected manager-tool boundary makes both
-/// lifecycles deterministic without delay tuning.
+/// A disposable child can finish before its parent executes `interrupt_agent`.
+/// Holding the child's first response until the parent has served and executed
+/// that manager-tool turn keeps cancellation scenarios deterministic.
 #[derive(Debug)]
 pub struct ChildResponseHold {
     trigger_tool: &'static str,
-    release: ChildResponseRelease,
     trigger_served: std::sync::atomic::AtomicBool,
     released: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
 }
 
 impl ChildResponseHold {
-    fn new(trigger_tool: &'static str, release: ChildResponseRelease) -> Self {
+    fn new(trigger_tool: &'static str) -> Self {
         Self {
             trigger_tool,
-            release,
             trigger_served: std::sync::atomic::AtomicBool::new(false),
             released: std::sync::atomic::AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
@@ -193,20 +178,16 @@ impl ChildResponseHold {
         let _ = tokio::time::timeout(timeout, notified).await;
     }
 
-    /// Record a served response and release according to the configured
-    /// manager-tool boundary.
+    /// Record a served response. The trigger turn marks the boundary; the
+    /// following parent turn proves the manager tool has executed and releases
+    /// the held child.
     fn note_parent_turn(&self, response: &ProxyResponse) {
         use std::sync::atomic::Ordering;
         if response_serves_manager_tool(response, self.trigger_tool) {
             self.trigger_served.store(true, Ordering::Release);
-            if matches!(self.release, ChildResponseRelease::OnTriggerTurn) {
-                self.release();
-            }
             return;
         }
-        if matches!(self.release, ChildResponseRelease::AfterTriggerTurn)
-            && self.trigger_served.load(Ordering::Acquire)
-        {
+        if self.trigger_served.load(Ordering::Acquire) {
             self.release();
         }
     }
@@ -273,8 +254,11 @@ fn response_contains_tool_call(response: &ProxyResponse) -> bool {
     })
 }
 
-/// Safety cap on a held child response if its parent boundary is never served.
+/// Safety cap on an interrupt-held child response if its parent boundary is
+/// never served.
 pub const CHILD_RESPONSE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Keep configured terminal settling delays below common agent HTTP deadlines.
+pub const MAX_TERMINAL_RESPONSE_DELAY_MS: u64 = 10_000;
 
 /// Scenario player for deterministic playback
 pub struct ScenarioPlayer {
@@ -285,7 +269,6 @@ pub struct ScenarioPlayer {
     observed_declared_tools: HashMap<String, tool_profiles::DeclaredTools>,
     prompt_cache_roles: HashMap<String, String>,
     tool_profiles: Arc<tool_profiles::ToolProfiles>,
-    validation_worker_hold: Arc<ChildResponseHold>,
     cleanup_hold: Arc<ChildResponseHold>,
 }
 
@@ -852,14 +835,7 @@ impl ScenarioPlayer {
             observed_declared_tools: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
             tool_profiles,
-            validation_worker_hold: Arc::new(ChildResponseHold::new(
-                "wait_agent",
-                ChildResponseRelease::OnTriggerTurn,
-            )),
-            cleanup_hold: Arc::new(ChildResponseHold::new(
-                "interrupt_agent",
-                ChildResponseRelease::AfterTriggerTurn,
-            )),
+            cleanup_hold: Arc::new(ChildResponseHold::new("interrupt_agent")),
         })
     }
 
@@ -995,12 +971,9 @@ impl ScenarioPlayer {
         // Process the request using the full algorithm
         let response = session.process_request(request, &scenario).await?;
 
-        // Drive both child-response release state machines after the response
-        // has been assembled. The transport waits without this player's write
-        // lock, so a parent turn can release a concurrently held child.
-        if !self.validation_worker_hold.released.load(std::sync::atomic::Ordering::Acquire) {
-            self.validation_worker_hold.note_parent_turn(&response);
-        }
+        // Drive the cleanup-child release state machine after assembling the
+        // response. The transport waits without this player's write lock, so a
+        // parent turn can release a concurrently held child.
         if !self.cleanup_hold.released.load(std::sync::atomic::Ordering::Acquire) {
             self.cleanup_hold.note_parent_turn(&response);
         }
@@ -1051,22 +1024,20 @@ impl ScenarioPlayer {
         None
     }
 
-    /// Return a hold for a normal worker's terminal response. Tool-bearing
-    /// responses must flow immediately: Codex may need the child's first tool
-    /// turn before returning the parent's `spawn_agent` result.
-    pub fn request_post_response_hold_handle(
+    /// Return a configured settling delay for a role's terminal response.
+    /// Tool-bearing responses must flow immediately so an agent can initialize
+    /// and execute its scenario without delay.
+    pub fn request_terminal_response_delay(
         &self,
         request: &ProxyRequest,
         response: &ProxyResponse,
-    ) -> Option<Arc<ChildResponseHold>> {
+    ) -> Option<std::time::Duration> {
         let role_config = self.role_config_for_request(request)?;
-        if role_config.hold_terminal_until_wait_agent == Some(true)
-            && !response_contains_tool_call(response)
-            && !self.validation_worker_hold.released.load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Some(self.validation_worker_hold.clone());
+        if response_contains_tool_call(response) {
+            return None;
         }
-        None
+        let delay_ms = role_config.terminal_response_delay_ms?;
+        (delay_ms > 0).then(|| std::time::Duration::from_millis(delay_ms))
     }
 
     /// Best-effort scenario lookup mirroring [`Self::find_scenario_for_request`]
@@ -1665,6 +1636,22 @@ impl ScenarioPlayer {
 
     /// Validate scenario structure and constraints
     fn validate_scenario(scenario: &Scenario) -> Result<()> {
+        if let Some(roles) = scenario.server.as_ref().and_then(|server| server.roles.as_ref()) {
+            for (role_name, role) in roles {
+                if role
+                    .terminal_response_delay_ms
+                    .is_some_and(|delay| delay > MAX_TERMINAL_RESPONSE_DELAY_MS)
+                {
+                    return Err(Error::Scenario {
+                        message: format!(
+                            "role {role_name:?} terminalResponseDelayMs exceeds the \
+                             {MAX_TERMINAL_RESPONSE_DELAY_MS}ms safety limit"
+                        ),
+                    });
+                }
+            }
+        }
+
         for tagged in &scenario.timeline {
             if let TimelineEvent::LlmResponse { llm_response, .. } = &tagged.event {
                 let mut has_thinking = false;
@@ -6906,14 +6893,7 @@ timeline:
             observed_declared_tools: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
             tool_profiles: Arc::new(tool_profiles::ToolProfiles::new()),
-            validation_worker_hold: Arc::new(ChildResponseHold::new(
-                "wait_agent",
-                ChildResponseRelease::OnTriggerTurn,
-            )),
-            cleanup_hold: Arc::new(ChildResponseHold::new(
-                "interrupt_agent",
-                ChildResponseRelease::AfterTriggerTurn,
-            )),
+            cleanup_hold: Arc::new(ChildResponseHold::new("interrupt_agent")),
         }
     }
 
@@ -6933,38 +6913,9 @@ timeline:
     }
 
     #[tokio::test]
-    async fn worker_response_hold_releases_when_wait_agent_is_served() {
-        let mut log = TestLog::new("worker_response_hold_releases_when_wait_agent_is_served");
-        let hold = Arc::new(ChildResponseHold::new(
-            "wait_agent",
-            ChildResponseRelease::OnTriggerTurn,
-        ));
-        let waiter_hold = hold.clone();
-        let waiter = tokio::spawn(async move {
-            waiter_hold.hold_until_released(std::time::Duration::from_secs(5)).await;
-        });
-        tokio::task::yield_now().await;
-        assert!(
-            !waiter.is_finished(),
-            "worker response released before wait_agent"
-        );
-        writeln!(log.file, "worker response held before wait_agent").expect("write test log");
-
-        hold.note_parent_turn(&manager_tool_response("wait_agent"));
-        tokio::time::timeout(std::time::Duration::from_millis(250), waiter)
-            .await
-            .expect("worker response should release on wait_agent")
-            .expect("worker hold task should not panic");
-        writeln!(log.file, "worker response released on wait_agent").expect("write test log");
-    }
-
-    #[tokio::test]
     async fn cleanup_response_hold_waits_through_interrupt_execution_turn() {
         let mut log = TestLog::new("cleanup_response_hold_waits_through_interrupt_execution_turn");
-        let hold = Arc::new(ChildResponseHold::new(
-            "interrupt_agent",
-            ChildResponseRelease::AfterTriggerTurn,
-        ));
+        let hold = Arc::new(ChildResponseHold::new("interrupt_agent"));
         let waiter_hold = hold.clone();
         let waiter = tokio::spawn(async move {
             waiter_hold.hold_until_released(std::time::Duration::from_secs(5)).await;
@@ -6995,16 +6946,16 @@ timeline:
     }
 
     #[test]
-    fn role_config_deserializes_terminal_wait_agent_hold() {
-        let mut log = TestLog::new("role_config_deserializes_terminal_wait_agent_hold");
+    fn role_config_deserializes_terminal_response_delay() {
+        let mut log = TestLog::new("role_config_deserializes_terminal_response_delay");
         let scenario = parse_scenario(
             r#"
-name: wait_agent_hold
+name: terminal_response_delay
 server:
   roles:
     worker:
       promptContains: "delegated worker"
-      holdTerminalUntilWaitAgent: true
+      terminalResponseDelayMs: 5000
 timeline: []
 "#,
         );
@@ -7014,33 +6965,58 @@ timeline: []
             .and_then(|server| server.roles.as_ref())
             .and_then(|roles| roles.get("worker"))
             .expect("worker role should deserialize");
-        assert_eq!(worker.hold_terminal_until_wait_agent, Some(true));
+        assert_eq!(worker.terminal_response_delay_ms, Some(5000));
         assert_eq!(worker.hold_until_interrupt, None);
         writeln!(
             log.file,
-            "holdTerminalUntilWaitAgent deserialized independently"
+            "terminalResponseDelayMs deserialized independently"
         )
         .expect("write test log");
     }
 
     #[test]
-    fn worker_hold_applies_only_to_terminal_response() {
-        let mut log = TestLog::new("worker_hold_applies_only_to_terminal_response");
+    fn terminal_response_delay_rejects_agent_http_deadline_collision() {
+        let mut log = TestLog::new("terminal_response_delay_rejects_agent_http_deadline_collision");
         let scenario = parse_scenario(
             r#"
-name: terminal_worker_hold
+name: excessive_terminal_response_delay
 server:
   roles:
     worker:
       promptContains: "delegated worker"
-      holdTerminalUntilWaitAgent: true
+      terminalResponseDelayMs: 10001
+timeline: []
+"#,
+        );
+        let error = ScenarioPlayer::validate_scenario(&scenario)
+            .expect_err("excessive terminal delay must be rejected");
+        let message = error.to_string();
+        writeln!(log.file, "{message}").expect("write test log");
+        assert!(
+            message.contains("exceeds the 10000ms safety limit"),
+            "unexpected validation error; log={}",
+            log.path.display()
+        );
+    }
+
+    #[test]
+    fn worker_delay_applies_only_to_terminal_response() {
+        let mut log = TestLog::new("worker_delay_applies_only_to_terminal_response");
+        let scenario = parse_scenario(
+            r#"
+name: terminal_worker_delay
+server:
+  roles:
+    worker:
+      promptContains: "delegated worker"
+      terminalResponseDelayMs: 5000
 timeline: []
 "#,
         );
         let mut player = make_player();
         player.scenarios.push(ScenarioRecord {
             scenario,
-            path: PathBuf::from("terminal-worker-hold.yaml"),
+            path: PathBuf::from("terminal-worker-delay.yaml"),
         });
         let request = ProxyRequest {
             client_format: ApiFormat::OpenAIResponses,
@@ -7050,7 +7026,7 @@ timeline: []
                 "x-scenario-prompt".to_string(),
                 "delegated worker".to_string(),
             )]),
-            request_id: "terminal-worker-hold".to_string(),
+            request_id: "terminal-worker-delay".to_string(),
             streaming: false,
         };
 
@@ -7060,10 +7036,7 @@ timeline: []
         );
         assert!(
             player
-                .request_post_response_hold_handle(
-                    &request,
-                    &manager_tool_response("shell_command"),
-                )
+                .request_terminal_response_delay(&request, &manager_tool_response("shell_command"),)
                 .is_none(),
             "tool-bearing worker responses must remain unblocked"
         );
@@ -7085,7 +7058,7 @@ timeline: []
         );
         assert!(
             player
-                .request_post_response_hold_handle(&request, &streaming_tool_response)
+                .request_terminal_response_delay(&request, &streaming_tool_response)
                 .is_none(),
             "streaming tool responses must be detected from SSE and remain unblocked"
         );
@@ -7101,13 +7074,14 @@ timeline: []
             HashMap::new(),
             None,
         );
-        assert!(
-            player.request_post_response_hold_handle(&request, &terminal_response).is_some(),
-            "terminal worker response must remain held until wait_agent"
+        assert_eq!(
+            player.request_terminal_response_delay(&request, &terminal_response),
+            Some(std::time::Duration::from_secs(5)),
+            "terminal worker response must receive the configured settling delay"
         );
         writeln!(
             log.file,
-            "worker startup and tools flowed; only terminal response was held"
+            "worker startup and tools flowed; only terminal response was delayed"
         )
         .expect("write test log");
     }
