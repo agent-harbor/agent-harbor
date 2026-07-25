@@ -712,6 +712,16 @@ impl IdleClock {
         *self.last_active.lock().expect("idle-clock poisoned") = Instant::now();
     }
 
+    /// Test-only: push `last_active` back by `by`, simulating that much idle
+    /// time having elapsed. Lets the idle-window tests assert `should_reap`
+    /// transitions deterministically instead of racing real `thread::sleep`
+    /// against tight millisecond margins (which flakes under host load).
+    #[cfg(test)]
+    fn rewind_last_active(&self, by: Duration) {
+        let mut last = self.last_active.lock().expect("idle-clock poisoned");
+        *last = last.checked_sub(by).expect("rewind within Instant epoch");
+    }
+
     pub fn should_reap(&self) -> bool {
         if self.timeout.is_zero() {
             return false;
@@ -1004,9 +1014,13 @@ mod tests {
     #[test]
     fn test_idle_clock_touch_resets() {
         let clock = IdleClock::new(Duration::from_millis(20));
-        std::thread::sleep(Duration::from_millis(15));
+        // Simulate the whole idle window having elapsed: without a touch this
+        // clock is now reapable.
+        clock.rewind_last_active(Duration::from_millis(100));
+        assert!(clock.should_reap(), "elapsed past timeout should be reapable");
+        // touch() resets last_active to now, restarting the window — so the
+        // clock must no longer be reapable. Deterministic: no wall-clock races.
         clock.touch();
-        std::thread::sleep(Duration::from_millis(10));
         assert!(!clock.should_reap(), "touch should reset the idle window");
     }
 
