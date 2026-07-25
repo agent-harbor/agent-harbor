@@ -24,6 +24,11 @@
         else
           "/lib64/ld-linux-x86-64.so.2";
       remoteSessionDaemonArtifact = "ah-remote-session-daemon-${pkgs.stdenv.hostPlatform.system}";
+      remoteSessionDaemonRustTarget =
+        if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then
+          "aarch64-unknown-linux-musl"
+        else
+          "x86_64-unknown-linux-musl";
 
       # doc2dash: Python tool for converting Sphinx/intersphinx docs to Dash/Zeal docsets
       # Not available in nixpkgs; packaged from PyPI for Local-Docs milestone M1.
@@ -1754,9 +1759,11 @@
           ];
           doCheck = false;
 
-          # pkgsStatic's host platform supplies the architecture-specific musl
-          # Rust target (x86_64-unknown-linux-musl or aarch64-unknown-linux-musl).
-          CARGO_BUILD_TARGET = staticPkgs.stdenv.hostPlatform.rust.rustcTarget;
+          # Keep this mapping evaluation-time only. Reading rustcTarget from
+          # pkgsStatic's platform can introduce a dynamic-derivation context,
+          # making ordinary image evaluation require an unrelated experimental
+          # Nix feature.
+          CARGO_BUILD_TARGET = remoteSessionDaemonRustTarget;
           CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
 
           nativeBuildInputs = with staticPkgs; [
