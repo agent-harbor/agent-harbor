@@ -20,6 +20,7 @@
 //! own role root.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ah_domain_types::AgentSoftware;
 use ah_extras::InMemoryEntitlementSource;
@@ -150,7 +151,8 @@ async fn verify_task_create_consumes_structured_extras_and_roles() {
     let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let store = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
-    let entitlement = InMemoryEntitlementSource::new();
+    let entitlement: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+        Arc::new(InMemoryEntitlementSource::new());
     let agent = AgentSoftware::Claude;
     let version = agent.extra_translation_capability().verified_version.to_string();
 

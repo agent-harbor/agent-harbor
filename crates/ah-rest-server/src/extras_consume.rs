@@ -31,16 +31,17 @@
 //! translate seam are shared crates — no resolution / translation logic is
 //! reimplemented here.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use ah_agents::extras_translate::{self, MaterializedArtifact};
 use ah_domain_types::AgentSoftware;
 use ah_extras::enablement::{DisabledExclusion, ExtraFacts, resolve_enablement};
+use ah_extras::entitlement::EntitlementDecision;
 use ah_extras::role::{ResolvedRoleExtras, resolve_role_extras};
 use ah_extras::store::{ExtraStore, ref_name};
-use ah_extras::{EntitlementSource, Extra, load_extra};
+use ah_extras::{EntitlementSource, Extra, InMemoryEntitlementSource, load_extra};
 use ah_local_db::Database;
 use ah_rest_api_contract::{ExtrasRequest, ExtrasWithEntry};
 use anyhow::{Context, Result, anyhow};
@@ -302,6 +303,101 @@ fn translate_and_materialize(
     Ok(artifacts)
 }
 
+/// Pre-resolve the paid-SKU entitlement decisions the EX12 resolver would query,
+/// **off the async worker**, into a cached in-memory source.
+///
+/// The production [`EntitlementSource`] (`PlatformEntitlementSource`) makes a
+/// **blocking** `ureq` HTTP call inside its synchronous `is_entitled`. Because
+/// `resolve_enablement` invokes that clamp inline, calling it directly on a tokio
+/// worker would block the worker for the duration of the HTTP request (up to
+/// ~5s). Instead we:
+///
+/// 1. collect the unique paid SKUs among the candidate Extras (a *superset* of
+///    what the resolver queries — over-collecting only adds a cheap blocking
+///    lookup, it never changes a decision, since the resolver only consults the
+///    source for candidates it actually routes). Free Extras carry no SKU and are
+///    skipped, so a free / no-paid task performs **zero** `spawn_blocking` work;
+/// 2. resolve each unique SKU's decision via [`tokio::task::spawn_blocking`], so
+///    the blocking HTTP runs on the blocking pool. K concurrent paid resolutions
+///    thus run in parallel on the blocking pool rather than serializing on — or
+///    blocking — the async workers; and
+/// 3. seed an [`InMemoryEntitlementSource`] with the decisions, preserving the
+///    EXACT fail-closed semantics: `Entitled` ⇒ grant; `NotEntitled` ⇒ default
+///    deny; `Unknown` or a transport `Err` ⇒ recorded `Unknown` (still refused).
+///    The returned source's lookups are then instant + non-blocking when
+///    `resolve_enablement` consults it inline.
+async fn preresolve_paid_entitlements<F>(
+    merged: &Json,
+    with_refs: &[String],
+    org_id: &str,
+    facts: &F,
+    entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
+) -> Result<InMemoryEntitlementSource>
+where
+    F: Fn(&str) -> Option<ExtraFacts>,
+{
+    // Candidate names: the merged enabled base plus every `--with` addition — a
+    // superset of the session + workspace candidates the resolver routes.
+    let mut candidate_names: BTreeSet<String> = ah_extras::fragment::enabled_flags(merged);
+    for reference in with_refs {
+        candidate_names.insert(ref_name(reference));
+    }
+
+    // The unique paid SKUs among those candidates (free Extras have no SKU).
+    let mut paid_skus: BTreeSet<String> = BTreeSet::new();
+    for name in &candidate_names {
+        if let Some(sku) = facts(name).and_then(|f| f.paid_sku) {
+            paid_skus.insert(sku);
+        }
+    }
+
+    let mut cache = InMemoryEntitlementSource::new();
+    if paid_skus.is_empty() {
+        // No paid candidates: skip the blocking pool entirely (no overhead for the
+        // common free / no-extras task-creation path).
+        return Ok(cache);
+    }
+
+    // Resolve each SKU's decision on the blocking pool, in parallel. Each
+    // `spawn_blocking` occupies a blocking-pool thread (never an async worker) for
+    // the duration of its HTTP call, so the async workers stay free to serve other
+    // requests while the lookups are in flight.
+    let mut handles = Vec::with_capacity(paid_skus.len());
+    for sku in paid_skus {
+        let source = Arc::clone(entitlement);
+        let org = org_id.to_string();
+        handles.push(tokio::task::spawn_blocking(move || {
+            let decision = source.is_entitled(&org, &sku);
+            (sku, decision)
+        }));
+    }
+
+    for handle in handles {
+        let (sku, decision) =
+            handle.await.context("paid-Extra entitlement pre-resolve task panicked")?;
+        match decision {
+            Ok(EntitlementDecision::Entitled) => cache = cache.grant(org_id, &sku),
+            // A positive not-entitled is the in-memory source's default; leave it.
+            Ok(EntitlementDecision::NotEntitled { .. }) => {}
+            // Unknown / undetermined stays fail-closed (the gate refuses Unknown).
+            Ok(EntitlementDecision::Unknown { reason }) => {
+                cache = cache.with_unknown(org_id, &sku, &reason)
+            }
+            // A transport `Err` is fail-closed too: record it as Unknown so the
+            // gate refuses (mirrors `enforce_entitlement`'s `Err` arm).
+            Err(error) => {
+                cache = cache.with_unknown(
+                    org_id,
+                    &sku,
+                    &format!("entitlement source error: {error:#}"),
+                )
+            }
+        }
+    }
+
+    Ok(cache)
+}
+
 /// Consume a task's structured [`ExtrasRequest`] at the REST task-creation seam:
 /// resolve the effective session-affecting set via the SHARED EX12 resolver over
 /// the org's merged `extras` fragment + the request's `with`/`without`, thread
@@ -324,7 +420,11 @@ pub async fn consume_task_extras(
     agent: AgentSoftware,
     version: &str,
     workspace_root: &Path,
-    entitlement: &(dyn EntitlementSource + Sync),
+    // The paid-Extra entitlement source. Held as an `Arc` (not a bare `&dyn`) so
+    // its *blocking* `is_entitled` HTTP call can be moved OFF the async worker via
+    // `tokio::task::spawn_blocking` during the non-blocking pre-resolve below,
+    // rather than run inline on the worker inside `resolve_enablement`.
+    entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
     // Resolves `secret-ref` option references to their vault secret values so a
     // credential-bearing Extra materializes with the real secret (never
     // plaintext in config/db). `None` on deployments with no server-reachable
@@ -357,14 +457,25 @@ pub async fn consume_task_extras(
     // overrides ride the materialization option map, not the set resolver).
     let with_refs: Vec<String> = request.with.iter().map(|entry| entry.reference()).collect();
 
+    // EX9 NON-BLOCKING pre-resolve. `resolve_enablement`'s paid-SKU clamp calls
+    // `EntitlementSource::is_entitled` SYNCHRONOUSLY, and the production server
+    // source performs a BLOCKING HTTP request (up to ~5s). Running that inline on
+    // a tokio worker starves the runtime under load (N concurrent paid-Extra
+    // creations pin N workers). So we resolve the paid decisions OFF the worker on
+    // the blocking pool and hand `resolve_enablement` a cached in-memory source
+    // whose lookups are instant + non-blocking.
+    let cached_entitlement =
+        preresolve_paid_entitlements(&merged, &with_refs, org_id, &facts, entitlement).await?;
+
     // Resolve: union base + with/without + disabled/entitlement clamps +
-    // `affects_sessions` routing — the SHARED EX12 resolver.
+    // `affects_sessions` routing — the SHARED EX12 resolver. It now consults the
+    // pre-populated in-memory source, so its `is_entitled` lookups never block.
     let enablement = resolve_enablement(
         &merged,
         &with_refs,
         &request.without,
         facts,
-        entitlement,
+        &cached_entitlement,
         Some(org_id),
     );
 

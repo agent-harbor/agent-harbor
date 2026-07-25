@@ -2378,7 +2378,7 @@ impl TaskExecutor {
             agent,
             &version,
             &workspace_root,
-            self.entitlement_source.as_ref(),
+            &self.entitlement_source,
             None,
         )
         .await
