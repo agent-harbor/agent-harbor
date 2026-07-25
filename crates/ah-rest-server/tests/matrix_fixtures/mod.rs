@@ -46,7 +46,9 @@
 
 #![allow(dead_code)]
 
+use std::fs::{File, OpenOptions};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -66,6 +68,68 @@ pub fn pick_free_port() -> u16 {
     port
 }
 
+#[derive(Debug)]
+struct FixturePortReservation {
+    port: u16,
+    _lock: File,
+}
+
+fn port_lock_path(port: u16) -> PathBuf {
+    std::env::temp_dir()
+        .join("agent-harbor-test-port-locks")
+        .join(format!("dendrite-{port}.lock"))
+}
+
+fn try_lock_fixture_port(port: u16) -> anyhow::Result<Option<File>> {
+    let path = port_lock_path(port);
+    let parent = path.parent().expect("fixture port lock has parent");
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create fixture port lock directory {}", parent.display()))?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open fixture port lock {}", path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("reserve Dendrite fixture port {port}"))
+        }
+    }
+}
+
+fn reserve_bound_port(listener: TcpListener) -> anyhow::Result<Option<FixturePortReservation>> {
+    let port = listener.local_addr().context("read reserved port")?.port();
+    let Some(lock) = try_lock_fixture_port(port)? else {
+        return Ok(None);
+    };
+    drop(listener);
+    Ok(Some(FixturePortReservation { port, _lock: lock }))
+}
+
+fn reserve_free_port() -> anyhow::Result<FixturePortReservation> {
+    const MAX_ATTEMPTS: usize = 32;
+    for _ in 0..MAX_ATTEMPTS {
+        let listener = TcpListener::bind("127.0.0.1:0").context("bind ephemeral fixture port")?;
+        match reserve_bound_port(listener) {
+            Ok(Some(reservation)) => return Ok(reservation),
+            Ok(None) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    anyhow::bail!("reserve a Dendrite fixture port after {MAX_ATTEMPTS} attempts")
+}
+
+fn reserve_specific_port(port: u16) -> anyhow::Result<FixturePortReservation> {
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .with_context(|| format!("bind fixture port {port}"))?;
+    reserve_bound_port(listener)?
+        .ok_or_else(|| anyhow::anyhow!("Dendrite fixture port {port} is already reserved"))
+}
+
 fn read_file_tail(path: &std::path::Path, max_bytes: usize) -> String {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -80,6 +144,9 @@ pub struct DendriteFixture {
     http_port: u16,
     child: Option<Child>,
     http: reqwest::Client,
+    /// Prevent another test process from selecting this port between the
+    /// availability probe and Dendrite binding it.
+    _port_reservation: FixturePortReservation,
     /// Held so the temp dir lives as long as the fixture (matrix_key.pem
     /// + dendrite.yaml + the SQLite databases live here).
     _tempdir: TempDir,
@@ -198,13 +265,20 @@ impl DendriteFixture {
     /// `/_matrix/client/versions` responds (bounded by
     /// [`DENDRITE_READY_TIMEOUT`]).
     pub async fn start() -> Self {
-        let port = pick_free_port();
-        Self::start_on_port(port).await
+        let reservation = reserve_free_port().expect("reserve dynamic Dendrite fixture port");
+        Self::start_with_reservation(reservation).await
     }
 
-    /// Spawn dendrite on `port`.  Caller is responsible for ensuring
-    /// the port is free.
+    /// Spawn Dendrite on `port`, retaining a cross-process reservation until
+    /// the fixture is dropped.
     pub async fn start_on_port(port: u16) -> Self {
+        let reservation =
+            reserve_specific_port(port).expect("reserve requested Dendrite fixture port");
+        Self::start_with_reservation(reservation).await
+    }
+
+    async fn start_with_reservation(port_reservation: FixturePortReservation) -> Self {
+        let port = port_reservation.port;
         let dendrite_bin = which::which("dendrite").unwrap_or_else(|err| {
             panic!(
                 "dendrite binary not found on PATH (which::which error: {err}).\n\n\
@@ -305,6 +379,7 @@ impl DendriteFixture {
             http_port: port,
             child: Some(child),
             http,
+            _port_reservation: port_reservation,
             _tempdir: tempdir,
         };
 
@@ -416,7 +491,10 @@ impl DendriteFixture {
             .send()
             .await?;
         let status = resp.status();
-        let body: serde_json::Value = resp.json().await?;
+        let body_text = resp.text().await.context("read register response body")?;
+        let body: serde_json::Value = serde_json::from_str(&body_text).with_context(|| {
+            format!("register returned non-JSON response ({status}): {body_text:?}")
+        })?;
         if !status.is_success() {
             if body.get("errcode").and_then(|v| v.as_str()) == Some("M_USER_IN_USE") {
                 return self.login_user(localpart, password).await;
@@ -618,10 +696,23 @@ mod readiness_budget_tests {
     use super::{
         DENDRITE_HTTP_TIMEOUT, DENDRITE_READY_TIMEOUT, DENDRITE_SEND_MESSAGE_MAX_ATTEMPTS,
         DENDRITE_SEND_MESSAGE_RETRY_DELAY, SendMessageRetryPolicy, read_file_tail,
-        send_message_with_retry,
+        reserve_free_port, reserve_specific_port, send_message_with_retry,
     };
+    use std::path::PathBuf;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos();
+        let dir = PathBuf::from("target/test-logs/ah-rest-server/matrix-fixture");
+        std::fs::create_dir_all(&dir).expect("create Matrix fixture test log directory");
+        let path = dir.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+        std::fs::write(&path, contents).expect("write Matrix fixture test log");
+        path
+    }
 
     fn send_message_worst_case_timeout_budget() -> Duration {
         let mut budget = Duration::ZERO;
@@ -678,6 +769,31 @@ mod readiness_budget_tests {
         assert!(
             read_file_tail(&tempdir.path().join("missing.log"), 128).starts_with("unavailable:"),
             "missing logs should be reported as unavailable"
+        );
+    }
+
+    #[test]
+    fn dendrite_port_reservation_excludes_competing_fixture() {
+        let reservation = reserve_free_port().expect("reserve first fixture port");
+        let competing = reserve_specific_port(reservation.port);
+        let details = match &competing {
+            Ok(other) => format!(
+                "unexpected duplicate reservations on port {} and {}",
+                reservation.port, other.port
+            ),
+            Err(error) => format!(
+                "second reservation on port {} was rejected: {error:#}",
+                reservation.port
+            ),
+        };
+        let log = write_test_log(
+            "dendrite-port-reservation-excludes-competing-fixture",
+            &details,
+        );
+        assert!(
+            competing.is_err(),
+            "a live fixture port reservation must exclude competing test processes; log={}",
+            log.display()
         );
     }
 
