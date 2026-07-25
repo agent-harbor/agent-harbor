@@ -25,16 +25,16 @@
 //! - specs/Public/Multi-OS-Testing.md
 //! - M12.3 in docs/status/M12-Multi-OS-Testing.status.md
 
-use std::net::TcpListener;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_rest_server::{
-    DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
+    BoundServer, DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
 };
 use reqwest::Client;
 use serde_json::json;
 use serial_test::serial;
-use tokio::task::JoinHandle;
+use tokio::{net::TcpListener, task::JoinHandle};
 
 // =============================================================================
 // Test Helpers
@@ -42,9 +42,24 @@ use tokio::task::JoinHandle;
 
 /// Spawn a test server with default configuration.
 async fn spawn_test_server() -> (String, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind to ephemeral port");
+    let (bind, server) = bind_test_server(listener).await;
+
+    let handle = tokio::spawn(async move {
+        server.serve().await.expect("server run");
+    });
+
+    wait_for_health(&bind).await;
+    (bind, handle)
+}
+
+/// Construct a server around an already-bound listener.
+///
+/// Keeping the listener owned across dependency construction closes the
+/// bind-to-port-0 TOCTOU window where an unrelated test process could claim the
+/// selected port before `Server::run()` rebound it.
+async fn bind_test_server(listener: TcpListener) -> (String, BoundServer) {
     let addr = listener.local_addr().expect("port");
-    drop(listener);
 
     let config = ServerConfig {
         bind_addr: addr,
@@ -55,14 +70,25 @@ async fn spawn_test_server() -> (String, JoinHandle<()>) {
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let server = Server::with_state(config, deps.into_state()).await.expect("server");
+    let server = server.bind_with_listener(listener).await.expect("attach pre-bound listener");
     let bind = format!("http://{}", addr);
 
-    let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
-    });
+    (bind, server)
+}
 
-    wait_for_health(&bind).await;
-    (bind, handle)
+fn write_fixture_log(test_name: &str, contents: &str) -> PathBuf {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock should be after epoch")
+        .as_nanos();
+    let dir = PathBuf::from("target/test-logs/fleet-availability");
+    std::fs::create_dir_all(&dir).expect("create fleet availability log directory");
+    let path = dir.join(format!(
+        "{test_name}-{}-{timestamp}.log",
+        std::process::id()
+    ));
+    std::fs::write(&path, contents).expect("write fleet availability test log");
+    path
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -99,6 +125,35 @@ fn parse_json_body(body_text: &str) -> serde_json::Value {
 // =============================================================================
 // Integration Tests: GET /api/v1/executors/fleet-availability
 // =============================================================================
+
+#[tokio::test]
+#[serial(api_test)]
+async fn test_server_fixture_retains_prebound_port_before_serve() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fixture listener");
+    let addr = listener.local_addr().expect("fixture listener address");
+    let (base_url, server) = bind_test_server(listener).await;
+
+    let competing_bind = TcpListener::bind(addr).await;
+    let log = write_fixture_log(
+        "test_server_fixture_retains_prebound_port_before_serve",
+        &format!(
+            "reserved_addr={addr}\nbase_url={base_url}\ncompeting_bind={:?}\n",
+            competing_bind.as_ref().map(|listener| listener.local_addr())
+        ),
+    );
+    assert!(
+        competing_bind.is_err(),
+        "the fleet fixture exposed {addr} between allocation and serve; log={} size={} bytes",
+        log.display(),
+        std::fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+    );
+
+    let handle = tokio::spawn(async move {
+        server.serve().await.expect("server run");
+    });
+    wait_for_health(&base_url).await;
+    handle.abort();
+}
 
 /// Verifies that fleet availability returns hosts grouped by OS.
 ///
