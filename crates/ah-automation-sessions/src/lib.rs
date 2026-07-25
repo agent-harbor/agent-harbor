@@ -1017,7 +1017,10 @@ mod tests {
         // Simulate the whole idle window having elapsed: without a touch this
         // clock is now reapable.
         clock.rewind_last_active(Duration::from_millis(100));
-        assert!(clock.should_reap(), "elapsed past timeout should be reapable");
+        assert!(
+            clock.should_reap(),
+            "elapsed past timeout should be reapable"
+        );
         // touch() resets last_active to now, restarting the window — so the
         // clock must no longer be reapable. Deterministic: no wall-clock races.
         clock.touch();
