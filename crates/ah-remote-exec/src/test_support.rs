@@ -74,6 +74,32 @@ fn ssh_keygen_binary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("ssh-keygen"))
 }
 
+/// Return `true` if `sshd` parses a config containing `fragment` without error.
+///
+/// Used to feature-detect sshd_config keywords that only exist on newer OpenSSH
+/// (e.g. `PerSourcePenalties`, added in 9.8): an older sshd rejects the unknown
+/// keyword and refuses to start, so we must only emit it when accepted. Probes
+/// the *real* resolved binary (via `sshd -t`) rather than guessing from a
+/// version string, so an ssh/sshd package mismatch can't misfire. A valid
+/// `HostKey` is required for `-t` to reach keyword validation.
+fn sshd_accepts_config(sshd: &Path, host_key: &Path, fragment: &str) -> bool {
+    let Ok(dir) = tempfile::tempdir() else {
+        return false;
+    };
+    let probe = dir.path().join("probe_sshd_config");
+    let contents = format!("HostKey {}\n{fragment}", host_key.display());
+    if std::fs::write(&probe, contents).is_err() {
+        return false;
+    }
+    Command::new(sshd)
+        .arg("-t")
+        .arg("-f")
+        .arg(&probe)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 /// A throwaway local `sshd` instance for integration tests.
 ///
 /// The server, its keys, and its config all live under a [`tempfile::TempDir`]
@@ -125,6 +151,33 @@ impl LocalSshd {
         let username = whoami_username();
         let port = pick_free_port()?;
 
+        // Concurrency + anti-throttle hardening. Each test opens and tears down
+        // many ssh connections against this one sshd — a backgrounded
+        // ControlMaster (`-N`), per-command-exec sessions, native-TUI agents —
+        // and several of those disconnect before completing auth. OpenSSH 9.8+
+        // ships `PerSourcePenalties` ON by default (noauth:1, crash:90, …),
+        // which reads that pattern as abuse and starts refusing further
+        // 127.0.0.1 connections mid-`kex_exchange_identification` — surfacing as
+        // "ControlMaster failed to start: Connection closed/reset by 127.0.0.1"
+        // and failing the whole remote-session/agent-matrix suite. The default
+        // `MaxStartups 10:30:100` compounds it under load. This loopback test
+        // sshd must not apply production abuse-mitigation to its own test
+        // client, so disable the penalties and lift the startup caps.
+        //
+        // `PerSource*` keywords only exist on OpenSSH 9.8+, so feature-detect
+        // them against the resolved sshd; older sshd (some Linux CI images)
+        // would refuse to start on the unknown keyword. `MaxStartups`/
+        // `MaxSessions`/`LoginGraceTime` are ancient and always safe.
+        let mut hardening = String::from(
+            "MaxStartups 256:100:512\n\
+             MaxSessions 128\n\
+             LoginGraceTime 0\n",
+        );
+        let penalties = "PerSourcePenalties no\nPerSourceMaxStartups none\n";
+        if sshd_accepts_config(&sshd_binary(), &host_key, penalties) {
+            hardening.push_str(penalties);
+        }
+
         // A minimal, hermetic sshd config: loopback only, key auth only,
         // our own host key and authorized_keys, no system-wide files.
         let config = format!(
@@ -143,7 +196,8 @@ impl LocalSshd {
              X11Forwarding no\n\
              AllowStreamLocalForwarding yes\n\
              AllowTcpForwarding yes\n\
-             Subsystem sftp internal-sftp\n",
+             Subsystem sftp internal-sftp\n\
+             {hardening}",
             host_key = host_key.display(),
             pid_file = pid_file.display(),
             authorized_keys = authorized_keys.display(),
