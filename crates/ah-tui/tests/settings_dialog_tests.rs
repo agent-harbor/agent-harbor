@@ -3059,12 +3059,7 @@ impl ExtrasApi for FakeExtrasApi {
 /// override) are drained and PUT by the loop (the fake receives the add/remove set)
 /// and the model reloads, and (3) with no live context the loop degrades to the
 /// gated notice instead of crashing. Mirrors `verify_dashboard_drives_team_intent`.
-// Multi-thread runtime: the loop drive nests `#[async_trait]` boxed futures
-// (perform -> set -> refresh -> get) and the test `FakeExtrasApi` uses a
-// std::sync::Mutex; a single-worker current-thread runtime starves on that
-// combination, whereas the production dashboard loop runs multi-threaded (and
-// the real ExtrasApi holds no lock across .await).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn verify_dashboard_drives_extras_intent() {
     use ah_tui::dashboard_loop::{ExtrasContext, drive_extras_tab_dialog};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
