@@ -41,12 +41,16 @@ async fn devcontainer_oci_image_launcher_live_smoke_launches_rest_and_cleans_con
         "devcontainer-image-launcher-live",
         "devcontainer_oci_image_launcher_live_smoke_launches_rest_and_cleans_container",
     );
-    let runtime = detect_runtime_binary().with_context(|| {
-        format!(
-            "live smoke requires working Docker or Podman; {}",
-            log.context()
-        )
-    })?;
+    // Genuinely env-gated: this smoke test drives a real container runtime.
+    // When neither Docker nor Podman is functional (e.g. a macOS host without a
+    // container runtime), record a tracked skip rather than hard-failing —
+    // mirroring the sibling `local_vm_image_launcher_live` / devcontainer e2e
+    // tests. On Linux CI (runtime present) the test still runs.
+    let Ok(runtime) = detect_runtime_binary() else {
+        ci_skip_tracker::skip!(
+            "devcontainer live smoke requires a working Docker or Podman runtime (none available on this host)"
+        );
+    };
     log.record(format!("runtime={runtime}"));
 
     let run_id = uuid::Uuid::new_v4().simple().to_string();

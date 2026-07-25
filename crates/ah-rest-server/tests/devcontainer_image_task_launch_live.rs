@@ -208,12 +208,14 @@ async fn devcontainer_oci_image_task_launch_live_cleans_retained_container_after
         "devcontainer-image-task-launch-live",
         "devcontainer_oci_image_task_launch_live_cleans_retained_container_after_remote_terminal",
     );
-    let runtime = detect_runtime_binary().with_context(|| {
-        format!(
-            "live task launch requires working Docker or Podman; {}",
-            log.context()
-        )
-    })?;
+    // Env-gated on a real container runtime; tracked-skip when neither Docker
+    // nor Podman is functional (e.g. macOS host without one). Still runs on
+    // Linux CI. Mirrors the sibling live launcher/vm tests.
+    let Ok(runtime) = detect_runtime_binary() else {
+        ci_skip_tracker::skip!(
+            "devcontainer live task launch requires a working Docker or Podman runtime (none available on this host)"
+        );
+    };
     log.record(format!("runtime={runtime}"));
 
     let run_id = uuid::Uuid::new_v4().simple().to_string();
@@ -416,12 +418,14 @@ async fn devcontainer_oci_image_task_launch_live_uses_production_rest_client_rea
         "devcontainer-image-task-launch-live",
         "devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target",
     );
-    let runtime = detect_runtime_binary().with_context(|| {
-        format!(
-            "live real-AH production-client task launch requires working Docker or Podman; {}",
-            log.context()
-        )
-    })?;
+    // Env-gated on a real container runtime; tracked-skip when neither Docker
+    // nor Podman is functional (e.g. macOS host without one). Still runs on
+    // Linux CI. Mirrors the sibling live launcher/vm tests.
+    let Ok(runtime) = detect_runtime_binary() else {
+        ci_skip_tracker::skip!(
+            "devcontainer live real-AH production-client task launch requires a working Docker or Podman runtime (none available on this host)"
+        );
+    };
     log.record(format!("runtime={runtime}"));
 
     let run_id = uuid::Uuid::new_v4().simple().to_string();
