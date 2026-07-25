@@ -134,7 +134,7 @@ use crate::{
     request_recorder::{CapturedRequest, RequestRecorder, WireProtocol},
 };
 use ah_scenario_format::{
-    AgentEditsData, AssistantStep, ErrorData, FileEditSpec, ResponseElement, Scenario,
+    AgentEditsData, AssistantStep, ErrorData, FileEditSpec, ResponseElement, RoleConfig, Scenario,
     ScenarioLoader, ScenarioMatcher, ScenarioRecord, ScenarioSource, SymbolTable, ThinkingStep,
     TimelineEvent, ToolResultData, ToolUseData, UserInputEntry, extract_prompt_from_input_content,
     extract_text_from_content_block,
@@ -144,32 +144,47 @@ use ah_scenario_format::{
 use chrono::Utc;
 use uuid::Uuid;
 
-/// Cross-session synchronization for `holdUntilInterrupt` roles.
+/// Point at which a held child response can be released.
+#[derive(Clone, Copy, Debug)]
+enum ChildResponseRelease {
+    /// Release as soon as the parent is served the configured manager tool.
+    OnTriggerTurn,
+    /// Keep the child live through the manager-tool execution and release it
+    /// when the parent's following model turn is served.
+    AfterTriggerTurn,
+}
+
+/// Cross-session synchronization for fast worker and disposable child roles.
 ///
-/// A disposable child spawned solely so a parent agent can exercise
-/// `interrupt_agent` must still be live when the parent cancels it — codex
-/// 0.144.1 turns interrupt into a no-op (emitting no manager-tool result) when
-/// its target has already finished. Such a child never runs a scripted tool, so
-/// its liveness cannot be marker-synchronized from the scenario. Instead the
-/// mock holds the child's first response here until the parent's
-/// `interrupt_agent` turn has been served, then releases it.
-#[derive(Debug, Default)]
-pub struct CleanupChildHold {
-    /// The parent's `interrupt_agent` turn has been served to the client.
-    interrupt_served: std::sync::atomic::AtomicBool,
-    /// A parent turn AFTER the interrupt turn has been served, i.e. the agent
-    /// has finished executing the interrupt and moved on. Held children are
-    /// released at this point.
+/// Codex manager tools and child turns run concurrently. A fast worker can
+/// finish before the parent receives its `spawn_agent` result, while a
+/// disposable child can finish before the parent executes `interrupt_agent`.
+/// Holding the worker's terminal response, or the disposable child's first
+/// response, at a scenario-selected manager-tool boundary makes both
+/// lifecycles deterministic without delay tuning.
+#[derive(Debug)]
+pub struct ChildResponseHold {
+    trigger_tool: &'static str,
+    release: ChildResponseRelease,
+    trigger_served: std::sync::atomic::AtomicBool,
     released: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
 }
 
-impl CleanupChildHold {
-    /// Hold a disposable child's response until the parent has both served AND
-    /// moved past its `interrupt_agent` turn (so the interrupt executes against
-    /// this still-live child), or until `timeout` elapses. Returns immediately
-    /// once released. The `notified()` future is created before the flag re-check
-    /// so a concurrent `notify_waiters()` cannot be lost.
+impl ChildResponseHold {
+    fn new(trigger_tool: &'static str, release: ChildResponseRelease) -> Self {
+        Self {
+            trigger_tool,
+            release,
+            trigger_served: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Hold a child's response until its configured parent boundary or until
+    /// `timeout` elapses. The `notified()` future is created before the flag
+    /// re-check so a concurrent `notify_waiters()` cannot be lost.
     pub async fn hold_until_released(&self, timeout: std::time::Duration) {
         let notified = self.notify.notified();
         if self.released.load(std::sync::atomic::Ordering::Acquire) {
@@ -178,41 +193,88 @@ impl CleanupChildHold {
         let _ = tokio::time::timeout(timeout, notified).await;
     }
 
-    /// Record that a parent turn was served and, once the turn AFTER the
-    /// interrupt is seen, release any held children. `serves_interrupt` is true
-    /// for the turn that emits the `interrupt_agent` call itself.
-    fn note_parent_turn(&self, serves_interrupt: bool) {
+    /// Record a served response and release according to the configured
+    /// manager-tool boundary.
+    fn note_parent_turn(&self, response: &ProxyResponse) {
         use std::sync::atomic::Ordering;
-        if serves_interrupt {
-            self.interrupt_served.store(true, Ordering::Release);
+        if response_serves_manager_tool(response, self.trigger_tool) {
+            self.trigger_served.store(true, Ordering::Release);
+            if matches!(self.release, ChildResponseRelease::OnTriggerTurn) {
+                self.release();
+            }
             return;
         }
-        if self.interrupt_served.load(Ordering::Acquire)
-            && !self.released.swap(true, Ordering::AcqRel)
+        if matches!(self.release, ChildResponseRelease::AfterTriggerTurn)
+            && self.trigger_served.load(Ordering::Acquire)
         {
+            self.release();
+        }
+    }
+
+    fn release(&self) {
+        if !self.released.swap(true, std::sync::atomic::Ordering::AcqRel) {
             self.notify.notify_waiters();
         }
     }
 }
 
-/// Whether a served [`ProxyResponse`] emits an `interrupt_agent` manager-tool
-/// call. The name appears only in a generated function-call item, never in the
-/// tool catalog echoed on ordinary requests, so matching the response body is
-/// sufficient and specific.
-fn response_serves_interrupt_agent(response: &ProxyResponse) -> bool {
-    const NEEDLE: &str = "interrupt_agent";
-    if response.sse_data.as_deref().is_some_and(|sse| sse.contains(NEEDLE)) {
+/// Whether a served [`ProxyResponse`] emits the named manager-tool call. Tool
+/// catalogs occur only in requests, so matching a generated response is
+/// sufficient for scenario synchronization.
+fn response_serves_manager_tool(response: &ProxyResponse, tool_name: &str) -> bool {
+    if response.sse_data.as_deref().is_some_and(|sse| sse.contains(tool_name)) {
         return true;
     }
     serde_json::to_string(&response.payload)
-        .map(|body| body.contains(NEEDLE))
+        .map(|body| body.contains(tool_name))
         .unwrap_or(false)
 }
 
-/// Safety cap on how long a `holdUntilInterrupt` response is held if the
-/// parent's `interrupt_agent` turn is never served (keeps a wedged scenario
-/// from hanging the child request indefinitely).
-pub const CLEANUP_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Whether a generated response asks the agent to execute a tool. A terminal
+/// response is precisely a model response without one of these provider-native
+/// tool call shapes.
+fn response_contains_tool_call(response: &ProxyResponse) -> bool {
+    fn value_contains_tool_call(value: &JsonValue) -> bool {
+        match value {
+            JsonValue::Array(values) => values.iter().any(value_contains_tool_call),
+            JsonValue::Object(object) => {
+                if object.get("type").and_then(JsonValue::as_str).is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        "function_call" | "custom_tool_call" | "local_shell_call" | "tool_use"
+                    )
+                }) {
+                    return true;
+                }
+                if object
+                    .get("tool_calls")
+                    .and_then(JsonValue::as_array)
+                    .is_some_and(|calls| !calls.is_empty())
+                {
+                    return true;
+                }
+                object.values().any(value_contains_tool_call)
+            }
+            _ => false,
+        }
+    }
+
+    if value_contains_tool_call(&response.payload) {
+        return true;
+    }
+
+    response.sse_data.as_deref().is_some_and(|sse| {
+        sse.lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim)
+            .filter(|data| !data.is_empty() && *data != "[DONE]")
+            .filter_map(|data| serde_json::from_str::<JsonValue>(data).ok())
+            .any(|event| value_contains_tool_call(&event))
+    })
+}
+
+/// Safety cap on a held child response if its parent boundary is never served.
+pub const CHILD_RESPONSE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Scenario player for deterministic playback
 pub struct ScenarioPlayer {
@@ -223,7 +285,8 @@ pub struct ScenarioPlayer {
     observed_declared_tools: HashMap<String, tool_profiles::DeclaredTools>,
     prompt_cache_roles: HashMap<String, String>,
     tool_profiles: Arc<tool_profiles::ToolProfiles>,
-    cleanup_hold: Arc<CleanupChildHold>,
+    validation_worker_hold: Arc<ChildResponseHold>,
+    cleanup_hold: Arc<ChildResponseHold>,
 }
 
 /// Extract the system prompt from an API request.
@@ -789,7 +852,14 @@ impl ScenarioPlayer {
             observed_declared_tools: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
             tool_profiles,
-            cleanup_hold: Arc::new(CleanupChildHold::default()),
+            validation_worker_hold: Arc::new(ChildResponseHold::new(
+                "wait_agent",
+                ChildResponseRelease::OnTriggerTurn,
+            )),
+            cleanup_hold: Arc::new(ChildResponseHold::new(
+                "interrupt_agent",
+                ChildResponseRelease::AfterTriggerTurn,
+            )),
         })
     }
 
@@ -925,14 +995,14 @@ impl ScenarioPlayer {
         // Process the request using the full algorithm
         let response = session.process_request(request, &scenario).await?;
 
-        // Drive the `holdUntilInterrupt` release state machine. A held child is
-        // released only once the parent has served the turn AFTER its
-        // `interrupt_agent` call — by then the agent has executed the interrupt
-        // against the still-held (live) child. The `interrupt_agent` function
-        // name appears in a served response only when the mock actually emits
-        // the interrupt, never on the tool catalog echoed by ordinary requests.
+        // Drive both child-response release state machines after the response
+        // has been assembled. The transport waits without this player's write
+        // lock, so a parent turn can release a concurrently held child.
+        if !self.validation_worker_hold.released.load(std::sync::atomic::Ordering::Acquire) {
+            self.validation_worker_hold.note_parent_turn(&response);
+        }
         if !self.cleanup_hold.released.load(std::sync::atomic::Ordering::Acquire) {
-            self.cleanup_hold.note_parent_turn(response_serves_interrupt_agent(&response));
+            self.cleanup_hold.note_parent_turn(&response);
         }
 
         // Log response for debugging and tool changes tracking
@@ -941,43 +1011,62 @@ impl ScenarioPlayer {
         Ok(response)
     }
 
-    /// Snapshot of the cross-session cleanup-child hold (cheap `Arc` clone), so
-    /// the transport layer can await it WITHOUT holding the scenario-player
-    /// write lock (which `play_request` needs to serve the parent's interrupt).
-    pub fn cleanup_hold_handle(&self) -> Arc<CleanupChildHold> {
-        self.cleanup_hold.clone()
-    }
-
-    /// Whether `request` is routed to a role that opts into
-    /// [`RoleConfig::hold_until_interrupt`] and the parent's `interrupt_agent`
-    /// turn has not yet been served. Matched by the role's `promptContains`
-    /// marker so the mechanism stays scenario-driven rather than hard-coding a
-    /// particular prompt.
-    pub fn request_awaits_interrupt_hold(&self, request: &ProxyRequest) -> bool {
-        if self.cleanup_hold.released.load(std::sync::atomic::Ordering::Acquire) {
-            return false;
-        }
-        let Some(scenario) = self.scenario_for_request_lookup(request) else {
-            return false;
-        };
+    /// Return the role configuration for a child request. Role matching remains
+    /// scenario-driven through `promptContains`; no project prompt is embedded
+    /// in the proxy.
+    fn role_config_for_request(&self, request: &ProxyRequest) -> Option<&RoleConfig> {
+        let scenario = self.scenario_for_request_lookup(request)?;
         let Some(server) = &scenario.server else {
-            return false;
+            return None;
         };
         let Some(roles) = &server.roles else {
-            return false;
+            return None;
         };
         let system_prompt = extract_system_prompt_from_request(request);
         let prompt_candidates = extract_prompt_candidates_from_request(request);
-        roles.values().any(|role_config| {
-            if role_config.hold_until_interrupt != Some(true) {
-                return false;
+        roles.values().find_map(|role_config| {
+            let marker = role_config.prompt_contains.as_deref()?;
+            let matches_role = system_prompt.as_deref().is_some_and(|sys| sys.contains(marker))
+                || prompt_candidates.iter().any(|candidate| candidate.contains(marker));
+            if !matches_role {
+                return None;
             }
-            let Some(marker) = role_config.prompt_contains.as_deref() else {
-                return false;
-            };
-            system_prompt.as_deref().is_some_and(|sys| sys.contains(marker))
-                || prompt_candidates.iter().any(|candidate| candidate.contains(marker))
+            Some(role_config)
         })
+    }
+
+    /// Return a hold applied before generating a disposable child's response.
+    /// This path intentionally blocks the child at the provider boundary so it
+    /// remains live while the parent executes `interrupt_agent`.
+    pub fn request_pre_response_hold_handle(
+        &self,
+        request: &ProxyRequest,
+    ) -> Option<Arc<ChildResponseHold>> {
+        let role_config = self.role_config_for_request(request)?;
+        if role_config.hold_until_interrupt == Some(true)
+            && !self.cleanup_hold.released.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Some(self.cleanup_hold.clone());
+        }
+        None
+    }
+
+    /// Return a hold for a normal worker's terminal response. Tool-bearing
+    /// responses must flow immediately: Codex may need the child's first tool
+    /// turn before returning the parent's `spawn_agent` result.
+    pub fn request_post_response_hold_handle(
+        &self,
+        request: &ProxyRequest,
+        response: &ProxyResponse,
+    ) -> Option<Arc<ChildResponseHold>> {
+        let role_config = self.role_config_for_request(request)?;
+        if role_config.hold_terminal_until_wait_agent == Some(true)
+            && !response_contains_tool_call(response)
+            && !self.validation_worker_hold.released.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Some(self.validation_worker_hold.clone());
+        }
+        None
     }
 
     /// Best-effort scenario lookup mirroring [`Self::find_scenario_for_request`]
@@ -6817,8 +6906,210 @@ timeline:
             observed_declared_tools: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
             tool_profiles: Arc::new(tool_profiles::ToolProfiles::new()),
-            cleanup_hold: Arc::new(CleanupChildHold::default()),
+            validation_worker_hold: Arc::new(ChildResponseHold::new(
+                "wait_agent",
+                ChildResponseRelease::OnTriggerTurn,
+            )),
+            cleanup_hold: Arc::new(ChildResponseHold::new(
+                "interrupt_agent",
+                ChildResponseRelease::AfterTriggerTurn,
+            )),
         }
+    }
+
+    fn manager_tool_response(tool_name: &str) -> ProxyResponse {
+        ProxyResponse::with_defaults(
+            200,
+            serde_json::json!({
+                "output": [{
+                    "type": "function_call",
+                    "name": tool_name,
+                    "call_id": format!("call-{tool_name}")
+                }]
+            }),
+            HashMap::new(),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn worker_response_hold_releases_when_wait_agent_is_served() {
+        let mut log = TestLog::new("worker_response_hold_releases_when_wait_agent_is_served");
+        let hold = Arc::new(ChildResponseHold::new(
+            "wait_agent",
+            ChildResponseRelease::OnTriggerTurn,
+        ));
+        let waiter_hold = hold.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_hold.hold_until_released(std::time::Duration::from_secs(5)).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "worker response released before wait_agent"
+        );
+        writeln!(log.file, "worker response held before wait_agent").expect("write test log");
+
+        hold.note_parent_turn(&manager_tool_response("wait_agent"));
+        tokio::time::timeout(std::time::Duration::from_millis(250), waiter)
+            .await
+            .expect("worker response should release on wait_agent")
+            .expect("worker hold task should not panic");
+        writeln!(log.file, "worker response released on wait_agent").expect("write test log");
+    }
+
+    #[tokio::test]
+    async fn cleanup_response_hold_waits_through_interrupt_execution_turn() {
+        let mut log = TestLog::new("cleanup_response_hold_waits_through_interrupt_execution_turn");
+        let hold = Arc::new(ChildResponseHold::new(
+            "interrupt_agent",
+            ChildResponseRelease::AfterTriggerTurn,
+        ));
+        let waiter_hold = hold.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_hold.hold_until_released(std::time::Duration::from_secs(5)).await;
+        });
+        tokio::task::yield_now().await;
+
+        hold.note_parent_turn(&manager_tool_response("interrupt_agent"));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !waiter.is_finished(),
+            "cleanup response released before interrupt_agent executed"
+        );
+        writeln!(log.file, "cleanup response remained held on interrupt turn")
+            .expect("write test log");
+
+        hold.note_parent_turn(&ProxyResponse::with_defaults(
+            200,
+            serde_json::json!({"output": []}),
+            HashMap::new(),
+            None,
+        ));
+        tokio::time::timeout(std::time::Duration::from_millis(250), waiter)
+            .await
+            .expect("cleanup response should release on the following parent turn")
+            .expect("cleanup hold task should not panic");
+        writeln!(log.file, "cleanup response released after interrupt turn")
+            .expect("write test log");
+    }
+
+    #[test]
+    fn role_config_deserializes_terminal_wait_agent_hold() {
+        let mut log = TestLog::new("role_config_deserializes_terminal_wait_agent_hold");
+        let scenario = parse_scenario(
+            r#"
+name: wait_agent_hold
+server:
+  roles:
+    worker:
+      promptContains: "delegated worker"
+      holdTerminalUntilWaitAgent: true
+timeline: []
+"#,
+        );
+        let worker = scenario
+            .server
+            .as_ref()
+            .and_then(|server| server.roles.as_ref())
+            .and_then(|roles| roles.get("worker"))
+            .expect("worker role should deserialize");
+        assert_eq!(worker.hold_terminal_until_wait_agent, Some(true));
+        assert_eq!(worker.hold_until_interrupt, None);
+        writeln!(
+            log.file,
+            "holdTerminalUntilWaitAgent deserialized independently"
+        )
+        .expect("write test log");
+    }
+
+    #[test]
+    fn worker_hold_applies_only_to_terminal_response() {
+        let mut log = TestLog::new("worker_hold_applies_only_to_terminal_response");
+        let scenario = parse_scenario(
+            r#"
+name: terminal_worker_hold
+server:
+  roles:
+    worker:
+      promptContains: "delegated worker"
+      holdTerminalUntilWaitAgent: true
+timeline: []
+"#,
+        );
+        let mut player = make_player();
+        player.scenarios.push(ScenarioRecord {
+            scenario,
+            path: PathBuf::from("terminal-worker-hold.yaml"),
+        });
+        let request = ProxyRequest {
+            client_format: ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({}),
+            headers: HashMap::from([(
+                "x-scenario-prompt".to_string(),
+                "delegated worker".to_string(),
+            )]),
+            request_id: "terminal-worker-hold".to_string(),
+            streaming: false,
+        };
+
+        assert!(
+            player.request_pre_response_hold_handle(&request).is_none(),
+            "normal worker startup must never be held before its response"
+        );
+        assert!(
+            player
+                .request_post_response_hold_handle(
+                    &request,
+                    &manager_tool_response("shell_command"),
+                )
+                .is_none(),
+            "tool-bearing worker responses must remain unblocked"
+        );
+        let streaming_tool_response = ProxyResponse::with_defaults(
+            200,
+            serde_json::json!({}),
+            HashMap::new(),
+            Some(format!(
+                "data: {}\n\n",
+                serde_json::json!({
+                    "type": "response.output_item.done",
+                    "item": {
+                        "type": "function_call",
+                        "name": "shell_command",
+                        "call_id": "call-streaming-tool"
+                    }
+                })
+            )),
+        );
+        assert!(
+            player
+                .request_post_response_hold_handle(&request, &streaming_tool_response)
+                .is_none(),
+            "streaming tool responses must be detected from SSE and remain unblocked"
+        );
+        let terminal_response = ProxyResponse::with_defaults(
+            200,
+            serde_json::json!({
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "done"}]
+                }]
+            }),
+            HashMap::new(),
+            None,
+        );
+        assert!(
+            player.request_post_response_hold_handle(&request, &terminal_response).is_some(),
+            "terminal worker response must remain held until wait_agent"
+        );
+        writeln!(
+            log.file,
+            "worker startup and tools flowed; only terminal response was held"
+        )
+        .expect("write test log");
     }
 
     #[tokio::test]

@@ -2137,24 +2137,29 @@ impl LlmApiProxy {
             message: "Scenario playback not enabled".to_string(),
         })?;
 
-        // `holdUntilInterrupt` synchronization: a disposable child's response is
-        // held here — WITHOUT the scenario-player write lock — until the parent
-        // agent's `interrupt_agent` turn has been served, so the interrupt lands
-        // on live work. The decision + hold handle are read under a short read
-        // lock; the actual await releases both locks so `play_request` can serve
-        // the parent's interrupt turn concurrently and signal the release.
-        let hold = {
+        // A disposable cleanup child must be held before its first response so
+        // it remains live for the parent's interrupt. Await without the player
+        // write lock so the parent can serve the interrupt concurrently.
+        let pre_response_hold = {
             let player = player.read().await;
-            player
-                .request_awaits_interrupt_hold(request)
-                .then(|| player.cleanup_hold_handle())
+            player.request_pre_response_hold_handle(request)
         };
-        if let Some(hold) = hold {
-            hold.hold_until_released(crate::scenario::CLEANUP_HOLD_TIMEOUT).await;
+        if let Some(hold) = pre_response_hold {
+            hold.hold_until_released(crate::scenario::CHILD_RESPONSE_HOLD_TIMEOUT).await;
         }
 
-        let mut player = player.write().await;
-        player.play_request(request).await
+        // A normal worker must be allowed to initialize and execute tools; only
+        // its terminal response is held until the parent calls wait_agent.
+        let (response, post_response_hold) = {
+            let mut player = player.write().await;
+            let response = player.play_request(request).await?;
+            let hold = player.request_post_response_hold_handle(request, &response);
+            (response, hold)
+        };
+        if let Some(hold) = post_response_hold {
+            hold.hold_until_released(crate::scenario::CHILD_RESPONSE_HOLD_TIMEOUT).await;
+        }
+        Ok(response)
     }
 
     /// Observe request metadata that applies to scenario playback without

@@ -46,7 +46,13 @@ server:
       # agent uses a distinct Responses prompt_cache_key and includes the
       # delegated prompt in its request body. Route that request to the
       # sub-agent cursor so the parent does not consume the sub-agent script.
+      #
+      # Under full-suite process pressure, the worker can otherwise finish
+      # before the parent receives its spawn_agent result. Allow startup and
+      # tool turns to flow, then hold its terminal response until the parent is
+      # served wait_agent.
       promptContains: 'You are a sub-agent. Create unit tests'
+      holdTerminalUntilWaitAgent: true
     cleanup_agent:
       llmApiStyle: openai
       # Keep a disposable child running long enough for the parent to exercise
