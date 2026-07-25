@@ -38,6 +38,9 @@
 //! - Skips if `mock-agent` binary is not found.
 
 use acp_client_runs_scenario::agent_types::AgentType;
+use acp_client_runs_scenario::config_gen::{
+    OPENCODE_TEST_MODEL_ID, generate_opencode_config, opencode_test_env,
+};
 use acp_client_runs_scenario::native_tui_harness::write_claude_onboarding_skip;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
@@ -69,6 +72,7 @@ use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -3497,27 +3501,52 @@ async fn run_resume_from_ahr_opencode_impl(
     );
 
     let base_host = format!("http://127.0.0.1:{}", proxy.port());
-    let base_url = format!("{base_host}/v1");
     let xdg_data = resume_home.join(".local").join("share");
     let xdg_config = resume_home.join(".config");
     let xdg_state = resume_home.join(".local").join("state");
     std::fs::create_dir_all(&xdg_config)?;
     std::fs::create_dir_all(&xdg_state)?;
 
+    // Use the same hermetic provider configuration as the other OpenCode
+    // integration paths. OPENAI_BASE_URL only configures the built-in OpenAI
+    // provider and no longer gives every supported OpenCode release a
+    // deterministic model catalog, so the process may reject the model and
+    // exit before sending any request.
+    let opencode_config =
+        generate_opencode_config(resume_dir.path(), proxy.port(), &resume_session_id)?;
+    let opencode_log_path = resume_test_log_path("opencode-native-resume");
+    let mut opencode_log = OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(&opencode_log_path)
+        .with_context(|| {
+            format!(
+                "create OpenCode native resume log {}",
+                opencode_log_path.display()
+            )
+        })?;
+    writeln!(
+        opencode_log,
+        "binary={}\nsession={}\nproject={}\nconfig={}\nproxy={base_host}",
+        binary.display(),
+        resume_session_id,
+        project_dir.display(),
+        opencode_config.display(),
+    )?;
+    opencode_log.flush()?;
+
     let mut cmd = tokio::process::Command::new(&binary);
     cmd.arg("run")
         .arg("--session")
         .arg(&resume_session_id)
         .arg("-m")
-        .arg("openai/gpt-4")
+        .arg(OPENCODE_TEST_MODEL_ID)
         .arg("Continue from where you left off")
         .env("HOME", &resume_home)
         .env("USERPROFILE", &resume_home)
         .env("XDG_DATA_HOME", &xdg_data)
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_STATE_HOME", &xdg_state)
-        .env("OPENAI_API_KEY", "test-ahr-resume-key")
-        .env("OPENAI_BASE_URL", &base_url)
         // Resume from the canonical single-file `opencode.db` the writer produced;
         // without this the channel-suffixed store name (e.g. `opencode-stable.db`)
         // would leave the synthesized session invisible to the resuming binary.
@@ -3525,8 +3554,11 @@ async fn run_resume_from_ahr_opencode_impl(
         .env("OPENCODE_DISABLE_CHANNEL_DB", "1")
         .current_dir(&project_dir)
         .kill_on_drop(true)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdout(std::process::Stdio::from(opencode_log.try_clone()?))
+        .stderr(std::process::Stdio::from(opencode_log.try_clone()?));
+    for (key, value) in opencode_test_env(&opencode_config) {
+        cmd.env(key, value);
+    }
 
     tracing::info!(
         "Launching: {} run --session {} ...",
@@ -3553,12 +3585,14 @@ async fn run_resume_from_ahr_opencode_impl(
     let poll_budget = remaining_resume_phase_budget(resume_phase_started, "OpenCode")?
         .min(Duration::from_secs(150));
     let deadline = Instant::now() + poll_budget;
+    let mut exit_status = None;
     let (verification_passed, detail) = loop {
         let (passed, detail) = verify_any_request_has_history(&request_log);
         if passed {
             break (true, detail);
         }
-        if child.try_wait().ok().flatten().is_some() {
+        if let Some(status) = child.try_wait().context("poll OpenCode resume process")? {
+            exit_status = Some(status);
             // opencode exited; do a final read of whatever it logged.
             break verify_any_request_has_history(&request_log);
         }
@@ -3570,15 +3604,39 @@ async fn run_resume_from_ahr_opencode_impl(
     tracing::info!("OpenCode resume verification: {}", detail);
 
     let _ = child.kill().await;
-    let _ = child.wait().await;
+    let status = child.wait().await.ok().or(exit_status);
+    writeln!(
+        opencode_log,
+        "exit_status={status:?}\nverification={detail}"
+    )?;
+    opencode_log.flush()?;
+
+    let log_size = opencode_log.metadata().map(|metadata| metadata.len()).unwrap_or(0);
     if let Err(e) = proxy.kill().await {
         tracing::warn!("Failed to kill proxy: {}", e);
     }
-    orchestrator.cleanup().await?;
+    orchestrator.cleanup().await.with_context(|| {
+        format!(
+            "clean up OpenCode resume orchestrator; log={} size={} bytes",
+            opencode_log_path.display(),
+            log_size,
+        )
+    })?;
 
+    if !verification_passed {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "OpenCode native resume failed; log={} size={} bytes",
+            opencode_log_path.display(),
+            log_size,
+        );
+    }
     assert!(
         verification_passed,
-        "No OpenCode resumed request contained the exact AHR-derived history: {detail}"
+        "No OpenCode resumed request contained the exact AHR-derived history: {detail}; \
+         exit_status={status:?}; log={} size={} bytes",
+        opencode_log_path.display(),
+        log_size,
     );
 
     Ok(())
