@@ -26,6 +26,7 @@ cc = "1.0"
 # and the LD_PRELOAD shim use, so its route decision is byte-identical.
 ah-cmdtrace-allowlist.workspace = true
 ah-command-trace-proto.workspace = true
+ah-proc-contain.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

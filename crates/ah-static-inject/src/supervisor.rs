@@ -60,13 +60,18 @@
 //!    the supervisor process dies; on normal completion every task is reaped, so
 //!    no zombies/leaks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 #[cfg(target_arch = "aarch64")]
 use std::ffi::c_void;
+use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Sender, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
+use ah_proc_contain::linux::pidfd::{PidFd, PidFdError};
 use nix::errno::Errno;
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
@@ -150,6 +155,9 @@ pub struct SuperviseOutcome {
     pub routes_applied: u32,
     /// How many exec entry stops were seen (route + local).
     pub execs_seen: u32,
+    /// How many obsolete sibling-thread records were pruned while normalizing
+    /// successful execs to their single surviving process leader.
+    pub exec_thread_records_pruned: u32,
 }
 
 /// Per-tracee bookkeeping. The scratch region is per-tracee: each task gets its
@@ -157,6 +165,9 @@ pub struct SuperviseOutcome {
 /// but a fresh scratch is cheap and avoids cross-task aliasing after an exec
 /// wipes the address space).
 struct Tracee {
+    /// Linux thread-group ID. This identifies obsolete siblings after a
+    /// non-leader thread successfully execs.
+    tgid: Pid,
     /// `/proc/<pid>/mem` opened O_RDWR for bulk transfers.
     mem: OwnedFd,
     /// Base address of this tracee's scratch region (pre-mmap'd at entry), or
@@ -164,6 +175,30 @@ struct Tracee {
     scratch: Option<u64>,
     /// Current size in bytes of the scratch region.
     scratch_len: u64,
+}
+
+/// One exact process identity transferred to the pre-created cleanup worker.
+///
+/// Cleanup is intentionally process-group based. A regular pidfd is available
+/// since Linux 5.3 and SIGKILL sent through it terminates every thread. This
+/// avoids both the Linux 6.9-only `PIDFD_THREAD` flag and any raw-TID operation
+/// after a task can have disappeared.
+struct CleanupProcess {
+    tgid: Pid,
+    pidfd: PidFd,
+}
+
+/// Bounded cleanup work sent to the worker that is created before ownership
+/// transfers from [`TraceeSession`].
+struct CleanupRequest {
+    processes: Vec<CleanupProcess>,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TraceeDeparture {
+    Reaped,
+    Vanished,
 }
 
 /// The external ptrace execve-supervisor.
@@ -174,18 +209,45 @@ struct Tracee {
 pub struct ExecSupervisor {
     /// The top-level (root) tracee pid; its exit code is the supervise result.
     root: Pid,
-    /// The initial SBI-M2 session for the root tracee. Used ONCE, at spawn, to
-    /// pre-mmap the root's scratch page at the clean entry stop via the proven
-    /// M2 syscall-injection path; thereafter it is retained only for ownership
-    /// (its `Drop` is a belt-and-braces kill+reap of the root if the supervisor
-    /// is dropped mid-run). The supervise loop does NOT route memory I/O through
-    /// it — those go through the per-pid `Tracee.mem` fds, which are refreshed
-    /// across execs (a pre-exec fd binds to the stale address space).
-    root_session: Option<TraceeSession>,
     /// Per-pid tracee state for the whole traced tree.
     tracees: HashMap<Pid, Tracee>,
+    /// Children announced by ptrace but not yet fully registered at their own
+    /// stop. The value is their thread-group ID, whose stable pidfd is already
+    /// present in `process_pidfds`.
+    pending_tracees: HashMap<Pid, Pid>,
+    /// Stable correlations for children whose own initial stop arrived before
+    /// the parent's clone/fork event. Keep these tombstones until that event is
+    /// consumed so its numeric child ID is never reopened after PID reuse.
+    child_first_events: HashMap<Pid, Pid>,
+    /// Child-first signal stops already consumed from waitpid but deliberately
+    /// not continued until their matching parent event removes the tombstone.
+    deferred_child_stops: HashMap<Pid, Signal>,
+    /// Stable process identities retained independently from per-thread wait
+    /// records, so a leader thread exiting cannot remove cleanup ownership for
+    /// the rest of its thread group.
+    process_pidfds: HashMap<Pid, PidFd>,
+    /// Thread groups whose last observed task vanished before wait/reap
+    /// confirmation. Their exact pidfds move to `retired_processes` instead of
+    /// being discarded when the last task record disappears.
+    uncertain_processes: HashSet<Pid>,
+    /// Exact identities no longer addressable through `process_pidfds`.
+    /// Drop still terminates and reaps them through their retained pidfds.
+    retired_processes: Vec<CleanupProcess>,
+    /// Set only while a child-creation event has announced an identity that has
+    /// not yet been secured by a process pidfd. If that invariant-building path
+    /// errors, Drop aborts so `PTRACE_O_EXITKILL` covers the unknown child.
+    unowned_child_event: bool,
     routes_applied: u32,
     execs_seen: u32,
+    exec_thread_records_pruned: u32,
+    cleanup_sender: Option<Sender<CleanupRequest>>,
+    cleanup_worker: Option<JoinHandle<()>>,
+    drop_reap_timeout: Duration,
+    cleanup_worker_timeout: Duration,
+    #[cfg(test)]
+    fail_after_child_registration: bool,
+    #[cfg(test)]
+    last_registered_child: Option<Pid>,
 }
 
 impl ExecSupervisor {
@@ -199,7 +261,7 @@ impl ExecSupervisor {
         argv: &[CString],
         envp: &[CString],
     ) -> Result<Self, StaticInjectError> {
-        let session = TraceeSession::spawn_suspended(target, argv, envp, None)?;
+        let mut session = TraceeSession::spawn_suspended(target, argv, envp, None)?;
         let root = Pid::from_raw(session.pid());
 
         // Ask for TRACESYSGOOD (syscall stops flagged as SIGTRAP|0x80) plus
@@ -218,22 +280,49 @@ impl ExecSupervisor {
         let scratch = session.mmap_scratch(PAGE, PROT_READ | PROT_WRITE)?;
 
         let mem = open_proc_mem(root)?;
+        let pidfd = open_process_pidfd(root)?;
+        ensure_pidfd_wait_supported(&pidfd)?;
         let mut tracees = HashMap::new();
         tracees.insert(
             root,
             Tracee {
+                tgid: root,
                 mem,
                 scratch: Some(scratch),
                 scratch_len: PAGE,
             },
         );
+        let mut process_pidfds = HashMap::new();
+        process_pidfds.insert(root, pidfd);
+        let (cleanup_sender, cleanup_worker) = spawn_cleanup_worker()?;
+
+        // From this point the supervisor owns teardown for the entire tree.
+        // Drop the one-tracee injection handle without letting its blocking
+        // fallback race the supervisor's bounded multi-tracee cleanup.
+        session.relinquish_teardown_ownership();
+        drop(session);
 
         Ok(Self {
             root,
-            root_session: Some(session),
             tracees,
+            pending_tracees: HashMap::new(),
+            child_first_events: HashMap::new(),
+            deferred_child_stops: HashMap::new(),
+            process_pidfds,
+            uncertain_processes: HashSet::new(),
+            retired_processes: Vec::new(),
+            unowned_child_event: false,
             routes_applied: 0,
             execs_seen: 0,
+            exec_thread_records_pruned: 0,
+            cleanup_sender: Some(cleanup_sender),
+            cleanup_worker: Some(cleanup_worker),
+            drop_reap_timeout: Duration::from_secs(2),
+            cleanup_worker_timeout: Duration::from_secs(30),
+            #[cfg(test)]
+            fail_after_child_registration: false,
+            #[cfg(test)]
+            last_registered_child: None,
         })
     }
 
@@ -254,10 +343,9 @@ impl ExecSupervisor {
         &mut self,
         policy: &mut P,
     ) -> Result<SuperviseOutcome, StaticInjectError> {
-        // Kick off the root: PTRACE_SYSCALL to its first syscall-entry stop. The
-        // root_session left it stopped at the post-exec SIGTRAP with entry regs.
-        // We drop the session's ownership of teardown (we manage the loop now)
-        // but keep it for its memory/reg/inject helpers on the root.
+        // Kick off the root: PTRACE_SYSCALL to its first syscall-entry stop.
+        // The initial session left the root stopped at its post-exec SIGTRAP.
+        // Teardown ownership has already moved to this multi-tracee supervisor.
         ptrace::syscall(self.root, None).map_err(|e| classify("PTRACE_SYSCALL", e))?;
 
         let mut root_exit: Option<i32> = None;
@@ -294,89 +382,31 @@ impl ExecSupervisor {
                     // A genuine signal-delivery-stop (not a syscall stop). For a
                     // new clone/fork child we see its initial SIGSTOP here.
                     self.ensure_tracked(pid)?;
-
-                    // Pre-mmap a scratch page for a freshly-tracked task at this
-                    // CLEAN stop (rip is in normal code, no syscall mid-flight),
-                    // exactly as we do for the root at its entry stop. Injecting
-                    // an mmap at an execve syscall-ENTRY stop instead would
-                    // corrupt the pending execve, so children must get their
-                    // scratch here — before they reach execve.
-                    let needs_scratch =
-                        self.tracees.get(&pid).map(|t| t.scratch.is_none()).unwrap_or(false);
-                    if needs_scratch && sig == Signal::SIGSTOP {
-                        // x86_64: pre-mmap a fresh scratch page by injecting an
-                        // `mmap` (poke `0f 05` at rip + single-step) at this clean
-                        // stop.
-                        #[cfg(target_arch = "x86_64")]
-                        {
-                            match self.inject_mmap(pid, PAGE, PROT_READ | PROT_WRITE) {
-                                Ok(base) => {
-                                    if let Some(t) = self.tracees.get_mut(&pid) {
-                                        t.scratch = Some(base);
-                                        t.scratch_len = PAGE;
-                                    }
-                                }
-                                Err(e @ StaticInjectError::PermissionDenied { .. }) => {
-                                    return Err(e);
-                                }
-                                // A transient failure (e.g. the child not fully
-                                // materialised) is tolerated; ensure_scratch will
-                                // retry lazily (which, if it lands at an execve
-                                // entry, still works for a single page in
-                                // practice).
-                                Err(_) => {}
-                            }
+                    if self.child_first_events.contains_key(&pid) {
+                        if self.deferred_child_stops.insert(pid, sig).is_some() {
+                            return Err(StaticInjectError::SupervisorLifecycle(format!(
+                                "task {pid} reported a duplicate deferred child stop"
+                            )));
                         }
-                        // aarch64: do NOT inject a syscall into a freshly-created
-                        // thread here. Poking an `svc` + single-stepping a thread
-                        // that is stopped at its very first instruction races with
-                        // glibc's concurrent per-thread startup (rseq registration)
-                        // across the sibling threads being spawned in parallel and
-                        // corrupts the tracee (observed: "Fatal glibc error: rseq
-                        // registration failed", or, at grok scale, a whole-process
-                        // deadlock). It is also unnecessary: every clone-thread
-                        // shares the root's address space and every fork child
-                        // COW-inherits it, so the root's scratch page is already
-                        // mapped at the same virtual address in the child. Inherit
-                        // it instead. (The exact parent scratch is also propagated
-                        // at the clone/fork event; this covers the case where the
-                        // child's SIGSTOP is observed before that event.)
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            let inherited = self
-                                .tracees
-                                .get(&self.root)
-                                .and_then(|t| t.scratch.map(|b| (b, t.scratch_len)));
-                            if let Some((base, len)) = inherited {
-                                if let Some(t) = self.tracees.get_mut(&pid) {
-                                    t.scratch = Some(base);
-                                    t.scratch_len = len;
-                                }
-                            }
-                        }
+                    } else {
+                        self.resume_stopped_tracee(pid, sig)?;
                     }
-
-                    let deliver = match sig {
-                        Signal::SIGTRAP | Signal::SIGSTOP => None,
-                        other => Some(other),
-                    };
-                    self.cont_syscall(pid, deliver)?;
                 }
                 WaitStatus::Exited(pid, code) => {
-                    self.tracees.remove(&pid);
+                    self.forget_tracee(pid, TraceeDeparture::Reaped);
                     if pid == self.root {
                         root_exit = Some(code);
                     }
-                    if self.tracees.is_empty() {
+                    if !self.has_tracees() {
                         break;
                     }
                 }
                 WaitStatus::Signaled(pid, sig, _core) => {
-                    self.tracees.remove(&pid);
+                    self.forget_tracee(pid, TraceeDeparture::Reaped);
                     if pid == self.root {
                         root_exit = Some(128 + sig as i32);
                     }
-                    if self.tracees.is_empty() {
+                    if !self.has_tracees() {
                         break;
                     }
                 }
@@ -392,26 +422,117 @@ impl ExecSupervisor {
             exit_code,
             routes_applied: self.routes_applied,
             execs_seen: self.execs_seen,
+            exec_thread_records_pruned: self.exec_thread_records_pruned,
         })
     }
 
-    /// `PTRACE_SYSCALL`-continue `pid`. On x86_64 this is exactly the inline
-    /// `ptrace::syscall(pid, sig).map_err(classify)` it replaces (byte-identical
-    /// behaviour). On aarch64 it additionally tolerates `ESRCH`: in the
-    /// multi-threaded tracee a task can be zapped by a sibling's `execve`
-    /// de-threading (or a group-exit) between its stop and this continue, and
-    /// that death is reaped by the loop's `waitpid` as an `Exited`/`Signaled`
-    /// status — it must not abort the whole supervise run.
-    #[cfg(target_arch = "x86_64")]
-    fn cont_syscall(&self, pid: Pid, sig: Option<Signal>) -> Result<(), StaticInjectError> {
-        ptrace::syscall(pid, sig).map_err(|e| classify("PTRACE_SYSCALL", e))
+    /// Remove one task's active and pending wait records.
+    ///
+    /// A child-first correlation tombstone intentionally survives until the
+    /// matching parent event. If a task vanished before wait/reap confirmation,
+    /// its exact process identity remains queued for bounded Drop cleanup.
+    fn forget_tracee(&mut self, pid: Pid, departure: TraceeDeparture) {
+        let active_tgid = self.tracees.remove(&pid).map(|tracee| tracee.tgid);
+        let pending_tgid = self.pending_tracees.remove(&pid);
+        let child_first_tgid = self.child_first_events.get(&pid).copied();
+        debug_assert!(
+            active_tgid.is_none() || pending_tgid.is_none() || active_tgid == pending_tgid,
+            "active and pending records disagree for task {pid}"
+        );
+        let tgid = active_tgid.or(pending_tgid).or(child_first_tgid);
+        let Some(tgid) = tgid else {
+            return;
+        };
+        if departure == TraceeDeparture::Vanished {
+            self.uncertain_processes.insert(tgid);
+        }
+        self.release_process_if_untracked(tgid);
     }
 
-    #[cfg(target_arch = "aarch64")]
-    fn cont_syscall(&self, pid: Pid, sig: Option<Signal>) -> Result<(), StaticInjectError> {
+    fn has_tracees(&self) -> bool {
+        !self.tracees.is_empty()
+            || !self.pending_tracees.is_empty()
+            || !self.child_first_events.is_empty()
+    }
+
+    /// Prepare and continue a genuine signal-delivery stop.
+    fn resume_stopped_tracee(&mut self, pid: Pid, sig: Signal) -> Result<(), StaticInjectError> {
+        self.ensure_tracked(pid)?;
+
+        // Pre-mmap a scratch page at this clean stop, before the child can reach
+        // an execve syscall-entry stop where injection would corrupt that
+        // pending syscall.
+        let needs_scratch =
+            self.tracees.get(&pid).map(|tracee| tracee.scratch.is_none()).unwrap_or(false);
+        if needs_scratch && sig == Signal::SIGSTOP {
+            #[cfg(target_arch = "x86_64")]
+            {
+                match self.inject_mmap(pid, PAGE, PROT_READ | PROT_WRITE) {
+                    Ok(base) => {
+                        if let Some(tracee) = self.tracees.get_mut(&pid) {
+                            tracee.scratch = Some(base);
+                            tracee.scratch_len = PAGE;
+                        }
+                    }
+                    Err(error @ StaticInjectError::PermissionDenied { .. }) => return Err(error),
+                    // A transient failure is retried lazily by ensure_scratch.
+                    Err(_) => {}
+                }
+            }
+            // On aarch64, injecting a syscall at a new thread's first stop can
+            // race glibc rseq registration. Clone threads share and fork
+            // children inherit the existing scratch mapping, so reuse it.
+            #[cfg(target_arch = "aarch64")]
+            {
+                let inherited = self
+                    .tracees
+                    .get(&self.root)
+                    .and_then(|tracee| tracee.scratch.map(|base| (base, tracee.scratch_len)));
+                if let Some((base, len)) = inherited {
+                    if let Some(tracee) = self.tracees.get_mut(&pid) {
+                        tracee.scratch = Some(base);
+                        tracee.scratch_len = len;
+                    }
+                }
+            }
+        }
+
+        let deliver = match sig {
+            Signal::SIGTRAP | Signal::SIGSTOP => None,
+            other => Some(other),
+        };
+        self.cont_syscall(pid, deliver)
+    }
+
+    fn release_process_if_untracked(&mut self, tgid: Pid) {
+        let still_tracked = self.tracees.values().any(|tracee| tracee.tgid == tgid)
+            || self.pending_tracees.values().any(|pending_tgid| *pending_tgid == tgid)
+            || self.child_first_events.values().any(|event_tgid| *event_tgid == tgid);
+        if still_tracked {
+            return;
+        }
+        let Some(pidfd) = self.process_pidfds.remove(&tgid) else {
+            return;
+        };
+        if self.uncertain_processes.remove(&tgid) {
+            self.retired_processes.push(CleanupProcess { tgid, pidfd });
+        }
+    }
+
+    /// `PTRACE_SYSCALL`-continue `pid`, tolerating an already-vanished task.
+    ///
+    /// On both supported architectures a sibling's `execve` de-threading or a
+    /// group exit can remove a task between its wait status and this continue.
+    /// The vanished identity is removed immediately; treating this expected
+    /// `ESRCH` as a supervisor failure can strand the remaining traced wrapper
+    /// and its zombie child in a mutual wait.
+    fn cont_syscall(&mut self, pid: Pid, sig: Option<Signal>) -> Result<(), StaticInjectError> {
         match ptrace::syscall(pid, sig) {
             Ok(()) => Ok(()),
-            Err(Errno::ESRCH) => Ok(()),
+            Err(Errno::ESRCH) => {
+                self.forget_tracee(pid, TraceeDeparture::Vanished);
+                Ok(())
+            }
             Err(e) => Err(classify("PTRACE_SYSCALL", e)),
         }
     }
@@ -434,19 +555,18 @@ impl ExecSupervisor {
     ) -> Result<(), StaticInjectError> {
         self.ensure_tracked(pid)?;
 
-        // On aarch64, tolerate the task having been zapped (ESRCH) between its
-        // syscall-stop being dequeued from `waitpid` and this register read — a
-        // sibling's `execve` de-threading / a group-exit can kill it while it is
-        // stopped. The death is reaped later by the loop's `waitpid`. On x86_64
-        // this is the byte-identical `self.get_regs(pid)?`.
-        #[cfg(target_arch = "aarch64")]
+        // A sibling's execve de-threading / group exit can zap a task between
+        // dequeuing its stop and reading its registers on either architecture.
+        // Remove that vanished identity so teardown can never target a reused
+        // TID.
         let regs = match self.get_regs(pid) {
             Ok(r) => r,
-            Err(e) if is_task_gone(&e) => return Ok(()),
+            Err(e) if is_task_gone(&e) => {
+                self.forget_tracee(pid, TraceeDeparture::Vanished);
+                return Ok(());
+            }
             Err(e) => return Err(e),
         };
-        #[cfg(target_arch = "x86_64")]
-        let regs = self.get_regs(pid)?;
 
         #[cfg(target_arch = "x86_64")]
         {
@@ -472,7 +592,10 @@ impl ExecSupervisor {
             let nr = regs.regs[8];
             let entry = match syscall_is_entry(pid) {
                 Ok(e) => e,
-                Err(e) if is_task_gone(&e) => return Ok(()),
+                Err(e) if is_task_gone(&e) => {
+                    self.forget_tracee(pid, TraceeDeparture::Vanished);
+                    return Ok(());
+                }
                 Err(e) => return Err(e),
             };
             if entry && (nr == SYS_EXECVE || nr == SYS_EXECVEAT) {
@@ -647,9 +770,9 @@ impl ExecSupervisor {
 
     // --- per-pid memory / register helpers -----------------------------------
     //
-    // The root uses the M2 `TraceeSession` (proven path). Child tasks
-    // (clone/fork) get their own `/proc/<pid>/mem` fd in `Tracee`, and register
-    // access goes through nix ptrace directly for any pid.
+    // Spawn-time scratch allocation uses the proven M2 `TraceeSession` path.
+    // After ownership transfers, every task uses its own `/proc/<pid>/mem` fd
+    // in `Tracee`, and register access goes through ptrace directly.
 
     #[cfg(target_arch = "x86_64")]
     fn get_regs(&self, pid: Pid) -> Result<libc::user_regs_struct, StaticInjectError> {
@@ -702,8 +825,8 @@ impl ExecSupervisor {
         // is (re)opened at spawn AND after every `PTRACE_EVENT_EXEC`. A fd
         // opened before an execve reads/writes the OLD address space's page
         // cache on this kernel, so it must be refreshed across the exec — the
-        // root_session's internal fd is NOT used for the supervise loop's
-        // reads/writes for exactly this reason.
+        // spawn-time session handle is no longer retained or used by the
+        // supervise loop for exactly this reason.
         let t = self.tracees.get(&pid).expect("tracked");
         let n = unsafe {
             libc::pread(
@@ -796,9 +919,24 @@ impl ExecSupervisor {
 
     /// Handle a `PTRACE_EVENT_*` stop.
     fn on_ptrace_event(&mut self, pid: Pid, event: i32) -> Result<(), StaticInjectError> {
-        self.ensure_tracked(pid)?;
+        self.ensure_event_tracee(pid)?;
         match event {
             libc::PTRACE_EVENT_EXEC => {
+                // A non-leader thread that successfully execs assumes the
+                // thread-group leader's PID. PTRACE_GETEVENTMSG reports its
+                // former TID. The kernel guarantees all sibling threads are
+                // dead at this stop, so retain only the new leader identity.
+                // Keeping an old TID risks later signaling an unrelated process
+                // after PID reuse during teardown.
+                //
+                // https://man7.org/linux/man-pages/man2/ptrace.2.html
+                let former_tid = ptrace::getevent(pid)
+                    .map(|tid| Pid::from_raw(tid as i32))
+                    .map_err(|e| classify("PTRACE_GETEVENTMSG(exec)", e))?;
+                let pruned = self.prune_exec_sibling_records(pid, former_tid);
+                self.exec_thread_records_pruned =
+                    self.exec_thread_records_pruned.saturating_add(pruned as u32);
+
                 // A successful execve completed. The old address space (and our
                 // scratch mapping) is gone, so drop the stale scratch — the next
                 // Route re-mmaps in the fresh image. The `rax == -ENOSYS` entry
@@ -812,6 +950,7 @@ impl ExecSupervisor {
                 // new mm.
                 let fresh = open_proc_mem(pid)?;
                 let t = self.tracees.get_mut(&pid).expect("tracked");
+                t.tgid = pid;
                 t.mem = fresh;
                 t.scratch = None;
                 t.scratch_len = 0;
@@ -852,32 +991,54 @@ impl ExecSupervisor {
             }
             libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK => {
                 // The new child's pid is available via PTRACE_GETEVENTMSG. The
-                // child is auto-traced (inherited options) and will report its
-                // own initial stop; we pre-track it so its memory fd is ready.
-                if let Ok(msg) = ptrace::getevent(pid) {
-                    let child = Pid::from_raw(msg as i32);
-                    let _ = self.ensure_tracked(child);
-                    // aarch64: propagate the PARENT's scratch page to the child.
-                    // A clone-thread shares the parent's VM and a fork child
-                    // COW-inherits it, so the parent's scratch vaddr is already
-                    // mapped in the child — no per-child syscall injection (which
-                    // races with glibc thread startup) is needed. See the
-                    // matching note in the `Stopped` arm.
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        let parent_scr = self
-                            .tracees
-                            .get(&pid)
-                            .and_then(|t| t.scratch.map(|b| (b, t.scratch_len)));
-                        if let Some((base, len)) = parent_scr {
-                            if let Some(t) = self.tracees.get_mut(&child) {
-                                if t.scratch.is_none() {
-                                    t.scratch = Some(base);
-                                    t.scratch_len = len;
-                                }
+                // child is auto-traced and reports its own initial stop. Secure
+                // cleanup ownership for its entire thread group before
+                // continuing the parent; `/proc/<child>/mem` may still be
+                // transiently unavailable until the child's own stop.
+                self.unowned_child_event = true;
+                let msg = ptrace::getevent(pid)
+                    .map_err(|error| classify("PTRACE_GETEVENTMSG(child)", error))?;
+                let child = Pid::from_raw(msg as i32);
+                self.register_announced_child(child)?;
+                self.unowned_child_event = false;
+
+                #[cfg(test)]
+                {
+                    self.last_registered_child = Some(child);
+                    if self.fail_after_child_registration {
+                        return Err(StaticInjectError::SupervisorLifecycle(
+                            "forced failure after child identity registration".into(),
+                        ));
+                    }
+                }
+
+                // Best-effort pre-registration makes the memory fd ready before
+                // the child's stop. Any error is retried and propagated at that
+                // stop; the pending record and process pidfd already make an
+                // intervening supervisor error safe.
+                let _ = self.ensure_tracked(child);
+
+                // aarch64: propagate the PARENT's scratch page to the child.
+                // A clone-thread shares the parent's VM and a fork child
+                // COW-inherits it, so the parent's scratch vaddr is already
+                // mapped in the child — no per-child syscall injection (which
+                // races with glibc thread startup) is needed. See the matching
+                // note in the `Stopped` arm.
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let parent_scr =
+                        self.tracees.get(&pid).and_then(|t| t.scratch.map(|b| (b, t.scratch_len)));
+                    if let Some((base, len)) = parent_scr {
+                        if let Some(t) = self.tracees.get_mut(&child) {
+                            if t.scratch.is_none() {
+                                t.scratch = Some(base);
+                                t.scratch_len = len;
                             }
                         }
                     }
+                }
+                if let Some(signal) = self.deferred_child_stops.remove(&child) {
+                    self.resume_stopped_tracee(child, signal)?;
                 }
                 self.cont_syscall(pid, None)?;
             }
@@ -890,64 +1051,240 @@ impl ExecSupervisor {
         Ok(())
     }
 
-    /// Ensure `pid` has a `Tracee` entry (opening its `/proc/<pid>/mem`). Called
-    /// for new clone/fork children and defensively on every stop. Opening
-    /// `/proc/<pid>/mem` can transiently fail for a child that has not fully
-    /// materialized; that is tolerated (the entry is created lazily on the next
-    /// stop). A permission denial is surfaced loudly.
-    fn ensure_tracked(&mut self, pid: Pid) -> Result<(), StaticInjectError> {
+    /// Remove every obsolete task identity after successful exec de-threading.
+    ///
+    /// `kernel_clone()` holds a `struct pid` reference across
+    /// `ptrace_event_pid()`, so an unmatched child ID cannot be reused while
+    /// its parent event remains stopped. If a sibling execs first, de-threading
+    /// kills that stopped parent and its deferred child; neither stop can later
+    /// be resumed, so their correlation records must be removed together.
+    ///
+    /// https://github.com/torvalds/linux/blob/master/kernel/fork.c#L2597-L2625
+    fn prune_exec_sibling_records(&mut self, pid: Pid, former_tid: Pid) -> usize {
+        let mut obsolete = HashSet::new();
+        obsolete.extend(
+            self.tracees
+                .iter()
+                .filter_map(|(task, tracee)| (*task != pid && tracee.tgid == pid).then_some(*task)),
+        );
+        obsolete.extend(
+            self.pending_tracees
+                .iter()
+                .filter_map(|(task, tgid)| (*task != pid && *tgid == pid).then_some(*task)),
+        );
+        obsolete.extend(
+            self.child_first_events
+                .iter()
+                .filter_map(|(task, tgid)| (*task != pid && *tgid == pid).then_some(*task)),
+        );
+        if former_tid != pid
+            && (self.tracees.contains_key(&former_tid)
+                || self.pending_tracees.contains_key(&former_tid)
+                || self.child_first_events.contains_key(&former_tid))
+        {
+            obsolete.insert(former_tid);
+        }
+
+        for task in &obsolete {
+            self.tracees.remove(task);
+            self.pending_tracees.remove(task);
+            self.child_first_events.remove(task);
+            self.deferred_child_stops.remove(task);
+        }
+        obsolete.len()
+    }
+
+    /// Restore bookkeeping for a task that has itself reported a ptrace event.
+    ///
+    /// Unlike an unknown signal stop, this task is not an uncorrelated new
+    /// child. In particular, an exec survivor may have lost its old task record
+    /// to an expected ESRCH de-thread race. Re-register it without creating a
+    /// child-first tombstone that would wait for a parent event that cannot
+    /// exist.
+    fn ensure_event_tracee(&mut self, pid: Pid) -> Result<(), StaticInjectError> {
         if self.tracees.contains_key(&pid) {
+            self.pending_tracees.remove(&pid);
             return Ok(());
         }
-        match open_proc_mem(pid) {
-            Ok(mem) => {
-                self.tracees.insert(
-                    pid,
-                    Tracee {
-                        mem,
-                        scratch: None,
-                        scratch_len: 0,
-                    },
-                );
-                Ok(())
-            }
-            Err(e @ StaticInjectError::PermissionDenied { .. }) => Err(e),
-            Err(_) => {
-                // Non-permission transient (e.g. ESRCH mid-clone): create a
-                // placeholder with a re-opened fd on next use is complex; instead
-                // open lazily. Insert with a dup of /proc/self as a stand-in is
-                // wrong — so just skip; the next stop re-attempts.
-                Ok(())
-            }
+        let tgid = self.pending_tracees.get(&pid).copied().map_or_else(|| read_tgid(pid), Ok)?;
+        self.ensure_process_pidfd(tgid)?;
+        let mem = open_proc_mem(pid)?;
+        self.tracees.insert(
+            pid,
+            Tracee {
+                tgid,
+                mem,
+                scratch: None,
+                scratch_len: 0,
+            },
+        );
+        self.pending_tracees.remove(&pid);
+        self.uncertain_processes.remove(&tgid);
+        Ok(())
+    }
+
+    /// Ensure `pid` has a complete `Tracee` entry.
+    ///
+    /// Clone/fork event handling may call this speculatively after first
+    /// recording the child's process pidfd. Callers handling an actual stop
+    /// must propagate every error: continuing a live tracee without its memory
+    /// fd would violate exec interception.
+    fn ensure_tracked(&mut self, pid: Pid) -> Result<(), StaticInjectError> {
+        if self.tracees.contains_key(&pid) {
+            // A child's own stop can race ahead of its parent's clone event.
+            // The later event may transiently add the already-complete task to
+            // `pending_tracees`; normalize that duplicate before continuing.
+            self.pending_tracees.remove(&pid);
+            return Ok(());
         }
+        let tgid = if let Some(tgid) = self.pending_tracees.get(&pid).copied() {
+            tgid
+        } else {
+            // The kernel may report the child's initial stop before the
+            // parent's clone/fork event. Until a process pidfd is secured, an
+            // error must make Drop abort so PTRACE_O_EXITKILL covers that child.
+            self.unowned_child_event = true;
+            if self.child_first_events.contains_key(&pid) {
+                return Err(StaticInjectError::SupervisorLifecycle(format!(
+                    "numeric task ID {pid} was reused before its parent event was consumed"
+                )));
+            }
+            let tgid = read_tgid(pid)?;
+            self.ensure_process_pidfd(tgid)?;
+            self.pending_tracees.insert(pid, tgid);
+            if self.child_first_events.insert(pid, tgid).is_some() {
+                return Err(StaticInjectError::SupervisorLifecycle(format!(
+                    "numeric task ID {pid} produced overlapping child-first generations"
+                )));
+            }
+            self.unowned_child_event = false;
+            tgid
+        };
+        let mem = open_proc_mem(pid)?;
+        self.tracees.insert(
+            pid,
+            Tracee {
+                tgid,
+                mem,
+                scratch: None,
+                scratch_len: 0,
+            },
+        );
+        self.pending_tracees.remove(&pid);
+        Ok(())
+    }
+
+    /// Correlate a parent clone/fork event with its exact child identity.
+    ///
+    /// If the child's own stop arrived first, use the retained tombstone and
+    /// pidfd rather than reopening `/proc/<numeric-pid>` after that child may
+    /// already have exited and been reaped.
+    fn register_announced_child(&mut self, child: Pid) -> Result<Pid, StaticInjectError> {
+        if let Some(tgid) = self.child_first_events.remove(&child) {
+            if !self.process_pidfds.contains_key(&tgid) {
+                return Err(StaticInjectError::SupervisorLifecycle(format!(
+                    "child-first event for task {child} lost process identity {tgid}"
+                )));
+            }
+            self.release_process_if_untracked(tgid);
+            return Ok(tgid);
+        }
+
+        let tgid = read_tgid(child)?;
+        self.ensure_process_pidfd(tgid)?;
+        self.pending_tracees.insert(child, tgid);
+        Ok(tgid)
+    }
+
+    /// Retain one regular process pidfd per thread group.
+    ///
+    /// A process pidfd is sufficient for SIGKILL and remains valid even if the
+    /// original leader thread exits while sibling threads continue.
+    fn ensure_process_pidfd(&mut self, tgid: Pid) -> Result<(), StaticInjectError> {
+        if self.process_pidfds.contains_key(&tgid) {
+            return Ok(());
+        }
+        let pidfd = open_process_pidfd(tgid)?;
+        self.process_pidfds.insert(tgid, pidfd);
+        Ok(())
     }
 }
 
 impl Drop for ExecSupervisor {
     fn drop(&mut self) {
+        if self.unowned_child_event {
+            // A child-creation event was observed but its process identity could
+            // not be secured. Exiting this supervisor process is the only
+            // race-free way to make PTRACE_O_EXITKILL cover that unknown child.
+            std::process::abort();
+        }
+
         // Belt and braces: EXITKILL already guarantees the tree dies with us if
-        // we crash, but on a normal early drop (e.g. an error mid-run) make sure
-        // no stopped tracee is left permanently suspended. Kill + reap every
-        // still-tracked task. The root_session's own Drop covers the root if it
-        // is still owned.
-        for (&pid, _) in self.tracees.iter() {
-            if Some(pid) == self.root_session.as_ref().map(|s| Pid::from_raw(s.pid())) {
-                continue; // root_session::drop handles it
+        // we crash. On a normal early drop, signal every process group before
+        // reaping anything: parents and children may otherwise be waiting on
+        // one another. Per-thread records are deliberately not signaled.
+        self.tracees.clear();
+        self.pending_tracees.clear();
+        self.child_first_events.clear();
+        self.deferred_child_stops.clear();
+        self.uncertain_processes.clear();
+        let mut remaining: Vec<CleanupProcess> = self
+            .process_pidfds
+            .drain()
+            .map(|(tgid, pidfd)| CleanupProcess { tgid, pidfd })
+            .collect();
+        remaining.append(&mut self.retired_processes);
+        for process in &remaining {
+            if let Err(error) = terminate_process(process) {
+                abort_cleanup(format!(
+                    "failed to terminate process {}: {error}",
+                    process.tgid
+                ));
             }
-            let _ = ptrace::kill(pid);
-            let _ = waitpid(pid, Some(WaitPidFlag::__WALL));
+        }
+
+        let deadline = Instant::now() + self.drop_reap_timeout;
+        while !remaining.is_empty() && Instant::now() < deadline {
+            remaining = retain_pending_processes(remaining);
+            if !remaining.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let handed_off = !remaining.is_empty();
+        let Some(sender) = self.cleanup_sender.take() else {
+            // A constructed supervisor always owns exactly one sender. Abort
+            // instead of panicking from Drop, which could double-panic while an
+            // earlier supervision error is already unwinding.
+            std::process::abort();
+        };
+        let request = CleanupRequest {
+            processes: remaining,
+            deadline: Instant::now() + self.cleanup_worker_timeout,
+        };
+        if sender.send(request).is_err() {
+            // The worker is created before teardown ownership transfers and
+            // cannot exit before receiving this one request. Violating that
+            // invariant leaves no safe bounded cleanup path; fail closed so
+            // PTRACE_O_EXITKILL terminates every tracee.
+            std::process::abort();
+        }
+        drop(sender);
+
+        if handed_off {
+            // The pre-created worker now owns every pidfd and all reaping.
+            drop(self.cleanup_worker.take());
+        } else if let Some(worker) = self.cleanup_worker.take() {
+            let _ = worker.join();
         }
     }
 }
 
 // --- free helpers ------------------------------------------------------------
 
-/// aarch64: `true` iff `e` is a ptrace error whose errno is `ESRCH` — i.e. the
-/// target task has vanished (zapped by a sibling's `execve` de-threading, a
-/// group-exit, or a `SIGKILL`) between its stop and the ptrace op. In the
-/// multi-threaded supervise loop this is expected and non-fatal: the death is
-/// reaped by `waitpid` as an `Exited`/`Signaled` status.
-#[cfg(target_arch = "aarch64")]
+/// `true` iff `e` is a ptrace error whose errno is `ESRCH` — i.e. the target
+/// task vanished between its stop and the ptrace operation. This is an expected
+/// race in a multi-threaded tracee on both supported architectures.
 fn is_task_gone(e: &StaticInjectError) -> bool {
     matches!(
         e,
@@ -956,6 +1293,153 @@ fn is_task_gone(e: &StaticInjectError) -> bool {
             ..
         }
     )
+}
+
+/// Deliver SIGKILL to one exact process identity.
+fn terminate_process(process: &CleanupProcess) -> Result<(), PidFdError> {
+    match process.pidfd.kill() {
+        Ok(()) | Err(PidFdError::ProcessNotFound) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Create the lifecycle worker before the supervisor assumes teardown
+/// ownership. Thread-creation failure is therefore a normal spawn error, not a
+/// destructor-time choice between blocking and abandoning tracees.
+fn spawn_cleanup_worker() -> Result<(Sender<CleanupRequest>, JoinHandle<()>), StaticInjectError> {
+    let (sender, receiver) = channel();
+    let worker = std::thread::Builder::new()
+        .name("static-supervisor-reaper".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            if let Ok(request) = receiver.recv() {
+                reap_terminated_processes(request);
+            }
+        })
+        .map_err(|error| {
+            StaticInjectError::SupervisorLifecycle(format!(
+                "failed to create cleanup worker: {error}"
+            ))
+        })?;
+    Ok((sender, worker))
+}
+
+/// Poll every outstanding process in rounds so one delayed exit cannot prevent
+/// ready siblings from being reaped. Permanent kernel errors and the hard
+/// deadline abort the supervisor process, activating PTRACE_O_EXITKILL instead
+/// of leaking a detached worker.
+fn reap_terminated_processes(mut request: CleanupRequest) {
+    while !request.processes.is_empty() {
+        if Instant::now() >= request.deadline {
+            abort_cleanup("static supervisor cleanup worker exceeded its hard deadline");
+        }
+        request.processes = retain_pending_processes(request.processes);
+        if !request.processes.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn retain_pending_processes(processes: Vec<CleanupProcess>) -> Vec<CleanupProcess> {
+    let mut pending = Vec::with_capacity(processes.len());
+    for process in processes {
+        match reap_process_nonblocking(&process) {
+            Ok(true) => {}
+            Ok(false) => pending.push(process),
+            Err(error) => {
+                abort_cleanup(format!(
+                    "failed to reap process {} through pidfd: {error}",
+                    process.tgid
+                ));
+            }
+        }
+    }
+    pending
+}
+
+/// Reap one exact process identity with `waitid(P_PIDFD, ..., WNOHANG)`.
+fn reap_process_nonblocking(process: &CleanupProcess) -> Result<bool, String> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOHANG | WaitPidFlag::__WALL.bits();
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PIDFD,
+            process.pidfd.as_raw_fd() as libc::id_t,
+            &mut info,
+            options,
+        )
+    };
+    if result < 0 {
+        match Errno::last() {
+            Errno::ECHILD | Errno::ESRCH => Ok(true),
+            Errno::EINTR => Ok(false),
+            error => Err(error.to_string()),
+        }
+    } else {
+        Ok(unsafe { info.si_pid() } != 0)
+    }
+}
+
+fn abort_cleanup(error: impl std::fmt::Display) -> ! {
+    tracing::error!(error = %error, "static supervisor cleanup failed closed");
+    std::process::abort();
+}
+
+/// Verify Linux supports waiting by pidfd before teardown ownership transfers.
+///
+/// `pidfd_open` arrived in Linux 5.3, while `waitid(P_PIDFD)` arrived in 5.4.
+/// Supporting 5.3 would require a raw numeric wait after exit, reintroducing a
+/// PID-reuse race. Fail safely while the original `TraceeSession` still owns
+/// cleanup instead.
+fn ensure_pidfd_wait_supported(pidfd: &PidFd) -> Result<(), StaticInjectError> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOHANG | WaitPidFlag::__WALL.bits();
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PIDFD,
+            pidfd.as_raw_fd() as libc::id_t,
+            &mut info,
+            options,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    Err(classify_pidfd_wait_probe_error(Errno::last()))
+}
+
+fn classify_pidfd_wait_probe_error(error: Errno) -> StaticInjectError {
+    match error {
+        Errno::EINVAL => StaticInjectError::SupervisorLifecycle(
+            "waitid(P_PIDFD) requires Linux 5.4 or newer".into(),
+        ),
+        Errno::EPERM | Errno::EACCES => StaticInjectError::PermissionDenied {
+            context: "probing waitid(P_PIDFD) support".into(),
+            errno: error as i32,
+            detail: error.desc().to_string(),
+        },
+        error => StaticInjectError::SupervisorLifecycle(format!(
+            "failed to probe waitid(P_PIDFD) support: {error}"
+        )),
+    }
+}
+
+/// Open a stable pidfd for one thread-group leader.
+fn open_process_pidfd(tgid: Pid) -> Result<PidFd, StaticInjectError> {
+    match PidFd::open(tgid.as_raw() as u32) {
+        Ok(pidfd) => Ok(pidfd),
+        Err(PidFdError::ProcessNotFound) => Err(StaticInjectError::SupervisorLifecycle(format!(
+            "process {tgid} disappeared before its pidfd was opened"
+        ))),
+        Err(PidFdError::PermissionDenied) => Err(StaticInjectError::PermissionDenied {
+            context: format!("opening pidfd for process {tgid}"),
+            errno: libc::EACCES,
+            detail: "pidfd_open permission denied".into(),
+        }),
+        Err(error) => Err(StaticInjectError::SupervisorLifecycle(format!(
+            "failed to open pidfd for process {tgid}: {error}"
+        ))),
+    }
 }
 
 /// Classify an errno into the loud [`StaticInjectError::PermissionDenied`] when
@@ -971,6 +1455,43 @@ fn classify(op: &'static str, errno: Errno) -> StaticInjectError {
         },
         other => StaticInjectError::Ptrace { op, source: other },
     }
+}
+
+/// Read the Linux thread-group ID for a tracked task.
+///
+/// `/proc/<tid>/status` exposes `Tgid` for both leaders and non-leader threads,
+/// allowing exec de-thread cleanup to distinguish siblings from forked
+/// descendants.
+fn read_tgid(pid: Pid) -> Result<Pid, StaticInjectError> {
+    let path = format!("/proc/{}/status", pid.as_raw());
+    let status = fs::read_to_string(&path).map_err(|error| {
+        match error.raw_os_error().map(Errno::from_raw) {
+            Some(Errno::EPERM | Errno::EACCES) => StaticInjectError::PermissionDenied {
+                context: format!("reading {path}"),
+                errno: error.raw_os_error().unwrap_or(libc::EACCES),
+                detail: error.to_string(),
+            },
+            _ => StaticInjectError::ProcMem {
+                op: "read process status",
+                detail: format!("{path}: {error}"),
+            },
+        }
+    })?;
+    let raw = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Tgid:"))
+        .map(str::trim)
+        .ok_or_else(|| StaticInjectError::ProcMem {
+            op: "parse process status",
+            detail: format!("{path}: missing Tgid field"),
+        })?;
+    let tgid = raw.parse::<i32>().ok().filter(|tgid| *tgid > 0).ok_or_else(|| {
+        StaticInjectError::ProcMem {
+            op: "parse process status",
+            detail: format!("{path}: invalid Tgid {raw:?}"),
+        }
+    })?;
+    Ok(Pid::from_raw(tgid))
 }
 
 /// Open `/proc/<pid>/mem` O_RDWR, classifying EPERM/EACCES loudly.
@@ -1259,4 +1780,581 @@ fn inject_syscall_for(pid: Pid, nr: u64, args: [u64; 6]) -> Result<i64, StaticIn
     setregset(pid, &orig_regs)?;
 
     Ok(rax)
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    fn spawn_exit_after(delay: Duration) -> Pid {
+        let request = libc::timespec {
+            tv_sec: delay.as_secs() as libc::time_t,
+            tv_nsec: i64::from(delay.subsec_nanos()) as libc::c_long,
+        };
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork cleanup-reaper fixture");
+        if pid == 0 {
+            if !delay.is_zero() {
+                unsafe {
+                    libc::nanosleep(&request, std::ptr::null_mut());
+                }
+            }
+            unsafe {
+                libc::_exit(0);
+            }
+        }
+        Pid::from_raw(pid)
+    }
+
+    fn unique_cleanup_log(name: &str) -> PathBuf {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-static-inject");
+        fs::create_dir_all(&dir).expect("create ah-static-inject test log directory");
+        dir.join(format!("{name}-{}-{timestamp}.log", std::process::id()))
+    }
+
+    #[test]
+    fn cleanup_reaper_does_not_block_ready_siblings_behind_delayed_pid() {
+        let delayed = spawn_exit_after(Duration::from_secs(1));
+        let ready = spawn_exit_after(Duration::ZERO);
+        let delayed_pidfd = PidFd::open(delayed.as_raw() as u32).expect("open delayed child pidfd");
+        let delayed_killer =
+            PidFd::open(delayed.as_raw() as u32).expect("open delayed child killer pidfd");
+        let ready_pidfd = PidFd::open(ready.as_raw() as u32).expect("open ready child pidfd");
+        let delayed_path = PathBuf::from(format!("/proc/{delayed}"));
+        let ready_path = PathBuf::from(format!("/proc/{ready}"));
+        let (sender, worker) = spawn_cleanup_worker().expect("create cleanup worker");
+
+        let handoff_started = Instant::now();
+        sender
+            .send(CleanupRequest {
+                processes: vec![
+                    CleanupProcess {
+                        tgid: delayed,
+                        pidfd: delayed_pidfd,
+                    },
+                    CleanupProcess {
+                        tgid: ready,
+                        pidfd: ready_pidfd,
+                    },
+                ],
+                deadline: Instant::now() + Duration::from_secs(2),
+            })
+            .expect("handoff cleanup fixtures");
+        drop(sender);
+        let handoff_elapsed = handoff_started.elapsed();
+
+        let ready_deadline = Instant::now() + Duration::from_millis(250);
+        while ready_path.exists() && Instant::now() < ready_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ready_reaped = !ready_path.exists();
+        let delayed_still_alive = delayed_path.exists();
+
+        delayed_killer.kill().expect("kill delayed fixture");
+        let cleanup_deadline = Instant::now() + Duration::from_secs(1);
+        while delayed_path.exists() && Instant::now() < cleanup_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let delayed_reaped = !delayed_path.exists();
+        worker.join().expect("join cleanup worker");
+
+        let log = unique_cleanup_log("cleanup-reaper-round-robin");
+        fs::write(
+            &log,
+            format!(
+                "delayed_pid={delayed}\nready_pid={ready}\nhandoff_elapsed={handoff_elapsed:?}\nready_reaped={ready_reaped}\ndelayed_still_alive={delayed_still_alive}\ndelayed_reaped={delayed_reaped}\n"
+            ),
+        )
+        .expect("write cleanup reaper log");
+
+        assert!(
+            handoff_elapsed < Duration::from_millis(100),
+            "cleanup handoff blocked the caller; log={}",
+            log.display()
+        );
+        assert!(
+            ready_reaped,
+            "ready child was stranded behind delayed PID; log={}",
+            log.display()
+        );
+        assert!(
+            delayed_still_alive,
+            "fixture did not preserve the delayed first PID; log={}",
+            log.display()
+        );
+        assert!(
+            delayed_reaped,
+            "delayed fixture was not eventually reaped; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn linux_5_3_pidfd_wait_gap_is_rejected_without_a_raw_pid_fallback() {
+        let error = classify_pidfd_wait_probe_error(Errno::EINVAL);
+        let detail = error.to_string();
+        let log = unique_cleanup_log("pidfd-linux-5-3-safe-rejection");
+        fs::write(&log, format!("error={error:?}\ndisplay={detail}\n"))
+            .expect("write pidfd wait support rejection log");
+
+        assert!(
+            matches!(error, StaticInjectError::SupervisorLifecycle(_)),
+            "missing P_PIDFD support must be a lifecycle setup failure; log={}",
+            log.display()
+        );
+        assert!(
+            detail.contains("Linux 5.4 or newer"),
+            "error must explain the safe minimum kernel; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn registered_fork_child_is_cleaned_when_supervision_fails_before_its_stop() {
+        let ptrace_scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+            .expect("read ptrace_scope")
+            .trim()
+            .parse::<i32>()
+            .expect("parse ptrace_scope");
+        assert!(
+            ptrace_scope < 2,
+            "ptrace_scope={ptrace_scope} prevents pending-child cleanup regression"
+        );
+
+        let find_command = |name: &str| {
+            std::env::split_paths(&std::env::var_os("PATH").expect("test PATH must be configured"))
+                .map(|directory| directory.join(name))
+                .find(|candidate| candidate.is_file())
+                .unwrap_or_else(|| panic!("{name} fixture must be available in PATH"))
+        };
+        let shell = find_command("sh");
+        let sleep = find_command("sleep");
+        let script = format!("{} 30 & wait", sleep.display());
+        let argv = [
+            CString::new(shell.as_os_str().as_encoded_bytes()).unwrap(),
+            CString::new("-c").unwrap(),
+            CString::new(script).unwrap(),
+        ];
+        let mut supervisor =
+            ExecSupervisor::spawn(&shell, &argv, &[]).expect("spawn shell fork fixture");
+        supervisor.fail_after_child_registration = true;
+        let root = Pid::from_raw(supervisor.root_pid());
+        let mut local = |_: &ExecEvent| ExecDecision::Local;
+        let result = supervisor.run(&mut local);
+        let child = supervisor
+            .last_registered_child
+            .expect("fork event must register a child before forced failure");
+        let root_path = PathBuf::from(format!("/proc/{root}"));
+        let child_path = PathBuf::from(format!("/proc/{child}"));
+
+        let drop_started = Instant::now();
+        drop(supervisor);
+        let drop_elapsed = drop_started.elapsed();
+        let cleanup_deadline = Instant::now() + Duration::from_secs(1);
+        while (root_path.exists() || child_path.exists()) && Instant::now() < cleanup_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let root_reaped = !root_path.exists();
+        let child_reaped = !child_path.exists();
+
+        let log = unique_cleanup_log("pending-fork-child-cleanup");
+        fs::write(
+            &log,
+            format!(
+                "root_pid={root}\nchild_pid={child}\nrun_result={result:?}\ndrop_elapsed={drop_elapsed:?}\nroot_reaped={root_reaped}\nchild_reaped={child_reaped}\n"
+            ),
+        )
+        .expect("write pending fork child cleanup log");
+        assert!(
+            matches!(
+                result,
+                Err(StaticInjectError::SupervisorLifecycle(ref detail))
+                    if detail.contains("forced failure")
+            ),
+            "fixture must fail after child identity registration; log={}",
+            log.display()
+        );
+        assert!(
+            root_reaped && child_reaped,
+            "supervisor teardown left a registered process alive; log={}",
+            log.display()
+        );
+        assert!(
+            drop_elapsed < Duration::from_secs(1),
+            "registered-child teardown blocked too long; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn child_first_registration_failure_aborts_and_exitkills_owned_tracees() {
+        use std::os::unix::process::ExitStatusExt;
+
+        const CHILD_MODE: &str = "AH_STATIC_INJECT_CHILD_FIRST_ABORT";
+        if let Some(root_record) = std::env::var_os(CHILD_MODE) {
+            let target = std::env::split_paths(
+                &std::env::var_os("PATH").expect("test PATH must be configured"),
+            )
+            .map(|directory| directory.join("true"))
+            .find(|candidate| candidate.is_file())
+            .expect("coreutils true fixture must be available in PATH");
+            let argv = [CString::new(target.as_os_str().as_encoded_bytes()).unwrap()];
+            let mut supervisor =
+                ExecSupervisor::spawn(&target, &argv, &[]).expect("spawn abort fixture");
+            fs::write(root_record, supervisor.root_pid().to_string())
+                .expect("record abort fixture root pid");
+            let result = supervisor.ensure_tracked(Pid::from_raw(i32::MAX));
+            assert!(
+                result.is_err(),
+                "missing child identity must fail registration"
+            );
+            drop(supervisor);
+            unreachable!("unowned child registration must abort from Drop");
+        }
+
+        let root_record = unique_cleanup_log("child-first-abort-root");
+        let test_name = "supervisor::cleanup_tests::child_first_registration_failure_aborts_and_exitkills_owned_tracees";
+        let status = std::process::Command::new(
+            std::env::current_exe().expect("locate ah-static-inject unit test binary"),
+        )
+        .args(["--exact", test_name, "--nocapture"])
+        .env(CHILD_MODE, &root_record)
+        .status()
+        .expect("run child-first abort subprocess");
+        let root_pid = fs::read_to_string(&root_record)
+            .expect("read abort fixture root pid")
+            .trim()
+            .parse::<i32>()
+            .expect("parse abort fixture root pid");
+        let root_path = PathBuf::from(format!("/proc/{root_pid}"));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while root_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let root_reaped = !root_path.exists();
+        let signal = status.signal();
+        fs::write(
+            &root_record,
+            format!(
+                "root_pid={root_pid}\nstatus={status:?}\nsignal={signal:?}\nroot_reaped={root_reaped}\n"
+            ),
+        )
+        .expect("write child-first abort regression log");
+
+        assert_eq!(
+            signal,
+            Some(libc::SIGABRT),
+            "unsafe pre-registration failure must abort; log={}",
+            root_record.display()
+        );
+        assert!(
+            root_reaped,
+            "PTRACE_O_EXITKILL did not clean the owned tracee; log={}",
+            root_record.display()
+        );
+    }
+
+    #[test]
+    fn child_first_generation_is_deferred_and_rejects_numeric_pid_reuse() {
+        let target =
+            std::env::split_paths(&std::env::var_os("PATH").expect("test PATH must be configured"))
+                .map(|directory| directory.join("true"))
+                .find(|candidate| candidate.is_file())
+                .expect("coreutils true fixture must be available in PATH");
+        let argv = [CString::new(target.as_os_str().as_encoded_bytes()).unwrap()];
+        let mut supervisor =
+            ExecSupervisor::spawn(&target, &argv, &[]).expect("spawn child-first fixture");
+        let root = Pid::from_raw(supervisor.root_pid());
+        let synthetic_event_pid = Pid::from_raw(i32::MAX);
+        let original_fd =
+            supervisor.process_pidfds.get(&root).expect("root process pidfd").as_raw_fd();
+        supervisor.child_first_events.insert(synthetic_event_pid, root);
+        supervisor.deferred_child_stops.insert(synthetic_event_pid, Signal::SIGSTOP);
+
+        // Model a newer traced child receiving the same numeric TID before the
+        // older parent event is consumed. Production fails closed instead of
+        // overwriting the stable correlation or reopening /proc/<tid>.
+        let overlap = supervisor.ensure_tracked(synthetic_event_pid);
+        let overlap_failed_closed = supervisor.unowned_child_event;
+        supervisor.unowned_child_event = false;
+
+        let registered_tgid = supervisor
+            .register_announced_child(synthetic_event_pid)
+            .expect("consume child-first identity without reopening its numeric pid");
+        let deferred_signal = supervisor.deferred_child_stops.remove(&synthetic_event_pid);
+        let retained_fd = supervisor
+            .process_pidfds
+            .get(&root)
+            .expect("stable process pidfd must remain")
+            .as_raw_fd();
+        let tombstone_consumed = !supervisor.child_first_events.contains_key(&synthetic_event_pid);
+        let numeric_pid_not_registered =
+            !supervisor.pending_tracees.contains_key(&synthetic_event_pid);
+
+        let log = unique_cleanup_log("child-first-event-tombstone");
+        fs::write(
+            &log,
+            format!(
+                "synthetic_event_pid={synthetic_event_pid}\noverlap={overlap:?}\noverlap_failed_closed={overlap_failed_closed}\nregistered_tgid={registered_tgid}\ndeferred_signal={deferred_signal:?}\noriginal_fd={original_fd}\nretained_fd={retained_fd}\ntombstone_consumed={tombstone_consumed}\nnumeric_pid_not_registered={numeric_pid_not_registered}\n"
+            ),
+        )
+        .expect("write child-first tombstone log");
+        assert!(
+            matches!(
+                overlap,
+                Err(StaticInjectError::SupervisorLifecycle(ref detail))
+                    if detail.contains("reused")
+            ) && overlap_failed_closed,
+            "overlapping PID generation did not fail closed; log={}",
+            log.display()
+        );
+        assert_eq!(
+            registered_tgid,
+            root,
+            "event must resolve to its pre-secured process identity; log={}",
+            log.display()
+        );
+        assert_eq!(
+            retained_fd,
+            original_fd,
+            "event handling reopened a different process identity; log={}",
+            log.display()
+        );
+        assert_eq!(
+            deferred_signal,
+            Some(Signal::SIGSTOP),
+            "child-first stop was not held until its parent event; log={}",
+            log.display()
+        );
+        assert!(
+            tombstone_consumed && numeric_pid_not_registered,
+            "event handling retained or rebound the numeric child PID; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn exec_dethread_prunes_deferred_child_first_siblings() {
+        let target =
+            std::env::split_paths(&std::env::var_os("PATH").expect("test PATH must be configured"))
+                .map(|directory| directory.join("true"))
+                .find(|candidate| candidate.is_file())
+                .expect("coreutils true fixture must be available in PATH");
+        let argv = [CString::new(target.as_os_str().as_encoded_bytes()).unwrap()];
+        let mut supervisor =
+            ExecSupervisor::spawn(&target, &argv, &[]).expect("spawn de-thread fixture");
+        let root = Pid::from_raw(supervisor.root_pid());
+        let deferred_sibling = Pid::from_raw(i32::MAX);
+        supervisor.tracees.insert(
+            deferred_sibling,
+            Tracee {
+                tgid: root,
+                mem: open_proc_mem(root).expect("open fixture process memory"),
+                scratch: None,
+                scratch_len: 0,
+            },
+        );
+        supervisor.child_first_events.insert(deferred_sibling, root);
+        supervisor.deferred_child_stops.insert(deferred_sibling, Signal::SIGSTOP);
+
+        let pruned = supervisor.prune_exec_sibling_records(root, deferred_sibling);
+        let active_removed = !supervisor.tracees.contains_key(&deferred_sibling);
+        let tombstone_removed = !supervisor.child_first_events.contains_key(&deferred_sibling);
+        let deferred_stop_removed =
+            !supervisor.deferred_child_stops.contains_key(&deferred_sibling);
+        let process_identity_retained = supervisor.process_pidfds.contains_key(&root);
+
+        let log = unique_cleanup_log("exec-dethread-child-first-prune");
+        fs::write(
+            &log,
+            format!(
+                "root={root}\ndeferred_sibling={deferred_sibling}\npruned={pruned}\nactive_removed={active_removed}\ntombstone_removed={tombstone_removed}\ndeferred_stop_removed={deferred_stop_removed}\nprocess_identity_retained={process_identity_retained}\n"
+            ),
+        )
+        .expect("write exec de-thread prune log");
+        assert_eq!(
+            pruned,
+            1,
+            "one obsolete sibling identity must be counted exactly once; log={}",
+            log.display()
+        );
+        assert!(
+            active_removed
+                && tombstone_removed
+                && deferred_stop_removed
+                && process_identity_retained,
+            "exec de-threading retained stale sibling state or lost the surviving process identity; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn exec_event_recovery_does_not_create_a_child_first_tombstone() {
+        let target =
+            std::env::split_paths(&std::env::var_os("PATH").expect("test PATH must be configured"))
+                .map(|directory| directory.join("true"))
+                .find(|candidate| candidate.is_file())
+                .expect("coreutils true fixture must be available in PATH");
+        let argv = [CString::new(target.as_os_str().as_encoded_bytes()).unwrap()];
+        let mut supervisor =
+            ExecSupervisor::spawn(&target, &argv, &[]).expect("spawn exec recovery fixture");
+        let root = Pid::from_raw(supervisor.root_pid());
+
+        supervisor.forget_tracee(root, TraceeDeparture::Vanished);
+        let identity_retired =
+            supervisor.retired_processes.iter().any(|process| process.tgid == root);
+        supervisor.ensure_event_tracee(root).expect("restore known ptrace event task");
+
+        let survivor_restored =
+            supervisor.tracees.get(&root).map(|tracee| tracee.tgid) == Some(root);
+        let active_identity_present = supervisor.process_pidfds.contains_key(&root);
+        let no_false_tombstone = !supervisor.child_first_events.contains_key(&root)
+            && !supervisor.deferred_child_stops.contains_key(&root);
+
+        let log = unique_cleanup_log("exec-event-survivor-recovery");
+        fs::write(
+            &log,
+            format!(
+                "root={root}\nidentity_retired={identity_retired}\nsurvivor_restored={survivor_restored}\nactive_identity_present={active_identity_present}\nno_false_tombstone={no_false_tombstone}\n"
+            ),
+        )
+        .expect("write exec event survivor recovery log");
+        assert!(
+            identity_retired,
+            "fixture did not model the ESRCH identity-retirement path; log={}",
+            log.display()
+        );
+        assert!(
+            survivor_restored && active_identity_present && no_false_tombstone,
+            "ptrace event recovery misclassified the exec survivor as child-first; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn forgetting_last_task_releases_the_tgid_identity_before_pid_reuse() {
+        let target =
+            std::env::split_paths(&std::env::var_os("PATH").expect("test PATH must be configured"))
+                .map(|directory| directory.join("true"))
+                .find(|candidate| candidate.is_file())
+                .expect("coreutils true fixture must be available in PATH");
+        let argv = [CString::new(target.as_os_str().as_encoded_bytes()).unwrap()];
+        let mut supervisor =
+            ExecSupervisor::spawn(&target, &argv, &[]).expect("spawn TGID release fixture");
+        let root = Pid::from_raw(supervisor.root_pid());
+        let root_path = PathBuf::from(format!("/proc/{root}"));
+        supervisor.pending_tracees.insert(root, root);
+
+        supervisor.forget_tracee(root, TraceeDeparture::Vanished);
+        let task_removed = !supervisor.has_tracees();
+        let pending_removed = !supervisor.pending_tracees.contains_key(&root);
+        let pidfd_removed = !supervisor.process_pidfds.contains_key(&root);
+        let exact_identity_retired =
+            supervisor.retired_processes.iter().any(|process| process.tgid == root);
+
+        let drop_started = Instant::now();
+        drop(supervisor);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while root_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let root_reaped = !root_path.exists();
+        let drop_elapsed = drop_started.elapsed();
+
+        let log = unique_cleanup_log("last-task-tgid-release");
+        fs::write(
+            &log,
+            format!(
+                "root_pid={root}\ntask_removed={task_removed}\npending_removed={pending_removed}\npidfd_removed={pidfd_removed}\nexact_identity_retired={exact_identity_retired}\nroot_reaped={root_reaped}\ndrop_elapsed={drop_elapsed:?}\n"
+            ),
+        )
+        .expect("write TGID release log");
+        assert!(
+            task_removed && pending_removed && pidfd_removed && exact_identity_retired,
+            "last task removal lost its exact cleanup identity or retained a reusable numeric key; log={}",
+            log.display()
+        );
+        assert!(
+            root_reaped && drop_elapsed < Duration::from_secs(3),
+            "production Drop cleanup did not reap the retired identity within its bound; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn zero_deadline_handoff_reaps_ptraced_root_via_pidfd_worker() {
+        let ptrace_scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+            .expect("read ptrace_scope")
+            .trim()
+            .parse::<i32>()
+            .expect("parse ptrace_scope");
+        assert!(
+            ptrace_scope < 2,
+            "ptrace_scope={ptrace_scope} prevents cleanup handoff regression"
+        );
+
+        let target =
+            std::env::split_paths(&std::env::var_os("PATH").expect("test PATH must be configured"))
+                .map(|directory| directory.join("true"))
+                .find(|candidate| candidate.is_file())
+                .expect("coreutils true fixture must be available in PATH");
+        let argv = [CString::new(target.as_os_str().as_encoded_bytes()).unwrap()];
+        let mut supervisor =
+            ExecSupervisor::spawn(&target, &argv, &[]).expect("spawn traced true fixture");
+        supervisor.drop_reap_timeout = Duration::ZERO;
+        let root_pid = supervisor.root_pid();
+        let root_path = PathBuf::from(format!("/proc/{root_pid}"));
+
+        let drop_started = Instant::now();
+        drop(supervisor);
+        let drop_elapsed = drop_started.elapsed();
+        let reap_deadline = Instant::now() + Duration::from_secs(1);
+        while root_path.exists() && Instant::now() < reap_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let root_reaped = !root_path.exists();
+
+        let log = unique_cleanup_log("cleanup-worker-ptrace-handoff");
+        fs::write(
+            &log,
+            format!(
+                "root_pid={root_pid}\ndrop_elapsed={drop_elapsed:?}\nroot_reaped={root_reaped}\n"
+            ),
+        )
+        .expect("write ptrace handoff log");
+        assert!(
+            drop_elapsed < Duration::from_millis(100),
+            "zero-deadline handoff blocked Drop; log={}",
+            log.display()
+        );
+        assert!(
+            root_reaped,
+            "pidfd worker did not reap ptraced root; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn disappeared_tracee_cannot_be_registered_without_a_pidfd() {
+        let missing = Pid::from_raw(i32::MAX);
+        let result = open_process_pidfd(missing);
+        let log = unique_cleanup_log("missing-tracee-pidfd-registration");
+        fs::write(&log, format!("pid={missing}\nresult={result:?}\n"))
+            .expect("write missing tracee pidfd log");
+
+        assert!(
+            matches!(
+                result,
+                Err(StaticInjectError::SupervisorLifecycle(ref detail))
+                    if detail.contains("disappeared")
+            ),
+            "a missing tracee must fail lifecycle registration; log={}",
+            log.display()
+        );
+    }
 }

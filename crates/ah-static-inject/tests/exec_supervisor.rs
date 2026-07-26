@@ -6,14 +6,16 @@
 //! mock policy, either lets it proceed unchanged (`Local`) or substitutes a
 //! different program image with the original argv forwarded (`Route`).
 //!
-//! Fixtures are freestanding, statically-linked, `-nostdlib -no-pie` binaries
-//! with NO PT_INTERP — the exact class LD_PRELOAD cannot touch — so the only way
-//! to catch their exec is a syscall-level trap. Built once into a tempdir with
-//! the host `cc`; skipped (not failed) if no usable compiler is present.
+//! Most fixtures are freestanding, statically-linked, `-nostdlib -no-pie`
+//! binaries with NO PT_INTERP — the exact class LD_PRELOAD cannot touch — so
+//! the only way to catch their exec is a syscall-level trap. The de-thread
+//! regression additionally uses a normally linked pthread launcher because the
+//! Nix environment intentionally does not ship static glibc archives.
 //!
 //! Like SBI-M2/M3, `ah` is the *parent* of the tracee (fork + `PTRACE_TRACEME`),
-//! which is permitted even under `yama/ptrace_scope=1`. We skip (not fail) when
-//! `ptrace_scope >= 2` or the supervisor reports a loud permission denial.
+//! which is permitted even under `yama/ptrace_scope=1`. Legacy proof scenarios
+//! retain their host gates; lifecycle regressions require ptrace and fail when
+//! the environment cannot exercise their assertions.
 //!
 //! The scenarios:
 //!   * `route_substitutes_exec` — policy returns `Route{substitute,…}`; the
@@ -42,9 +44,11 @@ use std::ffi::CString;
 use std::fs;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ah_static_inject::{ExecDecision, ExecEvent, ExecSupervisor, StaticInjectError};
 
@@ -230,6 +234,30 @@ static void start_main(unsigned long*sp){
 }
 "#;
 
+/// A pthread process whose non-leader worker execs a tool. Linux de-threads the
+/// process during that exec, removing the original leader and sibling task
+/// between ptrace stops. This is the reduced form of Grok's multi-threaded
+/// native-TUI command execution.
+const THREADED_EXECER: &str = r#"
+#include <pthread.h>
+#include <unistd.h>
+
+static void *exec_worker(void *opaque) {
+  char *program = (char *)opaque;
+  char *argv[] = { "THREAD-EXEC", 0 };
+  execv(program, argv);
+  _exit(91);
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2) return 90;
+  pthread_t worker;
+  if (pthread_create(&worker, 0, exec_worker, argv[1]) != 0) return 92;
+  if (pthread_join(worker, 0) != 0) return 93;
+  return 94;
+}
+"#;
+
 fn ptrace_scope() -> i32 {
     fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
         .ok()
@@ -276,6 +304,51 @@ fn build_fixture(dir: &Path, name: &str, body: &str) -> Option<PathBuf> {
     }
 }
 
+fn unique_test_log(name: &str) -> PathBuf {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock should be after epoch")
+        .as_nanos();
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-static-inject");
+    fs::create_dir_all(&dir).expect("create ah-static-inject test log directory");
+    dir.join(format!("{name}-{}-{timestamp}.log", std::process::id()))
+}
+
+fn build_threaded_exec_fixture(dir: &Path) -> PathBuf {
+    let src = dir.join("threaded_execer.c");
+    let bin = dir.join("threaded_execer");
+    fs::write(&src, THREADED_EXECER).expect("write threaded exec fixture source");
+
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let output = Command::new(&cc)
+        .args(["-pthread", "-O0", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .output()
+        .expect("run C compiler for threaded exec fixture");
+    let log = unique_test_log("threaded-exec-fixture-build");
+    fs::write(
+        &log,
+        format!(
+            "command={cc} -pthread -O0 -o {} {}\nstatus={}\n\n--- stdout ---\n{}\n\n--- stderr ---\n{}\n",
+            bin.display(),
+            src.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+    .expect("write threaded exec fixture build log");
+    assert!(
+        output.status.success(),
+        "failed to build threaded exec fixture; log={} size={} bytes",
+        log.display(),
+        fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+    );
+    bin
+}
+
 fn assert_no_pt_interp(bin: &Path) {
     if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).output() {
         let text = String::from_utf8_lossy(&out.stdout);
@@ -295,13 +368,14 @@ fn make_pipe() -> (OwnedFd, OwnedFd) {
 }
 
 /// Spawn `target argv…` under the supervisor with fd 1 (stdout) redirected into
-/// a pipe, drive it with `policy`, and return `(exit_code, routes, captured
-/// stdout, recorded events)`. Returns `None` if ptrace is denied (skip signal).
+/// a pipe, drive it with `policy`, and return `(exit_code, routes,
+/// exec_thread_records_pruned, captured stdout, recorded events)`. Returns
+/// `None` if ptrace is denied (skip signal).
 fn supervise_capture(
     target: &Path,
     argv: &[&str],
     mut policy: impl FnMut(&ExecEvent, &Arc<Mutex<Vec<ExecEvent>>>) -> ExecDecision,
-) -> Option<(i32, u32, String, Vec<ExecEvent>)> {
+) -> Option<(i32, u32, u32, String, Vec<ExecEvent>)> {
     let (read_fd, write_fd) = make_pipe();
 
     let cargv: Vec<CString> = argv.iter().map(|s| CString::new(*s).unwrap()).collect();
@@ -328,14 +402,18 @@ fn supervise_capture(
 
     let events: Arc<Mutex<Vec<ExecEvent>>> = Arc::new(Mutex::new(Vec::new()));
 
-    let result = (|| -> Result<(i32, u32), StaticInjectError> {
+    let result = (|| -> Result<(i32, u32, u32), StaticInjectError> {
         let mut sup = ExecSupervisor::spawn(target, &cargv, &envp)?;
         let ev = events.clone();
         let out = sup.run(&mut |e: &ExecEvent| {
             ev.lock().unwrap().push(e.clone());
             policy(e, &ev)
         })?;
-        Ok((out.exit_code, out.routes_applied))
+        Ok((
+            out.exit_code,
+            out.routes_applied,
+            out.exec_thread_records_pruned,
+        ))
     })();
 
     // Restore our own stdout and close the child's write end so the read side
@@ -353,10 +431,10 @@ fn supervise_capture(
     }
 
     match result {
-        Ok((code, routes)) => {
+        Ok((code, routes, exec_thread_records_pruned)) => {
             let recorded = std::mem::take(&mut *events.lock().unwrap());
             eprintln!("captured child stdout:\n{captured}");
-            Some((code, routes, captured, recorded))
+            Some((code, routes, exec_thread_records_pruned, captured, recorded))
         }
         Err(e) if e.is_permission_denied() => {
             eprintln!("SKIP: ptrace supervise denied on this host: {e}");
@@ -376,6 +454,14 @@ fn skip_if_no_ptrace() -> bool {
         return true;
     }
     false
+}
+
+fn require_ptrace() {
+    assert!(
+        ptrace_scope() < 2,
+        "kernel.yama.ptrace_scope={} prevents the required ptrace regression",
+        ptrace_scope()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -415,7 +501,7 @@ fn route_substitutes_exec() {
             }
         },
     );
-    let (code, routes, captured, events) = match out {
+    let (code, routes, _exec_thread_records_pruned, captured, events) = match out {
         Some(v) => v,
         None => return, // skipped (permission)
     };
@@ -468,7 +554,7 @@ fn local_lets_original_run() {
         &[agent.to_str().unwrap(), shell.to_str().unwrap()],
         |_e, _| ExecDecision::Local,
     );
-    let (code, routes, captured, events) = match out {
+    let (code, routes, _exec_thread_records_pruned, captured, events) = match out {
         Some(v) => v,
         None => return,
     };
@@ -537,7 +623,7 @@ fn multi_exec_is_recaught() {
             }
         },
     );
-    let (code, routes, captured, events) = match out {
+    let (code, routes, _exec_thread_records_pruned, captured, events) = match out {
         Some(v) => v,
         None => return,
     };
@@ -598,7 +684,7 @@ fn forked_child_exec_is_supervised() {
             }
         },
     );
-    let (code, routes, captured, events) = match out {
+    let (code, routes, _exec_thread_records_pruned, captured, events) = match out {
         Some(v) => v,
         None => return,
     };
@@ -624,6 +710,142 @@ fn forked_child_exec_is_supervised() {
     assert_eq!(
         code, 0,
         "forker did not exit with the child's code 0 (got {code})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Non-leader thread exec: Linux de-threads the process and can remove a sibling
+// between its ptrace stop and the supervisor's register/continue operation.
+// ---------------------------------------------------------------------------
+#[test]
+fn non_leader_thread_exec_survives_dethread_races() {
+    require_ptrace();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let threaded = build_threaded_exec_fixture(dir.path());
+    let substitute =
+        build_fixture(dir.path(), "substitute", SUBSTITUTE).expect("build substitute fixture");
+    let substitute = fs::canonicalize(substitute).expect("canonicalize substitute fixture");
+
+    let routed_program = substitute.clone();
+    let out = supervise_capture(
+        &threaded,
+        &[threaded.to_str().unwrap(), substitute.to_str().unwrap()],
+        move |event, _| ExecDecision::Route {
+            program: routed_program.clone(),
+            argv: event.argv.clone(),
+        },
+    );
+    let (code, routes, exec_thread_records_pruned, captured, events) =
+        out.expect("ptrace supervisor should be available");
+    let log = unique_test_log("non-leader-thread-exec");
+    fs::write(
+        &log,
+        format!(
+            "exit_code={code}\nroutes={routes}\nexec_thread_records_pruned={exec_thread_records_pruned}\nevents={events:#?}\n\n--- captured stdout ---\n{captured}\n"
+        ),
+    )
+    .expect("write non-leader thread exec log");
+
+    assert_eq!(
+        code,
+        0,
+        "routed non-leader exec must propagate the substitute's success; log={} size={} bytes",
+        log.display(),
+        fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+    );
+    assert_eq!(
+        routes,
+        1,
+        "the worker exec must be routed exactly once; log={}",
+        log.display()
+    );
+    assert_eq!(
+        exec_thread_records_pruned,
+        1,
+        "the worker exec must prune exactly one obsolete thread record; log={}",
+        log.display()
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.argv.first().map(String::as_str) == Some("THREAD-EXEC")),
+        "the worker thread's exec was not observed; log={}",
+        log.display()
+    );
+    assert!(
+        captured.contains("[substitute] SUBSTITUTE ran"),
+        "the routed substitute did not run; log={}",
+        log.display()
+    );
+}
+
+#[test]
+fn policy_unwind_reaps_entire_traced_tree_without_blocking() {
+    require_ptrace();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let forker = build_fixture(dir.path(), "forker", FORKER).expect("build forker fixture");
+    let original =
+        build_fixture(dir.path(), "fake_shell", FAKE_SHELL).expect("build shell fixture");
+    let forker = fs::canonicalize(forker).expect("canonicalize forker fixture");
+    let original = fs::canonicalize(original).expect("canonicalize shell fixture");
+    let argv = [
+        CString::new(forker.to_str().unwrap()).unwrap(),
+        CString::new(original.to_str().unwrap()).unwrap(),
+    ];
+    let mut supervisor =
+        ExecSupervisor::spawn(&forker, &argv, &[]).expect("spawn forked tracee tree");
+    let root_pid = supervisor.root_pid();
+    let exec_pid = Arc::new(Mutex::new(None));
+    let policy_exec_pid = Arc::clone(&exec_pid);
+
+    let unwind = catch_unwind(AssertUnwindSafe(|| {
+        let _ = supervisor.run(&mut |event: &ExecEvent| {
+            *policy_exec_pid.lock().unwrap() = Some(event.pid);
+            panic!("intentional policy unwind for teardown regression");
+        });
+    }));
+    assert!(unwind.is_err(), "policy callback should have unwound");
+    let child_pid = exec_pid
+        .lock()
+        .unwrap()
+        .expect("forked child exec should reach the policy callback");
+
+    let started = Instant::now();
+    drop(supervisor);
+    let drop_elapsed = started.elapsed();
+    let root_path = PathBuf::from(format!("/proc/{root_pid}"));
+    let child_path = PathBuf::from(format!("/proc/{child_pid}"));
+    let root_existed_after_drop = root_path.exists();
+    let child_existed_after_drop = child_path.exists();
+
+    // A killed fork descendant may briefly be an orphan zombie after its
+    // immediate parent is reaped. PID 1 owns that final reap, so require
+    // bounded convergence rather than pretending it is synchronous with Drop.
+    let reap_deadline = Instant::now() + Duration::from_secs(1);
+    while (root_path.exists() || child_path.exists()) && Instant::now() < reap_deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let total_elapsed = started.elapsed();
+    let root_exists = root_path.exists();
+    let child_exists = child_path.exists();
+    let log = unique_test_log("policy-unwind-teardown");
+    fs::write(
+        &log,
+        format!(
+            "root_pid={root_pid}\nchild_pid={child_pid}\ndrop_elapsed={drop_elapsed:?}\ntotal_elapsed={total_elapsed:?}\nroot_existed_after_drop={root_existed_after_drop}\nchild_existed_after_drop={child_existed_after_drop}\nroot_exists={root_exists}\nchild_exists={child_exists}\n"
+        ),
+    )
+    .expect("write policy unwind teardown log");
+
+    assert!(
+        drop_elapsed < Duration::from_secs(3),
+        "traced-tree cleanup exceeded its hard bound; log={}",
+        log.display()
+    );
+    assert!(
+        !root_exists && !child_exists,
+        "traced processes survived supervisor teardown; log={}",
+        log.display()
     );
 }
 

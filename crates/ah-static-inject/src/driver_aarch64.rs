@@ -542,6 +542,15 @@ impl TraceeSession {
         Ok(())
     }
 
+    /// Transfer teardown responsibility to another owner without detaching.
+    ///
+    /// The tracee remains stopped and traced. This is crate-private because a
+    /// caller must immediately assume responsibility for killing and reaping
+    /// it on every failure path.
+    pub(crate) fn relinquish_teardown_ownership(&mut self) {
+        self.detached = true;
+    }
+
     /// Reap the child after detach and return its exit code. Convenience for
     /// tests that want to assert the child exited 0.
     pub fn wait_child_exit(pid: i32) -> Result<i32> {

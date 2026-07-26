@@ -225,6 +225,7 @@ impl StaticSuperviseArgs {
         tracing::info!(
             execs_seen = outcome.execs_seen,
             routes_applied = outcome.routes_applied,
+            exec_thread_records_pruned = outcome.exec_thread_records_pruned,
             exit_code = outcome.exit_code,
             "static-supervise: agent completed"
         );

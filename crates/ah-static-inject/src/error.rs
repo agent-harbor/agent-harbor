@@ -71,6 +71,11 @@ pub enum StaticInjectError {
         detail: String,
     },
 
+    /// The exec supervisor could not establish a race-free lifecycle resource
+    /// before assuming ownership of a tracee.
+    #[error("static exec supervisor lifecycle setup failed: {0}")]
+    SupervisorLifecycle(String),
+
     /// An injected syscall returned a kernel error (negative retval in the
     /// `-1..=-4095` errno band).
     #[error("injected syscall {nr} returned errno {errno} ({detail})")]
