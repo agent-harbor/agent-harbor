@@ -3504,12 +3504,32 @@ async fn run_resume_from_ahr_opencode_impl(
     std::fs::create_dir_all(&xdg_config)?;
     std::fs::create_dir_all(&xdg_state)?;
 
+    // OpenCode 1.17.x addresses models as `provider/model` and REJECTS any model
+    // that isn't registered on a known provider (`ProviderModelNotFoundError`).
+    // `openai/gpt-4` is no longer in its bundled models.dev catalog — opencode
+    // aborts with "Model not found: openai/gpt-4" BEFORE issuing any LLM request,
+    // so the proxy never records one and the request log is never created. Mirror
+    // the production launcher (`OpenCode::prepare_launch`): synthesize an
+    // OpenAI-compatible `local` provider pointing at the mock proxy and resume
+    // onto `local/local-default`, so the resumed turn actually reaches the proxy
+    // and its request (carrying the migrated AHR history) is captured.
+    let provider_config = serde_json::json!({
+        "provider": {
+            "local": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Local (ah --llm-api)",
+                "options": { "baseURL": base_url.clone(), "apiKey": "test-ahr-resume-key" },
+                "models": { "local-default": {} },
+            }
+        }
+    });
+
     let mut cmd = tokio::process::Command::new(&binary);
     cmd.arg("run")
         .arg("--session")
         .arg(&resume_session_id)
         .arg("-m")
-        .arg("openai/gpt-4")
+        .arg("local/local-default")
         .arg("Continue from where you left off")
         .env("HOME", &resume_home)
         .env("USERPROFILE", &resume_home)
@@ -3518,6 +3538,10 @@ async fn run_resume_from_ahr_opencode_impl(
         .env("XDG_STATE_HOME", &xdg_state)
         .env("OPENAI_API_KEY", "test-ahr-resume-key")
         .env("OPENAI_BASE_URL", &base_url)
+        // Register the `local` provider (highest-priority inline config) so the
+        // resumed turn routes to the mock proxy instead of a nonexistent catalog
+        // model. Mirrors `OpenCode::prepare_launch`'s custom-endpoint handling.
+        .env("OPENCODE_CONFIG_CONTENT", provider_config.to_string())
         // Resume from the canonical single-file `opencode.db` the writer produced;
         // without this the channel-suffixed store name (e.g. `opencode-stable.db`)
         // would leave the synthesized session invisible to the resuming binary.
