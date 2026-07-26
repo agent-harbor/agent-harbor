@@ -2686,6 +2686,31 @@ impl AgentFsProvider {
         })
     }
 
+    /// Whether a shared, *live*, handoff-able FSKit mount is available for
+    /// delegated `overlay_fskit` REST provisioning.
+    ///
+    /// The REST executor pins a shared FSKit mount via `AGENTFS_FSKIT_MOUNT_POINT`
+    /// so the delegated agent REUSES it (`owns_mount == false`, which hands off
+    /// cleanly) instead of creating a throwaway *owned* mount it cannot hand off
+    /// across the launcher/agent process boundary (see `release_cleanup_ownership`
+    /// and the executor's `resolve_shared_fskit_mount`). When no such shared mount
+    /// exists — a missing/stale `fskit_mount.current` pointer, or a phantom/wedged
+    /// extension that fails the control-RPC liveness probe (the `resp_hex=01 31`
+    /// decode failure) — `overlay_fskit` provisioning fails hard.
+    ///
+    /// Capability detection uses this to gate `overlay_fskit` availability so that,
+    /// on a host lacking a usable shared mount, the mode is reported *unavailable*
+    /// (and the matrix cell is skipped) rather than attempted and failed. This
+    /// mirrors how `overlay` is gated on an actual branch-cwd launch probe and how
+    /// `overlay_interpose` is gated on a running daemon.
+    ///
+    /// This performs only read-only discovery + a `snapshot_list` liveness probe;
+    /// it never creates a mount or branch.
+    #[cfg(target_os = "macos")]
+    pub fn shared_fskit_mount_usable() -> bool {
+        Self::discover_existing_fskit_mount().is_some()
+    }
+
     /// Discover an existing FSKit mount that can be reused.
     ///
     /// Checks (in order):

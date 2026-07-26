@@ -316,14 +316,40 @@ impl TestFilesystemCapabilities {
             }
         });
 
-        // Detect FSKit availability (macOS 15.4+ native overlay)
+        // Detect FSKit availability (macOS 15.4+ native overlay).
+        //
+        // The FSKit extension being *installed* (`supports_fskit()`) is necessary
+        // but NOT sufficient for the `overlay_fskit` working-copy mode: delegated
+        // REST provisioning needs a shared, live, handoff-able FSKit mount pinned
+        // via `AGENTFS_FSKIT_MOUNT_POINT` (see `resolve_shared_fskit_mount` in the
+        // REST executor). Without one — a missing/stale `fskit_mount.current`
+        // pointer, or a phantom/wedged extension that fails the control-RPC
+        // liveness probe — the delegated agent falls back to an *owned* mount it
+        // cannot hand off, and `ah branch create` fails. Gate `fskit_ready` on an
+        // actual usable shared mount so the mode is skipped (not failed) on such
+        // hosts, mirroring the strict runtime probes that already gate the generic
+        // `overlay` mode and the daemon-gated `overlay_interpose` mode.
         #[cfg(target_os = "macos")]
-        let fskit_ready = agentfs::modes::supports_fskit();
+        let fskit_extension_installed = agentfs::modes::supports_fskit();
+        #[cfg(not(target_os = "macos"))]
+        let fskit_extension_installed = false;
+
+        #[cfg(target_os = "macos")]
+        let fskit_ready = fskit_extension_installed
+            && ah_fs_snapshots::AgentFsProvider::shared_fskit_mount_usable();
         #[cfg(not(target_os = "macos"))]
         let fskit_ready = false;
 
         if fskit_ready {
-            status_messages.push("FSKit: available (macOS 15.4+ native overlay)".to_string());
+            status_messages.push(
+                "FSKit: available (macOS 15.4+ native overlay, shared mount live)".to_string(),
+            );
+        } else if fskit_extension_installed {
+            status_messages.push(
+                "FSKit: extension installed but no usable shared mount (overlay_fskit skipped; \
+                 provision via `just create-test-filesystems`)"
+                    .to_string(),
+            );
         } else {
             status_messages.push("FSKit: not available".to_string());
         }
