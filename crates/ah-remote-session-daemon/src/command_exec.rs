@@ -266,31 +266,78 @@ impl LoopbackFsEnv {
 /// The final `exec` replaces the shell in place, so the target program keeps the
 /// same PID (the daemon's tracking/reaping is unaffected).
 ///
+/// `interpose_active` is true when the command-exec child is wired to the
+/// daemon's loopback `FsCore` (agentfs mode — `LoopbackFsEnv::fs_socket` is
+/// `Some`). On macOS that flips the wrapper onto a **non-SIP toolchain** (see
+/// [`sip_safe_tools_bin`]): the wrapper shell, an inner shell program, and the
+/// child's `PATH` are all pointed at nix `sandbox-tools` binaries so that
+/// `DYLD_INSERT_LIBRARIES` survives every exec and the interpose shim actually
+/// loads. In-place mode (fs_socket `None`) keeps the stock `/bin/sh` + system
+/// tools, since the command runs directly on the real remote FS with no shim.
+///
 /// Returns the wrapped `(program, args)`. On non-Unix targets `/dev/null` and
 /// this fd model don't apply, so the command is returned unchanged.
-fn wrap_argv_with_extra_fds(program: &str, args: &[String]) -> (String, Vec<String>) {
-    #[cfg(unix)]
+fn wrap_argv_with_extra_fds(
+    program: &str,
+    args: &[String],
+    interpose_active: bool,
+) -> (String, Vec<String>) {
+    // Prologue: open fd 3 (read, EOF) and fd 4 (write, sink) from /dev/null,
+    // then exec the original argv preserving those descriptors. `"$@"` is the
+    // original argv passed positionally after the `sh` argv[0] placeholder.
+    #[cfg(target_os = "macos")]
     {
-        // Prologue: open fd 3 (read, EOF) and fd 4 (write, sink) from /dev/null,
-        // then exec the original argv preserving those descriptors. `"$@"` is the
-        // original argv passed positionally after the `sh` argv[0] placeholder.
-        //
-        // On macOS, dyld has already purged DYLD_INSERT_LIBRARIES from this
-        // SIP-restricted `/bin/sh`'s environment, so re-materialize it from the
-        // non-dyld carrier var (`AGENTFS_INTERPOSE_DYLD`, set by
-        // `LoopbackFsEnv::env_entries`) before exec'ing the unrestricted child —
-        // otherwise the interpose shim never loads and the child hits the bare
-        // host FS. On Linux LD_PRELOAD survives `/bin/sh`, so no re-export is
+        // macOS's dyld purges DYLD_INSERT_LIBRARIES from the environment whenever
+        // a SIP-restricted binary (`/bin/sh`, `/usr/bin/*`, coreutils) is exec'd.
+        // For an interposed command the shell that performs the marker I/O AND
+        // every coreutil it execs (`cat`, `printf`, `wc`, `head`, `cp`, …) must be
+        // NON-SIP, or the shim never loads and the write bypasses FsCore. Resolve
+        // a nix `sandbox-tools` toolchain and (a) run the wrapper under its shell,
+        // (b) rewrite an inner shell program to it, and (c) prepend its `bin` to
+        // PATH so bare coreutils resolve non-SIP too. The AGENTFS_INTERPOSE_DYLD
+        // carrier (set by `LoopbackFsEnv::env_entries`) is re-exported as a
+        // belt-and-suspenders in case the wrapper shell is still SIP (no toolchain
+        // found). System `wc -c` also pads its output (`   65536`) where GNU's does
+        // not, so the non-SIP toolchain additionally keeps command output stable.
+        let tools_bin = if interpose_active { sip_safe_tools_bin() } else { None };
+        let shell = tools_bin
+            .as_ref()
+            .map(|bin| bin.join("sh"))
+            .filter(|sh| sh.exists())
+            .map(|sh| sh.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        let inner_program = rewrite_inner_program_to_non_sip(program, tools_bin.as_deref());
+
+        let mut prologue = String::from(
+            "exec 3</dev/null 4>/dev/null; \
+             [ -n \"${AGENTFS_INTERPOSE_DYLD:-}\" ] && export DYLD_INSERT_LIBRARIES=\"$AGENTFS_INTERPOSE_DYLD\"; ",
+        );
+        if let Some(bin) = tools_bin.as_ref() {
+            // Nix store paths carry no shell metacharacters, so plain quoting is
+            // safe; prepend so the command's bare tools resolve non-SIP first.
+            prologue.push_str(&format!("export PATH=\"{}:$PATH\"; ", bin.display()));
+        }
+        prologue.push_str("exec \"$@\"");
+
+        let mut wrapped_args = Vec::with_capacity(args.len() + 3);
+        wrapped_args.push("-c".to_string());
+        wrapped_args.push(prologue);
+        // argv[0] for the transient shell (conventional placeholder). The next
+        // positional ($1) becomes the real program, so `exec "$@"` runs it.
+        wrapped_args.push("sh".to_string());
+        wrapped_args.push(inner_program);
+        wrapped_args.extend_from_slice(args);
+        (shell, wrapped_args)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // On Linux LD_PRELOAD survives `/bin/sh`, so no re-export/rewrite is
         // needed and the prologue stays minimal.
-        #[cfg(target_os = "macos")]
-        const PROLOGUE: &str = "exec 3</dev/null 4>/dev/null; [ -n \"${AGENTFS_INTERPOSE_DYLD:-}\" ] && export DYLD_INSERT_LIBRARIES=\"$AGENTFS_INTERPOSE_DYLD\"; exec \"$@\"";
-        #[cfg(not(target_os = "macos"))]
+        let _ = interpose_active;
         const PROLOGUE: &str = "exec 3</dev/null 4>/dev/null; exec \"$@\"";
         let mut wrapped_args = Vec::with_capacity(args.len() + 3);
         wrapped_args.push("-c".to_string());
         wrapped_args.push(PROLOGUE.to_string());
-        // argv[0] for the transient shell (conventional placeholder). The next
-        // positional ($1) becomes the real program, so `exec "$@"` runs it.
         wrapped_args.push("sh".to_string());
         wrapped_args.push(program.to_string());
         wrapped_args.extend_from_slice(args);
@@ -298,8 +345,74 @@ fn wrap_argv_with_extra_fds(program: &str, args: &[String]) -> (String, Vec<Stri
     }
     #[cfg(not(unix))]
     {
+        let _ = interpose_active;
         (program.to_string(), args.to_vec())
     }
+}
+
+/// Discover a SIP-safe tools directory's `bin/` — the shell + coreutils of a nix
+/// `sandbox-tools` package, which live under `/nix/store` (NOT a SIP-protected
+/// `/bin`/`/usr/bin` prefix), so `DYLD_INSERT_LIBRARIES` survives their exec.
+///
+/// Prefers `AH_SANDBOX_TOOLS_DIR` (set by the dev-shell / packaged launcher),
+/// then falls back to scanning `/nix/store` for a `sandbox-tools` output — the
+/// same discovery order as `ah-cli`'s `discover_sandbox_tools_dir`, so the daemon
+/// resolves the identical toolchain whether or not it inherited the env var.
+/// Returns `None` when no such toolchain exists (e.g. a non-nix remote host); the
+/// caller then falls back to the stock `/bin/sh`.
+#[cfg(target_os = "macos")]
+fn sip_safe_tools_bin() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("AH_SANDBOX_TOOLS_DIR") {
+        if !dir.is_empty() {
+            let bin = PathBuf::from(&dir).join("bin");
+            if bin.is_dir() {
+                return Some(bin);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/nix/store") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_tools = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains("sandbox-tools") && !name.ends_with(".drv"));
+            if is_tools {
+                let bin = path.join("bin");
+                if bin.is_dir() {
+                    return Some(bin);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Rewrite the routed program to its non-SIP `sandbox-tools` equivalent when it
+/// is a shell (or coreutil) that would otherwise resolve to a SIP-protected
+/// `/bin`/`/usr/bin` binary and purge `DYLD_INSERT_LIBRARIES` before it runs.
+///
+/// Only a bare name (PATH-resolved, e.g. ACP's normalized `sh`) or an explicit
+/// SIP path (e.g. m7-perf's `/bin/sh`) is rewritten, and only when the equivalent
+/// actually exists in the toolchain. A non-SIP absolute program (a freshly-built
+/// helper) is left untouched — rewriting it would be wrong and unnecessary.
+#[cfg(target_os = "macos")]
+fn rewrite_inner_program_to_non_sip(program: &str, tools_bin: Option<&Path>) -> String {
+    let Some(bin) = tools_bin else {
+        return program.to_string();
+    };
+    let Some(basename) = Path::new(program).file_name().and_then(|name| name.to_str()) else {
+        return program.to_string();
+    };
+    let is_bare = !program.contains('/');
+    let is_sip_path = program.starts_with("/bin/") || program.starts_with("/usr/bin/");
+    if is_bare || is_sip_path {
+        let candidate = bin.join(basename);
+        if candidate.exists() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    program.to_string()
 }
 
 fn sanitize_command_exec_child_env(env: &mut Vec<(String, String)>) {
@@ -520,7 +633,8 @@ pub async fn serve_command_exec_connection_tracked<S>(
     // re-established from inside the child; the wrapper does this via a POSIX-sh
     // prologue that then execs the original argv in place. Commands that don't
     // use fds 3/4 ignore them; cursor's bash-state harness reads/writes them.
-    let (spawn_program, spawn_args) = wrap_argv_with_extra_fds(&program, &args);
+    let (spawn_program, spawn_args) =
+        wrap_argv_with_extra_fds(&program, &args, loopback.fs_socket.is_some());
     let spawn_result =
         spawn_child_under_pty_with_retry(&spawn_program, &spawn_args, &pty_config).await;
     let (mut recorder, mut event_rx) = match spawn_result {
@@ -783,6 +897,8 @@ mod tests {
     /// with fds 3/4 established by the prologue.
     #[test]
     fn wrap_argv_shape_preserves_original_argv_verbatim() {
+        // In-place mode (interpose_active = false) keeps the stock `/bin/sh`
+        // wrapper on every platform and passes the original argv verbatim.
         let (prog, args) = wrap_argv_with_extra_fds(
             "bash",
             &[
@@ -793,6 +909,7 @@ mod tests {
                 "--".to_string(),
                 "arg with spaces".to_string(),
             ],
+            false,
         );
         assert_eq!(prog, "/bin/sh");
         assert_eq!(args[0], "-c");
@@ -820,7 +937,7 @@ mod tests {
         // skipped — the exact failure this change fixes.
         let harness = "snap=$(cat <&3) && echo state >&4 && echo \"MARKER:${snap}:done\"";
         let (prog, args) =
-            wrap_argv_with_extra_fds("bash", &["-c".to_string(), harness.to_string()]);
+            wrap_argv_with_extra_fds("bash", &["-c".to_string(), harness.to_string()], false);
 
         let config = PtyRecorderConfig::default();
         let (recorder, mut rx) =
@@ -838,6 +955,48 @@ mod tests {
         assert!(
             text.contains("MARKER::done"),
             "wrapped child must run the marker with empty fd-3 snapshot; got PTY output {text:?}"
+        );
+    }
+
+    /// On macOS an interposed command (`interpose_active = true`) must be wrapped
+    /// under a NON-SIP shell and prepend the non-SIP toolchain to PATH, so
+    /// `DYLD_INSERT_LIBRARIES` survives every exec and the interpose shim loads.
+    /// An inner `/bin/sh` program is rewritten to the toolchain shell. Gated on a
+    /// discoverable `sandbox-tools` toolchain (always present in the dev shell via
+    /// `AH_SANDBOX_TOOLS_DIR`); skips cleanly if none is available.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wrap_argv_uses_non_sip_toolchain_when_interposed() {
+        let Some(tools_bin) = sip_safe_tools_bin() else {
+            tracing::warn!("no sandbox-tools toolchain discoverable; skipping");
+            return;
+        };
+        let tools_bin_str = tools_bin.display().to_string();
+
+        let (prog, args) = wrap_argv_with_extra_fds(
+            "/bin/sh",
+            &["-c".to_string(), "printf hi".to_string()],
+            true,
+        );
+
+        // Wrapper shell is the non-SIP toolchain `sh`, never SIP `/bin/sh`.
+        assert_eq!(prog, tools_bin.join("sh").to_string_lossy());
+        // Prologue re-exports the DYLD carrier and prepends the toolchain to PATH.
+        assert!(args[1].contains("DYLD_INSERT_LIBRARIES=\"$AGENTFS_INTERPOSE_DYLD\""));
+        assert!(
+            args[1].contains(&format!("export PATH=\"{tools_bin_str}:$PATH\"")),
+            "prologue must prepend the non-SIP toolchain to PATH; got {:?}",
+            args[1]
+        );
+        // The inner SIP `/bin/sh` program is rewritten to the toolchain shell.
+        assert_eq!(args[2], "sh"); // argv[0] placeholder
+        assert_eq!(args[3], tools_bin.join("sh").to_string_lossy());
+        assert_eq!(&args[4..], &["-c", "printf hi"]);
+
+        // A non-SIP absolute program (e.g. a built helper) is left untouched.
+        assert_eq!(
+            rewrite_inner_program_to_non_sip("/opt/build/agentfs-helper", Some(&tools_bin)),
+            "/opt/build/agentfs-helper"
         );
     }
 }
