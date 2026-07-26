@@ -446,8 +446,14 @@ cat >"$probe_c" <<'C'
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Mach-O C symbols carry a leading underscore, so the asm label for the
+   DARWIN_EXTSN variant must be "_realpath$DARWIN_EXTSN". Without the
+   underscore the linker looks for "realpath$DARWIN_EXTSN" and fails with
+   "Undefined symbols for architecture arm64" (the tbd exports the
+   underscored form for arm64-macos), so the probe never builds and the
+   sandbox command exits non-zero before the shim is ever exercised. */
 extern char *realpath_darwin_extsn(const char *path, char *resolved)
-  __asm("realpath$DARWIN_EXTSN");
+  __asm("_realpath$DARWIN_EXTSN");
 
 int main(void) {
   errno = ENOTDIR;
