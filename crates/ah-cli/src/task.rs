@@ -7373,25 +7373,23 @@ exit {}
         }
 
         fn git_worktree_root(&self) -> PathBuf {
+            // Mirror `ah_fs_snapshots::git::cache_dir_env_first`, which the Git
+            // snapshot provider uses to place worktrees: on every non-Windows
+            // platform (macOS included) it honors `XDG_CACHE_HOME` first, and on
+            // Windows it honors `LOCALAPPDATA`. This harness points both of those
+            // at `self.cache`, so the worktree AH actually creates always lives
+            // under `self.cache/ah/git-worktrees`. A prior macOS-only branch
+            // looked under `$HOME/Library/Caches`, ignoring the `XDG_CACHE_HOME`
+            // override the provider respects, so it never found the worktree and
+            // the assertion failed with a spurious "read Git worktree root" error.
+            //
             // Build the path by joining each segment separately so Windows uses
             // native `\` separators throughout. `Path::join("ah/git-worktrees")`
             // embeds a literal `/` into the produced path, and the resulting
             // mixed-separator string ("...\ah/git-worktrees") fails
             // `GetFileAttributesW` with "The system cannot find the path
             // specified" when Git tries to read the worktree root.
-            #[cfg(target_os = "macos")]
-            {
-                self._home
-                    .path()
-                    .join("Library")
-                    .join("Caches")
-                    .join("ah")
-                    .join("git-worktrees")
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                self.cache.path().join("ah").join("git-worktrees")
-            }
+            self.cache.path().join("ah").join("git-worktrees")
         }
 
         fn assert_expected_file(&self, root: &Path) -> Result<()> {

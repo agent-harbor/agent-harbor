@@ -3640,7 +3640,7 @@ impl AgentStartArgs {
                 // In production, this should be empty.
                 let extra_exec_allowlist: Vec<std::path::PathBuf> = Vec::new();
 
-                let launcher_config = crate::sandbox::configure_macos_launcher(
+                let mut launcher_config = crate::sandbox::configure_macos_launcher(
                     full_cmd,
                     extras_effective_allow_network,
                     Some(&config.working_dir),
@@ -3652,6 +3652,28 @@ impl AgentStartArgs {
                     &unix_socket_allow,
                     &extra_exec_allowlist,
                 );
+
+                // The agent runs against an AH-managed private HOME
+                // (`config.home_dir`) that lives under AH_HOME, outside the
+                // workspace write carve-out. Agents write per-session state
+                // there during startup — e.g. Codex's `$CODEX_HOME`
+                // (`home_dir/.codex`) holds its in-process app-server state,
+                // rollout/history files, and the AH prompt hand-off files.
+                // Without an explicit writable carve-out the Seatbelt profile
+                // denies those writes and Codex's app-server init aborts with
+                // "Operation not permitted (os error 1)". This directory is an
+                // ephemeral, AH-created state dir (not a host-sensitive path
+                // and not the read-only host workspace), so granting write here
+                // does not widen the sandbox boundary the tests assert.
+                let home_dir_str = config.home_dir.to_string_lossy().to_string();
+                launcher_config = launcher_config.allow_write(home_dir_str.clone());
+                if let Ok(canonical) = std::fs::canonicalize(&config.home_dir) {
+                    if let Some(canonical_str) = canonical.to_str() {
+                        if canonical_str != home_dir_str {
+                            launcher_config = launcher_config.allow_write(canonical_str);
+                        }
+                    }
+                }
 
                 // Launch in sandbox
                 launch_in_sandbox(launcher_config).context("Failed to launch agent in sandbox")?;
