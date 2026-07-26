@@ -487,6 +487,20 @@ impl AgentExecutor for OpenCode {
         // Set current directory
         cmd.current_dir(&config.working_dir);
 
+        // Pin OpenCode to the legacy single-file SQLite store name `opencode.db`.
+        //
+        // OpenCode >= 1.16 derives its session database name from the release
+        // *channel*: `<XDG_DATA_HOME>/opencode/opencode-<channel>.db` (e.g. a
+        // stable build writes `opencode-stable.db`), collapsing to plain
+        // `opencode.db` only for the `latest`/`beta`/`prod` channels or when
+        // `OPENCODE_DISABLE_CHANNEL_DB` is set. Agent Harbor's session machinery
+        // (the SQLite session writer, the resume/fork path, and the on-disk
+        // session watcher) all target the single canonical `opencode.db`. Forcing
+        // this env var keeps the launched binary's database name aligned with that
+        // assumption across every installed channel, so resume/fork/watch work
+        // regardless of which build is on PATH.
+        cmd.env("OPENCODE_DISABLE_CHANNEL_DB", "1");
+
         if non_interactive {
             // `--dir` is a `opencode run` flag. The top-level TUI takes the
             // project path as its positional argument instead.
@@ -527,14 +541,24 @@ impl AgentExecutor for OpenCode {
         // setting OPENAI_BASE_URL + `--model local-default` alone — OpenCode has no
         // provider offering that model.
         //
-        // When we have a custom endpoint and a bare model name (no `/`), synthesize
-        // an OpenAI-compatible provider named `local` via OPENCODE_CONFIG_CONTENT
-        // (highest-priority inline config, deep-merged over user config) that
-        // registers exactly this model against the endpoint, then reference it as
-        // `local/<model>`. Models that already carry a `provider/` prefix, or
-        // launches without a custom endpoint, are passed through unchanged.
+        // Worse, when NO model is pinned, OpenCode 1.17.9 does NOT honor
+        // OPENAI_BASE_URL at all: it selects its built-in models.dev catalog
+        // default (currently `qwen3.7-plus`) and talks to that provider's real
+        // endpoint, yielding `Error: Invalid API key` against a mock/custom
+        // endpoint. So a custom endpoint MUST pin the model onto a synthesized
+        // provider regardless of whether the caller supplied `--model`.
+        //
+        // When we have a custom endpoint and either no model or a bare model name
+        // (no `/`), synthesize an OpenAI-compatible provider named `local` via
+        // OPENCODE_CONFIG_CONTENT (highest-priority inline config, deep-merged over
+        // user config) that registers exactly this model against the endpoint, then
+        // reference it as `local/<model>`. With no `--model`, a placeholder
+        // `local-default` model name is used (the mock proxy is model-agnostic).
+        // Models that already carry a `provider/` prefix, or launches without a
+        // custom endpoint, are passed through unchanged.
         let effective_model = match (&config.api_server, &config.model) {
-            (Some(api_server), Some(model)) if !model.contains('/') => {
+            (Some(api_server), model) if model.as_deref().is_none_or(|m| !m.contains('/')) => {
+                let model_name = model.clone().unwrap_or_else(|| "local-default".to_string());
                 let mut options = serde_json::json!({ "baseURL": api_server });
                 if let Some(api_key) = &config.api_key {
                     options["apiKey"] = serde_json::Value::String(api_key.clone());
@@ -545,12 +569,12 @@ impl AgentExecutor for OpenCode {
                             "npm": "@ai-sdk/openai-compatible",
                             "name": "Local (ah --llm-api)",
                             "options": options,
-                            "models": { model: {} },
+                            "models": { model_name.clone(): {} },
                         }
                     }
                 });
                 cmd.env("OPENCODE_CONFIG_CONTENT", provider_config.to_string());
-                Some(format!("local/{model}"))
+                Some(format!("local/{model_name}"))
             }
             (_, model) => model.clone(),
         };
@@ -853,6 +877,43 @@ mod tests {
             json["provider"]["local"]["npm"],
             "@ai-sdk/openai-compatible"
         );
+    }
+
+    /// A custom `--llm-api` endpoint with NO `--model` must STILL synthesize the
+    /// `local` provider and pin `--model local/local-default`. Otherwise OpenCode
+    /// 1.17.9 ignores OPENAI_BASE_URL, selects its built-in catalog default
+    /// (`qwen3.7-plus`) and hits that provider's real endpoint (`Invalid API key`).
+    #[tokio::test]
+    async fn test_opencode_synthesizes_local_provider_when_no_model() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = OpenCode {
+            binary_path: "opencode".to_string(),
+        };
+        let mut config = test_config(home.path(), work.path());
+        config.api_server = Some("http://127.0.0.1:18081/v1".to_string());
+        config.model = None;
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        // A placeholder model is pinned under the synthesized `local` provider so
+        // OpenCode routes to the custom endpoint instead of its catalog default.
+        assert!(args.windows(2).any(|w| w == ["--model", "local/local-default"]));
+
+        let content = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| k.to_str() == Some("OPENCODE_CONFIG_CONTENT"))
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+            .expect("OPENCODE_CONFIG_CONTENT should be set");
+        let json: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(
+            json["provider"]["local"]["options"]["baseURL"],
+            "http://127.0.0.1:18081/v1"
+        );
+        assert!(json["provider"]["local"]["models"].get("local-default").is_some());
     }
 
     /// A model that already carries a `provider/` prefix (or a launch with no

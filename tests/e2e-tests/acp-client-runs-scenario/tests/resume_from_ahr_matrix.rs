@@ -3294,6 +3294,13 @@ async fn build_opencode_schema_template(binary: &Path) -> Result<Vec<u8>> {
         .env("XDG_CONFIG_HOME", &config)
         .env("OPENAI_API_KEY", "template-key")
         .env("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+        // OpenCode >= 1.16 names its SQLite store per release channel
+        // (`opencode-<channel>.db`, e.g. `opencode-stable.db`), collapsing to
+        // plain `opencode.db` only for latest/beta/prod or when this env var is
+        // set. AH's session writer/resume/watcher all target `opencode.db`, and
+        // the production launcher pins the same variable, so mirror it here to
+        // template (and later resume from) the canonical single-file name.
+        .env("OPENCODE_DISABLE_CHANNEL_DB", "1")
         .current_dir(&proj)
         .kill_on_drop(true)
         .stdout(std::process::Stdio::null())
@@ -3511,6 +3518,11 @@ async fn run_resume_from_ahr_opencode_impl(
         .env("XDG_STATE_HOME", &xdg_state)
         .env("OPENAI_API_KEY", "test-ahr-resume-key")
         .env("OPENAI_BASE_URL", &base_url)
+        // Resume from the canonical single-file `opencode.db` the writer produced;
+        // without this the channel-suffixed store name (e.g. `opencode-stable.db`)
+        // would leave the synthesized session invisible to the resuming binary.
+        // Mirrors the production launcher (see `OpenCode::prepare_launch`).
+        .env("OPENCODE_DISABLE_CHANNEL_DB", "1")
         .current_dir(&project_dir)
         .kill_on_drop(true)
         .stdout(std::process::Stdio::null())
