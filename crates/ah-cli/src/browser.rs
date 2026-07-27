@@ -2897,8 +2897,52 @@ fn spawn_lifecycle_host(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     configure_lifecycle_host_process_group(&mut command);
+    // Windows: the three `Stdio::null()` streams and `DETACHED_PROCESS` above
+    // only control the host's *own* std handles and console — they do NOT stop
+    // it from inheriting the caller's other inheritable handles. Rust's
+    // `Command` always spawns with `bInheritHandles=TRUE`, so the detached host
+    // would otherwise inherit `ah browser run-script`'s stdout/stderr — which,
+    // when the CLI is driven by a `spawn()`-style parent that captures those via
+    // a pipe (the M66 Playwright E2E's `runAhCommand`), keeps the pipe's write
+    // end open for the host's full `--idle-timeout` (30 min). The parent then
+    // never observes EOF/`close` and hangs. Clearing the inherit flag on our own
+    // std handles right before the spawn ensures the host inherits only the NUL
+    // handles Rust marks inheritable for it. No-op on non-Windows.
+    deny_caller_std_handle_inheritance();
     command.spawn().context("spawning browser lifecycle host")
 }
+
+/// Clear `HANDLE_FLAG_INHERIT` on this process's std handles (Windows only).
+///
+/// Prevents a subsequently spawned detached child from inheriting the caller's
+/// captured stdout/stderr pipe handles. See the call site in
+/// [`spawn_lifecycle_host`] for the failure this guards against. `ah browser
+/// run-script` writes its result envelope to its own stdout (unaffected by the
+/// inherit flag) and spawns its script runtime with explicit piped stdio, so
+/// clearing inheritance here is safe.
+#[cfg(windows)]
+fn deny_caller_std_handle_inheritance() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    for raw in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        if !raw.is_null() {
+            // SAFETY: `raw` is a live OS handle borrowed from a std stream that
+            // outlives this call; `SetHandleInformation` only mutates the
+            // inherit bit and cannot invalidate it.
+            unsafe {
+                SetHandleInformation(raw as HANDLE, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn deny_caller_std_handle_inheritance() {}
 
 #[cfg(unix)]
 fn configure_lifecycle_host_process_group(command: &mut Command) {
