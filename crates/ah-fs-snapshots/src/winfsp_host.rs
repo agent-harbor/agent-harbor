@@ -134,10 +134,39 @@ impl WinFspHost {
     ///   `<workspace>/.ah/backstore`.
     /// - `AH_AGENTFS_MATERIALIZATION` — `lazy` (default) or `eager`
     pub fn start_at_default() -> Result<Self> {
+        Self::start_at_default_with_workspace(None)
+    }
+
+    /// Like [`start_at_default`] but pins the host's overlay lower-root to
+    /// an explicit `workspace_root` instead of re-deriving it from the
+    /// spawning process's CWD via
+    /// [`agentfs_core::workspace::detect_workspace_root`].
+    ///
+    /// This is the entry point the sandbox launcher uses: it already knows
+    /// the exact repository the sandbox will overlay (`repo`), and that
+    /// repository is authoritative.  Re-detecting from CWD is wrong when
+    /// the sandboxed repo is a *sub-repository nested inside a larger
+    /// multi-repo workspace* — e.g. the bench-nim checkout at
+    /// `D:\ah\dev\.repo\projects\resources\bench-repos\nim-bootstrap`,
+    /// whose ancestor `D:\ah\dev` directly contains several sibling VCS
+    /// roots.  `detect_workspace_root` then returns the multi-repo parent
+    /// `D:\ah\dev`, the host's `overlay.lower_root` is set there, and every
+    /// in-branch read of `/koch.nim` resolves against `D:\ah\dev\koch.nim`
+    /// (missing) instead of the repo's own `koch.nim`.  The branch's
+    /// `workspace_prefix` (the workspace's full drive-relative path) is
+    /// stripped by `resolve_winfsp_path` down to `/koch.nim`, so the lower
+    /// root MUST equal the workspace itself for read-through to land on the
+    /// real file.  See
+    /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
+    /// § "Drive-Shaped Branch Layout".
+    pub fn start_at_default_for_workspace(workspace_root: &Path) -> Result<Self> {
+        Self::start_at_default_with_workspace(Some(workspace_root))
+    }
+
+    fn start_at_default_with_workspace(workspace_override: Option<&Path>) -> Result<Self> {
         let mount_point = ah_domain_types::get_default_mount_point();
-        let workspace = agentfs_core::workspace::detect_workspace_root(
-            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-        );
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let workspace = resolve_host_workspace_root(workspace_override, &cwd);
         let mut extra: Vec<OsString> = Vec::new();
         if let Some(ws) = workspace {
             extra.push(OsString::from("--workspace-root"));
@@ -361,6 +390,33 @@ impl Drop for WinFspHost {
             // host's own Drop unmounts via WinFsp.
             let _ = kill_child_silent(child.id());
         }
+    }
+}
+
+/// Resolve the overlay lower-root the WinFsp host should be pinned to.
+///
+/// An explicit `workspace_override` (the sandbox launcher's `repo`) is
+/// authoritative and used verbatim — it is the exact repository the
+/// sandbox will overlay.  Only when no override is supplied do we fall
+/// back to detecting a workspace from `cwd`.
+///
+/// This split is the fix for the bench-nim WinFsp regression: a
+/// sub-repository nested inside a multi-repo workspace (e.g. the nim
+/// checkout under `D:\ah\dev\.repo\...\nim-bootstrap`, whose ancestor
+/// `D:\ah\dev` directly contains several sibling VCS roots) makes
+/// `detect_workspace_root` return the *parent* `D:\ah\dev`.  Pinning the
+/// host there sets `overlay.lower_root` to the wrong directory, and every
+/// in-branch read misses.  Honoring the explicit `repo` keeps the lower
+/// root equal to the workspace, which is what the branch's stripped
+/// `workspace_prefix` requires for read-through.  See
+/// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
+fn resolve_host_workspace_root(
+    workspace_override: Option<&Path>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    match workspace_override {
+        Some(ws) => Some(ws.to_path_buf()),
+        None => agentfs_core::workspace::detect_workspace_root(cwd),
     }
 }
 
@@ -888,5 +944,64 @@ fn spawn_host_isolated(
         CloseHandle(pinfo.hProcess);
         CloseHandle(pinfo.hThread);
         Ok((pinfo.dwProcessId, job_handle))
+    }
+}
+
+#[cfg(test)]
+mod workspace_root_tests {
+    use super::resolve_host_workspace_root;
+    use std::fs;
+
+    /// Regression for the bench-nim WinFsp cell (`sandbox-agentfs-winfsp-*`):
+    /// when the sandboxed repo is a single VCS repo nested inside a
+    /// directory that itself holds ≥2 sibling VCS roots, CWD-based
+    /// `detect_workspace_root` returns the multi-repo *parent*, not the
+    /// nested repo.  Pinning the host's `--workspace-root` there sets
+    /// `overlay.lower_root` to the wrong directory and every in-branch read
+    /// of a workspace file (`koch.nim`) misses.  The launcher must instead
+    /// pass the explicit `repo`, which `resolve_host_workspace_root` honors
+    /// verbatim.
+    #[test]
+    fn explicit_repo_overrides_multi_repo_parent_detection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("dev");
+        // Two sibling VCS roots directly under `ws` → `ws` looks like a
+        // multi-repo workspace to the detector.
+        fs::create_dir_all(ws.join("sibling-a").join(".git")).unwrap();
+        fs::create_dir_all(ws.join("sibling-b").join(".git")).unwrap();
+        // The sandboxed repo is a *nested* single repo (mirrors
+        // `…\bench-repos\nim-bootstrap`).
+        let nested_repo = ws
+            .join(".repo")
+            .join("projects")
+            .join("bench-repos")
+            .join("nim-bootstrap");
+        fs::create_dir_all(nested_repo.join(".git")).unwrap();
+
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let nested_canon = fs::canonicalize(&nested_repo).unwrap();
+
+        // The trap: with no explicit repo, detection climbs to the
+        // multi-repo parent — the exact wrong lower-root that made
+        // `koch.nim` unreadable.
+        let detected = resolve_host_workspace_root(None, &nested_repo).unwrap();
+        assert_eq!(
+            fs::canonicalize(&detected).unwrap(),
+            ws_canon,
+            "detect_workspace_root is expected to return the multi-repo parent \
+             for a nested sub-repo — this is precisely why the launcher must \
+             not rely on it"
+        );
+
+        // The fix: an explicit repo is used verbatim, so the host's
+        // lower-root equals the workspace and read-through lands on the
+        // real file.
+        let pinned = resolve_host_workspace_root(Some(&nested_repo), &nested_repo).unwrap();
+        assert_eq!(
+            fs::canonicalize(&pinned).unwrap(),
+            nested_canon,
+            "an explicit workspace/repo must be honored verbatim, never \
+             re-derived from CWD"
+        );
     }
 }

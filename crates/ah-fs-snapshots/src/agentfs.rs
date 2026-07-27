@@ -396,7 +396,7 @@ fn interpose_preload_configured() -> bool {
 // the host persists across `ah` invocations under the unified daemon's
 // idle-timeout.
 #[cfg(target_os = "windows")]
-fn ensure_process_winfsp_host() -> anyhow::Result<()> {
+fn ensure_process_winfsp_host(workspace_root: &Path) -> anyhow::Result<()> {
     use std::sync::OnceLock;
     static WINFSP_HOST: OnceLock<std::sync::Mutex<Option<crate::winfsp_host::WinFspHost>>> =
         OnceLock::new();
@@ -442,7 +442,15 @@ fn ensure_process_winfsp_host() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let host = crate::winfsp_host::WinFspHost::start_at_default()?;
+    // Pin the host's overlay lower-root to the exact repository the
+    // sandbox will overlay.  Deriving it from the host's CWD via
+    // `detect_workspace_root` returns the wrong directory when `repo` is a
+    // sub-repository nested inside a larger multi-repo workspace (the
+    // bench-nim regression: workspace on `D:\...\bench-repos\nim-bootstrap`
+    // whose ancestor `D:\ah\dev` holds several sibling VCS roots, so the
+    // detector picks `D:\ah\dev` and every in-branch `/koch.nim` read
+    // misses).  See `WinFspHost::start_at_default_for_workspace`.
+    let host = crate::winfsp_host::WinFspHost::start_at_default_for_workspace(workspace_root)?;
     *guard = Some(host);
     Ok(())
 }
@@ -1227,7 +1235,7 @@ impl FsSnapshotProvider for AgentFsProvider {
             // bench runs that point at a foreign mount must continue
             // to work without spawning a competing host.
             if !control_path.exists() && std::env::var_os("AGENTFS_CONTROL_PATH").is_none() {
-                ensure_process_winfsp_host()
+                ensure_process_winfsp_host(repo)
                     .map_err(|e| Error::provider(format!("starting agentfs-winfsp-host: {e}")))?;
             }
             return self.prepare_writable_workspace_with_socket(repo, mode, &control_path);
