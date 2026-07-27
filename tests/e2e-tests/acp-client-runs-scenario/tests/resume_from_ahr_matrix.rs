@@ -3556,6 +3556,20 @@ async fn run_resume_from_ahr_opencode_impl(
         .kill_on_drop(true)
         .stdout(std::process::Stdio::from(opencode_log.try_clone()?))
         .stderr(std::process::Stdio::from(opencode_log.try_clone()?));
+    // Windows: `opencode run` reads piped stdin to EOF whenever stdin is not a
+    // TTY (to support `echo prompt | opencode run`). This spawn leaves stdin
+    // inheriting the test process's own stdin, which under the multi-threaded
+    // nextest/`cargo test` harness is a non-TTY pipe whose write end stays open —
+    // so opencode's stdin read never observes EOF and the process hangs right
+    // after logging `init`, before resolving a provider or sending any request
+    // (the mock proxy therefore sees 0 requests). Standalone in a terminal stdin
+    // is a TTY, so opencode skips the read and the run proceeds — which is why
+    // this reproduced only under the harness, never in isolation. Give opencode a
+    // NUL stdin (immediate EOF, non-TTY) so it proceeds, mirroring the production
+    // launcher, which sets stdin explicitly instead of inheriting the parent's
+    // (`OpenCode::prepare_launch`). Gated to Windows so unix stays byte-identical.
+    #[cfg(windows)]
+    cmd.stdin(std::process::Stdio::null());
     for (key, value) in opencode_test_env(&opencode_config) {
         cmd.env(key, value);
     }
