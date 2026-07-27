@@ -7,7 +7,14 @@
 //! temporary pools inside the external harness process and exercise the ZFS
 //! snapshot provider end-to-end in the same way the original Rust tests did.
 
+// The privileged snapshots daemon client is unix-only (its transport is gated
+// `#[cfg(unix)]` in `ah-fs-snapshots-daemon`). ZFS itself is a unix filesystem,
+// so every daemon-routed code path below is unix-only; Windows keeps the type
+// (the `zfs` feature is enabled cross-platform for detection helpers) but its
+// daemon-backed operations report the capability as unavailable.
+#[cfg(unix)]
 use ah_fs_snapshots_daemon::client::DaemonClient;
+#[cfg(unix)]
 use ah_fs_snapshots_daemon::types::{
     ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsResourceIdentity, ZfsResourcePolicy,
 };
@@ -16,6 +23,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use thiserror::Error;
@@ -786,6 +794,7 @@ fn create_child_dataset_with_runner(
         dataset,
         mount_point,
         parent_dataset: parent_dataset.to_string(),
+        #[cfg(unix)]
         daemon_cleanup: None,
         cleaned: false,
     })
@@ -808,6 +817,7 @@ pub struct TestZfsChildDataset {
     /// Filesystem mount point of the child dataset.
     pub mount_point: PathBuf,
     parent_dataset: String,
+    #[cfg(unix)]
     daemon_cleanup: Option<(DaemonClient, ZfsResourcePolicy)>,
     cleaned: bool,
 }
@@ -831,14 +841,16 @@ impl TestZfsChildDataset {
             );
         }
 
-        let client = DaemonClient::new();
-        if !client.socket_exists() {
-            return Err(ZfsCapabilityUnavailable {
-                reason: "the privileged filesystem snapshots daemon is not running".to_string(),
+        #[cfg(unix)]
+        {
+            let client = DaemonClient::new();
+            if !client.socket_exists() {
+                return Err(ZfsCapabilityUnavailable {
+                    reason: "the privileged filesystem snapshots daemon is not running".to_string(),
+                }
+                .into());
             }
-            .into());
-        }
-        client
+            client
             .validate_zfs_owned_create_protocol(&parent_dataset)
             .with_context(|| {
             format!(
@@ -846,51 +858,59 @@ impl TestZfsChildDataset {
             )
         })?;
 
-        let dataset = format!("{parent_dataset}/{unique_name}");
-        let lease_id = Uuid::new_v4().simple().to_string();
-        let lease_expires_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .context("system clock is before the Unix epoch")?
-            .as_secs()
-            .saturating_add(3_600);
-        let identity = ZfsResourceIdentity {
-            owner: b"ah-test-harness".to_vec(),
-            branch: unique_name.as_bytes().to_vec(),
-            lease_id: lease_id.as_bytes().to_vec(),
-            lease_expires_epoch,
-            lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
-        };
-        let policy = ZfsResourcePolicy {
-            owner: identity.owner.clone(),
-            lifecycle: identity.lifecycle.clone(),
-        };
-        let mount_point = PathBuf::from(
-            client
-                .create_zfs_owned(&dataset, identity)
-                .with_context(|| format!("privileged creation of ZFS child '{dataset}' failed"))?,
-        );
-        if !mount_point.is_dir() {
-            let cleanup =
-                client.delete_zfs_owned(&dataset, policy.clone()).map_err(anyhow::Error::from);
-            return match cleanup {
-                Ok(()) => Err(anyhow::anyhow!(
-                    "privileged ZFS create returned non-directory mountpoint {}",
-                    mount_point.display()
-                )),
-                Err(cleanup_error) => Err(anyhow::anyhow!(
-                    "privileged ZFS create returned non-directory mountpoint {}; additionally failed to clean '{dataset}': {cleanup_error:#}",
-                    mount_point.display()
-                )),
+            let dataset = format!("{parent_dataset}/{unique_name}");
+            let lease_id = Uuid::new_v4().simple().to_string();
+            let lease_expires_epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock is before the Unix epoch")?
+                .as_secs()
+                .saturating_add(3_600);
+            let identity = ZfsResourceIdentity {
+                owner: b"ah-test-harness".to_vec(),
+                branch: unique_name.as_bytes().to_vec(),
+                lease_id: lease_id.as_bytes().to_vec(),
+                lease_expires_epoch,
+                lifecycle: ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE.as_bytes().to_vec(),
             };
+            let policy = ZfsResourcePolicy {
+                owner: identity.owner.clone(),
+                lifecycle: identity.lifecycle.clone(),
+            };
+            let mount_point = PathBuf::from(
+                client.create_zfs_owned(&dataset, identity).with_context(|| {
+                    format!("privileged creation of ZFS child '{dataset}' failed")
+                })?,
+            );
+            if !mount_point.is_dir() {
+                let cleanup =
+                    client.delete_zfs_owned(&dataset, policy.clone()).map_err(anyhow::Error::from);
+                return match cleanup {
+                    Ok(()) => Err(anyhow::anyhow!(
+                        "privileged ZFS create returned non-directory mountpoint {}",
+                        mount_point.display()
+                    )),
+                    Err(cleanup_error) => Err(anyhow::anyhow!(
+                        "privileged ZFS create returned non-directory mountpoint {}; additionally failed to clean '{dataset}': {cleanup_error:#}",
+                        mount_point.display()
+                    )),
+                };
+            }
+
+            Ok(Self {
+                dataset,
+                mount_point,
+                parent_dataset,
+                daemon_cleanup: Some((client, policy)),
+                cleaned: false,
+            })
         }
 
-        Ok(Self {
-            dataset,
-            mount_point,
-            parent_dataset,
-            daemon_cleanup: Some((client, policy)),
-            cleaned: false,
-        })
+        #[cfg(not(unix))]
+        Err(ZfsCapabilityUnavailable {
+            reason: "the privileged filesystem snapshots daemon is unavailable on this platform"
+                .to_string(),
+        }
+        .into())
     }
 
     /// Snapshot this child and create a writable sibling clone.
@@ -905,6 +925,7 @@ impl TestZfsChildDataset {
         let snapshot = format!("{}@ah_test_{token}", self.dataset);
         let clone = format!("{}_ah_clone_{token}", self.dataset);
 
+        #[cfg(unix)]
         let mount_point = if let Some((client, policy)) = &self.daemon_cleanup {
             let lease_expires_epoch = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -952,13 +973,26 @@ impl TestZfsChildDataset {
             ensure_dataset_mounted_with_runner(&runner, &clone)?
         };
 
-        if !mount_point.is_dir() {
-            anyhow::bail!(
-                "ZFS clone '{clone}' returned non-directory mountpoint {}",
-                mount_point.display()
-            );
+        // ZFS is a unix filesystem and every allocation path above is daemon- or
+        // `zfs(8)`-driven; there is no Windows equivalent. `new()` already fails
+        // as unavailable on Windows, so this is never reached at runtime, but the
+        // function must still type-check for the cross-platform `zfs` feature.
+        #[cfg(not(unix))]
+        {
+            let _ = (&snapshot, &clone);
+            anyhow::bail!("ZFS snapshot clones are not supported on this platform");
         }
-        Ok(mount_point)
+
+        #[cfg(unix)]
+        {
+            if !mount_point.is_dir() {
+                anyhow::bail!(
+                    "ZFS clone '{clone}' returned non-directory mountpoint {}",
+                    mount_point.display()
+                );
+            }
+            Ok(mount_point)
+        }
     }
 
     /// Helper to compute the used space for the child dataset mount point (best effort).
@@ -997,7 +1031,11 @@ impl TestZfsChildDataset {
     }
 
     fn cleanup_resources(&self) -> Result<()> {
+        #[cfg(unix)]
         let mut unmount_errors = Vec::new();
+        #[cfg(not(unix))]
+        let unmount_errors: Vec<String> = Vec::new();
+        #[cfg(unix)]
         if let Some((client, root_policy)) = &self.daemon_cleanup {
             match scoped_zfs_cleanup_order_with_runner(
                 &self.parent_dataset,
