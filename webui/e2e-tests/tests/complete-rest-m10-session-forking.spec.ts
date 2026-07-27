@@ -415,6 +415,20 @@ test.describe('Complete REST M10 Session Forking', () => {
       await expect(page.getByTestId('activity-timeline')).toBeVisible();
       await expect(page.getByText('parent-only.txt').first()).toBeVisible();
 
+      // Gate interaction on Solid client hydration. The activity feed (including
+      // parent-only.txt and the branch-insertion-point) is emitted by SSR from
+      // recent_events, so the visibility checks above are satisfied immediately
+      // on domcontentloaded — before app.tsx's onMount attaches the
+      // BranchInsertionPoint onClick handler. Under full-suite load the SSR dev
+      // server lags hydration; clicking the branch button before the handler is
+      // wired is a silent click miss (the :active state fires but onBranch never
+      // runs), so the fork-indicator never appears. Waiting for the
+      // body[data-hydrated] gate app.tsx flips in onMount makes the click land
+      // deterministically (mirrors gotoWithMockData in test-helpers/mock-server).
+      await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true', {
+        timeout: 15000,
+      });
+
       const branchPoint = page.locator('[data-testid="branch-insertion-point"][data-position="2"]');
       await expect(branchPoint).toBeAttached();
       await branchPoint.dispatchEvent('mouseenter');
