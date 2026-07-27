@@ -39,7 +39,7 @@
 
 CREATE TABLE scheduled_tasks (
     id                          TEXT PRIMARY KEY,         -- UUIDv7
-    org_id                   TEXT NOT NULL,
+    tenant_id                   TEXT NOT NULL,
     name                        TEXT NOT NULL,
     description                 TEXT,
     status                      TEXT NOT NULL,            -- 'Enabled' | 'Paused' | 'Disabled'
@@ -55,17 +55,17 @@ CREATE TABLE scheduled_tasks (
     consecutive_failure_count   INTEGER NOT NULL DEFAULT 0,
     created_at                  TEXT NOT NULL,
     updated_at                  TEXT NOT NULL,
-    UNIQUE (org_id, name)
+    UNIQUE (tenant_id, name)
 );
 CREATE INDEX ix_scheduled_tasks_due
     ON scheduled_tasks (status, next_fire_at)
     WHERE status = 'Enabled';
-CREATE INDEX ix_scheduled_tasks_tenant ON scheduled_tasks (org_id);
+CREATE INDEX ix_scheduled_tasks_tenant ON scheduled_tasks (tenant_id);
 
 CREATE TABLE scheduled_task_runs (
     id                  TEXT PRIMARY KEY,
     scheduled_task_id   TEXT NOT NULL,
-    org_id           TEXT NOT NULL,
+    tenant_id           TEXT NOT NULL,
     fire_at             TEXT NOT NULL,
     started_at          TEXT,
     ended_at            TEXT,

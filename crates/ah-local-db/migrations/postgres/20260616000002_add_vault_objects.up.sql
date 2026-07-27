@@ -16,7 +16,7 @@
 CREATE TABLE IF NOT EXISTS vault_objects (
     id          TEXT PRIMARY KEY,
     user_id     TEXT NOT NULL,
-    org_id   TEXT,
+    tenant_id   TEXT,
     object_id   TEXT NOT NULL,
     version     BIGINT NOT NULL,
     ciphertext  TEXT NOT NULL,
@@ -27,10 +27,10 @@ CREATE TABLE IF NOT EXISTS vault_objects (
 CREATE INDEX IF NOT EXISTS idx_vault_objects_user_id
     ON vault_objects(user_id);
 CREATE INDEX IF NOT EXISTS idx_vault_objects_tenant_id
-    ON vault_objects(org_id);
+    ON vault_objects(tenant_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_objects_user_tenant_object
-    ON vault_objects(user_id, org_id, object_id)
-    WHERE org_id IS NOT NULL;
+    ON vault_objects(user_id, tenant_id, object_id)
+    WHERE tenant_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_objects_user_personal_object
     ON vault_objects(user_id, object_id)
-    WHERE org_id IS NULL;
+    WHERE tenant_id IS NULL;

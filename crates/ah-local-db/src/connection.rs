@@ -26,11 +26,13 @@
 use fs2::FileExt;
 use sha2::{Digest, Sha384};
 use sqlx::{
-    AnyPool, ConnectOptions,
+    AnyPool, ConnectOptions, Connection,
     any::{AnyConnectOptions, AnyPoolOptions, install_default_drivers},
+    migrate::{Migration, Migrator},
     postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode},
     sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions},
 };
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Once;
@@ -118,6 +120,116 @@ const KNOWN_MIGRATION_CHECKSUM_REWRITES: &[MigrationChecksumRewrite] = &[
     VAULT_OBJECTS_REWRITE,
 ];
 
+const TENANT_TO_ORG_MIGRATION_VERSION: i64 = 20260721000001;
+const E7D_SQLITE_CHECKSUM_MANIFEST: &str =
+    include_str!("../migration-compatibility/e7d62955a-sqlite.sha384");
+const E7D_POSTGRES_CHECKSUM_MANIFEST: &str =
+    include_str!("../migration-compatibility/e7d62955a-postgres.sha384");
+const E7D_SQLITE_CHECKSUM_MANIFEST_SHA384: &str = "dfa228404462734cc018075d3679b189cf5978126106a02421ce9ebe9c9812f81503b14bf1b09d09745e627386058da4";
+const E7D_POSTGRES_CHECKSUM_MANIFEST_SHA384: &str = "f7f3fb8d45f172f5655b260780e2e0528741bf8dcdb83a62182670d561e2321ef6700576f1660a14245a04b44ae87bf7";
+
+const E7D_SQLITE_ORG_COLUMN_TABLES: &[&str] = &[
+    "agents",
+    "audit_events",
+    "channel_messages",
+    "channel_secrets",
+    "channels",
+    "chat_org_installs",
+    "chat_project_bindings",
+    "chat_rbac_mappings",
+    "chat_room_bindings",
+    "chat_user_bindings",
+    "cloud_image_intents",
+    "delegated_agent_cost_ledger",
+    "delegated_agent_outbound_counters",
+    "delegated_agent_workspace_templates",
+    "delegated_agents",
+    "drafts",
+    "events",
+    "executor_gateways",
+    "feedback_requests",
+    "fs_snapshots",
+    "hosted_executor_assignments",
+    "image_gc_reconciliation_runs",
+    "instance_leases",
+    "login_requests",
+    "repos",
+    "repository_catalog",
+    "runtimes",
+    "scheduled_task_run_extras",
+    "scheduled_task_runs",
+    "scheduled_tasks",
+    "scheduled_tasks_wakeup_signals",
+    "session_suggestions",
+    "sessions",
+    "share_grants",
+    "start_token_uses",
+    "starting_points",
+    "task_launch_params",
+    "tasks",
+    "tenant_data_keys",
+    "vault_devices",
+    "vault_objects",
+    "vault_team_members",
+    "workspaces",
+];
+
+const E7D_POSTGRES_ORG_COLUMN_TABLES: &[&str] = &[
+    "agents",
+    "audit_events",
+    "cloud_image_intents",
+    "drafts",
+    "events",
+    "executor_gateways",
+    "feedback_requests",
+    "fs_snapshots",
+    "hosted_executor_assignments",
+    "image_gc_reconciliation_runs",
+    "instance_leases",
+    "login_requests",
+    "repos",
+    "runtimes",
+    "session_suggestions",
+    "sessions",
+    "share_grants",
+    "starting_points",
+    "task_launch_params",
+    "tasks",
+    "vault_devices",
+    "vault_objects",
+    "vault_team_members",
+    "workspaces",
+];
+
+#[derive(Debug)]
+struct ShortLivedMigrationChecksum {
+    version: i64,
+    filename: &'static str,
+    checksum: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct AppliedMigrationMetadata {
+    description: String,
+    success: bool,
+    checksum: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct MigrationMetadataRewrite {
+    version: i64,
+    old_checksum: Vec<u8>,
+    current_checksum: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct ShortLivedSchemaRepair {
+    rewrites: Vec<MigrationMetadataRewrite>,
+    rename_description: String,
+    rename_checksum: Vec<u8>,
+    insert_rename_record: bool,
+}
+
 /// Install sqlx::any drivers if not already installed.
 ///
 /// This is required for sqlx::any to work properly. It installs all compiled-in
@@ -148,6 +260,218 @@ fn decode_checksum_hex(hex: &str) -> Vec<u8> {
         .chunks_exact(2)
         .map(|pair| (hex_nibble(pair[0]) << 4) | hex_nibble(pair[1]))
         .collect()
+}
+
+fn parse_short_lived_checksum_manifest(
+    manifest: &'static str,
+    expected_manifest_sha384: &str,
+    expected_entries: usize,
+    backend: &str,
+) -> crate::Result<Vec<ShortLivedMigrationChecksum>> {
+    if sha384_checksum(manifest.as_bytes()) != decode_checksum_hex(expected_manifest_sha384) {
+        return Err(crate::Error::migration(format!(
+            "{backend} e7d62955a compatibility manifest changed"
+        )));
+    }
+
+    let mut entries = Vec::with_capacity(expected_entries);
+    let mut previous_version = None;
+    for line in manifest.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let (checksum_hex, filename) = line.split_once("  ").ok_or_else(|| {
+            crate::Error::migration(format!(
+                "invalid {backend} e7d62955a compatibility manifest line: {line:?}"
+            ))
+        })?;
+        if checksum_hex.len() != 96 || !checksum_hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(crate::Error::migration(format!(
+                "invalid SHA-384 in {backend} e7d62955a compatibility manifest: {filename}"
+            )));
+        }
+        let (version_text, _) = filename.split_once('_').ok_or_else(|| {
+            crate::Error::migration(format!(
+                "invalid migration filename in {backend} e7d62955a compatibility manifest: \
+                 {filename}"
+            ))
+        })?;
+        if !filename.ends_with(".up.sql") {
+            return Err(crate::Error::migration(format!(
+                "non-up migration in {backend} e7d62955a compatibility manifest: {filename}"
+            )));
+        }
+        let version = version_text.parse::<i64>().map_err(|error| {
+            crate::Error::migration(format!(
+                "invalid migration version in {backend} e7d62955a compatibility manifest \
+                 ({filename}): {error}"
+            ))
+        })?;
+        if previous_version.is_some_and(|previous| previous >= version) {
+            return Err(crate::Error::migration(format!(
+                "{backend} e7d62955a compatibility manifest is not strictly version-sorted at \
+                 {filename}"
+            )));
+        }
+        previous_version = Some(version);
+        entries.push(ShortLivedMigrationChecksum {
+            version,
+            filename,
+            checksum: decode_checksum_hex(checksum_hex),
+        });
+    }
+
+    if entries.len() != expected_entries {
+        return Err(crate::Error::migration(format!(
+            "{backend} e7d62955a compatibility manifest has {} entries, expected \
+             {expected_entries}",
+            entries.len()
+        )));
+    }
+    Ok(entries)
+}
+
+fn current_up_migration<'a>(
+    migrator: &'a Migrator,
+    version: i64,
+    backend: &str,
+) -> crate::Result<&'a Migration> {
+    migrator
+        .iter()
+        .find(|migration| {
+            migration.version == version && migration.migration_type.is_up_migration()
+        })
+        .ok_or_else(|| {
+            crate::Error::migration(format!(
+                "{backend} migration {version} required by e7d62955a compatibility is missing"
+            ))
+        })
+}
+
+fn build_short_lived_schema_repair(
+    migrator: &Migrator,
+    manifest: &'static str,
+    manifest_sha384: &str,
+    expected_entries: usize,
+    backend: &str,
+    applied: &HashMap<i64, AppliedMigrationMetadata>,
+    schema_is_org_only: bool,
+) -> crate::Result<Option<ShortLivedSchemaRepair>> {
+    let entries =
+        parse_short_lived_checksum_manifest(manifest, manifest_sha384, expected_entries, backend)?;
+    let rename_migration =
+        current_up_migration(migrator, TENANT_TO_ORG_MIGRATION_VERSION, backend)?;
+    let rename_record = applied.get(&TENANT_TO_ORG_MIGRATION_VERSION);
+    let short_lived_checksum_count = entries
+        .iter()
+        .filter(|entry| {
+            applied
+                .get(&entry.version)
+                .is_some_and(|record| record.checksum == entry.checksum)
+        })
+        .count();
+    let has_short_lived_checksum = short_lived_checksum_count > 0;
+
+    if !schema_is_org_only {
+        if has_short_lived_checksum || rename_record.is_some() {
+            return Err(crate::Error::migration(format!(
+                "{backend} migration metadata indicates an org schema, but the isolation root \
+                 is not exactly orgs"
+            )));
+        }
+        return Ok(None);
+    }
+
+    if let Some(record) = rename_record {
+        if !record.success
+            || record.description != rename_migration.description
+            || record.checksum.as_slice() != rename_migration.checksum.as_ref()
+        {
+            return Err(crate::Error::migration(format!(
+                "{backend} tenant-to-org migration metadata is inconsistent"
+            )));
+        }
+        if !has_short_lived_checksum {
+            return Ok(None);
+        }
+        return Err(crate::Error::migration(format!(
+            "{backend} migration metadata mixes the applied tenant-to-org migration with \
+             short-lived e7d62955a checksums"
+        )));
+    }
+
+    let recognized_checksum_count = entries
+        .iter()
+        .filter(|entry| {
+            let Some(record) = applied.get(&entry.version) else {
+                return false;
+            };
+            let Ok(migration) = current_up_migration(migrator, entry.version, backend) else {
+                return false;
+            };
+            record.checksum == entry.checksum
+                || record.checksum.as_slice() == migration.checksum.as_ref()
+        })
+        .count();
+    if short_lived_checksum_count > 0
+        && short_lived_checksum_count < entries.len()
+        && recognized_checksum_count == entries.len()
+    {
+        return Err(crate::Error::migration(format!(
+            "{backend} migration metadata mixes short-lived e7d62955a and immutable checksums"
+        )));
+    }
+    if short_lived_checksum_count == 0 {
+        return Err(crate::Error::migration(format!(
+            "{backend} org schema has no tenant-to-org migration record or complete \
+             short-lived e7d62955a checksum set"
+        )));
+    }
+
+    let mut rewrites = Vec::new();
+    for entry in entries {
+        let migration = current_up_migration(migrator, entry.version, backend)?;
+        let expected_description = entry
+            .filename
+            .strip_suffix(".up.sql")
+            .and_then(|name| name.split_once('_').map(|(_, description)| description))
+            .expect("validated compatibility migration filename")
+            .replace('_', " ");
+        if migration.description != expected_description {
+            return Err(crate::Error::migration(format!(
+                "{backend} compatibility entry {} resolves to description {:?}, expected {:?}",
+                entry.filename, migration.description, expected_description
+            )));
+        }
+
+        let record = applied.get(&entry.version).ok_or_else(|| {
+            crate::Error::migration(format!(
+                "{backend} e7d62955a schema is missing applied migration {}",
+                entry.version
+            ))
+        })?;
+        if !record.success || record.description != migration.description {
+            return Err(crate::Error::migration(format!(
+                "{backend} applied migration {} has inconsistent status or description",
+                entry.version
+            )));
+        }
+        if record.checksum != entry.checksum {
+            return Err(crate::Error::migration(format!(
+                "{backend} applied migration {} has an unknown checksum",
+                entry.version
+            )));
+        }
+        rewrites.push(MigrationMetadataRewrite {
+            version: entry.version,
+            old_checksum: entry.checksum,
+            current_checksum: migration.checksum.to_vec(),
+        });
+    }
+
+    Ok(Some(ShortLivedSchemaRepair {
+        rewrites,
+        rename_description: rename_migration.description.to_string(),
+        rename_checksum: rename_migration.checksum.to_vec(),
+        insert_rename_record: rename_record.is_none(),
+    }))
 }
 
 fn sqlite_file_path_from_url(url: &str) -> Option<PathBuf> {
@@ -355,10 +679,12 @@ async fn repair_known_migration_checksum_for_sqlite(
     Ok(())
 }
 
-async fn repair_known_migration_checksums_for_postgres(pool: &PgPool) -> crate::Result<()> {
+async fn repair_known_migration_checksums_for_postgres(
+    connection: &mut sqlx::PgConnection,
+) -> crate::Result<()> {
     let migrations_table_name: Option<String> =
         sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
-            .fetch_one(pool)
+            .fetch_one(&mut *connection)
             .await
             .map_err(|e| {
                 crate::Error::generic(format!(
@@ -372,21 +698,21 @@ async fn repair_known_migration_checksums_for_postgres(pool: &PgPool) -> crate::
     }
 
     for rewrite in KNOWN_MIGRATION_CHECKSUM_REWRITES {
-        repair_known_migration_checksum_for_postgres(pool, *rewrite).await?;
+        repair_known_migration_checksum_for_postgres(connection, *rewrite).await?;
     }
 
     Ok(())
 }
 
 async fn repair_known_migration_checksum_for_postgres(
-    pool: &PgPool,
+    connection: &mut sqlx::PgConnection,
     rewrite: MigrationChecksumRewrite,
 ) -> crate::Result<()> {
     let applied: Option<(String, bool, Vec<u8>)> = sqlx::query_as(
         "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = $1",
     )
     .bind(rewrite.version)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(|e| {
         crate::Error::generic(format!(
@@ -413,7 +739,7 @@ async fn repair_known_migration_checksum_for_postgres(
     .bind(current_checksum)
     .bind(rewrite.version)
     .bind(checksum)
-    .execute(pool)
+    .execute(&mut *connection)
     .await
     .map_err(|e| {
         crate::Error::generic(format!(
@@ -431,6 +757,518 @@ async fn repair_known_migration_checksum_for_postgres(
     }
 
     Ok(())
+}
+
+async fn repair_e7d_tenant_to_org_metadata_for_sqlite(pool: &SqlitePool) -> crate::Result<()> {
+    let migrations_table_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to inspect SQLite migration metadata for e7d62955a compatibility: {error}"
+        ))
+    })?;
+    if migrations_table_count == 0 {
+        return Ok(());
+    }
+
+    let migrator = sqlx::migrate!("./migrations");
+    let mut transaction = pool.begin().await.map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to begin SQLite e7d62955a compatibility transaction: {error}"
+        ))
+    })?;
+    let rows: Vec<(i64, String, i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, description, success, checksum FROM _sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to read SQLite migration metadata for e7d62955a compatibility: {error}"
+        ))
+    })?;
+    let applied: HashMap<i64, AppliedMigrationMetadata> = rows
+        .into_iter()
+        .map(|(version, description, success, checksum)| {
+            (
+                version,
+                AppliedMigrationMetadata {
+                    description,
+                    success: success != 0,
+                    checksum,
+                },
+            )
+        })
+        .collect();
+    let isolation_roots: (i64, i64) = sqlx::query_as(
+        "SELECT \
+             COUNT(*) FILTER (WHERE name = 'orgs'), \
+             COUNT(*) FILTER (WHERE name = 'tenants') \
+         FROM sqlite_master WHERE type = 'table'",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to inspect SQLite isolation root for e7d62955a compatibility: {error}"
+        ))
+    })?;
+    let Some(repair) = build_short_lived_schema_repair(
+        &migrator,
+        E7D_SQLITE_CHECKSUM_MANIFEST,
+        E7D_SQLITE_CHECKSUM_MANIFEST_SHA384,
+        31,
+        "SQLite",
+        &applied,
+        isolation_roots == (1, 0),
+    )?
+    else {
+        transaction.rollback().await.map_err(|error| {
+            crate::Error::migration(format!(
+                "failed to close no-op SQLite e7d62955a compatibility transaction: {error}"
+            ))
+        })?;
+        return Ok(());
+    };
+
+    let legacy_columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT objects.name, columns.name \
+         FROM sqlite_master AS objects \
+         JOIN pragma_table_info(objects.name) AS columns \
+         WHERE objects.type = 'table' AND columns.name = 'tenant_id' \
+         ORDER BY objects.name",
+    )
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to inspect SQLite legacy columns for e7d62955a compatibility: {error}"
+        ))
+    })?;
+    if !legacy_columns.is_empty() {
+        return Err(crate::Error::migration(format!(
+            "SQLite e7d62955a org schema still contains tenant_id columns: {legacy_columns:?}"
+        )));
+    }
+    let org_column_tables: HashSet<String> = sqlx::query_scalar(
+        "SELECT DISTINCT objects.name \
+         FROM sqlite_master AS objects \
+         JOIN pragma_table_info(objects.name) AS columns \
+         WHERE objects.type = 'table' AND columns.name = 'org_id'",
+    )
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to inspect SQLite org columns for e7d62955a compatibility: {error}"
+        ))
+    })?
+    .into_iter()
+    .collect();
+    let missing_org_tables: Vec<&str> = E7D_SQLITE_ORG_COLUMN_TABLES
+        .iter()
+        .copied()
+        .filter(|table| !org_column_tables.contains(*table))
+        .collect();
+    if !missing_org_tables.is_empty() {
+        return Err(crate::Error::migration(format!(
+            "SQLite e7d62955a org schema is missing org_id columns: {missing_org_tables:?}"
+        )));
+    }
+    let tenant_foreign_keys: Vec<(String, String)> = sqlx::query_as(
+        "SELECT objects.name, foreign_keys.\"from\" \
+         FROM sqlite_master AS objects \
+         JOIN pragma_foreign_key_list(objects.name) AS foreign_keys \
+         WHERE objects.type = 'table' AND foreign_keys.\"table\" = 'tenants' \
+         ORDER BY objects.name, foreign_keys.\"from\"",
+    )
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to inspect SQLite foreign keys for e7d62955a compatibility: {error}"
+        ))
+    })?;
+    if !tenant_foreign_keys.is_empty() {
+        return Err(crate::Error::migration(format!(
+            "SQLite e7d62955a org schema retains tenant foreign keys: {tenant_foreign_keys:?}"
+        )));
+    }
+
+    for rewrite in &repair.rewrites {
+        let result = sqlx::query(
+            "UPDATE _sqlx_migrations SET checksum = ? \
+             WHERE version = ? AND checksum = ? AND success = 1",
+        )
+        .bind(&rewrite.current_checksum)
+        .bind(rewrite.version)
+        .bind(&rewrite.old_checksum)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| {
+            crate::Error::migration(format!(
+                "failed to repair SQLite migration {} from e7d62955a: {error}",
+                rewrite.version
+            ))
+        })?;
+        if result.rows_affected() != 1 {
+            return Err(crate::Error::migration(format!(
+                "SQLite migration {} changed concurrently during e7d62955a repair",
+                rewrite.version
+            )));
+        }
+    }
+    if repair.insert_rename_record {
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations \
+                 (version, description, success, checksum, execution_time) \
+             VALUES (?, ?, 1, ?, 0)",
+        )
+        .bind(TENANT_TO_ORG_MIGRATION_VERSION)
+        .bind(&repair.rename_description)
+        .bind(&repair.rename_checksum)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| {
+            crate::Error::migration(format!(
+                "failed to record SQLite tenant-to-org migration for e7d62955a schema: {error}"
+            ))
+        })?;
+    }
+
+    for rewrite in &repair.rewrites {
+        let checksum: Vec<u8> =
+            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
+                .bind(rewrite.version)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(|error| {
+                    crate::Error::migration(format!(
+                        "failed to verify repaired SQLite migration {}: {error}",
+                        rewrite.version
+                    ))
+                })?;
+        if checksum != rewrite.current_checksum {
+            return Err(crate::Error::migration(format!(
+                "SQLite migration {} did not reach its immutable checksum",
+                rewrite.version
+            )));
+        }
+    }
+    let rename_record: (String, i64, Vec<u8>) = sqlx::query_as(
+        "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = ?",
+    )
+    .bind(TENANT_TO_ORG_MIGRATION_VERSION)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to verify SQLite tenant-to-org migration metadata: {error}"
+        ))
+    })?;
+    if rename_record
+        != (
+            repair.rename_description.clone(),
+            1,
+            repair.rename_checksum.clone(),
+        )
+    {
+        return Err(crate::Error::migration(
+            "SQLite tenant-to-org migration metadata verification failed",
+        ));
+    }
+
+    transaction.commit().await.map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to commit SQLite e7d62955a compatibility repair: {error}"
+        ))
+    })?;
+    tracing::warn!(
+        repaired_migrations = repair.rewrites.len(),
+        "repaired short-lived e7d62955a SQLite migration metadata"
+    );
+    Ok(())
+}
+
+async fn repair_e7d_tenant_to_org_metadata_for_postgres(
+    connection: &mut sqlx::PgConnection,
+) -> crate::Result<()> {
+    let migrations_table_name: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(|error| {
+                crate::Error::migration(format!(
+                    "failed to inspect PostgreSQL migration metadata for e7d62955a compatibility: \
+                     {error}"
+                ))
+            })?;
+    if migrations_table_name.is_none() {
+        return Ok(());
+    }
+
+    let migrator = sqlx::migrate!("./migrations/postgres");
+    let mut transaction = connection.begin().await.map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to begin PostgreSQL e7d62955a compatibility transaction: {error}"
+        ))
+    })?;
+    let rows: Vec<(i64, String, bool, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, description, success, checksum FROM _sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to read PostgreSQL migration metadata for e7d62955a compatibility: {error}"
+        ))
+    })?;
+    let applied: HashMap<i64, AppliedMigrationMetadata> = rows
+        .into_iter()
+        .map(|(version, description, success, checksum)| {
+            (
+                version,
+                AppliedMigrationMetadata {
+                    description,
+                    success,
+                    checksum,
+                },
+            )
+        })
+        .collect();
+    let isolation_roots: (i64, i64) = sqlx::query_as(
+        "SELECT \
+             COUNT(*) FILTER (WHERE table_name = 'orgs'), \
+             COUNT(*) FILTER (WHERE table_name = 'tenants') \
+         FROM information_schema.tables WHERE table_schema = current_schema()",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to inspect PostgreSQL isolation root for e7d62955a compatibility: {error}"
+        ))
+    })?;
+    let Some(repair) = build_short_lived_schema_repair(
+        &migrator,
+        E7D_POSTGRES_CHECKSUM_MANIFEST,
+        E7D_POSTGRES_CHECKSUM_MANIFEST_SHA384,
+        16,
+        "PostgreSQL",
+        &applied,
+        isolation_roots == (1, 0),
+    )?
+    else {
+        transaction.rollback().await.map_err(|error| {
+            crate::Error::migration(format!(
+                "failed to close no-op PostgreSQL e7d62955a compatibility transaction: {error}"
+            ))
+        })?;
+        return Ok(());
+    };
+
+    let legacy_columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text \
+         FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND column_name = 'tenant_id' \
+         ORDER BY table_name",
+    )
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to inspect PostgreSQL legacy columns for e7d62955a compatibility: {error}"
+        ))
+    })?;
+    if !legacy_columns.is_empty() {
+        return Err(crate::Error::migration(format!(
+            "PostgreSQL e7d62955a org schema still contains tenant_id columns: {legacy_columns:?}"
+        )));
+    }
+    let org_column_tables: HashSet<String> = sqlx::query_scalar(
+        "SELECT DISTINCT table_name::text \
+         FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND column_name = 'org_id'",
+    )
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to inspect PostgreSQL org columns for e7d62955a compatibility: {error}"
+        ))
+    })?
+    .into_iter()
+    .collect();
+    let missing_org_tables: Vec<&str> = E7D_POSTGRES_ORG_COLUMN_TABLES
+        .iter()
+        .copied()
+        .filter(|table| !org_column_tables.contains(*table))
+        .collect();
+    if !missing_org_tables.is_empty() {
+        return Err(crate::Error::migration(format!(
+            "PostgreSQL e7d62955a org schema is missing org_id columns: {missing_org_tables:?}"
+        )));
+    }
+    let legacy_constraints: Vec<(String, String)> = sqlx::query_as(
+        "SELECT relation.relname::text, constraint_record.conname::text \
+         FROM pg_constraint AS constraint_record \
+         JOIN pg_class AS relation ON relation.oid = constraint_record.conrelid \
+         JOIN pg_namespace AS namespace_record ON namespace_record.oid = relation.relnamespace \
+         WHERE namespace_record.nspname = current_schema() \
+           AND (constraint_record.conname IN ('tenants_pkey', 'tenants_slug_key') \
+                OR constraint_record.conname LIKE '%_tenant_id_fkey') \
+         ORDER BY relation.relname, constraint_record.conname",
+    )
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to inspect PostgreSQL constraints for e7d62955a compatibility: {error}"
+        ))
+    })?;
+    if !legacy_constraints.is_empty() {
+        return Err(crate::Error::migration(format!(
+            "PostgreSQL e7d62955a org schema retains tenant constraints: {legacy_constraints:?}"
+        )));
+    }
+
+    for rewrite in &repair.rewrites {
+        let result = sqlx::query(
+            "UPDATE _sqlx_migrations SET checksum = $1 \
+             WHERE version = $2 AND checksum = $3 AND success = TRUE",
+        )
+        .bind(&rewrite.current_checksum)
+        .bind(rewrite.version)
+        .bind(&rewrite.old_checksum)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| {
+            crate::Error::migration(format!(
+                "failed to repair PostgreSQL migration {} from e7d62955a: {error}",
+                rewrite.version
+            ))
+        })?;
+        if result.rows_affected() != 1 {
+            return Err(crate::Error::migration(format!(
+                "PostgreSQL migration {} changed concurrently during e7d62955a repair",
+                rewrite.version
+            )));
+        }
+    }
+    if repair.insert_rename_record {
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations \
+                 (version, description, success, checksum, execution_time) \
+             VALUES ($1, $2, TRUE, $3, 0)",
+        )
+        .bind(TENANT_TO_ORG_MIGRATION_VERSION)
+        .bind(&repair.rename_description)
+        .bind(&repair.rename_checksum)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| {
+            crate::Error::migration(format!(
+                "failed to record PostgreSQL tenant-to-org migration for e7d62955a schema: {error}"
+            ))
+        })?;
+    }
+
+    for rewrite in &repair.rewrites {
+        let checksum: Vec<u8> =
+            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = $1")
+                .bind(rewrite.version)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(|error| {
+                    crate::Error::migration(format!(
+                        "failed to verify repaired PostgreSQL migration {}: {error}",
+                        rewrite.version
+                    ))
+                })?;
+        if checksum != rewrite.current_checksum {
+            return Err(crate::Error::migration(format!(
+                "PostgreSQL migration {} did not reach its immutable checksum",
+                rewrite.version
+            )));
+        }
+    }
+    let rename_record: (String, bool, Vec<u8>) = sqlx::query_as(
+        "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = $1",
+    )
+    .bind(TENANT_TO_ORG_MIGRATION_VERSION)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to verify PostgreSQL tenant-to-org migration metadata: {error}"
+        ))
+    })?;
+    if rename_record
+        != (
+            repair.rename_description.clone(),
+            true,
+            repair.rename_checksum.clone(),
+        )
+    {
+        return Err(crate::Error::migration(
+            "PostgreSQL tenant-to-org migration metadata verification failed",
+        ));
+    }
+
+    transaction.commit().await.map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to commit PostgreSQL e7d62955a compatibility repair: {error}"
+        ))
+    })?;
+    tracing::warn!(
+        repaired_migrations = repair.rewrites.len(),
+        "repaired short-lived e7d62955a PostgreSQL migration metadata"
+    );
+    Ok(())
+}
+
+async fn run_postgres_migrations(pool: &PgPool) -> crate::Result<()> {
+    use sqlx::migrate::Migrate;
+
+    let mut connection = pool.acquire().await.map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to acquire PostgreSQL migration connection: {error}"
+        ))
+    })?;
+    Migrate::lock(&mut *connection).await.map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to acquire PostgreSQL migration advisory lock: {error}"
+        ))
+    })?;
+
+    let migration_result = async {
+        repair_known_migration_checksums_for_postgres(&mut connection).await?;
+        repair_e7d_tenant_to_org_metadata_for_postgres(&mut connection).await?;
+        let mut migrator = sqlx::migrate!("./migrations/postgres");
+        migrator.set_locking(false);
+        migrator
+            .run_direct(&mut *connection)
+            .await
+            .map_err(|error| crate::Error::migration(format!("Failed to run migrations: {error}")))
+    }
+    .await;
+
+    let unlock_result = Migrate::unlock(&mut *connection).await.map_err(|error| {
+        crate::Error::migration(format!(
+            "failed to release PostgreSQL migration advisory lock: {error}"
+        ))
+    });
+    match (migration_result, unlock_result) {
+        (Err(migration_error), Ok(())) => Err(migration_error),
+        (Ok(()), Err(unlock_error)) => Err(unlock_error),
+        (Err(migration_error), Err(unlock_error)) => Err(crate::Error::migration(format!(
+            "{migration_error}; additionally, {unlock_error}"
+        ))),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 /// Read-routing consistency requirement (Durable-Execution-State-and-HA §4,
@@ -1018,6 +1856,7 @@ impl Database {
                 }
 
                 repair_known_migration_checksums_for_sqlite(&sqlite_pool).await?;
+                repair_e7d_tenant_to_org_metadata_for_sqlite(&sqlite_pool).await?;
 
                 // Run migrations on the SQLite pool
                 sqlx::migrate!("./migrations").run(&sqlite_pool).await.map_err(|e| {
@@ -1055,11 +1894,7 @@ impl Database {
                         ))
                     })?;
 
-                repair_known_migration_checksums_for_postgres(&pg_pool).await?;
-
-                sqlx::migrate!("./migrations/postgres").run(&pg_pool).await.map_err(|e| {
-                    crate::Error::migration(format!("Failed to run migrations: {}", e))
-                })?;
+                run_postgres_migrations(&pg_pool).await?;
 
                 pg_pool.close().await;
                 None
@@ -1418,8 +2253,6 @@ impl Database {
             })?;
         }
 
-        repair_known_migration_checksums_for_postgres(&pg_pool).await?;
-
         // Run PostgreSQL migrations.
         //
         // The default `./migrations` set is the SQLite dialect: its
@@ -1432,10 +2265,7 @@ impl Database {
         // session_event_cursors) plus the vault/device/pkce schema, all in
         // portable TEXT/INTEGER types so the `Any`-driver stores bind
         // identically across both backends.
-        sqlx::migrate!("./migrations/postgres")
-            .run(&pg_pool)
-            .await
-            .map_err(|e| crate::Error::migration(format!("Failed to run migrations: {}", e)))?;
+        run_postgres_migrations(&pg_pool).await?;
 
         // Convert PgPool to AnyPool for uniform interface
         // We need to close the PgPool and reopen as AnyPool

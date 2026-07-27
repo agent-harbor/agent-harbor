@@ -1,10 +1,10 @@
 -- M7-BYO1: durable task/session placement for operator-supplied executors.
-ALTER TABLE executor_gateways ADD COLUMN org_id TEXT;
+ALTER TABLE executor_gateways ADD COLUMN tenant_id TEXT;
 ALTER TABLE executor_gateways ADD COLUMN svid_serial TEXT;
 
 CREATE TABLE IF NOT EXISTS hosted_executor_assignments (
     session_id          TEXT PRIMARY KEY,
-    org_id           TEXT NOT NULL,
+    tenant_id           TEXT NOT NULL,
     executor_id         TEXT NOT NULL,
     executor_session_id TEXT NOT NULL,
     command_id          TEXT NOT NULL UNIQUE,
@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS hosted_executor_assignments (
 );
 
 CREATE INDEX IF NOT EXISTS idx_hosted_executor_assignments_tenant_executor
-    ON hosted_executor_assignments(org_id, executor_id);
+    ON hosted_executor_assignments(tenant_id, executor_id);
 
 CREATE INDEX IF NOT EXISTS idx_executor_gateways_tenant
-    ON executor_gateways(org_id, executor_id);
+    ON executor_gateways(tenant_id, executor_id);

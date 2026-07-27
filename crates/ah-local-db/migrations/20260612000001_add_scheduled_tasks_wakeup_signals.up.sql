@@ -37,7 +37,7 @@
 
 CREATE TABLE scheduled_tasks_wakeup_signals (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-    org_id           TEXT NOT NULL,
+    tenant_id           TEXT NOT NULL,
     scheduled_task_id   TEXT,                          -- nullable: global wakeup targets all tasks.
     kind                TEXT NOT NULL,                 -- 'patch' | 'pause' | 'resume' | 'trigger'
     created_at          TEXT NOT NULL,                 -- RFC3339
@@ -45,5 +45,5 @@ CREATE TABLE scheduled_tasks_wakeup_signals (
 );
 
 CREATE INDEX ix_st_wakeup_unconsumed
-    ON scheduled_tasks_wakeup_signals (org_id, created_at)
+    ON scheduled_tasks_wakeup_signals (tenant_id, created_at)
     WHERE consumed_at IS NULL;

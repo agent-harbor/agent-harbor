@@ -34,19 +34,19 @@ DROP INDEX IF EXISTS idx_repos_tenant_unique_root_path;
 DROP INDEX IF EXISTS idx_repos_tenant_root_path;
 DROP INDEX IF EXISTS idx_repos_tenant;
 
--- Drop org_id columns (this will fail if there are foreign key references)
-ALTER TABLE audit_events DROP COLUMN IF EXISTS org_id;
-ALTER TABLE feedback_requests DROP COLUMN IF EXISTS org_id;
-ALTER TABLE fs_snapshots DROP COLUMN IF EXISTS org_id;
-ALTER TABLE events DROP COLUMN IF EXISTS org_id;
-ALTER TABLE drafts DROP COLUMN IF EXISTS org_id;
-ALTER TABLE task_launch_params DROP COLUMN IF EXISTS org_id;
-ALTER TABLE sessions DROP COLUMN IF EXISTS org_id;
-ALTER TABLE tasks DROP COLUMN IF EXISTS org_id;
-ALTER TABLE runtimes DROP COLUMN IF EXISTS org_id;
-ALTER TABLE agents DROP COLUMN IF EXISTS org_id;
-ALTER TABLE workspaces DROP COLUMN IF EXISTS org_id;
-ALTER TABLE repos DROP COLUMN IF EXISTS org_id;
+-- Drop tenant_id columns (this will fail if there are foreign key references)
+ALTER TABLE audit_events DROP COLUMN IF EXISTS tenant_id;
+ALTER TABLE feedback_requests DROP COLUMN IF EXISTS tenant_id;
+ALTER TABLE fs_snapshots DROP COLUMN IF EXISTS tenant_id;
+ALTER TABLE events DROP COLUMN IF EXISTS tenant_id;
+ALTER TABLE drafts DROP COLUMN IF EXISTS tenant_id;
+ALTER TABLE task_launch_params DROP COLUMN IF EXISTS tenant_id;
+ALTER TABLE sessions DROP COLUMN IF EXISTS tenant_id;
+ALTER TABLE tasks DROP COLUMN IF EXISTS tenant_id;
+ALTER TABLE runtimes DROP COLUMN IF EXISTS tenant_id;
+ALTER TABLE agents DROP COLUMN IF EXISTS tenant_id;
+ALTER TABLE workspaces DROP COLUMN IF EXISTS tenant_id;
+ALTER TABLE repos DROP COLUMN IF EXISTS tenant_id;
 
 -- Re-create original indexes
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
@@ -56,4 +56,4 @@ CREATE INDEX IF NOT EXISTS idx_sessions_task_id ON sessions(task_id);
 -- Drop tenants table
 DROP INDEX IF EXISTS idx_tenants_status;
 DROP INDEX IF EXISTS idx_tenants_slug;
-DROP TABLE IF EXISTS orgs;
+DROP TABLE IF EXISTS tenants;

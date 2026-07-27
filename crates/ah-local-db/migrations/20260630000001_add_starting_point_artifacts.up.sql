@@ -28,12 +28,12 @@ ALTER TABLE starting_points ADD COLUMN retention_class TEXT CHECK(
 );
 
 CREATE INDEX IF NOT EXISTS idx_starting_points_artifact_identity
-    ON starting_points(org_id, artifact_identity);
+    ON starting_points(tenant_id, artifact_identity);
 CREATE INDEX IF NOT EXISTS idx_starting_points_artifact_kind
-    ON starting_points(org_id, artifact_kind);
+    ON starting_points(tenant_id, artifact_kind);
 CREATE INDEX IF NOT EXISTS idx_starting_points_artifact_parent
-    ON starting_points(org_id, parent_artifact_identity);
+    ON starting_points(tenant_id, parent_artifact_identity);
 CREATE INDEX IF NOT EXISTS idx_starting_points_artifact_source
-    ON starting_points(org_id, resolved_source_commit, source_ref);
+    ON starting_points(tenant_id, resolved_source_commit, source_ref);
 CREATE INDEX IF NOT EXISTS idx_starting_points_artifact_recipe
-    ON starting_points(org_id, recipe_cache_key);
+    ON starting_points(tenant_id, recipe_cache_key);

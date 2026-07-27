@@ -23,11 +23,11 @@
 CREATE TABLE scheduled_task_run_extras (
     id              TEXT PRIMARY KEY,         -- UUIDv7
     run_id          TEXT NOT NULL,
-    org_id       TEXT NOT NULL,
+    tenant_id       TEXT NOT NULL,
     override_prompt TEXT,
     labels_json     TEXT,                     -- JSON array of strings
     created_at      TEXT NOT NULL,
     UNIQUE (run_id),
     FOREIGN KEY (run_id) REFERENCES scheduled_task_runs (id) ON DELETE CASCADE
 );
-CREATE INDEX ix_run_extras_tenant ON scheduled_task_run_extras (org_id);
+CREATE INDEX ix_run_extras_tenant ON scheduled_task_run_extras (tenant_id);

@@ -5,7 +5,7 @@
 -- Stores discovered repositories from various sources (filesystem, config, etc.)
 CREATE TABLE IF NOT EXISTS repository_catalog (
     id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
+    tenant_id TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
     name TEXT NOT NULL,
     path TEXT NOT NULL,
     remote_url TEXT,
@@ -15,8 +15,8 @@ CREATE TABLE IF NOT EXISTS repository_catalog (
     state TEXT NOT NULL CHECK(state IN ('healthy', 'dirty', 'inaccessible', 'unknown')) DEFAULT 'unknown',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    UNIQUE(org_id, path),
-    FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE
+    UNIQUE(tenant_id, path),
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
 );
 
 -- Repository metadata table for extensible key-value storage
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS repository_metadata (
 
 -- Indexes for common query patterns
 CREATE INDEX IF NOT EXISTS idx_repository_catalog_tenant
-    ON repository_catalog(org_id);
+    ON repository_catalog(tenant_id);
 
 CREATE INDEX IF NOT EXISTS idx_repository_catalog_path
     ON repository_catalog(path);

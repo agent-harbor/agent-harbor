@@ -17,7 +17,7 @@
 CREATE TABLE IF NOT EXISTS vault_team_members (
     id              TEXT PRIMARY KEY,
     user_id         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    org_id       TEXT,
+    tenant_id       TEXT,
     team_id         TEXT NOT NULL,
     member_id       TEXT NOT NULL,
     x25519_public   TEXT NOT NULL,
@@ -34,4 +34,4 @@ CREATE TABLE IF NOT EXISTS vault_team_members (
 CREATE INDEX IF NOT EXISTS idx_vault_team_members_user_id
     ON vault_team_members(user_id);
 CREATE INDEX IF NOT EXISTS idx_vault_team_members_team
-    ON vault_team_members(org_id, team_id);
+    ON vault_team_members(tenant_id, team_id);

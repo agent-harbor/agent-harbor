@@ -3,7 +3,7 @@
 -- single-tenant PK on `platform_user_id` for an autoincrement `id` PK,
 -- add the `channel_type` discriminator, and replace the column-PK
 -- constraint with a partial unique index on
--- `(channel_type, platform_user_id, org_id) WHERE revoked_at IS NULL`.
+-- `(channel_type, platform_user_id, tenant_id) WHERE revoked_at IS NULL`.
 -- Symmetric rename of `start_token_uses.telegram_user_id` →
 -- `platform_user_id` so the seen-set is network-agnostic.
 --
@@ -32,7 +32,7 @@ CREATE TABLE chat_user_bindings (
     channel_type TEXT NOT NULL DEFAULT 'telegram',
     platform_user_id TEXT NOT NULL,
     platform_chat_id TEXT NOT NULL,
-    org_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
     ah_user_id TEXT NOT NULL,
     bound_at TEXT NOT NULL,
     revoked_at TEXT,
@@ -43,7 +43,7 @@ INSERT INTO chat_user_bindings (
     channel_type,
     platform_user_id,
     platform_chat_id,
-    org_id,
+    tenant_id,
     ah_user_id,
     bound_at,
     revoked_at,
@@ -53,7 +53,7 @@ SELECT
     'telegram',
     telegram_user_id,
     telegram_chat_id,
-    org_id,
+    tenant_id,
     ah_user_id,
     bound_at,
     revoked_at,
@@ -65,20 +65,20 @@ DROP INDEX IF EXISTS idx_telegram_user_bindings_ah_user;
 DROP TABLE telegram_user_bindings;
 
 CREATE INDEX IF NOT EXISTS idx_chat_user_bindings_tenant
-    ON chat_user_bindings(org_id);
+    ON chat_user_bindings(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_chat_user_bindings_ah_user
     ON chat_user_bindings(ah_user_id);
 CREATE INDEX IF NOT EXISTS idx_chat_user_bindings_platform_user
     ON chat_user_bindings(channel_type, platform_user_id);
 
--- Unique-when-active across (channel_type, platform_user_id, org_id).
+-- Unique-when-active across (channel_type, platform_user_id, tenant_id).
 -- Active rows enforce one binding per chat user per tenant; revoked rows
 -- are excluded so the user can rebind after a revoke without manual
 -- cleanup.  M6 dropped the original column-PK on platform_user_id so the
 -- same Telegram account can bind to multiple tenants if the deployment
 -- allows it.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_user_bindings_unique_active
-    ON chat_user_bindings(channel_type, platform_user_id, org_id)
+    ON chat_user_bindings(channel_type, platform_user_id, tenant_id)
     WHERE revoked_at IS NULL;
 
 -- start_token_uses keeps its PK on jti, just renames the platform-user

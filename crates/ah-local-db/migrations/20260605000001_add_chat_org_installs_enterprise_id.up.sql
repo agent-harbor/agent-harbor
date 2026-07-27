@@ -16,7 +16,7 @@ ALTER TABLE chat_org_installs ADD COLUMN enterprise_id TEXT;
 
 -- Index for the enterprise-first lookup.  We don't make this UNIQUE
 -- because the existing `idx_chat_org_installs_active_unique` already
--- enforces uniqueness on (channel_type, platform_org_id, org_id) and
+-- enforces uniqueness on (channel_type, platform_org_id, tenant_id) and
 -- the enterprise-only case is captured by the platform_org_id column
 -- (callers store the Grid `enterprise_id` value there when installing
 -- at the org level).  This index is a partial index over the rows that

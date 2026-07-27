@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS share_grants (
     session_id       TEXT NOT NULL,
     -- The owning tenant (multi-tenant isolation for list/revoke; token
     -- resolution is a capability and crosses tenants by design).
-    org_id        TEXT NOT NULL,
+    tenant_id        TEXT NOT NULL,
     -- The owner who minted the share (ah_user_id), when known. NULL in
     -- single-user OSS mode.
     created_by       TEXT,
@@ -51,5 +51,5 @@ CREATE TABLE IF NOT EXISTS share_grants (
 );
 
 CREATE INDEX IF NOT EXISTS idx_share_grants_session ON share_grants(session_id);
-CREATE INDEX IF NOT EXISTS idx_share_grants_tenant ON share_grants(org_id);
+CREATE INDEX IF NOT EXISTS idx_share_grants_tenant ON share_grants(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_share_grants_token ON share_grants(token);

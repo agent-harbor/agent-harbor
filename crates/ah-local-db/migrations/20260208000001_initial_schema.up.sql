@@ -1,6 +1,6 @@
 -- Initial schema migration for Agent Harbor
 -- This maintains compatibility with the existing rusqlite schema (currently at version 9)
--- Tenant support (org_id columns) will be added in M2
+-- Tenant support (tenant_id columns) will be added in M2
 
 -- Repositories known to the system (local path and/or remote URL)
 CREATE TABLE IF NOT EXISTS repos (

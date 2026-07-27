@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS vault_team_members (
     user_id         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     -- Tenant/org the directory entry is scoped to (NULL for a personal vault),
     -- taken from the bearer token's tenant claim. Enforces tenant isolation.
-    org_id       TEXT,
+    tenant_id       TEXT,
     -- The logical team id this membership belongs to.
     team_id         TEXT NOT NULL,
     -- The stable member id (e.g. a platform user id / handle).
@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS vault_team_members (
     updated_at      TEXT NOT NULL,
     -- A given member id appears at most once per (owning user, team);
     -- re-publishing updates the existing row. Keyed on the non-null `user_id`
-    -- (rather than the nullable `org_id`) so the constraint behaves
+    -- (rather than the nullable `tenant_id`) so the constraint behaves
     -- identically on SQLite and PostgreSQL — NULL tenant_ids would otherwise be
     -- treated as distinct in a UNIQUE constraint.
     UNIQUE (user_id, team_id, member_id)
@@ -64,4 +64,4 @@ CREATE TABLE IF NOT EXISTS vault_team_members (
 CREATE INDEX IF NOT EXISTS idx_vault_team_members_user_id
     ON vault_team_members(user_id);
 CREATE INDEX IF NOT EXISTS idx_vault_team_members_team
-    ON vault_team_members(org_id, team_id);
+    ON vault_team_members(tenant_id, team_id);

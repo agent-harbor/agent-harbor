@@ -1,4 +1,4 @@
--- M2 (Telegram-Chat initiative): persistent (telegram_user_id → org_id, ah_user_id)
+-- M2 (Telegram-Chat initiative): persistent (telegram_user_id → tenant_id, ah_user_id)
 -- bindings for the shared platform-bot deep-link onboarding flow.
 --
 -- Each row records that a Telegram user has tapped a `t.me/<bot>?start=<token>`
@@ -23,7 +23,7 @@
 CREATE TABLE IF NOT EXISTS telegram_user_bindings (
     telegram_user_id TEXT PRIMARY KEY,
     telegram_chat_id TEXT NOT NULL,
-    org_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
     ah_user_id TEXT NOT NULL,
     bound_at TEXT NOT NULL,
     revoked_at TEXT,
@@ -31,14 +31,14 @@ CREATE TABLE IF NOT EXISTS telegram_user_bindings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_telegram_user_bindings_tenant
-    ON telegram_user_bindings(org_id);
+    ON telegram_user_bindings(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_telegram_user_bindings_ah_user
     ON telegram_user_bindings(ah_user_id);
 
 CREATE TABLE IF NOT EXISTS start_token_uses (
     jti TEXT PRIMARY KEY,
     consumed_at TEXT NOT NULL,
-    org_id TEXT,
+    tenant_id TEXT,
     ah_user_id TEXT,
     telegram_user_id TEXT
 );

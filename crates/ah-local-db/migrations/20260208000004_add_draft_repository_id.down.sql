@@ -4,11 +4,11 @@
 DROP INDEX IF EXISTS idx_drafts_repository_id;
 
 -- SQLite workaround: create new table, copy data, drop old, rename
-CREATE TABLE drafts_backup AS SELECT id, org_id, description, repository, branch, models, created_at, updated_at FROM drafts;
+CREATE TABLE drafts_backup AS SELECT id, tenant_id, description, repository, branch, models, created_at, updated_at FROM drafts;
 DROP TABLE drafts;
 CREATE TABLE drafts (
     id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL DEFAULT 'default',
+    tenant_id TEXT NOT NULL DEFAULT 'default',
     description TEXT NOT NULL,
     repository TEXT NOT NULL,
     branch TEXT,
@@ -16,5 +16,5 @@ CREATE TABLE drafts (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-INSERT INTO drafts SELECT id, org_id, description, repository, branch, models, created_at, updated_at FROM drafts_backup;
+INSERT INTO drafts SELECT id, tenant_id, description, repository, branch, models, created_at, updated_at FROM drafts_backup;
 DROP TABLE drafts_backup;

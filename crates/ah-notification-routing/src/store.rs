@@ -42,7 +42,7 @@ use crate::model::{
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use std::str::FromStr;
 use std::time::Duration;
 use uuid::Uuid;
@@ -129,9 +129,7 @@ pub struct ListNotificationsFilters {
 /// caller didn't supply an explicit limit.
 pub const DEFAULT_LIST_LIMIT: u32 = 200;
 
-/// Embedded migration SQL.  Applied by [`NotificationStore::run_migrations`]
-/// on every fresh database (idempotent via `CREATE TABLE IF NOT EXISTS`
-/// + `CREATE INDEX IF NOT EXISTS`).
+/// Immutable initial notification schema.
 ///
 /// We apply the schema directly rather than using sqlx's `migrate!`
 /// macro because the rest-server's main `ah-local-db` crate already
@@ -139,8 +137,257 @@ pub const DEFAULT_LIST_LIMIT: u32 = 200;
 /// migrator using the same table would observe its rows and complain
 /// "migration X was previously applied but is missing in the resolved
 /// migrations".  Until both crates share a single migrator, we keep
-/// our schema idempotent and run it on every boot.
+/// our schema through a small state-aware runner.
 pub const MIGRATION_SQL: &str = include_str!("../migrations/0001_notifications.sql");
+
+/// Forward notification isolation-key rename.
+pub const TENANT_TO_ORG_MIGRATION_SQL: &str = include_str!("../migrations/0002_tenant_to_org.sql");
+
+const MIGRATION_STATE_SQL: &str = r#"
+    SELECT
+        EXISTS(
+            SELECT 1 FROM pragma_table_info('notifications')
+            WHERE name = 'tenant_id'
+        ),
+        EXISTS(
+            SELECT 1 FROM pragma_table_info('notifications')
+            WHERE name = 'org_id'
+        ),
+        EXISTS(
+            SELECT 1 FROM pragma_table_info('notification_routes')
+            WHERE name = 'tenant_id'
+        ),
+        EXISTS(
+            SELECT 1 FROM pragma_table_info('notification_routes')
+            WHERE name = 'org_id'
+        )
+"#;
+
+const MIGRATION_LOCK_SQL: &str = r#"
+    CREATE TABLE IF NOT EXISTS ah_notification_migration_lock (
+        id INTEGER PRIMARY KEY CHECK (id = 1)
+    );
+    INSERT INTO ah_notification_migration_lock (id)
+    VALUES (1)
+    ON CONFLICT(id) DO UPDATE SET id = excluded.id;
+"#;
+
+const NOTIFICATION_COLUMNS: &[&str] = &[
+    "id",
+    "org_id",
+    "recipient_kind",
+    "recipient_id",
+    "kind",
+    "urgency",
+    "source_kind",
+    "source_ref",
+    "payload",
+    "expect_response",
+    "response_schema",
+    "state",
+    "correlation_id",
+    "idempotency_key",
+    "created_at",
+    "expires_at",
+    "completed_at",
+];
+const DELIVERY_COLUMNS: &[&str] = &[
+    "id",
+    "notification_id",
+    "sink_id",
+    "state",
+    "attempts",
+    "last_attempt_at",
+    "last_error",
+    "external_ref",
+    "delivered_at",
+    "responded_at",
+    "response_payload",
+];
+const ROUTE_COLUMNS: &[&str] = &[
+    "id",
+    "org_id",
+    "owner_scope",
+    "owner_id",
+    "name",
+    "match_filter",
+    "sink_kind",
+    "sink_config",
+    "priority",
+    "fanout",
+    "failover",
+    "enabled",
+    "created_at",
+    "updated_at",
+];
+const REQUIRED_INDEXES: &[(&str, &str, &[&str], bool, bool)] = &[
+    (
+        "notifications_recipient",
+        "notifications",
+        &["org_id", "recipient_kind", "recipient_id", "state"],
+        false,
+        false,
+    ),
+    (
+        "notifications_source",
+        "notifications",
+        &["source_kind", "source_ref"],
+        false,
+        false,
+    ),
+    (
+        "notifications_idempotency",
+        "notifications",
+        &["org_id", "idempotency_key"],
+        true,
+        true,
+    ),
+    (
+        "notification_deliveries_notif",
+        "notification_deliveries",
+        &["notification_id"],
+        false,
+        false,
+    ),
+    (
+        "notification_deliveries_state",
+        "notification_deliveries",
+        &["state"],
+        false,
+        false,
+    ),
+    (
+        "notification_routes_owner",
+        "notification_routes",
+        &["owner_scope", "owner_id", "enabled"],
+        false,
+        false,
+    ),
+    (
+        "notification_routes_tenant",
+        "notification_routes",
+        &["org_id", "owner_scope", "enabled"],
+        false,
+        false,
+    ),
+];
+
+fn migration_schema_error(message: impl Into<String>) -> StoreError {
+    StoreError::Db(sqlx::Error::Protocol(message.into()))
+}
+
+async fn validate_table_columns(
+    transaction: &mut Transaction<'_, Sqlite>,
+    table: &str,
+    expected: &[&str],
+) -> Result<(), StoreError> {
+    let rows = sqlx::query(&format!("PRAGMA table_info(\"{table}\")"))
+        .fetch_all(&mut **transaction)
+        .await?;
+    let actual: Vec<String> = rows.iter().map(|row| row.get("name")).collect();
+    if actual != expected {
+        return Err(migration_schema_error(format!(
+            "notification migration found unexpected {table} columns: \
+             expected {expected:?}, found {actual:?}"
+        )));
+    }
+
+    let id = rows
+        .iter()
+        .find(|row| row.get::<String, _>("name") == "id")
+        .expect("validated notification table has id column");
+    if id.get::<i64, _>("pk") != 1 {
+        return Err(migration_schema_error(format!(
+            "notification migration requires {table}.id to be the primary key"
+        )));
+    }
+    if let Some(org_id) = rows.iter().find(|row| row.get::<String, _>("name") == "org_id") {
+        if org_id.get::<i64, _>("notnull") != 1 {
+            return Err(migration_schema_error(format!(
+                "notification migration requires {table}.org_id to be NOT NULL"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_notification_schema(
+    transaction: &mut Transaction<'_, Sqlite>,
+) -> Result<(), StoreError> {
+    validate_table_columns(transaction, "notifications", NOTIFICATION_COLUMNS).await?;
+    validate_table_columns(transaction, "notification_deliveries", DELIVERY_COLUMNS).await?;
+    validate_table_columns(transaction, "notification_routes", ROUTE_COLUMNS).await?;
+
+    for &(index, table, expected_columns, expected_unique, expected_partial) in REQUIRED_INDEXES {
+        let metadata: Option<(String, String)> = sqlx::query_as(
+            "SELECT tbl_name, sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+        )
+        .bind(index)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        let Some((actual_table, definition)) = metadata else {
+            return Err(migration_schema_error(format!(
+                "notification migration is missing required index {index}"
+            )));
+        };
+        if actual_table != table {
+            return Err(migration_schema_error(format!(
+                "notification migration index {index} belongs to {actual_table}, expected {table}"
+            )));
+        }
+
+        let index_rows = sqlx::query(&format!("PRAGMA index_info(\"{index}\")"))
+            .fetch_all(&mut **transaction)
+            .await?;
+        let actual_columns: Vec<String> = index_rows.iter().map(|row| row.get("name")).collect();
+        if actual_columns != expected_columns {
+            return Err(migration_schema_error(format!(
+                "notification migration index {index} has columns {actual_columns:?}, \
+                 expected {expected_columns:?}"
+            )));
+        }
+
+        let index_flags: (i64, i64) = sqlx::query_as(&format!(
+            "SELECT \"unique\", partial FROM pragma_index_list(\"{table}\") WHERE name = ?"
+        ))
+        .bind(index)
+        .fetch_one(&mut **transaction)
+        .await?;
+        if (index_flags.0 != 0, index_flags.1 != 0) != (expected_unique, expected_partial) {
+            return Err(migration_schema_error(format!(
+                "notification migration index {index} has unique/partial flags {:?}, expected {:?}",
+                (index_flags.0 != 0, index_flags.1 != 0),
+                (expected_unique, expected_partial)
+            )));
+        }
+        if definition.contains("tenant_id") {
+            return Err(migration_schema_error(format!(
+                "notification migration index {index} still references tenant_id"
+            )));
+        }
+    }
+
+    let delivery_foreign_keys: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT \"table\", \"from\", \"to\", on_delete \
+         FROM pragma_foreign_key_list('notification_deliveries') ORDER BY id, seq",
+    )
+    .fetch_all(&mut **transaction)
+    .await?;
+    let expected_foreign_keys = vec![(
+        "notifications".to_string(),
+        "notification_id".to_string(),
+        "id".to_string(),
+        "NO ACTION".to_string(),
+    )];
+    if delivery_foreign_keys != expected_foreign_keys {
+        return Err(migration_schema_error(format!(
+            "notification migration found unexpected delivery foreign keys: \
+             expected {expected_foreign_keys:?}, found {delivery_foreign_keys:?}"
+        )));
+    }
+
+    Ok(())
+}
 
 /// sqlx-backed CRUD store for notification routes (and stubs for
 /// notifications + deliveries; those operations land in A.2).
@@ -197,16 +444,64 @@ impl NotificationStore {
         &self.pool
     }
 
-    /// Apply the embedded schema.  Idempotent (every statement uses
-    /// `IF NOT EXISTS`); safe to call on every server boot.
+    /// Apply the embedded schema and the tenant-to-org forward migration.
+    ///
+    /// This runner supports both released `tenant_id` databases and databases
+    /// already created by the short-lived rewritten `org_id` schema. A mixed
+    /// state is rejected because guessing which half is authoritative could
+    /// silently weaken notification isolation.
     pub async fn run_migrations(&self) -> Result<(), StoreError> {
-        // sqlx::query::execute runs a single statement; for the multi-
-        // statement schema we use the connection's raw `execute` method,
-        // which accepts a string with one or more semicolon-separated
-        // statements.
         use sqlx::Executor;
-        let mut conn = self.pool.acquire().await?;
-        conn.execute(MIGRATION_SQL).await?;
+
+        let mut tx = self.pool.begin().await?;
+        // Take the SQLite write reservation before inspecting the schema. A
+        // deferred transaction that reads first would let concurrent server
+        // startups both observe the released tenant_id state; the loser would
+        // then fail immediately when upgrading its read lock instead of
+        // honoring the configured busy timeout. Keeping this write inside an
+        // ordinary SQLx transaction also preserves cancellation-safe rollback.
+        tx.execute(MIGRATION_LOCK_SQL).await?;
+        let state: (i64, i64, i64, i64) =
+            sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
+
+        match state {
+            // Fresh database: create the immutable released schema, then
+            // advance it exactly as an existing deployment would be advanced.
+            (0, 0, 0, 0) => {
+                tx.execute(MIGRATION_SQL).await?;
+                tx.execute(TENANT_TO_ORG_MIGRATION_SQL).await?;
+            }
+            // Released pre-rename database. Re-running 0001 first repairs any
+            // missing historical indexes before SQLite rewrites them.
+            (1, 0, 1, 0) => {
+                tx.execute(MIGRATION_SQL).await?;
+                tx.execute(TENANT_TO_ORG_MIGRATION_SQL).await?;
+            }
+            // Database created while 0001 temporarily contained org_id.
+            (0, 1, 0, 1) => {}
+            other => {
+                return Err(StoreError::Db(sqlx::Error::Protocol(format!(
+                    "inconsistent notification isolation schema: \
+                     notifications(tenant_id={}, org_id={}), \
+                     notification_routes(tenant_id={}, org_id={})",
+                    other.0, other.1, other.2, other.3
+                ))));
+            }
+        }
+
+        let migrated_state: (i64, i64, i64, i64) =
+            sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
+        if migrated_state != (0, 1, 0, 1) {
+            return Err(StoreError::Db(sqlx::Error::Protocol(format!(
+                "notification tenant-to-org migration finished in unexpected state: \
+                 notifications(tenant_id={}, org_id={}), \
+                 notification_routes(tenant_id={}, org_id={})",
+                migrated_state.0, migrated_state.1, migrated_state.2, migrated_state.3
+            ))));
+        }
+        validate_notification_schema(&mut tx).await?;
+
+        tx.commit().await?;
         Ok(())
     }
 

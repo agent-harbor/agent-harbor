@@ -34,7 +34,7 @@
 
 CREATE TABLE IF NOT EXISTS notifications (
     id                  TEXT PRIMARY KEY,            -- UUIDv7
-    org_id           TEXT NOT NULL,
+    tenant_id           TEXT NOT NULL,
     recipient_kind      TEXT NOT NULL,               -- user|role|service
     recipient_id        TEXT NOT NULL,
     kind                TEXT NOT NULL,
@@ -53,11 +53,11 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 
 CREATE INDEX IF NOT EXISTS notifications_recipient
-    ON notifications (org_id, recipient_kind, recipient_id, state);
+    ON notifications (tenant_id, recipient_kind, recipient_id, state);
 CREATE INDEX IF NOT EXISTS notifications_source
     ON notifications (source_kind, source_ref);
 CREATE UNIQUE INDEX IF NOT EXISTS notifications_idempotency
-    ON notifications (org_id, idempotency_key)
+    ON notifications (tenant_id, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS notification_deliveries (
@@ -81,7 +81,7 @@ CREATE INDEX IF NOT EXISTS notification_deliveries_state
 
 CREATE TABLE IF NOT EXISTS notification_routes (
     id                  TEXT PRIMARY KEY,            -- UUIDv7
-    org_id           TEXT NOT NULL,               -- always populated; required for tenant-scoped CRUD
+    tenant_id           TEXT NOT NULL,               -- always populated; required for tenant-scoped CRUD
     owner_scope         TEXT NOT NULL,               -- delegated_agent|user|tenant|builtin
     owner_id            TEXT NOT NULL,
     name                TEXT,
@@ -99,4 +99,4 @@ CREATE TABLE IF NOT EXISTS notification_routes (
 CREATE INDEX IF NOT EXISTS notification_routes_owner
     ON notification_routes (owner_scope, owner_id, enabled);
 CREATE INDEX IF NOT EXISTS notification_routes_tenant
-    ON notification_routes (org_id, owner_scope, enabled);
+    ON notification_routes (tenant_id, owner_scope, enabled);

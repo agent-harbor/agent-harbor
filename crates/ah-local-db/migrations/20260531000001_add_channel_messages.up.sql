@@ -14,7 +14,7 @@
 
 CREATE TABLE IF NOT EXISTS channel_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    org_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
     channel_type TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
     external_message_id TEXT,
@@ -29,6 +29,6 @@ CREATE TABLE IF NOT EXISTS channel_messages (
 CREATE INDEX IF NOT EXISTS idx_channel_messages_conv
     ON channel_messages(channel_type, conversation_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_channel_messages_tenant
-    ON channel_messages(org_id);
+    ON channel_messages(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_channel_messages_session
     ON channel_messages(session_id);

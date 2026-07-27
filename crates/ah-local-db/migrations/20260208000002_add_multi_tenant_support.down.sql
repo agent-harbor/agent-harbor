@@ -1,8 +1,8 @@
 -- Rollback M2: Remove multi-tenant support
 -- This migration is destructive and should only be used in development
 
--- Note: SQLite does not support DROP COLUMN, so we cannot easily remove org_id columns
--- This rollback migration drops and recreates tables without org_id
+-- Note: SQLite does not support DROP COLUMN, so we cannot easily remove tenant_id columns
+-- This rollback migration drops and recreates tables without tenant_id
 -- All data will be lost when rolling back
 
 PRAGMA foreign_keys = OFF;
@@ -54,10 +54,10 @@ CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events(session_id, ts);
 CREATE INDEX IF NOT EXISTS idx_fs_snapshots_session_ts ON fs_snapshots(session_id, ts);
 
 -- Drop tenants table
-DROP TABLE IF EXISTS orgs;
+DROP TABLE IF EXISTS tenants;
 
 PRAGMA foreign_keys = ON;
 
--- Note: org_id columns remain on tables due to SQLite limitations
+-- Note: tenant_id columns remain on tables due to SQLite limitations
 -- A full rollback requires recreating all tables from the previous migration
 -- For development, it's easier to drop the entire database and re-run migrations from scratch

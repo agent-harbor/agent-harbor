@@ -8,7 +8,7 @@
 CREATE TABLE IF NOT EXISTS share_grants (
     id               TEXT NOT NULL PRIMARY KEY,
     session_id       TEXT NOT NULL,
-    org_id        TEXT NOT NULL,
+    tenant_id        TEXT NOT NULL,
     created_by       TEXT,
     mode             TEXT NOT NULL,
     scope            TEXT NOT NULL,
@@ -22,5 +22,5 @@ CREATE TABLE IF NOT EXISTS share_grants (
 );
 
 CREATE INDEX IF NOT EXISTS idx_share_grants_session ON share_grants(session_id);
-CREATE INDEX IF NOT EXISTS idx_share_grants_tenant ON share_grants(org_id);
+CREATE INDEX IF NOT EXISTS idx_share_grants_tenant ON share_grants(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_share_grants_token ON share_grants(token);

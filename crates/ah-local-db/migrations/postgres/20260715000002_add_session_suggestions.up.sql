@@ -8,7 +8,7 @@
 CREATE TABLE IF NOT EXISTS session_suggestions (
     id                          TEXT NOT NULL PRIMARY KEY,
     session_id                  TEXT NOT NULL,
-    org_id                   TEXT NOT NULL,
+    tenant_id                   TEXT NOT NULL,
     grant_id                    TEXT,
     suggester_id                TEXT NOT NULL,
     suggester_kind              TEXT NOT NULL,
@@ -27,5 +27,5 @@ CREATE TABLE IF NOT EXISTS session_suggestions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_session_suggestions_session ON session_suggestions(session_id);
-CREATE INDEX IF NOT EXISTS idx_session_suggestions_tenant ON session_suggestions(org_id);
+CREATE INDEX IF NOT EXISTS idx_session_suggestions_tenant ON session_suggestions(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_session_suggestions_status ON session_suggestions(status);

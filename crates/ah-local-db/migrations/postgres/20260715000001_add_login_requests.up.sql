@@ -7,7 +7,7 @@
 
 CREATE TABLE IF NOT EXISTS login_requests (
     id SERIAL PRIMARY KEY,
-    org_id TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
+    tenant_id TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
     provider TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
     task_id TEXT,
@@ -20,9 +20,9 @@ CREATE TABLE IF NOT EXISTS login_requests (
     expires_at TIMESTAMPTZ
 );
 
-CREATE INDEX IF NOT EXISTS idx_login_requests_tenant ON login_requests(org_id);
-CREATE INDEX IF NOT EXISTS idx_login_requests_status ON login_requests(org_id, status);
-CREATE INDEX IF NOT EXISTS idx_login_requests_task_id ON login_requests(org_id, task_id);
-CREATE INDEX IF NOT EXISTS idx_login_requests_session_id ON login_requests(org_id, session_id);
+CREATE INDEX IF NOT EXISTS idx_login_requests_tenant ON login_requests(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_login_requests_status ON login_requests(tenant_id, status);
+CREATE INDEX IF NOT EXISTS idx_login_requests_task_id ON login_requests(tenant_id, task_id);
+CREATE INDEX IF NOT EXISTS idx_login_requests_session_id ON login_requests(tenant_id, session_id);
 CREATE INDEX IF NOT EXISTS idx_login_requests_expires_at ON login_requests(expires_at)
     WHERE status = 'pending' AND expires_at IS NOT NULL;

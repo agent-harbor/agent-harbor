@@ -8,8 +8,8 @@ DROP TABLE IF EXISTS users;
 
 DROP INDEX IF EXISTS idx_tenants_stripe_customer_id;
 
-ALTER TABLE orgs DROP COLUMN IF EXISTS stripe_customer_id;
-ALTER TABLE orgs DROP COLUMN IF EXISTS plan;
-ALTER TABLE orgs DROP COLUMN IF EXISTS plan_seats_limit;
-ALTER TABLE orgs DROP COLUMN IF EXISTS billing_email;
-ALTER TABLE orgs DROP COLUMN IF EXISTS trial_ends_at;
+ALTER TABLE tenants DROP COLUMN IF EXISTS stripe_customer_id;
+ALTER TABLE tenants DROP COLUMN IF EXISTS plan;
+ALTER TABLE tenants DROP COLUMN IF EXISTS plan_seats_limit;
+ALTER TABLE tenants DROP COLUMN IF EXISTS billing_email;
+ALTER TABLE tenants DROP COLUMN IF EXISTS trial_ends_at;

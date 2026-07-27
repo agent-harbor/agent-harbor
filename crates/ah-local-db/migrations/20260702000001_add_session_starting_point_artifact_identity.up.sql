@@ -6,4 +6,4 @@
 ALTER TABLE sessions ADD COLUMN starting_point_artifact_identity TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_sessions_starting_point_artifact_identity
-    ON sessions(org_id, starting_point_artifact_identity);
+    ON sessions(tenant_id, starting_point_artifact_identity);

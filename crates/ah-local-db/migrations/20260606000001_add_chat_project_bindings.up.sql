@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS chat_project_bindings (
     channel_type TEXT NOT NULL,
     platform_project_id TEXT NOT NULL,
     platform_project_path TEXT,
-    org_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
     workspace_id TEXT NOT NULL,
     bound_by_ah_user_id TEXT NOT NULL,
     bound_at TEXT NOT NULL,
@@ -42,4 +42,4 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_project_bindings_active_unique
 CREATE INDEX IF NOT EXISTS idx_chat_project_bindings_workspace
     ON chat_project_bindings(workspace_id);
 CREATE INDEX IF NOT EXISTS idx_chat_project_bindings_tenant
-    ON chat_project_bindings(org_id);
+    ON chat_project_bindings(tenant_id);

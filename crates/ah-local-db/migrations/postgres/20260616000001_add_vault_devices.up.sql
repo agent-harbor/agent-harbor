@@ -16,7 +16,7 @@
 CREATE TABLE IF NOT EXISTS vault_devices (
     id                       TEXT PRIMARY KEY,
     user_id                  TEXT NOT NULL,
-    org_id                TEXT,
+    tenant_id                TEXT,
     device_id                TEXT NOT NULL,
     device_name              TEXT NOT NULL,
     x25519_public            TEXT NOT NULL,
@@ -32,10 +32,10 @@ CREATE TABLE IF NOT EXISTS vault_devices (
 CREATE INDEX IF NOT EXISTS idx_vault_devices_user_id
     ON vault_devices(user_id);
 CREATE INDEX IF NOT EXISTS idx_vault_devices_tenant_id
-    ON vault_devices(org_id);
+    ON vault_devices(tenant_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_devices_user_tenant_device
-    ON vault_devices(user_id, org_id, device_id)
-    WHERE org_id IS NOT NULL;
+    ON vault_devices(user_id, tenant_id, device_id)
+    WHERE tenant_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_devices_user_personal_device
     ON vault_devices(user_id, device_id)
-    WHERE org_id IS NULL;
+    WHERE tenant_id IS NULL;

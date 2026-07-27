@@ -80,7 +80,7 @@ CREATE INDEX IF NOT EXISTS idx_shards_org ON shards(org_id);
 CREATE TABLE IF NOT EXISTS instance_leases (
     -- ULID/UUID; also stamped into the substrate as the `lease_id` tag (I2).
     lease_id            TEXT PRIMARY KEY,
-    org_id           TEXT NOT NULL,
+    tenant_id           TEXT NOT NULL,
     session_id          TEXT,
     -- Batch/fleet grouping (adapter `session_group_id`).
     session_group_id    TEXT,

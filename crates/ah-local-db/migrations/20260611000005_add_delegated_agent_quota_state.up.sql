@@ -13,38 +13,38 @@
 -- Two tables compose the layer:
 --
 --   * `delegated_agent_outbound_counters` -- one row per
---     (org_id, agent_id, bucket_kind, bucket_key). bucket_kind is
+--     (tenant_id, agent_id, bucket_kind, bucket_key). bucket_kind is
 --     one of 'hour' / 'day' / 'per-target-day' / 'inbound-hour'.
 --     bucket_key is an ISO-8601 derived string keyed off the
 --     dispatch / accept time and optionally a target identifier.
 --   * `delegated_agent_cost_ledger` -- monthly accumulator. One row
---     per (org_id, agent_id, period_month). period_month is the
+--     per (tenant_id, agent_id, period_month). period_month is the
 --     'YYYY-MM' day of the accounting period.
 
 CREATE TABLE delegated_agent_outbound_counters (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    org_id   TEXT NOT NULL,
+    tenant_id   TEXT NOT NULL,
     agent_id    TEXT NOT NULL,
     bucket_kind TEXT NOT NULL,    -- 'hour' | 'day' | 'per-target-day' | 'inbound-hour'
     bucket_key  TEXT NOT NULL,    -- e.g. '2026-06-11T00:00:00Z' or '2026-06-11/mastodon:account-42'
     count       INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,
-    UNIQUE (org_id, agent_id, bucket_kind, bucket_key)
+    UNIQUE (tenant_id, agent_id, bucket_kind, bucket_key)
 );
 CREATE INDEX ix_dao_counters_agent
-    ON delegated_agent_outbound_counters (org_id, agent_id, bucket_kind);
+    ON delegated_agent_outbound_counters (tenant_id, agent_id, bucket_kind);
 
 CREATE TABLE delegated_agent_cost_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    org_id     TEXT NOT NULL,
+    tenant_id     TEXT NOT NULL,
     agent_id      TEXT NOT NULL,
     period_month  TEXT NOT NULL,  -- 'YYYY-MM'
     cost_cents    INTEGER NOT NULL DEFAULT 0,
     last_event_at TEXT NOT NULL,
-    UNIQUE (org_id, agent_id, period_month)
+    UNIQUE (tenant_id, agent_id, period_month)
 );
 CREATE INDEX ix_dao_cost_ledger_agent
-    ON delegated_agent_cost_ledger (org_id, agent_id);
+    ON delegated_agent_cost_ledger (tenant_id, agent_id);
 
 -- Persistent cost-budget pause flag.  When set to 1 the QuotaGate
 -- short-circuits the agent into pause until an operator clears the

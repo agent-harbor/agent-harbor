@@ -12,7 +12,7 @@
 CREATE TABLE telegram_user_bindings (
     telegram_user_id TEXT PRIMARY KEY,
     telegram_chat_id TEXT NOT NULL,
-    org_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
     ah_user_id TEXT NOT NULL,
     bound_at TEXT NOT NULL,
     revoked_at TEXT,
@@ -22,7 +22,7 @@ CREATE TABLE telegram_user_bindings (
 INSERT OR IGNORE INTO telegram_user_bindings (
     telegram_user_id,
     telegram_chat_id,
-    org_id,
+    tenant_id,
     ah_user_id,
     bound_at,
     revoked_at,
@@ -31,7 +31,7 @@ INSERT OR IGNORE INTO telegram_user_bindings (
 SELECT
     platform_user_id,
     platform_chat_id,
-    org_id,
+    tenant_id,
     ah_user_id,
     bound_at,
     revoked_at,
@@ -46,7 +46,7 @@ DROP INDEX IF EXISTS idx_chat_user_bindings_tenant;
 DROP TABLE chat_user_bindings;
 
 CREATE INDEX IF NOT EXISTS idx_telegram_user_bindings_tenant
-    ON telegram_user_bindings(org_id);
+    ON telegram_user_bindings(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_telegram_user_bindings_ah_user
     ON telegram_user_bindings(ah_user_id);
 

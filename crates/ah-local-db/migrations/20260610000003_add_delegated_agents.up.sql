@@ -41,7 +41,7 @@
 -- handler filters revoked rows out by default.
 CREATE TABLE delegated_agents (
     id                      TEXT PRIMARY KEY,         -- UUIDv7
-    org_id               TEXT NOT NULL,
+    tenant_id               TEXT NOT NULL,
     workspace_id            TEXT NOT NULL,
     name                    TEXT NOT NULL,
     purpose                 TEXT NOT NULL,
@@ -90,12 +90,12 @@ CREATE TABLE delegated_agents (
     allow_lower_tier_sandbox INTEGER NOT NULL DEFAULT 0,
     allow_wildcard_egress    INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX delegated_agents_tenant ON delegated_agents (org_id, status);
+CREATE INDEX delegated_agents_tenant ON delegated_agents (tenant_id, status);
 CREATE INDEX delegated_agents_workspace ON delegated_agents (workspace_id);
 
 CREATE TABLE delegated_agent_workspace_templates (
     id                  TEXT PRIMARY KEY,
-    org_id           TEXT NOT NULL,
+    tenant_id           TEXT NOT NULL,
     name                TEXT NOT NULL,
     description         TEXT,
     components          BLOB NOT NULL,                -- JSON Vec<WorkspaceTemplateComponent>
@@ -105,7 +105,7 @@ CREATE TABLE delegated_agent_workspace_templates (
     updated_at          TEXT NOT NULL
 );
 CREATE INDEX delegated_agent_workspace_templates_tenant
-    ON delegated_agent_workspace_templates (org_id);
+    ON delegated_agent_workspace_templates (tenant_id);
 
 CREATE TABLE delegated_agent_sessions (
     id                  TEXT PRIMARY KEY,

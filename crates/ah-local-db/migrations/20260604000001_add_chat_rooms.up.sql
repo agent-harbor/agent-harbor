@@ -5,7 +5,7 @@
 -- Three tables land together:
 --
 --   chat_room_bindings   — per-room pinning of a group chat to a single
---                          (org_id, workspace_id) pair.  Created by
+--                          (tenant_id, workspace_id) pair.  Created by
 --                          the M7 `/connect <token>` (Flow A) or in-room
 --                          picker (Flow B, Slice 2) and consulted by the
 --                          dispatcher on every group inbound to find
@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS chat_room_bindings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     channel_type TEXT NOT NULL,
     platform_chat_id TEXT NOT NULL,
-    org_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
     workspace_id TEXT NOT NULL,
     bound_by_ah_user_id TEXT NOT NULL,
     bound_at TEXT NOT NULL,
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS chat_room_bindings (
 );
 
 -- A room is pinned to exactly one workspace.  The uniqueness is on
--- (channel_type, platform_chat_id) ONLY (NOT (..., org_id)) per the
+-- (channel_type, platform_chat_id) ONLY (NOT (..., tenant_id)) per the
 -- spec — see External-Conversation-Routing.md §"chat_room_bindings".
 -- Revoked rows are excluded so a room can be re-bound after revoke
 -- without manual cleanup.
@@ -49,7 +49,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_room_bindings_active_unique
 CREATE INDEX IF NOT EXISTS idx_chat_room_bindings_workspace
     ON chat_room_bindings(workspace_id);
 CREATE INDEX IF NOT EXISTS idx_chat_room_bindings_tenant
-    ON chat_room_bindings(org_id);
+    ON chat_room_bindings(tenant_id);
 
 -- Forward-compat: per-tenant install of the bot in a network "org".
 -- Empty for Telegram (the `channels` row IS the install — telegram has
@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS chat_org_installs (
     platform_org_id TEXT NOT NULL,
     platform_base_url TEXT,
     access_token_enc BLOB NOT NULL,
-    org_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
     installed_by_ah_user_id TEXT NOT NULL,
     installed_at TEXT NOT NULL,
     revoked_at TEXT,
@@ -70,18 +70,18 @@ CREATE TABLE IF NOT EXISTS chat_org_installs (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_org_installs_active_unique
-    ON chat_org_installs(channel_type, platform_org_id, org_id)
+    ON chat_org_installs(channel_type, platform_org_id, tenant_id)
     WHERE revoked_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_chat_org_installs_tenant
-    ON chat_org_installs(org_id);
+    ON chat_org_installs(tenant_id);
 
 -- Forward-compat: per-workspace platform-role → AH-workspace-role
 -- policy.  Empty default = "everyone in the bound room can invoke + the
 -- agent acts as the workspace's service account".
 CREATE TABLE IF NOT EXISTS chat_rbac_mappings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    org_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
     workspace_id TEXT,
     channel_type TEXT NOT NULL,
     platform_role TEXT NOT NULL,
@@ -90,4 +90,4 @@ CREATE TABLE IF NOT EXISTS chat_rbac_mappings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_rbac_mappings_workspace
-    ON chat_rbac_mappings(org_id, workspace_id, channel_type);
+    ON chat_rbac_mappings(tenant_id, workspace_id, channel_type);

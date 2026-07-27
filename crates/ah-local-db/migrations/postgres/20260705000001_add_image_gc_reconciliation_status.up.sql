@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS image_gc_reconciliation_runs (
-    org_id UUID NOT NULL,
+    tenant_id UUID NOT NULL,
     run_id TEXT NOT NULL,
     source TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -13,9 +13,9 @@ CREATE TABLE IF NOT EXISTS image_gc_reconciliation_runs (
     stale_create_intents_removed BIGINT NOT NULL DEFAULT 0,
     reclaimed_cloud_storage_cost_micros BIGINT,
     error_message TEXT,
-    PRIMARY KEY (org_id, run_id),
-    FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE
+    PRIMARY KEY (tenant_id, run_id),
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_image_gc_reconciliation_runs_tenant_finished
-    ON image_gc_reconciliation_runs(org_id, finished_at DESC, run_id DESC);
+    ON image_gc_reconciliation_runs(tenant_id, finished_at DESC, run_id DESC);

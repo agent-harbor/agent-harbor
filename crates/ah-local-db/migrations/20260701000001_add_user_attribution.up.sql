@@ -3,7 +3,7 @@
 --
 -- Platform-Analytics PM0 PREREQUISITE (session → user attribution).
 --
--- Sessions/tasks/feedback carry only `org_id`/`org_id` today; nothing links a
+-- Sessions/tasks/feedback carry only `tenant_id`/`org_id` today; nothing links a
 -- unit of work or a feedback response to an INDIVIDUAL platform user. PM0's
 -- per-user metrics (token totals, activity breakdowns, average concurrent
 -- sessions, human-response latency attributed to the responder) all hinge on

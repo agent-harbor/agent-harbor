@@ -28,7 +28,7 @@
 
 CREATE TABLE IF NOT EXISTS channels (
     id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
     channel_type TEXT NOT NULL,
     chat_id TEXT,
     purpose TEXT,
@@ -41,13 +41,13 @@ CREATE TABLE IF NOT EXISTS channels (
     updated_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_channels_tenant ON channels(org_id);
+CREATE INDEX IF NOT EXISTS idx_channels_tenant ON channels(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_channels_status ON channels(status);
-CREATE INDEX IF NOT EXISTS idx_channels_tenant_type ON channels(org_id, channel_type);
+CREATE INDEX IF NOT EXISTS idx_channels_tenant_type ON channels(tenant_id, channel_type);
 
 CREATE TABLE IF NOT EXISTS channel_secrets (
     channel_id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
     nonce BLOB NOT NULL,
     ciphertext BLOB NOT NULL,
     created_at TEXT NOT NULL,
@@ -55,10 +55,10 @@ CREATE TABLE IF NOT EXISTS channel_secrets (
     FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_channel_secrets_tenant ON channel_secrets(org_id);
+CREATE INDEX IF NOT EXISTS idx_channel_secrets_tenant ON channel_secrets(tenant_id);
 
 CREATE TABLE IF NOT EXISTS tenant_data_keys (
-    org_id TEXT PRIMARY KEY,
+    tenant_id TEXT PRIMARY KEY,
     wrapped_dek_nonce BLOB NOT NULL,
     wrapped_dek_ciphertext BLOB NOT NULL,
     created_at TEXT NOT NULL,

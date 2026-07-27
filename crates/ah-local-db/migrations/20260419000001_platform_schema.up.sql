@@ -32,13 +32,13 @@ PRAGMA foreign_keys = ON;
 -- Extend tenants table with billing/plan columns
 -- =============================================================================
 
-ALTER TABLE orgs ADD COLUMN stripe_customer_id TEXT;
-ALTER TABLE orgs ADD COLUMN plan TEXT NOT NULL DEFAULT 'free';
-ALTER TABLE orgs ADD COLUMN plan_seats_limit INTEGER;
-ALTER TABLE orgs ADD COLUMN billing_email TEXT;
-ALTER TABLE orgs ADD COLUMN trial_ends_at TEXT;
+ALTER TABLE tenants ADD COLUMN stripe_customer_id TEXT;
+ALTER TABLE tenants ADD COLUMN plan TEXT NOT NULL DEFAULT 'free';
+ALTER TABLE tenants ADD COLUMN plan_seats_limit INTEGER;
+ALTER TABLE tenants ADD COLUMN billing_email TEXT;
+ALTER TABLE tenants ADD COLUMN trial_ends_at TEXT;
 
-CREATE INDEX IF NOT EXISTS idx_tenants_stripe_customer_id ON orgs(stripe_customer_id);
+CREATE INDEX IF NOT EXISTS idx_tenants_stripe_customer_id ON tenants(stripe_customer_id);
 
 -- =============================================================================
 -- Users (identity table) — owned here for the credential-vault FK (see header).

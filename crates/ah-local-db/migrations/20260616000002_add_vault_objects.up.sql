@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS vault_objects (
     user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     -- Tenant/org the object is scoped to (NULL for a personal vault), taken from
     -- the bearer token's tenant claim. Enforces tenant isolation on reads.
-    org_id   TEXT,
+    tenant_id   TEXT,
     -- Client-chosen stable object id (e.g. a content/credential identifier).
     -- Unique per user within the tenant/personal vault scope so a PUT replaces
     -- the caller's own prior version without colliding across tenants.
@@ -45,10 +45,10 @@ CREATE TABLE IF NOT EXISTS vault_objects (
 CREATE INDEX IF NOT EXISTS idx_vault_objects_user_id
     ON vault_objects(user_id);
 CREATE INDEX IF NOT EXISTS idx_vault_objects_tenant_id
-    ON vault_objects(org_id);
+    ON vault_objects(tenant_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_objects_user_tenant_object
-    ON vault_objects(user_id, org_id, object_id)
-    WHERE org_id IS NOT NULL;
+    ON vault_objects(user_id, tenant_id, object_id)
+    WHERE tenant_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_objects_user_personal_object
     ON vault_objects(user_id, object_id)
-    WHERE org_id IS NULL;
+    WHERE tenant_id IS NULL;
