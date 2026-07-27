@@ -192,6 +192,16 @@ kind = "vm"
 # VM-image alias (e.g. `debian:12-slim`,
 # `mcr.microsoft.com/devcontainers/base:ubuntu-24.04`, or a pinned
 # `repo@sha256:…` digest).
+#
+# For VM recipes, `image` MUST be nonempty, at most 4096 bytes, and a
+# single line: control characters and the Unicode U+2028/U+2029 line
+# separators are rejected. This deliberately preserves backend aliases,
+# provider URLs, POSIX qcow2 paths, and Windows VHDX paths.
+#
+# For devcontainer recipes, `image` MUST additionally be one
+# OCI/Dockerfile-safe token of at most 512 bytes. Every character MUST
+# be drawn from `[A-Za-z0-9._:/@+\[\]-]`; whitespace, backslashes, and
+# Dockerfile syntax are rejected.
 image = "ah-macos-tahoe-latest"
 # image = "sha256:91d4…ce2a"   # pinned form
 
@@ -272,7 +282,8 @@ that PATH or env changes made by one stage don't silently leak into the next.
 [[stage]]
 # Required. Human-readable label; appears in driver progress output
 # and forms part of the per-stage cache key. Must be unique within
-# the recipe.
+# the recipe. The name MUST contain 1 to 64 ASCII characters drawn
+# from `[A-Za-z0-9._-]` and MUST NOT be `.` or `..`.
 name = "bootstrap-from-host-share"
 
 # Required. Path to the executable script (relative to the recipe

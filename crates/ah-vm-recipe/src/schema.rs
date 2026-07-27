@@ -9,31 +9,80 @@
 //! recipes surface as errors rather than being silently ignored.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 /// Errors returned by the recipe parser.
-#[derive(thiserror::Error, Debug)]
+#[derive(Debug)]
 pub enum RecipeError {
     /// IO error reading the recipe file.
-    #[error("io error reading recipe at {path:?}: {source}")]
     Io {
         /// Path that caused the error.
         path: PathBuf,
         /// Underlying error.
-        #[source]
         source: std::io::Error,
     },
 
     /// TOML parse error. Wraps `toml::de::Error` which carries span info.
-    #[error("recipe parse error: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(toml::de::Error),
 
     /// Semantic validation error (e.g. duplicate stage names).
-    #[error("recipe validation error: {0}")]
     Validation(String),
+}
+
+impl fmt::Display for RecipeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(formatter, "io error reading recipe at {path:?}: {source}")
+            }
+            // `toml::de::Error` includes useful line, column, and source
+            // context in its Display output. Recipe values are untrusted, so
+            // preserve that complete diagnostic while escaping every control
+            // character that could alter terminal or log structure.
+            Self::Parse(source) => write!(
+                formatter,
+                "recipe parse error: {}",
+                escape_diagnostic_controls(&source.to_string())
+            ),
+            Self::Validation(message) => write!(
+                formatter,
+                "recipe validation error: {}",
+                escape_diagnostic_controls(message)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RecipeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Parse(source) => Some(source),
+            Self::Validation(_) => None,
+        }
+    }
+}
+
+impl From<toml::de::Error> for RecipeError {
+    fn from(source: toml::de::Error) -> Self {
+        Self::Parse(source)
+    }
+}
+
+fn escape_diagnostic_controls(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            escaped.extend(ch.escape_debug());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
 }
 
 /// A full project VM recipe.
@@ -154,8 +203,7 @@ impl std::fmt::Display for BaseFlavor {
     }
 }
 /// `[base]` parent-image reference.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
 pub struct BaseRef {
     /// Substrate kind. Defaults to [`BaseKind::Vm`] for backward
     /// compatibility with pre-SC10 recipes.
@@ -169,6 +217,7 @@ pub struct BaseRef {
     /// BaseKind::Devcontainer` this is an OCI image reference
     /// (e.g. `debian:12-slim`,
     /// `mcr.microsoft.com/devcontainers/base:ubuntu-24.04`).
+    #[serde(deserialize_with = "deserialize_base_image")]
     pub image: String,
 
     /// OS family the recipe was authored for. Driver refuses to run a
@@ -213,6 +262,50 @@ pub struct BaseRef {
     pub min_ah_version: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BaseRefWire {
+    #[serde(default)]
+    kind: BaseKind,
+    #[serde(deserialize_with = "deserialize_base_image")]
+    image: String,
+    family: String,
+    #[serde(default)]
+    flavor: Option<BaseFlavor>,
+    #[serde(default)]
+    ssh_user: Option<String>,
+    #[serde(default)]
+    cpus: Option<u32>,
+    #[serde(default)]
+    memory_mb: Option<u32>,
+    #[serde(default)]
+    disk_gb: Option<u32>,
+    #[serde(default)]
+    min_ah_version: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for BaseRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = BaseRefWire::deserialize(deserializer)?;
+        let base = Self {
+            kind: wire.kind,
+            image: wire.image,
+            family: wire.family,
+            flavor: wire.flavor,
+            ssh_user: wire.ssh_user,
+            cpus: wire.cpus,
+            memory_mb: wire.memory_mb,
+            disk_gb: wire.disk_gb,
+            min_ah_version: wire.min_ah_version,
+        };
+        validate_base_image(&base).map_err(serde::de::Error::custom)?;
+        Ok(base)
+    }
+}
+
 impl BaseRef {
     /// Resolve the effective [`BaseFlavor`] for this base, applying the
     /// spec default when the field is omitted: `nixos` when `family`
@@ -237,6 +330,7 @@ impl BaseRef {
 #[serde(deny_unknown_fields)]
 pub struct Stage {
     /// Unique stage label.
+    #[serde(deserialize_with = "deserialize_stage_name")]
     pub name: String,
 
     /// Path to the executable script (relative to the recipe file).
@@ -671,6 +765,7 @@ impl Recipe {
             }
         }
 
+        validate_base_image(&self.base)?;
         validate_base_flavor(&self.base)?;
         validate_base_resources(&self.base)?;
 
@@ -685,6 +780,14 @@ impl Recipe {
         // Stage names unique.
         let mut seen = std::collections::HashSet::new();
         for (layer_name, stage) in self.validation_stage_entries() {
+            if !is_valid_stage_name(&stage.name) {
+                return Err(RecipeError::Validation(format!(
+                    "stage name {:?} must be 1 to 64 ASCII characters drawn from \
+                     [A-Za-z0-9._-], and must not be '.' or '..'",
+                    stage.name
+                )));
+            }
+
             if !seen.insert(stage.name.as_str()) {
                 return Err(RecipeError::Validation(format!(
                     "stage name '{}' is not unique within the recipe stage graph",
@@ -902,6 +1005,99 @@ fn validate_base_resources(base: &BaseRef) -> Result<(), RecipeError> {
         }
     }
     Ok(())
+}
+
+fn deserialize_base_image<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if is_safe_single_line_base_image(&value) {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "base.image must be 1 to 4096 bytes and contain no control or \
+             Unicode line-separator characters; got {value:?}"
+        )))
+    }
+}
+
+fn deserialize_stage_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if is_valid_stage_name(&value) {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "stage name must be 1 to 64 ASCII characters drawn from \
+             [A-Za-z0-9._-], and must not be '.' or '..'; got {value:?}"
+        )))
+    }
+}
+
+/// Validate the backend-dependent shape of `[base].image`.
+///
+/// VM backends accept provider aliases, URLs, POSIX qcow2 paths, and Windows
+/// VHDX paths, so their common security boundary is deliberately limited to a
+/// non-empty, single-line value. Devcontainer images are rendered unquoted in
+/// `FROM` and therefore must also be one conservative Docker image token.
+fn validate_base_image(base: &BaseRef) -> Result<(), RecipeError> {
+    if !is_safe_single_line_base_image(&base.image) {
+        return Err(RecipeError::Validation(format!(
+            "base.image must be 1 to 4096 bytes and contain no control or \
+             Unicode line-separator characters; got {:?}",
+            base.image
+        )));
+    }
+    if base.kind == BaseKind::Devcontainer && !is_valid_devcontainer_image(&base.image) {
+        return Err(RecipeError::Validation(format!(
+            "devcontainer base.image {:?} must be a single Docker image reference \
+             token drawn from [A-Za-z0-9._:/@+\\[\\]-]; whitespace, backslashes, \
+             control characters, and Dockerfile syntax are rejected",
+            base.image
+        )));
+    }
+    Ok(())
+}
+
+/// Common image-reference boundary shared by all VM and container backends.
+fn is_safe_single_line_base_image(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4096
+        && value
+            .chars()
+            .all(|ch| !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}'))
+}
+
+/// A Docker image reference that is safe to interpolate after `FROM`.
+///
+/// This intentionally validates the token boundary rather than trying to
+/// duplicate Docker's full, evolving distribution-reference grammar. Docker
+/// remains responsible for rejecting structurally invalid references.
+fn is_valid_devcontainer_image(value: &str) -> bool {
+    is_safe_single_line_base_image(value)
+        && value.len() <= 512
+        && value.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(ch, '.' | '_' | '-' | ':' | '/' | '@' | '+' | '[' | ']')
+        })
+}
+
+/// Conservative identifier accepted for all legacy, Layer-3, and Layer-4
+/// stage names.
+///
+/// The name is rendered into Dockerfile comments, `COPY` destinations, and
+/// `RUN` paths. Keeping it to one path-component-safe token blocks both
+/// Dockerfile directive injection and path manipulation.
+fn is_valid_stage_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && !matches!(value, "." | "..")
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
 }
 
 fn is_valid_env_name(name: &str) -> bool {
@@ -1267,6 +1463,48 @@ bogus = "nope"
         assert!(
             msg.contains("bogus") || msg.contains("unknown"),
             "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn parse_error_diagnostic_preserves_location_and_escapes_source_controls() {
+        let malformed = r#"
+[recipe]
+name = "demo"
+description = "unterminated
+"#;
+
+        let err = Recipe::from_str(malformed).expect_err("malformed TOML must fail");
+        let RecipeError::Parse(source) = &err else {
+            panic!("expected parser error, got: {err:?}");
+        };
+        assert!(
+            source.span().is_some(),
+            "underlying TOML error must retain its source span"
+        );
+        assert!(
+            std::error::Error::source(&err).is_some(),
+            "RecipeError must retain the TOML error as its source"
+        );
+
+        let message = err.to_string();
+        assert!(
+            message.contains("TOML parse error at line"),
+            "line context was discarded: {message:?}"
+        );
+        assert!(
+            message.contains("column") && message.contains("description"),
+            "column or source excerpt was discarded: {message:?}"
+        );
+        assert!(
+            message.contains("\\n"),
+            "diagnostic structure must be retained in escaped form: {message:?}"
+        );
+        assert!(
+            message
+                .chars()
+                .all(|ch| { !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}') }),
+            "diagnostic contains a raw source control character: {message:?}"
         );
     }
 
@@ -2118,5 +2356,413 @@ tags = ["latest"]
             "image = \"ah-macos-tahoe-latest\"\nfamily = \"macos-tahoe\"\nflavor = \"nixos\"",
         ))
         .expect("macOS base ignores flavor");
+    }
+
+    #[test]
+    fn rejects_base_image_directive_payloads_at_serde_and_recipe_boundaries() {
+        let valid = Recipe::from_str(&recipe_with_base(
+            "kind = \"devcontainer\"\nimage = \"debian:12-slim\"\nfamily = \"linux-debian-12\"",
+        ))
+        .expect("valid devcontainer recipe");
+
+        for malicious in [
+            "alpine\nRUN touch /owned",
+            "alpine\rRUN touch /owned",
+            "alpine\tRUN touch /owned",
+            "alpine\0RUN touch /owned",
+            "alpine\u{0085}RUN touch /owned",
+            "alpine\u{2028}RUN touch /owned",
+            "alpine\u{2029}RUN touch /owned",
+        ] {
+            let mut base = valid.base.clone();
+            base.image = malicious.to_string();
+            let encoded = toml::to_string(&base).expect("serialize hostile BaseRef fixture");
+            let serde_err = toml::from_str::<BaseRef>(&encoded)
+                .expect_err("BaseRef deserialization must reject line/control injection");
+            let serde_message = serde_err.message();
+            assert!(
+                serde_message.contains("base.image"),
+                "payload {:?} produced unexpected serde error: {serde_err}",
+                malicious
+            );
+            assert!(
+                !serde_message.contains(malicious),
+                "serde diagnostic exposed the raw control payload: {serde_message:?}"
+            );
+
+            let mut recipe = valid.clone();
+            recipe.base.image = malicious.to_string();
+            let validation_err =
+                recipe.validate().expect_err("in-memory recipe must fail validation");
+            let validation_message = validation_err.to_string();
+            assert!(
+                validation_message.contains("base.image"),
+                "payload {:?} produced unexpected validation error: {validation_err}",
+                malicious
+            );
+            assert!(
+                !validation_message.contains(malicious),
+                "validation diagnostic exposed the raw control payload: {validation_message:?}"
+            );
+
+            let serialized =
+                toml::to_string(&recipe).expect("serialize hostile Recipe round-trip fixture");
+            let parse_err = Recipe::from_str(&serialized)
+                .expect_err("serialized hostile recipe must not deserialize");
+            let parse_message = parse_err.to_string();
+            assert!(
+                parse_message.contains("base.image"),
+                "payload {:?} produced unexpected recipe error: {parse_err}",
+                malicious
+            );
+            assert!(
+                !parse_message.contains(malicious),
+                "recipe diagnostic exposed the raw control payload: {parse_message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_directive_payloads_through_json_deserialization() {
+        let valid = Recipe::from_str(AGENT_HARBOR_RECIPE).expect("valid recipe");
+
+        let mut malicious_base = valid.clone();
+        malicious_base.base.image = "base\nRUN touch /owned".to_string();
+        let encoded = serde_json::to_string(&malicious_base).expect("serialize JSON fixture");
+        let err = serde_json::from_str::<Recipe>(&encoded)
+            .expect_err("JSON Recipe deserialization must reject base-image injection");
+        assert!(err.to_string().contains("base.image"), "got: {err}");
+
+        let mut malicious_stage = valid;
+        malicious_stage.stages[0].name = "stage\nRUN touch /owned".to_string();
+        let encoded = serde_json::to_string(&malicious_stage).expect("serialize JSON fixture");
+        let err = serde_json::from_str::<Recipe>(&encoded)
+            .expect_err("JSON Recipe deserialization must reject stage-name injection");
+        assert!(err.to_string().contains("stage name"), "got: {err}");
+    }
+
+    #[test]
+    fn recipe_from_file_rejects_directive_payloads() {
+        let malicious = recipe_with_base(
+            "kind = \"devcontainer\"\nimage = \"alpine\\nRUN touch /owned\"\nfamily = \"linux-debian-12\"",
+        );
+        let dir = tempfile::tempdir().expect("recipe tempdir");
+        let path = dir.path().join("vm-recipe.toml");
+        std::fs::write(&path, malicious).expect("write malicious recipe fixture");
+
+        let err = Recipe::from_file(&path)
+            .expect_err("Recipe::from_file must enforce deserialization validation");
+        assert!(err.to_string().contains("base.image"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_devcontainer_image_dockerfile_syntax() {
+        let valid = Recipe::from_str(&recipe_with_base(
+            "kind = \"devcontainer\"\nimage = \"debian:12-slim\"\nfamily = \"linux-debian-12\"",
+        ))
+        .expect("valid devcontainer recipe");
+
+        for malicious in [
+            "alpine AS injected",
+            "alpine\\",
+            "${ATTACKER_IMAGE}",
+            "alpine#comment",
+            "alpine;RUN",
+            "alpine|RUN",
+            "alpine`id`",
+            "alpine$(id)",
+            "alpine\"",
+            "alpine'",
+        ] {
+            let mut recipe = valid.clone();
+            recipe.base.image = malicious.to_string();
+            let err = recipe
+                .validate()
+                .expect_err("Dockerfile syntax must not be accepted as a base image");
+            let message = err.to_string();
+            assert!(
+                message.contains("devcontainer base.image"),
+                "payload {:?} produced unexpected error: {message}",
+                malicious
+            );
+
+            let serialized =
+                toml::to_string(&recipe).expect("serialize invalid devcontainer recipe");
+            let err = Recipe::from_str(&serialized)
+                .expect_err("Recipe::from_str must enforce the kind-aware image boundary");
+            assert!(
+                err.to_string().contains("devcontainer base.image"),
+                "payload {:?} bypassed the public parser boundary: {err}",
+                malicious
+            );
+
+            let encoded_base =
+                toml::to_string(&recipe.base).expect("serialize invalid BaseRef as TOML");
+            let err = toml::from_str::<BaseRef>(&encoded_base)
+                .expect_err("direct TOML BaseRef deserialization must enforce kind-aware safety");
+            assert!(
+                err.message().contains("devcontainer base.image"),
+                "payload {:?} bypassed direct TOML BaseRef deserialization: {err}",
+                malicious
+            );
+
+            let encoded_base =
+                serde_json::to_string(&recipe.base).expect("serialize invalid BaseRef as JSON");
+            let err = serde_json::from_str::<BaseRef>(&encoded_base)
+                .expect_err("direct JSON BaseRef deserialization must enforce kind-aware safety");
+            assert!(
+                err.to_string().contains("devcontainer base.image"),
+                "payload {:?} bypassed direct JSON BaseRef deserialization: {err}",
+                malicious
+            );
+
+            let encoded_recipe =
+                serde_json::to_string(&recipe).expect("serialize invalid Recipe as JSON");
+            let err = serde_json::from_str::<Recipe>(&encoded_recipe)
+                .expect_err("nested JSON BaseRef deserialization must enforce kind-aware safety");
+            assert!(
+                err.to_string().contains("devcontainer base.image"),
+                "payload {:?} bypassed JSON Recipe deserialization: {err}",
+                malicious
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_supported_devcontainer_image_references_through_round_trip() {
+        for image in [
+            "debian:12-slim",
+            "alpine",
+            "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+            "agent-harbor-nixos-devcontainer-base:latest",
+            "registry.example.com:5000/repo/image:tag",
+            "ubuntu@sha256:abc123def4567890",
+            "ghcr.io/owner/repo:v1.2.3+meta",
+            "[2001:db8::1]:5000/team/image:tag",
+        ] {
+            let recipe = Recipe::from_str(&recipe_with_base(&format!(
+                "kind = \"devcontainer\"\nimage = \"{image}\"\nfamily = \"linux-debian-12\""
+            )))
+            .unwrap_or_else(|err| panic!("valid devcontainer image {image:?}: {err}"));
+            let encoded = toml::to_string(&recipe).expect("serialize valid recipe");
+            let decoded: Recipe =
+                toml::from_str(&encoded).expect("field-level serde round-trip must succeed");
+            decoded
+                .validate()
+                .unwrap_or_else(|err| panic!("round-tripped image {image:?}: {err}"));
+            assert_eq!(decoded.base.image, image);
+
+            let encoded_base =
+                serde_json::to_string(&recipe.base).expect("serialize valid BaseRef as JSON");
+            let decoded_base: BaseRef = serde_json::from_str(&encoded_base)
+                .expect("deserialize valid BaseRef directly from JSON");
+            assert_eq!(decoded_base.image, image);
+        }
+    }
+
+    #[test]
+    fn accepts_vm_alias_url_and_cross_os_disk_paths() {
+        let valid = Recipe::from_str(&recipe_with_base(
+            "kind = \"vm\"\nimage = \"ah-linux-nixos-base\"\nfamily = \"linux-nixos-24.11\"",
+        ))
+        .expect("valid VM recipe");
+
+        for image in [
+            "ah-macos-tahoe-latest",
+            "sha256:91d4ce2a",
+            "/var/lib/agent harbor/images/base.qcow2",
+            "C:\\Program Files\\Agent Harbor\\images\\base.vhdx",
+            "https://images.example.test/base.qcow2?arch=x86_64&channel=dev",
+            "lima://template/ubuntu-24.04",
+        ] {
+            let mut recipe = valid.clone();
+            recipe.base.image = image.to_string();
+            recipe
+                .validate()
+                .unwrap_or_else(|err| panic!("supported VM image {image:?}: {err}"));
+
+            let encoded = toml::to_string(&recipe).expect("serialize VM image form");
+            let decoded: Recipe =
+                toml::from_str(&encoded).expect("deserialize VM image form directly with serde");
+            decoded
+                .validate()
+                .unwrap_or_else(|err| panic!("round-tripped VM image {image:?}: {err}"));
+            assert_eq!(decoded.base.image, image);
+
+            let encoded_base =
+                toml::to_string(&recipe.base).expect("serialize VM BaseRef directly");
+            let decoded_base: BaseRef = toml::from_str(&encoded_base)
+                .expect("deserialize permissive VM BaseRef directly from TOML");
+            assert_eq!(decoded_base.image, image);
+
+            let encoded_base =
+                serde_json::to_string(&recipe.base).expect("serialize VM BaseRef as JSON");
+            let decoded_base: BaseRef = serde_json::from_str(&encoded_base)
+                .expect("deserialize permissive VM BaseRef directly from JSON");
+            assert_eq!(decoded_base.image, image);
+        }
+    }
+
+    #[test]
+    fn rejects_stage_name_injection_at_serde_and_validation_boundaries() {
+        let valid = Recipe::from_str(AGENT_HARBOR_RECIPE).expect("valid recipe");
+        let too_long = "a".repeat(65);
+        let malicious = [
+            "",
+            ".",
+            "..",
+            "stage/etc",
+            "stage with space",
+            "stage\tname",
+            "stage\rRUN touch /owned",
+            "stage\nRUN touch /owned\n#",
+            "stage\0name",
+            "stage\u{2028}RUN",
+            "stage$(id)",
+            "stage`id`",
+            too_long.as_str(),
+        ];
+
+        for name in malicious {
+            let mut stage = valid.stages[0].clone();
+            stage.name = name.to_string();
+            let encoded = toml::to_string(&stage).expect("serialize hostile Stage fixture");
+            let serde_err = toml::from_str::<Stage>(&encoded)
+                .expect_err("Stage deserialization must reject an unsafe name");
+            let serde_message = serde_err.message();
+            assert!(
+                serde_message.contains("stage name"),
+                "name {:?} produced unexpected serde error: {serde_err}",
+                name
+            );
+            if name.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')) {
+                assert!(
+                    !serde_message.contains(name),
+                    "serde diagnostic exposed the raw control payload: {serde_message:?}"
+                );
+            }
+
+            let mut recipe = valid.clone();
+            recipe.stages[0].name = name.to_string();
+            let validation_err =
+                recipe.validate().expect_err("in-memory unsafe stage name must fail");
+            let validation_message = validation_err.to_string();
+            assert!(
+                validation_message.contains("stage name"),
+                "name {:?} produced unexpected validation error: {validation_err}",
+                name
+            );
+            if name.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')) {
+                assert!(
+                    !validation_message.contains(name),
+                    "validation diagnostic exposed the raw control payload: \
+                     {validation_message:?}"
+                );
+            }
+
+            let serialized =
+                toml::to_string(&recipe).expect("serialize hostile Recipe round-trip fixture");
+            let parse_err = Recipe::from_str(&serialized)
+                .expect_err("serialized unsafe stage name must not deserialize");
+            let parse_message = parse_err.to_string();
+            assert!(
+                parse_message.contains("stage name"),
+                "name {:?} produced unexpected recipe error: {parse_err}",
+                name
+            );
+            if name.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')) {
+                assert!(
+                    !parse_message.contains(name),
+                    "recipe diagnostic exposed the raw control payload: {parse_message:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_supported_stage_names_through_round_trip() {
+        let valid = Recipe::from_str(AGENT_HARBOR_RECIPE).expect("valid recipe");
+        let max_length = "a".repeat(64);
+        for name in [
+            "install-curl",
+            "bootstrap-from-host-share",
+            "build_test_binaries",
+            "stage.probe",
+            "Stage-42",
+            "0",
+            max_length.as_str(),
+        ] {
+            let mut recipe = valid.clone();
+            recipe.stages[0].name = name.to_string();
+            recipe
+                .validate()
+                .unwrap_or_else(|err| panic!("supported stage name {name:?}: {err}"));
+            let encoded = toml::to_string(&recipe).expect("serialize valid stage name");
+            let decoded: Recipe =
+                toml::from_str(&encoded).expect("deserialize valid stage name with serde");
+            decoded.validate().expect("round-tripped recipe validates");
+            assert_eq!(decoded.stages[0].name, name);
+        }
+    }
+
+    #[test]
+    fn validates_stage_names_in_explicit_layer_graphs() {
+        let recipe = Recipe::from_str(
+            r#"
+[recipe]
+name = "layered"
+description = "layered stage-name validation"
+output_image_pattern = "ah-{project}"
+
+[base]
+image = "ah-linux-nixos-base"
+family = "linux-nixos-24.11"
+
+[[layer3.stage]]
+name = "project-image"
+script = "l3-repair.sh"
+
+[layer3.stage.idempotence.check]
+script = "l3-check.sh"
+[layer3.stage.idempotence.repair]
+script = "l3-repair.sh"
+[layer3.stage.idempotence.verify]
+script = "l3-verify.sh"
+
+[[layer4.stage]]
+name = "starting-point"
+script = "l4-repair.sh"
+
+[layer4.stage.idempotence.check]
+script = "l4-check.sh"
+[layer4.stage.idempotence.repair]
+script = "l4-repair.sh"
+[layer4.stage.idempotence.verify]
+script = "l4-verify.sh"
+
+[output]
+tags = ["latest"]
+"#,
+        )
+        .expect("valid layered recipe");
+
+        for layer_name in ["Layer-3", "Layer-4"] {
+            let mut malicious = recipe.clone();
+            let stage = if layer_name == "Layer-3" {
+                &mut malicious.layer3.stages[0]
+            } else {
+                &mut malicious.layer4.stages[0]
+            };
+            stage.name = "escape\nRUN touch /owned".to_string();
+            let err = malicious
+                .validate()
+                .expect_err("explicit stage names must use the shared security boundary");
+            let message = err.to_string();
+            assert!(message.contains("stage name"), "got: {message}");
+            assert!(
+                !message.contains("escape\nRUN touch /owned"),
+                "{layer_name} diagnostic exposed the raw payload: {message:?}"
+            );
+        }
     }
 }
