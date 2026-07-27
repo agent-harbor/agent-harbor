@@ -22,6 +22,12 @@ agentfs-daemon = { workspace = true }
 agentfs-e2e-tests = { workspace = true }
 agentfs-proto = { workspace = true }
 ah-domain-types = { workspace = true }
+# The daemon crate's `types` module (ZFS lifecycle protocol constants) is
+# cross-platform (not cfg-gated); `resource_provider::zfs_identity` — which is
+# also compiled on every platform — imports those constants. Only the daemon's
+# transport/runtime deps are unix-gated, so pulling it in on Windows compiles
+# just the constant definitions and does not regress the unix build.
+ah-fs-snapshots-daemon = { workspace = true }
 ah-local-db = { workspace = true }
 ah-notification-routing = { workspace = true }
 anyhow = { workspace = true }
@@ -94,6 +100,3 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 fs-snapshots-test-harness = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-ah-fs-snapshots-daemon = { workspace = true }
