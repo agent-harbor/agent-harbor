@@ -2158,6 +2158,17 @@ _BENCH_RUNTIME_PREFIX = "ah-bench-"
 _BENCH_RUNTIME_OWNER_FILE = ".owner.json"
 _BENCH_RUNTIME_LOCK_FILE = ".benchmark.lock"
 
+# Windows-only: the byte offset at which the advisory lock is placed.
+# ``msvcrt.locking`` installs a *mandatory* byte-range lock, so locking
+# byte 0 — where the owner JSON is written — would make the metadata
+# unreadable from every other handle (the contention owner-report below,
+# ``read_text`` in tests, or any external inspector all fail with
+# ``PermissionError``). Locking a single sentinel byte far beyond any real
+# content instead (Windows permits locks past EOF) keeps ``[0, len)``
+# readable while still giving two harnesses a shared byte to contend on.
+# This mirrors SQLite's "pending byte" technique.
+_WINDOWS_LOCK_BYTE_OFFSET = 0x4000_0000
+
 
 class BenchmarkAlreadyRunningError(RuntimeError):
     """Raised when shared benchmark state is already owned by another run."""
@@ -2209,11 +2220,10 @@ def _acquire_benchmark_lock(lock_dir: Path) -> BinaryIO:
         if IS_WINDOWS:
             import msvcrt
 
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
+            # Lock the sentinel byte (see _WINDOWS_LOCK_BYTE_OFFSET) rather
+            # than byte 0 so the owner metadata at the start of the file
+            # stays readable from other handles.
+            handle.seek(_WINDOWS_LOCK_BYTE_OFFSET)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
@@ -2262,7 +2272,7 @@ def _release_benchmark_lock(handle: BinaryIO) -> None:
         if IS_WINDOWS:
             import msvcrt
 
-            handle.seek(0)
+            handle.seek(_WINDOWS_LOCK_BYTE_OFFSET)
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
