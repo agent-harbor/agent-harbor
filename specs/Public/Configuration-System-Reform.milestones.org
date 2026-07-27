@@ -43,7 +43,7 @@
 
 ** CFG1: Unified layer model — scopes, precedence, generalized pins
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: large
    :END:
@@ -94,7 +94,7 @@
 
 ** CFG2: Org/people/grants as configuration sections
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: CFG1
    :complexity: medium
    :END:
