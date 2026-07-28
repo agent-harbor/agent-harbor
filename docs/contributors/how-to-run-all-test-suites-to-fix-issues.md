@@ -83,15 +83,30 @@ test-platform` stands up a throwaway forced-RLS-capable cluster via
   cross-repo CI jobs exist for — see
   [Cross-Repo Invariants](#cross-repo-invariants).
 
-### What is _not_ covered
+### Hygiene needs a second `prek` run
 
-`prek` operates on the parent repo's git index, and a submodule appears there
-as a single gitlink rather than as files. **No pre-commit hook ever sees
-`platform/`'s contents** — not cspell, not prettier/eslint on its TypeScript,
-not markdownlint on its specs, not the SPDX header check. `just lint-rust` and
-`just fmt-rust-check` cover its _Rust_ (clippy + rustfmt) because they invoke
-Cargo against its manifest directly. For everything else in `platform/`, review
-by hand; a clean `prek run --all-files` says nothing about that submodule.
+`prek` operates on the git index of the repo it runs in, and a submodule appears
+in the parent's index as a single gitlink rather than as files. So
+`prek run --all-files` at the monorepo root **never sees `platform/`'s
+contents** — its own config does. Run both:
+
+```bash
+prek run --all-files              # this repo
+cd platform && prek run --all-files   # the commercial platform
+```
+
+`platform/.pre-commit-config.yaml` carries the same hook set as the parent's
+(minus the ones for languages it does not contain), and shares the parent's
+configuration rather than forking it — its `.cspell.json` imports the parent's
+dictionary and adds a platform-only overlay for commercial/legal vocabulary, and
+eslint/prettier/markdownlint run against the parent's configs. So add
+engineering vocabulary in the parent with `just allow-words <word>`, and
+commercial or legal terms to `platform/.cspell.json`.
+
+Note that `just lint-rust` and `just fmt-rust-check` already cover the
+platform's _Rust_ from the parent, since they invoke Cargo against its manifest
+directly. The second `prek` run is what adds its TypeScript, Markdown, spelling,
+TOML, and SPDX headers.
 
 ## Environment Prerequisites
 
@@ -138,7 +153,12 @@ This is the `lint` CI job. It must be **fully green**.
 ```bash
 yarn                      # CI runs `yarn && prek run --all-files`
 prek run --all-files
+(cd platform && prek run --all-files)   # the submodule has its own config
 ```
+
+The second run is not optional — see
+[Hygiene needs a second `prek` run](#hygiene-needs-a-second-prek-run) for why
+the first cannot cover it.
 
 Many hooks auto-fix (rustfmt, shfmt, prettier, taplo). Re-run until clean,
 then review and stage the changes. Spell-check (`cspell`) failures are fixed
@@ -522,8 +542,9 @@ as you would for a test you can't fix without disabling it.
 
 ## Definition of Done
 
-- `prek run --all-files` exits clean. (Remember it never sees `platform/`'s
-  files — review changes there by hand.)
+- `prek run --all-files` exits clean **in both repos** — once at the monorepo
+  root and once inside `platform/`, which has its own config because the
+  parent's run cannot see a submodule's files.
 - `just test-rust` is green **in both legs** — this workspace and the commercial
   platform workspace — with no newly-skipped tests (compare the
   `.ci-skipped-tests/` report before and after — your change must not add
