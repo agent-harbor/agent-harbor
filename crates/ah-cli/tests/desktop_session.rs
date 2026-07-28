@@ -1388,8 +1388,8 @@ fn e2e_desktop_click_does_not_fall_back_after_success_when_appium_cleanup_stalls
 
 #[test]
 #[cfg(target_os = "linux")]
-fn e2e_desktop_click_reports_no_input_capable_sway_seat() {
-    let env = TestEnv::new("e2e_desktop_click_reports_no_input_capable_sway_seat");
+fn e2e_desktop_click_accepts_headless_sway_seat() {
+    let env = TestEnv::new("e2e_desktop_click_accepts_headless_sway_seat");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
     let sway_log = env._tmp.path().join("swaymsg.log");
@@ -1425,11 +1425,11 @@ fn e2e_desktop_click_reports_no_input_capable_sway_seat() {
         .output()
         .expect("run desktop click");
     env.log_output(
-        "desktop-click-no-input-seat",
+        "desktop-click-headless-seat",
         &["desktop", "click", "--json", "--session", &session_id],
         &output,
     );
-    env.assert_success("desktop click no input seat", &output);
+    env.assert_success("desktop click headless seat", &output);
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
         panic!(
@@ -1438,92 +1438,8 @@ fn e2e_desktop_click_reports_no_input_capable_sway_seat() {
             String::from_utf8_lossy(&output.stdout)
         )
     });
-    assert_eq!(report["success"], false);
-    let message = report["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("no input-capable seat"),
-        "unexpected error message: {message}"
-    );
-
-    let key_output = env
-        .real_desktop_command()
-        .args([
-            "desktop",
-            "key",
-            "--json",
-            "--session",
-            &session_id,
-            "ctrl+l",
-        ])
-        .env("PATH", &path)
-        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
-        .env("FAKE_SWAYMSG_LOG", &sway_log)
-        .output()
-        .expect("run desktop key");
-    env.log_output(
-        "desktop-key-no-input-seat",
-        &["desktop", "key", "--json", "--session", &session_id],
-        &key_output,
-    );
-    env.assert_success("desktop key no input seat", &key_output);
-    let key_report: Value = serde_json::from_slice(&key_output.stdout).unwrap_or_else(|err| {
-        panic!(
-            "key output should be JSON ({err}); log={}\nstdout:\n{}",
-            env.log_path.display(),
-            String::from_utf8_lossy(&key_output.stdout)
-        )
-    });
-    assert_eq!(key_report["success"], false);
-    let key_message = key_report["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        key_message.contains("no input-capable seat"),
-        "unexpected key error message: {key_message}"
-    );
-
-    let type_output = env
-        .real_desktop_command()
-        .args([
-            "desktop",
-            "type",
-            "--json",
-            "--session",
-            &session_id,
-            "hello",
-        ])
-        .env("PATH", &path)
-        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
-        .env("FAKE_SWAYMSG_LOG", &sway_log)
-        .output()
-        .expect("run desktop type");
-    env.log_output(
-        "desktop-type-no-input-seat",
-        &["desktop", "type", "--json", "--session", &session_id],
-        &type_output,
-    );
-    env.assert_success("desktop type no input seat", &type_output);
-    let type_report: Value = serde_json::from_slice(&type_output.stdout).unwrap_or_else(|err| {
-        panic!(
-            "type output should be JSON ({err}); log={}\nstdout:\n{}",
-            env.log_path.display(),
-            String::from_utf8_lossy(&type_output.stdout)
-        )
-    });
-    assert_eq!(type_report["success"], false);
-    let type_message = type_report["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        type_message.contains("no input-capable seat"),
-        "unexpected type error message: {type_message}"
-    );
-
-    let sway_calls = fs::read_to_string(&sway_log).expect("swaymsg log");
-    assert!(
-        sway_calls.contains("-t get_seats"),
-        "preflight should inspect sway seats; log={sway_calls}"
-    );
-    assert!(
-        !sway_calls.contains("cursor press"),
-        "preflight failure should not synthesize a cursor press; log={sway_calls}"
-    );
+    assert_eq!(report["success"], true);
+    assert_sway_left_click(&env, &sway_log, &sway_socket, 12, 34);
 
     let _ = env
         .real_desktop_command()
@@ -1549,7 +1465,7 @@ fn e2e_desktop_key_and_type_fall_back_to_wtype_with_session_environment() {
     );
     write_executable(
         &fake_bin.join("swaymsg"),
-        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":3,\"devices\":[{\"name\":\"keyboard\"}]}]\\n' ;;\nesac\n",
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":0,\"devices\":[]}]\\n' ;;\nesac\n",
     );
 
     let (key_endpoint, key_server) = spawn_actions_failing_webdriver_server_for_attempts(2);

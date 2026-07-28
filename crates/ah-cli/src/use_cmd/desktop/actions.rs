@@ -842,7 +842,7 @@ fn finish_input_preflight_error(
                 capability: capability.into(),
                 code: code.into(),
                 message: error.to_string(),
-                recovery_hint: "Start the desktop session with an input-capable compositor seat or use ah browser for browser-only automation".into(),
+                recovery_hint: "Start the managed desktop session with Sway seat0 or use ah browser for browser-only automation".into(),
             }),
         };
         println!("{}", serde_json::to_string_pretty(&dr)?);
