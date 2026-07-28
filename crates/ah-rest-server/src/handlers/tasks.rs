@@ -760,7 +760,7 @@ pub async fn create_task(
     Extension(team_ctx): Extension<TeamContext>,
     State(state): State<AppState>,
     body_bytes: axum::body::Bytes,
-) -> ServerResult<Json<CreateTaskResponse>> {
+) -> ServerResult<(StatusCode, Json<CreateTaskResponse>)> {
     // Debug: log raw request body before deserialization
     let body_str = String::from_utf8_lossy(&body_bytes);
     tracing::debug!(
@@ -1841,20 +1841,27 @@ pub async fn create_task(
         );
     }
 
-    Ok(Json(CreateTaskResponse {
-        task_id: task_id.clone(),
-        session_ids,
-        status: SessionStatus::Queued,
-        links: TaskLinks {
-            self_link: format!("/api/v1/sessions/{}", first_session_id),
-            events: format!("/api/v1/sessions/{}/events", first_session_id),
-            logs: format!("/api/v1/sessions/{}/logs", first_session_id),
-        },
-        fleet: fleet_assignment,
-        phase: None,
-        executive_summary: None,
-        elapsed_ms: None,
-    }))
+    // 201 Created, per the `POST /api/v1/tasks` contract in
+    // specs/Public/REST-Service/API.md (and this handler's own utoipa
+    // annotation above). Returning a bare `Json` serialized as 200 OK, which
+    // contradicted both.
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateTaskResponse {
+            task_id: task_id.clone(),
+            session_ids,
+            status: SessionStatus::Queued,
+            links: TaskLinks {
+                self_link: format!("/api/v1/sessions/{}", first_session_id),
+                events: format!("/api/v1/sessions/{}/events", first_session_id),
+                logs: format!("/api/v1/sessions/{}/logs", first_session_id),
+            },
+            fleet: fleet_assignment,
+            phase: None,
+            executive_summary: None,
+            elapsed_ms: None,
+        }),
+    ))
 }
 
 fn reject_tenant_supplied_acp_launch_commands(
