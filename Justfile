@@ -723,7 +723,11 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
     set -uo pipefail
     status=0
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
-    if [ "$status" -eq 4 ]; then
+    # Only fall through when there is actually a second workspace to search.
+    # Without the `-f` guard an absent submodule would turn nextest's exit 4
+    # ("no tests to run") into the no-op success of `test-platform-impl`, so a
+    # typo'd test name would report GREEN having run nothing at all.
+    if [ "$status" -eq 4 ] && [ -f "{{commercial-manifest}}" ]; then
       echo "No match in this workspace — retrying in the commercial platform workspace..."
       status=0
       just test-platform-single {{args}} || status=$?
@@ -780,6 +784,15 @@ test-platform-impl profile *args:
     #!/usr/bin/env bash
     set -uo pipefail
     if [ ! -f "{{commercial-manifest}}" ]; then
+      # Skipping is right for a developer without submodule access, but WRONG
+      # for a job that exists to run these tests: a checkout that silently
+      # failed to fetch the submodule would otherwise report success having run
+      # nothing. Anything that requires the platform sets AH_REQUIRE_PLATFORM=1.
+      if [ "${AH_REQUIRE_PLATFORM:-}" = "1" ]; then
+        echo "ERROR: AH_REQUIRE_PLATFORM=1 but platform/ is not checked out." >&2
+        echo "       The submodule failed to initialize; refusing to pass vacuously." >&2
+        exit 1
+      fi
       echo "platform/ submodule not checked out — skipping commercial platform tests."
       echo "  run: git submodule update --init platform"
       exit 0
