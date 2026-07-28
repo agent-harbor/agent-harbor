@@ -12,7 +12,7 @@ script is the write half that companion workflow drives:
   * ``scripts/discover-agent-versions.py`` (M1) READS the upstream
     GitHub Releases feed and emits a proposed diff to stdout.
   * ``scripts/update-agent-versions.py``   (M8) APPLIES that diff —
-    downloads / verifies per-target archives, computes SHA256s, edits
+    downloads / verifies per-target artifacts, computes SHA256s, edits
     ``scripts/windows-devenv/toolchain-versions.env`` and
     ``nix/agent-versions.nix``, and refuses to auto-bump the singular
     ``DIY_*_VERSION`` pins.
@@ -27,7 +27,7 @@ For each supported tool (claude-code, codex):
   * ADD any in-window version that is missing from the plural
     ``DIY_*_VERSIONS`` list: compute its per-target SHA256s (via the
     upstream checksum manifest when available, else by hashing the
-    downloaded archive), append the ``*_SHA256_<VER>_<TARGET>`` keys to
+    downloaded artifact), append the ``*_SHA256_<VER>_<TARGET>`` keys to
     the env file (grouped below the plural key, sorted by version), and
     extend the corresponding ``nix/agent-versions.nix`` list plus its
     per-version sha256 sub-attrset.
@@ -162,11 +162,12 @@ class ChecksumSource:
     ``X86_64_PC_WINDOWS_MSVC``, ...) or a unix nix platform slug
     (``linux-x64``, ``darwin-arm64``, ...).
 
-    In live mode, downloads the release archive and hashes it.  If the
-    upstream repo publishes a ``SHASUMS256.txt`` (or ``SHA256SUMS``)
-    manifest alongside the release assets, we prefer that: it lets us
-    cross-check the download and skip a full re-hash when the manifest
-    already contains the target asset.
+    In live mode, downloads the exact artifact consumed by each platform and
+    hashes it.  If upstream publishes a checksum manifest, we prefer that:
+    it skips a full download while still recording the digest for the
+    artifact the corresponding installer actually consumes.  This distinction
+    matters for Claude Code: Windows consumes compressed GitHub release
+    archives, while Nix consumes raw binaries from downloads.claude.ai.
     """
 
     def __init__(self, cache_dir: Path | None):
@@ -174,6 +175,8 @@ class ChecksumSource:
         self._cached_manifest: dict | None = None
         # In-memory cache of parsed upstream SHASUMS manifests, keyed by URL.
         self._manifest_cache: dict[str, dict[str, str]] = {}
+        # JSON platform manifests (for example Claude Code's raw binaries).
+        self._platform_manifest_cache: dict[str, dict[str, str]] = {}
         # Per-tool live-mode caches for the newer channels.
         #   npm:          tool_slug -> {version: "sha512-<sri>"}
         #   github:       tool_slug -> {version: {asset_name: "<sha256hex>"}}
@@ -249,6 +252,50 @@ class ChecksumSource:
         self._manifest_cache[manifest_url] = parsed
         return parsed
 
+    def _fetch_platform_manifest(self, manifest_url: str) -> dict[str, str]:
+        """
+        Fetch a JSON manifest shaped as ``{"platforms": {name: metadata}}``.
+
+        Each platform metadata object must expose a 64-character hexadecimal
+        ``checksum``.  A missing manifest returns an empty mapping so callers
+        can hash the exact artifact as a fallback; malformed manifests fail
+        closed instead of silently recording an unrelated checksum.
+        """
+        if manifest_url in self._platform_manifest_cache:
+            return self._platform_manifest_cache[manifest_url]
+
+        body = self._fetch_bytes(manifest_url)
+        if body is None:
+            self._platform_manifest_cache[manifest_url] = {}
+            return {}
+
+        try:
+            document = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"invalid JSON checksum manifest: {manifest_url}"
+            ) from exc
+
+        platforms = document.get("platforms") if isinstance(document, dict) else None
+        if not isinstance(platforms, dict):
+            raise RuntimeError(
+                f"checksum manifest has no platforms object: {manifest_url}"
+            )
+
+        parsed: dict[str, str] = {}
+        for platform, metadata in platforms.items():
+            checksum = metadata.get("checksum") if isinstance(metadata, dict) else None
+            if not isinstance(checksum, str) or re.fullmatch(
+                r"[0-9a-fA-F]{64}", checksum
+            ) is None:
+                raise RuntimeError(
+                    f"invalid checksum for platform {platform!r} in {manifest_url}"
+                )
+            parsed[str(platform)] = checksum.lower()
+
+        self._platform_manifest_cache[manifest_url] = parsed
+        return parsed
+
     def fetch_live(
         self,
         tool: dict,
@@ -259,6 +306,29 @@ class ChecksumSource:
         Live-mode fetch: download the asset (or its checksum manifest) and
         return the sha256.  Only ever called when ``--cache`` is not set.
         """
+        unix_targets = tool.get("unix_targets", {})
+        unix_url_template = tool.get("unix_download_url_template")
+        if target_key in unix_targets and unix_url_template is not None:
+            manifest_template = tool.get("unix_checksum_manifest_url_template")
+            if manifest_template is not None:
+                manifest_url = manifest_template.format(version=version)
+                checksum = self._fetch_platform_manifest(manifest_url).get(target_key)
+                if checksum is not None:
+                    return checksum
+
+            artifact_url = unix_url_template.format(
+                version=version,
+                target_key=target_key,
+            )
+            body = self._fetch_bytes(artifact_url)
+            if body is None:
+                raise RuntimeError(
+                    f"artifact not found: {artifact_url} "
+                    f"(tool={tool['tool_slug']}, version={version}, "
+                    f"target={target_key})"
+                )
+            return hashlib.sha256(body).hexdigest()
+
         asset_filename = _asset_filename(tool, target_key)
         if asset_filename is None:
             raise RuntimeError(
@@ -268,7 +338,6 @@ class ChecksumSource:
 
         # Try the upstream SHASUMS256.txt manifest first (both claude-code and
         # codex publish one alongside the release assets when they can).
-        tag_prefix = "rust-v" if tool["tool_slug"] == "codex" else "v"
         release_base = tool["download_url_template"].split("{asset}")[0].format(
             version=version
         )

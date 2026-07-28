@@ -66,7 +66,9 @@ _TAG_VERSION_RE = re.compile(r"(?:^|[-/])v?(\d+\.\d+\.\d+(?:\.\d+)?)$")
 #   and its aarch64 sibling.
 # * unix_targets: list of (nix_platform, unix_target_triple) used to build
 #   nix/agent-versions.nix per-version SHA256 entries.
-#   For claude-code the nix entries are indexed by platform only.
+#   For claude-code the nix entries are indexed by platform only and refer to
+#   the raw binaries served by downloads.claude.ai, not the compressed GitHub
+#   release archives used by the Windows development environment.
 #   For codex each entry additionally records the rust target triple.
 TOOLS: List[dict] = [
     {
@@ -82,6 +84,13 @@ TOOLS: List[dict] = [
         "nix_sha_key": "claude-code-sha256",
         "download_url_template": (
             "https://github.com/anthropics/claude-code/releases/download/v{version}/{asset}"
+        ),
+        "unix_download_url_template": (
+            "https://downloads.claude.ai/claude-code-releases/"
+            "{version}/{target_key}/claude"
+        ),
+        "unix_checksum_manifest_url_template": (
+            "https://downloads.claude.ai/claude-code-releases/{version}/manifest.json"
         ),
         # (env_key_suffix, asset_infix used in filename)
         "windows_targets": [

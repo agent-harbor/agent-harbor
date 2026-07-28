@@ -411,10 +411,10 @@
       "linux-x64" = "85e7e988a392d859f90802ca21fb26e89d3c9ab527f5ed0b08df3955e34d5c83";
     };
     "2.1.220" = {
-      "darwin-arm64" = "1c895d3d7a97cc1ebd457a2f64ba20212476de82468e4a3fc142beeee270e55e";
-      "darwin-x64" = "3c9072239f05fdd4ca6a02a58d892f2ccf0460ff7e5c94a9c88d65eb3383da16";
-      "linux-arm64" = "a4f2e93621b1521731d1f132c83f8266384403ab29e14986d67e3b4a805bf454";
-      "linux-x64" = "e69e7f72d784c243bcc377a578ad9ff8e65ae14da672fbbf9f2ba7bf47eca7ec";
+      "darwin-arm64" = "8addc857f3fe64d5a0368af9ee50321b50afb4a6918ba3ef018ab84f5dbbe081";
+      "darwin-x64" = "dca7be0aa7d3d924836d440e0c6d8e3d47ef3c8e61fa5809b54b9017170ce2f3";
+      "linux-arm64" = "159e4a51d796f3bf14677577100f7efb845611b1ceaf0c30cbd8d4650d942185";
+      "linux-x64" = "674f61f20ff306f3100cf9200e4c36c4b70278b5bef2884549819b942a89c863";
     };
   };
 
