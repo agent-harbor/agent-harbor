@@ -1476,9 +1476,11 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
     }
 
     let mut results: Vec<MatrixTestResult> = vec![];
-    // Track workspaces created in test_root_override for cleanup
-    // (temp_base directories are cleaned up automatically when dropped)
-    let mut test_root_workspaces: Vec<PathBuf> = vec![];
+    // Keep RAII guards for workspaces that must live on a provider-specific
+    // filesystem. Fixed names under a persistent AgentFS/ZFS test root survive
+    // early returns and collide with retries; TempDir gives every matrix cell a
+    // fresh path and removes it even when a later assertion fails.
+    let mut test_root_workspaces: Vec<TempDir> = vec![];
 
     for config in configs {
         info!("Testing configuration: {}", config.name);
@@ -1488,9 +1490,19 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         // create the workspace there instead of in the temp directory. This ensures
         // the repo is on the actual test filesystem where snapshots can be taken.
         let workspace = if let Some(ref root) = config.test_root_override {
-            let ws = root.join(&config.name);
-            test_root_workspaces.push(ws.clone());
-            ws
+            let workspace_guard = tempfile::Builder::new()
+                .prefix(&format!("ah-rest-matrix-{}-", config.name))
+                .tempdir_in(root)
+                .with_context(|| {
+                    format!(
+                        "create unique {} workspace below {}",
+                        config.name,
+                        root.display()
+                    )
+                })?;
+            let workspace = workspace_guard.path().to_path_buf();
+            test_root_workspaces.push(workspace_guard);
+            workspace
         } else {
             temp_base.path().join(&config.name)
         };
@@ -1661,22 +1673,6 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
     info!("");
     info!("Summary: {} passed, {} failed", passed, failed);
     info!("=== End Matrix Results ===");
-
-    // Clean up workspaces created in test_root_override directories
-    // (temp_base workspaces are automatically cleaned up when dropped)
-    for workspace in &test_root_workspaces {
-        if workspace.exists() {
-            if let Err(e) = std::fs::remove_dir_all(workspace) {
-                warn!(
-                    "Failed to clean up test workspace {}: {}",
-                    workspace.display(),
-                    e
-                );
-            } else {
-                debug!("Cleaned up test workspace: {}", workspace.display());
-            }
-        }
-    }
 
     // Test passes only if all executed configurations passed
     assert!(

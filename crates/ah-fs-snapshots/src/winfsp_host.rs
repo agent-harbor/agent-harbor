@@ -410,10 +410,7 @@ impl Drop for WinFspHost {
 /// root equal to the workspace, which is what the branch's stripped
 /// `workspace_prefix` requires for read-through.  See
 /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`.
-fn resolve_host_workspace_root(
-    workspace_override: Option<&Path>,
-    cwd: &Path,
-) -> Option<PathBuf> {
+fn resolve_host_workspace_root(workspace_override: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
     match workspace_override {
         Some(ws) => Some(ws.to_path_buf()),
         None => agentfs_core::workspace::detect_workspace_root(cwd),
@@ -971,11 +968,8 @@ mod workspace_root_tests {
         fs::create_dir_all(ws.join("sibling-b").join(".git")).unwrap();
         // The sandboxed repo is a *nested* single repo (mirrors
         // `…\bench-repos\nim-bootstrap`).
-        let nested_repo = ws
-            .join(".repo")
-            .join("projects")
-            .join("bench-repos")
-            .join("nim-bootstrap");
+        let nested_repo =
+            ws.join(".repo").join("projects").join("bench-repos").join("nim-bootstrap");
         fs::create_dir_all(nested_repo.join(".git")).unwrap();
 
         let ws_canon = fs::canonicalize(&ws).unwrap();

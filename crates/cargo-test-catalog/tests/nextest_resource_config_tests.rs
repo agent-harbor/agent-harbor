@@ -40,6 +40,10 @@ const DELEGATED_AGENT_LIFECYCLE_SELECTOR: &str =
 const AGENTFS_INTERPOSE_CASE_SELECTOR: &str = "package(agentfs) & test(/case_1_interpose/)";
 const AGENTFS_CORE_FD_SELECTOR: &str = "package(agentfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)";
 const AGENTFS_SHARED_MOUNT_SELECTOR: &str = "package(agentfs) & test(/case_[2345]_/)";
+const REST_AGENTFS_SHARED_MOUNT_SELECTORS: &[&str] = &[
+    "binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)",
+    "binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)",
+];
 const BROWSER_PROFILE_COOKIE_SELECTOR: &str =
     "package(agent-browser-profiles-utils) & test(/cookie_check::tests::/)";
 const SCHEDULED_TASKS_TOOLS_SELECTOR: &str =
@@ -1574,6 +1578,14 @@ fn agentfs_interpose_and_passthrough_fd_tests_are_queued_before_process_start() 
 fn agentfs_shared_mount_tests_are_queued_before_process_start() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
+    let log = write_resource_config_log(
+        &root,
+        "agentfs-shared-mount",
+        format!(
+            "group=agentfs-shared-mount\nprofiles=default,single\nselectors={:#?}\n",
+            REST_AGENTFS_SHARED_MOUNT_SELECTORS
+        ),
+    );
 
     let max_threads = config
         .get("test-groups")
@@ -1582,21 +1594,102 @@ fn agentfs_shared_mount_tests_are_queued_before_process_start() {
         .and_then(toml::Value::as_table)
         .and_then(|group| group.get("max-threads"))
         .and_then(toml::Value::as_integer)
-        .expect("agentfs-shared-mount group must declare max-threads");
-    assert_eq!(
-        max_threads, 1,
-        "FUSE/FSKit tests sharing pre-existing mounts must be serialized under \
-         full-suite I/O load; otherwise strict permission tests can surface EIO \
-         from the transport instead of the expected POSIX errno"
-    );
+        .unwrap_or_else(|| {
+            panic_with_log("agentfs-shared-mount group must declare max-threads", &log)
+        });
+    if max_threads != 1 {
+        panic_with_log(
+            &format!(
+                "FUSE/FSKit tests sharing pre-existing mounts must be serialized; \
+                 expected max-threads=1, got {max_threads}"
+            ),
+            &log,
+        );
+    }
 
     for profile in ["default", "single"] {
         let filter = filter_for_group(&config, profile, "agentfs-shared-mount");
-        assert!(
-            filter.contains(AGENTFS_SHARED_MOUNT_SELECTOR),
-            "profile.{profile} agentfs-shared-mount filter is missing \
-             {AGENTFS_SHARED_MOUNT_SELECTOR}; filter:\n{filter}"
-        );
+        for selector in std::iter::once(AGENTFS_SHARED_MOUNT_SELECTOR)
+            .chain(REST_AGENTFS_SHARED_MOUNT_SELECTORS.iter().copied())
+        {
+            if !filter.contains(selector) {
+                panic_with_log(
+                    &format!(
+                        "profile.{profile} agentfs-shared-mount filter is missing \
+                         {selector}; filter:\n{filter}"
+                    ),
+                    &log,
+                );
+            }
+        }
+
+        let overrides = profile_overrides(&config, profile);
+        let rest_override_index = overrides
+            .iter()
+            .position(|override_table| {
+                override_table.get("test-group").and_then(toml::Value::as_str)
+                    == Some("agentfs-shared-mount")
+                    && override_table.get("filter").and_then(toml::Value::as_str).is_some_and(
+                        |filter| {
+                            REST_AGENTFS_SHARED_MOUNT_SELECTORS
+                                .iter()
+                                .all(|selector| filter.contains(selector))
+                        },
+                    )
+            })
+            .unwrap_or_else(|| {
+                panic_with_log(
+                    &format!(
+                        "profile.{profile} must assign both REST AgentFS mount \
+                         scenarios to agentfs-shared-mount in one narrow override"
+                    ),
+                    &log,
+                )
+            });
+
+        if profile == "default" {
+            // Both broad selectors also match one of these tests. The narrow
+            // resource override must precede them because nextest applies the
+            // first matching override.
+            for (description, broad_index) in [
+                (
+                    "sandboxed matrix",
+                    overrides.iter().position(|override_table| {
+                        override_table
+                            .get("filter")
+                            .and_then(toml::Value::as_str)
+                            .is_some_and(|filter| filter.contains(BROAD_SANDBOXED_MATRIX_SELECTOR))
+                    }),
+                ),
+                (
+                    "ACP spawn-heavy",
+                    overrides.iter().position(|override_table| {
+                        override_table.get("filter").and_then(toml::Value::as_str).is_some_and(
+                            |filter| {
+                                filter.contains("binary(/^(agent_session_capture_matrix|")
+                                    && filter.contains("rest_api_sandbox_matrix")
+                            },
+                        )
+                    }),
+                ),
+            ] {
+                let broad_index = broad_index.unwrap_or_else(|| {
+                    panic_with_log(
+                        &format!("default profile is missing the broad {description} override"),
+                        &log,
+                    )
+                });
+                if rest_override_index >= broad_index {
+                    panic_with_log(
+                        &format!(
+                            "default REST AgentFS override index {rest_override_index} must \
+                             precede {description} override index {broad_index}"
+                        ),
+                        &log,
+                    );
+                }
+            }
+        }
     }
 }
 
