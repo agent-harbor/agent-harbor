@@ -5,7 +5,7 @@
 # compatibility window. Refresh this file from the vendor release APIs whenever
 # scripts/discover-agent-versions.py reports a new release.
 {
-  claude-code-default = "2.1.207";
+  claude-code-default = "2.1.220";
   claude-code = [
     "2.1.140"
     "2.1.141"
@@ -64,6 +64,7 @@
     "2.1.205"
     "2.1.206"
     "2.1.207"
+    "2.1.220"
   ];
 
   claude-code-sha256 = {
@@ -408,6 +409,12 @@
       "darwin-x64" = "8a4355d251a60c90d8cf08f32fdb22a8157dd3d085542f95d0da0475f9a2c57c";
       "linux-arm64" = "8bc14a284065383460f37981d724b8f7aa7ca93c9849d2fe367e08f03383f454";
       "linux-x64" = "85e7e988a392d859f90802ca21fb26e89d3c9ab527f5ed0b08df3955e34d5c83";
+    };
+    "2.1.220" = {
+      "darwin-arm64" = "1c895d3d7a97cc1ebd457a2f64ba20212476de82468e4a3fc142beeee270e55e";
+      "darwin-x64" = "3c9072239f05fdd4ca6a02a58d892f2ccf0460ff7e5c94a9c88d65eb3383da16";
+      "linux-arm64" = "a4f2e93621b1521731d1f132c83f8266384403ab29e14986d67e3b4a805bf454";
+      "linux-x64" = "e69e7f72d784c243bcc377a578ad9ff8e65ae14da672fbbf9f2ba7bf47eca7ec";
     };
   };
 
