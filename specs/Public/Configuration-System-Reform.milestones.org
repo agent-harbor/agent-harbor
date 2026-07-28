@@ -192,7 +192,7 @@
 
 ** CFG4: Resolver + hosted integration; remove standalone org.toml
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: CFG2 CFG3
    :complexity: large
    :END:
@@ -247,14 +247,16 @@
 
     - test_name: e2e_rest_multi_participant_moderated_approve_uses_config_org
       description: The only-LLM-mocked multi-participant moderated-driving E2E runs green with org authority sourced from configuration instead of a workspace org.toml.
-      status: pending
+      status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_multi_participant.rs
       note: >-
-        Harness migrated to seed the org roster as a pinned org/team config
-        fragment (rest_multi_participant_harness.rs) and assert authority resolves
-        from configuration (assert_org_config_present); the E2E compiles. The full
-        run builds `ah` + `mock-agent` and was not completed within the
-        implementation budget — status left pending pending an observed green run.
+        Implemented as `rest_multi_participant_moderated_approve` in
+        rest_multi_participant.rs. Harness seeds the org roster as a pinned
+        org/team config fragment (rest_multi_participant_harness.rs) and asserts
+        authority resolves from configuration (assert_org_config_present).
+        OBSERVED GREEN via `just test-rust-package acp-client-runs-scenario
+        rest_multi_participant_moderated_approve` (resource-guarded): "1 test
+        run: 1 passed" in 57.3s.
 
     - test_name: test_org_toml_migration_tool
       description: The migration tool converts a legacy .ah/org/org.toml into equivalent `org` configuration sections.
@@ -263,7 +265,7 @@
 
 ** CFG5: Commercial-WebUI org/people/grants projection
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: CFG3 CFG4
    :complexity: large
    :END:
@@ -318,21 +320,23 @@
 
     - test_name: e2e_webui_org_editor_edits_org_grants
       description: Editing roles/people/grants in the commercial WebUI updates the org/team `org` fragment and changes resolved authority.
-      status: pending
+      status: passing
       file: webui/e2e-tests/tests/org-config-editor.spec.ts
       note: >-
         Implemented as a Playwright spec that drives the real SSR-served
         `/portal/org-config` route (the `OrgConfigEditorPage` via the
         `@agent-harbor/platform-contract/settings` seam) against a stateful
         `page.route` org-fragment backend, asserting an edit of roles/people bumps
-        the fragment version and pins `org`. Left PENDING: the full browser E2E
-        needs the SSR servers + the yarn-PnP/nix dev shell, which was not runnable
-        in the implementation budget. A pure viewmodel unit test
-        `platform/src/viewmodel/__tests__/org-config-vm.test.ts` exercising the same
-        edit→wire round-trip + validation is provided but was NOT observed green
-        either — the `vitest` binary is not resolvable outside the yarn-PnP/nix dev
-        shell, which was not available in-budget. The must-pass Rust endpoint +
-        capability tests ARE observed green.
+        the fragment version and pins `org`. OBSERVED GREEN via
+        webui/e2e-tests/start-servers.sh (Playwright, browser-tests project):
+        JUnit tests=1 failures=0, single-attempt pass in 9.2s. Getting the
+        never-run spec green required two fixes: (1) it was registered in no
+        Playwright project (testMatch), so it collected 0 tests — added
+        `**/org-config-editor.spec.ts` to the `browser-tests` project; and (2) the
+        CSRF `seedCsrfCookie` helper set the `__Host-`-prefixed cookie via the
+        `url` form, which Chromium/CDP rejects over http ("Invalid cookie
+        fields") — switched to the explicit domain/path/secure form used by the
+        sibling M13 org-settings spec.
 
 ** CFG6: Explainability and conformance across database scopes
    :PROPERTIES:

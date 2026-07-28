@@ -158,7 +158,23 @@ async function installFragmentBackend(page: Page, state: FragmentState): Promise
 /** Seed the readable CSRF mirror cookie so the client echoes it on mutations. */
 async function seedCsrfCookie(page: Page, baseURL: string | undefined): Promise<void> {
   const url = new URL(baseURL ?? 'http://localhost:3000');
-  await page.context().addCookies([{ name: '__Host-ah_csrf', value: CSRF, url: url.origin }]);
+  // Use the explicit domain/path/secure form (mirroring the M13 org-settings
+  // spec) rather than the `url` form: Chromium's CDP `Storage.setCookies`
+  // rejects a `__Host-`-prefixed cookie supplied via `url` on an http origin
+  // ("Invalid cookie fields"), because the `__Host-` prefix mandates
+  // `secure: true`. Setting `secure` explicitly with a bare domain/path is
+  // accepted over the http SSR harness and still satisfies the client's
+  // readable-mirror CSRF contract.
+  await page.context().addCookies([
+    {
+      name: '__Host-ah_csrf',
+      value: CSRF,
+      domain: url.hostname,
+      path: '/',
+      secure: true,
+      sameSite: 'Lax',
+    },
+  ]);
 }
 
 test.describe('CFG5 org/people/grants editor', () => {

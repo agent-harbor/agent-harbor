@@ -290,6 +290,14 @@ export default defineConfig({
         // stateful CSRF-checked in-test org-settings + deletion-job doubles
         // installed via `page.route`.
         '**/org-settings.spec.ts',
+        // CFG5 (Configuration-System Reform): the org/people/grants editor —
+        // editing roles/people/grants in the commercial WebUI writes the org
+        // configuration fragment and pins `org.*` at the org/team layer (bumping
+        // the fragment version), driven against the real SSR /portal/org-config
+        // route with a stateful CSRF-checked org-fragment double installed via
+        // `page.route`. Mirrors the CFG5 backend handlers in
+        // platform/crates/ah-platform-api/src/org_config_handlers.rs.
+        '**/org-config-editor.spec.ts',
         // Specs that carry `@accessibility`-tagged tests. Each spec's
         // beforeEach seeds the required mock data via MockServerClient
         // so the relevant card mounts; the underlying component
