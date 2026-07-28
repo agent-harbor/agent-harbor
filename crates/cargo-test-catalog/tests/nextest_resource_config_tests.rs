@@ -2387,7 +2387,11 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
 666 1 {}/target/debug/ah agent record --out-file /home/test/.aht-deadbeef/run-123/.tmpE/native_tui_question.ahr --headless -- qwen --yolo
 777 1 /home/test/other-worktree/target/debug/ah agent record --out-file /home/test/.aht-{hash}/run-123/.tmpF/native_tui_question.ahr --headless -- qwen --yolo
 888 1 {}/target/debug/ah agent record --out-file /home/test/manual-recording.ahr --headless -- qwen --yolo
+990 1 {}/target/release/ah-fs-snapshots-daemon --socket-path /run/user/1000/agentfsd/agent-harbor-{hash}/ah-fs-snapshots-daemon --log-dir /run/user/1000/agentfsd/agent-harbor-{hash}/logs
+999 1 {}/target/debug/ah-fs-snapshots-daemon --socket-path /tmp/test-daemon.sock --log-dir target/test-logs/ah-cli-task/daemon
 ",
+        root.display(),
+        root.display(),
         root.display(),
         root.display(),
         root.display()
@@ -2411,7 +2415,9 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Cleaning stale Agent Harbor test processes during unit-test: 111 222 555"),
+        stderr.contains(
+            "Cleaning stale Agent Harbor test processes during unit-test: 111 222 555 999"
+        ),
         "dry run should select only worktree-owned temp processes; stderr={stderr}"
     );
     assert!(
@@ -2419,8 +2425,9 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
             && !stderr.contains("444")
             && !stderr.contains("666")
             && !stderr.contains("777")
-            && !stderr.contains("888"),
-        "dry run must ignore other hashes, other worktrees, and non-test processes; stderr={stderr}"
+            && !stderr.contains("888")
+            && !stderr.contains("990"),
+        "dry run must ignore other hashes, other worktrees, and persistent development processes; stderr={stderr}"
     );
 }
 
