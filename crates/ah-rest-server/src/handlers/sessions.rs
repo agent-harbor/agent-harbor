@@ -403,7 +403,7 @@ fn choose_base_time(
     events: &[SessionEvent],
     snapshots: &[SnapshotMetadata],
 ) -> DateTime<Utc> {
-    let mut candidates = vec![session.created_at];
+    let mut candidates = vec![session.created_at()];
     if let Some(started_at) = session.session.started_at {
         candidates.push(started_at);
     }
@@ -1039,10 +1039,10 @@ fn reconcile_internal_session_with_events(
     reconcile_session_with_event_summary(&mut internal.session, &summary);
     reconcile_session_with_live_recorder_process(&mut internal.session);
     if let Some(started_at) = internal.session.started_at {
-        internal.created_at = internal.created_at.min(started_at);
+        internal.session.created_at = internal.session.created_at.min(started_at);
     }
     if let Some(latest_event_at) = summary.latest_event_at {
-        internal.updated_at = internal.updated_at.max(latest_event_at);
+        internal.touch_at_least(latest_event_at);
     }
     internal.events = events;
     internal
@@ -1619,6 +1619,8 @@ fn legacy_internal_session_from_summary(
             sandbox: None,
             llm_provider: None,
             status,
+            created_at: started_at.unwrap_or(now),
+            updated_at: ended_at.unwrap_or(now),
             started_at,
             ended_at,
             parent_session_ids: Vec::new(),
@@ -1635,8 +1637,6 @@ fn legacy_internal_session_from_summary(
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
         },
-        created_at: started_at.unwrap_or(now),
-        updated_at: ended_at.unwrap_or(now),
         logs: Vec::new(),
         events: Vec::new(),
         observed_timeline: None,
@@ -2530,6 +2530,8 @@ pub async fn create_session(
             sandbox: request.sandbox.clone(),
             llm_provider: None,
             status: SessionStatus::Queued,
+            created_at: now,
+            updated_at: now,
             started_at: Some(now),
             ended_at: None,
             parent_session_ids: parent_session_ids.clone(),
@@ -2546,8 +2548,6 @@ pub async fn create_session(
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
         },
-        created_at: now,
-        updated_at: now,
         logs: Vec::new(),
         events: Vec::new(),
         observed_timeline: None,
@@ -3097,6 +3097,8 @@ async fn create_session_branch_from_request(
         sandbox: parent.session.sandbox.clone(),
         llm_provider: parent.session.llm_provider.clone(),
         status: SessionStatus::Queued,
+        created_at: now,
+        updated_at: now,
         started_at: None,
         ended_at: None,
         parent_session_ids: vec![parent_session_id.to_string()],
@@ -3121,8 +3123,6 @@ async fn create_session_branch_from_request(
 
     let child_internal = InternalSession {
         session: child_session,
-        created_at: now,
-        updated_at: now,
         logs: vec![],
         events: vec![status_event],
         observed_timeline: None,
@@ -3456,7 +3456,7 @@ pub async fn create_session_checkpoint(
         internal_session.session.base_snapshot = base_snapshot.clone();
     }
     internal_session.session.head_snapshot = Some(snapshot_ref.clone());
-    internal_session.updated_at = Utc::now();
+    internal_session.touch();
     state
         .session_store
         .update_session(&session_id, &internal_session)
@@ -8657,8 +8657,6 @@ mod tests {
 
         let parent = InternalSession {
             session: parent_session,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: Some(timeline),
@@ -8785,6 +8783,8 @@ mod tests {
             sandbox: None,
             llm_provider: None,
             status,
+            created_at: started_at,
+            updated_at: started_at,
             started_at: Some(started_at),
             ended_at: None,
             parent_session_ids: Vec::new(),
@@ -8817,10 +8817,9 @@ mod tests {
             started_at,
         );
         session.ended_at = Some(completed_at);
+        session.updated_at = completed_at;
         let internal = InternalSession {
             session,
-            created_at: started_at,
-            updated_at: completed_at,
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: None,
@@ -8917,10 +8916,9 @@ mod tests {
             started_at,
         );
         session.ended_at = Some(stopped_at);
+        session.updated_at = stopped_at;
         let internal = InternalSession {
             session,
-            created_at: started_at,
-            updated_at: stopped_at,
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: None,
@@ -9225,8 +9223,6 @@ mod tests {
                 SessionStatus::Running,
                 started_at,
             ),
-            created_at: started_at,
-            updated_at: started_at,
             logs: Vec::new(),
             events: vec![event.clone()],
             observed_timeline: None,

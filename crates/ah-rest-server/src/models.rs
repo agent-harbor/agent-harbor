@@ -172,8 +172,6 @@ fn session_event_key(event: &SessionEvent) -> Option<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalSession {
     pub session: Session,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
     pub logs: Vec<LogEntry>,
     pub events: Vec<SessionEvent>,
     /// Observed event timeline for session forking support.
@@ -194,6 +192,41 @@ pub struct InternalSession {
     /// succeeds. `None` for single-host tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fleet_assignment: Option<ah_rest_api_contract::FleetAssignment>,
+}
+
+impl InternalSession {
+    /// Creation timestamp of the wrapped contract session.
+    ///
+    /// `created_at`/`updated_at` used to be duplicated on `InternalSession`
+    /// alongside the contract [`Session`]; they now live solely on the contract
+    /// type (which serialises them as `createdAt`/`updatedAt` per
+    /// `specs/Public/REST-Service/API.md`) so the wire value and the value the
+    /// server sorts/ages by can never drift apart.
+    pub fn created_at(&self) -> DateTime<Utc> {
+        self.session.created_at
+    }
+
+    /// Timestamp of the last mutation applied to this session.
+    pub fn updated_at(&self) -> DateTime<Utc> {
+        self.session.updated_at
+    }
+
+    /// Mark the session as mutated right now.
+    pub fn touch(&mut self) {
+        self.session.updated_at = Utc::now();
+    }
+
+    /// Mark the session as mutated at an explicit instant.
+    pub fn touch_at(&mut self, at: DateTime<Utc>) {
+        self.session.updated_at = at;
+    }
+
+    /// Advance `updated_at` only if `at` is newer than the current value.
+    pub fn touch_at_least(&mut self, at: DateTime<Utc>) {
+        if at > self.session.updated_at {
+            self.session.updated_at = at;
+        }
+    }
 }
 
 fn starting_point_snapshot_reference(id: &str) -> SnapshotReference {
@@ -734,6 +767,8 @@ impl SessionStore for InMemorySessionStore {
                     sandbox: request.sandbox.clone(),
                     llm_provider: request.llm_provider.clone(),
                     status: SessionStatus::Queued,
+                    created_at: now,
+                    updated_at: now,
                     started_at: None,
                     ended_at: None,
                     parent_session_ids: request.parent_session_id.iter().cloned().collect(),
@@ -754,8 +789,6 @@ impl SessionStore for InMemorySessionStore {
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
                 let internal_session = InternalSession {
                     session,
-                    created_at: now,
-                    updated_at: now,
                     logs: vec![],
                     events: vec![status_event.clone()],
                     observed_timeline: None, // Timeline is populated when command tracing is enabled
@@ -826,6 +859,12 @@ impl SessionStore for InMemorySessionStore {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()> {
+        // Every persisted write is a mutation, so stamp `updated_at` here: this
+        // is the single choke point that all status transitions, workspace
+        // metadata edits and executor progress updates funnel through.
+        let mut stamped = session.clone();
+        stamped.touch();
+        let session = &stamped;
         let mut sessions = self.sessions.write().await;
         let previous = sessions.get(session_id).map(|existing| existing.session.status.clone());
         sessions.insert(session_id.to_string(), session.clone());
@@ -922,7 +961,7 @@ impl SessionStore for InMemorySessionStore {
         let message = log.message.clone();
         if let Some(session) = sessions.get_mut(_session_id) {
             session.logs.push(log.clone());
-            session.updated_at = Utc::now();
+            session.touch();
         }
         drop(sessions);
         self.push_event(
@@ -987,7 +1026,7 @@ impl SessionStore for InMemorySessionStore {
                     if let Some(parent) = sessions.get_mut(&parent_id) {
                         parent_event_idx = Some(parent.events.len() as u32);
                         parent.events.push(wrapped.clone());
-                        parent.updated_at = Utc::now();
+                        parent.touch();
                     }
                     drop(sessions);
                     if let Some(idx) = parent_event_idx {
@@ -1035,7 +1074,7 @@ impl SessionStore for InMemorySessionStore {
         let mut sessions = self.sessions.write().await;
         if let Some(session) = sessions.get_mut(session_id) {
             session.observed_timeline = Some(timeline);
-            session.updated_at = Utc::now();
+            session.touch();
         }
         Ok(())
     }
@@ -1072,7 +1111,7 @@ impl InMemorySessionStore {
         let event_idx = if let Some(session) = sessions.get_mut(session_id) {
             let idx = session.events.len() as u32;
             session.events.push(event.clone());
-            session.updated_at = Utc::now();
+            session.touch();
             idx
         } else {
             0
@@ -1118,7 +1157,7 @@ impl InMemorySessionStore {
                     if let Some(parent) = sessions.get_mut(&parent_id) {
                         parent_event_idx = Some(parent.events.len() as u32);
                         parent.events.push(wrapped.clone());
-                        parent.updated_at = Utc::now();
+                        parent.touch();
                     }
                     drop(sessions);
                     if let Some(idx) = parent_event_idx {
@@ -1404,6 +1443,18 @@ impl DatabaseSessionStore {
         });
 
         let session_id = record.id.clone();
+        // `sessions` rows persist `started_at`/`ended_at` but no dedicated
+        // creation/mutation columns, so rehydrated sessions anchor `createdAt`
+        // to the persisted start and `updatedAt` to the persisted end (falling
+        // back to the start while the session is still open).
+        let started_at: DateTime<Utc> = DateTime::parse_from_rfc3339(&record.started_at)
+            .map(|ts| ts.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let ended_at: Option<DateTime<Utc>> = record.ended_at.as_deref().map(|value| {
+            DateTime::parse_from_rfc3339(value)
+                .map(|ts| ts.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now())
+        });
         let parent_session_ids = record
             .parent_session_ids
             .as_deref()
@@ -1503,14 +1554,10 @@ impl DatabaseSessionStore {
                 // TODO: Persist and retrieve llm_provider from database
                 llm_provider: None,
                 status: Self::string_to_session_status(&record.status),
-                started_at: Some(
-                    DateTime::parse_from_rfc3339(&record.started_at)
-                        .unwrap_or_else(|_| Utc::now().into())
-                        .into(),
-                ),
-                ended_at: record.ended_at.map(|s| {
-                    DateTime::parse_from_rfc3339(&s).unwrap_or_else(|_| Utc::now().into()).into()
-                }),
+                created_at: started_at,
+                updated_at: ended_at.unwrap_or(started_at),
+                started_at: Some(started_at),
+                ended_at,
                 parent_session_ids,
                 continues_from: record.continues_from,
                 forked_from,
@@ -1525,8 +1572,6 @@ impl DatabaseSessionStore {
                     logs: format!("/api/v1/sessions/{}/logs", session_id),
                 },
             },
-            created_at: Utc::now(), // TODO: Track creation time
-            updated_at: Utc::now(),
             logs: vec![],            // TODO: Implement log storage
             events: vec![],          // TODO: Implement event storage
             observed_timeline: None, // Timeline is populated when command tracing is enabled
@@ -1772,7 +1817,7 @@ impl DatabaseSessionStore {
             let mut sessions = self.sessions.write().await;
             if let Some(session) = sessions.get_mut(session_id) {
                 session.events.push(event.clone());
-                session.updated_at = Utc::now();
+                session.touch();
             }
         }
 
@@ -1914,7 +1959,7 @@ impl DatabaseSessionStore {
         self.events.write().await.insert(session_id.to_string(), events.to_vec());
         if let Some(session) = self.sessions.write().await.get_mut(session_id) {
             session.events = events.to_vec();
-            session.updated_at = Utc::now();
+            session.touch();
         }
     }
 }
@@ -1989,6 +2034,8 @@ impl SessionStore for DatabaseSessionStore {
                         sandbox: request.sandbox.clone(),
                         llm_provider: request.llm_provider.clone(),
                         status: SessionStatus::Queued,
+                        created_at: now,
+                        updated_at: now,
                         started_at: None,
                         ended_at: None,
                         parent_session_ids: request.parent_session_id.iter().cloned().collect(),
@@ -2005,8 +2052,6 @@ impl SessionStore for DatabaseSessionStore {
                             logs: format!("/api/v1/sessions/{}/logs", session_id),
                         },
                     },
-                    created_at: now,
-                    updated_at: now,
                     logs: vec![],
                     events: vec![status_event.clone()],
                     observed_timeline: None,
@@ -2278,6 +2323,12 @@ impl SessionStore for DatabaseSessionStore {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()> {
+        // Every persisted write is a mutation, so stamp `updated_at` here: this
+        // is the single choke point that all status transitions, workspace
+        // metadata edits and executor progress updates funnel through.
+        let mut stamped = session.clone();
+        stamped.touch();
+        let session = &stamped;
         let tenant = self.tenant_context_for_session_record(session_id, Some(session)).await?;
 
         // Update the in-memory cache
@@ -2628,7 +2679,7 @@ impl SessionStore for DatabaseSessionStore {
             let mut sessions = self.sessions.write().await;
             if let Some(session) = sessions.get_mut(session_id) {
                 session.logs.push(log);
-                session.updated_at = Utc::now();
+                session.touch();
             }
         }
         self.push_event(
@@ -3569,6 +3620,8 @@ mod tests {
                 sandbox: None,
                 llm_provider: None,
                 status: SessionStatus::Running,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
                 started_at: Some(now),
                 ended_at: None,
                 parent_session_ids: Vec::new(),
@@ -3585,8 +3638,6 @@ mod tests {
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
             },
-            created_at: now,
-            updated_at: now,
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: None,
@@ -4113,7 +4164,7 @@ mod tests {
             .get_session(&session_id)
             .await?
             .expect("cached session before log")
-            .updated_at;
+            .updated_at();
         let log_ts = DateTime::parse_from_rfc3339("2026-07-05T20:39:00Z")?.with_timezone(&Utc);
 
         store
@@ -4144,7 +4195,7 @@ mod tests {
 
         let cached = store.get_session(&session_id).await?.expect("cached session after log");
         assert!(
-            cached.updated_at > before,
+            cached.updated_at() > before,
             "live log activity should refresh cached session.updated_at"
         );
 

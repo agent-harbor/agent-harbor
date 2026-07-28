@@ -422,6 +422,8 @@ mod tests {
             sandbox: None,
             llm_provider: None,
             status: SessionStatus::Completed,
+            created_at: Utc.with_ymd_and_hms(2026, 5, 13, 9, 0, 0).unwrap(),
+            updated_at: Utc.with_ymd_and_hms(2026, 5, 13, 9, 5, 0).unwrap(),
             started_at: Some(Utc.with_ymd_and_hms(2026, 5, 13, 9, 0, 0).unwrap()),
             ended_at: Some(Utc.with_ymd_and_hms(2026, 5, 13, 9, 5, 0).unwrap()),
             parent_session_ids: Vec::new(),

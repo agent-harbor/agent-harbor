@@ -7502,6 +7502,8 @@
           "workspace",
           "vcs",
           "status",
+          "createdAt",
+          "updatedAt",
           "links"
         ],
         "properties": {
@@ -7532,6 +7534,11 @@
               "null"
             ],
             "description": "If this session is a compaction continuation, the session it continues from.\n\nDistinct from `parent_session_ids`: continuations represent the same logical\nsession split due to context window limits, not a fork in the DAG."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Wall-clock time the session record was created.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/Public/REST-Service/API.md`, which lists `createdAt`\nalongside `id`/`status`/`prompt`. Always present - distinct from\n[`Session::started_at`], which only becomes `Some` once the agent\nactually begins executing."
           },
           "ended_at": {
             "type": [
@@ -7642,6 +7649,11 @@
           },
           "task": {
             "$ref": "#/components/schemas/TaskInfo"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Wall-clock time the session record was last mutated.\n\nPart of the standard session object per the \"Session Object Structure\"\nsection of `specs/Public/REST-Service/API.md`. Equals `created_at` at\nconstruction and is advanced by every server-side mutation choke point\n(status transitions, event/log appends, liveness refreshes) via\n`InternalSession::touch`."
           },
           "vcs": {
             "$ref": "#/components/schemas/VcsInfo"

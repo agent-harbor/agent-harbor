@@ -1167,6 +1167,7 @@ Auth: same as other session endpoints (API key/JWT/tenant scoped). Intended for 
     "repo": { ... },
     "agent": { ... },
     "createdAt": "2025-01-01T11:00:00Z",
+    "updatedAt": "2025-01-01T12:15:00Z",
     "completedAt": "2025-01-01T12:15:00Z",
     "changes": {
       "files_changed": 3,

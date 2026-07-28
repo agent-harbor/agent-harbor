@@ -15,9 +15,10 @@
  */
 
 import { test, expect, Page } from '@playwright/test';
+import { quotasFixtureTenantId } from '../../test-helpers/admin-api-fixtures';
 
-// These tests require the Admin API backend to be running.
-// Skip until the backend is integrated.
+// These tests drive the real Admin API backend (crates/ah-admin-api), which
+// start-servers.sh boots alongside the mock REST API.
 test.describe('Quota Update Reflects Immediately', () => {
   // Use serial mode to avoid test interference
   test.describe.configure({ mode: 'serial' });
@@ -25,8 +26,9 @@ test.describe('Quota Update Reflects Immediately', () => {
   // Increase timeout for admin UI tests
   test.setTimeout(60000);
 
-  // Test tenant ID - would be created in a beforeAll hook with real backend
-  const testTenantId = 'test-tenant-id';
+  // Tenant seeded by the harness through the real admin API. The backend parses
+  // this path segment as a UUID, so a made-up id is not usable.
+  const testTenantId = quotasFixtureTenantId();
 
   /**
    * Helper to navigate to tenant quotas page.
@@ -37,14 +39,12 @@ test.describe('Quota Update Reflects Immediately', () => {
   }
 
   test('should display quota editor form', async ({ page }) => {
-    // Use a mock tenant ID - in reality would need backend setup
-    await page.goto('/admin/tenants/test-id/quotas');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToQuotas(page, testTenantId);
 
     // Verify quota editor header is visible (always rendered)
     await expect(page.locator('h2:has-text("Resource Quotas")')).toBeVisible();
 
-    // Wait for loading to complete (API call will fail, but form still renders)
+    // Wait for the quota fetch to settle before asserting on the form
     await expect(page.locator('text=Loading quotas...')).toBeHidden({ timeout: 30000 });
 
     // After loading completes, the form fields should be visible
@@ -55,8 +55,7 @@ test.describe('Quota Update Reflects Immediately', () => {
   });
 
   test('should toggle unlimited checkbox', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/quotas');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToQuotas(page, testTenantId);
 
     // Find the first unlimited checkbox
     const unlimitedCheckbox = page.locator('input[type="checkbox"]').first();
@@ -80,8 +79,7 @@ test.describe('Quota Update Reflects Immediately', () => {
   });
 
   test('should allow entering quota values', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/quotas');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToQuotas(page, testTenantId);
 
     // Find and uncheck the first unlimited checkbox
     const unlimitedCheckboxes = page.locator('input[type="checkbox"]');
@@ -94,8 +92,7 @@ test.describe('Quota Update Reflects Immediately', () => {
   });
 
   test('should accept storage values with units', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/quotas');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToQuotas(page, testTenantId);
 
     // Find the storage unlimited checkbox (second checkbox typically)
     const unlimitedCheckboxes = page.locator('input[type="checkbox"]');
@@ -108,8 +105,7 @@ test.describe('Quota Update Reflects Immediately', () => {
   });
 
   test('should validate numeric inputs', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/quotas');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToQuotas(page, testTenantId);
 
     // Uncheck unlimited for requests
     const unlimitedCheckboxes = page.locator('input[type="checkbox"]');
@@ -127,11 +123,8 @@ test.describe('Quota Update Reflects Immediately', () => {
     // HTML5 number inputs typically don't allow entering values below min
   });
 
-  // Skip: The SSR dev server becomes slow after multiple serial test page loads
-  // due to accumulated session-polling requests from prior pages.
-  // Re-enable once the admin API backend is integrated (so the mock server handles these).
-  test.skip('should have reset button', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/quotas', { waitUntil: 'domcontentloaded' });
+  test('should have reset button', async ({ page }) => {
+    await navigateToQuotas(page, testTenantId);
 
     // Wait for the form to render (loading must complete first)
     const resetButton = page.locator('button:has-text("Reset")');
@@ -151,8 +144,7 @@ test.describe('Quota Update Reflects Immediately', () => {
     await expect(unlimitedCheckboxes.first()).toBeChecked();
   });
 
-  test.skip('should save quota changes successfully', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should save quota changes successfully', async ({ page }) => {
     await navigateToQuotas(page, testTenantId);
 
     // Uncheck unlimited for requests
@@ -170,8 +162,7 @@ test.describe('Quota Update Reflects Immediately', () => {
     await expect(page.locator('text=Quotas updated successfully')).toBeVisible({ timeout: 10000 });
   });
 
-  test.skip('should persist quota changes after navigation', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should persist quota changes after navigation', async ({ page }) => {
     await navigateToQuotas(page, testTenantId);
 
     // Set a specific quota value
@@ -199,8 +190,7 @@ test.describe('Quota Update Reflects Immediately', () => {
   });
 
   test('should show loading state while saving', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/quotas');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToQuotas(page, testTenantId);
 
     // Find save button
     const saveButton = page.locator('button:has-text("Save Quotas")');
@@ -212,8 +202,7 @@ test.describe('Quota Update Reflects Immediately', () => {
   });
 
   test('should navigate between tabs correctly', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/quotas');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToQuotas(page, testTenantId);
 
     // Verify we're on quotas tab (it should be highlighted)
     const _quotasTab = page

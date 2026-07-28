@@ -278,6 +278,8 @@ pub async fn spawn_sub_session(
         sandbox: template.and_then(|session| session.sandbox.clone()),
         llm_provider: template.and_then(|session| session.llm_provider.clone()),
         status: SessionStatus::Queued,
+        created_at: now,
+        updated_at: now,
         started_at: None,
         ended_at: None,
         parent_session_ids: request.parent_session_ids.clone(),
@@ -317,8 +319,6 @@ pub async fn spawn_sub_session(
 
     let internal = InternalSession {
         session: session.clone(),
-        created_at: now,
-        updated_at: now,
         logs: Vec::new(),
         events: vec![ah_rest_api_contract::SessionEvent::status(
             SessionStatus::Queued,

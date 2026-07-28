@@ -107,6 +107,7 @@ describe('M6: SSR Content Validation', () => {
     prompt: 'Implement user authentication with OAuth2',
     status: 'running',
     createdAt: '2025-01-26T10:00:00Z',
+    updatedAt: '2025-01-26T10:05:00Z',
     vcs: {
       repo_url: 'https://github.com/test/repo.git',
       branch: 'main',

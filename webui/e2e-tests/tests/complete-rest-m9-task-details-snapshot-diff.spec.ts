@@ -350,7 +350,12 @@ test.describe('Complete REST M9 Task Details Snapshot Diff', () => {
       await sessionADiff;
       await expect(page.getByText('session-a.txt').first()).toBeVisible();
       await expect(page.getByText('session-a-snapshot')).toBeVisible();
-      await expect(page.getByTestId('task-details-branch-selector')).toContainText('branch-a');
+      // Same trailing-branches-request race as the `branch-b` assertion above:
+      // switching sessions repopulates the branch selector via a separate
+      // request, so it needs the same explicit allowance under full-suite load.
+      await expect(page.getByTestId('task-details-branch-selector')).toContainText('branch-a', {
+        timeout: 15_000,
+      });
 
       const branchADiff = page.waitForResponse(response =>
         response.url().includes(`/api/v1/branches/${branchAState.branch.id}/diff`),

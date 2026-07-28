@@ -1,31 +1,59 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Agent Harbor Admin Dashboard Backend API
+//! Agent Harbor Admin Dashboard and Tenant Portal Backend API
 //!
 //! This crate provides REST API endpoints for administering a multi-tenant
 //! Agent Harbor deployment. It includes tenant management, quota configuration,
 //! API key generation, usage statistics, and audit log querying.
 //!
+//! It also hosts the tenant-facing self-service portal ([`portal`]), which is a
+//! second, disjoint router over the *same* storage layer. See that module for
+//! why the two live together and how they are kept apart.
+//!
 //! # Security
 //!
-//! All endpoints require admin role authentication. The API is designed to be
-//! used by a separate admin dashboard frontend or administrative tools.
+//! All admin endpoints require admin bearer-token authentication. The admin API
+//! is designed to be used by a separate admin dashboard frontend or
+//! administrative tools.
+//!
+//! Portal endpoints authenticate as a *tenant* and derive the org from the
+//! credential; they never accept an org identifier. An admin credential does
+//! not authenticate against the portal and a portal credential does not
+//! authenticate against the admin API.
 //!
 //! # API Documentation
 //!
 //! OpenAPI/Swagger documentation is automatically generated from endpoint
-//! annotations and available at `/docs/swagger-ui`.
+//! annotations and available at `/admin/docs/swagger-ui` and
+//! `/portal/api-docs/swagger-ui`.
 
 pub mod api_keys;
 pub mod audit;
 pub mod auth;
 pub mod models;
+pub mod portal;
 pub mod quotas;
 pub mod tenants;
 pub mod usage;
 
 pub use auth::{ADMIN_BEARER_TOKENS_ENV, AdminAuthConfig, AdminAuthConfigError};
+
+/// Prefix used when the standalone server announces its listening port.
+///
+/// Format: `[ah-admin-api] Server listening on port {PORT}`
+///
+/// This follows the same convention as `ah-rest-server` and `llm-api-proxy`
+/// (see `docs/contributors/how-to-solve-test-concurrency-issues.md`) so a test
+/// harness can spawn the binary with `--port 0`, let the OS pick a free port,
+/// and discover the bound port by scanning stdout. Harnesses must never
+/// pre-allocate a port and hand it to a separately spawned child — that is the
+/// TOCTOU pattern the convention exists to avoid.
+pub const PORT_ANNOUNCEMENT_PREFIX: &str = "[ah-admin-api] Server listening on port ";
+pub use portal::{
+    PORTAL_ACCEPT_API_KEYS_ENV, PORTAL_SESSION_TOKENS_ENV, PortalActor, PortalAuthConfig,
+    PortalAuthConfigError, create_portal_router, create_portal_router_with_auth,
+};
 pub use tenants::{AdminApiError, AdminApiState};
 
 use axum::{

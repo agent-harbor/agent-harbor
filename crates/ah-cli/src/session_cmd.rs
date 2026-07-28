@@ -2772,6 +2772,8 @@ mod tests {
             sandbox: None,
             llm_provider: None,
             status: SessionStatus::Running,
+            created_at: chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            updated_at: chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
             started_at: Some(chrono::Utc.timestamp_opt(1_700_000_000, 0).unwrap()),
             ended_at: None,
             parent_session_ids: vec![],

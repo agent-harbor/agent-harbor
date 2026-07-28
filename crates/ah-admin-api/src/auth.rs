@@ -161,9 +161,12 @@ fn admin_token_id(token: &str) -> String {
 
 /// Constant-time comparison of two byte slices.
 ///
+/// Shared with [`crate::portal::auth`], which compares portal session tokens
+/// with the same guarantees.
+///
 /// # References
 /// - <https://en.wikipedia.org/wiki/Timing_attack>
-fn constant_time_compare(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_compare(a: &[u8], b: &[u8]) -> bool {
     let len_matches = a.len() == b.len();
     let len = a.len().min(b.len());
 

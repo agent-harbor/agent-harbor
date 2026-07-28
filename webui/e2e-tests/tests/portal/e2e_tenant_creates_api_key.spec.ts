@@ -18,8 +18,8 @@
 
 import { test, expect, Page } from '@playwright/test';
 
-// These tests require the Portal API backend to be running.
-// Skip until the backend is integrated.
+// These tests drive the real Portal API backend (crates/ah-admin-api's portal
+// router), which start-servers.sh boots alongside the mock REST API.
 test.describe('Tenant Creates API Key', () => {
   // Use serial mode to avoid test interference
   test.describe.configure({ mode: 'serial' });
@@ -51,8 +51,11 @@ test.describe('Tenant Creates API Key', () => {
   test('should display portal dashboard', async ({ page }) => {
     await navigateToPortal(page);
 
-    // Verify portal dashboard elements are visible
-    await expect(page.locator('text=Dashboard')).toBeVisible();
+    // Verify portal dashboard elements are visible.
+    //
+    // The heading, not `text=Dashboard`: the sidebar nav link carries the same
+    // label, so the bare text locator resolves to two elements.
+    await expect(page.locator('h1:has-text("Dashboard")')).toBeVisible();
     await expect(page.locator('text=Welcome to your Agent Harbor tenant portal')).toBeVisible();
   });
 
@@ -119,8 +122,7 @@ test.describe('Tenant Creates API Key', () => {
     await expect(descriptionInput).toHaveValue('My Test API Key');
   });
 
-  test.skip('should create API key successfully', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should create API key successfully', async ({ page }) => {
     await page.goto('/portal/api-keys');
     await page.waitForLoadState('networkidle');
 
@@ -131,7 +133,7 @@ test.describe('Tenant Creates API Key', () => {
     await page.fill('input[placeholder="e.g., Production API"]', 'Test Key for E2E');
 
     // Submit the form
-    await page.click('button:has-text("Create Key"):not([type="button"])');
+    await page.click('button[type="submit"]:has-text("Create Key")');
 
     // Wait for success modal
     await expect(page.locator('h3:has-text("API Key Created")')).toBeVisible({ timeout: 10000 });
@@ -143,15 +145,15 @@ test.describe('Tenant Creates API Key', () => {
     await expect(page.locator('button:has-text("Copy")')).toBeVisible();
   });
 
-  test.skip('should copy API key to clipboard', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should copy API key to clipboard', async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
     await page.goto('/portal/api-keys');
     await page.waitForLoadState('networkidle');
 
     // Open modal and create key
     await page.click('button:has-text("Create Key")');
     await page.fill('input[placeholder="e.g., Production API"]', 'Clipboard Test');
-    await page.click('button:has-text("Create Key"):not([type="button"])');
+    await page.click('button[type="submit"]:has-text("Create Key")');
 
     // Wait for success modal
     await expect(page.locator('h3:has-text("API Key Created")')).toBeVisible({ timeout: 10000 });
@@ -163,15 +165,14 @@ test.describe('Tenant Creates API Key', () => {
     await expect(page.locator('button:has-text("Copied!")')).toBeVisible();
   });
 
-  test.skip('should show warning when dismissing without copying', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should show warning when dismissing without copying', async ({ page }) => {
     await page.goto('/portal/api-keys');
     await page.waitForLoadState('networkidle');
 
     // Create a key
     await page.click('button:has-text("Create Key")');
     await page.fill('input[placeholder="e.g., Production API"]', 'Dismiss Test');
-    await page.click('button:has-text("Create Key"):not([type="button"])');
+    await page.click('button[type="submit"]:has-text("Create Key")');
 
     // Wait for success modal
     await expect(page.locator('h3:has-text("API Key Created")')).toBeVisible({ timeout: 10000 });
@@ -184,8 +185,8 @@ test.describe('Tenant Creates API Key', () => {
     await expect(page.locator('h3:has-text("API Key Created")')).toBeVisible();
   });
 
-  test.skip('should show key in list after creation', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should show key in list after creation', async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
     await page.goto('/portal/api-keys');
     await page.waitForLoadState('networkidle');
 
@@ -194,7 +195,7 @@ test.describe('Tenant Creates API Key', () => {
     // Create a key
     await page.click('button:has-text("Create Key")');
     await page.fill('input[placeholder="e.g., Production API"]', uniqueDesc);
-    await page.click('button:has-text("Create Key"):not([type="button"])');
+    await page.click('button[type="submit"]:has-text("Create Key")');
 
     // Wait for success modal and copy
     await expect(page.locator('h3:has-text("API Key Created")')).toBeVisible({ timeout: 10000 });

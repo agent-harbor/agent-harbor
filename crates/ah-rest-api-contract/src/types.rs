@@ -2251,6 +2251,24 @@ pub struct Session {
     #[serde(rename = "llmProvider", skip_serializing_if = "Option::is_none")]
     pub llm_provider: Option<LlmProviderConfig>,
     pub status: SessionStatus,
+    /// Wall-clock time the session record was created.
+    ///
+    /// Part of the standard session object per the "Session Object Structure"
+    /// section of `specs/Public/REST-Service/API.md`, which lists `createdAt`
+    /// alongside `id`/`status`/`prompt`. Always present - distinct from
+    /// [`Session::started_at`], which only becomes `Some` once the agent
+    /// actually begins executing.
+    #[serde(rename = "createdAt")]
+    pub created_at: DateTime<Utc>,
+    /// Wall-clock time the session record was last mutated.
+    ///
+    /// Part of the standard session object per the "Session Object Structure"
+    /// section of `specs/Public/REST-Service/API.md`. Equals `created_at` at
+    /// construction and is advanced by every server-side mutation choke point
+    /// (status transitions, event/log appends, liveness refreshes) via
+    /// `InternalSession::touch`.
+    #[serde(rename = "updatedAt")]
+    pub updated_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]

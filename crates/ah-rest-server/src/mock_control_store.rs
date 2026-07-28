@@ -76,6 +76,7 @@ impl SessionStore for MockControlSessionStore {
         for agent_config in &request.agents {
             for _instance in 0..agent_config.count {
                 let session_id = uuid::Uuid::new_v4().to_string();
+                let now = chrono::Utc::now();
 
                 let session = Session {
                     id: session_id.clone(),
@@ -117,6 +118,8 @@ impl SessionStore for MockControlSessionStore {
                     sandbox: request.sandbox.clone(),
                     llm_provider: request.llm_provider.clone(),
                     status: ah_rest_api_contract::SessionStatus::Queued,
+                    created_at: now,
+                    updated_at: now,
                     started_at: None,
                     ended_at: None,
                     parent_session_ids: vec![],
@@ -162,8 +165,6 @@ impl SessionStore for MockControlSessionStore {
         if let Some((_, session)) = self.mock_state.get_session_by_id(session_id) {
             return Ok(Some(InternalSession {
                 session,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
                 logs: Vec::new(),
                 events: Vec::new(),
                 observed_timeline: None,
@@ -253,6 +254,12 @@ impl SessionStore for MockControlSessionStore {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()> {
+        // Every persisted write is a mutation, so stamp `updated_at` here: this
+        // is the single choke point that all status transitions, workspace
+        // metadata edits and executor progress updates funnel through.
+        let mut stamped = session.clone();
+        stamped.touch();
+        let session = &stamped;
         // O(1) lookup via session index
         let previous_status =
             if let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) {
@@ -463,6 +470,8 @@ mod tests {
                 sandbox: None,
                 llm_provider: None,
                 status: SessionStatus::Queued,
+                created_at: now,
+                updated_at: now,
                 started_at: None,
                 ended_at: None,
                 parent_session_ids: vec![],
@@ -479,8 +488,6 @@ mod tests {
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
             },
-            created_at: now,
-            updated_at: now,
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: None,

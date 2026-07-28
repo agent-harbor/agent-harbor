@@ -447,7 +447,7 @@ async fn create_tenant_session(
         .expect("create tenant task");
     assert_eq!(
         response.status().as_u16(),
-        200,
+        201,
         "tenant task creation should succeed"
     );
     let body: serde_json::Value = response.json().await.expect("create task json");
@@ -486,7 +486,7 @@ async fn create_tenant_session_with_workspace(
         .expect("create tenant task with workspace");
     assert_eq!(
         response.status().as_u16(),
-        200,
+        201,
         "tenant task creation with workspace should succeed"
     );
     let body: serde_json::Value = response.json().await.expect("create task json");
@@ -672,6 +672,8 @@ async fn insert_poisoned_task_session_with_branch(
         sandbox: None,
         llm_provider: None,
         status: SessionStatus::Running,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
         started_at: Some(now),
         ended_at: None,
         parent_session_ids: Vec::new(),
@@ -693,8 +695,6 @@ async fn insert_poisoned_task_session_with_branch(
         .insert_session(
             InternalSession {
                 session,
-                created_at: now,
-                updated_at: now,
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::<SessionEvent>::new(),
                 observed_timeline: None,
@@ -3504,7 +3504,7 @@ async fn test_manager_context_snapshot_does_not_leak_cross_tenant_task_context_f
         .expect("tenant A create task with context file");
     assert_eq!(
         create_response.status().as_u16(),
-        200,
+        201,
         "tenant A task creation with context file should succeed"
     );
     let created: serde_json::Value = create_response.json().await.expect("create task json");
@@ -4770,7 +4770,7 @@ async fn test_api_list_only_shows_tenant_tasks() {
     log.record(format!(
         "tenant_b_spoof_create_status={spoofed_status} body={spoofed_body}"
     ));
-    assert_eq!(spoofed_status.as_u16(), 200);
+    assert_eq!(spoofed_status.as_u16(), 201);
     let task_b = spoofed_body
         .get("task_id")
         .and_then(|value| value.as_str())

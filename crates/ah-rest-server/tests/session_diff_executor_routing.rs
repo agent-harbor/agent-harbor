@@ -327,6 +327,8 @@ async fn insert_vm_session(
         sandbox: None,
         llm_provider: None,
         status: SessionStatus::Running,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
         started_at: Some(now),
         ended_at: None,
         parent_session_ids: Vec::new(),
@@ -348,8 +350,6 @@ async fn insert_vm_session(
         .insert_session(
             InternalSession {
                 session,
-                created_at: now,
-                updated_at: now,
                 logs: Vec::<LogEntry>::new(),
                 events: Vec::<SessionEvent>::new(),
                 observed_timeline: None,

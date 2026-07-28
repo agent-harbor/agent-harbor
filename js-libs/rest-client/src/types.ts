@@ -755,6 +755,8 @@ export interface Session {
   status: SessionStatus;
   /** ISO 8601 timestamp of session creation */
   createdAt: string;
+  /** ISO 8601 timestamp of the last server-side mutation of this session */
+  updatedAt: string;
   /** Original prompt for this session */
   prompt: string;
   /** Version control system configuration */

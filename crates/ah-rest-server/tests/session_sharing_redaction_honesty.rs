@@ -261,6 +261,8 @@ fn create_owned_session_at(
         sandbox: None,
         llm_provider: None,
         status: SessionStatus::Running,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
         started_at: None,
         ended_at: None,
         parent_session_ids: Vec::new(),

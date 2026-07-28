@@ -170,6 +170,8 @@ async fn create_hosted_byo_session(
             // session is built. Agent credentials remain on the operator host.
             llm_provider: None,
             status: status.clone(),
+            created_at: now,
+            updated_at: now,
             started_at: None,
             ended_at: None,
             parent_session_ids: request.parent_session_id.iter().cloned().collect(),
@@ -186,8 +188,6 @@ async fn create_hosted_byo_session(
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
         },
-        created_at: now,
-        updated_at: now,
         logs: Vec::new(),
         events: vec![SessionEvent::status(status, now.timestamp_millis() as u64)],
         observed_timeline: None,
@@ -517,6 +517,8 @@ async fn create_executor_startup_anchor_session(
             sandbox: request.sandbox.clone(),
             llm_provider: request.llm_provider.clone(),
             status: SessionStatus::Running,
+            created_at: now,
+            updated_at: now,
             started_at: Some(now),
             ended_at: None,
             parent_session_ids: vec![],
@@ -533,8 +535,6 @@ async fn create_executor_startup_anchor_session(
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
         },
-        created_at: now,
-        updated_at: now,
         logs: vec![],
         events: vec![status_event],
         observed_timeline: None,
@@ -2269,10 +2269,11 @@ async fn task_response_from_record(
             continue;
         }
         if let Ok(internal) = require_tenant_session(state, tenant_ctx, &session_id).await {
+            let session_updated_at = internal.updated_at();
             session_statuses_by_id.insert(session_id, internal.session.status);
             response.updated_at = projected_task_updated_at_from_candidates(
                 &response.updated_at,
-                [internal.updated_at],
+                [session_updated_at],
             );
         }
     }

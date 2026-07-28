@@ -602,6 +602,8 @@ mod tests {
             "workspace": { "snapshotProvider": "git", "mountPath": repo.path.to_string_lossy() },
             "vcs": { "repoUrl": null, "branch": null, "commit": null },
             "status": "running",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
             "links": { "self": "/sessions/s1", "events": "/sessions/s1/events", "logs": "/sessions/s1/logs" }
         }))
         .expect("session json");

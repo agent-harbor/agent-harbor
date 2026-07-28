@@ -323,6 +323,23 @@ export default defineConfig({
       testMatch: ['**/admin/**/*.spec.ts'],
     },
     {
+      name: 'portal-tests',
+      fullyParallel: false,
+      use: {
+        browserName: desktopBrowserName,
+        ...desktopDevice,
+        baseURL: process.env.BASE_URL || 'http://localhost:3002',
+        ...nixBrowserLaunchOptions,
+      },
+      // Tenant self-service portal specs (M31): API-key self-service, the usage
+      // + quota view, and the tenant-isolation checks. They drive the real SSR
+      // /portal routes against the real portal router in `ah-admin-api`, which
+      // start-servers.sh boots alongside the mock REST API. Without this
+      // project entry the files under tests/portal/ matched no project at all
+      // and silently never ran.
+      testMatch: ['**/portal/**/*.spec.ts'],
+    },
+    {
       name: 'visual-regression-tests',
       fullyParallel: false,
       use: {

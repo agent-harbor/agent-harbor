@@ -6,12 +6,21 @@
 //! This module provides endpoints for generating, listing, and revoking
 //! tenant API keys. Keys are generated with 256-bit entropy and hashed
 //! using Argon2 before storage for security.
+//!
+//! # Storage
+//!
+//! Keys live in the `api_keys` table (migration
+//! `20260728000001_add_admin_api_keys`). Only the Argon2id hash and a
+//! display-only prefix are persisted — the plaintext key exists solely in the
+//! `POST` response body and is never written to the database or the audit log.
+//! Revocation is a soft delete (`revoked_at`), so a revoked key stays listed
+//! with `is_active: false` for audit purposes.
 
 use crate::tenants::{AdminApiError, AdminApiState};
 use crate::{
     audit::record_admin_audit_event,
     auth::AdminActor,
-    models::{ApiKeyListResponse, CreateApiKeyRequest, CreateApiKeyResponse},
+    models::{ApiKeyListResponse, ApiKeyResponse, CreateApiKeyRequest, CreateApiKeyResponse},
 };
 use ah_local_db::TenantId;
 use argon2::{
@@ -48,7 +57,7 @@ use validator::Validate;
 /// # References
 /// - https://docs.rs/rand/latest/rand/rngs/struct.OsRng.html
 /// - https://rust-random.github.io/book/guide-rngs.html#cryptographically-secure-pseudo-random-number-generators-csprngs
-fn generate_api_key() -> String {
+pub(crate) fn generate_api_key() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 32]; // 32 bytes = 256 bits
     OsRng.fill_bytes(&mut bytes);
@@ -68,7 +77,7 @@ fn generate_api_key() -> String {
 ///
 /// # Errors
 /// Returns an error if hashing fails (e.g., out of memory).
-fn hash_api_key(key: &str) -> Result<String, AdminApiError> {
+pub(crate) fn hash_api_key(key: &str) -> Result<String, AdminApiError> {
     let salt = SaltString::generate(&mut OsRng);
     let argon2 = Argon2::default();
 
@@ -83,7 +92,7 @@ fn hash_api_key(key: &str) -> Result<String, AdminApiError> {
 ///
 /// This allows users to identify keys without exposing the full secret.
 /// Example: "ah_a1b2c3d4..." becomes "ah_a1b2c"
-fn extract_key_prefix(key: &str) -> String {
+pub(crate) fn extract_key_prefix(key: &str) -> String {
     if key.len() >= 11 {
         // "ah_" (3 chars) + 8 chars = 11
         format!("{}...", &key[..11])
@@ -133,16 +142,59 @@ pub async fn list_api_keys(
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
     }
 
-    // Query API keys from kv store
-    // We use the kv table with keys like "api_key:<org_id>:<key_id>"
-    // For this implementation, we'll need to create a proper api_keys table
-    // For now, return empty list as placeholder
-    // TODO: Implement proper API key storage table in a future migration
+    let keys = load_api_keys_for_org(&state, &id).await?;
+    let total = keys.len() as u64;
 
-    Ok(Json(ApiKeyListResponse {
-        keys: vec![],
-        total: 0,
-    }))
+    Ok(Json(ApiKeyListResponse { keys, total }))
+}
+
+/// Load every API key belonging to `org_id`, newest first.
+///
+/// This is the single org-scoped read used by both the admin dashboard and the
+/// tenant portal. The `org_id = ?` predicate is not optional: it *is* the
+/// isolation boundary, which is why the query lives here rather than being
+/// rebuilt per caller.
+///
+/// Revoked keys are intentionally included: the dashboard keeps rendering them
+/// with a "Revoked" badge (and no revoke action) so operators can see the full
+/// key history. `key_hash` is deliberately never selected, so it cannot leak
+/// into a response even by accident.
+pub(crate) async fn load_api_keys_for_org(
+    state: &Arc<AdminApiState>,
+    org_id: &str,
+) -> Result<Vec<ApiKeyResponse>, AdminApiError> {
+    let rows = sqlx::query(
+        "SELECT id, org_id, description, key_prefix, expires_at, last_used_at,
+                revoked_at, created_at
+         FROM api_keys
+         WHERE org_id = ?
+         ORDER BY created_at DESC, id DESC",
+    )
+    .bind(org_id)
+    .fetch_all(state.db.pool())
+    .await?;
+
+    Ok(rows.iter().map(api_key_response_from_row).collect())
+}
+
+/// Map an `api_keys` row onto the public response shape.
+///
+/// `is_active` reflects revocation only. Expiry is reported through
+/// `expires_at` and rendered separately by the dashboard, so an expired but
+/// un-revoked key stays `is_active: true` (shown as "Expired", not "Revoked").
+pub(crate) fn api_key_response_from_row(row: &sqlx::any::AnyRow) -> ApiKeyResponse {
+    let revoked_at: Option<String> = row.try_get("revoked_at").ok().flatten();
+
+    ApiKeyResponse {
+        id: row.get("id"),
+        org_id: row.get("org_id"),
+        description: row.try_get("description").ok().flatten(),
+        key_prefix: row.get("key_prefix"),
+        is_active: revoked_at.is_none(),
+        expires_at: row.try_get("expires_at").ok().flatten(),
+        last_used_at: row.try_get("last_used_at").ok().flatten(),
+        created_at: row.get("created_at"),
+    }
 }
 
 /// Generate a new API key for a tenant.
@@ -199,39 +251,8 @@ pub async fn create_api_key(
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
     }
 
-    // Generate new API key
-    let key = generate_api_key();
-    let key_prefix = extract_key_prefix(&key);
-    let key_hash = hash_api_key(&key)?;
-
-    // Generate key ID
-    let key_id = uuid::Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-
-    // Store API key in kv table as a temporary solution
-    // Key format: "api_key:<org_id>:<key_id>"
-    // Value format: JSON with metadata and hash
-    let key_data = serde_json::json!({
-        "id": key_id,
-        "org_id": id,
-        "description": request.description,
-        "key_prefix": key_prefix,
-        "key_hash": key_hash,
-        "is_active": true,
-        "expires_at": request.expires_at,
-        "last_used_at": null,
-        "created_at": now,
-    });
-
-    let kv_key = format!("api_key:{}:{}", id, key_id);
-    let kv_value = serde_json::to_string(&key_data)?;
-
-    sqlx::query("INSERT OR REPLACE INTO kv (scope, k, v) VALUES (?, ?, ?)")
-        .bind("api_keys")
-        .bind(&kv_key)
-        .bind(&kv_value)
-        .execute(state.db.pool())
-        .await?;
+    let response = insert_api_key(&state, &id, request).await?;
+    let key_id = response.id.clone();
 
     info!("Created API key {} for tenant {}", key_id, id);
 
@@ -241,20 +262,59 @@ pub async fn create_api_key(
         &actor,
         "create_api_key",
         format!("admin:tenant:{}:api_key:{}", id, key_id),
-        serde_json::json!({ "api_key_id": key_id.clone() }),
+        serde_json::json!({ "api_key_id": key_id }),
     )
     .await?;
 
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// Mint and persist a new API key owned by `org_id`.
+///
+/// Shared by the admin dashboard and the tenant portal so there is exactly one
+/// place that decides what gets written: the Argon2id hash and the display-only
+/// prefix. The plaintext is moved into the returned response and never touches
+/// the database.
+///
+/// The caller supplies `org_id`; both callers derive it from a trusted source
+/// (an admin path parameter that has already been checked to exist, or the
+/// portal's authenticated identity), never from an untrusted request body.
+pub(crate) async fn insert_api_key(
+    state: &Arc<AdminApiState>,
+    org_id: &str,
+    request: CreateApiKeyRequest,
+) -> Result<CreateApiKeyResponse, AdminApiError> {
+    let key = generate_api_key();
+    let key_prefix = extract_key_prefix(&key);
+    let key_hash = hash_api_key(&key)?;
+
+    let key_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+    sqlx::query(
+        "INSERT INTO api_keys
+             (id, org_id, description, key_prefix, key_hash, created_at,
+              expires_at, last_used_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+    )
+    .bind(&key_id)
+    .bind(org_id)
+    .bind(&request.description)
+    .bind(&key_prefix)
+    .bind(&key_hash)
+    .bind(&now)
+    .bind(&request.expires_at)
+    .execute(state.db.pool())
+    .await?;
+
     // Return the plaintext key (ONLY time it's shown!)
-    let response = CreateApiKeyResponse {
+    Ok(CreateApiKeyResponse {
         id: key_id,
         key,
         description: request.description,
         expires_at: request.expires_at,
         created_at: now,
-    };
-
-    Ok((StatusCode::CREATED, Json(response)))
+    })
 }
 
 /// Revoke an API key.
@@ -263,8 +323,12 @@ pub async fn create_api_key(
 /// Requires admin role authentication.
 ///
 /// # Behavior
-/// Sets the key's is_active flag to false. The key can no longer be used
-/// for authentication, but the record is preserved for audit purposes.
+/// Stamps the key's `revoked_at` column. The key can no longer be used for
+/// authentication, but the record is preserved for audit purposes and keeps
+/// appearing in the list response with `is_active: false`.
+///
+/// Revocation is idempotent: re-revoking an already-revoked key returns 204
+/// and preserves the original revocation timestamp.
 #[utoipa::path(
     delete,
     path = "/admin/tenants/{id}/api-keys/{key_id}",
@@ -290,36 +354,12 @@ pub async fn revoke_api_key(
 
     info!("Revoking API key {} for tenant {}", key_id, id);
 
-    // Check if key exists
-    let kv_key = format!("api_key:{}:{}", id, key_id);
-    let row = sqlx::query("SELECT v FROM kv WHERE scope = ? AND k = ?")
-        .bind("api_keys")
-        .bind(&kv_key)
-        .fetch_optional(state.db.pool())
-        .await?;
-
-    let row = row.ok_or(AdminApiError::NotFound(format!(
-        "API key {} not found for tenant {}",
-        key_id, id
-    )))?;
-
-    // Parse existing key data
-    let value_str: String = row.get("v");
-    let mut key_data: serde_json::Value = serde_json::from_str(&value_str)?;
-
-    // Update is_active to false
-    if let Some(obj) = key_data.as_object_mut() {
-        obj.insert("is_active".to_string(), serde_json::Value::Bool(false));
-    }
-
-    // Save updated key data
-    let updated_value = serde_json::to_string(&key_data)?;
-    sqlx::query("UPDATE kv SET v = ? WHERE scope = ? AND k = ?")
-        .bind(&updated_value)
-        .bind("api_keys")
-        .bind(&kv_key)
-        .execute(state.db.pool())
-        .await?;
+    revoke_api_key_scoped(&state, &id, &key_id)
+        .await?
+        .then_some(())
+        .ok_or_else(|| {
+            AdminApiError::NotFound(format!("API key {} not found for tenant {}", key_id, id))
+        })?;
 
     info!("Revoked API key {} for tenant {}", key_id, id);
 
@@ -334,6 +374,48 @@ pub async fn revoke_api_key(
     .await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Soft-delete an API key, scoped to its owning org.
+///
+/// Returns `Ok(false)` when no key with that id belongs to `org_id` — the
+/// caller turns that into a 404. Scoping the lookup by org is what makes a
+/// valid key id from *another* org a 404 rather than a successful revocation,
+/// so both the admin and the portal revoke paths go through here.
+///
+/// Revocation is idempotent: re-revoking an already-revoked key succeeds and
+/// preserves the original `revoked_at` timestamp.
+pub(crate) async fn revoke_api_key_scoped(
+    state: &Arc<AdminApiState>,
+    org_id: &str,
+    key_id: &str,
+) -> Result<bool, AdminApiError> {
+    let row = sqlx::query("SELECT revoked_at FROM api_keys WHERE id = ? AND org_id = ?")
+        .bind(key_id)
+        .bind(org_id)
+        .fetch_optional(state.db.pool())
+        .await?;
+
+    let Some(row) = row else {
+        return Ok(false);
+    };
+
+    // Idempotent: keep the first revocation timestamp if already revoked.
+    let already_revoked: Option<String> = row.try_get("revoked_at").ok().flatten();
+    if already_revoked.is_none() {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        sqlx::query(
+            "UPDATE api_keys SET revoked_at = ?
+             WHERE id = ? AND org_id = ? AND revoked_at IS NULL",
+        )
+        .bind(&now)
+        .bind(key_id)
+        .bind(org_id)
+        .execute(state.db.pool())
+        .await?;
+    }
+
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -373,6 +455,26 @@ mod tests {
         // Hash should be different each time due to random salt
         let hash2 = hash_api_key(key).unwrap();
         assert_ne!(hash, hash2);
+    }
+
+    #[test]
+    fn test_hash_api_key_verifies_the_original_key() {
+        use argon2::password_hash::{PasswordHash, PasswordVerifier};
+
+        let key = generate_api_key();
+        let stored = hash_api_key(&key).unwrap();
+
+        // The stored PHC string is what `api_keys.key_hash` holds, and it must
+        // still authenticate the one-time plaintext we handed to the caller.
+        let parsed = PasswordHash::new(&stored).unwrap();
+        assert!(Argon2::default().verify_password(key.as_bytes(), &parsed).is_ok());
+
+        // A different key must not verify against it.
+        let other = generate_api_key();
+        assert!(Argon2::default().verify_password(other.as_bytes(), &parsed).is_err());
+
+        // The hash never embeds the plaintext.
+        assert!(!stored.contains(&key));
     }
 
     #[test]

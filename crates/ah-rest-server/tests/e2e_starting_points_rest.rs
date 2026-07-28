@@ -619,8 +619,8 @@ async fn e2e_starting_points_rest_workflow() {
     ));
     assert_eq!(
         task_resp.status().as_u16(),
-        200,
-        "task creation with from_snapshot should succeed (HTTP 200)"
+        201,
+        "task creation with from_snapshot should succeed (HTTP 201 Created)"
     );
 
     let task_body: Value = task_resp.json().await.expect("parse task creation response");
@@ -689,8 +689,8 @@ async fn e2e_starting_points_rest_workflow() {
     ));
     assert_eq!(
         task_resp_clean.status().as_u16(),
-        200,
-        "task creation with from_snapshot='clean' should succeed (HTTP 200)"
+        201,
+        "task creation with from_snapshot='clean' should succeed (HTTP 201 Created)"
     );
 
     let task_body_clean: Value =
@@ -751,7 +751,7 @@ async fn e2e_starting_points_rest_workflow() {
     ));
     assert_eq!(
         task_resp_nonexistent.status().as_u16(),
-        200,
+        201,
         "task creation with non-existent from_snapshot should succeed (informational field)"
     );
 

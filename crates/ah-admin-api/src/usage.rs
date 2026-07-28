@@ -59,50 +59,83 @@ pub async fn get_usage_stats(
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
     }
 
-    // Calculate requests today
-    // For this, we'd need a request log table, which doesn't exist yet
-    // For now, return 0 as placeholder
-    let requests_today = calculate_requests_today(&state, &id).await?;
+    Ok(Json(compute_usage_stats(&state, &id).await?))
+}
+
+/// Compute every usage counter for one org.
+///
+/// Shared by the admin dashboard and the tenant portal so both report the same
+/// numbers from the same queries. Every counter here is scoped by `org_id`;
+/// there is no unscoped variant, which is what keeps a portal caller from ever
+/// observing another tenant's traffic.
+pub(crate) async fn compute_usage_stats(
+    state: &Arc<AdminApiState>,
+    org_id: &str,
+) -> Result<UsageStatsResponse, AdminApiError> {
+    // Count today's API requests recorded for this tenant
+    let requests_today = calculate_requests_today(state, org_id).await?;
 
     // Calculate storage usage
     // This would sum up sizes of all tenant data (tasks, sessions, events, etc.)
-    let storage_bytes_used = calculate_storage_usage(&state, &id).await?;
+    let storage_bytes_used = calculate_storage_usage(state, org_id).await?;
 
     // Count active sessions
-    let active_sessions = count_active_sessions(&state, &id).await?;
+    let active_sessions = count_active_sessions(state, org_id).await?;
 
-    // Count executors
-    // This would query an executors table if it exists
-    // For now, return 0 as placeholder
-    let executor_count = 0;
+    // Count executors enrolled for this tenant
+    let executor_count = count_executors(state, org_id).await?;
 
     let computed_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-    Ok(Json(UsageStatsResponse {
-        org_id: id,
+    Ok(UsageStatsResponse {
+        org_id: org_id.to_string(),
         requests_today,
         storage_bytes_used,
         active_sessions,
         executor_count,
         computed_at,
-    }))
+    })
 }
 
 /// Calculate the number of API requests made today by the tenant.
 ///
-/// This would typically query a request_log table with timestamps.
-/// For now, we return 0 as a placeholder until such a table is created.
+/// `audit_events` is this deployment's request log: every API request that is
+/// attributed to an org is recorded there with `event_type = 'api_access'` and
+/// a Unix-seconds `timestamp` (see `ah_local_db::AuditEventStore`). The count
+/// is therefore derived, not estimated.
+///
+/// Admin-plane events are excluded. `record_admin_audit_event` writes its
+/// resource path as `admin:tenant:<id>...`; those rows describe operations an
+/// operator performed *on* the tenant, not requests made *by* the tenant, and
+/// counting them against `max_requests_per_day` (the tenant's rate-limit
+/// ceiling) would be wrong.
+///
+/// The window is the current UTC day, matching the `requests_today` /
+/// `max_requests_per_day` contract.
 async fn calculate_requests_today(
-    _state: &Arc<AdminApiState>,
-    _tenant_id: &str,
+    state: &Arc<AdminApiState>,
+    org_id: &str,
 ) -> Result<u64, AdminApiError> {
-    // TODO: Implement request logging and counting
-    // This would query something like:
-    // SELECT COUNT(*) FROM request_log
-    // WHERE org_id = ? AND timestamp >= ?
-    // (start of current day in UTC)
+    let start_of_day = chrono::Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time on every date")
+        .and_utc()
+        .timestamp();
 
-    Ok(0)
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events
+         WHERE org_id = ?
+           AND event_type = 'api_access'
+           AND timestamp >= ?
+           AND path NOT LIKE 'admin:%'",
+    )
+    .bind(org_id)
+    .bind(start_of_day)
+    .fetch_one(state.db.pool())
+    .await?;
+
+    Ok(count.max(0) as u64)
 }
 
 /// Calculate storage usage for a tenant.
@@ -166,4 +199,28 @@ async fn count_active_sessions(
     .await?;
 
     Ok(count as u32)
+}
+
+/// Count the executors enrolled for a tenant.
+///
+/// An executor "belongs to" an org when it holds a live (non-revoked) SVID
+/// issuance for that org — a row in `issued_svids` with `tenant = <org id>`
+/// and `revoked_at IS NULL`. This is exactly the predicate the placement
+/// matcher uses for org-level executor selection (see
+/// `ah_local_db::placement::PlacementScope`), so the number reported here is
+/// the same population that `max_executors` is meant to cap.
+///
+/// `issued_svids` records one row per issuance, and an executor is re-issued
+/// on certificate rotation, so the count is over DISTINCT `vm_id` (the logical
+/// executor id) rather than over rows.
+async fn count_executors(state: &Arc<AdminApiState>, org_id: &str) -> Result<u32, AdminApiError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT vm_id) FROM issued_svids
+         WHERE tenant = ? AND revoked_at IS NULL",
+    )
+    .bind(org_id)
+    .fetch_one(state.db.pool())
+    .await?;
+
+    Ok(count.max(0) as u32)
 }

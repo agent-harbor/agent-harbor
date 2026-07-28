@@ -16,9 +16,10 @@
  */
 
 import { test, expect, Page } from '@playwright/test';
+import { EXISTING_TENANT_SLUG } from '../../test-helpers/admin-api-fixtures';
 
-// These tests require the Admin API backend to be running.
-// Skip until the backend is integrated.
+// These tests drive the real Admin API backend (crates/ah-admin-api), which
+// start-servers.sh boots alongside the mock REST API.
 test.describe('Admin Creates Tenant', () => {
   // Use serial mode to avoid test interference
   test.describe.configure({ mode: 'serial' });
@@ -54,10 +55,17 @@ test.describe('Admin Creates Tenant', () => {
     // Verify admin dashboard heading is visible (always rendered)
     await expect(page.locator('h1:has-text("Dashboard")')).toBeVisible();
 
-    // The admin sidebar navigation should be visible
-    await expect(page.locator('text=Tenants')).toBeVisible();
-    await expect(page.locator('text=Audit Logs')).toBeVisible();
-    await expect(page.locator('text=Settings')).toBeVisible();
+    // The admin sidebar navigation should be visible.
+    //
+    // Located by their sidebar hrefs rather than by bare text: once the admin
+    // API answers, the dashboard body renders its own "Active Tenants",
+    // "Suspended Tenants" and "Recent Tenants" labels, so `text=Tenants`
+    // resolves to four elements and fails Playwright's strict mode. The nav
+    // hrefs are the layout's contract (ADMIN_CORE_SECTION in
+    // webui/app/src/lib/nav-registry.ts).
+    await expect(page.locator('aside a[href="/admin/tenants"]')).toBeVisible();
+    await expect(page.locator('aside a[href="/admin/audit"]')).toBeVisible();
+    await expect(page.locator('aside a[href="/admin/settings"]')).toBeVisible();
   });
 
   test('should navigate to tenants list', async ({ page }) => {
@@ -145,8 +153,7 @@ test.describe('Admin Creates Tenant', () => {
     await expect(page.locator('text=Slug must start with a letter')).toBeVisible({ timeout: 5000 });
   });
 
-  test.skip('should create tenant successfully', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should create tenant successfully', async ({ page }) => {
     await page.goto('/admin/tenants/new');
     await page.waitForLoadState('domcontentloaded');
 
@@ -168,14 +175,15 @@ test.describe('Admin Creates Tenant', () => {
     await expect(page.locator(`code:has-text("${uniqueSlug}")`)).toBeVisible();
   });
 
-  test.skip('should show error for duplicate slug', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should show error for duplicate slug', async ({ page }) => {
     await page.goto('/admin/tenants/new');
     await page.waitForLoadState('domcontentloaded');
 
-    // Try to create a tenant with an existing slug
+    // Try to create a tenant with an existing slug. The harness seeds a tenant
+    // with exactly this slug (see seed-admin-api.mjs), so the backend really
+    // does answer 409 here.
     await page.fill('input#name', 'Duplicate Test');
-    await page.fill('input#slug', 'existing-slug'); // Assume this exists
+    await page.fill('input#slug', EXISTING_TENANT_SLUG);
 
     await page.click('button:has-text("Create Tenant")');
 

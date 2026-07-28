@@ -69,6 +69,68 @@ if (process.env['QUIET_MODE'] === 'true') {
 // In development: mock server simulates the API unless SSR_SERVER_URL points at a live daemon
 const API_TARGET = resolveServerApiTarget();
 
+// -----------------------------------------------------------------------------
+// Admin dashboard + tenant portal backend (crates/ah-admin-api)
+//
+// `/admin/*` and `/portal/*` are BOTH page-route prefixes in this app and API
+// prefixes on the admin backend — `/admin/tenants/:id/api-keys` is a SolidStart
+// route AND an admin REST endpoint, and the same is true of `/portal/api-keys`.
+// The dev server therefore cannot route by path alone; it routes by request
+// kind: a document navigation is served by SolidStart, anything else (fetch /
+// XHR from the admin + portal API clients) is proxied to the backend.
+//
+// The proxy is only installed when ADMIN_API_SERVER_URL is set, so a plain
+// `yarn dev` without an admin backend behaves exactly as before instead of
+// forwarding to a dead port.
+// -----------------------------------------------------------------------------
+const ADMIN_API_TARGET = process.env['ADMIN_API_SERVER_URL']?.trim() || '';
+// Credentials the dev proxy attaches on the caller's behalf. The admin and
+// portal API clients in the browser hold no credential of their own (session
+// handling is a separate concern), so in this configuration the dev server acts
+// as the credential-holding backend-for-frontend, exactly as a deployed
+// dashboard's server would. Admin and portal credentials are deliberately
+// distinct: the backend rejects each on the other's surface.
+const ADMIN_API_BEARER_TOKEN = process.env['ADMIN_API_BEARER_TOKEN']?.trim() || '';
+const PORTAL_API_SERVER_TOKEN = process.env['PORTAL_API_SERVER_TOKEN']?.trim() || '';
+
+/**
+ * Decide whether a dev-server request for /admin/* or /portal/* is a browser
+ * navigation (serve the SolidStart page) or an API call (proxy it).
+ *
+ * Returning a string from a Vite proxy `bypass` hands the request back to the
+ * dev server unproxied; returning undefined lets it be proxied.
+ */
+function bypassDocumentRequests(req: any): string | undefined {
+  const dest = req.headers?.['sec-fetch-dest'];
+  if (typeof dest === 'string') {
+    return dest === 'document' || dest === 'iframe' ? req.url : undefined;
+  }
+  // Clients that do not send Sec-Fetch-Metadata (curl, older browsers): fall
+  // back to content negotiation. `fetch()` defaults to `Accept: */*`, while a
+  // navigation asks for text/html first.
+  const accept = String(req.headers?.['accept'] ?? '');
+  return accept.includes('text/html') ? req.url : undefined;
+}
+
+function adminApiProxy(bearerToken: string) {
+  return {
+    target: ADMIN_API_TARGET,
+    changeOrigin: true,
+    rewrite: (path: string) => path,
+    bypass: bypassDocumentRequests,
+    configure: (proxy: any, _options: any) => {
+      proxy.on('error', (err: any, _req: any, _res: any) => {
+        console.error('[Admin Proxy Error]', err);
+      });
+      proxy.on('proxyReq', (proxyReq: any, req: any, _res: any) => {
+        if (bearerToken && !req.headers?.['authorization']) {
+          proxyReq.setHeader('authorization', `Bearer ${bearerToken}`);
+        }
+      });
+    },
+  };
+}
+
 // Build mode: 'server' (SSR) or 'client' (CSR static build for Electron)
 const BUILD_MODE = process.env['WEBUI_BUILD_MODE'] || 'server';
 const isStaticBuild = BUILD_MODE === 'client';
@@ -194,6 +256,12 @@ export default defineConfig({
             });
           },
         },
+        ...(ADMIN_API_TARGET
+          ? {
+              '/admin': adminApiProxy(ADMIN_API_BEARER_TOKEN),
+              '/portal': adminApiProxy(PORTAL_API_SERVER_TOKEN),
+            }
+          : {}),
       },
     },
   },

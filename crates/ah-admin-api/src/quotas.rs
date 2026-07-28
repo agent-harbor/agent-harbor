@@ -59,10 +59,23 @@ pub async fn get_quotas(
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
     }
 
-    // Get quotas from tenant_quotas table (if it exists)
-    // For now, we'll store quotas in the tenant settings JSON field
+    Ok(Json(read_quotas(&state, &id).await?))
+}
+
+/// Read the quota block out of one org's `settings` JSON.
+///
+/// Quotas live in `orgs.settings` rather than a dedicated table (see
+/// [`update_quotas`]). Both the admin dashboard and the read-only portal view
+/// go through here so the two never disagree about which keys are quotas.
+///
+/// Returns `None` for any quota the org has not been given, which the API
+/// serialises as an absent field meaning "unlimited".
+pub(crate) async fn read_quotas(
+    state: &Arc<AdminApiState>,
+    org_id: &str,
+) -> Result<QuotasResponse, AdminApiError> {
     let row = sqlx::query("SELECT settings FROM orgs WHERE id = ?")
-        .bind(&id)
+        .bind(org_id)
         .fetch_one(state.db.pool())
         .await?;
 
@@ -71,9 +84,8 @@ pub async fn get_quotas(
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
 
-    // Extract quota fields from settings
-    let quotas = QuotasResponse {
-        org_id: id,
+    Ok(QuotasResponse {
+        org_id: org_id.to_string(),
         max_requests_per_day: settings.get("max_requests_per_day").and_then(|v| v.as_u64()),
         max_storage_bytes: settings.get("max_storage_bytes").and_then(|v| v.as_u64()),
         max_concurrent_sessions: settings
@@ -81,9 +93,7 @@ pub async fn get_quotas(
             .and_then(|v| v.as_u64())
             .map(|v| v as u32),
         max_executors: settings.get("max_executors").and_then(|v| v.as_u64()).map(|v| v as u32),
-    };
-
-    Ok(Json(quotas))
+    })
 }
 
 /// Update tenant quotas.

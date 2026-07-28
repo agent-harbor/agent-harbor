@@ -46,6 +46,7 @@ function createTestSession(overrides?: Partial<Session>): Session {
     id: 'test-session-1',
     status: 'running',
     createdAt: '2026-01-26T10:00:00Z',
+    updatedAt: '2026-01-26T10:05:00Z',
     prompt: 'Implement new authentication feature with OAuth2 support',
     vcs: {
       repo_url: 'https://github.com/example/project.git',

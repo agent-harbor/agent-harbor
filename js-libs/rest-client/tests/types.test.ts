@@ -907,6 +907,7 @@ describe('test_typescript_types_match_rust_contract', () => {
       id: 'session-123',
       status: 'running',
       createdAt: '2026-01-20T12:00:00Z',
+      updatedAt: '2026-01-20T12:00:00Z',
       prompt: 'Run the task',
       vcs: {},
       runtime: { type: 'local' },

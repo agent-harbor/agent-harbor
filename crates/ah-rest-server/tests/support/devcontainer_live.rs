@@ -179,6 +179,7 @@ exit 64
 #[allow(dead_code)]
 const CONTRACT_REST_TARGET: &str = r#"#!/usr/bin/env python3
 import argparse
+import datetime
 import json
 import os
 import threading
@@ -235,6 +236,10 @@ def current_status(created_at):
     return "running"
 
 
+def _now_rfc3339():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 def session_payload(session_id, status, request):
     request = request or {}
     repo = request.get("repo") or {}
@@ -262,6 +267,8 @@ def session_payload(session_id, status, request):
             "commit": repo.get("commit"),
         },
         "status": status,
+        "createdAt": _now_rfc3339(),
+        "updatedAt": _now_rfc3339(),
         "parentSessionIds": [],
         "links": {
             "self": f"/api/v1/sessions/{session_id}",

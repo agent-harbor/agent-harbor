@@ -1021,7 +1021,13 @@ impl ah_core::RestApiClient for MockRestClient {
 
         let sessions = tasks
             .into_iter()
-            .map(|task| ah_rest_api_contract::Session {
+            .map(|task| {
+                // The mock task feed only carries a single wall-clock stamp, so it
+                // doubles as the session's creation and last-mutation time.
+                let task_ts = chrono::DateTime::parse_from_rfc3339(&task.timestamp)
+                    .map(|ts| ts.with_timezone(&chrono::Utc))
+                    .unwrap_or_else(|_| chrono::Utc::now());
+                ah_rest_api_contract::Session {
                 id: task.id.clone(),
                 org_id: None,
                 project_id: None,
@@ -1075,11 +1081,9 @@ impl ah_core::RestApiClient for MockRestClient {
                     TaskState::Merged => ah_rest_api_contract::SessionStatus::Completed,
                     TaskState::Draft => ah_rest_api_contract::SessionStatus::Queued,
                 },
-                started_at: Some(
-                    chrono::DateTime::parse_from_rfc3339(&task.timestamp)
-                        .unwrap_or_else(|_| chrono::Utc::now().into())
-                        .with_timezone(&chrono::Utc),
-                ),
+                created_at: task_ts,
+                updated_at: task_ts,
+                started_at: Some(task_ts),
                 ended_at: None,
                 parent_session_ids: vec![],
                 continues_from: None,
@@ -1094,6 +1098,7 @@ impl ah_core::RestApiClient for MockRestClient {
                     events: format!("/api/v1/sessions/{}/events", task.id),
                     logs: format!("/api/v1/sessions/{}/logs", task.id),
                 },
+                }
             })
             .collect();
 

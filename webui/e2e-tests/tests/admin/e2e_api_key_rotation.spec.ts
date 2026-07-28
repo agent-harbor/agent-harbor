@@ -17,9 +17,10 @@
  */
 
 import { test, expect, Page } from '@playwright/test';
+import { apiKeysFixtureTenantId } from '../../test-helpers/admin-api-fixtures';
 
-// These tests require the Admin API backend to be running.
-// Skip until the backend is integrated.
+// These tests drive the real Admin API backend (crates/ah-admin-api), which
+// start-servers.sh boots alongside the mock REST API.
 test.describe('API Key Rotation', () => {
   // Use serial mode to avoid test interference
   test.describe.configure({ mode: 'serial' });
@@ -27,8 +28,9 @@ test.describe('API Key Rotation', () => {
   // Increase timeout for admin UI tests
   test.setTimeout(60000);
 
-  // Test tenant ID - would be created in a beforeAll hook with real backend
-  const testTenantId = 'test-tenant-id';
+  // Tenant seeded by the harness through the real admin API. The backend
+  // parses this path segment as a UUID, so a made-up id is not usable.
+  const testTenantId = apiKeysFixtureTenantId();
 
   /**
    * Helper to navigate to tenant API keys page.
@@ -50,6 +52,18 @@ test.describe('API Key Rotation', () => {
     await expect(page.locator('text=Loading API keys...')).toBeHidden({ timeout: 30000 });
   }
 
+  /**
+   * Submit the create-key modal.
+   *
+   * The modal's submit control and the page header's "Create Key" button share
+   * the same label, and only the submit control carries `type="submit"` (see
+   * webui/app/src/components/admin/ApiKeyManager.tsx) — matching on that is what
+   * keeps the click unambiguous under Playwright's strict mode.
+   */
+  async function submitCreateKeyForm(page: Page) {
+    await page.locator('button[type="submit"]:has-text("Create Key")').click();
+  }
+
   async function openCreateKeyModal(page: Page) {
     const headerButton = page.getByRole('button', { name: /^Create Key$/ }).first();
     await expect(headerButton).toBeVisible();
@@ -61,7 +75,7 @@ test.describe('API Key Rotation', () => {
   }
 
   test('should display API key manager', async ({ page }) => {
-    await navigateToApiKeys(page, 'test-id');
+    await navigateToApiKeys(page, testTenantId);
 
     // Verify API key manager header and action button are visible
     // These render unconditionally, even when the admin API is unavailable
@@ -70,7 +84,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should show empty state when no keys exist', async ({ page }) => {
-    await navigateToApiKeys(page, 'test-id');
+    await navigateToApiKeys(page, testTenantId);
 
     // Wait for API key loading to complete (the fetch may take time to fail without a backend)
     await expect(page.locator('text=Loading API keys...')).toBeHidden({ timeout: 30000 });
@@ -87,7 +101,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should open create key modal', async ({ page }) => {
-    await navigateToApiKeys(page, 'test-id');
+    await navigateToApiKeys(page, testTenantId);
 
     // Click create key button
     await openCreateKeyModal(page);
@@ -97,7 +111,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should cancel create key modal', async ({ page }) => {
-    await navigateToApiKeys(page, 'test-id');
+    await navigateToApiKeys(page, testTenantId);
 
     // Open modal
     await openCreateKeyModal(page);
@@ -110,7 +124,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should allow entering key description', async ({ page }) => {
-    await navigateToApiKeys(page, 'test-id');
+    await navigateToApiKeys(page, testTenantId);
 
     // Open modal
     await openCreateKeyModal(page);
@@ -122,7 +136,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should allow setting expiration date', async ({ page }) => {
-    await navigateToApiKeys(page, 'test-id');
+    await navigateToApiKeys(page, testTenantId);
 
     // Open modal
     await openCreateKeyModal(page);
@@ -135,38 +149,44 @@ test.describe('API Key Rotation', () => {
     await expirationInput.fill(dateString);
   });
 
-  test.skip('should create API key successfully', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should create API key successfully', async ({ page }) => {
     await navigateToApiKeys(page, testTenantId);
 
     // Open create modal
-    await page.click('button:has-text("Create Key")');
+    await openCreateKeyModal(page);
 
     // Fill in details
     await page.fill('input[placeholder*="Production"]', `Test Key ${Date.now()}`);
 
     // Create key
-    await page.click('button:has-text("Create Key"):not([type="button"])');
+    await submitCreateKeyForm(page);
 
     // Wait for success modal with the new key
     await expect(page.locator('text=API Key Created')).toBeVisible({ timeout: 10000 });
     await expect(page.locator('text=Copy this key now')).toBeVisible();
 
-    // Verify the key is displayed (starts with ah_)
-    await expect(page.locator('input[value^="ah_"]')).toBeVisible();
+    // Verify the key is displayed (starts with ah_).
+    //
+    // Asserted on the input's VALUE, not on a `[value^="ah_"]` attribute
+    // selector: the modal is rendered on the client, where Solid assigns the
+    // `value` property and never writes the attribute (see the readonly key
+    // input in webui/app/src/components/admin/ApiKeyManager.tsx), so an
+    // attribute selector matches nothing however correct the key is.
+    const keyInput = page.locator('input[readonly]');
+    await expect(keyInput).toBeVisible();
+    await expect(keyInput).toHaveValue(/^ah_/);
   });
 
-  test.skip('should copy key to clipboard', async ({ page, context }) => {
-    // Skip until backend is integrated
+  test('should copy key to clipboard', async ({ page, context }) => {
     // Grant clipboard permissions
     await context.grantPermissions(['clipboard-read', 'clipboard-write']);
 
     await navigateToApiKeys(page, testTenantId);
 
     // Create a key
-    await page.click('button:has-text("Create Key")');
+    await openCreateKeyModal(page);
     await page.fill('input[placeholder*="Production"]', `Clipboard Test ${Date.now()}`);
-    await page.click('button:has-text("Create Key"):not([type="button"])');
+    await submitCreateKeyForm(page);
 
     // Wait for key to be displayed
     await expect(page.locator('text=API Key Created')).toBeVisible({ timeout: 10000 });
@@ -178,14 +198,13 @@ test.describe('API Key Rotation', () => {
     await expect(page.locator('text=Copied!')).toBeVisible();
   });
 
-  test.skip('should warn when dismissing without copying', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should warn when dismissing without copying', async ({ page }) => {
     await navigateToApiKeys(page, testTenantId);
 
     // Create a key
-    await page.click('button:has-text("Create Key")');
+    await openCreateKeyModal(page);
     await page.fill('input[placeholder*="Production"]', `No Copy Test ${Date.now()}`);
-    await page.click('button:has-text("Create Key"):not([type="button"])');
+    await submitCreateKeyForm(page);
 
     // Wait for key to be displayed
     await expect(page.locator('text=API Key Created')).toBeVisible({ timeout: 10000 });
@@ -199,16 +218,16 @@ test.describe('API Key Rotation', () => {
     await page.click('button:has-text("Close Anyway")');
   });
 
-  test.skip('should show key in list after creation', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should show key in list after creation', async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
     await navigateToApiKeys(page, testTenantId);
 
     const keyDescription = `List Test ${Date.now()}`;
 
     // Create a key
-    await page.click('button:has-text("Create Key")');
+    await openCreateKeyModal(page);
     await page.fill('input[placeholder*="Production"]', keyDescription);
-    await page.click('button:has-text("Create Key"):not([type="button"])');
+    await submitCreateKeyForm(page);
 
     // Wait for and dismiss the key modal
     await expect(page.locator('text=API Key Created')).toBeVisible({ timeout: 10000 });
@@ -220,15 +239,15 @@ test.describe('API Key Rotation', () => {
     await expect(page.locator('text=Active').first()).toBeVisible();
   });
 
-  test.skip('should revoke API key', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should revoke API key', async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
     await navigateToApiKeys(page, testTenantId);
 
     // First create a key
     const keyDescription = `Revoke Test ${Date.now()}`;
-    await page.click('button:has-text("Create Key")');
+    await openCreateKeyModal(page);
     await page.fill('input[placeholder*="Production"]', keyDescription);
-    await page.click('button:has-text("Create Key"):not([type="button"])');
+    await submitCreateKeyForm(page);
 
     await expect(page.locator('text=API Key Created')).toBeVisible({ timeout: 10000 });
     await page.click('button:has-text("Copy")');
@@ -246,8 +265,7 @@ test.describe('API Key Rotation', () => {
     await expect(keyRow.locator('text=Revoked')).toBeVisible({ timeout: 10000 });
   });
 
-  test.skip('should not show revoke button for revoked keys', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should not show revoke button for revoked keys', async ({ page }) => {
     await navigateToApiKeys(page, testTenantId);
 
     // Find a revoked key row
@@ -260,7 +278,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should cancel revoke confirmation', async ({ page }) => {
-    await navigateToApiKeys(page, 'test-id');
+    await navigateToApiKeys(page, testTenantId);
 
     // Note: This test assumes there's a key to revoke
     // In practice, we'd need to create one first or mock the data
@@ -284,7 +302,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should navigate between tabs correctly', async ({ page }) => {
-    await navigateToApiKeys(page, 'test-id');
+    await navigateToApiKeys(page, testTenantId);
 
     // Click on Usage tab
     await page.click('a:has-text("Usage")');
@@ -299,7 +317,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should show key prefix in list', async ({ page }) => {
-    await navigateToApiKeys(page, 'test-id');
+    await navigateToApiKeys(page, testTenantId);
 
     // If there are keys in the list, they should show the prefix format
     const keyPrefixes = page.locator('code:has-text("ah_")');
@@ -310,7 +328,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should display key metadata columns', async ({ page }) => {
-    await navigateToApiKeys(page, 'test-id');
+    await navigateToApiKeys(page, testTenantId);
 
     // Check for table headers
     const table = page.locator('table');

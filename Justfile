@@ -2535,9 +2535,13 @@ webui-admin-build:
 webui-build-static:
     WEBUI_BUILD_MODE=static yarn workspace ah-webui-ssr-sidecar run build
 
-# Build Rust mock server for E2E tests
+# Build the Rust backends the E2E harness starts: the mock REST API and the
+# admin/portal API. start-servers.sh launches target/debug/mock_server and
+# target/debug/ah-admin-api; the latter serves /admin and /portal, which the
+# SolidStart dev server proxies to (see webui/app/app.config.ts).
 webui-build-mock:
     cargo build -p ah-rest-server --bin mock_server
+    cargo build -p ah-admin-api --bin ah-admin-api
 
 # Run WebUI development server
 webui-dev:

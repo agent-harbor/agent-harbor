@@ -66,6 +66,8 @@ export interface MockSessionInput {
   workspace?: { snapshotProvider?: string; mountPath?: string };
   startedAt?: string | null;
   endedAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
   parentSessionIds?: string[];
   continuesFrom?: string;
   agentfsBranchId?: string;
@@ -361,6 +363,10 @@ export class TestContext {
         };
       }
 
+      // `createdAt`/`updatedAt` are required by the REST contract's Session
+      // schema, so the mock must always emit them.
+      const createdAt = session.createdAt || session.startedAt || new Date().toISOString();
+
       return {
         id: sessionId,
         org_id: this.tenantId,
@@ -380,6 +386,8 @@ export class TestContext {
         },
         vcs: session.vcs || {},
         status: session.status || 'queued',
+        createdAt,
+        updatedAt: session.updatedAt || createdAt,
         started_at: session.startedAt || null,
         ended_at: session.endedAt || null,
         parentSessionIds: session.parentSessionIds || [],

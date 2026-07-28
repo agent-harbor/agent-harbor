@@ -410,6 +410,7 @@ function normalizeSession(value: unknown): Session {
       id: '',
       status: 'queued',
       createdAt: new Date(0).toISOString(),
+      updatedAt: new Date(0).toISOString(),
       prompt: '',
       vcs: {},
       runtime: { type: 'local' },
@@ -430,6 +431,14 @@ function normalizeSession(value: unknown): Session {
         : typeof raw['started_at'] === 'string'
           ? raw['started_at']
           : new Date(0).toISOString();
+  const updatedAt =
+    typeof raw['updatedAt'] === 'string'
+      ? raw['updatedAt']
+      : typeof raw['updated_at'] === 'string'
+        ? raw['updated_at']
+        : typeof raw['ended_at'] === 'string'
+          ? raw['ended_at']
+          : createdAt;
   const tenantId =
     typeof raw['tenantId'] === 'string'
       ? raw['tenantId']
@@ -448,6 +457,7 @@ function normalizeSession(value: unknown): Session {
     id: typeof raw['id'] === 'string' ? raw['id'] : '',
     status: (raw['status'] ?? 'queued') as Session['status'],
     createdAt,
+    updatedAt,
     prompt:
       typeof raw['prompt'] === 'string'
         ? raw['prompt']

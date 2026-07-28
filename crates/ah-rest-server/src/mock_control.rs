@@ -1031,6 +1031,8 @@ mod tests {
             sandbox: None,
             llm_provider: None,
             status: ah_rest_api_contract::SessionStatus::Queued,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
             started_at: None,
             ended_at: None,
             parent_session_ids: vec![],

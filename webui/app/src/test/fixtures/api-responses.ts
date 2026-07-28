@@ -28,6 +28,7 @@ export function createFixtureSession(overrides?: Partial<Session>): Session {
     id: 'session-fixture-1',
     status: 'running' as SessionStatus,
     createdAt: '2026-04-10T14:30:00Z',
+    updatedAt: '2026-04-10T14:35:00Z',
     prompt: 'Implement OAuth2 authentication flow with refresh token support',
     vcs: {
       repo_url: 'https://github.com/acme/webapp.git',

@@ -33,6 +33,7 @@ export const mockSession: Session = {
   status: 'running',
   prompt: 'Implement OAuth2 authentication with refresh token rotation',
   createdAt: '2026-01-26T10:22:00Z',
+  updatedAt: '2026-01-26T10:22:00Z',
   baseSnapshot: {
     kind: 'starting-point-image',
     id: 'sp-oauth2-layer4-clean',

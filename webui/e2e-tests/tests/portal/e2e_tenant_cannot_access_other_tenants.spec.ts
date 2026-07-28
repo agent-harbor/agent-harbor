@@ -52,13 +52,21 @@ test.describe('Tenant Cannot Access Other Tenants', () => {
   test('portal should only show tenant-scoped navigation', async ({ page }) => {
     await navigateToPortal(page);
 
-    // Verify portal navigation items are present
-    await expect(page.locator('aside a[href="/portal"]')).toBeVisible();
-    await expect(page.locator('aside a[href="/portal/api-keys"]')).toBeVisible();
-    await expect(page.locator('aside a[href="/portal/usage"]')).toBeVisible();
-    await expect(page.locator('aside a[href="/portal/docs"]')).toBeVisible();
-    await expect(page.locator('aside a[href="/portal/support"]')).toBeVisible();
-    await expect(page.locator('aside a[href="/portal/billing"]')).toBeVisible();
+    // Verify portal navigation items are present.
+    //
+    // Scoped to the sidebar's `nav`: the sidebar logo also links to /portal
+    // (see webui/app/src/routes/portal.tsx), so `aside a[href="/portal"]`
+    // resolves to two elements and fails Playwright's strict mode.
+    await expect(page.locator('aside nav a[href="/portal"]')).toBeVisible();
+    await expect(page.locator('aside nav a[href="/portal/api-keys"]')).toBeVisible();
+    await expect(page.locator('aside nav a[href="/portal/usage"]')).toBeVisible();
+    await expect(page.locator('aside nav a[href="/portal/docs"]')).toBeVisible();
+    await expect(page.locator('aside nav a[href="/portal/support"]')).toBeVisible();
+    // Billing is NOT asserted here: it is a capability-gated nav item
+    // (`requires: 'billing'` on the Billing entry of PORTAL_CORE_SECTION in
+    // webui/app/src/lib/nav-registry.ts), so it is absent on a deployment
+    // without the commercial billing capability — which is the configuration
+    // this suite runs in.
   });
 
   test('portal dashboard should not expose tenant list', async ({ page }) => {
@@ -134,8 +142,7 @@ test.describe('Tenant Cannot Access Other Tenants', () => {
   // API-Level Security Tests
   // =========================================================================
 
-  test.skip('portal API should not expose other tenant IDs', async ({ page }) => {
-    // Skip until backend is integrated
+  test('portal API should not expose other tenant IDs', async ({ page }) => {
     await page.goto('/portal');
     await page.waitForLoadState('networkidle');
 
@@ -163,8 +170,7 @@ test.describe('Tenant Cannot Access Other Tenants', () => {
     expect(hasOtherTenantIds).toBeFalsy();
   });
 
-  test.skip('API calls should be scoped to current tenant', async ({ page }) => {
-    // Skip until backend is integrated
+  test('API calls should be scoped to current tenant', async ({ page }) => {
     const apiCalls: string[] = [];
 
     // Monitor API calls
@@ -189,9 +195,7 @@ test.describe('Tenant Cannot Access Other Tenants', () => {
   // Error Handling Security Tests
   // =========================================================================
 
-  test.skip('should not leak tenant info in error messages', async ({ page }) => {
-    // Skip until backend is integrated
-
+  test('should not leak tenant info in error messages', async ({ page }) => {
     // Intercept responses and check error messages
     let leaksInfo = false;
 

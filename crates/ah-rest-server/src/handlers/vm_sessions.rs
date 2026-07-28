@@ -988,7 +988,7 @@ async fn record_vm_session_state(
             if is_terminal_session_status(&status) {
                 existing.session.ended_at = Some(now);
             }
-            existing.updated_at = now;
+            existing.touch_at(now);
             if let Err(err) = state.session_store.update_session(session_id, &existing).await {
                 warn!(
                     session_id,
@@ -1034,6 +1034,8 @@ async fn record_vm_session_state(
                     sandbox: None,
                     llm_provider: None,
                     status: status.clone(),
+                    created_at: now,
+                    updated_at: now,
                     started_at: Some(now),
                     ended_at: is_terminal_session_status(&status).then_some(now),
                     parent_session_ids: parent_session_ids_for_request(req),
@@ -1050,8 +1052,6 @@ async fn record_vm_session_state(
                         logs: format!("/api/v1/sessions/{session_id}/logs"),
                     },
                 },
-                created_at: now,
-                updated_at: now,
                 logs: Vec::new(),
                 events,
                 observed_timeline: None,

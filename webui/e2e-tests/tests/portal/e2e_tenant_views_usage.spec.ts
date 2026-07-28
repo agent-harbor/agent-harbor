@@ -16,8 +16,8 @@
 
 import { test, expect, Page } from '@playwright/test';
 
-// These tests require the Portal API backend to be running.
-// Skip until the backend is integrated.
+// These tests drive the real Portal API backend (crates/ah-admin-api's portal
+// router), which start-servers.sh boots alongside the mock REST API.
 test.describe('Tenant Views Usage Statistics', () => {
   // Use serial mode to avoid test interference
   test.describe.configure({ mode: 'serial' });
@@ -72,7 +72,9 @@ test.describe('Tenant Views Usage Statistics', () => {
     // We check that either loading spinner or stat cards are visible
     const hasLoadingOrData = await page.evaluate(() => {
       const hasSpinner = document.querySelector('[class*="animate-spin"]') !== null;
-      const hasData = document.querySelector('text*="Requests Today"') !== null;
+      // Plain text scan: `text*=` is Playwright selector syntax, not CSS, so
+      // passing it to document.querySelector throws a SyntaxError.
+      const hasData = (document.body.textContent ?? '').includes('Requests Today');
       return hasSpinner || hasData;
     });
 
@@ -106,34 +108,42 @@ test.describe('Tenant Views Usage Statistics', () => {
     await page.waitForURL('/portal/usage');
   });
 
-  test.skip('should display stat cards with usage data', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should display stat cards with usage data', async ({ page }) => {
     await navigateToUsage(page);
     await waitForLoading(page);
 
-    // Verify stat cards are visible
-    await expect(page.locator('text=Requests Today')).toBeVisible();
-    await expect(page.locator('text=Storage Used')).toBeVisible();
-    await expect(page.locator('text=Active Sessions')).toBeVisible();
-    await expect(page.locator('text=Executors')).toBeVisible();
+    // Verify stat cards are visible.
+    //
+    // Matched on the stat card's title element (`<p>`, see StatCard in
+    // webui/app/src/components/portal/PortalUsageChart.tsx) rather than on bare
+    // text: the Raw Statistics table below repeats several of these labels in
+    // `<dt>` elements, so a bare `text=` locator resolves to two elements and
+    // fails Playwright's strict mode.
+    await expect(page.locator('p:has-text("Requests Today")')).toBeVisible();
+    await expect(page.locator('p:has-text("Storage Used")')).toBeVisible();
+    await expect(page.locator('p:has-text("Active Sessions")')).toBeVisible();
+    await expect(page.locator('p:has-text("Executors")')).toBeVisible();
   });
 
-  test.skip('should display quota progress bars', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should display quota progress bars', async ({ page }) => {
     await navigateToUsage(page);
     await waitForLoading(page);
 
     // Verify quota section is visible
     await expect(page.locator('h3:has-text("Quota Usage")')).toBeVisible();
 
-    // Verify progress bars for each quota type
-    await expect(page.locator('text=Daily Requests')).toBeVisible();
-    await expect(page.locator('text=Storage')).toBeVisible();
-    await expect(page.locator('text=Concurrent Sessions')).toBeVisible();
+    // Verify progress bars for each quota type.
+    //
+    // Matched on the progress bar's label element (`<span>`, see ProgressBar in
+    // webui/app/src/components/portal/PortalUsageChart.tsx): "Storage" also
+    // occurs inside the "Storage Used" stat card and the "Storage (Bytes)" raw
+    // statistic, which makes a bare `text=` locator ambiguous under strict mode.
+    await expect(page.locator('span:has-text("Daily Requests")')).toBeVisible();
+    await expect(page.locator('span:has-text("Storage")')).toBeVisible();
+    await expect(page.locator('span:has-text("Concurrent Sessions")')).toBeVisible();
   });
 
-  test.skip('should display usage trend placeholder', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should display usage trend placeholder', async ({ page }) => {
     await navigateToUsage(page);
     await waitForLoading(page);
 
@@ -142,8 +152,7 @@ test.describe('Tenant Views Usage Statistics', () => {
     await expect(page.locator('text=Historical usage data will be available')).toBeVisible();
   });
 
-  test.skip('should display raw statistics section', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should display raw statistics section', async ({ page }) => {
     await navigateToUsage(page);
     await waitForLoading(page);
 
@@ -153,8 +162,7 @@ test.describe('Tenant Views Usage Statistics', () => {
     await expect(page.locator('text=Storage (Bytes)')).toBeVisible();
   });
 
-  test.skip('should refresh data when clicking refresh button', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should refresh data when clicking refresh button', async ({ page }) => {
     await navigateToUsage(page);
     await waitForLoading(page);
 
@@ -168,8 +176,7 @@ test.describe('Tenant Views Usage Statistics', () => {
     });
   });
 
-  test.skip('should show last updated timestamp', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should show last updated timestamp', async ({ page }) => {
     await navigateToUsage(page);
     await waitForLoading(page);
 
@@ -177,8 +184,7 @@ test.describe('Tenant Views Usage Statistics', () => {
     await expect(page.locator('text=Last updated:')).toBeVisible();
   });
 
-  test.skip('should show quota near limit warning', async ({ page }) => {
-    // Skip until backend is integrated
+  test('should show quota near limit warning', async ({ page }) => {
     // This would require mocking data to show quota at 90%+
     await navigateToUsage(page);
     await waitForLoading(page);

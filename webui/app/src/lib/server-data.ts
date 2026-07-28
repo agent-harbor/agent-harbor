@@ -147,12 +147,16 @@ function transformApiSession(apiSession: Record<string, unknown>): Session {
   const createdAt: string =
     raw.createdAt ?? raw.created_at ?? raw.started_at ?? new Date().toISOString();
 
+  // updatedAt: falls back to createdAt when the payload predates the field
+  const updatedAt: string = raw.updatedAt ?? raw.updated_at ?? raw.ended_at ?? createdAt;
+
   return {
     id: raw.id ?? '',
     tenantId: raw.tenantId ?? raw.org_id ?? raw.tenant_id,
     projectId: raw.projectId ?? raw.project_id,
     status: raw.status ?? 'queued',
     createdAt,
+    updatedAt,
     prompt,
     vcs,
     runtime,

@@ -7,6 +7,10 @@
 //! It provides REST endpoints for tenant management, quota configuration, API key
 //! generation, usage statistics, and audit log querying.
 //!
+//! It can additionally serve the tenant self-service portal (`/portal/*`) over
+//! the same database. The portal is opt-in: unless portal credentials are
+//! configured the routes are not mounted at all.
+//!
 //! # Usage
 //!
 //! ```bash
@@ -16,12 +20,17 @@
 //!
 //! # Using command-line arguments
 //! ah-admin-api --database-url "sqlite:./admin.db" --port 3001
+//!
+//! # Additionally serve the tenant portal, authenticated by tenant API keys
+//! ah-admin-api --database-url "sqlite:./admin.db" --portal-accept-api-keys
 //! ```
 //!
 //! # Environment Variables
 //!
 //! - `DATABASE_URL`: Database connection URL (PostgreSQL or SQLite)
 //! - `ADMIN_API_BEARER_TOKENS`: Comma-separated admin bearer token(s)
+//! - `PORTAL_API_SESSION_TOKENS`: Comma-separated `token=org_id` portal sessions
+//! - `PORTAL_API_ACCEPT_API_KEYS`: Accept tenant API keys as portal credentials
 //! - `BIND_ADDRESS`: Address to bind to (default: 127.0.0.1)
 //! - `PORT`: Port to listen on (default: 3001)
 //! - `RUST_LOG`: Log level (default: info)
@@ -29,7 +38,10 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use ah_admin_api::{AdminApiState, AdminAuthConfig, create_admin_router_with_auth};
+use ah_admin_api::{
+    AdminApiState, AdminAuthConfig, PORT_ANNOUNCEMENT_PREFIX, PortalAuthConfig,
+    create_admin_router_with_auth, create_portal_router_with_auth,
+};
 use ah_local_db::{Database, PoolConfig};
 use clap::Parser;
 use tokio::net::TcpListener;
@@ -48,7 +60,8 @@ struct Args {
     #[arg(long, env = "BIND_ADDRESS", default_value = "127.0.0.1")]
     bind: String,
 
-    /// Port to listen on
+    /// Port to listen on (`0` binds an OS-assigned ephemeral port, which is
+    /// then announced on stdout as `[ah-admin-api] Server listening on port N`)
     #[arg(long, short, env = "PORT", default_value = "3001")]
     port: u16,
 
@@ -71,6 +84,23 @@ struct Args {
     /// Comma-separated admin bearer token(s) accepted in Authorization headers
     #[arg(long, env = "ADMIN_API_BEARER_TOKENS", value_delimiter = ',')]
     admin_bearer_tokens: Vec<String>,
+
+    /// Comma-separated `token=org_id` pairs accepted as tenant portal sessions
+    ///
+    /// These are deliberately separate from the admin bearer tokens: a portal
+    /// credential must not authenticate against `/admin/*`, and vice versa.
+    #[arg(long, env = "PORTAL_API_SESSION_TOKENS", value_delimiter = ',')]
+    portal_session_tokens: Vec<String>,
+
+    /// Accept tenant API keys (`ah_…`) as portal credentials
+    #[arg(
+        long,
+        env = "PORTAL_API_ACCEPT_API_KEYS",
+        num_args = 0..=1,
+        default_value_t = false,
+        default_missing_value = "true"
+    )]
+    portal_accept_api_keys: bool,
 }
 
 #[tokio::main]
@@ -106,29 +136,85 @@ async fn main() -> anyhow::Result<()> {
 
     // Create application state
     let state = Arc::new(AdminApiState::new(db));
-    let auth_config = AdminAuthConfig::new(args.admin_bearer_tokens)?;
+    let auth_config = AdminAuthConfig::new(args.admin_bearer_tokens.clone())?;
 
     // Build the router
-    let app = create_admin_router_with_auth(state, auth_config);
+    let mut app = create_admin_router_with_auth(state.clone(), auth_config);
+
+    // Mount the tenant portal only when portal credentials are configured.
+    // Leaving it unmounted (rather than mounted-but-deny-all) means a
+    // deployment that has not opted in does not expose the surface at all.
+    if let Some(portal_auth) = portal_auth_config(&args)? {
+        info!("Mounting tenant self-service portal at /portal");
+        app = app.merge(create_portal_router_with_auth(state, portal_auth));
+    }
 
     // Add health check endpoints at root level
     let app = app
         .route("/healthz", axum::routing::get(health_check))
         .route("/readyz", axum::routing::get(ready_check));
 
-    // Start the server
+    // Start the server.
+    //
+    // `--port 0` is a supported input: the OS then picks a free ephemeral port,
+    // which is how test harnesses avoid colliding with a server another
+    // worktree already has on a fixed port. The *bound* address is read back
+    // from the listener and announced on stdout so the spawning harness can
+    // discover it (see `PORT_ANNOUNCEMENT_PREFIX`).
     let addr: SocketAddr = format!("{}:{}", args.bind, args.port).parse()?;
     let listener = TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+
+    // Machine-parseable announcement on stdout, flushed immediately so a
+    // harness reading the log does not wait on buffering.
+    #[allow(clippy::disallowed_methods)]
+    {
+        use std::io::Write;
+        println!("{}{}", PORT_ANNOUNCEMENT_PREFIX, bound.port());
+        let _ = std::io::stdout().flush();
+    }
 
     info!(
-        address = %addr,
-        swagger_ui = %format!("http://{}/admin/docs/swagger-ui", addr),
+        address = %bound,
+        swagger_ui = %format!("http://{}/admin/docs/swagger-ui", bound),
         "Server listening"
     );
 
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+/// Build the portal auth config from CLI/environment configuration.
+///
+/// Returns `Ok(None)` when the operator has not opted into the portal at all.
+/// A malformed `token=org_id` pair is a hard startup error rather than a
+/// silently dropped credential: half-configured tenant auth is worse than none.
+fn portal_auth_config(args: &Args) -> anyhow::Result<Option<PortalAuthConfig>> {
+    let mut sessions = Vec::new();
+    for entry in &args.portal_session_tokens {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        // Split at the last '=' so tokens containing '=' (base64 padding, for
+        // instance) still parse.
+        let (token, org_id) = entry.rsplit_once('=').ok_or_else(|| {
+            anyhow::anyhow!("--portal-session-tokens entries must be `token=org_id`")
+        })?;
+        sessions.push((token.to_string(), org_id.to_string()));
+    }
+
+    if sessions.is_empty() && !args.portal_accept_api_keys {
+        return Ok(None);
+    }
+
+    let config = PortalAuthConfig::new(sessions)?;
+    Ok(Some(if args.portal_accept_api_keys {
+        config.with_api_keys()
+    } else {
+        config
+    }))
 }
 
 /// Health check endpoint - returns 200 if the server is running

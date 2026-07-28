@@ -692,6 +692,8 @@ impl SessionStore for ScenarioSessionStore {
                     sandbox: request.sandbox.clone(),
                     llm_provider: request.llm_provider.clone(),
                     status: SessionStatus::Queued,
+                    created_at: now,
+                    updated_at: now,
                     started_at: None,
                     ended_at: None,
                     parent_session_ids: vec![],
@@ -711,8 +713,6 @@ impl SessionStore for ScenarioSessionStore {
 
                 let internal_session = InternalSession {
                     session,
-                    created_at: now,
-                    updated_at: now,
                     logs: vec![],
                     events: vec![SessionEvent::status(SessionStatus::Queued, now_ms)],
                     observed_timeline: None,
@@ -766,6 +766,12 @@ impl SessionStore for ScenarioSessionStore {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()> {
+        // Every persisted write is a mutation, so stamp `updated_at` here: this
+        // is the single choke point that all status transitions, workspace
+        // metadata edits and executor progress updates funnel through.
+        let mut stamped = session.clone();
+        stamped.touch();
+        let session = &stamped;
         // Update session data
         if let Some(mut entry) = self.inner.sessions.get_mut(session_id) {
             entry.session.internal = session.clone();

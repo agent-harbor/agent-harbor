@@ -231,8 +231,10 @@ jobs:
         run: just webui-build
         timeout-minutes: 3
 
-      - name: Build Rust mock server
-        run: cargo build -p ah-rest-server --bin mock_server
+      - name: Build Rust E2E backends (mock REST API + admin/portal API)
+        run: |
+          cargo build -p ah-rest-server --bin mock_server
+          cargo build -p ah-admin-api --bin ah-admin-api
         timeout-minutes: 5
 
       - name: Diagnose Chromium browser
@@ -252,7 +254,7 @@ jobs:
           uname -r
 
       - name: Run E2E tests
-        run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh --project=browser-tests --project=admin-tests"
+        run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh --project=browser-tests --project=admin-tests --project=portal-tests"
         timeout-minutes: 20
 
       - name: Upload test results
@@ -330,8 +332,10 @@ jobs:
         run: just webui-build
         timeout-minutes: 3
 
-      - name: Build Rust mock server
-        run: cargo build -p ah-rest-server --bin mock_server
+      - name: Build Rust E2E backends (mock REST API + admin/portal API)
+        run: |
+          cargo build -p ah-rest-server --bin mock_server
+          cargo build -p ah-admin-api --bin ah-admin-api
         timeout-minutes: 5
 
       - name: Run performance tests

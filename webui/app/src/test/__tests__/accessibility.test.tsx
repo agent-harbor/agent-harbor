@@ -91,6 +91,7 @@ function createSession(overrides?: Partial<Session>): Session {
     prompt: 'Test task prompt',
     status: 'running',
     createdAt: '2025-01-26T10:00:00Z',
+    updatedAt: '2025-01-26T10:05:00Z',
     vcs: {
       repo_url: 'https://github.com/test/repo.git',
       branch: 'main',

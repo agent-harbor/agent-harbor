@@ -15,6 +15,7 @@ function session(overrides: Partial<Session> = {}): Session {
     id: 'session-rest-m13',
     status: 'completed',
     createdAt: '2026-05-14T09:00:00Z',
+    updatedAt: '2026-05-14T09:05:00Z',
     prompt: 'Open the IDE from task details',
     vcs: { repo_url: 'https://github.com/acme/repo', branch: 'main' },
     runtime: { type: 'local' },

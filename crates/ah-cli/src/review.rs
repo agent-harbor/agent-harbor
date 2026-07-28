@@ -7258,6 +7258,10 @@ mod tests {
             sandbox: None,
             llm_provider: None,
             status,
+            created_at: chrono::DateTime::<chrono::Utc>::from_timestamp(started_at_seconds, 0)
+                .expect("valid test timestamp"),
+            updated_at: chrono::DateTime::<chrono::Utc>::from_timestamp(started_at_seconds, 0)
+                .expect("valid test timestamp"),
             started_at: Some(
                 chrono::DateTime::<chrono::Utc>::from_timestamp(started_at_seconds, 0)
                     .expect("valid test timestamp"),

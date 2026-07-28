@@ -13,6 +13,7 @@ cleanup() {
   echo "Cleaning up servers..."
   if [ -n "${SSR_PID:-}" ]; then kill $SSR_PID 2>/dev/null || true; fi
   if [ -n "${MOCK_API_PID:-}" ]; then kill $MOCK_API_PID 2>/dev/null || true; fi
+  if [ -n "${ADMIN_API_PID:-}" ]; then kill $ADMIN_API_PID 2>/dev/null || true; fi
   # Release the WebUI build lock only after the dev server is gone, so a waiting
   # `just electron-build-webui` never swaps sources under a live dev server.
   bash "$WEBUI_BUILD_LOCK" release || true
@@ -146,6 +147,115 @@ if [ -z "$MOCK_READY" ]; then
   exit 1
 fi
 
+# -----------------------------------------------------------------------------
+# Start the admin + tenant-portal backend (crates/ah-admin-api).
+#
+# This is a SECOND backend, disjoint from the mock REST API above: it serves
+# /admin/* (tenant CRUD, quotas, API keys, usage, audit logs) and /portal/*
+# (the tenant self-service surface), which the mock server does not implement.
+# Without it the admin/portal XHRs fall through to the SolidStart dev server,
+# where those paths are PAGE routes, and the client gets SSR HTML instead of
+# JSON. app.config.ts proxies both prefixes to ADMIN_API_SERVER_URL, exported
+# below.
+#
+# Port: like the mock, it binds 127.0.0.1:0 and announces the OS-assigned port
+# on stdout (PORT_ANNOUNCEMENT_PREFIX in crates/ah-admin-api/src/lib.rs). Never
+# hard-code a port here — see
+# docs/contributors/how-to-solve-test-concurrency-issues.md.
+#
+# Database: a throwaway SQLite file inside this run's log directory. Migrations
+# run automatically on open (Database::open), and a fresh file per run is what
+# makes the seeded fixtures below deterministic. The path is expressed relative
+# to the repo root because the server is spawned from there, which keeps it
+# valid under Git Bash on Windows (an MSYS absolute path like /d/... would be
+# resolved by the Windows binary against the current drive root).
+ADMIN_API_DB_REL="webui/e2e-tests/.tmp/e2e-server-logs/test-run-${TEST_RUN_TIMESTAMP}/admin-api.db"
+export ADMIN_API_BEARER_TOKEN="e2e-admin-bearer-token"
+
+echo "Starting admin/portal API server (dynamic port)..."
+cd ../..
+if [ ! -x "target/debug/ah-admin-api" ] && [ ! -x "target/debug/ah-admin-api.exe" ]; then
+  echo "ERROR: target/debug/ah-admin-api is missing." >&2
+  echo "       Build it first: cargo build -p ah-admin-api (or: just webui-build-mock)" >&2
+  exit 1
+fi
+target/debug/ah-admin-api \
+  --bind 127.0.0.1 \
+  --port 0 \
+  --database-url "sqlite:${ADMIN_API_DB_REL}" \
+  --admin-bearer-tokens "$ADMIN_API_BEARER_TOKEN" \
+  --portal-accept-api-keys \
+  >"$TEST_RUN_DIR/admin-api-server.log" 2>&1 &
+ADMIN_API_PID=$!
+cd webui/e2e-tests
+echo "Started admin/portal API server (PID: $ADMIN_API_PID)"
+
+# Discover the bound port from the announcement line:
+#   [ah-admin-api] Server listening on port <N>
+# (kept in sync with PORT_ANNOUNCEMENT_PREFIX in crates/ah-admin-api/src/lib.rs)
+ADMIN_API_PORT_ANNOUNCEMENT_PREFIX="[ah-admin-api] Server listening on port "
+ADMIN_API_PORT=""
+for i in {1..30}; do
+  if ! kill -0 "$ADMIN_API_PID" 2>/dev/null; then
+    break
+  fi
+  ADMIN_API_PORT="$(sed -nE 's@^\[ah-admin-api\] Server listening on port ([0-9]+).*@\1@p' "$TEST_RUN_DIR/admin-api-server.log" | tail -1 || true)"
+  if [ -n "$ADMIN_API_PORT" ]; then
+    break
+  fi
+  sleep 1
+done
+if [ -z "$ADMIN_API_PORT" ]; then
+  echo "ERROR: admin/portal API server did not announce its port." >&2
+  if ! kill -0 "$ADMIN_API_PID" 2>/dev/null; then
+    echo "ERROR: the ah-admin-api process exited before announcing a port." >&2
+  else
+    echo "ERROR: the ah-admin-api process is alive but never printed '$ADMIN_API_PORT_ANNOUNCEMENT_PREFIX<N>'." >&2
+  fi
+  echo "--- admin-api-server.log ---" >&2
+  tail -20 "$TEST_RUN_DIR/admin-api-server.log" >&2 2>/dev/null || true
+  exit 1
+fi
+
+export ADMIN_API_PORT
+export ADMIN_API_BASE_URL="http://127.0.0.1:${ADMIN_API_PORT}"
+# app.config.ts resolves the /admin and /portal proxy targets from this.
+export ADMIN_API_SERVER_URL="$ADMIN_API_BASE_URL"
+echo "Admin/portal API server bound on port $ADMIN_API_PORT (ADMIN_API_BASE_URL=$ADMIN_API_BASE_URL)"
+
+# Wait for readiness on the server's own /healthz.
+ADMIN_API_READY=""
+for i in {1..15}; do
+  if ! kill -0 "$ADMIN_API_PID" 2>/dev/null; then
+    break
+  fi
+  if curl -s -o /dev/null -w "%{http_code}" "$ADMIN_API_BASE_URL/healthz" 2>/dev/null | grep -q "200"; then
+    ADMIN_API_READY=1
+    echo "Admin/portal API server ready!"
+    break
+  fi
+  sleep 1
+done
+if [ -z "$ADMIN_API_READY" ]; then
+  echo "ERROR: admin/portal API server did not become ready on $ADMIN_API_BASE_URL." >&2
+  echo "--- admin-api-server.log ---" >&2
+  tail -20 "$TEST_RUN_DIR/admin-api-server.log" >&2 2>/dev/null || true
+  exit 1
+fi
+
+# Seed the fixtures the admin/portal specs operate on (tenants, quotas, and the
+# tenant API key that doubles as the portal session credential). The seeder
+# talks to the real admin API, and prints the resulting ids for us to export.
+echo "Seeding admin/portal fixtures..."
+SEED_ENV="$(ADMIN_API_BASE_URL="$ADMIN_API_BASE_URL" ADMIN_API_BEARER_TOKEN="$ADMIN_API_BEARER_TOKEN" node seed-admin-api.mjs)" || {
+  echo "ERROR: failed to seed admin/portal fixtures." >&2
+  exit 1
+}
+eval "$SEED_ENV"
+export AH_E2E_ADMIN_API_KEYS_TENANT_ID AH_E2E_ADMIN_QUOTAS_TENANT_ID AH_E2E_PORTAL_TENANT_ID
+export PORTAL_API_SERVER_TOKEN
+echo "Seeded admin fixtures: api-keys tenant=$AH_E2E_ADMIN_API_KEYS_TENANT_ID quotas tenant=$AH_E2E_ADMIN_QUOTAS_TENANT_ID portal tenant=$AH_E2E_PORTAL_TENANT_ID"
+
 # Start SSR sidecar (port 3002) with quiet mode
 # Note: `yarn dev` handles building automatically, no need for separate build step
 (
@@ -207,7 +317,11 @@ for warm_url in \
   "$BASE_URL/admin/tenants/warmup/quotas" \
   "$BASE_URL/portal" \
   "$BASE_URL/portal/api-keys"; do
-  curl -s -o /dev/null --max-time 120 "$warm_url" || true
+  # `Accept: text/html` matters: the dev server proxies /admin and /portal to
+  # the admin API for XHR-shaped requests and only serves the SolidStart page
+  # for document requests (see the proxy `bypass` in webui/app/app.config.ts).
+  # A bare curl looks like an XHR and would warm nothing.
+  curl -s -o /dev/null --max-time 120 -H "Accept: text/html" "$warm_url" || true
 done
 echo "Pre-warm complete."
 

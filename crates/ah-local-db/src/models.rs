@@ -3582,6 +3582,18 @@ impl<'a> AuditEventStore<'a> {
     /// Create a new audit event and return the created record.
     ///
     /// The audit event is automatically assigned to the tenant from the TenantContext.
+    ///
+    /// The record is built from the `RETURNING` row rather than by re-selecting
+    /// the id. Re-selecting is a read-after-write across a *pool*: the SELECT is
+    /// served by whichever connection is free, which on a multi-connection
+    /// SQLite pool is frequently not the connection that just inserted. The
+    /// insert's implicit write transaction is only committed when its statement
+    /// is reset, so the reader could observe the pre-insert snapshot and the
+    /// call failed with "Failed to retrieve created audit event" even though the
+    /// row was written (an intermittent 500 on every admin API write path, since
+    /// each of those records an audit event). Reading the inserted values back
+    /// out of the same statement removes the second connection from the picture
+    /// entirely.
     pub async fn create(&self, params: &CreateAuditEventParams) -> crate::Result<AuditEventRecord> {
         let details_json = params.details.as_ref().map(serde_json::to_string).transpose()?;
 
@@ -3592,7 +3604,8 @@ impl<'a> AuditEventStore<'a> {
                 allowed, reason, details
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            RETURNING id
+            RETURNING id, session_id, timestamp, event_type, path, operation, pid,
+                      allowed, reason, details, created_at
             "#,
         )
         .bind(self.tenant.org_id().as_str())
@@ -3608,10 +3621,7 @@ impl<'a> AuditEventStore<'a> {
         .fetch_one(self.pool)
         .await?;
 
-        let id = AuditEventId(row.try_get::<i64, _>(0)?);
-        self.get(id)
-            .await?
-            .ok_or_else(|| crate::Error::generic("Failed to retrieve created audit event"))
+        Self::map_row(&row)
     }
 
     /// Insert multiple audit events in a batch (more efficient for bulk inserts).

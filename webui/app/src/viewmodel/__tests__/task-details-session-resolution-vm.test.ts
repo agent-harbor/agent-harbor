@@ -24,6 +24,7 @@ function restSession(overrides: Partial<Session> & { id: string }): Session {
     id,
     status: 'running',
     createdAt: '2026-06-27T08:00:00Z',
+    updatedAt: '2026-06-27T08:05:00Z',
     prompt: 'ah review security-lifecycle reviewer',
     vcs: {},
     runtime: { type: 'local' },

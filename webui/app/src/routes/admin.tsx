@@ -49,7 +49,7 @@ export default function AdminLayout(props: RouteSectionProps) {
       <HostedAuthGate requireAdmin>
         <div class="flex h-screen bg-surface-page">
           {/* Sidebar */}
-          <aside class="hidden w-64 flex-shrink-0 border-r border-bdr bg-surface-card md:block">
+          <aside class="relative hidden w-64 flex-shrink-0 border-r border-bdr bg-surface-card md:block">
             {/* Logo/Header */}
             <div class="flex h-16 items-center border-b border-bdr px-6">
               <A href="/" class="flex items-center">
@@ -120,7 +120,14 @@ export default function AdminLayout(props: RouteSectionProps) {
               </For>
             </nav>
 
-            {/* Back to main app */}
+            {/* Back to main app.
+                Pinned to the bottom of the SIDEBAR, which is why the `aside`
+                carries `relative`: without a positioned ancestor this
+                `absolute inset-x-0 bottom-0` bar resolves against the initial
+                containing block, spanning the whole viewport width and
+                silently swallowing clicks on anything in the bottom strip of
+                every admin/portal page (the quota form's Reset / Save Quotas
+                buttons, for instance). */}
             <div class="absolute bottom-0 left-0 right-0 border-t border-bdr p-4">
               <A href="/" class="flex items-center text-sm text-muted hover:text-brand">
                 <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">

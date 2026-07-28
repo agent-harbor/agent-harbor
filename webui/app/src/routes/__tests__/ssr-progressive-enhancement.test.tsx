@@ -60,6 +60,7 @@ const createMockSession = (overrides: Partial<Session> = {}): Session => ({
   prompt: 'Test Session',
   status: 'running',
   createdAt: '2025-01-26T10:00:00Z',
+  updatedAt: '2025-01-26T10:01:30Z',
   vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
   runtime: { type: 'local' },
   agent: { type: 'claude-code', version: 'latest' },

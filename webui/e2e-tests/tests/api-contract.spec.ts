@@ -358,7 +358,7 @@ test.describe('API Contract Tests', () => {
       }
     });
 
-    test('GET /api/v1/sessions/:id/events establishes SSE stream', async ({ request }) => {
+    test('GET /api/v1/sessions/:id/events establishes SSE stream', async ({ request, baseURL }) => {
       // First create a session
       const taskData = {
         prompt: 'Test SSE events',
@@ -397,12 +397,25 @@ test.describe('API Contract Tests', () => {
       // on the first one. See the `session_ids` note under POST /api/v1/tasks.
       const sessionId = createData.session_ids[0];
 
-      // Test SSE endpoint (basic connectivity test)
-      const response = await request.get(`/api/v1/sessions/${sessionId}/events`);
+      // Test SSE endpoint (basic connectivity test).
+      //
+      // Deliberately NOT `request.get()`: APIRequestContext buffers the whole
+      // body before resolving, and this endpoint chains history onto an
+      // infinite live tail that never closes — so it could only ever time out.
+      // `fetch` resolves as soon as the response head arrives, which is all
+      // these assertions need; abort afterwards to drop the open stream.
+      const controller = new AbortController();
+      try {
+        const response = await fetch(`${baseURL}/api/v1/sessions/${sessionId}/events`, {
+          signal: controller.signal,
+        });
 
-      expect(response.status()).toBe(200);
-      expect(response.headers()['content-type']).toContain('text/event-stream');
-      expect(response.headers()['cache-control']).toBe('no-cache');
+        expect(response.status).toBe(200);
+        expect(response.headers.get('content-type')).toContain('text/event-stream');
+        expect(response.headers.get('cache-control')).toBe('no-cache');
+      } finally {
+        controller.abort();
+      }
     });
   });
 
