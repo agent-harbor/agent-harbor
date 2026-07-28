@@ -100,6 +100,16 @@ use tracing::{debug, error, info, trace, warn};
 #[cfg(unix)]
 static SESSION_SOCKET_BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
 
+/// Nonblocking external PTY masters report idle periods as `WouldBlock`.
+/// Bound the retry rate so a quiet remote agent does not consume a CPU core.
+#[cfg(unix)]
+const EXTERNAL_PTY_IDLE_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+#[cfg(unix)]
+async fn wait_before_external_pty_retry() {
+    tokio::time::sleep(EXTERNAL_PTY_IDLE_RETRY_DELAY).await;
+}
+
 /// Return type of the Windows `spawn_piped_backend` path — factored out so
 /// clippy's `type_complexity` lint has a name to render.
 #[cfg(windows)]
@@ -2152,8 +2162,7 @@ impl PassthroughRecorder {
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            // Non-blocking read returned no data, yield briefly
-                            tokio::task::yield_now().await;
+                            wait_before_external_pty_retry().await;
                         }
                         Err(e) => {
                             error!(error = %e, "PTY read error");
@@ -2493,6 +2502,26 @@ mod tests {
         assert!(
             timer_fired.load(Ordering::SeqCst),
             "recorder monopolized the current-thread runtime while follower channels were closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_pty_would_block_waits_before_retry() {
+        let mut log = TestLog::new("external-pty-would-block-waits-before-retry");
+        let mut retry = Box::pin(wait_before_external_pty_retry());
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+
+        let first_poll = std::future::Future::poll(retry.as_mut(), &mut context);
+        let second_poll = std::future::Future::poll(retry.as_mut(), &mut context);
+        log.record(format!(
+            "first_poll={first_poll:?} second_poll={second_poll:?}"
+        ));
+        assert!(
+            first_poll.is_pending() && second_poll.is_pending(),
+            "WouldBlock retry must remain pending across immediate polls; log={}",
+            log.path.display()
         );
     }
 
