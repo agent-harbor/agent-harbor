@@ -50,7 +50,16 @@ setup = 'resource-guard'
 fail-fast = false
 status-level = "leak"
 final-status-level = "skip"
-slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
+# Report slow tests but do NOT kill them — note the absence of `terminate-after`,
+# which the parent's `[profile.default]` does set. Several suites here are
+# legitimately slow for real reasons rather than hangs: the SAML/WebAuthn/TOTP
+# cases (`m15_sso_pg`, `m15_two_factor_pg`, `sso_secrets_pg`) generate RSA keys
+# and exercise full assertion-signing paths, routinely taking 35-50s. The
+# platform workspace previously had no nextest config at all, so those tests ran
+# under nextest's defaults, which never terminate; adopting the parent's
+# terminate-after would have started killing passing tests at 60s and reporting
+# them as failures.
+slow-timeout = { period = "60s" }
 global-timeout = "90m"
 
 # JUnit XML, so `just test-results-*` can report platform failures the same way

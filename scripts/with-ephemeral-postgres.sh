@@ -29,6 +29,11 @@
 # Environment knobs (optional):
 #   AH_EPHEMERAL_PG_PORT   TCP port to bind (default: 0 → auto-pick a free port)
 #   AH_EPHEMERAL_PG_DB     database name to create + migrate into (default: ah_ci)
+#   AH_EPHEMERAL_PG_MAX_CONNECTIONS
+#                          server connection slots (default: 512). See the
+#                          rationale at the pg_ctl call below — the default of
+#                          100 is far too low for nextest's per-CPU parallelism
+#                          multiplied by sqlx's per-test pools.
 #
 # The command is invoked with DATABASE_URL set to the fresh database. Any extra
 # environment the command needs (e.g. AH_TEST_RESOURCE_GUARD=1) should be set by
@@ -94,7 +99,25 @@ initdb -D "$PGDATA" \
   --no-locale >/dev/null
 
 # Start bound to loopback + the private socket dir; small, CI-appropriate config.
-pg_ctl -D "$PGDATA" -w -o "-p $PORT -k $SOCKETDIR -c listen_addresses=127.0.0.1 -c fsync=off -c full_page_writes=off -c synchronous_commit=off" start
+#
+# max_connections is raised well above Postgres's default of 100 because the
+# `*_pg` corpora are run by nextest, which defaults to one test process per CPU,
+# and each test builds its OWN sqlx pool (sqlx's default max_connections is 10).
+# On a 32-core host that is up to 320 concurrent connections against a 100-slot
+# server, and the overflow surfaces as `PoolTimedOut` after sqlx's 30s acquire
+# timeout — i.e. as ~30s "slow" test FAILURES scattered across whichever suites
+# happened to race, not as an obvious "too many clients" error. That reads like
+# product flakiness and has bitten every `*_pg` target (test-platform,
+# test-platform-pg, test-durable-ha-pg) proportionally to the host's core count,
+# which is why it shows up locally more than on smaller CI runners.
+#
+# 512 covers the worst case with headroom. Idle Postgres backends are cheap
+# (~2MB each here, and this cluster runs fsync=off for the life of one command),
+# and over-provisioning a throwaway cluster is far cheaper than debugging
+# phantom failures. Override with AH_EPHEMERAL_PG_MAX_CONNECTIONS if a host
+# needs something different.
+PG_MAX_CONNECTIONS="${AH_EPHEMERAL_PG_MAX_CONNECTIONS:-512}"
+pg_ctl -D "$PGDATA" -w -o "-p $PORT -k $SOCKETDIR -c listen_addresses=127.0.0.1 -c max_connections=$PG_MAX_CONNECTIONS -c fsync=off -c full_page_writes=off -c synchronous_commit=off" start
 
 # Create the database the tests migrate into.
 createdb -h 127.0.0.1 -p "$PORT" -U postgres "$DBNAME"

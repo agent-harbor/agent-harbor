@@ -701,22 +701,27 @@ detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev
 # (launchbadge/sqlx#3645). Patching sqlx-core covers all sqlx/sqlx-sqlite/sqlx-postgres
 # crates without a version bump. Drop this once #4289 lands upstream.
 #
-# KNOWN DIVERGENCE — this workspace is on the 0.8.0 line, `platform/Cargo.toml`
-# is on 0.8.6. The `platform/` submodule is its own Cargo workspace, but this
-# workspace consumes `ah-platform-api` / `ah-auth` as cross-workspace `path`
-# dependencies (see crates/ah-rest-server/Cargo.toml). Those crates declare
-# `sqlx = "0.8"`, so each workspace resolves it against its OWN lockfile:
-# platform CI tests `ah-platform-api` against sqlx 0.8.6 / libsqlite3-sys 0.30.1,
-# while the `ah-rest-server` binary we ship links the same source against sqlx
-# 0.8.0 / libsqlite3-sys 0.28. For a crate whose job is forced-RLS Postgres
-# behaviour, a green platform suite therefore does not prove the parent's build
-# works.
+# MUST stay in lockstep with `platform/Cargo.toml`'s identical patch. The
+# `platform/` submodule is its own Cargo workspace, but the two share code by
+# cross-workspace `path` dependency in BOTH directions: this workspace consumes
+# `ah-platform-api` / `ah-auth` (see crates/ah-rest-server/Cargo.toml), and the
+# platform consumes our `ah-local-db`. Those crates declare `sqlx = "0.8"`, so
+# each workspace resolves it against its OWN lockfile — and nothing in Cargo
+# notices when the two disagree, because both sides still build and test happily.
 #
-# Converging is blocked on `rookie` (see the `rusqlite` note above), not on
-# anything in sqlx: lifting this workspace to 0.8.6 requires `rookie` off
-# `rusqlite ^0.31`, which needs a fork or a vendored copy. Converging the
-# platform DOWN to 0.8.0 is the alternative. Until one of those happens, treat
-# platform-CI green as necessary but not sufficient.
+# They did disagree: the platform sat on 0.8.6 / libsqlite3-sys 0.30.1 while this
+# workspace sat on 0.8.0 / libsqlite3-sys 0.28, so platform CI was testing
+# `ah-platform-api` and the shared `ah-local-db` against a sqlx the shipped
+# `ah-rest-server` binary never links. The platform is now pinned to 0.8.0 to
+# match.
+#
+# 0.8.0 is the meeting point because this workspace CANNOT move up: `rookie`
+# 0.5.6 (latest) requires `rusqlite ^0.31` -> `libsqlite3-sys ^0.28` (see the
+# `rusqlite` note above), and sqlx 0.8.0 is the only 0.8.x still on that major.
+# To move both sides to a newer sqlx, first get `rookie` off `rusqlite ^0.31`
+# (fork or vendor — its whole rusqlite surface is `Connection`, `OpenFlags`,
+# `open_with_flags`), then bump both patches and both lockfiles together.
+# `just check-workspace-dep-alignment` is the guard against drifting apart again.
 sqlx-core = { git = "https://github.com/agent-harbor/sqlx", branch = "v0.8.0-numidle-fix-3645" }
 
 # Optimize cryptographic dependencies even in dev/test builds. Argon2id is a

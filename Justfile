@@ -593,6 +593,22 @@ check:
     fi
     exit $status
 
+# Two separate Cargo workspaces share code by cross-workspace `path` dependency
+# in both directions, but resolve their dependencies against separate lockfiles.
+# Nothing in Cargo notices when a shared crate ends up compiled against
+# different versions on each side — both workspaces build and test happily — so
+# this asserts it explicitly. Lockfile-only; reads no network and builds nothing.
+#
+# NOT yet a prerequisite of `check`, deliberately. It compares against whatever
+# platform commit the gitlink pins, so wiring it in before the pin points at an
+# aligned platform commit would fail every parent PR for a reason unrelated to
+# that PR. Make it a `check:` dependency (and a CI step) in the SAME commit that
+# bumps the pin onto the aligned commit.
+
+# Assert boundary-crossing deps resolve identically in both Cargo workspaces
+check-workspace-dep-alignment:
+    python3 "{{root-dir}}/scripts/check-workspace-dep-alignment.py"
+
 # SBI-M1 invariant: the static command-trace shim must be a zero-DT_NEEDED,
 # zero-undefined-dynsym cdylib (else it cannot inject into a libc-less target).
 # See specs/Public/Static-Binary-Command-Interception.md. x86_64-linux only.
