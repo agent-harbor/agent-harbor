@@ -466,6 +466,9 @@ pub async fn intercept_terminal_create(
 mod tests {
     use super::*;
 
+    // Only called from the `#[cfg(unix)]` tests below (the ones that need a
+    // short unix socket dir), so gate the helpers alongside them.
+    #[cfg(unix)]
     fn unique_terminal_test_log(test_name: &str) -> PathBuf {
         let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -474,6 +477,7 @@ mod tests {
         log_dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()))
     }
 
+    #[cfg(unix)]
     fn log_hint(log_path: &Path) -> String {
         let size = std::fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0);
         format!("{} ({size} bytes)", log_path.display())

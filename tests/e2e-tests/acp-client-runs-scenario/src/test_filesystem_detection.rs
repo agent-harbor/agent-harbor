@@ -1279,6 +1279,10 @@ fn push_agentfsd_directory_socket_candidates(
     }
 }
 
+// Callers in the production paths above are `#[cfg(unix)]` (daemon sockets are
+// unix-domain), but the selection logic itself is platform-agnostic and its unit
+// tests must keep running everywhere — hence `any(unix, test)` rather than `unix`.
+#[cfg(any(unix, test))]
 fn first_authorized_daemon_socket(
     candidates: impl IntoIterator<Item = String>,
     is_privileged: impl Fn(&str) -> bool,

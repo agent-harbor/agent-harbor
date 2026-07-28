@@ -67,7 +67,10 @@ use anyhow::{Context, Result};
 use ci_skip_tracker::{skip, skip_in_ci_result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+// Only used by the `#[cfg(unix)]` ZFS-snapshot workspace test below.
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tracing::{info, warn};
 

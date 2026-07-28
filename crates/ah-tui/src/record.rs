@@ -10278,9 +10278,13 @@ mod daemon_session_client_migration_tests {
 mod fm1_recorder_fusion_tests {
     //! FM1: prove the recorder feeds native session-file events into its
     //! EventFusionBuffer so the AHR carries real tool/thought RecAgentEvents.
+    use super::{FusionConfig, HashMap, feed_session_file_event_into_fusion};
+    // Only used by the `#[cfg(unix)]` passthrough-recorder test below, which
+    // spawns `/bin/sh` as the recorded child.
+    #[cfg(unix)]
     use super::{
-        FusionConfig, HashMap, SecretShieldingPosture, feed_session_file_event_into_fusion,
-        fusion_feed_from_session_file_event, monitoring_capabilities_record_payload,
+        SecretShieldingPosture, fusion_feed_from_session_file_event,
+        monitoring_capabilities_record_payload,
     };
     use ah_agents::{CodexSessionWatcher, SessionFileWatcher};
     use ah_recorder::{AhrEvent, AhrReader, AhrWriter, PtyEvent, RecordingSession, WriterConfig};

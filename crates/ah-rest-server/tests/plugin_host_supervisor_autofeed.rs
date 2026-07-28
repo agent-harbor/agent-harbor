@@ -111,6 +111,9 @@ async fn read_until(stream: &mut TcpStream, needle: &str, timeout: Duration) -> 
 
 /// Read into `acc` until it contains at least `min` occurrences of `needle` or
 /// the deadline elapses; returns the final occurrence count.
+///
+/// Only used by the `#[cfg(unix)]` supervisor-restart test below.
+#[cfg(unix)]
 async fn read_until_count(
     stream: &mut TcpStream,
     acc: &mut String,

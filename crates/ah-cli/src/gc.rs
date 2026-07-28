@@ -3794,8 +3794,6 @@ mod zfs_gc_tests {
         .expect("create test log")
     }
 
-    // Only used by the `#[cfg(unix)]` sudo-fallback tests below.
-    #[cfg(unix)]
     fn write_test_log(name: &str, body: &str) -> PathBuf {
         let dir = PathBuf::from("target/test-logs/ah-cli-gc-zfs");
         std::fs::create_dir_all(&dir).expect("create test log dir");
