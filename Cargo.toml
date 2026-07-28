@@ -567,6 +567,18 @@ rookie = "0.5.6"
 rstest = "0.23"
 # Downgraded from 0.37 to 0.31 to be compatible with sqlx's libsqlite3-sys ^0.28.0 requirement
 # This is temporary until full migration to sqlx is complete (M1 milestone)
+#
+# This pin is NOT free-standing — it is welded to the sqlx line by
+# `libsqlite3-sys`, which sets `links = "sqlite3"`, so Cargo permits exactly ONE
+# semver-major of it in the graph (a mismatch is a hard resolver error, not a
+# duplicate-dependency warning). The binding constraint is actually `rookie`
+# 0.5.6 — the latest release — which hard-depends on `rusqlite ^0.31` ->
+# `libsqlite3-sys ^0.28`, and whose sqlite-backed `chromium_based` /
+# `safari_based` cookie extraction `ah-browser-detect` and `ah-cli` both use, so
+# it cannot simply be dropped. Since sqlx 0.8.0 is the ONLY 0.8.x still on
+# libsqlite3-sys 0.28 (0.8.1+ all moved to 0.30.1), this whole workspace is
+# pinned to sqlx 0.8.0 by a browser-cookie crate. See the `sqlx-core` patch note
+# below for why that matters beyond this workspace.
 rusqlite = { version = "0.31", features = ["bundled-full"] }
 rust-embed = "8"
 rustls = { version = "0.23", default-features = false }
@@ -688,6 +700,23 @@ detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev
 # underflow race that wedges the pool maintenance task in a 100%-CPU non-yielding spin
 # (launchbadge/sqlx#3645). Patching sqlx-core covers all sqlx/sqlx-sqlite/sqlx-postgres
 # crates without a version bump. Drop this once #4289 lands upstream.
+#
+# KNOWN DIVERGENCE — this workspace is on the 0.8.0 line, `platform/Cargo.toml`
+# is on 0.8.6. The `platform/` submodule is its own Cargo workspace, but this
+# workspace consumes `ah-platform-api` / `ah-auth` as cross-workspace `path`
+# dependencies (see crates/ah-rest-server/Cargo.toml). Those crates declare
+# `sqlx = "0.8"`, so each workspace resolves it against its OWN lockfile:
+# platform CI tests `ah-platform-api` against sqlx 0.8.6 / libsqlite3-sys 0.30.1,
+# while the `ah-rest-server` binary we ship links the same source against sqlx
+# 0.8.0 / libsqlite3-sys 0.28. For a crate whose job is forced-RLS Postgres
+# behaviour, a green platform suite therefore does not prove the parent's build
+# works.
+#
+# Converging is blocked on `rookie` (see the `rusqlite` note above), not on
+# anything in sqlx: lifting this workspace to 0.8.6 requires `rookie` off
+# `rusqlite ^0.31`, which needs a fork or a vendored copy. Converging the
+# platform DOWN to 0.8.0 is the alternative. Until one of those happens, treat
+# platform-CI green as necessary but not sufficient.
 sqlx-core = { git = "https://github.com/agent-harbor/sqlx", branch = "v0.8.0-numidle-fix-3645" }
 
 # Optimize cryptographic dependencies even in dev/test builds. Argon2id is a

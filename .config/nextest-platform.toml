@@ -1,0 +1,85 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# nextest configuration for the COMMERCIAL PLATFORM workspace (`platform/`).
+#
+# Why this file lives in the PARENT repo rather than in `platform/.config/`:
+# the `platform/` submodule deliberately carries no Nix flake, no dev shell, and
+# no test-runner configuration of its own — it borrows the parent's toolchain
+# (see platform/CLAUDE.md). Keeping its nextest profile here means the two
+# workspaces' test conventions are edited together and cannot silently drift.
+# It is passed explicitly:
+#
+#   cargo nextest run --manifest-path platform/Cargo.toml \
+#       --config-file .config/nextest-platform.toml --profile platform
+#
+# `--config-file` REPLACES nextest's default `.config/nextest.toml` discovery,
+# which is exactly what we want: the parent's config cannot be reused verbatim
+# because its `all()`-scoped setup scripts reference paths (`scripts/...`,
+# `-p mock-tui-dashboard`) that do not resolve from the platform workspace root.
+#
+# Keep the profile settings below in sync with `.config/nextest.toml` when the
+# parent's conventions change.
+
+experimental = ["setup-scripts"]
+
+# ── Resource guard ────────────────────────────────────────────────────────
+# Same policy as the parent workspace: hard-fail any `cargo nextest` run that
+# did not come through `scripts/run-test-suite.sh`, which sets the cgroup memory
+# cap and the per-worktree tmux socket (and exports AH_TEST_RESOURCE_GUARD=1 to
+# satisfy this check). Before this file existed, the platform workspace had NO
+# nextest config at all, so `just -f platform/Justfile test-platform-pg` set
+# AH_TEST_RESOURCE_GUARD=1 to bypass a guard that was never going to run —
+# meaning platform tests executed with no memory cap and a shared tmux socket.
+#
+# nextest runs setup scripts with the current directory set to the workspace
+# root, which is `platform/` here, hence the `../` prefix back into the parent.
+[scripts.setup.resource-guard]
+command = ['bash', '../scripts/check-test-resource-guard.sh']
+
+[[profile.platform.scripts]]
+filter = 'all()'
+setup = 'resource-guard'
+
+# ── Profile ───────────────────────────────────────────────────────────────
+# Mirrors `[profile.default]` in .config/nextest.toml. The platform corpus is
+# Postgres-bound rather than PTY/FUSE-bound, so it needs none of the parent's
+# test-group serialization, but the timeout and reporting conventions match so
+# failures read identically in both workspaces.
+[profile.platform]
+fail-fast = false
+status-level = "leak"
+final-status-level = "skip"
+slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
+global-timeout = "90m"
+
+# JUnit XML, so `just test-results-*` can report platform failures the same way
+# it reports parent-workspace ones. Output lands in
+# platform/target/nextest/platform/junit.xml; scripts/parse-test-results.py
+# searches both workspaces' target directories.
+[profile.platform.junit]
+path = "junit.xml"
+report-name = "agent-harbor-platform-tests"
+store-success-output = false
+store-failure-output = true
+
+# ── Single-test profile ───────────────────────────────────────────────────
+# Counterpart of the parent's `single` profile, used by the platform fall-through
+# in `just test-rust-single` / `just test-rust-package`.
+[[profile.platform-single.scripts]]
+filter = 'all()'
+setup = 'resource-guard'
+
+[profile.platform-single]
+status-level = "fail"
+final-status-level = "fail"
+success-output = "immediate"
+retries = 0
+global-timeout = "30m"
+slow-timeout = { period = "600s", terminate-after = 1, grace-period = "10s" }
+
+[profile.platform-single.junit]
+path = "junit.xml"
+report-name = "agent-harbor-platform-tests-single"
+store-success-output = false
+store-failure-output = true

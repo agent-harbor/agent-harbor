@@ -233,12 +233,79 @@ jobs:
           if-no-files-found: ignore
           include-hidden-files: true
 
+  # --------------------------------------------------------------------------
+  # Commercial platform Rust suites against a REAL Postgres.
+  #
+  # The direction this closes: platform/.github/workflows/ci.yml already tests a
+  # platform PR against the parent, but NOTHING tested a parent PR against the
+  # platform. The `test` job above runs `cargo nextest --workspace`, and the
+  # platform submodule is a SEPARATE Cargo workspace, so its tests were invisible
+  # here — this repo compiled its crates as path dependencies but never ran a
+  # single platform test.
+  #
+  # That gap is not theoretical. The platform's forced-RLS boot assertion
+  # (`ah-platform-api::security::ensure_hosted_db_safe`) iterates a table list
+  # that includes tables THIS repo's `ah-local-db` migrations create
+  # (config_fragments, config_files). A parent-side migration adding a
+  # tenant-scoped table can therefore break the commercial hosted-cell boot with
+  # no parent-side signal at all — the breakage surfaces later, on an unrelated
+  # platform PR.
+  #
+  # `just test-platform` stands up a throwaway forced-RLS-capable Postgres
+  # (scripts/with-ephemeral-postgres.sh, using the dev-shell `postgres` binary —
+  # no Docker daemon needed) and runs the platform workspace through the same
+  # resource-guard wrapper as every other suite. Because DATABASE_URL points at a
+  # real Postgres, the platform's panic-not-skip discipline engages: a broken
+  # Postgres path FAILS here instead of skipping green.
+  # --------------------------------------------------------------------------
+  commercial-platform-pg:
+    name: Commercial platform Postgres tests
+    # Ephemeral Postgres from the dev shell; no microvm/KVM class needed.
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+
+    steps:
+      # The platform submodule is a private cross-repository checkout; the
+      # default repository-scoped GITHUB_TOKEN cannot clone it.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Run commercial platform tests against real Postgres
+        run: just test-platform
+
   # Gate job: single stable check name for branch protection.
   # Adding or removing test shards only requires changing LINUX_SHARDS above;
   # no branch-protection update is needed because this job name never changes.
+  # The commercial-platform leg is folded into this same gate because
+  # `just test-rust` now runs both workspaces — the two are one Rust baseline.
   rust-tests:
     name: Rust tests
-    needs: [test]
+    needs: [test, commercial-platform-pg]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -246,6 +313,10 @@ jobs:
         run: |
           if [ "${{ needs.test.result }}" != "success" ]; then
             echo "::error::One or more test shards failed (result: ${{ needs.test.result }})"
+            exit 1
+          fi
+          if [ "${{ needs.commercial-platform-pg.result }}" != "success" ]; then
+            echo "::error::commercial-platform-pg failed (result: ${{ needs.commercial-platform-pg.result }})"
             exit 1
           fi
 

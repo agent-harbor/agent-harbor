@@ -44,7 +44,24 @@ from typing import List, Optional
 # parent ``scripts/`` directory).
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _NEXTEST_DIR = _REPO_ROOT / "target" / "nextest"
-_KNOWN_PROFILES = ("default", "single")
+
+# The commercial platform submodule is a SEPARATE Cargo workspace, so its
+# nextest artifacts land under its own target directory rather than ours. Its
+# profiles are defined in .config/nextest-platform.toml and are run by the
+# `just test-platform*` recipes. Without this, a platform test failure produced
+# no output for `just test-results-output` — the report simply was not found.
+_PLATFORM_NEXTEST_DIR = _REPO_ROOT / "platform" / "target" / "nextest"
+
+# Maps every profile name we know about to the nextest directory that holds it.
+# Profile names are unique across the two workspaces by construction (the
+# platform ones are prefixed), so a bare `--profile` stays unambiguous.
+_PROFILE_DIRS = {
+    "default": _NEXTEST_DIR,
+    "single": _NEXTEST_DIR,
+    "platform": _PLATFORM_NEXTEST_DIR,
+    "platform-single": _PLATFORM_NEXTEST_DIR,
+}
+_KNOWN_PROFILES = tuple(_PROFILE_DIRS)
 
 
 # ---------------------------------------------------------------------------
@@ -53,8 +70,13 @@ _KNOWN_PROFILES = ("default", "single")
 
 
 def _junit_path_for_profile(profile: str) -> Path:
-    """Return the expected JUnit XML path for a given nextest profile."""
-    return _NEXTEST_DIR / profile / "junit.xml"
+    """Return the expected JUnit XML path for a given nextest profile.
+
+    Unknown profiles are assumed to belong to this workspace, preserving the
+    previous behaviour for any profile added to .config/nextest.toml without a
+    corresponding entry in ``_PROFILE_DIRS``.
+    """
+    return _PROFILE_DIRS.get(profile, _NEXTEST_DIR) / profile / "junit.xml"
 
 
 def _resolve_junit_path(
@@ -91,7 +113,8 @@ def _resolve_junit_path(
 
     if not candidates:
         _die(
-            "No JUnit XML files found under target/nextest/.\n"
+            "No JUnit XML files found under target/nextest/ or "
+            "platform/target/nextest/.\n"
             "Run tests first (e.g. 'just test-rust' or 'just test-rust-single <name>')."
         )
 

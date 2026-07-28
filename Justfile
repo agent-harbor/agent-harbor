@@ -240,6 +240,21 @@ RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { RUST_TEST_EXCLUDES_
 RUST_TEST_SELECTOR_WINDOWS := "--workspace"
 RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_WINDOWS } else { "--workspace" }
 
+# ── Commercial platform (`platform/` submodule) Rust workspace ─────────────
+# NOTE ON NAMING: the `*_PLATFORM` variables ABOVE mean *operating system*
+# platform (linux/macos/windows). The `commercial-*` variables below mean the
+# `platform/` git submodule — the private commercial workspace. Unrelated
+# concepts that unfortunately share a word; do not merge them.
+#
+# `platform/` is a SEPARATE Cargo workspace with its own Cargo.lock, so
+# `cargo nextest run --workspace` from here never runs its tests even though
+# this workspace compiles its crates as cross-workspace `path` dependencies
+# (crates/ah-rest-server, crates/ah-m0-hosted-cell-check, crates/ah-m16-redteam-check).
+# Reaching those tests requires a second nextest invocation over its manifest,
+# which is what the `test-platform*` recipes below do.
+commercial-manifest := justfile_directory() / "platform" / "Cargo.toml"
+commercial-nextest-config := justfile_directory() / ".config" / "nextest-platform.toml"
+
 # `--lib` explicitly selects library targets even when a manifest declares
 # `test = false`. The static command-trace shim is a cdylib with a constructor,
 # not a Rust test harness; nextest must not execute it during test discovery.
@@ -560,9 +575,23 @@ telegram-bot-remove nickname:
 telegram-bot-stats:
     ./scripts/telegram-bot-stats.sh
 
-# Check Rust code for compilation errors
+# `--workspace` type-checks the platform crates only as far as this workspace's
+# path dependencies reach into them (ah-rest-server pulls ah-auth +
+# ah-platform-api; the hosted-cell checks pull ah-billing + ah-vault-sync). It
+# never checks their test targets, nor platform members nothing here depends on
+# (e.g. ah-platform-analytics, ah-platform-access-point). The second leg closes
+# that hole.
+
+# Check Rust code for compilation errors (both workspaces)
 check:
-    cargo check --workspace
+    #!/usr/bin/env bash
+    set -uo pipefail
+    status=0
+    cargo check --workspace || status=$?
+    if [ -f "{{commercial-manifest}}" ]; then
+      cargo check --manifest-path "{{commercial-manifest}}" --workspace --all-targets || status=$?
+    fi
+    exit $status
 
 # SBI-M1 invariant: the static command-trace shim must be a zero-DT_NEEDED,
 # zero-undefined-dynsym cdylib (else it cannot inject into a libc-less target).
@@ -635,22 +664,155 @@ test-rust-rerun-failed *args: build-rust-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" \
         bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT={{root-dir}} {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} --profile single -E '$filter' {{args}}"
 
-# Run Rust tests
-test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+# Two legs: this workspace, then the commercial platform workspace when the
+# `platform/` submodule is checked out. BOTH legs always run — the platform leg
+# is not skipped just because the first leg failed — and the recipe exits
+# non-zero if either failed, so a red platform suite cannot hide behind a green
+# parent one. Set AH_SKIP_PLATFORM_TESTS=1 to run only this workspace.
 
+# Run Rust tests (this workspace + the commercial platform workspace)
+test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
+    #!/usr/bin/env bash
+    set -uo pipefail
+    status=0
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
+    # The platform leg runs only for an UNQUALIFIED `just test-rust`. Two
+    # reasons, both about not doing something surprising with {{args}}:
+    #   1. Meaning. Selectors written for this workspace do not transfer — an
+    #      `-E 'package(ah-cli)'` matches nothing over there, and nextest exits 4
+    #      on an empty selection, so forwarding would fail a run the user had
+    #      deliberately narrowed.
+    #   2. Quoting. `just` interpolates {{args}} as a raw string with the
+    #      caller's quotes already stripped, so passing it through an extra
+    #      recipe hop re-parses filter syntax like `package(x)` as shell.
+    # Narrowed runs therefore say so rather than half-doing it; `just
+    # test-platform <args>` remains available for narrowing the platform side.
+    if [ -z "{{args}}" ]; then
+      just test-platform || status=$?
+    else
+      echo "note: extra args given, so the commercial platform leg was skipped."
+      echo "      run 'just test-platform' (or 'just test-platform <args>') for it."
+    fi
+    exit $status
+
+# Single-test runs fall through to the commercial platform workspace when the
+# name matches nothing here. nextest exits 4 ("no tests to run") for an
+# unmatched filter, which is what triggers the second leg — so
+# `just test-rust-single m0b_schema_security` finds a platform-only test
+# instead of reporting no match and stopping, without paying for a platform
+# build on the common case where the test lives in this workspace.
+
+# Run one test by name (falls through to the commercial platform workspace)
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    #!/usr/bin/env bash
+    set -uo pipefail
+    status=0
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
+    if [ "$status" -eq 4 ]; then
+      echo "No match in this workspace — retrying in the commercial platform workspace..."
+      status=0
+      just test-platform-single {{args}} || status=$?
+    fi
+    exit $status
 
 # Run tests for a single package (avoids `--workspace` enumeration overhead).
+# Routes to the commercial platform workspace when `pkg` is one of ITS members
+# (ah-platform-api, ah-auth, ah-billing, ...) rather than one of ours. The
+# membership probe is `cargo metadata --no-deps`, which reads manifests only and
+# does not build anything.
+
+# Run tests for a single package in either workspace
 test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -f "{{commercial-manifest}}" ] && \
+       cargo metadata --no-deps --format-version 1 --manifest-path "{{commercial-manifest}}" 2>/dev/null \
+         | python3 -c 'import json,sys; sys.exit(0 if "{{pkg}}" in [p["name"] for p in json.load(sys.stdin)["packages"]] else 1)'; then
+      echo "{{pkg}} is a commercial platform crate — running it there."
+      exec just test-platform-package "{{pkg}}" {{args}}
+    fi
+    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
 # Run focused tests for a single package without pre-building the global
 # helper-binary set. Use this only for tests that do not spawn repo helper
 # binaries from target/debug; use test-rust-package when in doubt.
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
+
+# ============================================================================
+# Commercial platform (`platform/` submodule) Rust workspace
+# ============================================================================
+# The platform submodule is its own Cargo workspace, so its tests are invisible
+# to `cargo nextest run --workspace` here even though this workspace compiles
+# its crates as path dependencies. These recipes are the second nextest leg.
+#
+# They run against a REAL Postgres via scripts/with-ephemeral-postgres.sh. That
+# matters: the platform's `*_pg` corpus (forced-RLS identity / billing / admin)
+# uses panic-not-skip discipline, so WITHOUT a DATABASE_URL those tests skip and
+# the suite is green while proving nothing. With one, a broken Postgres path
+# fails the run. This is the same helper — and therefore the same gate — that
+# `test-durable-ha-pg` and platform CI use.
+#
+# Unlike `just -f platform/Justfile test-platform-pg` (which sets
+# AH_TEST_RESOURCE_GUARD=1 to bypass it), these route through
+# scripts/run-test-suite.sh, so platform tests get the same cgroup memory cap
+# and per-worktree tmux socket as every other suite in the repo.
+
+# Shared implementation. `profile` picks the nextest profile from
+# .config/nextest-platform.toml; remaining args go to nextest.
+[private]
+test-platform-impl profile *args:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -f "{{commercial-manifest}}" ]; then
+      echo "platform/ submodule not checked out — skipping commercial platform tests."
+      echo "  run: git submodule update --init platform"
+      exit 0
+    fi
+    # Degrade rather than hard-fail outside the Nix dev shell (e.g. the Windows
+    # DIY shell), where the ephemeral-Postgres helper's tooling is absent. The
+    # `*_pg` tests then take their normal skip path instead of breaking
+    # `just test-rust` wholesale; inside the dev shell this branch never runs.
+    pg_wrapper=("{{root-dir}}/scripts/with-ephemeral-postgres.sh" --)
+    if ! command -v initdb >/dev/null 2>&1; then
+      echo "WARN: initdb not on PATH; running platform tests WITHOUT Postgres." >&2
+      echo "WARN: the *_pg suites will skip. Use the Nix dev shell for the real gate." >&2
+      pg_wrapper=()
+    fi
+    exec "{{root-dir}}/scripts/run-test-suite.sh" "${pg_wrapper[@]}" \
+      bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --manifest-path "{{commercial-manifest}}" --config-file "{{commercial-nextest-config}}" --profile {{profile}} {{args}}'
+
+# No-ops with a message when the submodule is absent, so it is safe to chain
+# from `test-rust` in an open-source checkout.
+
+# Run the whole commercial platform workspace test suite (against real Postgres)
+test-platform *args:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ "${AH_SKIP_PLATFORM_TESTS:-}" = "1" ]; then
+      echo "AH_SKIP_PLATFORM_TESTS=1 — skipping commercial platform tests."
+      exit 0
+    fi
+    exec just test-platform-impl platform {{args}}
+
+# `test-rust-single` and `test-rust-package` fall through to these two, so you
+# normally do not need to call them directly.
+
+# Run one test by name in the commercial platform workspace
+test-platform-single *args:
+    just test-platform-impl platform-single {{args}}
+
+# Run one commercial platform package's tests
+test-platform-package pkg *args:
+    just test-platform-impl platform-single -p {{pkg}} {{args}}
+
+# Alias for the recipe platform CI invokes as
+# `just -f platform/Justfile test-platform-pg`, so the same gate is reachable
+# from the repo root without remembering the `-f` indirection.
+
+# Alias for `test-platform` (matches platform CI's recipe name)
+test-platform-pg *args:
+    just test-platform {{args}}
 
 # ============================================================================
 # Test-In-VM — guest-isolated test execution
@@ -1550,9 +1712,21 @@ insta-accept-pkg pkg:
 insta-check:
     ./scripts/insta-test.sh
 
-# Lint Rust code
+# The commercial platform workspace gets its own clippy pass: this workspace
+# COMPILES its crates as path dependencies but `cargo clippy --workspace` only
+# lints workspace members, so platform code was previously never linted from
+# here (and platform/CLAUDE.md tells contributors to run clippy from the parent).
+
+# Lint Rust code (both workspaces)
 lint-rust:
-    cargo clippy {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}
+    #!/usr/bin/env bash
+    set -uo pipefail
+    status=0
+    cargo clippy {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} || status=$?
+    if [ -f "{{commercial-manifest}}" ]; then
+      cargo clippy --manifest-path "{{commercial-manifest}}" --workspace || status=$?
+    fi
+    exit $status
 
 # Scan a cloud-VM base image root (or OCI layer tarball) for baked-in
 # credentials. The Packer post-processor in ah-vm-image-templates calls this
@@ -1571,9 +1745,19 @@ fmt-rust:
     # The - prefix below means that errors from this command are ignored
     - {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run rustfmt --all-files
 
-# Check Rust code formatting (used by CI)
+# `--all` means "all members of THIS workspace", so the platform submodule needs
+# its own invocation.
+
+# Check Rust code formatting, both workspaces (used by CI)
 fmt-rust-check:
-    cargo fmt --all --check
+    #!/usr/bin/env bash
+    set -uo pipefail
+    status=0
+    cargo fmt --all --check || status=$?
+    if [ -f "{{commercial-manifest}}" ]; then
+      cargo fmt --manifest-path "{{commercial-manifest}}" --all --check || status=$?
+    fi
+    exit $status
 
 # Build release binary for sbx-helper
 build-sbx-helper-release:

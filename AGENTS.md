@@ -26,9 +26,18 @@ Top-level `ah` subcommands relevant to agent-driven work:
 > diagnostic command. Start Rust triage with `just test-rust`, then use
 > focused `just test-*` targets while iterating.
 
-- For the Rust workspace baseline: `just test-rust`.
-- For a single crate: `just test-rust-package <name>`.
-- For a single test by name: `just test-rust-single test_name`.
+- For the Rust workspace baseline: `just test-rust`. This runs **two**
+  workspaces: this one, and the commercial platform workspace in the
+  `platform/` submodule (which is a separate Cargo workspace, invisible to
+  `--workspace`). The platform leg runs against an ephemeral Postgres so the
+  forced-RLS `*_pg` suites actually execute instead of skipping. Skip it with
+  `AH_SKIP_PLATFORM_TESTS=1`, or run it alone with `just test-platform`.
+  Passing extra args to `just test-rust` skips the platform leg — narrow the
+  platform side with `just test-platform <args>` instead.
+- For a single crate: `just test-rust-package <name>`. Routes to whichever
+  of the two workspaces owns `<name>`.
+- For a single test by name: `just test-rust-single test_name`. Falls through
+  to the platform workspace when the name matches nothing here.
 - Use `just test-in-vm` when specifically validating the VM isolation
   harness, reproducing VM-only behavior, or when a host-side run needs
   guest isolation for a known reason.
