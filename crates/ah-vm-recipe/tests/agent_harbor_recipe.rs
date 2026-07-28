@@ -203,6 +203,90 @@ printf 'bash-c-ok\n'
     );
 }
 
+#[test]
+fn project_chown_skips_owned_cache_and_repairs_mismatched_cache() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let bin_dir = temp.path().join("bin");
+    let cache_dir = temp.path().join("target");
+    let sudo_log = temp.path().join("sudo.log");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&cache_dir).expect("create fake target dir");
+
+    let id_script = bin_dir.join("id");
+    fs::write(
+        &id_script,
+        "#!/usr/bin/env bash\ncase \"${1:-}\" in -u) echo 605;; -g) echo 605;; *) exit 2;; esac\n",
+    )
+    .expect("write fake id");
+    fs::set_permissions(&id_script, fs::Permissions::from_mode(0o755)).expect("chmod fake id");
+
+    let stat_script = bin_dir.join("stat");
+    fs::write(
+        &stat_script,
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"${AH_TEST_OWNER_IDS:?}\"\n",
+    )
+    .expect("write fake stat");
+    fs::set_permissions(&stat_script, fs::Permissions::from_mode(0o755)).expect("chmod fake stat");
+
+    let sudo_script = bin_dir.join("sudo");
+    fs::write(
+        &sudo_script,
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >>\"${AH_TEST_SUDO_LOG:?}\"\n",
+    )
+    .expect("write fake sudo");
+    fs::set_permissions(&sudo_script, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+export AH_TEST_OWNER_IDS=605:605
+ah_project_chown_if_needed "$2"
+export AH_TEST_OWNER_IDS=0:0
+ah_project_chown_if_needed "$2"
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&cache_dir)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("AH_TEST_SUDO_LOG", &sudo_log)
+        .output()
+        .expect("run chown helper fixture");
+    let log = write_test_log(
+        "project_chown_skips_owned_cache_and_repairs_mismatched_cache",
+        &output,
+    );
+    assert!(
+        output.status.success(),
+        "chown helper fixture failed; full output written to {}",
+        log.display()
+    );
+
+    let sudo_calls = fs::read_to_string(&sudo_log).expect("read fake sudo log");
+    assert_eq!(
+        sudo_calls,
+        format!("-n true\n-n chown -R 605:605 {}\n", cache_dir.display()),
+        "owned caches must avoid sudo and recursive traversal while mismatched caches are repaired; log={}",
+        log.display()
+    );
+}
+
 fn assert_cached_devshell_missing_tool_is_reported(missing: &str) {
     let repo = repo_root();
     let common_script = repo

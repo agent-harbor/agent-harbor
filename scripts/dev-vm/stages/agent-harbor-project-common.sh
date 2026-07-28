@@ -542,13 +542,27 @@ ah_project_source_nix_profiles() {
 }
 
 ah_project_chown_if_needed() {
-  if [[ "$(id -u)" == "0" ]] || ! ah_project_can_sudo; then
+  local uid gid
+  uid="$(id -u)"
+  gid="$(id -g)"
+  if [[ "$uid" == "0" ]]; then
     return 0
   fi
-  local path
+
+  local path owner_ids
   for path in "$@"; do
-    if [[ -e "$path" ]]; then
-      sudo -n chown -R "$(id -u):$(id -g)" "$path"
+    [[ -e "$path" ]] || continue
+
+    # Starting-point build caches commonly contain hundreds of thousands of
+    # files. Avoid walking the entire tree when its root already has the guest
+    # developer's ownership; build tools create descendants as that same user.
+    owner_ids="$(stat -c '%u:%g' -- "$path" 2>/dev/null || stat -f '%u:%g' "$path" 2>/dev/null || true)"
+    if [[ "$owner_ids" == "$uid:$gid" ]]; then
+      continue
+    fi
+
+    if ah_project_can_sudo; then
+      sudo -n chown -R "$uid:$gid" "$path"
     fi
   done
 }
