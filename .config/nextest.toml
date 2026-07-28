@@ -197,6 +197,21 @@ test-group = 'agentfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# These REST scenarios create source repositories directly below the shared
+# AgentFS FUSE mount. Keep this narrow override before the broad
+# `sandboxed_matrix` timeout override: nextest applies the first matching
+# resource settings, and concurrent branch cleanup can otherwise invalidate a
+# sibling test's current directory while it initializes Git.
+filter = '''
+package(acp-client-runs-scenario) & (
+  binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)
+  | binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)
+)
+'''
+test-group = 'agentfs-shared-mount'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # AgentFS interpose cases (case_1) route through a singleton preload/socket
 # path. Serialize them before process start so lock waits and heavy mmap/fsync
 # operations do not count against the default 60s timeout under full-suite I/O.
@@ -588,6 +603,17 @@ store-failure-output = true
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
 filter = 'package(agentfs) & test(/case_[2345]_/)'
+test-group = 'agentfs-shared-mount'
+
+[[profile.single.overrides]]
+# Keep focused selector runs aligned with the default profile even though the
+# single profile currently has one global test thread.
+filter = '''
+package(acp-client-runs-scenario) & (
+  binary(rest_api_sandbox_matrix) & test(test_rest_api_configuration_matrix)
+  | binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)
+)
+'''
 test-group = 'agentfs-shared-mount'
 
 [[profile.single.overrides]]
