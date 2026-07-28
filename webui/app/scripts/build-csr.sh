@@ -15,6 +15,19 @@ ROUTES_DIR="src/routes/(app)"
 ENTRY_CLIENT="src/entry-client.tsx"
 ENTRY_CLIENT_CSR="src/entry-client-csr.tsx"
 
+WEBUI_BUILD_LOCK="../../scripts/webui-build-lock.sh"
+
+# Serialize against any other exclusive user of this checkout's WebUI tree (most
+# importantly the `vinxi dev` server that `just webui-test-e2e` starts). This
+# script swaps tracked sources in place below and drives `vinxi build`, which
+# recursively deletes `.vinxi/build/<router>`; both are single-writer operations.
+# See scripts/webui-build-lock.sh for the full rationale.
+bash "$WEBUI_BUILD_LOCK" acquire "build-csr.sh (pid $$)"
+
+release_lock() {
+  bash "$WEBUI_BUILD_LOCK" release || true
+}
+
 restore_sources() {
   if [ -f "${ROUTES_DIR}/index.tsx.disabled" ]; then
     rm -f "${ROUTES_DIR}/index.tsx"
@@ -26,7 +39,7 @@ restore_sources() {
   fi
 }
 
-trap restore_sources EXIT
+trap 'restore_sources; release_lock' EXIT
 
 if [ -f "${ROUTES_DIR}/index.tsx" ]; then
   mv "${ROUTES_DIR}/index.tsx" "${ROUTES_DIR}/index.tsx.disabled"
@@ -48,7 +61,10 @@ env WEBUI_BUILD_MODE=client yarn build:client 2>&1 | grep -v "createEvent" || tr
 # package must be built with render()-based CSR, but source checkouts should keep
 # the normal SolidStart hydration entry for SSR/dev-server flows.
 restore_sources
-trap - EXIT
+# Keep holding the lock past source restoration: the snapshot published below is
+# copied out of `.vinxi/build/client`, which a concurrent dev-server startup
+# would delete.
+trap release_lock EXIT
 
 # Check if client build succeeded (ignore prerendering errors)
 if [ ! -d ".vinxi/build/client/_build" ]; then
@@ -58,6 +74,20 @@ fi
 
 echo "✅ Client bundle built successfully"
 
+# Publish a stable snapshot of the freshly built bundle.
+#
+# `.vinxi/build/client/_build` is NOT safe to read after this point: vinxi
+# deletes each router's outDir recursively at the start of *any* subsequent
+# `vinxi build` or `vinxi dev` startup in this checkout (see
+# scripts/webui-build-lock.sh for the full rationale). Downstream consumers
+# (Electron packaging, Rust asset embedding) must read this snapshot instead, so
+# that a concurrently starting dev server cannot pull the bundle out from under
+# them between recipe steps.
+echo "📦 Publishing stable build snapshot to dist/webui-build/_build/..."
+rm -rf dist/webui-build
+mkdir -p dist/webui-build/_build
+cp -r .vinxi/build/client/_build/. dist/webui-build/_build/
+
 # Create output directory (clean it first to remove stale files)
 echo "📦 Cleaning and preparing output directory..."
 rm -rf dist/client
@@ -65,12 +95,12 @@ mkdir -p dist/client
 
 # Copy client assets
 echo "📦 Copying client assets to dist/client/..."
-cp -r .vinxi/build/client/_build/* dist/client/
+cp -r dist/webui-build/_build/* dist/client/
 
 # Copy Vite manifest (required for module resolution)
 echo "📦 Copying Vite manifest..."
 mkdir -p dist/client/.vite
-cp .vinxi/build/client/_build/.vite/manifest.json dist/client/.vite/manifest.json
+cp dist/webui-build/_build/.vite/manifest.json dist/client/.vite/manifest.json
 
 # Create manifest loader JS file (external file to avoid CSP issues)
 # Transform Vite manifest format to match what the client code expects

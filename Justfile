@@ -2837,18 +2837,26 @@ init-platform-submodule:
     @bash scripts/init-platform-submodule.sh
 
 # Build WebUI in static mode and copy to Electron resources
+#
+# Concurrency: build-csr.sh takes the checkout-scoped WebUI build lock itself.
+# It swaps tracked sources in place and drives "vinxi build", which recursively
+# deletes .vinxi/build/<router>; a concurrent "vinxi dev" (from
+# "just webui-test-e2e") would otherwise wipe the bundle out from under this
+# recipe. Every step below therefore reads the stable snapshot that build-csr.sh
+# publishes under webui/app/dist/webui-build/, never .vinxi/build directly.
+# See scripts/webui-build-lock.sh.
 electron-build-webui: init-platform-submodule
     @echo "Building WebUI in CSR mode for Electron (via build-csr.sh)..."
     cd webui/app && bash scripts/build-csr.sh
     @echo "Copying WebUI client bundle to Electron resources..."
     rm -rf electron-app/resources/webui-static
     mkdir -p electron-app/resources/webui-static
-    cp -r webui/app/.vinxi/build/client/_build electron-app/resources/webui-static/
+    cp -r webui/app/dist/webui-build/_build electron-app/resources/webui-static/
     @echo "Generating index.html with correct asset hashes..."
     ./scripts/generate-electron-index.sh
     @echo "Preparing WebUI assets for Rust binary embedding..."
     rm -rf webui/app/dist/client/_build && mkdir -p webui/app/dist/client/_build
-    cp -r webui/app/.vinxi/build/client/_build/* webui/app/dist/client/_build/ && cp -r webui/app/.vinxi/build/client/_build/.vite webui/app/dist/client/_build/
+    cp -r webui/app/dist/webui-build/_build/* webui/app/dist/client/_build/ && cp -r webui/app/dist/webui-build/_build/.vite webui/app/dist/client/_build/
     ./scripts/generate-embedded-webui-index.sh
     @echo "WebUI client bundle ready for Electron"
 

@@ -7,14 +7,28 @@ set -euo pipefail
 PLAYWRIGHT_CLI="../../node_modules/playwright/cli.js"
 
 # Cleanup function for graceful exit
+WEBUI_BUILD_LOCK="../../scripts/webui-build-lock.sh"
+
 cleanup() {
   echo "Cleaning up servers..."
   if [ -n "${SSR_PID:-}" ]; then kill $SSR_PID 2>/dev/null || true; fi
   if [ -n "${MOCK_API_PID:-}" ]; then kill $MOCK_API_PID 2>/dev/null || true; fi
+  # Release the WebUI build lock only after the dev server is gone, so a waiting
+  # `just electron-build-webui` never swaps sources under a live dev server.
+  bash "$WEBUI_BUILD_LOCK" release || true
   echo "Server log files preserved at: $TEST_RUN_DIR"
   ls -la "$TEST_RUN_DIR"/*.log 2>/dev/null || echo "No server log files found"
 }
 trap cleanup EXIT
+
+# Take the checkout-scoped WebUI build lock for the lifetime of the dev server.
+#
+# `vinxi dev` rebuilds `webui/app/.vinxi/build/client` on startup (deleting it
+# first), and it hot-reloads from `webui/app/src` — both of which a concurrent
+# `build-csr.sh` mutates. Holding the lock here is what lets `just webui-test-e2e`
+# and `just electron-test-integration` run at the same time without either
+# corrupting the other. See scripts/webui-build-lock.sh.
+bash "$WEBUI_BUILD_LOCK" acquire "webui-test-e2e (pid $$)"
 
 # Create timestamp for this test run.
 # Keep server logs outside Playwright's test-results tree because Playwright

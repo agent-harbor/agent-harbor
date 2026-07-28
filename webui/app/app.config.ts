@@ -171,7 +171,7 @@ export default defineConfig({
     ],
     server: {
       watch: {
-        ignored: ['**/.vinxi/**', '**/node_modules/.vinxi/**'],
+        ignored: ['**/.vinxi/**', '**/node_modules/.vinxi/**', '**/.webui-build.lock/**'],
       },
       proxy: {
         '/api/v1': {

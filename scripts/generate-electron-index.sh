@@ -11,7 +11,9 @@
 # Usage: ./scripts/generate-electron-index.sh
 #
 # Expects:
-#   - webui/app/.vinxi/build/client/_build/.vite/manifest.json
+#   - webui/app/dist/webui-build/_build/.vite/manifest.json (stable snapshot
+#     published by webui/app/scripts/build-csr.sh; never read `.vinxi/build`
+#     directly — vinxi wipes it on any concurrent build/dev-server startup)
 #   - Output: electron-app/resources/webui-static/index.html
 
 set -euo pipefail
@@ -19,7 +21,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-MANIFEST_PATH="$PROJECT_ROOT/webui/app/.vinxi/build/client/_build/.vite/manifest.json"
+MANIFEST_PATH="$PROJECT_ROOT/webui/app/dist/webui-build/_build/.vite/manifest.json"
 OUTPUT_DIR="$PROJECT_ROOT/electron-app/resources/webui-static"
 OUTPUT_FILE="$OUTPUT_DIR/index.html"
 
@@ -75,7 +77,7 @@ echo "Generated: $OUTPUT_FILE"
 # Also copy the _build directory content to the right structure
 # The manifest references assets as "assets/..." but they're in "_build/assets/..."
 # We need the server to serve /_build/assets/* from the assets directory
-ASSETS_SRC="$PROJECT_ROOT/webui/app/.vinxi/build/client/_build"
+ASSETS_SRC="$PROJECT_ROOT/webui/app/dist/webui-build/_build"
 ASSETS_DEST="$OUTPUT_DIR/_build"
 
 if [[ -d "$ASSETS_SRC" ]]; then

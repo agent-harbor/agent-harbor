@@ -4,6 +4,9 @@ build/
 .output/
 .vinxi/
 
+# Checkout-scoped mutex held by scripts/webui-build-lock.sh
+.webui-build.lock/
+
 # Environment variables
 .env
 .env.local
