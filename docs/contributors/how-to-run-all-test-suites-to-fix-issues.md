@@ -37,6 +37,62 @@ When a suite fails, the goal is a **production-ready** fix. That means:
 If a fix would violate any of the above, stop and escalate instead — the
 correct outcome may be a product-code change, not a test change.
 
+## Two Repositories, One Test Suite
+
+"Green" spans **two** repositories. The commercial platform lives in the
+private `platform/` git submodule, which is a **separate Cargo workspace with
+its own `Cargo.lock`** — so `cargo nextest run --workspace` from the monorepo
+root does not, and cannot, reach its tests, even though this workspace compiles
+its crates as dependencies. The two also depend on each other **in both
+directions**: `crates/ah-rest-server` consumes `ah-auth` + `ah-platform-api`,
+and `platform/crates/ah-platform-api` consumes our `ah-local-db`.
+
+The `just` targets hide this. Each of these covers **both** workspaces:
+
+| Target                                  | Platform coverage                                                                                                            |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `just test-rust`                        | Runs the platform workspace as a second leg, against a real Postgres. Both legs always run; the recipe fails if either does. |
+| `just test-rust-package <crate>`        | Routes to whichever workspace owns `<crate>` (probed with `cargo metadata`, no build).                                       |
+| `just test-rust-single <name>`          | Falls through to the platform workspace when the name matches nothing here.                                                  |
+| `just check`                            | Type-checks both, plus asserts dependency alignment (below).                                                                 |
+| `just lint-rust`, `just fmt-rust-check` | Separate clippy / rustfmt pass over the platform workspace.                                                                  |
+| `just webui-test-unit`                  | `webui/app/vitest.config.ts` globs in the platform's viewmodel suites when the submodule is checked out.                     |
+| `just test-results-*`                   | Reads `platform/target/nextest/` as well as ours.                                                                            |
+| `just test-all`                         | Delegates to `just test-rust`, so it inherits the platform leg.                                                              |
+
+Platform-only entry points, when you want to iterate without paying for this
+workspace:
+
+```bash
+just test-platform                 # full platform suite, ephemeral Postgres
+just test-platform-single <name>   # one test by name
+just test-platform-package <crate> # one platform crate
+```
+
+Two consequences worth knowing:
+
+- **The `*_pg` suites only mean something with a live Postgres.** The platform's
+  forced-RLS identity/billing/admin corpus uses panic-not-skip discipline: with
+  no `DATABASE_URL` those tests _skip_, and the suite goes green while proving
+  nothing about the code the platform mostly exists to protect. `just
+test-platform` stands up a throwaway forced-RLS-capable cluster via
+  `scripts/with-ephemeral-postgres.sh` so they actually execute. A bare
+  `cargo test` inside `platform/` does not. This is a concrete instance of the
+  "do not rely on graceful skips" rule above.
+- **A change in one repo can only break the other's tests.** That is what the
+  cross-repo CI jobs exist for — see
+  [Cross-Repo Invariants](#cross-repo-invariants).
+
+### What is _not_ covered
+
+`prek` operates on the parent repo's git index, and a submodule appears there
+as a single gitlink rather than as files. **No pre-commit hook ever sees
+`platform/`'s contents** — not cspell, not prettier/eslint on its TypeScript,
+not markdownlint on its specs, not the SPDX header check. `just lint-rust` and
+`just fmt-rust-check` cover its _Rust_ (clippy + rustfmt) because they invoke
+Cargo against its manifest directly. For everything else in `platform/`, review
+by hand; a clean `prek run --all-files` says nothing about that submodule.
+
 ## Environment Prerequisites
 
 All suites assume the **Nix dev shell** (the repo's `direnv`/`flake.nix`
@@ -100,19 +156,46 @@ just test-rust
   └─ clean-ci-skipped-tests      # reset skip tracker
   └─ build-rust-test-binaries    # compile all test binaries (heavy, slow cold)
   └─ build-loop-driver           # tsc-compile the loop driver helper
-  └─ cargo nextest run ...       # execute via nextest
+  └─ cargo nextest run ...       # leg 1: this workspace
+  └─ just test-platform          # leg 2: the commercial platform workspace,
+                                 #        against an ephemeral Postgres
 ```
+
+**Both legs always run** — the platform leg is not skipped because leg 1 failed
+— and the recipe exits non-zero if either failed, so a red platform suite cannot
+hide behind a green parent one. `AH_SKIP_PLATFORM_TESTS=1` opts out of leg 2 when
+you are deliberately iterating on this workspace alone.
+
+Passing extra args to `just test-rust` **skips the platform leg** and says so.
+Selectors written for this workspace do not transfer (an `-E 'package(ah-cli)'`
+matches nothing over there), and `just` interpolates `{{args}}` with the caller's
+quotes already stripped, so forwarding filter syntax like `package(x)` through a
+second recipe re-parses it as shell. Narrow the platform side explicitly with
+`just test-platform <args>`.
 
 Useful narrower targets while iterating on one failure:
 
 ```bash
-just test-rust-package <crate>          # single crate, skips workspace enumeration
+just test-rust-package <crate>          # single crate, in EITHER workspace
 just test-rust-package-focused <crate>  # pure crate tests; skips global helper pre-build
 just test-rust-rerun-failed             # re-run only what failed last time
-just test-rust-single <substring>       # run one test by name substring
+just test-rust-single <substring>       # one test by name; falls through to platform
 just test-rust-verbose                  # full output (this is what CI's `ci-test` mirrors)
 just test-rust-shard <n> <total>        # reproduce a specific CI shard
+just test-platform                      # the platform workspace alone
 ```
+
+`test-rust-package` and `test-rust-single` are workspace-transparent: the first
+probes membership with `cargo metadata` (manifests only, no build), the second
+falls through when nextest reports "no tests to run" (exit code 4). So
+`just test-rust-single m0b_schema_security` finds a platform-only test without
+you needing to know which repo owns it. `test-rust-package-focused` is
+**not** transparent — it is this workspace only.
+
+JUnit output from the platform leg lands under `platform/target/nextest/`
+(profiles `platform` and `platform-single`, defined in
+`.config/nextest-platform.toml`). `just test-results-output <name>` searches
+both trees, so failure triage works the same either side.
 
 Use `just test-rust-package-focused` only when the selected tests do not spawn
 Agent Harbor helper binaries from `target/debug`. Use `just test-rust-package`
@@ -255,6 +338,75 @@ Useful homes for those narrow regressions:
 - AgentFS FUSE host integration tests:
   `crates/agentfs-fuse-host/tests/`
 
+## Cross-Repo Invariants
+
+Three invariants tie the two repos together. Each is cheap to check and
+expensive to violate, because **breaking one leaves both repos' suites green**
+while the shipped artifact differs from what was tested.
+
+### Dependency alignment — `just check-workspace-dep-alignment`
+
+The two workspaces resolve their dependencies against **separate lockfiles**, so
+a crate shared across the boundary can be compiled against different versions
+depending on which side built it. Cargo does not warn; both sides build and test
+happily. This is not hypothetical: the platform resolved sqlx 0.8.6 while this
+workspace resolved 0.8.0, so platform CI was testing `ah-platform-api` — and the
+shared `ah-local-db` — against a sqlx the shipped `ah-rest-server` never links.
+
+`scripts/check-workspace-dep-alignment.py` asserts the boundary-crossing crates
+(the sqlx family, `libsqlite3-sys`) match. It is lockfile-only — no network, no
+build — and is a prerequisite of `just check` plus a fail-fast CI step. On a
+mismatch, realign the platform side and land it there first:
+
+```bash
+cargo update --manifest-path platform/Cargo.toml -p <crate> --precise <version>
+```
+
+Extend `_ALIGNED_CRATES` in that script when a crate starts appearing in the
+public API of something shared across the boundary.
+
+### The gitlink and the flake input are two pins of the same thing
+
+`platform/` is pinned **twice**: by the git submodule gitlink, and by
+`flake.lock`'s `platform` input. Nix package builds overlay platform crates from
+`inputs.platform`, _not_ from the submodule checkout — so a stale input silently
+builds packages against different code than Cargo uses. Bump both together:
+
+```bash
+git -C platform checkout <rev>
+nix flake update platform          # moves flake.lock to the same rev
+git add platform flake.lock
+```
+
+`ah-rest-server::platform_submodule_api_surface_stays_in_sync` guards this.
+After any pin bump, run it before you push — it is fast and it is the one test
+a submodule-only change is most likely to break:
+
+```bash
+just test-rust-package-focused ah-rest-server --test platform_submodule_api_surface
+```
+
+### Both CI directions, and what neither covers
+
+- **parent → platform**: `ci.yml`'s `commercial-platform-pg` job runs
+  `just test-platform` against a real Postgres, so a change here that breaks the
+  commercial platform fails here. This matters because the platform's forced-RLS
+  boot assertion iterates a table list that includes tables **this** repo's
+  `ah-local-db` migrations create.
+- **platform → parent**: `platform/.github/workflows/ci.yml`'s
+  `parent-consumer-tests` job checks out this repo, overlays the PR's platform
+  commit, and runs `just test-rust-package ah-rest-server --lib`. It is the only
+  place that compiles `ah-rest-server` against a PR's platform code.
+
+That second job is scoped to `--lib` deliberately, and the reason generalises:
+the parent's own required gate does not run integration binaries on a generic PR
+worker either, because tests needing plugin hosts, subprocess supervisors, or
+other host services fail there for environmental reasons and **read as product
+regressions**. Do not "fix" such a failure by changing the product — reproduce it
+on a host that actually has the capability first. Note also that
+`platform_submodule_api_surface_stays_in_sync` can never pass inside platform CI,
+which overlays a platform commit different from the parent's pins by design.
+
 ## Working a Failure to Root Cause
 
 1. **Reproduce in isolation.** Narrow to the single failing test
@@ -301,26 +453,47 @@ fix. Advance them together, merging where a fast-forward isn't possible.
    added no skips. Only proceed once "more passing, nothing newly broken" is
    established — never push to make a _suspected_ improvement disappear.
 2. **Commit the fix** with a root-cause explanation in the message.
-3. **Bring the four branches to one commit.** From the branch holding your
-   verified commit (call it `$FIX`):
 
-   ```bash
-   git fetch --all --prune
-   FIX=$(git rev-parse HEAD)        # the verified commit
+### If the fix touches `platform/`
 
-   for b in dev agents main agent-dev; do
-     git checkout "$b"
-     git pull --ff-only 2>/dev/null || true   # sync with upstream first
-     # Advance this branch to the fix. Fast-forward if possible…
-     git merge --ff-only "$FIX" 2>/dev/null \
-       || git merge --no-edit "$FIX"          # …otherwise create a merge commit
-   done
-   ```
+A fix that spans both repos has a mandatory landing **order**, because the
+parent can only pin a platform commit that is already published:
 
-   If a `merge` surfaces conflicts, resolve them so the branch still contains
-   the fix and still builds/tests clean — do **not** drop the fix to make the
-   merge trivial, and do **not** discard unrelated sibling-repo or branch work
-   you didn't author (see the workspace publication-boundary rules).
+1. Commit inside `platform/` on a branch, push it, and open a PR against the
+   platform repo's `dev`. Let its CI go green — including
+   `parent-consumer-tests`, which is what proves your platform change does not
+   break this repo.
+2. Merge that PR.
+3. In the parent, bump **both** pins to the merged tip
+   (see [the gitlink/flake-input invariant](#the-gitlink-and-the-flake-input-are-two-pins-of-the-same-thing)),
+   re-run `just check-workspace-dep-alignment` and the
+   `platform_submodule_api_surface` test, then commit and publish as below.
+
+Do not pin the parent to an unmerged branch commit: a squash or merge rewrites
+the SHA and you will have to redo it. And do not leave the submodule checked out
+on a feature branch when you commit the parent — the gitlink records whatever
+`HEAD` the submodule is at, so an unpublished commit gets recorded as the pin
+and nobody else can fetch it. Check out the intended (published) revision in
+`platform/` before staging. 3. **Bring the four branches to one commit.** From the branch holding your
+verified commit (call it `$FIX`):
+
+```bash
+git fetch --all --prune
+FIX=$(git rev-parse HEAD)        # the verified commit
+
+for b in dev agents main agent-dev; do
+  git checkout "$b"
+  git pull --ff-only 2>/dev/null || true   # sync with upstream first
+  # Advance this branch to the fix. Fast-forward if possible…
+  git merge --ff-only "$FIX" 2>/dev/null \
+    || git merge --no-edit "$FIX"          # …otherwise create a merge commit
+done
+```
+
+If a `merge` surfaces conflicts, resolve them so the branch still contains
+the fix and still builds/tests clean — do **not** drop the fix to make the
+merge trivial, and do **not** discard unrelated sibling-repo or branch work
+you didn't author (see the workspace publication-boundary rules).
 
 4. **Converge to a single tip.** After all four branches contain the fix,
    confirm they agree:
@@ -349,10 +522,16 @@ as you would for a test you can't fix without disabling it.
 
 ## Definition of Done
 
-- `prek run --all-files` exits clean.
-- `just test-rust` is green with no newly-skipped tests (compare the
+- `prek run --all-files` exits clean. (Remember it never sees `platform/`'s
+  files — review changes there by hand.)
+- `just test-rust` is green **in both legs** — this workspace and the commercial
+  platform workspace — with no newly-skipped tests (compare the
   `.ci-skipped-tests/` report before and after — your change must not add
-  skips).
+  skips). A platform leg that skipped its `*_pg` suites for want of a
+  `DATABASE_URL` is not green; it is untested.
+- `just check-workspace-dep-alignment` passes, and if the `platform/` pin moved,
+  the gitlink and `flake.lock` moved together and
+  `ah-rest-server::platform_submodule_api_surface_stays_in_sync` passes.
 - `just webui-test-unit`, `just webui-test-scenario`, and the E2E suite pass
   for product reasons (not via `continue-on-error`).
 - `just electron-test-all` passes.
@@ -362,6 +541,9 @@ as you would for a test you can't fix without disabling it.
 - Every confirmed improvement was published as it landed, leaving `dev`,
   `agents`, `main`, and `agent-dev` all pointing at the same commit (see
   [Publishing Confirmed Improvements](#publishing-confirmed-improvements)).
+- Any `platform/` change was merged into the platform repo's `dev` **first**,
+  and the parent's pin points at a published commit — never at a local branch
+  tip.
 
 ## Related Guides
 
