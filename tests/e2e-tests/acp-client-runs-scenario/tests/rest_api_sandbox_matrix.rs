@@ -1375,7 +1375,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             working_copy_mode: "overlay",
             sandbox: None,
             expect_marker_in_source: false, // isolated in overlay
-            test_root_override: None,
+            test_root_override: caps.agentfs_mount.clone(),
             snapshot_preference: Vec::new(),
         });
 
@@ -1385,7 +1385,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                 working_copy_mode: "overlay",
                 sandbox: SandboxProfile::NetworkIsolated.to_config(),
                 expect_marker_in_source: false,
-                test_root_override: None,
+                test_root_override: caps.agentfs_mount.clone(),
                 snapshot_preference: Vec::new(),
             });
         }

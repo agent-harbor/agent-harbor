@@ -299,7 +299,11 @@ fn wrap_argv_with_extra_fds(
         // belt-and-suspenders in case the wrapper shell is still SIP (no toolchain
         // found). System `wc -c` also pads its output (`   65536`) where GNU's does
         // not, so the non-SIP toolchain additionally keeps command output stable.
-        let tools_bin = if interpose_active { sip_safe_tools_bin() } else { None };
+        let tools_bin = if interpose_active {
+            sip_safe_tools_bin()
+        } else {
+            None
+        };
         let shell = tools_bin
             .as_ref()
             .map(|bin| bin.join("sh"))

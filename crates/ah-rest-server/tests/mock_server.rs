@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashMap,
-    net::TcpListener,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -35,12 +34,8 @@ async fn spawn_mock_server() -> (String, JoinHandle<()>) {
 async fn spawn_mock_server_with_options(
     playback: Option<ScenarioPlaybackOptions>,
 ) -> (String, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
-    let addr = listener.local_addr().expect("port");
-    drop(listener);
-
     let config = ServerConfig {
-        bind_addr: addr,
+        bind_addr: "127.0.0.1:0".parse().expect("ephemeral bind address"),
         enable_cors: true,
         ..Default::default()
     };
@@ -53,10 +48,12 @@ async fn spawn_mock_server_with_options(
         MockServerDependencies::new(config.clone()).await.expect("mock deps")
     };
     let server = Server::with_state(config, deps.into_state()).await.expect("server");
+    let bound = server.bind().await.expect("bind mock server");
+    let addr = bound.local_addr();
     let bind = format!("http://{}", addr);
 
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        bound.serve().await.expect("server run");
     });
 
     wait_for_health(&bind).await;
