@@ -14,32 +14,38 @@ tests remain readable and stay decoupled from the checked-in prod state.
 
 Cases (matching the M8 verification list):
 
-  1. add-a-new-version: fixture has an in-window release the env file
+  1. claude-artifact-checksums: live checksum acquisition keeps the Windows
+     archive hashes separate from the raw macOS/Linux binary hashes.
+  2. add-a-new-version: fixture has an in-window release the env file
      doesn't know about; the script's dry-run output must add the
      version to ``DIY_*_VERSIONS``, insert the per-target
      ``*_SHA256_*`` keys, and extend ``nix/agent-versions.nix``.
-  2. drop-out-of-window: fixture has a currently-listed version whose
+  3. drop-out-of-window: fixture has a currently-listed version whose
      upstream publish date is older than the window; the dry-run must
      remove it from the plural list, its SHA keys, and the nix mirror.
-  3. singular-pin-outside-window: same as (2) but the stale version IS
+  4. singular-pin-outside-window: same as (3) but the stale version IS
      the ``DIY_*_VERSION`` singular pin — the script must print a
      WARNING, leave the file untouched, and exit 3.
-  4. idempotence: a tree already reflecting the fixture's in-window
+  5. idempotence: a tree already reflecting the fixture's in-window
      versions produces no diff and exits 0.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "update-agent-versions.py"
 NOW_ISO = "2026-07-11T00:00:00Z"
+LOG_DIR = REPO_ROOT / "target" / "test-logs"
 
 
 class TestFailure(AssertionError):
@@ -266,7 +272,102 @@ def _run_script(env_file: Path, nix_file: Path, cache_dir: Path) -> subprocess.C
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# Case 1: add a new in-window version
+# Case 1: Claude Code uses different Windows and Unix artifacts
+# ─────────────────────────────────────────────────────────────────────────
+
+def test_claude_artifact_checksums(log_path: Path) -> None:
+    """Ensure Nix records raw binary hashes, not GitHub archive hashes."""
+    def log(message: str) -> None:
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(message + "\n")
+
+    spec = importlib.util.spec_from_file_location("update_agent_versions", SCRIPT)
+    if spec is None or spec.loader is None:
+        raise TestFailure(f"could not load update script from {SCRIPT}")
+    update_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(update_module)
+
+    version = "2.1.220"
+    windows_checksums = {
+        "WIN32_X64": "1" * 64,
+        "WIN32_ARM64": "2" * 64,
+    }
+    unix_checksums = {
+        "darwin-arm64": "3" * 64,
+        "darwin-x64": "4" * 64,
+        "linux-arm64": "5" * 64,
+        "linux-x64": "6" * 64,
+    }
+    manifest_document = {
+        "platforms": {
+            platform: {"binary": "claude", "checksum": checksum}
+            for platform, checksum in unix_checksums.items()
+        }
+    }
+    sha_sums = "\n".join(
+        (
+            f"{windows_checksums['WIN32_X64']}  claude-win32-x64.zip",
+            f"{windows_checksums['WIN32_ARM64']}  claude-win32-arm64.zip",
+        )
+    ).encode()
+    requested_urls: list[str] = []
+
+    def fake_fetch(url: str, timeout: int = 60) -> bytes | None:
+        del timeout
+        requested_urls.append(url)
+        log(f"fetch {url}")
+        if url.endswith(f"/{version}/manifest.json"):
+            return json.dumps(manifest_document).encode()
+        if url.endswith(f"/v{version}/SHASUMS256.txt"):
+            return sha_sums
+        if url.endswith(("/SHA256SUMS", "/checksums.txt")):
+            return None
+        raise TestFailure(f"unexpected artifact download: {url}")
+
+    source = update_module.ChecksumSource(None)
+    source._fetch_bytes = fake_fetch
+    claude_tool = next(
+        tool
+        for tool in update_module.TOOLS
+        if tool["tool_slug"] == "claude-code"
+    )
+
+    for target, expected in unix_checksums.items():
+        actual = source.sha256(claude_tool, version, target)
+        log(f"{target} expected={expected} actual={actual}")
+        if actual != expected:
+            raise TestFailure(
+                f"{target}: expected raw binary checksum {expected}, got {actual}"
+            )
+    for target, expected in windows_checksums.items():
+        actual = source.sha256(claude_tool, version, target)
+        log(f"{target} expected={expected} actual={actual}")
+        if actual != expected:
+            raise TestFailure(
+                f"{target}: expected archive checksum {expected}, got {actual}"
+            )
+
+    manifest_url = (
+        f"https://downloads.claude.ai/claude-code-releases/{version}/manifest.json"
+    )
+    if requested_urls.count(manifest_url) != 1:
+        raise TestFailure(
+            "Claude platform manifest should be fetched once and cached; "
+            f"requests were {requested_urls}"
+        )
+    if any(
+        f"/{target}/claude" in url
+        for target in unix_checksums
+        for url in requested_urls
+    ):
+        raise TestFailure(
+            f"raw binaries should not download when the manifest has checksums: "
+            f"{requested_urls}"
+        )
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Case 2: add a new in-window version
 # ─────────────────────────────────────────────────────────────────────────
 
 def test_add_new_version() -> None:
@@ -610,6 +711,16 @@ def test_idempotence() -> None:
 
 
 def main() -> int:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = LOG_DIR / (
+        f"update-agent-versions-claude-artifacts-{os.getpid()}-{time.time_ns()}.log"
+    )
+    try:
+        test_claude_artifact_checksums(log_path)
+    except Exception:
+        size = log_path.stat().st_size if log_path.exists() else 0
+        print(f"log={log_path} size={size}", file=sys.stderr)
+        raise
     test_add_new_version()
     test_drop_out_of_window()
     test_singular_pin_outside_window()
