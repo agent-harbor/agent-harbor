@@ -3,15 +3,25 @@
 
 name: WebUI Tests
 
+# `platform` (no trailing `/**`) matches the SUBMODULE GITLINK itself, so a
+# commit that only moves the platform pin still runs these jobs. Without it the
+# Build Matrix below — the only job anywhere that runs the commercial platform's
+# TypeScript viewmodel suites, which webui/app/vitest.config.ts globs in when the
+# submodule is present — was skipped by exactly the changes most likely to break
+# it. `platform/**` covers in-tree edits when the submodule is checked out.
 on:
   push:
     branches: [main, develop, webui]
     paths:
       - 'webui/**'
+      - 'platform'
+      - 'platform/**'
       - '.github/workflows/webui-tests.yml'
   pull_request:
     paths:
       - 'webui/**'
+      - 'platform'
+      - 'platform/**'
       - '.github/workflows/webui-tests.yml'
 
 # Cancel in-progress runs for the same PR
