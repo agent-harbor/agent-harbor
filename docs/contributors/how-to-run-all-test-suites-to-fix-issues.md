@@ -474,46 +474,26 @@ fix. Advance them together, merging where a fast-forward isn't possible.
    established — never push to make a _suspected_ improvement disappear.
 2. **Commit the fix** with a root-cause explanation in the message.
 
-### If the fix touches `platform/`
+3. **Bring the four branches to one commit.** From the branch holding your
+   verified commit (call it `$FIX`):
 
-A fix that spans both repos has a mandatory landing **order**, because the
-parent can only pin a platform commit that is already published:
+   ```bash
+   git fetch --all --prune
+   FIX=$(git rev-parse HEAD)        # the verified commit
 
-1. Commit inside `platform/` on a branch, push it, and open a PR against the
-   platform repo's `dev`. Let its CI go green — including
-   `parent-consumer-tests`, which is what proves your platform change does not
-   break this repo.
-2. Merge that PR.
-3. In the parent, bump **both** pins to the merged tip
-   (see [the gitlink/flake-input invariant](#the-gitlink-and-the-flake-input-are-two-pins-of-the-same-thing)),
-   re-run `just check-workspace-dep-alignment` and the
-   `platform_submodule_api_surface` test, then commit and publish as below.
+   for b in dev agents main agent-dev; do
+     git checkout "$b"
+     git pull --ff-only 2>/dev/null || true   # sync with upstream first
+     # Advance this branch to the fix. Fast-forward if possible…
+     git merge --ff-only "$FIX" 2>/dev/null \
+       || git merge --no-edit "$FIX"          # …otherwise create a merge commit
+   done
+   ```
 
-Do not pin the parent to an unmerged branch commit: a squash or merge rewrites
-the SHA and you will have to redo it. And do not leave the submodule checked out
-on a feature branch when you commit the parent — the gitlink records whatever
-`HEAD` the submodule is at, so an unpublished commit gets recorded as the pin
-and nobody else can fetch it. Check out the intended (published) revision in
-`platform/` before staging. 3. **Bring the four branches to one commit.** From the branch holding your
-verified commit (call it `$FIX`):
-
-```bash
-git fetch --all --prune
-FIX=$(git rev-parse HEAD)        # the verified commit
-
-for b in dev agents main agent-dev; do
-  git checkout "$b"
-  git pull --ff-only 2>/dev/null || true   # sync with upstream first
-  # Advance this branch to the fix. Fast-forward if possible…
-  git merge --ff-only "$FIX" 2>/dev/null \
-    || git merge --no-edit "$FIX"          # …otherwise create a merge commit
-done
-```
-
-If a `merge` surfaces conflicts, resolve them so the branch still contains
-the fix and still builds/tests clean — do **not** drop the fix to make the
-merge trivial, and do **not** discard unrelated sibling-repo or branch work
-you didn't author (see the workspace publication-boundary rules).
+   If a `merge` surfaces conflicts, resolve them so the branch still contains
+   the fix and still builds/tests clean — do **not** drop the fix to make the
+   merge trivial, and do **not** discard unrelated sibling-repo or branch work
+   you didn't author (see the workspace publication-boundary rules).
 
 4. **Converge to a single tip.** After all four branches contain the fix,
    confirm they agree:
@@ -539,6 +519,28 @@ you didn't author (see the workspace publication-boundary rules).
 If you cannot reach the "same commit" state without weakening the fix,
 discarding others' work, or papering over a conflict — stop and escalate, just
 as you would for a test you can't fix without disabling it.
+
+### If the fix touches `platform/`
+
+A fix that spans both repos has a mandatory landing **order**, because the
+parent can only pin a platform commit that is already published:
+
+1. Commit inside `platform/` on a branch, push it, and open a PR against the
+   platform repo's `dev`. Let its CI go green — including
+   `parent-consumer-tests`, which is what proves your platform change does not
+   break this repo.
+2. Merge that PR.
+3. In the parent, bump **both** pins to the merged tip
+   (see [the gitlink/flake-input invariant](#the-gitlink-and-the-flake-input-are-two-pins-of-the-same-thing)),
+   re-run `just check-workspace-dep-alignment` and the
+   `platform_submodule_api_surface` test, then commit and publish as below.
+
+Do not pin the parent to an unmerged branch commit: a squash or merge rewrites
+the SHA and you will have to redo it. And do not leave the submodule checked out
+on a feature branch when you commit the parent — the gitlink records whatever
+`HEAD` the submodule is at, so an unpublished commit gets recorded as the pin
+and nobody else can fetch it. Check out the intended (published) revision in
+`platform/` before staging.
 
 ## Definition of Done
 
