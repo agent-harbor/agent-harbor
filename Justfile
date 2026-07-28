@@ -583,7 +583,7 @@ telegram-bot-stats:
 # that hole.
 
 # Check Rust code for compilation errors (both workspaces)
-check:
+check: check-workspace-dep-alignment
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
@@ -599,11 +599,10 @@ check:
 # different versions on each side — both workspaces build and test happily — so
 # this asserts it explicitly. Lockfile-only; reads no network and builds nothing.
 #
-# NOT yet a prerequisite of `check`, deliberately. It compares against whatever
-# platform commit the gitlink pins, so wiring it in before the pin points at an
-# aligned platform commit would fail every parent PR for a reason unrelated to
-# that PR. Make it a `check:` dependency (and a CI step) in the SAME commit that
-# bumps the pin onto the aligned commit.
+# It compares against whatever platform commit the gitlink pins, so it belongs
+# with the pin: a submodule bump that lands a platform lockfile disagreeing with
+# ours fails `check` immediately rather than months later as an inexplicable
+# runtime difference between what platform CI tested and what we ship.
 
 # Assert boundary-crossing deps resolve identically in both Cargo workspaces
 check-workspace-dep-alignment:
