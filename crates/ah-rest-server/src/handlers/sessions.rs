@@ -7669,11 +7669,12 @@ pub async fn stream_session_events(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> ServerResult<Sse<SessionSseStream>> {
     tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
-    let after = query.get("after").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+    let after = session_event_resume_cursor(&query, &headers);
     // Session-Sharing M4: a shared/grantee view (`?view=shared`) has its content
     // scrubbed by the redaction filter; the owner view (no param) is untouched.
     // Session-Sharing M6 forces this scope server-side for a capability-token
@@ -7682,6 +7683,22 @@ pub async fn stream_session_events(
     // authenticated caller can exercise the redaction path directly.
     let policy = viewer_scope_redacts(&query);
     build_session_event_sse(&state, &session_id, after, policy).await
+}
+
+/// Resolve the durable SSE cursor using the public contract's `from` query,
+/// the legacy `after` query, then the standard reconnect header. An explicit
+/// query cursor wins over a browser-provided header, including when malformed,
+/// so callers never resume from an unexpected position.
+fn session_event_resume_cursor(query: &HashMap<String, String>, headers: &HeaderMap) -> usize {
+    if let Some(value) = query.get("from").or_else(|| query.get("after")) {
+        return value.trim().parse::<usize>().unwrap_or(0);
+    }
+
+    headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0)
 }
 
 /// Build the session-events SSE stream (history replay from the durable cursor
