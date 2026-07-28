@@ -651,14 +651,7 @@ fn ensure_fs_snapshots_arg(extra_cli_args: &mut Vec<String>, provider: &str) {
     }
 }
 
-fn native_cow_overlay_provider(snapshot_preference: &[String]) -> Option<&str> {
-    snapshot_preference
-        .first()
-        .map(String::as_str)
-        .filter(|provider| matches!(*provider, "zfs" | "btrfs"))
-}
-
-fn delegated_cow_overlay_provider(original_mode: &str, snapshot_preference: &[String]) -> String {
+fn cow_overlay_provider(original_mode: &str, snapshot_preference: &[String]) -> String {
     if original_mode.contains("fskit") {
         return "agentfs-fskit".to_string();
     }
@@ -2533,7 +2526,7 @@ impl TaskExecutor {
         if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
             let provider = match working_copy_mode_str.as_str() {
                 "overlay" => "agentfs".to_string(),
-                "cow_overlay" | "cow-overlay" => delegated_cow_overlay_provider(
+                "cow_overlay" | "cow-overlay" => cow_overlay_provider(
                     &working_copy_mode_str,
                     &internal_session.session.workspace.snapshot_preference,
                 ),
@@ -2830,7 +2823,7 @@ impl TaskExecutor {
             && provisioned_workspace.is_none()
         {
             let original_mode = &internal_session.session.workspace.snapshot_provider;
-            let fs_snapshots_arg = delegated_cow_overlay_provider(
+            let fs_snapshots_arg = cow_overlay_provider(
                 original_mode,
                 &internal_session.session.workspace.snapshot_preference,
             );
@@ -3967,28 +3960,17 @@ impl TaskExecutor {
             }
         };
 
-        // For in_place mode, no provisioning needed - use source directory directly.
-        // All other modes are provisioned by calling `ah agent workspace prepare`,
-        // which returns a separate exec_path:
+        // For in_place mode, no provisioning is needed: use the source directory
+        // directly. All isolated modes are provisioned by `ah branch create`,
+        // which returns a separate exec_path and transfers cleanup ownership to
+        // this executor:
         //   - git_worktree: creates a git worktree directory
-        //   - overlay: delegates AgentFS branch creation to the launched agent
-        //   - cow-overlay: either delegates AgentFS creation or provisions a native
-        //     ZFS/Btrfs clone when the REST workspace preference selects one
+        //   - overlay: creates an AgentFS branch
+        //   - cow-overlay: creates an AgentFS branch or a native ZFS/Btrfs clone
         //   - snapshot: ZFS/Btrfs snapshot
-        let native_cow_provider =
-            native_cow_overlay_provider(&session.workspace.snapshot_preference);
-        let delegated_cow_overlay =
-            matches!(working_copy_mode.as_str(), "cow-overlay" | "cow_overlay")
-                && native_cow_provider.is_none();
         if working_copy_mode.is_empty()
             || working_copy_mode == "in_place"
             || working_copy_mode == "in-place"
-            || working_copy_mode == "overlay"
-            || delegated_cow_overlay
-            || working_copy_mode == "overlay_fskit"
-            || working_copy_mode == "overlay-fskit"
-            || working_copy_mode == "overlay_interpose"
-            || working_copy_mode == "overlay-interpose"
         {
             info!(
                 "Using {} mode, no executor-level workspace provisioning needed",
@@ -4001,8 +3983,8 @@ impl TaskExecutor {
             return Ok(WorkspaceProvisioningOutcome::local(None));
         }
 
-        // For other modes, we need to call `ah agent workspace prepare` to provision
-        // an isolated workspace (git worktree, overlay, or snapshot)
+        // For other modes, call `ah branch create` to provision an isolated
+        // workspace and retain its cleanup token until explicit stop/cancel.
         if source_path.is_empty() {
             return Err(anyhow::anyhow!(
                 "Source path (workspace.mount_path) is required for {} mode",
@@ -4036,7 +4018,8 @@ impl TaskExecutor {
         // Unknown values are passed through to the CLI which will validate them.
         let cli_mode = match working_copy_mode.as_str() {
             "git_worktree" => "worktree",
-            "overlay" => "cow-overlay",
+            "overlay" | "overlay_fskit" | "overlay-fskit" | "overlay_interpose"
+            | "overlay-interpose" | "cow_overlay" => "cow-overlay",
             other => other, // Pass through: in_place, cow-overlay, auto, etc.
         };
 
@@ -4047,13 +4030,17 @@ impl TaskExecutor {
         //
         // Mode-to-provider mapping:
         //   git_worktree → git (Git provider handles worktrees on any filesystem)
-        //   overlay      → agentfs (AgentFS FUSE branch directory model)
+        //   overlay      → agentfs (platform-default AgentFS branch model)
+        //   overlay_*    → the explicitly requested AgentFS transport
         //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
-        //   cow-overlay  → explicit native preference (ZFS/Btrfs)
+        //   cow-overlay  → explicit native preference, otherwise AgentFS
         let fs_snapshots = match working_copy_mode.as_str() {
-            "git_worktree" => Some("git"),
-            "overlay" => Some("agentfs"),
-            "cow-overlay" | "cow_overlay" => native_cow_provider,
+            "git_worktree" => Some("git".to_string()),
+            "overlay" | "overlay_fskit" | "overlay-fskit" | "overlay_interpose"
+            | "overlay-interpose" | "cow-overlay" | "cow_overlay" => Some(cow_overlay_provider(
+                &working_copy_mode,
+                &session.workspace.snapshot_preference,
+            )),
             _ => None, // Use auto-detection for snapshot and other modes
         };
 
@@ -4076,7 +4063,7 @@ impl TaskExecutor {
             .arg("--cwd")
             .arg(&source);
 
-        if let Some(provider) = fs_snapshots {
+        if let Some(provider) = fs_snapshots.as_deref() {
             cmd.arg("--fs-snapshots").arg(provider);
         }
         if let Some(starting_point) = selected_filesystem_selector.as_deref() {
@@ -9686,23 +9673,16 @@ mod tests {
     }
 
     #[test]
-    fn cow_overlay_provider_selection_preserves_native_preference() {
+    fn cow_overlay_provider_selection_preserves_transport_and_native_preferences() {
         let zfs = vec!["zfs".to_string()];
         let btrfs = vec!["btrfs".to_string()];
         let unspecified = Vec::new();
 
-        assert_eq!(native_cow_overlay_provider(&zfs), Some("zfs"));
-        assert_eq!(native_cow_overlay_provider(&btrfs), Some("btrfs"));
-        assert_eq!(native_cow_overlay_provider(&unspecified), None);
-        assert_eq!(
-            delegated_cow_overlay_provider("cow-overlay", &unspecified),
-            "agentfs"
-        );
-        assert_eq!(delegated_cow_overlay_provider("overlay", &zfs), "agentfs");
-        assert_eq!(
-            delegated_cow_overlay_provider("overlay_fskit", &zfs),
-            "agentfs-fskit"
-        );
+        assert_eq!(cow_overlay_provider("cow-overlay", &zfs), "zfs");
+        assert_eq!(cow_overlay_provider("cow-overlay", &btrfs), "btrfs");
+        assert_eq!(cow_overlay_provider("cow-overlay", &unspecified), "agentfs");
+        assert_eq!(cow_overlay_provider("overlay", &zfs), "agentfs");
+        assert_eq!(cow_overlay_provider("overlay_fskit", &zfs), "agentfs-fskit");
     }
 
     /// Verifies inject_message forwards input to the recorder socket.
