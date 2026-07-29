@@ -827,89 +827,114 @@ impl GitProvider {
         Ok(())
     }
 
-    fn cleanup_readonly_mounts(&self) -> Result<()> {
-        let mut mounts = self.readonly_mounts.lock().unwrap();
-        if mounts.is_empty() {
-            return Ok(());
+    fn release_readonly_mount_path(&self, mount_path: &Path) -> Result<()> {
+        let mount = {
+            let mut mounts = self.readonly_mounts.lock().unwrap();
+            let Some(index) = mounts.iter().position(|mount| mount.path == mount_path) else {
+                return Ok(());
+            };
+            mounts.remove(index)
+        };
+
+        let mut failures = Vec::new();
+        let debug_enabled = std::env::var("FS_SNAPSHOTS_HARNESS_DEBUG").is_ok();
+        if debug_enabled {
+            debug!(
+                "GitProvider: cleaning readonly worktree {} (shadow repo {})",
+                mount.path.display(),
+                mount.shadow_repo.display()
+            );
         }
 
-        let mut retained = Vec::new();
-        let mut failures = Vec::new();
+        let removal_status = Self::git_command()
+            .args(["worktree", "remove", "--force"])
+            .arg(&mount.path)
+            .current_dir(&mount.shadow_repo)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
 
-        for mount in mounts.drain(..) {
-            let debug = std::env::var("FS_SNAPSHOTS_HARNESS_DEBUG").is_ok();
-            if debug {
-                debug!(
-                    "GitProvider: cleaning readonly worktree {} (shadow repo {})",
+        if debug_enabled {
+            match &removal_status {
+                Ok(status) => debug!(
+                    "GitProvider: git worktree remove status for {}: {}",
                     mount.path.display(),
-                    mount.shadow_repo.display()
+                    status
+                ),
+                Err(err) => debug!(
+                    "GitProvider: git worktree remove spawn failed for {}: {}",
+                    mount.path.display(),
+                    err
+                ),
+            }
+        }
+
+        if mount.path.exists() {
+            if debug_enabled {
+                debug!(
+                    "GitProvider: readonly worktree still exists after git remove: {}",
+                    mount.path.display()
                 );
             }
-
-            let removal_status = Self::git_command()
-                .args(["worktree", "remove", "--force"])
-                .arg(&mount.path)
-                .current_dir(&mount.shadow_repo)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-
-            if debug {
-                match &removal_status {
-                    Ok(status) => debug!(
-                        "GitProvider: git worktree remove status for {}: {}",
-                        mount.path.display(),
-                        status
-                    ),
-                    Err(err) => debug!(
-                        "GitProvider: git worktree remove spawn failed for {}: {}",
-                        mount.path.display(),
-                        err
-                    ),
-                }
-            }
-
-            if mount.path.exists() {
-                if debug {
-                    debug!(
-                        "GitProvider: readonly worktree still exists after git remove: {}",
-                        mount.path.display()
-                    );
-                }
-                if let Err(err) = std::fs::remove_dir_all(&mount.path) {
-                    failures.push(format!(
-                        "{} (fs remove failed: {})",
-                        mount.path.display(),
-                        err
-                    ));
-                } else if debug {
-                    debug!(
-                        "GitProvider: fs::remove_dir_all succeeded for {}",
-                        mount.path.display()
-                    );
-                }
-            }
-
-            if mount.path.exists() {
-                let detail = match removal_status {
-                    Ok(status) => format!("git worktree remove exit status {}", status),
-                    Err(err) => format!("git worktree remove failed to start: {}", err),
-                };
+            if let Err(err) = std::fs::remove_dir_all(&mount.path) {
                 failures.push(format!(
-                    "{} (still exists after cleanup; {})",
+                    "{} (fs remove failed: {})",
                     mount.path.display(),
-                    detail
+                    err
                 ));
-                retained.push(mount);
-            } else if debug {
+            } else if debug_enabled {
                 debug!(
-                    "GitProvider: readonly worktree removed successfully: {}",
+                    "GitProvider: fs::remove_dir_all succeeded for {}",
                     mount.path.display()
                 );
             }
         }
 
-        *mounts = retained;
+        if mount.path.exists() {
+            let detail = match removal_status {
+                Ok(status) => format!("git worktree remove exit status {}", status),
+                Err(err) => format!("git worktree remove failed to start: {}", err),
+            };
+            failures.push(format!(
+                "{} (still exists after cleanup; {})",
+                mount.path.display(),
+                detail
+            ));
+        } else if debug_enabled {
+            debug!(
+                "GitProvider: readonly worktree removed successfully: {}",
+                mount.path.display()
+            );
+        }
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            if mount.path.exists() {
+                self.readonly_mounts.lock().unwrap().push(mount);
+            }
+            Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to cleanup readonly worktree: {}",
+                failures.join("; ")
+            )))
+        }
+    }
+
+    fn cleanup_readonly_mounts(&self) -> Result<()> {
+        let mount_paths = self
+            .readonly_mounts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|mount| mount.path.clone())
+            .collect::<Vec<_>>();
+        let mut failures = Vec::new();
+
+        for mount_path in mount_paths {
+            if let Err(err) = self.release_readonly_mount_path(&mount_path) {
+                failures.push(err.to_string());
+            }
+        }
 
         if failures.is_empty() {
             Ok(())
@@ -1211,6 +1236,10 @@ impl FsSnapshotProvider for GitProvider {
         });
 
         Ok(worktree_path)
+    }
+
+    fn release_readonly_mount(&self, _snap: &SnapshotRef, mount_path: &Path) -> Result<()> {
+        self.release_readonly_mount_path(mount_path)
     }
 
     fn branch_from_snapshot(

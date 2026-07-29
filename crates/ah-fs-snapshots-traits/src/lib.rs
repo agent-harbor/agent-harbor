@@ -433,6 +433,17 @@ pub trait FsSnapshotProvider: Send + Sync {
     /// Read-only inspection mount for a snapshot (optional).
     fn mount_readonly(&self, snap: &SnapshotRef) -> Result<PathBuf>;
 
+    /// Release a read-only inspection mount after the caller finishes reading.
+    ///
+    /// Providers that return an already-persistent snapshot path may keep the
+    /// default no-op. Providers that materialize a temporary mount or worktree
+    /// must override this method and reclaim the exact path. Implementations
+    /// must be idempotent so cleanup remains safe after partial failures.
+    fn release_readonly_mount(&self, snap: &SnapshotRef, mount_path: &Path) -> Result<()> {
+        let _ = (snap, mount_path);
+        Ok(())
+    }
+
     /// Create a new writable workspace (branch) from a snapshot.
     fn branch_from_snapshot(
         &self,
