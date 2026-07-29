@@ -2685,6 +2685,48 @@ def _agentfs_fuse_available() -> tuple[bool, str]:
     return False, f"agentfs-fuse not supported on this platform ({platform.system()})"
 
 
+def _shared_fskit_mount_point() -> Path | None:
+    """Resolve the shared FSKit mount the way the provider does, read-only.
+
+    Mirrors ``AgentFsProvider::discover_existing_fskit_mount``
+    (``crates/ah-fs-snapshots/src/agentfs.rs``) candidate order:
+
+      1. ``$AGENTFS_FSKIT_MOUNT_POINT``
+      2. the current-mount pointer written by ``create-test-filesystems.sh``
+         (``~/.cache/agent-harbor/fskit_mount.current``), whose *contents* are
+         the real per-mount path
+      3. the legacy fixed path ``~/.cache/agent-harbor/fskit_mount``
+
+    A candidate counts only if it is an actual mount point, which is what
+    distinguishes a live volume from a leftover empty directory (the pointer is
+    routinely stale — it keeps naming a mount that has since been torn down).
+    The provider additionally runs a `snapshot_list` liveness RPC; that is
+    deliberately not replicated here because these probes must stay read-only.
+    """
+    candidates: list[Path] = []
+    env_path = os.environ.get("AGENTFS_FSKIT_MOUNT_POINT", "").strip()
+    if env_path:
+        candidates.append(Path(env_path))
+    cache = Path.home() / ".cache" / "agent-harbor"
+    pointer = cache / "fskit_mount.current"
+    try:
+        if pointer.is_file():
+            recorded = pointer.read_text(encoding="utf-8").strip()
+            if recorded:
+                candidates.append(Path(recorded))
+    except OSError:
+        pass
+    candidates.append(cache / "fskit_mount")
+
+    for candidate in candidates:
+        try:
+            if candidate.is_dir() and os.path.ismount(candidate):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
 def _agentfs_fskit_available() -> tuple[bool, str]:
     """Return (available, reason) for the FSKit transport.
 
@@ -2719,7 +2761,33 @@ def _agentfs_fskit_available() -> tuple[bool, str]:
                 "System Settings → General → Login Items & Extensions → File "
                 "System Extensions"
             )
-        return True, f"macOS {version} supports FSKit; AgentHarborFS is registered"
+        # Registration is necessary but NOT sufficient: `overlay_fskit`
+        # provisioning reuses a *shared, already-mounted* volume and fails hard
+        # when there is none. `AgentFsProvider::shared_fskit_mount_usable`
+        # (crates/ah-fs-snapshots/src/agentfs.rs) is the provider-side gate, and
+        # its doc comment is explicit that a host without a usable shared mount
+        # must report the mode *unavailable* "rather than attempted and failed".
+        #
+        # Without this check the probe reported `agentfs-fskit` as available on a
+        # host with no shared mount, so the cell ran, provisioning created a
+        # throwaway mount it could not hand across the process boundary, and the
+        # workload then executed against a bare directory with no source repo —
+        # surfacing as an opaque `exit=2` in ~90ms with a 0ms command phase.
+        #
+        # Kept read-only (no mounting, no RPC) because availability probes run
+        # before the global benchmark lock — see this function's docstring.
+        mount_point = _shared_fskit_mount_point()
+        if mount_point is None:
+            return False, (
+                "no usable shared FSKit mount was found (checked "
+                "$AGENTFS_FSKIT_MOUNT_POINT, ~/.cache/agent-harbor/"
+                "fskit_mount.current, ~/.cache/agent-harbor/fskit_mount); "
+                "run `just create-test-filesystems` to provision one"
+            )
+        return True, (
+            f"macOS {version} supports FSKit; AgentHarborFS is registered; "
+            f"shared mount {mount_point}"
+        )
     except (ValueError, IndexError) as e:
         return False, f"could not parse macOS version: {e}"
     except (subprocess.TimeoutExpired, OSError) as e:
