@@ -124,17 +124,11 @@ const GOOSE_TOOL_BOUNDARIES: &[GooseToolBoundary] = &[
         id: "goose-shell-test-strings",
     },
 ];
-// Keep this below the nextest snapshot-indicator-heavy slow-timeout budget
-// (10 × 60s = 600s) so headless validation failures return artifact paths and
-// cleanup instead of being killed by the test harness. Under full-workspace
-// parallel load opencode and gemini can take noticeably longer than in
-// isolation to complete the scripted scenario through transparent
-// request-capture MITM (mock proxy + provider passthrough + Node connect shim);
-// 360s previously bordered the slow path for Codex transparent capture while
-// the child was still making progress through nested tool execution. 540s
-// leaves room for startup, scenario execution, and post-exit drain while still
-// leaving nextest enough time to report diagnostics and clean up.
-const HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT: Duration = Duration::from_secs(540);
+// Keep this below the nextest snapshot-indicator-heavy slow-timeout budget so
+// headless validation failures return artifact paths and cleanup instead of
+// being killed by the test harness. The causal Codex child handshakes keep
+// progress deterministic without extending this structural timeout.
+const HEADLESS_STRUCTURAL_VALIDATION_TIMEOUT: Duration = Duration::from_secs(360);
 const HEADLESS_OUTPUT_PUMP_IDLE_MS: u64 = 50;
 const HEADLESS_OUTPUT_PUMP_MAX_WAIT: Duration = Duration::from_millis(500);
 const HEADLESS_CHILD_EXIT_VALIDATION_GRACE: Duration = Duration::from_secs(10);
@@ -5505,12 +5499,9 @@ fn claude_print_transparent_config() -> AgentTestConfig {
 fn codex_transparent_config() -> AgentTestConfig {
     let mut config = transparent_config(codex_config(), "codex_transparent");
     // Floor matches the full ToolResult sequence the trace pipeline now
-    // accepts for codex_all_events.yaml: six main-session commands, the
-    // deterministic pre-handoff checkpoint and worker synchronization, five
-    // spawned-session tool-results
-    // (two spawn_agent + three nested exec_command), and the parent
-    // wait_agent/interrupt_agent manager-tool results that bound the child
-    // session lifecycle.
+    // accepts for codex_all_events.yaml: six base commands, validation spawn,
+    // parent-ready marker, three validation-child tools, wait, cleanup spawn,
+    // cleanup arm, and interrupt.
     config.expected_min_snapshots = 15;
     config.shim_trace_validation = Some(ShimTraceValidation::CodexTransparentMainToolResults);
     config
@@ -5859,7 +5850,7 @@ fn validate_shim_trace_log(
         r#"^\[terminal-marker\] (COPILOT_NATIVE_FILE_TOOL|GOOSE_DEVELOPER_TOOL_BLOCK) line=("(?:[^"\\]|\\.)*") ACCEPTED\(pending_remaining=(\d+)\)$"#,
     )?;
     let accepted_tool_result_re = regex::Regex::new(
-        r"^\[expected #\d+\] TOOL_RESULT tool=\S+ id=(\S+) ACCEPTED\(pending_remaining=(\d+)\)$",
+        r"^\[expected #\d+\] TOOL_RESULT tool=(\S+) id=(\S+) ACCEPTED\(pending_remaining=(\d+)\)$",
     )?;
 
     let mut expected_modify_count = 0usize;
@@ -5885,8 +5876,12 @@ fn validate_shim_trace_log(
     let mut pending_terminal_tool_names = std::collections::VecDeque::<String>::new();
     let mut expected_tool_result_ids = Vec::<String>::new();
     let mut accepted_tool_result_ids = Vec::<String>::new();
+    let mut accepted_tool_result_events = Vec::<(String, String)>::new();
+    let mut expected_line_by_id = std::collections::HashMap::<String, usize>::new();
+    let mut accepted_line_by_id = std::collections::HashMap::<String, usize>::new();
+    let mut expected_tool_by_id = std::collections::HashMap::<String, String>::new();
 
-    for line in content.lines() {
+    for (line_index, line) in content.lines().enumerate() {
         if let Some(caps) = expected_re.captures(line) {
             expected_modify_count += 1;
             let expected_tool = &caps[1];
@@ -5912,6 +5907,11 @@ fn validate_shim_trace_log(
             pending_expected_events += 1;
             expected_modify_tools.push(expected_tool.to_string());
             expected_modify_ids.push(expected_id.clone());
+            anyhow::ensure!(
+                expected_line_by_id.insert(expected_id.clone(), line_index).is_none(),
+                "duplicate expected-event id {expected_id:?}: {line:?}"
+            );
+            expected_tool_by_id.insert(expected_id.clone(), expected_tool.to_string());
             pending_tool_result_ids.insert(expected_id);
             anyhow::ensure!(
                 logged_pending == pending_expected_events,
@@ -6037,8 +6037,9 @@ fn validate_shim_trace_log(
 
         if let Some(caps) = accepted_tool_result_re.captures(line) {
             accepted_tool_result_count += 1;
-            let tool_result_id = caps[1].to_string();
-            let pending_remaining: usize = caps[2].parse()?;
+            let tool_result_tool = caps[1].to_string();
+            let tool_result_id = caps[2].to_string();
+            let pending_remaining: usize = caps[3].parse()?;
             anyhow::ensure!(
                 pending_expected_events > 0,
                 "accepted tool-result snapshot consumed without a pending expected event: {line:?}"
@@ -6047,6 +6048,27 @@ fn validate_shim_trace_log(
                 pending_tool_result_ids.remove(&tool_result_id),
                 "accepted tool-result snapshot id did not match a pending expected event: {line:?}"
             );
+            let expected_tool = expected_tool_by_id.get(&tool_result_id).with_context(|| {
+                format!("accepted tool-result snapshot has no matching expected tool: {line:?}")
+            })?;
+            // Transparent capture reports the original tool name. The direct
+            // Responses path reports the protocol output-item type instead.
+            // This scenario declares `exec` as its sole custom tool, so keep
+            // that distinction strict while canonicalizing both transports to
+            // the expected tool name for exact membership checks below.
+            let result_envelope_matches = tool_result_tool == expected_tool.as_str()
+                || match tool_result_tool.as_str() {
+                    "function_call_output" => expected_tool != "exec",
+                    "custom_tool_call_output" => expected_tool == "exec",
+                    "local_shell_call_output" => expected_tool == "exec_command",
+                    _ => false,
+                };
+            anyhow::ensure!(
+                result_envelope_matches,
+                "accepted tool-result envelope {tool_result_tool:?} did not match expected tool {expected_tool:?} for id {tool_result_id:?}: {line:?}"
+            );
+            accepted_line_by_id.insert(tool_result_id.clone(), line_index);
+            accepted_tool_result_events.push((expected_tool.clone(), tool_result_id.clone()));
             accepted_tool_result_ids.push(tool_result_id);
             pending_expected_events -= 1;
             anyhow::ensure!(
@@ -6350,12 +6372,40 @@ fn validate_shim_trace_log(
             // prefix-bounded skip set), locking in full consumption.
         }
         ShimTraceValidation::CodexTransparentMainToolResults => {
-            // Sequence of ToolResult IDs the trace pipeline accepts for the
-            // codex_all_events.yaml scenario. The deterministic pre-handoff
-            // checkpoint, the spawned-session tool-results, and the parent
-            // wait/interrupt manager-tool results all reach ACCEPTED in the
-            // current pipeline. The boundary check stays exact so scenario
-            // drift is visible instead of silently lowering snapshot coverage.
+            fn ids_appear_in_order(observed: &[String], expected: &[&str]) -> bool {
+                let mut offset = 0usize;
+                expected.iter().all(|expected_id| {
+                    let Some(relative_index) = observed[offset..]
+                        .iter()
+                        .position(|observed_id| observed_id == expected_id)
+                    else {
+                        return false;
+                    };
+                    offset += relative_index + 1;
+                    true
+                })
+            }
+
+            // Parent and worker rollouts are concurrent, so their merged trace
+            // has no valid total order. Keep exact tool/id membership, then pin
+            // each role's order and the synchronization's causal boundaries.
+            const EXPECTED_EVENTS: &[(&str, &str)] = &[
+                ("exec_command", "codex-read-config"),
+                ("exec_command", "codex-read-lib"),
+                ("shell_command", "codex-write-validate"),
+                ("shell_command", "codex-write-lib"),
+                ("shell_command", "codex-run-clippy"),
+                ("shell_command", "codex-check-format"),
+                ("spawn_agent", "codex-task-tests"),
+                ("shell_command", "codex-parent-ready-after-spawn"),
+                ("wait_agent", "codex-wait-tests"),
+                ("exec_command", "codex-sub-read-validate"),
+                ("shell_command", "codex-sub-write-tests"),
+                ("shell_command", "codex-sub-run-tests"),
+                ("spawn_agent", "codex-task-cleanup"),
+                ("exec", "codex-cleanup-arm"),
+                ("interrupt_agent", "codex-interrupt-tests"),
+            ];
             const EXPECTED_EVENT_IDS: &[&str] = &[
                 "codex-read-config",
                 "codex-read-lib",
@@ -6363,44 +6413,166 @@ fn validate_shim_trace_log(
                 "codex-write-lib",
                 "codex-run-clippy",
                 "codex-check-format",
-                "codex-pre-handoff-checkpoint",
                 "codex-task-tests",
-                "codex-wait-tests",
+                "codex-parent-ready-after-spawn",
                 "codex-sub-read-validate",
                 "codex-sub-write-tests",
                 "codex-sub-run-tests",
-                "codex-await-tests-complete",
+                "codex-wait-tests",
                 "codex-task-cleanup",
+                "codex-cleanup-arm",
                 "codex-interrupt-tests",
             ];
-            const EXPECTED_ACCEPTED: &[&str] = &[
+            const PARENT_EVENT_IDS: &[&str] = &[
                 "codex-read-config",
                 "codex-read-lib",
                 "codex-write-validate",
                 "codex-write-lib",
                 "codex-run-clippy",
                 "codex-check-format",
-                "codex-pre-handoff-checkpoint",
                 "codex-task-tests",
-                "codex-sub-read-validate",
-                "codex-sub-write-tests",
-                "codex-sub-run-tests",
+                "codex-parent-ready-after-spawn",
                 "codex-wait-tests",
-                "codex-await-tests-complete",
                 "codex-task-cleanup",
                 "codex-interrupt-tests",
             ];
-            let expected_accepted =
-                EXPECTED_ACCEPTED.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
+            const WORKER_EVENT_IDS: &[&str] = &[
+                "codex-sub-read-validate",
+                "codex-sub-write-tests",
+                "codex-sub-run-tests",
+            ];
+            const CLEANUP_EVENT_IDS: &[&str] = &["codex-cleanup-arm"];
+            let expected_event_set =
+                EXPECTED_EVENTS.iter().copied().collect::<std::collections::BTreeSet<_>>();
+            let observed_event_set = expected_modify_tools
+                .iter()
+                .map(String::as_str)
+                .zip(expected_modify_ids.iter().map(String::as_str))
+                .collect::<std::collections::BTreeSet<_>>();
+            let expected_id_set =
+                EXPECTED_EVENT_IDS.iter().copied().collect::<std::collections::BTreeSet<_>>();
+            let accepted_id_set = accepted_tool_result_ids
+                .iter()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>();
+            let accepted_event_set = accepted_tool_result_events
+                .iter()
+                .map(|(tool, id)| (tool.as_str(), id.as_str()))
+                .collect::<std::collections::BTreeSet<_>>();
             anyhow::ensure!(
-                accepted_tool_result_ids == expected_accepted,
-                "Codex transparent trace accepted ToolResult ids did not match the supported main-session sequence: {:?}\n{}",
+                expected_min_snapshots == EXPECTED_EVENT_IDS.len(),
+                "Codex transparent config must require exactly {} snapshots, configured {expected_min_snapshots}\n{}",
+                EXPECTED_EVENT_IDS.len(),
+                diagnostic()
+            );
+            anyhow::ensure!(
+                expected_modify_count == EXPECTED_EVENT_IDS.len()
+                    && observed_event_set == expected_event_set,
+                "Codex transparent expected tool/id membership changed: {:?}\n{}",
+                observed_event_set,
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_tool_result_count == EXPECTED_EVENT_IDS.len()
+                    && accepted_id_set == expected_id_set
+                    && accepted_event_set == expected_event_set,
+                "Codex transparent accepted ToolResult membership changed: {:?}\n{}",
+                accepted_tool_result_events,
+                diagnostic()
+            );
+            anyhow::ensure!(
+                ids_appear_in_order(&expected_modify_ids, PARENT_EVENT_IDS)
+                    && ids_appear_in_order(&accepted_tool_result_ids, PARENT_EVENT_IDS),
+                "Codex transparent parent events violated their causal order: expected={:?}, accepted={:?}\n{}",
+                expected_modify_ids,
                 accepted_tool_result_ids,
                 diagnostic()
             );
             anyhow::ensure!(
+                ids_appear_in_order(&expected_modify_ids, WORKER_EVENT_IDS)
+                    && ids_appear_in_order(&accepted_tool_result_ids, WORKER_EVENT_IDS),
+                "Codex transparent worker events violated read -> write -> final-test order: expected={:?}, accepted={:?}\n{}",
+                expected_modify_ids,
+                accepted_tool_result_ids,
+                diagnostic()
+            );
+            anyhow::ensure!(
+                ids_appear_in_order(&expected_modify_ids, CLEANUP_EVENT_IDS)
+                    && ids_appear_in_order(&accepted_tool_result_ids, CLEANUP_EVENT_IDS),
+                "Codex transparent cleanup events violated their causal order: expected={:?}, accepted={:?}\n{}",
+                expected_modify_ids,
+                accepted_tool_result_ids,
+                diagnostic()
+            );
+            let spawn_accepted_line = *accepted_line_by_id
+                .get("codex-task-tests")
+                .context("Codex trace has no accepted codex-task-tests result")?;
+            let parent_ready_expected_line = *expected_line_by_id
+                .get("codex-parent-ready-after-spawn")
+                .context("Codex trace has no parent-ready expected event")?;
+            let parent_ready_accepted_line = *accepted_line_by_id
+                .get("codex-parent-ready-after-spawn")
+                .context("Codex trace has no accepted parent-ready result")?;
+            let wait_expected_line = *expected_line_by_id
+                .get("codex-wait-tests")
+                .context("Codex trace has no wait_agent expected event")?;
+            let worker_final_accepted_line = *accepted_line_by_id
+                .get("codex-sub-run-tests")
+                .context("Codex trace has no accepted worker final-test result")?;
+            let wait_accepted_line = *accepted_line_by_id
+                .get("codex-wait-tests")
+                .context("Codex trace has no accepted wait_agent result")?;
+            let cleanup_spawn_accepted_line = *accepted_line_by_id
+                .get("codex-task-cleanup")
+                .context("Codex trace has no accepted cleanup spawn result")?;
+            let cleanup_spawn_expected_line = *expected_line_by_id
+                .get("codex-task-cleanup")
+                .context("Codex trace has no expected cleanup spawn event")?;
+            let cleanup_arm_expected_line = *expected_line_by_id
+                .get("codex-cleanup-arm")
+                .context("Codex trace has no expected cleanup arm event")?;
+            let cleanup_arm_accepted_line = *accepted_line_by_id
+                .get("codex-cleanup-arm")
+                .context("Codex trace has no accepted cleanup arm result")?;
+            let interrupt_expected_line = *expected_line_by_id
+                .get("codex-interrupt-tests")
+                .context("Codex trace has no interrupt_agent expected event")?;
+            let interrupt_accepted_line = *accepted_line_by_id
+                .get("codex-interrupt-tests")
+                .context("Codex trace has no accepted interrupt_agent result")?;
+            anyhow::ensure!(
+                spawn_accepted_line < parent_ready_expected_line,
+                "parent-ready command was announced before the parent consumed spawn_agent\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                parent_ready_expected_line < worker_final_accepted_line,
+                "worker final command completed before the parent-ready command was announced\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                parent_ready_accepted_line < wait_expected_line,
+                "wait_agent was announced before the parent-ready marker command result was consumed\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                worker_final_accepted_line < wait_accepted_line,
+                "wait_agent completed before the worker's marker-gated final command\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                cleanup_spawn_expected_line < cleanup_spawn_accepted_line
+                    && cleanup_spawn_expected_line < cleanup_arm_expected_line
+                    && cleanup_arm_expected_line < cleanup_arm_accepted_line
+                    && cleanup_spawn_accepted_line < interrupt_expected_line
+                    && cleanup_arm_accepted_line < interrupt_expected_line
+                    && interrupt_expected_line < interrupt_accepted_line,
+                "parent interrupt was announced before both cleanup spawn and arm results were consumed\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
                 accepted_tool_result_count == expected_min_snapshots,
-                "Codex transparent trace expected exactly {expected_min_snapshots} accepted main-session ToolResult snapshots, observed {accepted_tool_result_count}\n{}",
+                "Codex transparent trace expected exactly {expected_min_snapshots} accepted ToolResult snapshots, observed {accepted_tool_result_count}\n{}",
                 diagnostic()
             );
             anyhow::ensure!(
@@ -6424,17 +6596,9 @@ fn validate_shim_trace_log(
                 "status-bar snapshot count {observed_snapshot_count} is lower than accepted Codex ToolResult snapshots {accepted_tool_result_count}\n{}",
                 diagnostic()
             );
-            let expected_ids =
-                EXPECTED_EVENT_IDS.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
             anyhow::ensure!(
-                expected_modify_ids == expected_ids,
-                "Codex transparent trace expected-event ids changed: {:?}\n{}",
-                expected_modify_ids,
-                diagnostic()
-            );
-            anyhow::ensure!(
-                pending_tool_result_ids.is_empty(),
-                "Codex transparent trace expects every ToolResult to reach ACCEPTED; pending leftover: {:?}\n{}",
+                pending_tool_result_ids.is_empty() && pending_expected_events == 0,
+                "Codex transparent trace expects every ToolResult to reach ACCEPTED; pending ids={:?}, pending count={pending_expected_events}\n{}",
                 pending_tool_result_ids,
                 diagnostic()
             );
@@ -6572,16 +6736,12 @@ fn validate_shim_trace_log(
         );
     }
 
-    // ToolResult validation is intentionally prefix-bounded by
+    // Generic ToolResult validation is intentionally prefix-bounded by
     // expected_min_snapshots; later scenario events may already be announced
     // before the long-running transcript reaches their ToolResult updates.
-    // CodexTransparentMainToolResults is also bounded; spawned-session events
-    // remain pending past the exact six accepted main-session ToolResults.
+    // The dedicated Codex transparent contract is full-run validation and must
+    // consume every one of its exact 15 expected results.
     let skip_pending_assertion = validation.uses_direct_child_commands()
-        || matches!(
-            validation,
-            ShimTraceValidation::CodexTransparentMainToolResults
-        )
         || (matches!(validation, ShimTraceValidation::ToolResult) && expected_min_snapshots > 0)
         // Cursor's shell expected events never produce ToolResult snapshots, so
         // they remain pending after the file-edit prefix is consumed.
@@ -6594,15 +6754,6 @@ fn validate_shim_trace_log(
         );
     }
 
-    eprintln!(
-        "Validated shim trace: modifying_expected={}, accepted_direct_child={}, accepted_terminal_marker={}, accepted_tool_result={}, reused_zero={}, log={}",
-        expected_modify_count,
-        accepted.len(),
-        accepted_terminal_marker_count,
-        accepted_tool_result_count,
-        reused_zero_snapshots.len(),
-        path.display()
-    );
     Ok(())
 }
 
@@ -6786,71 +6937,138 @@ fn validates_goose_direct_child_when_expected_trace_arrives_after_start() -> any
 }
 
 #[test]
-fn validates_codex_transparent_main_session_trace_boundary() -> anyhow::Result<()> {
-    let path = unique_snapshot_test_log_path("codex-transparent-main-session-trace-boundary")?;
-    std::fs::write(
-        &path,
+fn validates_codex_transparent_main_session_trace_boundary() {
+    let log = SnapshotRegressionLog::new("codex-transparent-main-session-trace-boundary")
+        .expect("create Codex trace regression log");
+    log.replace(
         "\
 [expected #001] EXPECTED tool=exec_command id=codex-read-config may_modify_fs=true pending=1
 [expected #002] TOOL_RESULT tool=exec_command id=codex-read-config ACCEPTED(pending_remaining=0)
 [expected #003] EXPECTED tool=exec_command id=codex-read-lib may_modify_fs=true pending=1
 [expected #004] TOOL_RESULT tool=exec_command id=codex-read-lib ACCEPTED(pending_remaining=0)
-[expected #005] EXPECTED tool=exec_command id=codex-write-validate may_modify_fs=true pending=1
-[expected #006] TOOL_RESULT tool=exec_command id=codex-write-validate ACCEPTED(pending_remaining=0)
-[expected #007] EXPECTED tool=exec_command id=codex-write-lib may_modify_fs=true pending=1
-[expected #008] TOOL_RESULT tool=exec_command id=codex-write-lib ACCEPTED(pending_remaining=0)
-[expected #009] EXPECTED tool=exec_command id=codex-run-clippy may_modify_fs=true pending=1
-[expected #010] TOOL_RESULT tool=exec_command id=codex-run-clippy ACCEPTED(pending_remaining=0)
-[expected #011] EXPECTED tool=exec_command id=codex-check-format may_modify_fs=true pending=1
-[expected #012] TOOL_RESULT tool=exec_command id=codex-check-format ACCEPTED(pending_remaining=0)
-[expected #013] EXPECTED tool=exec_command id=codex-pre-handoff-checkpoint may_modify_fs=true pending=1
-[expected #014] TOOL_RESULT tool=exec_command id=codex-pre-handoff-checkpoint ACCEPTED(pending_remaining=0)
-[expected #015] EXPECTED tool=spawn_agent id=codex-task-tests may_modify_fs=true pending=1
-[expected #016] TOOL_RESULT tool=spawn_agent id=codex-task-tests ACCEPTED(pending_remaining=0)
-[expected #017] EXPECTED tool=wait_agent id=codex-wait-tests may_modify_fs=true pending=1
-[expected #018] EXPECTED tool=exec_command id=codex-sub-read-validate may_modify_fs=true pending=2
-[expected #019] TOOL_RESULT tool=exec_command id=codex-sub-read-validate ACCEPTED(pending_remaining=1)
-[expected #020] EXPECTED tool=exec_command id=codex-sub-write-tests may_modify_fs=true pending=2
-[expected #021] TOOL_RESULT tool=exec_command id=codex-sub-write-tests ACCEPTED(pending_remaining=1)
-[expected #022] EXPECTED tool=exec_command id=codex-sub-run-tests may_modify_fs=true pending=2
-[expected #023] TOOL_RESULT tool=exec_command id=codex-sub-run-tests ACCEPTED(pending_remaining=1)
+[expected #005] EXPECTED tool=shell_command id=codex-write-validate may_modify_fs=true pending=1
+[expected #006] TOOL_RESULT tool=shell_command id=codex-write-validate ACCEPTED(pending_remaining=0)
+[expected #007] EXPECTED tool=shell_command id=codex-write-lib may_modify_fs=true pending=1
+[expected #008] TOOL_RESULT tool=shell_command id=codex-write-lib ACCEPTED(pending_remaining=0)
+[expected #009] EXPECTED tool=shell_command id=codex-run-clippy may_modify_fs=true pending=1
+[expected #010] TOOL_RESULT tool=shell_command id=codex-run-clippy ACCEPTED(pending_remaining=0)
+[expected #011] EXPECTED tool=shell_command id=codex-check-format may_modify_fs=true pending=1
+[expected #012] TOOL_RESULT tool=shell_command id=codex-check-format ACCEPTED(pending_remaining=0)
+[expected #013] EXPECTED tool=spawn_agent id=codex-task-tests may_modify_fs=true pending=1
+[expected #014] EXPECTED tool=exec_command id=codex-sub-read-validate may_modify_fs=true pending=2
+[expected #015] TOOL_RESULT tool=spawn_agent id=codex-task-tests ACCEPTED(pending_remaining=1)
+[expected #016] EXPECTED tool=shell_command id=codex-parent-ready-after-spawn may_modify_fs=true pending=2
+[expected #017] TOOL_RESULT tool=shell_command id=codex-parent-ready-after-spawn ACCEPTED(pending_remaining=1)
+[expected #018] TOOL_RESULT tool=exec_command id=codex-sub-read-validate ACCEPTED(pending_remaining=0)
+[expected #019] EXPECTED tool=shell_command id=codex-sub-write-tests may_modify_fs=true pending=1
+[expected #020] TOOL_RESULT tool=shell_command id=codex-sub-write-tests ACCEPTED(pending_remaining=0)
+[expected #021] EXPECTED tool=shell_command id=codex-sub-run-tests may_modify_fs=true pending=1
+[expected #022] EXPECTED tool=wait_agent id=codex-wait-tests may_modify_fs=true pending=2
+[expected #023] TOOL_RESULT tool=shell_command id=codex-sub-run-tests ACCEPTED(pending_remaining=1)
 [expected #024] TOOL_RESULT tool=wait_agent id=codex-wait-tests ACCEPTED(pending_remaining=0)
-[expected #025] EXPECTED tool=exec_command id=codex-await-tests-complete may_modify_fs=true pending=1
-[expected #026] TOOL_RESULT tool=exec_command id=codex-await-tests-complete ACCEPTED(pending_remaining=0)
-[expected #027] EXPECTED tool=spawn_agent id=codex-task-cleanup may_modify_fs=true pending=1
-[expected #028] TOOL_RESULT tool=spawn_agent id=codex-task-cleanup ACCEPTED(pending_remaining=0)
+[expected #025] EXPECTED tool=spawn_agent id=codex-task-cleanup may_modify_fs=true pending=1
+[expected #026] TOOL_RESULT tool=spawn_agent id=codex-task-cleanup ACCEPTED(pending_remaining=0)
+[expected #027] EXPECTED tool=exec id=codex-cleanup-arm may_modify_fs=true pending=1
+[expected #028] TOOL_RESULT tool=exec id=codex-cleanup-arm ACCEPTED(pending_remaining=0)
 ",
-    )?;
+    );
 
     let missing_boundary = validate_shim_trace_log(
-        &path,
+        &log.path,
         15,
         14,
         ShimTraceValidation::CodexTransparentMainToolResults,
     )
     .expect_err("a 14-snapshot trace must fail without the interrupt boundary");
-    anyhow::ensure!(
+    assert!(
         missing_boundary
             .to_string()
             .contains("expected at least 15 modifying expected events, observed 14"),
-        "missing-boundary diagnostic changed: {missing_boundary:#}"
+        "missing-boundary diagnostic changed: {missing_boundary:#}; {}",
+        log.hint()
     );
 
     use std::io::Write as _;
-    let mut trace = std::fs::OpenOptions::new().append(true).open(&path)?;
-    trace.write_all(
-        b"[expected #029] EXPECTED tool=interrupt_agent id=codex-interrupt-tests may_modify_fs=true pending=1\n\
+    let mut trace = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log.path)
+        .unwrap_or_else(|error| panic!("append Codex trace fixture: {error}; {}", log.hint()));
+    trace
+        .write_all(
+            b"[expected #029] EXPECTED tool=interrupt_agent id=codex-interrupt-tests may_modify_fs=true pending=1\n\
 [expected #030] TOOL_RESULT tool=interrupt_agent id=codex-interrupt-tests ACCEPTED(pending_remaining=0)\n",
-    )?;
-    trace.flush()?;
+        )
+        .unwrap_or_else(|error| panic!("extend Codex trace fixture: {error}; {}", log.hint()));
+    trace
+        .flush()
+        .unwrap_or_else(|error| panic!("flush Codex trace fixture: {error}; {}", log.hint()));
 
     validate_shim_trace_log(
-        &path,
+        &log.path,
         15,
         15,
         ShimTraceValidation::CodexTransparentMainToolResults,
-    )?;
-    Ok(())
+    )
+    .unwrap_or_else(|error| panic!("{error:#}; {}", log.hint()));
+
+    let transparent_trace = std::fs::read_to_string(&log.path)
+        .unwrap_or_else(|error| panic!("read Codex trace fixture: {error}; {}", log.hint()));
+    let responses_log = SnapshotRegressionLog::new("codex-responses-result-envelopes")
+        .expect("create Codex Responses envelope regression log");
+    let mut responses_trace = transparent_trace
+        .lines()
+        .map(|line| {
+            const PREFIX: &str = "TOOL_RESULT tool=";
+            let Some(prefix_start) = line.find(PREFIX) else {
+                return line.to_string();
+            };
+            let tool_start = prefix_start + PREFIX.len();
+            let tool_end = tool_start
+                + line[tool_start..]
+                    .find(' ')
+                    .expect("tool-result fixture line must delimit its tool name");
+            let envelope = if line.contains(" id=codex-cleanup-arm ") {
+                "custom_tool_call_output"
+            } else {
+                "function_call_output"
+            };
+            format!("{}{}{}", &line[..tool_start], envelope, &line[tool_end..])
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    responses_trace.push('\n');
+    responses_log.replace(&responses_trace);
+    validate_shim_trace_log(
+        &responses_log.path,
+        15,
+        15,
+        ShimTraceValidation::CodexTransparentMainToolResults,
+    )
+    .unwrap_or_else(|error| panic!("{error:#}; {}", responses_log.hint()));
+
+    let regressed_exec_trace = responses_trace.replace(
+        "TOOL_RESULT tool=custom_tool_call_output id=codex-cleanup-arm ",
+        "TOOL_RESULT tool=function_call_output id=codex-cleanup-arm ",
+    );
+    assert_ne!(
+        regressed_exec_trace,
+        responses_trace,
+        "Codex result-envelope fixture did not contain the custom exec result; {}",
+        responses_log.hint()
+    );
+    responses_log.replace(&regressed_exec_trace);
+    let wrong_exec_envelope = validate_shim_trace_log(
+        &responses_log.path,
+        15,
+        15,
+        ShimTraceValidation::CodexTransparentMainToolResults,
+    )
+    .expect_err("a declared custom exec result must not use a function result envelope");
+    assert!(
+        wrong_exec_envelope.to_string().contains("did not match expected tool"),
+        "custom exec envelope diagnostic changed: {wrong_exec_envelope:#}; {}",
+        responses_log.hint()
+    );
 }
 
 #[test]

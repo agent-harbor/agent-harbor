@@ -21,10 +21,10 @@
 #   4. Agent writes a new file (writeFile -> exec_command)
 #   5. Agent runs a shell command (runCmd -> exec_command)
 #   6. Agent runs a format check
-#   7. Agent records a quick pre-handoff checkpoint
-#   8. Agent dispatches sub-agent for test creation
-#   9. Agent waits for the sub-agent, then closes it
-#   10. Sub-agent reads source, writes focused tests, runs them
+#   7. Agent dispatches sub-agent for test creation
+#   8. Agent publishes a parent-ready marker, then waits for the sub-agent
+#   9. Sub-agent reads source, writes tests, then waits for that marker to finish
+#   10. Agent arms and interrupts a disposable child held at its terminal response
 #   11. Agent completion summary
 #
 # Role matching: main_agent and sub_agent are distinguished by initial
@@ -47,23 +47,20 @@ server:
       # delegated prompt in its request body. Route that request to the
       # sub-agent cursor so the parent does not consume the sub-agent script.
       #
-      # Allow startup and tool turns to flow immediately. A short terminal-only
-      # settling delay gives the parent runtime enough time to publish the
-      # worker's completion events before it consumes the result.
+      # Startup and tool turns flow immediately. The worker's final command
+      # performs the scenario-level parent-ready handshake; no provider response
+      # is delayed or held for this role.
       promptContains: 'You are a sub-agent. Create unit tests'
-      terminalResponseDelayMs: 5000
     cleanup_agent:
       llmApiStyle: openai
       # Keep a disposable child running long enough for the parent to exercise
       # interrupt_agent. Some Codex releases hang when asked to interrupt an
       # already-completed child, so cancellation must target live work.
       #
-      # This child never runs a scripted tool (a codex disposable sub-agent's
-      # first turn returns before the mock can drive tool calls), so its
-      # liveness is synchronized in the mock: holdUntilInterrupt makes the
-      # LlmMockServer hold this child's response until the parent's
-      # interrupt_agent turn has been served, so the interrupt deterministically
-      # targets live work instead of racing the child to completion.
+      # Its first response is a quick arm command. The proxy gates the parent's
+      # post-spawn model turn until that command returns a ToolResult and the
+      # child reaches its next response. That response is terminal and tool-free;
+      # holdUntilInterrupt holds it until interrupt_agent has executed.
       promptContains: 'You are a disposable sub-agent. Wait for cancellation.'
       holdUntilInterrupt: true
 
@@ -296,7 +293,7 @@ timeline:
       toolName: runCmd
       toolCallId: codex-run-clippy
       args:
-        cmd: 'printf "Checking data-pipeline v0.2.0\nFinished `dev` profile [unoptimized + debuginfo] target(s) in 0.1s\n"'
+        cmd: 'rm -f .codex-parent-ready-after-spawn && printf "Checking data-pipeline v0.2.0\nFinished `dev` profile [unoptimized + debuginfo] target(s) in 0.1s\n"'
       toolExecution:
         startTimeMs: 100
         events:
@@ -350,31 +347,6 @@ timeline:
               Format check passes. Now I'll dispatch a sub-agent to
               create comprehensive unit tests for the validation module.
 
-  - role: main_agent
-    agentToolUse:
-      toolName: runCmd
-      toolCallId: codex-pre-handoff-checkpoint
-      args:
-        cmd: 'printf "ready to hand off validation test creation\n"'
-      toolExecution:
-        startTimeMs: 100
-        events:
-          - type: completion
-            timeMs: 250
-            exitCode: 0
-      result: |
-        ready to hand off validation test creation
-      status: ok
-
-  - role: main_agent
-    llmResponse:
-      - assistant:
-          - relativeTime: 40
-            content: |
-              The handoff checkpoint is recorded. Now I'll dispatch a
-              sub-agent to create focused unit tests for the validation
-              module.
-
   # =============================================================
   # Step 8: Agent dispatches sub-agent for test creation
   # =============================================================
@@ -401,8 +373,30 @@ timeline:
       - assistant:
           - relativeTime: 80
             content: |
-              The sub-agent is running the validation tests. I'll wait for
-              it to finish before summarizing the completed work.
+              The spawn result confirms that the validation sub-agent is
+              running. I'll publish the parent-ready marker now so its final
+              test command can complete, then wait for its terminal result.
+
+  # This command is emitted only in the parent response to the request carrying
+  # the codex-task-tests spawn result. Creating the marker therefore proves the
+  # parent consumed that result before the worker is allowed to finish.
+  - role: main_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-parent-ready-after-spawn
+      args:
+        cmd: "printf '%s\\n' 'codex-task-tests spawn result consumed by parent' > .codex-parent-ready-after-spawn && cat .codex-parent-ready-after-spawn"
+      result: |
+        codex-task-tests spawn result consumed by parent
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 40
+            content: |
+              The parent-ready marker is published. The validation worker can
+              now finish, so I'll wait for its terminal result.
 
   - role: main_agent
     agentToolUse:
@@ -412,29 +406,6 @@ timeline:
         timeout_ms: 30000
       result: |
         [{"id":"${spawn_agent_id:codex-task-tests}","status":"completed","result":"Created tests/test_validate.rs with focused unit tests covering all three validation functions. All tests pass."}]
-      status: ok
-
-  # Codex 0.144 advertises a target-free wait_agent schema while its current
-  # collaboration runtime can still reject an empty target set. Synchronize on
-  # a worker-owned marker as well so the parent cannot race ahead and cancel a
-  # sibling before all delegated tool boundaries have been persisted.
-  - role: main_agent
-    llmResponse:
-      - assistant:
-          - relativeTime: 40
-            content: |
-              I'll confirm the worker's completion marker before starting the
-              disposable cancellation probe.
-
-  - role: main_agent
-    agentToolUse:
-      toolName: runCmd
-      toolCallId: codex-await-tests-complete
-      args:
-        cmd: >
-          i=0; while [ ! -f .codex-validation-tests-complete ] && [ "$i" -lt 300 ];
-          do sleep 0.1; i=$((i + 1)); done; test -f .codex-validation-tests-complete
-      result: 'Validation sub-agent completion marker observed.'
       status: ok
 
   # =============================================================
@@ -595,7 +566,25 @@ timeline:
       toolName: runCmd
       toolCallId: codex-sub-run-tests
       args:
-        cmd: "cat <<'EOF'\nrunning 3 tests\ntest email_accepts_valid_address ... ok\ntest range_accepts_boundaries ... ok\ntest required_rejects_blank_values ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored\nEOF\ntouch .codex-validation-tests-complete"
+        cmd: |
+          marker=.codex-parent-ready-after-spawn
+          attempt=0
+          while [ ! -f "$marker" ] && [ "$attempt" -lt 300 ]; do
+            sleep 0.1
+            attempt=$((attempt + 1))
+          done
+          if [ ! -f "$marker" ]; then
+            printf 'ERROR: timed out after 30s waiting for parent-ready marker %s; parent did not consume codex-task-tests spawn result\n' "$marker" >&2
+            exit 1
+          fi
+          cat <<'EOF'
+          running 3 tests
+          test email_accepts_valid_address ... ok
+          test range_accepts_boundaries ... ok
+          test required_rejects_blank_values ... ok
+
+          test result: ok. 3 passed; 0 failed; 0 ignored
+          EOF
       toolExecution:
         startTimeMs: 100
         events:
@@ -651,23 +640,51 @@ timeline:
   # The disposable child must be provably LIVE when the parent interrupts it:
   # codex 0.144.1 turns interrupt_agent into a no-op (emitting no manager-tool
   # result) when its target has already finished, which non-deterministically
-  # dropped the parent's interrupt_agent snapshot. This child never executes a
-  # scripted tool (a codex disposable sub-agent's first turn returns before the
-  # mock can drive tool calls), so its liveness is synchronized at the mock: the
-  # LlmMockServer holds this child's response until the parent's interrupt_agent
-  # turn has been served (see ScenarioPlayer cleanup-child hold), guaranteeing
-  # the interrupt lands on live work rather than racing the child to completion.
+  # dropped the parent's interrupt_agent snapshot. Its quick first tool proves
+  # the child started and returns useful output without leaving a pending call.
+  # The LlmMockServer then holds the child's terminal response until the parent
+  # has executed interrupt_agent, guaranteeing cancellation targets live work.
   - role: cleanup_agent
     userInputs:
       - relativeTime: 0
         input: 'You are a disposable sub-agent. Wait for cancellation.'
 
   - role: cleanup_agent
+    agentToolUse:
+      toolName: exec
+      toolCallId: codex-cleanup-arm
+      args:
+        input: |
+          const result = await tools.exec_command({
+            cmd: "printf 'cleanup child armed; awaiting parent interrupt\n'",
+            login: false,
+            yield_time_ms: 1000,
+            max_output_tokens: 1000
+          });
+          if (result.session_id !== undefined) {
+            throw new Error("codex-cleanup-arm unexpectedly remained pending");
+          }
+          if (result.exit_code !== 0) {
+            throw new Error(`codex-cleanup-arm failed with exit ${result.exit_code}`);
+          }
+          text(result.output);
+      toolExecution:
+        startTimeMs: 50
+        events:
+          - type: completion
+            timeMs: 150
+            exitCode: 0
+      result: |
+        cleanup child armed; awaiting parent interrupt
+      status: ok
+
+  - role: cleanup_agent
     llmResponse:
       - assistant:
-          - relativeTime: 30000
+          - relativeTime: 40
             content: |
-              I am still running and waiting for the parent to cancel me.
+              The arm command completed successfully. I am ready for the
+              parent interrupt.
 
   - role: cleanup_agent
     complete: true

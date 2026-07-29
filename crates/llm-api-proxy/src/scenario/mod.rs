@@ -118,7 +118,7 @@
 pub mod question_tools;
 pub mod tool_profiles;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -147,13 +147,17 @@ use uuid::Uuid;
 /// Cross-session synchronization for disposable child roles.
 ///
 /// A disposable child can finish before its parent executes `interrupt_agent`.
-/// Holding the child's first response until the parent has served and executed
-/// that manager-tool turn keeps cancellation scenarios deterministic.
+/// Holding the child's terminal response after its scripted tools have run
+/// until the parent has served and executed that manager-tool turn keeps
+/// cancellation scenarios deterministic without blocking child startup.
 #[derive(Debug)]
 pub struct ChildResponseHold {
     trigger_tool: &'static str,
+    child_tool_served: std::sync::atomic::AtomicBool,
+    child_terminal_ready: std::sync::atomic::AtomicBool,
     trigger_served: std::sync::atomic::AtomicBool,
     released: std::sync::atomic::AtomicBool,
+    terminal_notify: tokio::sync::Notify,
     notify: tokio::sync::Notify,
 }
 
@@ -161,10 +165,47 @@ impl ChildResponseHold {
     fn new(trigger_tool: &'static str) -> Self {
         Self {
             trigger_tool,
+            child_tool_served: std::sync::atomic::AtomicBool::new(false),
+            child_terminal_ready: std::sync::atomic::AtomicBool::new(false),
             trigger_served: std::sync::atomic::AtomicBool::new(false),
             released: std::sync::atomic::AtomicBool::new(false),
+            terminal_notify: tokio::sync::Notify::new(),
             notify: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Record progress from the interrupt-held child. Its first tool response
+    /// arms a parent-side gate; the ToolResult follow-up reaches a terminal
+    /// response and opens that gate before the terminal response itself waits.
+    fn note_child_response(&self, contains_tool_call: bool) -> bool {
+        use std::sync::atomic::Ordering;
+        if contains_tool_call {
+            self.child_tool_served.store(true, Ordering::Release);
+            return false;
+        }
+        if !self.child_tool_served.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.child_terminal_ready.swap(true, Ordering::AcqRel) {
+            self.terminal_notify.notify_waiters();
+        }
+        true
+    }
+
+    fn parent_must_wait_for_terminal(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.child_tool_served.load(Ordering::Acquire)
+            && !self.child_terminal_ready.load(Ordering::Acquire)
+    }
+
+    /// Wait until the child's ToolResult follow-up reaches its terminal
+    /// response, or until the same safety timeout used by the response hold.
+    pub async fn wait_for_terminal_ready(&self, timeout: std::time::Duration) {
+        let notified = self.terminal_notify.notified();
+        if self.child_terminal_ready.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, notified).await;
     }
 
     /// Hold a child's response until its configured parent boundary or until
@@ -203,17 +244,53 @@ impl ChildResponseHold {
 /// catalogs occur only in requests, so matching a generated response is
 /// sufficient for scenario synchronization.
 fn response_serves_manager_tool(response: &ProxyResponse, tool_name: &str) -> bool {
-    if response.sse_data.as_deref().is_some_and(|sse| sse.contains(tool_name)) {
-        return true;
+    fn value_serves_tool(value: &JsonValue, tool_name: &str) -> bool {
+        match value {
+            JsonValue::Array(values) => {
+                values.iter().any(|value| value_serves_tool(value, tool_name))
+            }
+            JsonValue::Object(object) => {
+                let item_type = object.get("type").and_then(JsonValue::as_str);
+                let direct_call = matches!(
+                    item_type,
+                    Some("function_call" | "custom_tool_call" | "local_shell_call" | "tool_use")
+                ) && object.get("name").and_then(JsonValue::as_str)
+                    == Some(tool_name);
+                if direct_call {
+                    return true;
+                }
+                if object.get("tool_calls").and_then(JsonValue::as_array).is_some_and(|calls| {
+                    calls.iter().any(|call| {
+                        call.get("name")
+                            .or_else(|| {
+                                call.get("function").and_then(|function| function.get("name"))
+                            })
+                            .and_then(JsonValue::as_str)
+                            == Some(tool_name)
+                    })
+                }) {
+                    return true;
+                }
+                object.values().any(|value| value_serves_tool(value, tool_name))
+            }
+            _ => false,
+        }
     }
-    serde_json::to_string(&response.payload)
-        .map(|body| body.contains(tool_name))
-        .unwrap_or(false)
+
+    value_serves_tool(&response.payload, tool_name)
+        || response.sse_data.as_deref().is_some_and(|sse| {
+            sse.lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim)
+                .filter(|data| !data.is_empty() && *data != "[DONE]")
+                .filter_map(|data| serde_json::from_str::<JsonValue>(data).ok())
+                .any(|event| value_serves_tool(&event, tool_name))
+        })
 }
 
 /// Whether a generated response asks the agent to execute a tool. A terminal
 /// response is precisely a model response without one of these provider-native
-/// tool call shapes.
+/// tool-call shapes.
 fn response_contains_tool_call(response: &ProxyResponse) -> bool {
     fn value_contains_tool_call(value: &JsonValue) -> bool {
         match value {
@@ -222,7 +299,17 @@ fn response_contains_tool_call(response: &ProxyResponse) -> bool {
                 if object.get("type").and_then(JsonValue::as_str).is_some_and(|kind| {
                     matches!(
                         kind,
-                        "function_call" | "custom_tool_call" | "local_shell_call" | "tool_use"
+                        "function_call"
+                            | "custom_tool_call"
+                            | "local_shell_call"
+                            | "computer_call"
+                            | "web_search_call"
+                            | "file_search_call"
+                            | "code_interpreter_call"
+                            | "image_generation_call"
+                            | "mcp_call"
+                            | "tool_use"
+                            | "server_tool_use"
                     )
                 }) {
                     return true;
@@ -231,6 +318,7 @@ fn response_contains_tool_call(response: &ProxyResponse) -> bool {
                     .get("tool_calls")
                     .and_then(JsonValue::as_array)
                     .is_some_and(|calls| !calls.is_empty())
+                    || object.get("function_call").is_some_and(|call| !call.is_null())
                 {
                     return true;
                 }
@@ -257,8 +345,6 @@ fn response_contains_tool_call(response: &ProxyResponse) -> bool {
 /// Safety cap on an interrupt-held child response if its parent boundary is
 /// never served.
 pub const CHILD_RESPONSE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-/// Keep configured terminal settling delays below common agent HTTP deadlines.
-pub const MAX_TERMINAL_RESPONSE_DELAY_MS: u64 = 10_000;
 
 /// Scenario player for deterministic playback
 pub struct ScenarioPlayer {
@@ -267,6 +353,7 @@ pub struct ScenarioPlayer {
     pub scenarios: Vec<ScenarioRecord>,
     active_sessions: HashMap<String, ScenarioSession>,
     observed_declared_tools: HashMap<String, tool_profiles::DeclaredTools>,
+    observed_declared_custom_tools: HashMap<String, HashSet<String>>,
     prompt_cache_roles: HashMap<String, String>,
     tool_profiles: Arc<tool_profiles::ToolProfiles>,
     cleanup_hold: Arc<ChildResponseHold>,
@@ -579,6 +666,32 @@ pub fn declared_tool_definitions(request_body: &JsonValue) -> Option<&Vec<JsonVa
     })
 }
 
+fn declared_custom_tool_names(request_body: &JsonValue) -> HashSet<String> {
+    fn collect(entry: &JsonValue, names: &mut HashSet<String>) {
+        if entry.get("type").and_then(JsonValue::as_str) == Some("namespace") {
+            if let Some(children) = entry.get("tools").and_then(JsonValue::as_array) {
+                for child in children {
+                    collect(child, names);
+                }
+            }
+            return;
+        }
+        if entry.get("type").and_then(JsonValue::as_str) == Some("custom") {
+            if let Some(name) = tool_profiles::DeclaredTools::tool_entry_name(entry) {
+                names.insert(name.to_string());
+            }
+        }
+    }
+
+    let mut names = HashSet::new();
+    if let Some(tools) = declared_tool_definitions(request_body) {
+        for tool in tools {
+            collect(tool, &mut names);
+        }
+    }
+    names
+}
+
 /// Extract and canonicalize the *tool definitions* from a captured request
 /// body — the sole material content of an agent-request fixture.
 ///
@@ -833,6 +946,7 @@ impl ScenarioPlayer {
             scenarios: scenario_records,
             active_sessions: HashMap::new(),
             observed_declared_tools: HashMap::new(),
+            observed_declared_custom_tools: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
             tool_profiles,
             cleanup_hold: Arc::new(ChildResponseHold::new("interrupt_agent")),
@@ -889,12 +1003,16 @@ impl ScenarioPlayer {
         if declared_tools.is_empty() {
             return Ok(());
         }
+        let declared_custom_tools = declared_custom_tool_names(&request.payload);
         let session_id = self.extract_session_id(request)?;
         self.observed_declared_tools.insert(session_id.clone(), declared_tools.clone());
+        self.observed_declared_custom_tools
+            .insert(session_id.clone(), declared_custom_tools.clone());
         let role_prefix = format!("{session_id}::");
         for (key, session) in &mut self.active_sessions {
             if key == &session_id || key.starts_with(&role_prefix) {
                 session.declared_tools = declared_tools.clone();
+                session.declared_custom_tools = declared_custom_tools.clone();
             }
         }
         Ok(())
@@ -940,6 +1058,11 @@ impl ScenarioPlayer {
         let session_key = scenario_session_key(&session_id, role.as_deref());
         let warmup_declared_tools =
             self.observed_declared_tools.get(&session_id).cloned().unwrap_or_default();
+        let warmup_declared_custom_tools = self
+            .observed_declared_custom_tools
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default();
 
         // Get or create session for this API key and role. Sub-agents may
         // inherit the parent key, but their scenario cursors must stay separate.
@@ -958,10 +1081,12 @@ impl ScenarioPlayer {
             );
             s.role = role.clone();
             s.declared_tools = warmup_declared_tools.clone();
+            s.declared_custom_tools = warmup_declared_custom_tools.clone();
             s
         });
         if session.declared_tools.is_empty() && !warmup_declared_tools.is_empty() {
             session.declared_tools = warmup_declared_tools;
+            session.declared_custom_tools = warmup_declared_custom_tools;
         }
         // Update role if session was created without one (first request didn't have enough info)
         if session.role.is_none() {
@@ -995,28 +1120,36 @@ impl ScenarioPlayer {
         let Some(roles) = &server.roles else {
             return None;
         };
-        let system_prompt = extract_system_prompt_from_request(request);
-        let prompt_candidates = extract_prompt_candidates_from_request(request);
-        roles.values().find_map(|role_config| {
-            let marker = role_config.prompt_contains.as_deref()?;
-            let matches_role = system_prompt.as_deref().is_some_and(|sys| sys.contains(marker))
-                || prompt_candidates.iter().any(|candidate| candidate.contains(marker));
-            if !matches_role {
-                return None;
+        let mut role = self.identify_role(request, scenario);
+        if role.as_deref().is_none_or(|role| role == "main_agent") {
+            if let (Ok(session_id), Some(prompt_cache_key)) = (
+                self.extract_session_id(request),
+                request.payload.get("prompt_cache_key").and_then(JsonValue::as_str),
+            ) {
+                let cache_key = format!("{session_id}::{prompt_cache_key}");
+                if let Some(cached_role) = self.prompt_cache_roles.get(&cache_key) {
+                    role = Some(cached_role.clone());
+                }
             }
-            Some(role_config)
-        })
+        }
+        roles.get(role.as_deref()?)
     }
 
-    /// Return a hold applied before generating a disposable child's response.
-    /// This path intentionally blocks the child at the provider boundary so it
-    /// remains live while the parent executes `interrupt_agent`.
-    pub fn request_pre_response_hold_handle(
+    /// Return a hold for a matching disposable child's terminal response.
+    /// Scenario playback and all tool-bearing responses complete before this
+    /// hold is awaited at the transport boundary.
+    pub fn request_post_response_hold_handle(
         &self,
         request: &ProxyRequest,
+        response: &ProxyResponse,
     ) -> Option<Arc<ChildResponseHold>> {
         let role_config = self.role_config_for_request(request)?;
-        if role_config.hold_until_interrupt == Some(true)
+        if role_config.hold_until_interrupt != Some(true) {
+            return None;
+        }
+        let contains_tool_call = response_contains_tool_call(response);
+        let terminal_ready_after_tool = self.cleanup_hold.note_child_response(contains_tool_call);
+        if terminal_ready_after_tool
             && !self.cleanup_hold.released.load(std::sync::atomic::Ordering::Acquire)
         {
             return Some(self.cleanup_hold.clone());
@@ -1024,20 +1157,20 @@ impl ScenarioPlayer {
         None
     }
 
-    /// Return a configured settling delay for a role's terminal response.
-    /// Tool-bearing responses must flow immediately so an agent can initialize
-    /// and execute its scenario without delay.
-    pub fn request_terminal_response_delay(
+    /// Return a gate for a non-child request arriving after the held role's
+    /// tool response but before its ToolResult follow-up reaches the terminal
+    /// response. The transport awaits this without the player write lock.
+    pub fn parent_wait_for_child_terminal_handle(
         &self,
         request: &ProxyRequest,
-        response: &ProxyResponse,
-    ) -> Option<std::time::Duration> {
-        let role_config = self.role_config_for_request(request)?;
-        if response_contains_tool_call(response) {
-            return None;
+    ) -> Option<Arc<ChildResponseHold>> {
+        let request_is_held_child = self
+            .role_config_for_request(request)
+            .is_some_and(|role| role.hold_until_interrupt == Some(true));
+        if !request_is_held_child && self.cleanup_hold.parent_must_wait_for_terminal() {
+            return Some(self.cleanup_hold.clone());
         }
-        let delay_ms = role_config.terminal_response_delay_ms?;
-        (delay_ms > 0).then(|| std::time::Duration::from_millis(delay_ms))
+        None
     }
 
     /// Best-effort scenario lookup mirroring [`Self::find_scenario_for_request`]
@@ -1636,22 +1769,6 @@ impl ScenarioPlayer {
 
     /// Validate scenario structure and constraints
     fn validate_scenario(scenario: &Scenario) -> Result<()> {
-        if let Some(roles) = scenario.server.as_ref().and_then(|server| server.roles.as_ref()) {
-            for (role_name, role) in roles {
-                if role
-                    .terminal_response_delay_ms
-                    .is_some_and(|delay| delay > MAX_TERMINAL_RESPONSE_DELAY_MS)
-                {
-                    return Err(Error::Scenario {
-                        message: format!(
-                            "role {role_name:?} terminalResponseDelayMs exceeds the \
-                             {MAX_TERMINAL_RESPONSE_DELAY_MS}ms safety limit"
-                        ),
-                    });
-                }
-            }
-        }
-
         for tagged in &scenario.timeline {
             if let TimelineEvent::LlmResponse { llm_response, .. } = &tagged.event {
                 let mut has_thinking = false;
@@ -2034,6 +2151,9 @@ pub struct ScenarioSession {
     /// proxy emits the alias the agent actually advertised. Empty until the
     /// first tool-bearing request is observed (then reconciliation is a no-op).
     pub declared_tools: tool_profiles::DeclaredTools,
+    /// Names declared with the Responses API's `type: "custom"` shape. These
+    /// calls carry raw text input instead of JSON arguments.
+    declared_custom_tools: HashSet<String>,
     pub scenario_started: bool,
     /// Track if this session was loaded (vs newly created)
     /// When true, skip historical events before sessionStart boundary
@@ -2067,6 +2187,7 @@ impl ScenarioSession {
             agent_type,
             agent_version,
             declared_tools: tool_profiles::DeclaredTools::default(),
+            declared_custom_tools: HashSet::new(),
             scenario_started: false,
             session_loaded: false,
             backend_style,
@@ -2207,6 +2328,7 @@ impl ScenarioSession {
         let observed_tools = tool_profiles::DeclaredTools::from_request_payload(&request.payload);
         if !observed_tools.is_empty() {
             self.declared_tools = observed_tools;
+            self.declared_custom_tools = declared_custom_tool_names(&request.payload);
         }
 
         if let Some(kind) = self.classify_non_user_facing_utility_request(request) {
@@ -2963,15 +3085,18 @@ impl ScenarioSession {
         // We need to find the last user message, which might not be the last item
         let user_message = if request.client_format == crate::converters::ApiFormat::OpenAIResponses
         {
-            // For Responses API, find the last role-bearing input message from
-            // the user. OpenCode sends valid role-bearing input items without
-            // an explicit `type`, while other clients include `type: "message"`.
+            // For Responses API, find the last role-bearing user message or a
+            // Codex collaboration `agent_message`. A `fork_turns: none` child
+            // receives its delegated prompt only in the latter shape.
             messages
                 .iter()
                 .rev()
-                .find(|item| openai_responses_message_role(item) == Some("user"))
+                .find(|item| {
+                    openai_responses_message_role(item) == Some("user")
+                        || item.get("type").and_then(JsonValue::as_str) == Some("agent_message")
+                })
                 .ok_or_else(|| Error::Scenario {
-                    message: "No user message found in input".to_string(),
+                    message: "No user or agent message found in input".to_string(),
                 })?
         } else {
             // For Chat Completions, the last message should be a user message
@@ -4230,13 +4355,8 @@ impl ScenarioSession {
                 }
                 ResponsePart::ToolUse(tool_data) => {
                     let tool_data = self.resolve_tool_use_dynamic_args(tool_data, request)?;
-                    if let Some(call) = self.tool_profiles.map_tool_call_for_declared(
-                        self.agent_type,
-                        &tool_data.tool_name,
-                        &tool_data.args,
-                        tool_data.tool_call_id.as_deref(),
-                        &self.declared_tools,
-                    ) {
+                    let call = self.map_response_tool_call(&tool_data);
+                    if let Some(call) = call {
                         aggregate.tool_calls.push(call);
                     }
                 }
@@ -4305,6 +4425,36 @@ impl ScenarioSession {
         }
 
         Ok(aggregate)
+    }
+
+    /// Preserve established scenario-to-native mappings first, then pass
+    /// through an otherwise unknown tool when the live request declared that
+    /// exact name. This supports third-party custom tools without adding them
+    /// to an agent-family profile or changing existing argument reconciliation.
+    fn map_response_tool_call(&self, tool_data: &ToolUseData) -> Option<ToolCall> {
+        self.tool_profiles
+            .map_tool_call_for_declared(
+                self.agent_type,
+                &tool_data.tool_name,
+                &tool_data.args,
+                tool_data.tool_call_id.as_deref(),
+                &self.declared_tools,
+            )
+            .or_else(|| {
+                self.declared_tools.contains(&tool_data.tool_name).then(|| ToolCall {
+                    id: tool_data
+                        .tool_call_id
+                        .clone()
+                        .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4())),
+                    name: tool_data.tool_name.clone(),
+                    args: tool_data.args.clone(),
+                })
+            })
+    }
+
+    fn is_freeform_tool(&self, tool_name: &str) -> bool {
+        matches!(tool_name, "apply_patch" | "js_repl")
+            || self.declared_custom_tools.contains(tool_name)
     }
 
     fn resolve_tool_use_dynamic_args(
@@ -4549,7 +4699,7 @@ impl ScenarioSession {
         }
 
         for call in tool_calls.into_iter() {
-            output_items.push(Self::openai_responses_tool_output_item(call));
+            output_items.push(self.openai_responses_tool_output_item(call));
         }
 
         let payload = serde_json::json!({
@@ -4575,10 +4725,8 @@ impl ScenarioSession {
         })
     }
 
-    fn openai_responses_tool_output_item(tool_call: ToolCall) -> serde_json::Value {
-        const FREEFORM_TOOLS: &[&str] = &["apply_patch", "js_repl"];
-
-        if FREEFORM_TOOLS.contains(&tool_call.name.as_str()) {
+    fn openai_responses_tool_output_item(&self, tool_call: ToolCall) -> serde_json::Value {
+        if self.is_freeform_tool(&tool_call.name) {
             let id = tool_call.id;
             let name = tool_call.name;
             let input = tool_call
@@ -5180,15 +5328,10 @@ impl ScenarioSession {
                     push_event(&mut sse_events, "response.output_item.done", message_item);
                 }
 
-                // Known freeform tools: these use `custom_tool_call` item
-                // type instead of `function_call`, and take raw text input
-                // rather than JSON-encoded arguments.
-                const FREEFORM_TOOLS: &[&str] = &["apply_patch", "js_repl"];
-
                 // 4. Emit tool calls
                 for (i, tool_call) in tool_calls.iter().enumerate() {
                     let output_index = if assistant_text.is_empty() { i } else { i + 1 };
-                    let is_freeform = FREEFORM_TOOLS.contains(&tool_call.name.as_str());
+                    let is_freeform = self.is_freeform_tool(&tool_call.name);
 
                     if is_freeform {
                         // Freeform tool: emit as custom_tool_call
@@ -6891,6 +7034,7 @@ timeline:
             scenarios: Vec::new(),
             active_sessions: HashMap::new(),
             observed_declared_tools: HashMap::new(),
+            observed_declared_custom_tools: HashMap::new(),
             prompt_cache_roles: HashMap::new(),
             tool_profiles: Arc::new(tool_profiles::ToolProfiles::new()),
             cleanup_hold: Arc::new(ChildResponseHold::new("interrupt_agent")),
@@ -6913,6 +7057,461 @@ timeline:
     }
 
     #[tokio::test]
+    async fn codex_forkless_cleanup_exec_flows_before_terminal_response() {
+        let mut log = TestLog::new("codex_forkless_cleanup_exec_flows_before_terminal_response");
+        let scenario = parse_scenario(
+            r#"
+name: forkless_cleanup_exec
+timeline:
+  - role: cleanup_agent
+    userInputs:
+      - relativeTime: 0
+        input: "You are a disposable sub-agent. Wait for cancellation."
+  - role: cleanup_agent
+    agentToolUse:
+      toolName: exec
+      toolCallId: codex-cleanup-arm
+      args:
+        input: |
+          const result = await tools.exec_command({cmd: "printf armed", login: false});
+          text(result.output);
+      result: "armed"
+      status: ok
+  - role: cleanup_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "armed and waiting for interrupt"
+  - role: cleanup_agent
+    complete: true
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "forkless-cleanup".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Codex,
+            "0.144.1".to_string(),
+            None,
+        );
+        session.role = Some("cleanup_agent".to_string());
+        let agent_message = serde_json::json!({
+            "type": "agent_message",
+            "author": "/root",
+            "recipient": "/root/cleanup_probe",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": "Message Type: NEW_TASK\nTask name: /root/cleanup_probe\nPayload:\n"
+                },
+                {
+                    "type": "encrypted_content",
+                    "encrypted_content":
+                        "You are a disposable sub-agent. Wait for cancellation."
+                }
+            ]
+        });
+        let first_request = ProxyRequest {
+            client_format: ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [
+                    {
+                        "type": "additional_tools",
+                        "role": "developer",
+                        "tools": [{"type": "custom", "name": "exec"}]
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": "stale parent context"
+                    },
+                    agent_message.clone()
+                ]
+            }),
+            headers: HashMap::new(),
+            request_id: "forkless-cleanup-first".to_string(),
+            streaming: true,
+        };
+
+        let tool_response = session
+            .process_request(&first_request, &scenario)
+            .await
+            .expect("forkless cleanup agent_message should produce its arm tool");
+        let tool_sse = tool_response.sse_data.as_deref().expect("arm tool response should stream");
+        writeln!(log.file, "streaming tool response:\n{tool_response:#?}")
+            .expect("write streaming tool response log");
+        assert!(response_contains_tool_call(&tool_response));
+        assert!(
+            tool_sse.contains("\"type\":\"custom_tool_call\"")
+                && tool_sse.contains("\"name\":\"exec\"")
+                && tool_sse.contains("codex-cleanup-arm")
+                && tool_sse.contains("tools.exec_command")
+                && !tool_sse.contains("\"name\":\"shell_command\""),
+            "forkless Codex children must receive their declared custom exec tool"
+        );
+
+        let result_request = ProxyRequest {
+            payload: serde_json::json!({
+                "input": [
+                    {
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "call_id": "codex-cleanup-arm",
+                        "input": "const result = await tools.exec_command({cmd: \"printf armed\"});"
+                    },
+                    {
+                        "type": "custom_tool_call_output",
+                        "call_id": "codex-cleanup-arm",
+                        "output": "armed"
+                    }
+                ]
+            }),
+            request_id: "forkless-cleanup-result".to_string(),
+            ..first_request
+        };
+        let terminal_response = session
+            .process_request(&result_request, &scenario)
+            .await
+            .expect("completed exec ToolResult should advance to the terminal response");
+        writeln!(log.file, "terminal response:\n{terminal_response:#?}")
+            .expect("write terminal response log");
+        assert!(!response_contains_tool_call(&terminal_response));
+        assert!(
+            terminal_response
+                .sse_data
+                .as_deref()
+                .is_some_and(|sse| sse.contains("armed and waiting for interrupt")),
+            "the response after the exec ToolResult must be terminal and useful"
+        );
+        let mut nonstreaming_session = ScenarioSession::new(
+            "third-party-freeform".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Acp,
+            "third-party".to_string(),
+            None,
+        );
+        let custom_catalog = serde_json::json!({
+            "tools": [{"type": "custom", "name": "exec"}]
+        });
+        nonstreaming_session.declared_tools =
+            tool_profiles::DeclaredTools::from_request_payload(&custom_catalog);
+        nonstreaming_session.declared_custom_tools = declared_custom_tool_names(&custom_catalog);
+        let direct_exec = nonstreaming_session
+            .map_response_tool_call(&ToolUseData {
+                tool_name: "exec".to_string(),
+                args: HashMap::from([(
+                    "input".to_string(),
+                    serde_yaml::Value::String("text('third-party')".to_string()),
+                )]),
+                tool_call_id: Some("third-party-exec".to_string()),
+                progress: None,
+                result: None,
+                status: None,
+                tool_execution: None,
+                meta: None,
+            })
+            .expect("an exact live custom declaration should pass through for any agent family");
+        let nonstreaming_response = nonstreaming_session
+            .generate_api_response(
+                AggregatedResponse {
+                    tool_calls: vec![direct_exec.clone()],
+                    ..Default::default()
+                },
+                ApiFormat::OpenAIResponses,
+            )
+            .expect("generate nonstreaming custom-tool response");
+        writeln!(
+            log.file,
+            "third-party direct call:\n{direct_exec:#?}\nnonstreaming custom response:\n{nonstreaming_response:#?}"
+        )
+        .expect("write nonstreaming custom response log");
+        assert_eq!(
+            nonstreaming_response.payload["output"][0]["type"],
+            "custom_tool_call"
+        );
+        assert_eq!(nonstreaming_response.payload["output"][0]["name"], "exec");
+        assert_eq!(
+            nonstreaming_response.payload["output"][0]["input"],
+            "text('third-party')"
+        );
+
+        let function_catalog = serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "name": "exec",
+                "parameters": {"type": "object", "properties": {"input": {"type": "string"}}}
+            }]
+        });
+        nonstreaming_session.declared_tools =
+            tool_profiles::DeclaredTools::from_request_payload(&function_catalog);
+        nonstreaming_session.declared_custom_tools = declared_custom_tool_names(&function_catalog);
+        let function_exec = nonstreaming_session
+            .map_response_tool_call(&ToolUseData {
+                tool_name: "exec".to_string(),
+                args: HashMap::from([(
+                    "input".to_string(),
+                    serde_yaml::Value::String("not freeform".to_string()),
+                )]),
+                tool_call_id: Some("function-exec".to_string()),
+                progress: None,
+                result: None,
+                status: None,
+                tool_execution: None,
+                meta: None,
+            })
+            .expect("an exact live function declaration should pass through");
+        let function_response = nonstreaming_session
+            .generate_api_response(
+                AggregatedResponse {
+                    tool_calls: vec![function_exec],
+                    ..Default::default()
+                },
+                ApiFormat::OpenAIResponses,
+            )
+            .expect("generate nonstreaming function-tool response");
+        writeln!(
+            log.file,
+            "nonstreaming function response:\n{function_response:#?}"
+        )
+        .expect("write nonstreaming function response log");
+        assert_eq!(
+            function_response.payload["output"][0]["type"],
+            "function_call"
+        );
+
+        let mut mapped_session = ScenarioSession::new(
+            "existing-mapping".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Codex,
+            "0.144.1".to_string(),
+            None,
+        );
+        mapped_session.declared_tools = tool_profiles::DeclaredTools::from_names(["shell_command"]);
+        let mapped_shell = mapped_session
+            .map_response_tool_call(&ToolUseData {
+                tool_name: "runCmd".to_string(),
+                args: HashMap::from([(
+                    "cmd".to_string(),
+                    serde_yaml::Value::String("printf mapped".to_string()),
+                )]),
+                tool_call_id: Some("existing-shell-mapping".to_string()),
+                progress: None,
+                result: None,
+                status: None,
+                tool_execution: None,
+                meta: None,
+            })
+            .expect("existing Codex runCmd mapping should win over declared pass-through");
+        writeln!(log.file, "existing mapped call:\n{mapped_shell:#?}")
+            .expect("write existing mapping log");
+        assert_eq!(mapped_shell.name, "shell_command");
+        assert_eq!(
+            mapped_shell.args.get("command"),
+            Some(&serde_yaml::Value::String("printf mapped".to_string()))
+        );
+        assert!(!mapped_shell.args.contains_key("cmd"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_terminal_hold_allows_streaming_and_nonstreaming_tools() {
+        let mut log = TestLog::new("cleanup_terminal_hold_allows_streaming_and_nonstreaming_tools");
+        let scenario = parse_scenario(
+            r#"
+name: interrupt_held_cleanup
+server:
+  roles:
+    cleanup:
+      promptContains: "disposable cleanup"
+      holdUntilInterrupt: true
+timeline: []
+"#,
+        );
+        let mut player = make_player();
+        player.scenarios.push(ScenarioRecord {
+            scenario,
+            path: PathBuf::from("interrupt-held-cleanup.yaml"),
+        });
+        let cleanup_request = ProxyRequest {
+            client_format: ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({}),
+            headers: HashMap::from([(
+                "x-scenario-prompt".to_string(),
+                "disposable cleanup".to_string(),
+            )]),
+            request_id: "cleanup-response-hold".to_string(),
+            streaming: false,
+        };
+        let unrelated_request = ProxyRequest {
+            headers: HashMap::from([(
+                "x-scenario-prompt".to_string(),
+                "unrelated parent".to_string(),
+            )]),
+            ..cleanup_request.clone()
+        };
+
+        let pre_tool_terminal_response = ProxyResponse::with_defaults(
+            200,
+            serde_json::json!({
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "startup without a tool"}]
+                }]
+            }),
+            HashMap::new(),
+            None,
+        );
+        assert!(
+            player
+                .request_post_response_hold_handle(&cleanup_request, &pre_tool_terminal_response)
+                .is_none(),
+            "a held role must not enter its terminal hold before serving a child tool"
+        );
+        assert!(
+            player.parent_wait_for_child_terminal_handle(&unrelated_request).is_none(),
+            "the parent gate must not arm before a held child tool response"
+        );
+
+        let nonstreaming_tool_response = manager_tool_response("shell_command");
+        assert!(response_contains_tool_call(&nonstreaming_tool_response));
+        assert!(
+            player
+                .request_post_response_hold_handle(&cleanup_request, &nonstreaming_tool_response,)
+                .is_none(),
+            "nonstreaming tool responses must flow before the interrupt hold"
+        );
+
+        let streaming_tool_response = ProxyResponse::with_defaults(
+            200,
+            serde_json::json!({}),
+            HashMap::new(),
+            Some(format!(
+                "data: {}\n\n",
+                serde_json::json!({
+                    "type": "response.output_item.done",
+                    "item": {
+                        "type": "function_call",
+                        "name": "shell_command",
+                        "call_id": "call-streaming-tool"
+                    }
+                })
+            )),
+        );
+        assert!(response_contains_tool_call(&streaming_tool_response));
+        assert!(
+            player
+                .request_post_response_hold_handle(&cleanup_request, &streaming_tool_response)
+                .is_none(),
+            "streaming tool responses must flow before the interrupt hold"
+        );
+        let parent_gate = player
+            .parent_wait_for_child_terminal_handle(&unrelated_request)
+            .expect("parent must wait while the child tool result is outstanding");
+        assert!(
+            player.parent_wait_for_child_terminal_handle(&cleanup_request).is_none(),
+            "the held child must be able to submit its tool result follow-up"
+        );
+        let cached_child_request = ProxyRequest {
+            payload: serde_json::json!({
+                "prompt_cache_key": "cleanup-cache",
+                "input": [{
+                    "type": "custom_tool_call_output",
+                    "call_id": "codex-cleanup-arm",
+                    "output": "armed"
+                }]
+            }),
+            headers: HashMap::from([(
+                "authorization".to_string(),
+                "Bearer test-key-main_agent".to_string(),
+            )]),
+            ..cleanup_request.clone()
+        };
+        let cached_session_id = player
+            .extract_session_id(&cached_child_request)
+            .expect("derive cached child session id");
+        player.prompt_cache_roles.insert(
+            format!("{cached_session_id}::cleanup-cache"),
+            "cleanup".to_string(),
+        );
+        assert!(
+            player.parent_wait_for_child_terminal_handle(&cached_child_request).is_none(),
+            "a prompt-cache-identified held child must be allowed to submit its ToolResult follow-up"
+        );
+        let parent_waiter = tokio::spawn(async move {
+            parent_gate.wait_for_terminal_ready(std::time::Duration::from_secs(5)).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !parent_waiter.is_finished(),
+            "the parent gate must remain closed until the child reaches terminal"
+        );
+
+        let terminal_response = ProxyResponse::with_defaults(
+            200,
+            serde_json::json!({
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "armed and waiting"}]
+                }]
+            }),
+            HashMap::new(),
+            None,
+        );
+        assert!(!response_contains_tool_call(&terminal_response));
+        assert!(
+            player
+                .request_post_response_hold_handle(&cleanup_request, &terminal_response)
+                .is_some(),
+            "the matching role's nonstreaming terminal response must be held"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), parent_waiter)
+            .await
+            .expect("terminal child response must open the parent gate")
+            .expect("parent gate waiter must not panic");
+        assert!(
+            player.parent_wait_for_child_terminal_handle(&unrelated_request).is_none(),
+            "the parent must flow after the child's terminal response is ready"
+        );
+        assert!(
+            player
+                .request_post_response_hold_handle(&unrelated_request, &terminal_response)
+                .is_none(),
+            "terminal responses from roles without holdUntilInterrupt must flow"
+        );
+
+        let streaming_terminal_response = ProxyResponse::with_defaults(
+            200,
+            serde_json::json!({}),
+            HashMap::new(),
+            Some(format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                serde_json::json!({
+                    "type": "response.output_text.done",
+                    "text": "armed and waiting"
+                })
+            )),
+        );
+        assert!(!response_contains_tool_call(&streaming_terminal_response));
+        assert!(
+            player
+                .request_post_response_hold_handle(&cleanup_request, &streaming_terminal_response,)
+                .is_some(),
+            "the matching role's streaming terminal response must be held"
+        );
+        writeln!(
+            log.file,
+            "pre-tool terminal:\n{pre_tool_terminal_response:#?}\n\
+             nonstreaming tool:\n{nonstreaming_tool_response:#?}\n\
+             streaming tool:\n{streaming_tool_response:#?}\n\
+             nonstreaming terminal:\n{terminal_response:#?}\n\
+             streaming terminal:\n{streaming_terminal_response:#?}"
+        )
+        .expect("write test log");
+    }
+
+    #[tokio::test]
     async fn cleanup_response_hold_waits_through_interrupt_execution_turn() {
         let mut log = TestLog::new("cleanup_response_hold_waits_through_interrupt_execution_turn");
         let hold = Arc::new(ChildResponseHold::new("interrupt_agent"));
@@ -6923,7 +7522,7 @@ timeline:
         tokio::task::yield_now().await;
 
         hold.note_parent_turn(&manager_tool_response("interrupt_agent"));
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
         assert!(
             !waiter.is_finished(),
             "cleanup response released before interrupt_agent executed"
@@ -6943,147 +7542,6 @@ timeline:
             .expect("cleanup hold task should not panic");
         writeln!(log.file, "cleanup response released after interrupt turn")
             .expect("write test log");
-    }
-
-    #[test]
-    fn role_config_deserializes_terminal_response_delay() {
-        let mut log = TestLog::new("role_config_deserializes_terminal_response_delay");
-        let scenario = parse_scenario(
-            r#"
-name: terminal_response_delay
-server:
-  roles:
-    worker:
-      promptContains: "delegated worker"
-      terminalResponseDelayMs: 5000
-timeline: []
-"#,
-        );
-        let worker = scenario
-            .server
-            .as_ref()
-            .and_then(|server| server.roles.as_ref())
-            .and_then(|roles| roles.get("worker"))
-            .expect("worker role should deserialize");
-        assert_eq!(worker.terminal_response_delay_ms, Some(5000));
-        assert_eq!(worker.hold_until_interrupt, None);
-        writeln!(
-            log.file,
-            "terminalResponseDelayMs deserialized independently"
-        )
-        .expect("write test log");
-    }
-
-    #[test]
-    fn terminal_response_delay_rejects_agent_http_deadline_collision() {
-        let mut log = TestLog::new("terminal_response_delay_rejects_agent_http_deadline_collision");
-        let scenario = parse_scenario(
-            r#"
-name: excessive_terminal_response_delay
-server:
-  roles:
-    worker:
-      promptContains: "delegated worker"
-      terminalResponseDelayMs: 10001
-timeline: []
-"#,
-        );
-        let error = ScenarioPlayer::validate_scenario(&scenario)
-            .expect_err("excessive terminal delay must be rejected");
-        let message = error.to_string();
-        writeln!(log.file, "{message}").expect("write test log");
-        assert!(
-            message.contains("exceeds the 10000ms safety limit"),
-            "unexpected validation error; log={}",
-            log.path.display()
-        );
-    }
-
-    #[test]
-    fn worker_delay_applies_only_to_terminal_response() {
-        let mut log = TestLog::new("worker_delay_applies_only_to_terminal_response");
-        let scenario = parse_scenario(
-            r#"
-name: terminal_worker_delay
-server:
-  roles:
-    worker:
-      promptContains: "delegated worker"
-      terminalResponseDelayMs: 5000
-timeline: []
-"#,
-        );
-        let mut player = make_player();
-        player.scenarios.push(ScenarioRecord {
-            scenario,
-            path: PathBuf::from("terminal-worker-delay.yaml"),
-        });
-        let request = ProxyRequest {
-            client_format: ApiFormat::OpenAIResponses,
-            mode: crate::proxy::ProxyMode::Scenario,
-            payload: serde_json::json!({}),
-            headers: HashMap::from([(
-                "x-scenario-prompt".to_string(),
-                "delegated worker".to_string(),
-            )]),
-            request_id: "terminal-worker-delay".to_string(),
-            streaming: false,
-        };
-
-        assert!(
-            player.request_pre_response_hold_handle(&request).is_none(),
-            "normal worker startup must never be held before its response"
-        );
-        assert!(
-            player
-                .request_terminal_response_delay(&request, &manager_tool_response("shell_command"),)
-                .is_none(),
-            "tool-bearing worker responses must remain unblocked"
-        );
-        let streaming_tool_response = ProxyResponse::with_defaults(
-            200,
-            serde_json::json!({}),
-            HashMap::new(),
-            Some(format!(
-                "data: {}\n\n",
-                serde_json::json!({
-                    "type": "response.output_item.done",
-                    "item": {
-                        "type": "function_call",
-                        "name": "shell_command",
-                        "call_id": "call-streaming-tool"
-                    }
-                })
-            )),
-        );
-        assert!(
-            player
-                .request_terminal_response_delay(&request, &streaming_tool_response)
-                .is_none(),
-            "streaming tool responses must be detected from SSE and remain unblocked"
-        );
-        let terminal_response = ProxyResponse::with_defaults(
-            200,
-            serde_json::json!({
-                "output": [{
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "done"}]
-                }]
-            }),
-            HashMap::new(),
-            None,
-        );
-        assert_eq!(
-            player.request_terminal_response_delay(&request, &terminal_response),
-            Some(std::time::Duration::from_secs(5)),
-            "terminal worker response must receive the configured settling delay"
-        );
-        writeln!(
-            log.file,
-            "worker startup and tools flowed; only terminal response was delayed"
-        )
-        .expect("write test log");
     }
 
     #[tokio::test]

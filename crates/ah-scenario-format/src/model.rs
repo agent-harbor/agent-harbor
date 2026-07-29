@@ -596,16 +596,11 @@ pub struct RoleConfig {
     /// for a request to be identified as belonging to this role.
     /// Used for sub-agent detection: sub-agents have different system prompts.
     pub prompt_contains: Option<String>,
-    /// Delay this role's terminal (tool-free) response by the configured number
-    /// of milliseconds. Earlier tool responses remain unblocked. This is useful
-    /// when deterministic scenarios need concurrent parent/child runtimes to
-    /// observe a child's final tool events before its completion is published.
-    pub terminal_response_delay_ms: Option<u64>,
-    /// When true, the LlmMockServer holds this role's responses until the
-    /// scenario has served an `interrupt_agent` turn (or a safety timeout
-    /// elapses). This keeps a disposable child provably live — not raced to
-    /// completion — when a parent agent cancels it, so the parent's
-    /// `interrupt_agent` manager-tool result is produced deterministically.
+    /// When true, the LlmMockServer holds this role's terminal, tool-free
+    /// response after scenario playback until an `interrupt_agent` turn has
+    /// executed (or a safety timeout elapses). Tool-bearing responses flow
+    /// immediately so the role can initialize and complete its scripted tools
+    /// before remaining live for deterministic parent cancellation.
     pub hold_until_interrupt: Option<bool>,
 }
 
