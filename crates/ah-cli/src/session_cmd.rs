@@ -2558,12 +2558,18 @@ fn format_session_detail(session: &Session) -> String {
     if !session.task.prompt.is_empty() {
         out.push_str(&format!("Prompt:    {}\n", session.task.prompt));
     }
+    // `createdAt`/`updatedAt` are part of the standard session object per the
+    // "Session Object Structure" section of `specs/Public/REST-Service/API.md`,
+    // which lists them alongside `id`/`status`/`prompt`. Unlike `started_at`,
+    // they are always present, so they render unconditionally.
+    out.push_str(&format!("Created:   {}\n", session.created_at.to_rfc3339()));
     if let Some(started) = session.started_at {
         out.push_str(&format!("Started:   {}\n", started.to_rfc3339()));
     }
     if let Some(ended) = session.ended_at {
         out.push_str(&format!("Ended:     {}\n", ended.to_rfc3339()));
     }
+    out.push_str(&format!("Updated:   {}\n", session.updated_at.to_rfc3339()));
     if !session.parent_session_ids.is_empty() {
         out.push_str(&format!(
             "Parents:   {}\n",
@@ -3079,7 +3085,17 @@ mod tests {
             // `Z` for UTC ("2023-11-14T22:13:20Z"), chrono's
             // `Display`/`to_rfc3339` emits `+00:00`. Accept either by
             // matching only on the timestamp prefix up to the second.
+            //
+            // The suffix set must cover BOTH wire spellings this schema uses.
+            // `Session` carries no `rename_all`, so `started_at`/`ended_at`
+            // serialize snake_case while `created_at`/`updated_at` carry an
+            // explicit `#[serde(rename = "createdAt"/"updatedAt")]`. Matching
+            // only `_at` silently left the camelCase pair un-normalized, so
+            // they were compared as raw `...Z` against the formatter's
+            // `+00:00` rendering and reported as "missing" even though they
+            // were on screen.
             let is_timestamp = path.ends_with("_at")
+                || path.ends_with("At")
                 || path.ends_with("/ts")
                 || path.ends_with("/event_timestamp");
             let needle = if is_timestamp {
