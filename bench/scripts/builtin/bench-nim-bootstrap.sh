@@ -43,6 +43,31 @@ echo "Nim bootstrap benchmark in: $repo_root"
 export HOME="$repo_root/.bench-home"
 export XDG_CACHE_HOME="$repo_root/.bench-cache"
 mkdir -p "$HOME"
+# Windows uses a DIFFERENT variable for the same concept.  Nim's
+# `compiler/options.nim:getOsCacheDir` is
+#   posix: getEnv("XDG_CACHE_HOME", getHomeDir()/".cache")/"nim"
+#   else : getHomeDir()/"nimcache"
+# and `std/private/osappdirs.getHomeDir` on Windows reads `USERPROFILE`,
+# NOT `HOME`.  Exporting only `HOME`+`XDG_CACHE_HOME` therefore relocated
+# the cache on POSIX and left Windows writing to `%USERPROFILE%\nimcache`
+# — outside the sandboxed workspace, where AgentFS's
+# outside-workspace write-deny (spec
+# `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2:
+# "Read-only passthrough … writes denied") correctly refuses it.
+# Every `koch` invocation below passes an explicit `--nimcache`, so the
+# gap only surfaced in the final stock-invocation sanity probe, which
+# died with `cannot open 'C:\Users\<you>\nimcache\bench_smoke_d\*.c'`
+# (or, when that directory did not exist yet, with `createDir`'s
+# `A device attached to the system is not functioning.` — the shim's
+# ERROR_GEN_FAILURE) AFTER all five measured phases had completed.
+if [ -n "${USERPROFILE-}" ]; then
+  if command -v cygpath >/dev/null 2>&1; then
+    USERPROFILE="$(cygpath -w "$HOME")"
+  else
+    USERPROFILE="$HOME"
+  fi
+  export USERPROFILE
+fi
 rm -rf "$repo_root/.bench-cache"
 nimcache_dir="$repo_root/.bench-cache/nimcache"
 mkdir -p "$nimcache_dir"

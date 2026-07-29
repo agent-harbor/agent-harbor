@@ -178,6 +178,125 @@ impl Default for FsConfig {
     }
 }
 
+/// Per-user base directory that holds every workspace's default
+/// backstore.  Mirrors the platform conventions `ah_domain_types::
+/// DaemonPaths::for_current_platform` uses for the AgentFS mount point
+/// and daemon socket, without taking a dependency on that crate (the
+/// core must stay usable standalone).
+///
+/// Overridable with `AH_AGENTFS_BACKSTORE_BASE` so tests — and users on
+/// machines where `%LOCALAPPDATA%` / `$HOME` live on a small volume —
+/// can relocate the whole tree with one variable.
+fn backstore_base_dir() -> PathBuf {
+    if let Ok(base) = std::env::var("AH_AGENTFS_BACKSTORE_BASE") {
+        if !base.is_empty() {
+            return PathBuf::from(base);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("AgentHarbor").join("agentfs-backstores");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Caches")
+                    .join("agent-harbor")
+                    .join("agentfs-backstores");
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Ok(cache) = std::env::var("XDG_CACHE_HOME") {
+            if !cache.is_empty() {
+                return PathBuf::from(cache).join("agent-harbor").join("agentfs-backstores");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join(".cache")
+                    .join("agent-harbor")
+                    .join("agentfs-backstores");
+            }
+        }
+    }
+
+    std::env::temp_dir().join("agent-harbor").join("agentfs-backstores")
+}
+
+/// The default HostFs backstore root for `workspace_root`.
+///
+/// **The backstore must never live inside the workspace it overlays.**
+/// The backstore *is* the overlay's upper layer, and the workspace is the
+/// overlay's lower layer (`OverlayConfig::lower_root`).  Nesting upper
+/// inside lower breaks three separate contracts:
+///
+///  1. `specs/Public/AgentFS/AgentFS.md` § "Kernel-Backstore Proxy (KBP)":
+///     *"The backstore path is **never visible** to applications."*  A
+///     backstore under `<workspace>/.ah/backstore` is served straight back
+///     out through the same overlay at exactly that path.
+///  2. Eager materialization walks the lower layer and copies it into the
+///     backstore — including the backstore itself, which then nests one
+///     level deeper on every branch creation until Windows' `MAX_PATH`
+///     rejects it.  `FsCore::apply_materialization` currently has to
+///     *detect this configuration and silently degrade to Lazy* to stay
+///     alive; with the backstore outside the workspace the configured
+///     mode is simply honoured.
+///  3. The workspace is the user's own checkout.  Copy-up blobs landing
+///     in it are indistinguishable from build output: they show up in
+///     `git status --ignored`, they are counted by any `du` of the
+///     working tree, and they survive teardown.
+///
+/// The layout is `<base>/<workspace-dir-name>-<hash>`, where `<hash>` is a
+/// short BLAKE3 digest of the absolute workspace path.  The name keeps the
+/// directory greppable for humans; the hash keeps two same-named
+/// workspaces (`~/a/project` and `~/b/project`) from colliding.
+pub fn default_backstore_root(workspace_root: &Path) -> PathBuf {
+    let key = workspace_root.to_string_lossy();
+    // Windows paths are case-insensitive and mix separators; fold both so
+    // `D:\ws` and `d:/ws` share one backstore instead of silently forking
+    // the upper layer in two.
+    let normalized: String = key
+        .chars()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let digest = blake3::hash(normalized.as_bytes());
+    let hash = hex::encode(&digest.as_bytes()[..8]);
+
+    let leaf = workspace_root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "workspace".to_string());
+    // Keep the human-readable half filesystem-safe and bounded.
+    let leaf: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+
+    backstore_base_dir().join(format!("{leaf}-{hash}"))
+}
+
 impl FsConfig {
     /// Build the default user-facing AgentFS configuration for a given workspace.
     ///
@@ -194,32 +313,31 @@ impl FsConfig {
     ///
     /// What this produces (the new default user experience):
     ///
-    /// - **HostFs backstore** at `<workspace_root>/.ah/backstore`
+    /// - **HostFs backstore** at [`default_backstore_root`] — a per-user,
+    ///   per-workspace directory OUTSIDE the workspace
     ///   (`prefer_native_snapshots = true`), so upper-layer writes land on a
     ///   real filesystem and the reflink/clonefile/block-clone optimization
     ///   in `crate::reflink` can actually fire.
     /// - **Overlay enabled** with `lower_root = <workspace_root>`, so the
     ///   user's source tree is visible read-through and per-branch
     ///   divergence is materialized into the backstore.
-    /// - **Materialization = `Eager`**.  Branch creation reflinks the
-    ///   lower-layer tree into the upper layer (APFS clonefile,
-    ///   Btrfs/XFS reflink, ReFS block clone) — per-file metadata-only
-    ///   work, no byte copies on a reflink-capable backstore.  This
-    ///   gives ZFS-like point-in-time isolation, which is the right
-    ///   choice for end-user workstations where background activity
-    ///   (file sync, IDE indexing, package managers) may mutate the
-    ///   lower layer mid-session.  `require_reflink = false`: on a
-    ///   non-reflink filesystem we transparently degrade to byte-copy.
-    ///   CI admins running in controlled environments should override
-    ///   to `Lazy` to skip materialization entirely — see
-    ///   `MaterializationMode::Lazy`.
+    /// - **Materialization = `Lazy`** — unmodified files are read straight
+    ///   from the lower layer and only copied up on first write.  This is
+    ///   the default the specs state:
+    ///   `specs/AgentFS/Branch-Directory-Architecture.md` documents the
+    ///   host CLI as `--materialization <MODE>  lazy|eager (default: lazy)`
+    ///   and `specs/Public/AgentFS/AgentFS.md` § "Branch Isolation
+    ///   Guarantees" describes read-through from the lower layer as what
+    ///   happens "when using the default `Lazy` materialization mode".
+    ///   Callers that want ZFS-like point-in-time isolation opt in with
+    ///   `MaterializationMode::Eager`.
     ///
     /// Callers that need a different shape (notably `InMemory` backstore for
     /// unit tests, or a no-overlay raw FsCore) should mutate the returned
     /// value or use `FsConfig::default()` and set fields explicitly.
     pub fn for_workspace(workspace_root: impl Into<PathBuf>) -> Self {
         let workspace_root = workspace_root.into();
-        let backstore_root = workspace_root.join(".ah").join("backstore");
+        let backstore_root = default_backstore_root(&workspace_root);
         Self {
             backstore: BackstoreMode::HostFs {
                 root: backstore_root,
@@ -230,7 +348,7 @@ impl FsConfig {
                 lower_root: Some(workspace_root),
                 copyup_mode: CopyUpMode::Lazy,
                 visible_subdir: None,
-                materialization: MaterializationMode::Eager,
+                materialization: MaterializationMode::Lazy,
                 require_reflink: false,
                 path_policy: PathPolicyConfig::default(),
             },
@@ -712,5 +830,95 @@ mod tests {
         assert!(parsed.backing_storage.kernel_assisted_io);
         assert_eq!(parsed.resource_pool.pool_size, 4);
         assert_eq!(parsed.archival.compression, CompressionAlgorithm::Zstd);
+    }
+
+    // ── Default backstore placement ────────────────────────────────
+    //
+    // `specs/Public/AgentFS/AgentFS.md` § "Kernel-Backstore Proxy (KBP)"
+    // states the backstore path is *never visible* to applications.  The
+    // backstore is the overlay's UPPER layer and the workspace is its
+    // LOWER layer, so a backstore nested inside the workspace is served
+    // straight back out through the same overlay — and, on a real
+    // checkout, shows up in `git status --ignored` and in every `du` of
+    // the working tree.
+    //
+    // Concrete regression: `for_workspace` used to return
+    // `<workspace>/.ah/backstore`.  With the WinFsp host pinned to the
+    // sandboxed repo (commit 44f984518) ~20k copy-up blobs landed in the
+    // benchmark's measured checkout, tripping `check_workspace_clean` in
+    // `bench/ah_bench.py` and inflating the reported `wt_bytes` disk
+    // figures with the sandbox's own upper layer.
+
+    fn sample_workspace(rel: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("D:\\{}", rel.replace('/', "\\")))
+        } else {
+            PathBuf::from(format!("/{rel}"))
+        }
+    }
+
+    #[test]
+    fn default_backstore_root_is_outside_the_workspace() {
+        let ws = sample_workspace("ah/dev/.repo/projects/bench-repos/nim-bootstrap");
+        let root = default_backstore_root(&ws);
+        assert!(
+            !root.starts_with(&ws),
+            "default backstore {} is INSIDE the workspace {} — the overlay's \
+             upper layer would be visible through its own lower layer \
+             (AgentFS.md: the backstore path is never visible to \
+             applications) and its blobs would dirty the user's checkout",
+            root.display(),
+            ws.display(),
+        );
+    }
+
+    #[test]
+    fn for_workspace_backstore_is_outside_lower_root() {
+        let ws = sample_workspace("ws/proj");
+        let cfg = FsConfig::for_workspace(&ws);
+        let BackstoreMode::HostFs { ref root, .. } = cfg.backstore else {
+            panic!("for_workspace must default to a HostFs backstore");
+        };
+        let lower = cfg.overlay.lower_root.clone().expect("overlay lower_root");
+        assert_eq!(lower, ws);
+        assert!(
+            !root.starts_with(&lower),
+            "FsConfig::for_workspace put the backstore ({}) inside lower_root \
+             ({}). `FsCore::apply_materialization` then has to detect the \
+             self-nesting and silently degrade Eager to Lazy to avoid copying \
+             the backstore into itself once per branch creation.",
+            root.display(),
+            lower.display(),
+        );
+    }
+
+    #[test]
+    fn default_backstore_root_is_deterministic_and_workspace_specific() {
+        let a = sample_workspace("x/project");
+        let b = sample_workspace("y/project");
+        assert_eq!(default_backstore_root(&a), default_backstore_root(&a));
+        assert_ne!(
+            default_backstore_root(&a),
+            default_backstore_root(&b),
+            "two same-named workspaces in different parents must not share \
+             one upper layer — that would cross-contaminate their branches",
+        );
+    }
+
+    /// `specs/Public/AgentFS/Branch-Directory-Architecture.md` documents
+    /// the host CLI as `--materialization <MODE>  lazy|eager (default:
+    /// lazy)`, and `specs/Public/AgentFS/AgentFS.md` § "Branch Isolation
+    /// Guarantees" describes lower-layer read-through as what happens
+    /// "when using the default `Lazy` materialization mode".
+    #[test]
+    fn for_workspace_defaults_to_lazy_materialization() {
+        let ws = sample_workspace("ws/proj");
+        let cfg = FsConfig::for_workspace(&ws);
+        assert!(
+            matches!(cfg.overlay.materialization, MaterializationMode::Lazy),
+            "spec default is lazy; eager byte-copies the whole lower tree on \
+             every branch creation when the backstore filesystem cannot \
+             reflink (plain NTFS / ext4)",
+        );
     }
 }

@@ -115,7 +115,15 @@ pub enum FsSnapshotsType {
     /// Linux, macFUSE on macOS, **WinFSP on Windows**.  The
     /// `agentfs-winfsp` spelling is accepted as a Windows-friendly
     /// alias and decodes to this variant.
-    #[cfg_attr(feature = "clap", value(alias = "agentfs-winfsp"))]
+    ///
+    /// The alias attribute is NOT `cfg_attr`-gated: `clap::ValueEnum`
+    /// is derived unconditionally above and this crate has no `clap`
+    /// Cargo feature, so a `#[cfg_attr(feature = "clap", ...)]` gate
+    /// compiled the alias away entirely and
+    /// `--fs-snapshots agentfs-winfsp` was rejected with "invalid
+    /// value" despite being the documented Windows spelling (and the
+    /// name of the `sandbox-agentfs-winfsp` bench-nim cells).
+    #[value(alias = "agentfs-winfsp")]
     AgentfsFuse,
     /// AgentFS using interpose / library injection (macOS and Linux;
     /// Detours-based DLL injection on Windows is implemented but

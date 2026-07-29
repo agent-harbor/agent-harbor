@@ -70,12 +70,14 @@ struct Args {
 
     /// Backstore mode override (no-`--config` path only).  `hostfs`
     /// (default) stores upper-layer writes under
-    /// `<workspace>/.ah/backstore` and enables the reflink fast
-    /// path.  `in-memory` keeps everything in RAM.
+    /// `agentfs_core::config::default_backstore_root(<workspace>)` and
+    /// enables the reflink fast path.  `in-memory` keeps everything in
+    /// RAM.
     #[arg(long, value_parser = ["hostfs", "in-memory"])]
     backstore: Option<String>,
 
-    /// Backstore root override (default: `<workspace>/.ah/backstore`).
+    /// Backstore root override (default:
+    /// `agentfs_core::config::default_backstore_root(<workspace>)`).
     /// Only meaningful with `--backstore=hostfs` and no `--config`.
     #[arg(long)]
     backstore_root: Option<PathBuf>,
@@ -149,7 +151,7 @@ fn load_config(args: &Args) -> Result<FsConfig> {
             let root = args
                 .backstore_root
                 .clone()
-                .unwrap_or_else(|| workspace.join(".ah").join("backstore"));
+                .unwrap_or_else(|| agentfs_core::config::default_backstore_root(&workspace));
             fs::create_dir_all(&root)?;
             config.backstore = agentfs_core::BackstoreMode::HostFs {
                 root,

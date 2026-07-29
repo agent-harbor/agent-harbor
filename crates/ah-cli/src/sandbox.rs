@@ -1718,7 +1718,8 @@ impl SandboxRunArgs {
         #[cfg(target_os = "windows")]
         let result: Result<()> = {
             let exec_dir = prepared_workspace.exec_path.clone();
-            // WinFsp mode (`--fs-snapshots agentfs`): install a per-process
+            // WinFsp mode (`--fs-snapshots agentfs`, `agentfs-fuse`, or
+            // `agentfs-winfsp`): install a per-process
             // device map on the suspended child that redirects the
             // workspace's drive letter (e.g. `D:`) to the AgentFS branch
             // root in NT-object form, then launch the child with
@@ -1737,8 +1738,48 @@ impl SandboxRunArgs {
             // the safety-net device map (see `build_interpose_safety_net`)
             // catches unhooked syscalls by routing the drive letter to
             // an unreachable target.
+            //
+            // Both `--fs-snapshots agentfs` (auto-select) and
+            // `--fs-snapshots agentfs-fuse` / its documented
+            // `agentfs-winfsp` alias resolve to the SAME WinFsp
+            // kernel-overlay transport on this platform — see
+            // `FsSnapshotsType::AgentfsFuse`'s doc comment ("libfuse on
+            // Linux, macFUSE on macOS, **WinFSP on Windows**") and the
+            // `AgentFsProvider` dispatch in `agent/workspace.rs`, which
+            // hands both spellings to the same provider.  Gating the
+            // device map on the `Agentfs` spelling alone left the
+            // `agentfs-winfsp`/`agentfs-fuse` spelling with NO device
+            // map and a CWD pointing straight at the raw WinFsp backing
+            // path (`<mount>\branches\<id>\<drive-relative-workspace>`).
+            // A child launched there cannot resolve its own working
+            // directory — Git-for-Windows' `getcwd()` fails with
+            // "unable to get current working directory: No such file or
+            // directory" — and nothing routes absolute host-path I/O
+            // into the branch overlay.  That is the
+            // `sandbox-agentfs-winfsp*` bench-nim regression: the
+            // harness maps its `agentfs-winfsp` cell name onto
+            // `--fs-snapshots agentfs-fuse`, so every WinFsp cell took
+            // the un-redirected path and died at `git init` in the
+            // first phase.  See
+            // `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
+            // § "Drive-Shaped Branch Layout", which specifies the device
+            // map + original-host-path CWD as a property of the WinFsp
+            // transport, not of any particular CLI spelling.
             let use_winfsp_overlay_redirect = provider_kind == SnapshotProviderKind::AgentFs
-                && matches!(fs_snapshots, FsSnapshotsType::Agentfs);
+                && matches!(
+                    fs_snapshots,
+                    FsSnapshotsType::Agentfs | FsSnapshotsType::AgentfsFuse
+                );
+            // Every AgentFS sandbox mode on Windows — WinFsp overlay or
+            // interpose — needs the shim/daemon plumbing and a CWD at the
+            // logical host workspace path.
+            let agentfs_windows_mode = provider_kind == SnapshotProviderKind::AgentFs
+                && matches!(
+                    fs_snapshots,
+                    FsSnapshotsType::Agentfs
+                        | FsSnapshotsType::AgentfsFuse
+                        | FsSnapshotsType::AgentfsInterpose
+                );
             let winfsp_overlay_map = if use_winfsp_overlay_redirect {
                 // Gather every drive letter referenced by an explicit
                 // policy entry so the device map covers each one — the
@@ -1781,12 +1822,7 @@ impl SandboxRunArgs {
             //      the host workspace — that's the isolation invariant the
             //      shim's per-hook coverage enforces, defense-in-depth via
             //      the safety-net drive-letter redirect installed below.
-            let use_workspace_cwd = winfsp_overlay_map.is_some()
-                || (provider_kind == SnapshotProviderKind::AgentFs
-                    && matches!(
-                        fs_snapshots,
-                        FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
-                    ));
+            let use_workspace_cwd = winfsp_overlay_map.is_some() || agentfs_windows_mode;
             let sandbox_working_dir = if use_workspace_cwd {
                 workspace_path.clone()
             } else {
@@ -1832,12 +1868,7 @@ impl SandboxRunArgs {
             // every write leaks to the host workspace.
             #[allow(unused_mut)]
             let mut interpose_dll_paths: Vec<std::path::PathBuf> = Vec::new();
-            if provider_kind == SnapshotProviderKind::AgentFs
-                && matches!(
-                    fs_snapshots,
-                    FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
-                )
-            {
+            if agentfs_windows_mode {
                 if let Some(shim) = find_agentfs_interpose_shim() {
                     tracing::info!(
                         target: "ah::sandbox::agentfs",
@@ -1909,12 +1940,18 @@ impl SandboxRunArgs {
             // to NTFS (AgentFS.md:127-134 no-passthrough invariant), which
             // is exactly the leak `windows_sandbox_agentfs_auto_does_not_leak_writes`
             // catches when only the AgentfsInterpose branch was wired here.
-            let needs_interpose_plumbing = provider_kind == SnapshotProviderKind::AgentFs
-                && matches!(
-                    fs_snapshots,
-                    FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
-                )
-                && workspace_path != prepared_workspace.exec_path;
+            let needs_interpose_plumbing =
+                agentfs_windows_mode && workspace_path != prepared_workspace.exec_path;
+            // Host-side path of the workspace-scoped TMPDIR created below,
+            // remembered so teardown can remove it again.  The directory is
+            // created on the HOST workspace purely so the logical path
+            // exists for `CreateProcess`; the child's writes into it are
+            // routed through the overlay, so what is left behind on the host
+            // is an empty directory.  Leaving it there dirties the user's
+            // workspace (`.ah-tmp-<pid>/` shows up in `git status
+            // --ignored`, which the benchmark harness's post-run integrity
+            // check treats as a sandbox leak).
+            let mut scoped_tmp_to_cleanup: Option<PathBuf> = None;
             if needs_interpose_plumbing {
                 let daemon = match spawn_windows_interpose_daemon(
                     &workspace_path,
@@ -2051,6 +2088,7 @@ impl SandboxRunArgs {
                             env_vars.retain(|(k, _)| k != key);
                             env_vars.push((key.to_string(), tmp_value.clone()));
                         }
+                        scoped_tmp_to_cleanup = Some(scoped_tmp.clone());
                         tracing::debug!(
                             target: "ah::sandbox::agentfs",
                             tmp = %tmp_value,
@@ -2089,7 +2127,9 @@ impl SandboxRunArgs {
             //   sessions; tests disable it via `AGENTFS_INTERPOSE_SAFETY_NET=0`.
             //
             // Both can never be active simultaneously: the WinFsp overlay
-            // map is only built for `FsSnapshotsType::Agentfs`, and the
+            // map is only built for the WinFsp-transport spellings
+            // (`FsSnapshotsType::Agentfs` and `FsSnapshotsType::AgentfsFuse`,
+            // the latter also reachable as `agentfs-winfsp`), and the
             // safety net is only built for `AgentfsInterpose` (gated by
             // `needs_interpose_plumbing` AND `winfsp_overlay_map.is_none()`).
             let safety_net = if needs_interpose_plumbing && winfsp_overlay_map.is_none() {
@@ -2123,7 +2163,7 @@ impl SandboxRunArgs {
                 );
             }
 
-            let exit_code = if let Some(ref overlay) = winfsp_overlay_map {
+            let launch_outcome = if let Some(ref overlay) = winfsp_overlay_map {
                 ah_sandbox_windows::run_in_job_object_with_dlls_and_winfsp_overlay(
                     &command,
                     &sandbox_working_dir,
@@ -2139,8 +2179,31 @@ impl SandboxRunArgs {
                     &interpose_dll_refs,
                     safety_net.as_ref(),
                 )
+            };
+
+            // Remove the workspace-scoped TMPDIR we materialised on the host
+            // before launching.  Runs on BOTH the success and the
+            // launch-failure path so a failed spawn does not leave
+            // `.ah-tmp-<pid>/` behind in the user's workspace either.
+            if let Some(ref scoped_tmp) = scoped_tmp_to_cleanup {
+                match std::fs::remove_dir_all(scoped_tmp) {
+                    Ok(()) => tracing::debug!(
+                        target: "ah::sandbox::agentfs",
+                        path = %scoped_tmp.display(),
+                        "Removed workspace-scoped temp directory"
+                    ),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => tracing::warn!(
+                        target: "ah::sandbox::agentfs",
+                        path = %scoped_tmp.display(),
+                        error = %err,
+                        "failed to remove workspace-scoped temp directory; it \
+                         will show up as an untracked entry in the host workspace"
+                    ),
+                }
             }
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+            let exit_code = launch_outcome.map_err(|e| anyhow::anyhow!("{e}"))?;
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -5049,7 +5112,13 @@ fn build_winfsp_overlay_device_map(
         }
     }
 
-    let overlay_target = ah_sandbox_windows::nt_symbolic_link_target_for_win32_path(&branch_root);
+    // Device-absolute (`\Device\HarddiskVolumeN\…`), NOT `\??\…`: the
+    // object manager resolves `\??\` against the *calling process's*
+    // device map, which inside the child is the private directory we
+    // are building.  A `\??\C:\…` target therefore re-enters our own
+    // redirect whenever the workspace drive and the mount drive are the
+    // same letter.  See `nt_device_target_for_win32_path`.
+    let overlay_target = ah_sandbox_windows::nt_device_target_for_win32_path(&branch_root);
     // The AgentFS `cleanup_token` on Windows takes the form
     // `agentfs:fuse:<branch-id>:<mount-root>` (see `ah_fs_snapshots::agentfs`),
     // which embeds the drive letter `C:` and its `\` separators. Feeding it

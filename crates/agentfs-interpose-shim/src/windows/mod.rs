@@ -769,6 +769,46 @@ pub fn is_overlay_cache(input: &str) -> bool {
 /// For cases 2 and 3 the correct behavior is passthrough; case 1 goes
 /// to the daemon.  Only case where this returns `true` should the caller
 /// consider M4 write-deny.
+/// Returns true when `input` names a **proper ancestor directory of the
+/// interposed workspace root** (e.g. `D:\`, `D:\ah`, `D:\ah\dev` for a
+/// workspace at `D:\ah\dev\agent-harbor`).
+///
+/// These paths are outside the workspace, so
+/// [`is_outside_workspace_fs_path`] returns `true` for them — but they
+/// must be EXEMPT from the M4 directory-creation deny.  `mkdir -p`
+/// (MSYS/Cygwin `coreutils`, `git`, `cmake`, Rust's
+/// `create_dir_all`, …) walks every ancestor of the target and calls
+/// `CreateDirectoryW` on each one, relying on `ERROR_ALREADY_EXISTS`
+/// to mean "fine, continue".  Denying those calls with
+/// `ERROR_ACCESS_DENIED` breaks every recursive mkdir into the
+/// workspace.
+///
+/// Exempting them costs nothing: the workspace root exists on the host,
+/// so all of its ancestors exist too, and the caller in
+/// `hooks::CreateDirectoryW` answers `ERROR_ALREADY_EXISTS` **without
+/// touching the host filesystem** — it never creates anything.
+pub fn is_workspace_ancestor_dir(input: &str) -> bool {
+    let root = match WORKDIR_ROOT.get() {
+        Some(r) => r,
+        None => return false,
+    };
+    let canonical = match canonicalize_for_daemon(input) {
+        Some(c) => c,
+        None => return false,
+    };
+    let normalized = canonical.replace('\\', "/").to_lowercase();
+    let normalized = normalized.trim_end_matches('/');
+    if normalized.is_empty() {
+        return false;
+    }
+    let root_trimmed = root.trim_end_matches('/');
+    // A *proper* ancestor: the workspace root itself is handled by
+    // `workspace_absolute` (it routes to the daemon), not here.
+    root_trimmed.len() > normalized.len()
+        && root_trimmed.starts_with(normalized)
+        && root_trimmed.as_bytes().get(normalized.len()) == Some(&b'/')
+}
+
 pub fn is_outside_workspace_fs_path(input: &str) -> bool {
     if WORKDIR_ROOT.get().is_none() {
         return false;
@@ -2329,5 +2369,72 @@ mod tests {
 
         // Restore.
         KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(prior, Ordering::Relaxed);
+    }
+
+    // ── M4 directory-creation deny (spec §5.2 row 3) ────────────────
+    //
+    // Directory creation used to be missing from the outside-workspace
+    // write-deny: `CreateDirectoryW` on an out-of-workspace path fell
+    // straight through to the real API and created the directory on
+    // host NTFS (`hook=CreateDirectoryW req=passthrough outcome=ok`),
+    // even though the subsequent file open in that directory was
+    // correctly denied.  The two predicates below are what closes it.
+
+    /// The **proper ancestors** of the workspace root are exempt from
+    /// the deny so `mkdir -p` can walk into the workspace.
+    #[test]
+    fn workspace_ancestors_are_exempt_from_the_write_deny() {
+        ensure_workdir_root_set(r"C:\Windows\System32");
+        let root = WORKDIR_ROOT.get().expect("set above").clone();
+        let root_no_slash = root.trim_end_matches('/').to_string();
+
+        // Every proper ancestor of the configured root must be exempt.
+        let mut cursor = root_no_slash.as_str();
+        let mut checked = 0;
+        while let Some(idx) = cursor.rfind('/') {
+            cursor = &cursor[..idx];
+            if cursor.is_empty() {
+                break;
+            }
+            assert!(
+                is_workspace_ancestor_dir(cursor),
+                "`{cursor}` is a proper ancestor of the workspace root `{root_no_slash}` \
+                 and must be exempt from the M4 directory-creation deny, otherwise \
+                 `mkdir -p` into the workspace fails with ERROR_ACCESS_DENIED"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 1, "expected at least one ancestor to check");
+    }
+
+    /// The workspace root itself is NOT an "ancestor" — it routes to the
+    /// daemon via `workspace_absolute`, and an unrelated outside path is
+    /// neither.
+    #[test]
+    fn non_ancestor_outside_paths_are_not_exempt() {
+        ensure_workdir_root_set(r"C:\Windows\System32");
+        let root = WORKDIR_ROOT.get().expect("set above").clone();
+        let root_no_slash = root.trim_end_matches('/');
+
+        assert!(
+            !is_workspace_ancestor_dir(root_no_slash),
+            "the workspace root is not a *proper* ancestor of itself"
+        );
+        // A sibling of the root, and a nested path under a sibling.
+        for probe in [
+            r"C:\Windows\SysWOW64",
+            r"C:\Users\someone\nimcache\probe_dir",
+        ] {
+            assert!(
+                !is_workspace_ancestor_dir(probe),
+                "`{probe}` is not an ancestor of `{root_no_slash}`; exempting it would \
+                 reopen the CreateDirectoryW passthrough hole"
+            );
+            assert!(
+                is_outside_workspace_fs_path(probe),
+                "`{probe}` must classify as an outside-workspace filesystem path so the \
+                 M4 directory-creation deny fires for it"
+            );
+        }
     }
 }

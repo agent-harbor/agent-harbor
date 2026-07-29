@@ -44,6 +44,12 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+/// `ERROR_ACCESS_DENIED` — the M4 write-deny result.
+const ERROR_ACCESS_DENIED: u32 = 5;
+/// `ERROR_ALREADY_EXISTS` — what the real `CreateDirectoryW` returns for
+/// a directory that is already there.  Used to answer `mkdir -p` walks
+/// over the workspace's own ancestors without touching the host.
+const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -1362,6 +1368,72 @@ stackable_hooks::hook! {
         let abs_path = match workspace_path(&path) {
             Some(p) => p,
             None => {
+                // ── M4 (spec §5.2 row 3, `ReadOnlyPassthrough`) ──────
+                // Directory creation is a WRITE.  Before this branch
+                // existed, an out-of-workspace `mkdir` fell through to
+                // the real `CreateDirectoryW` and created the directory
+                // on host NTFS — visible in the shim log as
+                // `hook=CreateDirectoryW req=passthrough outcome=ok`
+                // — even though the very next `CreateFileW` on a path
+                // inside it was correctly denied.  Directory creation
+                // was simply missing from the write-deny set.
+                //
+                // Order mirrors `nt_hooks::NtCreateFile` exactly:
+                //   blacklist → overlay-cache → carveout → ancestor →
+                //   outside-workspace deny → passthrough.
+                if super::is_blacklisted(&path) {
+                    log_hook_str("CreateDirectoryW", Some(&path), None, "blacklisted", Outcome::Error(ERROR_ACCESS_DENIED));
+                    set_last_error(ERROR_ACCESS_DENIED);
+                    return 0;
+                }
+                // Spec §5.2 row 2: `--overlay` roots sit outside the
+                // workspace but must route through the daemon so the
+                // mkdir copies up into the session backstore instead of
+                // mutating the host cache.
+                if super::is_overlay_cache(&path) {
+                    if let Some(abs) = super::canonicalize_for_daemon(&path) {
+                        let raw_path = path.clone();
+                        let request = Request::mkdir(abs.clone(), 0o755);
+                        return match send_daemon_request(request) {
+                            Some(Ok(Response::Mkdir(_))) => {
+                                log_hook_str("CreateDirectoryW", Some(&raw_path), Some(&abs), "Mkdir", Outcome::Ok);
+                                1
+                            }
+                            Some(Ok(ref resp @ Response::Error(_))) => {
+                                let code = daemon_error_to_win32(resp);
+                                log_hook_str("CreateDirectoryW", Some(&raw_path), Some(&abs), "Mkdir", Outcome::Error(code));
+                                set_last_error(code);
+                                0
+                            }
+                            Some(Ok(_)) | Some(Err(_)) | None => {
+                                log_hook_str("CreateDirectoryW", Some(&raw_path), Some(&abs), "Mkdir", Outcome::Error(ERROR_GEN_FAILURE));
+                                set_last_error(ERROR_GEN_FAILURE);
+                                0
+                            }
+                        };
+                    }
+                }
+                // Spec §5.2 row 4: `--mount-rw` carveouts are the
+                // sanctioned outside-workspace write path.
+                if super::is_carveout(&path) {
+                    log_hook_str("CreateDirectoryW", Some(&path), None, "carveout-passthrough", Outcome::Ok);
+                    return stackable_hooks::call_next!(lpPathName, lpSecurityAttributes);
+                }
+                // `mkdir -p` walks the workspace's own ancestors
+                // (`D:\`, `D:\ah`, `D:\ah\dev`, …).  Those exist on the
+                // host by construction, so answer exactly what the real
+                // API would — ERROR_ALREADY_EXISTS — WITHOUT calling it.
+                // Nothing is created; the recursive mkdir proceeds.
+                if super::is_workspace_ancestor_dir(&path) {
+                    log_hook_str("CreateDirectoryW", Some(&path), None, "workspace-ancestor", Outcome::Error(ERROR_ALREADY_EXISTS));
+                    set_last_error(ERROR_ALREADY_EXISTS);
+                    return 0;
+                }
+                if super::is_outside_workspace_fs_path(&path) {
+                    log_hook_str("CreateDirectoryW", Some(&path), None, "ro-passthrough-write-deny", Outcome::Error(ERROR_ACCESS_DENIED));
+                    set_last_error(ERROR_ACCESS_DENIED);
+                    return 0;
+                }
                 log_hook_str("CreateDirectoryW", Some(&path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(lpPathName, lpSecurityAttributes);
             }
