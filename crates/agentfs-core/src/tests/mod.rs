@@ -40,6 +40,243 @@ fn test_core() -> FsCore {
     FsCore::new(config).unwrap()
 }
 
+/// A storage backend that can hold one `write` inside the backend, so a test
+/// can observe what the rest of the filesystem is able to do meanwhile.
+///
+/// Everything else delegates to a real `InMemoryBackend`.
+struct GatedBackend {
+    inner: crate::storage::InMemoryBackend,
+    /// Signalled once a write has entered the backend.
+    entered: std::sync::mpsc::SyncSender<()>,
+    /// The gated call returns only after this is unlocked by the test.
+    release: std::sync::Arc<std::sync::Mutex<()>>,
+    /// Gate `read` instead of `write`.
+    gate_reads: bool,
+}
+
+impl crate::storage::StorageBackend for GatedBackend {
+    // `FsResult`/`ContentId` come from the crate root rather than this module's
+    // glob import, which only re-exports the vfs surface.
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn read(
+        &self,
+        id: crate::types::ContentId,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> crate::error::FsResult<usize> {
+        if self.gate_reads {
+            let _ = self.entered.try_send(());
+            let _blocked = self.release.lock().unwrap();
+        }
+        self.inner.read(id, offset, buf)
+    }
+    fn write(
+        &self,
+        id: crate::types::ContentId,
+        offset: u64,
+        data: &[u8],
+    ) -> crate::error::FsResult<usize> {
+        // Announce that we are inside the backend, then block. This stands in
+        // for any slow storage I/O — a large `write_all` to the HostFs
+        // backstore, a stalled disk, or an overlay lower path that re-enters
+        // the same FSKit volume.
+        if !self.gate_reads {
+            let _ = self.entered.try_send(());
+            let _blocked = self.release.lock().unwrap();
+        }
+        self.inner.write(id, offset, data)
+    }
+    fn truncate(&self, id: crate::types::ContentId, new_len: u64) -> crate::error::FsResult<()> {
+        self.inner.truncate(id, new_len)
+    }
+    fn allocate(&self, initial: &[u8]) -> crate::error::FsResult<crate::types::ContentId> {
+        self.inner.allocate(initial)
+    }
+    fn clone_cow(
+        &self,
+        base: crate::types::ContentId,
+    ) -> crate::error::FsResult<crate::types::ContentId> {
+        self.inner.clone_cow(base)
+    }
+    fn seal(&self, id: crate::types::ContentId) -> crate::error::FsResult<()> {
+        self.inner.seal(id)
+    }
+}
+
+/// A write must not stall unrelated filesystem operations.
+///
+/// Regression test for the macOS/FSKit "wedge": `FsCore::write` used to hold
+/// the process-global `nodes` (and `branches`) mutex across
+/// `StorageBackend::write`. Because that is real blocking I/O, every other
+/// operation on the volume — getattr, lookup, readdir — queued behind it, and
+/// a single slow or re-entrant write deadlocked the whole FSKit extension:
+/// `mount`, `ps` and `find` would hang in the kernel with no way to recover
+/// short of killing the extension.
+///
+/// Here one write is parked inside the backend while we getattr a *different*
+/// file. With the global lock held across I/O this never returns; the bounded
+/// wait turns that hang into a failure instead of an indefinitely stuck test.
+#[test]
+fn write_does_not_block_unrelated_operations() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let release = Arc::new(Mutex::new(()));
+
+    let mut config = FsConfig::default();
+    config.security.enforce_posix_permissions = false;
+    let storage = Arc::new(GatedBackend {
+        inner: crate::storage::InMemoryBackend::new(),
+        entered: entered_tx,
+        release: Arc::clone(&release),
+        gate_reads: false,
+    });
+    let core =
+        Arc::new(FsCore::new_with_storage(config, storage).expect("core with gated storage"));
+    let pid = PID::new(7);
+
+    // Two independent files: one we will block a write on, one we only stat.
+    let blocked = core
+        .create(&pid, Path::new("/blocked.bin"), &rw_create())
+        .expect("create blocked target");
+    let bystander = core
+        .create(&pid, Path::new("/bystander.txt"), &rw_create())
+        .expect("create bystander");
+    core.close(&pid, bystander).expect("close bystander handle");
+
+    // Hold the gate so the writer parks inside the backend.
+    let gate = release.lock().unwrap();
+
+    let writer = {
+        let core = Arc::clone(&core);
+        std::thread::spawn(move || {
+            let pid = PID::new(7);
+            core.write(&pid, blocked, 0, b"payload").expect("blocked write");
+        })
+    };
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("writer should reach the storage backend");
+
+    // The writer is now inside storage I/O. An unrelated getattr must still be
+    // serviceable — this is the property whose absence wedges the extension.
+    let (probe_tx, probe_rx) = mpsc::channel();
+    {
+        let core = Arc::clone(&core);
+        std::thread::spawn(move || {
+            let pid = PID::new(7);
+            let result = core.getattr(&pid, Path::new("/bystander.txt"));
+            let _ = probe_tx.send(result.map(|attrs| attrs.len));
+        });
+    }
+
+    let probed = probe_rx.recv_timeout(Duration::from_secs(10)).expect(
+        "getattr on an unrelated file must not wait for another file's storage write \
+         (a global lock held across storage I/O is what deadlocks the FSKit extension)",
+    );
+    assert!(probed.is_ok(), "unrelated getattr failed: {probed:?}");
+
+    // Let the write finish and confirm it still completed correctly.
+    drop(gate);
+    writer.join().expect("writer thread panicked");
+    let attrs = core.getattr(&pid, Path::new("/blocked.bin")).expect("stat blocked target");
+    assert_eq!(attrs.len, b"payload".len() as u64, "write must still land");
+}
+
+/// A read must not stall unrelated filesystem operations either.
+///
+/// Same defect as [`write_does_not_block_unrelated_operations`], on the read
+/// path: `FsCore::read` used to hold both `handles` and `nodes` across
+/// `StorageBackend::read`. A compile-heavy workload reads far more than it
+/// writes, so this path is at least as capable of wedging the extension.
+#[test]
+fn read_does_not_block_unrelated_operations() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let release = Arc::new(Mutex::new(()));
+
+    let mut config = FsConfig::default();
+    config.security.enforce_posix_permissions = false;
+    let storage = Arc::new(GatedBackend {
+        inner: crate::storage::InMemoryBackend::new(),
+        entered: entered_tx,
+        release: Arc::clone(&release),
+        gate_reads: true,
+    });
+    let core =
+        Arc::new(FsCore::new_with_storage(config, storage).expect("core with gated storage"));
+    let pid = PID::new(9);
+
+    // Seed a file with content, then reopen it for reading.
+    let seeded = core
+        .create(&pid, Path::new("/payload.bin"), &rw_create())
+        .expect("create read target");
+    core.write(&pid, seeded, 0, b"content").expect("seed content");
+    core.close(&pid, seeded).expect("close seed handle");
+
+    let bystander = core
+        .create(&pid, Path::new("/bystander.txt"), &rw_create())
+        .expect("create bystander");
+    core.close(&pid, bystander).expect("close bystander handle");
+
+    let reader_handle = core
+        .open(
+            &pid,
+            Path::new("/payload.bin"),
+            &OpenOptions {
+                read: true,
+                write: false,
+                create: false,
+                truncate: false,
+                append: false,
+                share: vec![ShareMode::Read, ShareMode::Write],
+                stream: None,
+            },
+        )
+        .expect("open for read");
+
+    let gate = release.lock().unwrap();
+
+    let reader = {
+        let core = Arc::clone(&core);
+        std::thread::spawn(move || {
+            let pid = PID::new(9);
+            let mut buf = [0u8; 7];
+            core.read(&pid, reader_handle, 0, &mut buf).expect("gated read");
+            buf
+        })
+    };
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("reader should reach the storage backend");
+
+    let (probe_tx, probe_rx) = mpsc::channel();
+    {
+        let core = Arc::clone(&core);
+        std::thread::spawn(move || {
+            let pid = PID::new(9);
+            let result = core.getattr(&pid, Path::new("/bystander.txt"));
+            let _ = probe_tx.send(result.map(|attrs| attrs.len));
+        });
+    }
+
+    let probed = probe_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("getattr on an unrelated file must not wait for another file's storage read");
+    assert!(probed.is_ok(), "unrelated getattr failed: {probed:?}");
+
+    drop(gate);
+    let buf = reader.join().expect("reader thread panicked");
+    assert_eq!(&buf, b"content", "read must still return the right bytes");
+}
+
 fn test_core_with_max_open_handles(max_open_handles: u32) -> FsCore {
     let mut config = FsConfig::default();
     config.limits.max_open_handles = max_open_handles;
