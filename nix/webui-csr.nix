@@ -83,6 +83,19 @@ let
     cp ${../tsconfig.eslint.json} "$out/tsconfig.eslint.json"
     cp -a ${../.yarn} "$out/.yarn"
     ${copyMemberSources}
+    # `webui/app/scripts/build-csr.sh` hard-requires this checkout-scoped mutex
+    # at `../../scripts/webui-build-lock.sh` and invokes it unconditionally, so
+    # without it the builder dies with exit 127 ("No such file or directory")
+    # before any bundling happens. It lives outside every workspace member, so
+    # `copyMemberSources` above does not bring it in. Copied as a single file
+    # rather than the whole `scripts/` tree so unrelated script edits do not
+    # invalidate this derivation.
+    #
+    # The mutex is inert here — each Nix build already gets a private tree, so
+    # there is no concurrent writer to serialize against — but keeping the file
+    # present means `build-csr.sh` stays identical inside and outside Nix.
+    mkdir -p "$out/scripts"
+    cp ${../scripts/webui-build-lock.sh} "$out/scripts/webui-build-lock.sh"
     # platform submodule workspace member (full source)
     cp -a ${inputs.platform} "$out/platform"
     chmod -R u+w "$out"

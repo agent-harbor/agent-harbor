@@ -419,7 +419,23 @@ fn test_click_to_open_in_viewer_spawns_editor_command_in_pane_pty() {
 
     // Pump the pane's PTY until the spawned command's marker output is folded into
     // its terminal state — proof the editor command really ran inside the pane.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    //
+    // This budget covers a real process spawn, not just the pump loop: the editor
+    // stand-in has to be fork/exec'd into the pane's PTY before it can emit
+    // anything. On macOS that path goes through the SIP-protected shell, whose
+    // exec incurs code-signature validation, and this binary is NOT in nextest's
+    // `host-interactive-e2e` group (its sibling `e2e_click_to_open` is), so it
+    // runs at full workspace parallelism. Under a saturated runner the spawn
+    // alone can outlast a 5s budget — that is what failed here, at 10.5s wall
+    // with the old value, while the same test passes in 0.55s in isolation.
+    //
+    // 20s absorbs that scheduling latency and still leaves wide margin under
+    // nextest's 60s hard kill for this profile (30s slow-timeout x 2), so a real
+    // regression — the editor never spawning, or spawning without a PTY — still
+    // fails here on the assertion below rather than as an opaque termination.
+    // Lengthening it cannot mask a defect: the marker is emitted only by the
+    // spawned process, so no amount of waiting invents one.
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut pane_text = String::new();
     let mut found = false;
     while Instant::now() < deadline {

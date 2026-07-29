@@ -295,8 +295,21 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
 
+      # Cheap fail-fast (lockfile parsing only, no build) ahead of the ~15min
+      # test leg. The two workspaces resolve dependencies against separate
+      # lockfiles, so a submodule bump can land a platform lockfile that
+      # disagrees with ours; both sides still build and test happily, which is
+      # what makes it worth asserting explicitly.
+      - name: Check workspace dependency alignment
+        run: just check-workspace-dep-alignment
+
+      # AH_REQUIRE_PLATFORM=1 turns "submodule absent" into a hard failure. This
+      # job exists solely to run those tests, so a checkout that silently failed
+      # to fetch the private submodule must not report success having run none.
       - name: Run commercial platform tests against real Postgres
         run: just test-platform
+        env:
+          AH_REQUIRE_PLATFORM: '1'
 
   # Gate job: single stable check name for branch protection.
   # Adding or removing test shards only requires changing LINUX_SHARDS above;

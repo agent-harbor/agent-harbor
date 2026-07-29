@@ -18,6 +18,7 @@
 
 import { test, expect, Page } from '@playwright/test';
 import { apiKeysFixtureTenantId } from '../../test-helpers/admin-api-fixtures';
+import { installClipboardSpy } from '../../test-helpers/clipboard';
 
 // These tests drive the real Admin API backend (crates/ah-admin-api), which
 // start-servers.sh boots alongside the mock REST API.
@@ -177,9 +178,11 @@ test.describe('API Key Rotation', () => {
     await expect(keyInput).toHaveValue(/^ah_/);
   });
 
-  test('should copy key to clipboard', async ({ page, context }) => {
-    // Grant clipboard permissions
-    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  test('should copy key to clipboard', async ({ page }) => {
+    // Record clipboard writes instead of granting clipboard permissions:
+    // `grantPermissions(['clipboard-read', ...])` is Chromium-only and throws
+    // on Firefox, which is what macOS runs. See test-helpers/clipboard.ts.
+    const clipboard = await installClipboardSpy(page);
 
     await navigateToApiKeys(page, testTenantId);
 
@@ -191,11 +194,20 @@ test.describe('API Key Rotation', () => {
     // Wait for key to be displayed
     await expect(page.locator('text=API Key Created')).toBeVisible({ timeout: 10000 });
 
+    // The plaintext key is returned exactly once, at create time.
+    const shownKey = await page.locator('input[readonly]').inputValue();
+    expect(shownKey).toMatch(/^ah_/);
+
     // Click copy button
     await page.click('button:has-text("Copy")');
 
     // Verify copied feedback
     await expect(page.locator('text=Copied!')).toBeVisible();
+
+    // ...and that the *correct* value reached the clipboard. Asserting only the
+    // "Copied!" label would pass even if the copy path wrote the wrong key, or
+    // nothing at all.
+    expect(await clipboard.lastWrite()).toBe(shownKey);
   });
 
   test('should warn when dismissing without copying', async ({ page }) => {
@@ -218,8 +230,11 @@ test.describe('API Key Rotation', () => {
     await page.click('button:has-text("Close Anyway")');
   });
 
-  test('should show key in list after creation', async ({ page, context }) => {
-    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  test('should show key in list after creation', async ({ page }) => {
+    // Clicking Copy below arms `keyCopied`, which suppresses the
+    // "not copied" confirm on dismiss. Stub the clipboard rather than granting
+    // Chromium-only permissions (see test-helpers/clipboard.ts).
+    await installClipboardSpy(page);
     await navigateToApiKeys(page, testTenantId);
 
     const keyDescription = `List Test ${Date.now()}`;
@@ -239,8 +254,9 @@ test.describe('API Key Rotation', () => {
     await expect(page.locator('text=Active').first()).toBeVisible();
   });
 
-  test('should revoke API key', async ({ page, context }) => {
-    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  test('should revoke API key', async ({ page }) => {
+    // Same rationale as above: the Copy click only arms `keyCopied`.
+    await installClipboardSpy(page);
     await navigateToApiKeys(page, testTenantId);
 
     // First create a key

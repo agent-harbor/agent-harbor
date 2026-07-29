@@ -2929,7 +2929,23 @@ cat > "$sessions/rollout-parent.jsonl" <<'JSON'
 {"timestamp":"2026-07-11T00:00:01.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"parent-turn","last_agent_message":"done"}}
 JSON
 printf 'parent task_complete written\n' >> "$TEST_LOG"
-sleep 60
+# Hang effectively forever, then exit NON-zero. Both halves matter:
+#
+#  * the sleep is what makes this the "child hangs" case at all, and
+#  * the non-zero exit is what keeps the test honest. The assertion below
+#    is `code == 0`, so if the sleep were ever short enough to elapse
+#    within the harness deadline, a plain `exit 0` would satisfy that
+#    assertion by *natural child completion* — the supervisor's
+#    termination path would never run and the test would pass while
+#    proving nothing. With `exit 17`, a 0 can only originate from the
+#    supervisor deciding the parent task_complete means success.
+#
+# 120s only needs to comfortably exceed the harness deadline below (45s);
+# it is deliberately not larger, so that if the supervisor's kill path ever
+# does fail, the orphaned child on this shared runner is bounded at two
+# minutes rather than ten.
+sleep 120
+exit 17
 "#,
         )
         .unwrap();
@@ -2944,8 +2960,23 @@ sleep 60
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
+        // The supervisor's own reaction budget is tiny (20ms poll + 50ms exit
+        // grace + 500ms kill grace). This deadline is NOT that budget: it also
+        // has to cover getting the fake child running at all, and on macOS that
+        // means a cold `posix_spawn` + `execve` of the SIP-protected `/bin/sh`
+        // (AMFI/syspolicyd signature validation) plus first-exec evaluation of a
+        // script created milliseconds earlier. Under a saturated runner that
+        // routinely costs several seconds, which is what made the previous 5s
+        // deadline fail here at 5.08s while the supervisor logic was fine.
+        //
+        // 45s is generous enough to absorb that scheduling latency, and stays
+        // below nextest's 60s hard kill for this profile (30s slow-timeout x 2)
+        // so a genuine supervisor hang still surfaces as this test's own
+        // assertion rather than an opaque harness termination. Correctness does
+        // not rest on this number: the child exits 17 after `sleep 600`, so no
+        // deadline can turn "child finished on its own" into a passing run.
         let code = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(45),
             run_codex_exec_with_completion_supervision(
                 cmd,
                 codex_home,

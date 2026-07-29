@@ -583,7 +583,7 @@ telegram-bot-stats:
 # that hole.
 
 # Check Rust code for compilation errors (both workspaces)
-check:
+check: check-workspace-dep-alignment
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
@@ -599,11 +599,10 @@ check:
 # different versions on each side — both workspaces build and test happily — so
 # this asserts it explicitly. Lockfile-only; reads no network and builds nothing.
 #
-# NOT yet a prerequisite of `check`, deliberately. It compares against whatever
-# platform commit the gitlink pins, so wiring it in before the pin points at an
-# aligned platform commit would fail every parent PR for a reason unrelated to
-# that PR. Make it a `check:` dependency (and a CI step) in the SAME commit that
-# bumps the pin onto the aligned commit.
+# It compares against whatever platform commit the gitlink pins, so it belongs
+# with the pin: a submodule bump that lands a platform lockfile disagreeing with
+# ours fails `check` immediately rather than months later as an inexplicable
+# runtime difference between what platform CI tested and what we ship.
 
 # Assert boundary-crossing deps resolve identically in both Cargo workspaces
 check-workspace-dep-alignment:
@@ -724,7 +723,11 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
     set -uo pipefail
     status=0
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
-    if [ "$status" -eq 4 ]; then
+    # Only fall through when there is actually a second workspace to search.
+    # Without the `-f` guard an absent submodule would turn nextest's exit 4
+    # ("no tests to run") into the no-op success of `test-platform-impl`, so a
+    # typo'd test name would report GREEN having run nothing at all.
+    if [ "$status" -eq 4 ] && [ -f "{{commercial-manifest}}" ]; then
       echo "No match in this workspace — retrying in the commercial platform workspace..."
       status=0
       just test-platform-single {{args}} || status=$?
@@ -781,6 +784,15 @@ test-platform-impl profile *args:
     #!/usr/bin/env bash
     set -uo pipefail
     if [ ! -f "{{commercial-manifest}}" ]; then
+      # Skipping is right for a developer without submodule access, but WRONG
+      # for a job that exists to run these tests: a checkout that silently
+      # failed to fetch the submodule would otherwise report success having run
+      # nothing. Anything that requires the platform sets AH_REQUIRE_PLATFORM=1.
+      if [ "${AH_REQUIRE_PLATFORM:-}" = "1" ]; then
+        echo "ERROR: AH_REQUIRE_PLATFORM=1 but platform/ is not checked out." >&2
+        echo "       The submodule failed to initialize; refusing to pass vacuously." >&2
+        exit 1
+      fi
       echo "platform/ submodule not checked out — skipping commercial platform tests."
       echo "  run: git submodule update --init platform"
       exit 0
@@ -2739,9 +2751,18 @@ webui-build-static:
 # admin/portal API. start-servers.sh launches target/debug/mock_server and
 # target/debug/ah-admin-api; the latter serves /admin and /portal, which the
 # SolidStart dev server proxies to (see webui/app/app.config.ts).
+#
+# `ah` is built here too, even though start-servers.sh never launches it:
+# complete-rest-m66-task-details-ah-browser.spec.ts shells out to it, and its
+# `cargo run --bin ah` fallback would otherwise link the binary *between*
+# seeding the shared `default` mock tenant and navigating. On a cold tree that
+# is a ~3min window, and the M66 fixtures must live in `default` because the
+# /tasks/:id route does not propagate `?org_id=`, so any parallel spec's
+# TestContext.cleanup() resets the tenant and wipes them mid-window.
 webui-build-mock:
     cargo build -p ah-rest-server --bin mock_server
     cargo build -p ah-admin-api --bin ah-admin-api
+    cargo build -p ah-cli --bin ah
 
 # Run WebUI development server
 webui-dev:

@@ -383,6 +383,13 @@ pub enum PathCategory {
 }
 
 /// The main filesystem core implementation
+/// Identifies one stream: the node it belongs to plus the stream name
+/// (the default data stream, or a named alternate data stream).
+type StreamKey = (NodeId, String);
+
+/// Serializes writes to a single stream. See [`FsCore::stream_write_locks`].
+type StreamWriteLock = Arc<Mutex<()>>;
+
 pub struct FsCore {
     config: FsConfig,
     storage: Arc<dyn StorageBackend>,
@@ -406,6 +413,25 @@ pub struct FsCore {
     process_parents: Mutex<HashMap<u32, u32>>,                  // Child PID -> parent PID
     process_dirfd_mappings: Mutex<HashMap<u32, DirfdMapping>>, // Process ID -> directory fd mappings
     locks: Mutex<LockManager>,                                 // Byte-range lock manager
+    /// Per-stream write serialization, so a write never has to hold a
+    /// process-global lock across blocking storage I/O.
+    ///
+    /// `nodes` protects the node MAP. Holding it across
+    /// `StorageBackend::write` (a real `seek`+`write_all` on the HostFs
+    /// backend) makes every unrelated operation on the volume — getattr,
+    /// lookup, readdir, resolve — queue behind that I/O, and turns any slow
+    /// or re-entrant write into a whole-filesystem deadlock. On macOS/FSKit
+    /// that is the "wedge": `mount`, `ps` and `find` block in the kernel
+    /// because the extension's threads are all parked on one mutex.
+    ///
+    /// Writes to the SAME stream must still be serialized, because POSIX
+    /// `O_APPEND` has to pick EOF and write there as one atomic step, and
+    /// because two concurrent first-writes must not each copy-on-write the
+    /// same shared content. This map provides exactly that scope and no more.
+    ///
+    /// Lock order is always: this stream lock FIRST, then `nodes` briefly.
+    /// Never acquire a stream lock while holding `nodes`.
+    stream_write_locks: Mutex<HashMap<StreamKey, StreamWriteLock>>,
     #[cfg(feature = "events")]
     event_subscriptions: Mutex<HashMap<SubscriptionId, Arc<dyn EventSink>>>,
     permissions_tracing_enabled: bool,
@@ -481,6 +507,7 @@ impl FsCore {
             locks: Mutex::new(LockManager {
                 locks: HashMap::new(),
             }),
+            stream_write_locks: Mutex::new(HashMap::new()),
             #[cfg(feature = "events")]
             event_subscriptions: Mutex::new(HashMap::new()),
             permissions_tracing_enabled: std::env::var("AGENTFS_TRACE_PERMISSIONS")
@@ -570,6 +597,7 @@ impl FsCore {
             locks: Mutex::new(LockManager {
                 locks: HashMap::new(),
             }),
+            stream_write_locks: Mutex::new(HashMap::new()),
             #[cfg(feature = "events")]
             event_subscriptions: Mutex::new(HashMap::new()),
             permissions_tracing_enabled: std::env::var("AGENTFS_TRACE_PERMISSIONS")
@@ -7714,42 +7742,54 @@ impl FsCore {
         offset: u64,
         buf: &mut [u8],
     ) -> FsResult<usize> {
-        let handles = self.handles.lock().unwrap();
-        let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+        let (node_id, stream_name) = {
+            let handles = self.handles.lock().unwrap();
+            let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
 
-        // Ensure this is a file handle
-        let options = match &handle.kind {
-            HandleType::File { options, .. } => options,
-            HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+            // Ensure this is a file handle
+            let options = match &handle.kind {
+                HandleType::File { options, .. } => options,
+                HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+            };
+
+            // POSIX semantics: open(2) checked the file's mode against the
+            // requested access at open time. Once the handle exists with
+            // `options.read = true`, subsequent reads through it succeed even
+            // if the file's mode is later tightened (this matches the kernel
+            // behaviour every other Unix filesystem provides). The handle's
+            // own read flag below is the authoritative check.
+            let _ = pid;
+
+            if !options.read {
+                return Err(FsError::AccessDenied);
+            }
+
+            (handle.node_id, Self::get_stream_name(handle).to_string())
         };
 
-        // POSIX semantics: open(2) checked the file's mode against the
-        // requested access at open time. Once the handle exists with
-        // `options.read = true`, subsequent reads through it succeed even
-        // if the file's mode is later tightened (this matches the kernel
-        // behaviour every other Unix filesystem provides). The handle's
-        // own read flag below is the authoritative check.
-        let _ = pid;
+        // Resolve the content id under `nodes`, then release it. As with
+        // `write`, `StorageBackend::read` is real blocking I/O (a `seek` +
+        // `read` on the HostFs backstore), and holding a process-global lock
+        // across it makes every other operation on the volume queue behind it
+        // — the deadlock that wedges the macOS FSKit extension.
+        let content_id = {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
 
-        if !options.read {
-            return Err(FsError::AccessDenied);
-        }
-
-        let stream_name = Self::get_stream_name(handle);
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&handle.node_id).ok_or(FsError::NotFound)?;
-
-        match &node.kind {
-            NodeKind::File { streams } => {
-                if let Some(stream) = streams.get(stream_name) {
-                    self.storage.read(stream.content_id, offset, buf)
-                } else {
-                    Err(FsError::NotFound) // Stream doesn't exist
+            match &node.kind {
+                NodeKind::File { streams } => {
+                    streams
+                        .get(&stream_name)
+                        .map(|stream| stream.content_id)
+                        .ok_or(FsError::NotFound)? // Stream doesn't exist
                 }
+                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                // Symlinks are not readable like files
+                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
             }
-            NodeKind::Directory { .. } => Err(FsError::IsADirectory),
-            NodeKind::Symlink { .. } => Err(FsError::InvalidArgument), // Symlinks are not readable like files
-        }
+        };
+
+        self.storage.read(content_id, offset, buf)
     }
 
     pub fn write(
@@ -7796,53 +7836,116 @@ impl FsCore {
         // git creates pack files with mode 0444 to mark them immutable
         // after fetch, but writes the data first).
 
+        // Validate the branch, then release `branches` immediately. Nothing
+        // below needs it, and holding it across the write would couple every
+        // write to every branch operation on the volume.
         let current_branch_id = self.branch_for_process(pid);
-        let _branches = self.branches.lock().unwrap();
-        let _branch = _branches.get(&current_branch_id).ok_or(FsError::NotFound)?;
+        {
+            let branches = self.branches.lock().unwrap();
+            branches.get(&current_branch_id).ok_or(FsError::NotFound)?;
+        }
 
-        // Serialize data placement with stream metadata. In append mode the
-        // caller-provided offset is only advisory: POSIX O_APPEND requires
-        // selecting the current EOF and writing there as one atomic operation.
-        // Keeping copy-on-write, EOF selection, storage mutation, and size
-        // update under the node lock also prevents concurrent first writes from
-        // cloning the same shared stream twice and losing one clone.
-        let written = {
-            let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        // Serialize writes to THIS stream, and only this stream. That is the
+        // real requirement: POSIX O_APPEND must select EOF and write there
+        // atomically, and two concurrent first writes must not each
+        // copy-on-write the same shared content and lose one clone.
+        //
+        // Doing it with `nodes` instead — as this function used to — also
+        // serialized every unrelated operation on the volume behind each
+        // write's blocking storage I/O, which is what deadlocks the macOS
+        // FSKit extension (`mount`/`ps` hang) under a write-heavy workload.
+        let stream_lock = self.stream_write_lock(node_id, &stream_name);
+        let _stream_guard = stream_lock.lock().unwrap();
 
-            match &mut node.kind {
-                NodeKind::File { streams } => {
-                    if !streams.contains_key(&stream_name) {
-                        let new_content_id = self.storage.allocate(&[])?;
-                        streams.insert(stream_name.clone(), StreamState::new(new_content_id, 0));
-                    }
-                    let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
-
-                    if self.is_content_shared(entry) {
-                        let new_content_id = self.storage.clone_cow(entry.content_id)?;
-                        entry.content_id = new_content_id;
-                    }
-                    entry.mark_dirty();
-
-                    let effective_offset = if append { entry.size } else { offset };
-                    let written = self.storage.write(entry.content_id, effective_offset, data)?;
-                    entry.size = std::cmp::max(entry.size, effective_offset + written as u64);
-
-                    let (sec, nsec) = Self::current_time_components();
-                    node.times.mtime = sec;
-                    node.times.mtime_nsec = nsec;
-                    node.times.ctime = sec;
-                    node.times.ctime_nsec = nsec;
-                    if let Some(user_ref) = user.as_ref() {
-                        Self::clear_setid_bits_after_unprivileged_write(node, user_ref);
-                    }
-
-                    written
-                }
+        // Phase 1 — metadata only, under `nodes`. Establishes the stream and
+        // picks the offset. No storage I/O happens while the map is locked.
+        let existing = {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            match &node.kind {
+                NodeKind::File { streams } => streams
+                    .get(&stream_name)
+                    .map(|entry| (entry.content_id, entry.size, self.is_content_shared(entry))),
                 NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
                 NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
             }
         };
+
+        let (content_id_before_cow, current_size, needs_cow) = match existing {
+            Some(found) => found,
+            None => {
+                // First write to this stream. `allocate(&[])` creates the
+                // backing object, so it is storage I/O and stays outside the
+                // map lock; the stream lock makes the create-then-insert safe.
+                let new_content_id = self.storage.allocate(&[])?;
+                let mut nodes = self.nodes.lock().unwrap();
+                let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+                match &mut node.kind {
+                    NodeKind::File { streams } => {
+                        let entry = streams
+                            .entry(stream_name.clone())
+                            .or_insert_with(|| StreamState::new(new_content_id, 0));
+                        (entry.content_id, entry.size, self.is_content_shared(entry))
+                    }
+                    NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                    NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
+                }
+            }
+        };
+
+        // O_APPEND: EOF is selected here, under the stream lock, so it stays
+        // atomic with the write below even though `nodes` is not held.
+        let effective_offset = if append { current_size } else { offset };
+
+        // Phase 2 — copy-on-write break, outside `nodes`. Safe because the
+        // stream lock is held, so no other writer can observe or duplicate it.
+        // `clone_cow` can copy the whole object on backends without reflink,
+        // which is exactly the kind of work that must not pin a global lock.
+        let content_id = if needs_cow {
+            let new_content_id = self.storage.clone_cow(content_id_before_cow)?;
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            match &mut node.kind {
+                NodeKind::File { streams } => {
+                    let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
+                    entry.content_id = new_content_id;
+                }
+                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
+            }
+            new_content_id
+        } else {
+            content_id_before_cow
+        };
+
+        // Phase 3 — the blocking storage write, holding NO global lock.
+        let written = self.storage.write(content_id, effective_offset, data)?;
+
+        // Phase 4 — publish the new size and timestamps under `nodes` again.
+        // Size is updated only after the bytes are durable in the backend, so a
+        // concurrent reader never sees a length covering unwritten bytes.
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            match &mut node.kind {
+                NodeKind::File { streams } => {
+                    let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
+                    entry.mark_dirty();
+                    entry.size = std::cmp::max(entry.size, effective_offset + written as u64);
+                }
+                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
+            }
+
+            let (sec, nsec) = Self::current_time_components();
+            node.times.mtime = sec;
+            node.times.mtime_nsec = nsec;
+            node.times.ctime = sec;
+            node.times.ctime_nsec = nsec;
+            if let Some(user_ref) = user.as_ref() {
+                Self::clear_setid_bits_after_unprivileged_write(node, user_ref);
+            }
+        }
 
         #[cfg(feature = "events")]
         if written > 0 {
@@ -8143,6 +8246,19 @@ impl FsCore {
     /// Check if a stream is currently shared (clean) and requires CoW before writing.
     fn is_content_shared(&self, stream: &StreamState) -> bool {
         stream.is_clean()
+    }
+
+    /// Get (creating if needed) the write-serialization lock for one stream.
+    ///
+    /// Returns an owned handle so the caller can drop the map lock before
+    /// acquiring the stream lock — holding the map while blocking on a stream
+    /// would just reintroduce a global choke point.
+    fn stream_write_lock(&self, node_id: NodeId, stream_name: &str) -> StreamWriteLock {
+        let mut table = self.stream_write_locks.lock().unwrap();
+        table
+            .entry((node_id, stream_name.to_string()))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Check if two lock ranges overlap

@@ -1237,6 +1237,7 @@
     "libseccomp",
     "libsecinit",
     "libsecret",
+    "libsqlite",
     "libstdc",
     "libsystem",
     "libtest",
