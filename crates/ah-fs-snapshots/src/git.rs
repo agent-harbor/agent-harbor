@@ -9,8 +9,8 @@
 //! git worktrees for efficient workspace management.
 
 use ah_fs_snapshots_traits::{
-    FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotProviderKind,
-    SnapshotRef, WorkingCopyMode,
+    FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotFileScope,
+    SnapshotOptions, SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -636,6 +636,7 @@ impl GitProvider {
         worktree_repo: &Path,
         shadow_repo: &Path,
         label: Option<&str>,
+        options: SnapshotOptions,
     ) -> Result<String> {
         // Get the current HEAD commit from worktree repo
         let head_commit = Self::git_command()
@@ -661,7 +662,7 @@ impl GitProvider {
         // separate index; if the worktree remains unstable, the final failure
         // is returned to the caller.
         let tree_hash = retry_snapshot_staging(|| {
-            self.stage_snapshot_tree_once(worktree_repo, shadow_repo, &head_commit)
+            self.stage_snapshot_tree_once(worktree_repo, shadow_repo, &head_commit, options)
         })
         .map_err(GitStagingFailure::into_provider_error)?;
 
@@ -711,6 +712,7 @@ impl GitProvider {
         worktree_repo: &Path,
         shadow_repo: &Path,
         head_commit: &str,
+        options: SnapshotOptions,
     ) -> std::result::Result<String, GitStagingFailure> {
         // Git updates an index by renaming `<index>.lock` over the index path.
         // Use a non-existent path instead of an open NamedTempFile so Windows
@@ -728,13 +730,13 @@ impl GitProvider {
             .stderr(Stdio::piped());
         Self::run_snapshot_staging_command(GitStagingStep::ReadTree, &mut read_tree)?;
 
-        let add_mode = if self.include_untracked {
-            "--all"
-        } else {
-            "--update"
+        let add_args: &[&str] = match options.file_scope {
+            SnapshotFileScope::All => &["add", "--all", "--force"],
+            SnapshotFileScope::ProviderDefault if self.include_untracked => &["add", "--all"],
+            SnapshotFileScope::ProviderDefault => &["add", "--update"],
         };
         let mut add = Self::git_command();
-        add.args(["add", add_mode])
+        add.args(add_args)
             .current_dir(worktree_repo)
             .env("GIT_INDEX_FILE", &temp_index_path)
             .stdout(Stdio::null())
@@ -1116,8 +1118,18 @@ impl FsSnapshotProvider for GitProvider {
     }
 
     fn snapshot_now(&self, ws: &PreparedWorkspace, label: Option<&str>) -> Result<SnapshotRef> {
+        self.snapshot_now_with_options(ws, label, SnapshotOptions::default())
+    }
+
+    fn snapshot_now_with_options(
+        &self,
+        ws: &PreparedWorkspace,
+        label: Option<&str>,
+        options: SnapshotOptions,
+    ) -> Result<SnapshotRef> {
         let shadow_repo = self.ensure_shadow_repo(&ws.exec_path)?;
-        let commit_hash = self.create_snapshot_commit(&ws.exec_path, &shadow_repo, label)?;
+        let commit_hash =
+            self.create_snapshot_commit(&ws.exec_path, &shadow_repo, label, options)?;
 
         let mut meta = HashMap::new();
         meta.insert(
@@ -1527,6 +1539,15 @@ mod tests {
         provider: &GitProvider,
         repo: &Path,
     ) -> (PathBuf, String) {
+        create_test_snapshot_with_options(log, provider, repo, SnapshotOptions::default())
+    }
+
+    fn create_test_snapshot_with_options(
+        log: &mut GitTestLog,
+        provider: &GitProvider,
+        repo: &Path,
+        options: SnapshotOptions,
+    ) -> (PathBuf, String) {
         let shadow_repo = provider.ensure_shadow_repo(repo).unwrap_or_else(|error| {
             panic!(
                 "failed to initialize shadow repository: {error}; full log: {}",
@@ -1534,7 +1555,8 @@ mod tests {
             )
         });
         log.record(format!("shadow_repo={}", shadow_repo.display()));
-        let result = provider.create_snapshot_commit(repo, &shadow_repo, Some("regression"));
+        let result =
+            provider.create_snapshot_commit(repo, &shadow_repo, Some("regression"), options);
         log.record(format!("create_snapshot_commit={result:?}"));
         let commit = result.unwrap_or_else(|error| {
             panic!(
@@ -1711,6 +1733,64 @@ mod tests {
             "tracked after\n",
             "snapshot contains the wrong tracked content; full log: {}",
             log.path().display()
+        );
+    }
+
+    /// Full-file snapshots must override a provider's tracked-only default and
+    /// retain ignored build output without changing ordinary snapshot policy.
+    #[test]
+    fn snapshot_all_files_scope_captures_ignored_build_output() {
+        let mut log = GitTestLog::new("git-snapshot-all-files-ignored-output");
+        let temp = tempfile::tempdir().expect("create Git snapshot regression tempdir");
+        let repo = initialize_test_repo(temp.path(), &mut log);
+        let ignore_file = repo.join(".gitignore");
+        let artifact = repo.join("build").join("flag.txt");
+
+        write_test_file(&mut log, &ignore_file, "build/\n");
+        log.git_success(&repo, ["add", ".gitignore"]);
+        log.git_success(&repo, ["commit", "--quiet", "-m", "ignore build output"]);
+        std::fs::create_dir_all(artifact.parent().expect("artifact parent"))
+            .expect("create ignored build directory");
+        write_test_file(&mut log, &artifact, "built\n");
+
+        let provider = GitProvider::with_config(
+            temp.path().join("shadows"),
+            temp.path().join("worktrees"),
+            false,
+        );
+        let (shadow_repo, default_snapshot) = create_test_snapshot(&mut log, &provider, &repo);
+        let default_entries = log.git_success(
+            &shadow_repo,
+            ["ls-tree", "-r", "--name-only", default_snapshot.as_str()],
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&default_entries.stdout),
+            ".gitignore\n",
+            "provider-default snapshots must remain tracked-only; full log: {}",
+            log.path().display()
+        );
+
+        let (_, full_snapshot) = create_test_snapshot_with_options(
+            &mut log,
+            &provider,
+            &repo,
+            SnapshotOptions::all_files(),
+        );
+        let full_entries = log.git_success(
+            &shadow_repo,
+            ["ls-tree", "-r", "--name-only", full_snapshot.as_str()],
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&full_entries.stdout),
+            ".gitignore\nbuild/flag.txt\n",
+            "full-file snapshot omitted ignored build output; full log: {}",
+            log.path().display()
+        );
+        let artifact_spec = format!("{full_snapshot}:build/flag.txt");
+        let artifact_contents = log.git_success(&shadow_repo, ["show", artifact_spec.as_str()]);
+        assert_eq!(
+            String::from_utf8_lossy(&artifact_contents.stdout),
+            "built\n"
         );
     }
 
