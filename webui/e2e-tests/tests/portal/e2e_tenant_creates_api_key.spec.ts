@@ -17,6 +17,7 @@
  */
 
 import { test, expect, Page } from '@playwright/test';
+import { installClipboardSpy } from '../../test-helpers/clipboard';
 
 // These tests drive the real Portal API backend (crates/ah-admin-api's portal
 // router), which start-servers.sh boots alongside the mock REST API.
@@ -145,8 +146,11 @@ test.describe('Tenant Creates API Key', () => {
     await expect(page.locator('button:has-text("Copy")')).toBeVisible();
   });
 
-  test('should copy API key to clipboard', async ({ page, context }) => {
-    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  test('should copy API key to clipboard', async ({ page }) => {
+    // Record clipboard writes instead of granting clipboard permissions:
+    // `grantPermissions(['clipboard-read', ...])` is Chromium-only and throws
+    // on Firefox, which is what macOS runs. See test-helpers/clipboard.ts.
+    const clipboard = await installClipboardSpy(page);
     await page.goto('/portal/api-keys');
     await page.waitForLoadState('networkidle');
 
@@ -158,11 +162,19 @@ test.describe('Tenant Creates API Key', () => {
     // Wait for success modal
     await expect(page.locator('h3:has-text("API Key Created")')).toBeVisible({ timeout: 10000 });
 
+    // The plaintext key is returned exactly once, at create time.
+    const shownKey = await page.locator('input[readonly]').inputValue();
+    expect(shownKey).toMatch(/^ah_/);
+
     // Click copy button
     await page.click('button:has-text("Copy")');
 
     // Verify copied state
     await expect(page.locator('button:has-text("Copied!")')).toBeVisible();
+
+    // ...and that the *correct* value reached the clipboard. Asserting only the
+    // "Copied!" label would pass even if the copy path wrote the wrong key.
+    expect(await clipboard.lastWrite()).toBe(shownKey);
   });
 
   test('should show warning when dismissing without copying', async ({ page }) => {
@@ -185,8 +197,10 @@ test.describe('Tenant Creates API Key', () => {
     await expect(page.locator('h3:has-text("API Key Created")')).toBeVisible();
   });
 
-  test('should show key in list after creation', async ({ page, context }) => {
-    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  test('should show key in list after creation', async ({ page }) => {
+    // The Copy click below only arms `keyCopied` to suppress the
+    // "not copied" confirm on dismiss. Stub rather than grant (Chromium-only).
+    await installClipboardSpy(page);
     await page.goto('/portal/api-keys');
     await page.waitForLoadState('networkidle');
 

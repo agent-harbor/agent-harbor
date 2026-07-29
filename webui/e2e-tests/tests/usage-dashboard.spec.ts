@@ -293,18 +293,41 @@ test.describe('M9 Enhanced Usage Dashboard UI', () => {
       page.getByTestId('export-csv-btn').click(),
     ]);
 
-    // The filename matches the client-built usage-<ISO date>.csv contract.
-    expect(download.suggestedFilename()).toBe('usage-2026-04-19.csv');
+    // `suggestedFilename()` is NOT portable across engines here, because this
+    // export deliberately carries TWO filename hints and they disagree:
+    //   * the client's transient `<a download>` uses the date-stamped
+    //     `usage-<ISO date>.csv` (usage-vm.ts `usageCsvFilename`), and
+    //   * the server sends `Content-Disposition: attachment;
+    //     filename="usage-<org>.csv"` (ah-platform-api `export_usage`), which
+    //     the mock above mirrors faithfully.
+    // Per the HTML "downloading resources" algorithm the Content-Disposition
+    // name wins, and that is what Gecko reports. Chromium's CDP
+    // `Browser.downloadWillBegin` instead reports the pre-header `download`
+    // attribute. Neither engine is wrong, so asserting one exact string here
+    // just encodes whichever engine last ran the suite — this assertion has
+    // already been flipped between the two values twice in git history.
+    // Pin each contract at its own source instead (see the exact
+    // Content-Disposition assertion below, which holds on every engine).
+    // https://html.spec.whatwg.org/multipage/links.html#downloading-resources
+    expect([`usage-${ORG_ID}.csv`, 'usage-2026-04-19.csv']).toContain(download.suggestedFilename());
 
     // Fetch the export endpoint directly (cookie-session origin) and assert the
     // CSV columns + rows are genuinely present — the double is not hollow.
     const result = await page.evaluate(async org => {
       const res = await fetch(`/api/v1/orgs/${org}/usage/export?format=csv`);
-      return { status: res.status, ct: res.headers.get('content-type'), body: await res.text() };
+      return {
+        status: res.status,
+        ct: res.headers.get('content-type'),
+        cd: res.headers.get('content-disposition'),
+        body: await res.text(),
+      };
     }, ORG_ID);
 
     expect(result.status).toBe(200);
     expect(result.ct).toContain('text/csv');
+    // Server download-filename contract, engine-independent unlike
+    // suggestedFilename(). This was previously unpinned by any assertion.
+    expect(result.cd).toBe(`attachment; filename="usage-${ORG_ID}.csv"`);
     const lines = result.body.trim().split('\n');
     // Expected column header.
     expect(lines[0]).toBe('date,metric,value');
