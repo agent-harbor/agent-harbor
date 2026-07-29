@@ -3551,6 +3551,30 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         .and_then(|server| server.roles.as_ref())
         .and_then(|roles| roles.get("cleanup_agent"))
         .and_then(|role| role.hold_until_interrupt);
+    let codex_sub_agent_terminal_barrier = scenario
+        .server
+        .as_ref()
+        .and_then(|server| server.roles.as_ref())
+        .and_then(|roles| roles.get("sub_agent"))
+        .and_then(|role| role.parent_waits_for_terminal_after_tool.as_deref());
+    let codex_cleanup_agent_terminal_barrier = scenario
+        .server
+        .as_ref()
+        .and_then(|server| server.roles.as_ref())
+        .and_then(|roles| roles.get("cleanup_agent"))
+        .and_then(|role| role.parent_waits_for_terminal_after_tool.as_deref());
+    let codex_sub_agent_parent_role = scenario
+        .server
+        .as_ref()
+        .and_then(|server| server.roles.as_ref())
+        .and_then(|roles| roles.get("sub_agent"))
+        .and_then(|role| role.parent_role.as_deref());
+    let codex_cleanup_agent_parent_role = scenario
+        .server
+        .as_ref()
+        .and_then(|server| server.roles.as_ref())
+        .and_then(|roles| roles.get("cleanup_agent"))
+        .and_then(|role| role.parent_role.as_deref());
     let all_tool_steps = scenario
         .timeline
         .iter()
@@ -3589,7 +3613,7 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         ("codex-sub-write-tests", (Some("sub_agent"), "writeFile")),
         ("codex-sub-run-tests", (Some("sub_agent"), "runCmd")),
         ("codex-task-cleanup", (Some("main_agent"), "task")),
-        ("codex-cleanup-arm", (Some("cleanup_agent"), "exec")),
+        ("codex-cleanup-arm", (Some("cleanup_agent"), "runCmd")),
         (
             "codex-interrupt-tests",
             (Some("main_agent"), "interrupt_agent"),
@@ -3673,11 +3697,11 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         .get("cmd")
         .and_then(|value| value.as_str())
         .expect("sub-agent test step requires a shell command");
-    let cleanup_arm_source = cleanup_arm_tool
+    let cleanup_arm_command = cleanup_arm_tool
         .args
-        .get("input")
+        .get("cmd")
         .and_then(|value| value.as_str())
-        .expect("cleanup arm requires a custom exec program");
+        .expect("cleanup arm requires a shell command");
 
     let _log = write_test_log(
         "codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits",
@@ -3685,6 +3709,10 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
             "codex_sub_agent_prompt_marker={codex_sub_agent_prompt_marker:?}\n\
              codex_cleanup_agent_prompt_marker={codex_cleanup_agent_prompt_marker:?}\n\
              codex_cleanup_agent_hold_until_interrupt={codex_cleanup_agent_hold_until_interrupt:?}\n\
+             codex_sub_agent_terminal_barrier={codex_sub_agent_terminal_barrier:?}\n\
+             codex_cleanup_agent_terminal_barrier={codex_cleanup_agent_terminal_barrier:?}\n\
+             codex_sub_agent_parent_role={codex_sub_agent_parent_role:?}\n\
+             codex_cleanup_agent_parent_role={codex_cleanup_agent_parent_role:?}\n\
              all_tool_steps={all_tool_steps:?}\n\
              exact_tool_membership={exact_tool_membership:?}\n\
              main_tool_ids={main_tool_ids:?}\n\
@@ -3701,7 +3729,7 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
              verification_command={verification_command:?}\n\
              parent_ready_command={parent_ready_command:?}\n\
              sub_run_command={sub_run_command:?}\n\
-             cleanup_arm_source={cleanup_arm_source:?}\n\
+             cleanup_arm_command={cleanup_arm_command:?}\n\
              scenario_source:\n{scenario_source}"
         ),
     );
@@ -3720,6 +3748,26 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         codex_cleanup_agent_hold_until_interrupt,
         Some(true),
         "the disposable child must remain held until the parent serves interrupt_agent"
+    );
+    assert_eq!(
+        codex_sub_agent_terminal_barrier,
+        Some("codex-task-tests"),
+        "the worker terminal barrier must correlate the validation spawn result by stable ID"
+    );
+    assert_eq!(
+        codex_cleanup_agent_terminal_barrier,
+        Some("codex-task-cleanup"),
+        "the cleanup terminal barrier must correlate the disposable-child spawn result by stable ID"
+    );
+    assert_eq!(
+        codex_sub_agent_parent_role,
+        Some("main_agent"),
+        "the worker barrier must reject cumulative spawn history from sibling roles"
+    );
+    assert_eq!(
+        codex_cleanup_agent_parent_role,
+        Some("main_agent"),
+        "the cleanup barrier must be owned by the main-agent role"
     );
     assert_eq!(
         all_tool_steps.len(),
@@ -3814,7 +3862,7 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         verification_index < spawn_index
             && spawn_index < parent_ready_index
             && parent_ready_index < wait_index,
-        "the parent-ready marker must be reset before spawn and published after spawn consumption but before wait_agent"
+        "the parent checkpoint must be reset before spawn and published after the terminal-gated spawn result but before wait_agent"
     );
     assert!(
         verification_command.contains("rm -f .codex-parent-ready-after-spawn"),
@@ -3822,9 +3870,9 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
     );
     assert_eq!(parent_ready_tool.tool_name, "runCmd");
     assert!(
-        parent_ready_command.contains("codex-task-tests spawn result consumed by parent")
+        parent_ready_command.contains("codex-task-tests worker terminal observed by parent")
             && parent_ready_command.contains("> .codex-parent-ready-after-spawn"),
-        "the post-spawn parent command must publish the explicit parent-ready marker"
+        "the post-barrier parent command must publish explicit lifecycle evidence"
     );
     assert!(
         !parent_ready_command.contains("sleep") && !parent_ready_command.contains("while"),
@@ -3850,37 +3898,22 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
             .is_some_and(|result| result.contains("${spawn_agent_id:codex-task-tests}")),
         "wait_agent must consume the exact validation worker spawned by codex-task-tests"
     );
-    let worker_poll_start = sub_run_command
-        .find("while [ ! -f \"$marker\" ]")
-        .expect("worker final command must conditionally poll for parent readiness");
-    let worker_poll_sleep = sub_run_command
-        .find("sleep 0.1")
-        .expect("worker readiness poll requires a short polling interval");
-    let worker_poll_end =
-        sub_run_command.find("done").expect("worker readiness poll must terminate");
-    let worker_test_output = sub_run_command
-        .find("cat <<'EOF'")
-        .expect("worker final command must run tests after synchronization");
     assert!(
-        sub_run_command.contains("marker=.codex-parent-ready-after-spawn")
-            && sub_run_command.contains("[ \"$attempt\" -lt 300 ]")
-            && sub_run_command.contains("timed out after 30s waiting for parent-ready marker")
-            && sub_run_command.contains("parent did not consume codex-task-tests spawn result")
-            && sub_run_command.contains(">&2")
-            && sub_run_command.contains("exit 1"),
-        "worker completion must have a bounded, diagnostic failure path when the parent never progresses"
-    );
-    assert!(
-        worker_poll_start < worker_poll_sleep
-            && worker_poll_sleep < worker_poll_end
-            && worker_poll_end < worker_test_output,
-        "only the worker's final command may block, and it must observe parent readiness before completing"
+        sub_run_command.contains("cat <<'EOF'")
+            && sub_run_command.contains("test result: ok. 3 passed; 0 failed; 0 ignored")
+            && !sub_run_command.contains(".codex-parent-ready-after-spawn")
+            && !sub_run_command.contains("sleep")
+            && !sub_run_command.contains("while")
+            && !sub_run_command.contains("timeout"),
+        "the worker final command must provide test evidence without timing or filesystem polling"
     );
     assert!(
         !scenario_source.contains("terminalResponseDelayMs")
             && !scenario_source.contains("terminal_response_delay_ms")
-            && !scenario_source.contains("holdTerminalUntilWaitAgent"),
-        "worker synchronization must not configure a terminal-response delay or wait-agent hold"
+            && !scenario_source.contains("holdTerminalUntilWaitAgent")
+            && scenario_source.contains("parentWaitsForTerminalAfterTool: codex-task-tests")
+            && scenario_source.matches("parentRole: main_agent").count() == 2,
+        "worker synchronization must use the causal role-terminal barrier without delays"
     );
     assert!(
         !scenario_source.contains(".codex-validation-tests-complete")
@@ -3894,7 +3927,7 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
             && cleanup_complete_index < interrupt_index,
         "the cleanup child must arm, return its ToolResult, and reach the held terminal response before the parent interrupt turn"
     );
-    assert_eq!(cleanup_arm_tool.tool_name, "exec");
+    assert_eq!(cleanup_arm_tool.tool_name, "runCmd");
     assert_eq!(cleanup_arm_tool.status.as_deref(), Some("ok"));
     assert!(
         cleanup_arm_tool
@@ -3919,18 +3952,13 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         "cleanup arm must complete quickly without relying on cancellation timing"
     );
     assert!(
-        cleanup_arm_source.contains("await tools.exec_command")
-            && cleanup_arm_source.contains("cleanup child armed; awaiting parent interrupt")
-            && cleanup_arm_source.contains("result.session_id !== undefined")
-            && cleanup_arm_source.contains("result.exit_code !== 0")
-            && cleanup_arm_source.contains("text(result.output)")
-            && !cleanup_arm_source.contains("sleep")
-            && !cleanup_arm_source.contains("while")
-            && !cleanup_arm_source.contains("setTimeout")
-            && !cleanup_arm_source.contains("write_stdin")
-            && !cleanup_arm_source.contains("interrupt_agent")
-            && !cleanup_arm_source.contains(".codex-"),
-        "cleanup arm must await one bounded command, reject pending execution, and return its output"
+        cleanup_arm_command.contains("cleanup child armed; awaiting parent interrupt")
+            && !cleanup_arm_command.contains("sleep")
+            && !cleanup_arm_command.contains("while")
+            && !cleanup_arm_command.contains("timeout")
+            && !cleanup_arm_command.contains("interrupt_agent")
+            && !cleanup_arm_command.contains(".codex-"),
+        "cleanup arm must use the released clients' supported shell tool without timing or recursive orchestration"
     );
     assert!(
         !scenario_source.contains("codex-pre-handoff-checkpoint"),

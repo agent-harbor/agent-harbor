@@ -22,8 +22,8 @@
 #   5. Agent runs a shell command (runCmd -> exec_command)
 #   6. Agent runs a format check
 #   7. Agent dispatches sub-agent for test creation
-#   8. Agent publishes a parent-ready marker, then waits for the sub-agent
-#   9. Sub-agent reads source, writes tests, then waits for that marker to finish
+#   8. Sub-agent reads source, writes tests, and reaches its terminal response
+#   9. Agent publishes a causally gated parent checkpoint, then collects the worker
 #   10. Agent arms and interrupts a disposable child held at its terminal response
 #   11. Agent completion summary
 #
@@ -47,10 +47,12 @@ server:
       # delegated prompt in its request body. Route that request to the
       # sub-agent cursor so the parent does not consume the sub-agent script.
       #
-      # Startup and tool turns flow immediately. The worker's final command
-      # performs the scenario-level parent-ready handshake; no provider response
-      # is delayed or held for this role.
+      # Startup and tool turns flow immediately. The parent request carrying the
+      # spawn result is held at the proxy until this role reaches its terminal
+      # response, avoiding a client-side parent-tool/child-completion deadlock.
       promptContains: 'You are a sub-agent. Create unit tests'
+      parentWaitsForTerminalAfterTool: codex-task-tests
+      parentRole: main_agent
     cleanup_agent:
       llmApiStyle: openai
       # Keep a disposable child running long enough for the parent to exercise
@@ -62,6 +64,8 @@ server:
       # child reaches its next response. That response is terminal and tool-free;
       # holdUntilInterrupt holds it until interrupt_agent has executed.
       promptContains: 'You are a disposable sub-agent. Wait for cancellation.'
+      parentWaitsForTerminalAfterTool: codex-task-cleanup
+      parentRole: main_agent
       holdUntilInterrupt: true
 
 timeline:
@@ -373,21 +377,21 @@ timeline:
       - assistant:
           - relativeTime: 80
             content: |
-              The spawn result confirms that the validation sub-agent is
-              running. I'll publish the parent-ready marker now so its final
-              test command can complete, then wait for its terminal result.
+              The validation sub-agent has reached its terminal response. I'll
+              publish a parent checkpoint now, then collect its completed result.
 
-  # This command is emitted only in the parent response to the request carrying
-  # the codex-task-tests spawn result. Creating the marker therefore proves the
-  # parent consumed that result before the worker is allowed to finish.
+  # This command is emitted only after the request carrying codex-task-tests is
+  # released by the sub_agent terminal barrier. It therefore provides recorded
+  # evidence that the parent advanced after, rather than concurrently with, the
+  # worker's terminal response.
   - role: main_agent
     agentToolUse:
       toolName: runCmd
       toolCallId: codex-parent-ready-after-spawn
       args:
-        cmd: "printf '%s\\n' 'codex-task-tests spawn result consumed by parent' > .codex-parent-ready-after-spawn && cat .codex-parent-ready-after-spawn"
+        cmd: "printf '%s\\n' 'codex-task-tests worker terminal observed by parent' > .codex-parent-ready-after-spawn && cat .codex-parent-ready-after-spawn"
       result: |
-        codex-task-tests spawn result consumed by parent
+        codex-task-tests worker terminal observed by parent
       status: ok
 
   - role: main_agent
@@ -395,8 +399,8 @@ timeline:
       - assistant:
           - relativeTime: 40
             content: |
-              The parent-ready marker is published. The validation worker can
-              now finish, so I'll wait for its terminal result.
+              The parent checkpoint is published. I'll collect the validation
+              worker's completed result now.
 
   - role: main_agent
     agentToolUse:
@@ -567,16 +571,6 @@ timeline:
       toolCallId: codex-sub-run-tests
       args:
         cmd: |
-          marker=.codex-parent-ready-after-spawn
-          attempt=0
-          while [ ! -f "$marker" ] && [ "$attempt" -lt 300 ]; do
-            sleep 0.1
-            attempt=$((attempt + 1))
-          done
-          if [ ! -f "$marker" ]; then
-            printf 'ERROR: timed out after 30s waiting for parent-ready marker %s; parent did not consume codex-task-tests spawn result\n' "$marker" >&2
-            exit 1
-          fi
           cat <<'EOF'
           running 3 tests
           test email_accepts_valid_address ... ok
@@ -651,23 +645,10 @@ timeline:
 
   - role: cleanup_agent
     agentToolUse:
-      toolName: exec
+      toolName: runCmd
       toolCallId: codex-cleanup-arm
       args:
-        input: |
-          const result = await tools.exec_command({
-            cmd: "printf 'cleanup child armed; awaiting parent interrupt\n'",
-            login: false,
-            yield_time_ms: 1000,
-            max_output_tokens: 1000
-          });
-          if (result.session_id !== undefined) {
-            throw new Error("codex-cleanup-arm unexpectedly remained pending");
-          }
-          if (result.exit_code !== 0) {
-            throw new Error(`codex-cleanup-arm failed with exit ${result.exit_code}`);
-          }
-          text(result.output);
+        cmd: "printf 'cleanup child armed; awaiting parent interrupt\\n'"
       toolExecution:
         startTimeMs: 50
         events:

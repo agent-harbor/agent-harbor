@@ -2137,16 +2137,17 @@ impl LlmApiProxy {
             message: "Scenario playback not enabled".to_string(),
         })?;
 
-        // After the disposable child receives its first tool response, do not
-        // generate the parent's interrupt turn until that tool's result has
-        // driven the child to its terminal response. Await outside the player
-        // lock so the child can make that follow-up request.
+        // A scenario role can bind its terminal response to a stable parent
+        // tool-result ID. Await that causal boundary outside the player lock so
+        // the child can advance its independent cursor regardless of which
+        // request reaches the proxy first.
         let parent_gate = {
             let player = player.read().await;
             player.parent_wait_for_child_terminal_handle(request)
         };
         if let Some(gate) = parent_gate {
-            gate.wait_for_terminal_ready(crate::scenario::CHILD_RESPONSE_HOLD_TIMEOUT).await;
+            gate.wait_for_terminal_ready(crate::scenario::CHILD_RESPONSE_HOLD_TIMEOUT)
+                .await?;
         }
 
         // Assemble the response before deciding whether it is the disposable
@@ -2159,7 +2160,7 @@ impl LlmApiProxy {
             (response, hold)
         };
         if let Some(hold) = terminal_hold {
-            hold.hold_until_released(crate::scenario::CHILD_RESPONSE_HOLD_TIMEOUT).await;
+            hold.hold_until_released(crate::scenario::CHILD_RESPONSE_HOLD_TIMEOUT).await?;
         }
         Ok(response)
     }

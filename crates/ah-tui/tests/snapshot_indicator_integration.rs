@@ -5592,7 +5592,7 @@ struct SnapshotRegressionLog {
 impl SnapshotRegressionLog {
     fn new(test_name: &str) -> anyhow::Result<Self> {
         let path = unique_snapshot_test_log_path(test_name)?;
-        std::fs::write(&path, "")?;
+        std::fs::write(&path, format!("test={test_name}\nlog={}\n", path.display()))?;
         Ok(Self { path })
     }
 
@@ -6386,9 +6386,9 @@ fn validate_shim_trace_log(
                 })
             }
 
-            // Parent and worker rollouts are concurrent, so their merged trace
-            // has no valid total order. Keep exact tool/id membership, then pin
-            // each role's order and the synchronization's causal boundaries.
+            // Parent and worker requests can arrive concurrently. Keep exact
+            // tool/id membership, then pin each role's order and the configured
+            // terminal barrier that prevents concurrent parent tool execution.
             const EXPECTED_EVENTS: &[(&str, &str)] = &[
                 ("exec_command", "codex-read-config"),
                 ("exec_command", "codex-read-lib"),
@@ -6403,7 +6403,7 @@ fn validate_shim_trace_log(
                 ("shell_command", "codex-sub-write-tests"),
                 ("shell_command", "codex-sub-run-tests"),
                 ("spawn_agent", "codex-task-cleanup"),
-                ("exec", "codex-cleanup-arm"),
+                ("shell_command", "codex-cleanup-arm"),
                 ("interrupt_agent", "codex-interrupt-tests"),
             ];
             const EXPECTED_EVENT_IDS: &[&str] = &[
@@ -6541,29 +6541,26 @@ fn validate_shim_trace_log(
                 .get("codex-interrupt-tests")
                 .context("Codex trace has no accepted interrupt_agent result")?;
             anyhow::ensure!(
-                spawn_accepted_line < parent_ready_expected_line,
-                "parent-ready command was announced before the parent consumed spawn_agent\n{}",
-                diagnostic()
-            );
-            anyhow::ensure!(
-                parent_ready_expected_line < worker_final_accepted_line,
-                "worker final command completed before the parent-ready command was announced\n{}",
+                worker_final_accepted_line < spawn_accepted_line
+                    && spawn_accepted_line < parent_ready_expected_line,
+                "parent checkpoint was announced before the worker terminal barrier released the spawn result\n{}",
                 diagnostic()
             );
             anyhow::ensure!(
                 parent_ready_accepted_line < wait_expected_line,
-                "wait_agent was announced before the parent-ready marker command result was consumed\n{}",
+                "wait_agent was announced before the terminal-gated parent checkpoint was consumed\n{}",
                 diagnostic()
             );
             anyhow::ensure!(
                 worker_final_accepted_line < wait_accepted_line,
-                "wait_agent completed before the worker's marker-gated final command\n{}",
+                "wait_agent completed before the worker's final command\n{}",
                 diagnostic()
             );
             anyhow::ensure!(
                 cleanup_spawn_expected_line < cleanup_spawn_accepted_line
                     && cleanup_spawn_expected_line < cleanup_arm_expected_line
                     && cleanup_arm_expected_line < cleanup_arm_accepted_line
+                    && cleanup_arm_accepted_line < cleanup_spawn_accepted_line
                     && cleanup_spawn_accepted_line < interrupt_expected_line
                     && cleanup_arm_accepted_line < interrupt_expected_line
                     && interrupt_expected_line < interrupt_accepted_line,
@@ -6956,20 +6953,20 @@ fn validates_codex_transparent_main_session_trace_boundary() {
 [expected #012] TOOL_RESULT tool=shell_command id=codex-check-format ACCEPTED(pending_remaining=0)
 [expected #013] EXPECTED tool=spawn_agent id=codex-task-tests may_modify_fs=true pending=1
 [expected #014] EXPECTED tool=exec_command id=codex-sub-read-validate may_modify_fs=true pending=2
-[expected #015] TOOL_RESULT tool=spawn_agent id=codex-task-tests ACCEPTED(pending_remaining=1)
-[expected #016] EXPECTED tool=shell_command id=codex-parent-ready-after-spawn may_modify_fs=true pending=2
-[expected #017] TOOL_RESULT tool=shell_command id=codex-parent-ready-after-spawn ACCEPTED(pending_remaining=1)
-[expected #018] TOOL_RESULT tool=exec_command id=codex-sub-read-validate ACCEPTED(pending_remaining=0)
-[expected #019] EXPECTED tool=shell_command id=codex-sub-write-tests may_modify_fs=true pending=1
-[expected #020] TOOL_RESULT tool=shell_command id=codex-sub-write-tests ACCEPTED(pending_remaining=0)
-[expected #021] EXPECTED tool=shell_command id=codex-sub-run-tests may_modify_fs=true pending=1
-[expected #022] EXPECTED tool=wait_agent id=codex-wait-tests may_modify_fs=true pending=2
-[expected #023] TOOL_RESULT tool=shell_command id=codex-sub-run-tests ACCEPTED(pending_remaining=1)
+[expected #015] TOOL_RESULT tool=exec_command id=codex-sub-read-validate ACCEPTED(pending_remaining=1)
+[expected #016] EXPECTED tool=shell_command id=codex-sub-write-tests may_modify_fs=true pending=2
+[expected #017] TOOL_RESULT tool=shell_command id=codex-sub-write-tests ACCEPTED(pending_remaining=1)
+[expected #018] EXPECTED tool=shell_command id=codex-sub-run-tests may_modify_fs=true pending=2
+[expected #019] TOOL_RESULT tool=shell_command id=codex-sub-run-tests ACCEPTED(pending_remaining=1)
+[expected #020] TOOL_RESULT tool=spawn_agent id=codex-task-tests ACCEPTED(pending_remaining=0)
+[expected #021] EXPECTED tool=shell_command id=codex-parent-ready-after-spawn may_modify_fs=true pending=1
+[expected #022] TOOL_RESULT tool=shell_command id=codex-parent-ready-after-spawn ACCEPTED(pending_remaining=0)
+[expected #023] EXPECTED tool=wait_agent id=codex-wait-tests may_modify_fs=true pending=1
 [expected #024] TOOL_RESULT tool=wait_agent id=codex-wait-tests ACCEPTED(pending_remaining=0)
 [expected #025] EXPECTED tool=spawn_agent id=codex-task-cleanup may_modify_fs=true pending=1
-[expected #026] TOOL_RESULT tool=spawn_agent id=codex-task-cleanup ACCEPTED(pending_remaining=0)
-[expected #027] EXPECTED tool=exec id=codex-cleanup-arm may_modify_fs=true pending=1
-[expected #028] TOOL_RESULT tool=exec id=codex-cleanup-arm ACCEPTED(pending_remaining=0)
+[expected #026] EXPECTED tool=shell_command id=codex-cleanup-arm may_modify_fs=true pending=2
+[expected #027] TOOL_RESULT tool=shell_command id=codex-cleanup-arm ACCEPTED(pending_remaining=1)
+[expected #028] TOOL_RESULT tool=spawn_agent id=codex-task-cleanup ACCEPTED(pending_remaining=0)
 ",
     );
 
@@ -7027,11 +7024,7 @@ fn validates_codex_transparent_main_session_trace_boundary() {
                 + line[tool_start..]
                     .find(' ')
                     .expect("tool-result fixture line must delimit its tool name");
-            let envelope = if line.contains(" id=codex-cleanup-arm ") {
-                "custom_tool_call_output"
-            } else {
-                "function_call_output"
-            };
+            let envelope = "function_call_output";
             format!("{}{}{}", &line[..tool_start], envelope, &line[tool_end..])
         })
         .collect::<Vec<_>>()
@@ -7046,27 +7039,27 @@ fn validates_codex_transparent_main_session_trace_boundary() {
     )
     .unwrap_or_else(|error| panic!("{error:#}; {}", responses_log.hint()));
 
-    let regressed_exec_trace = responses_trace.replace(
-        "TOOL_RESULT tool=custom_tool_call_output id=codex-cleanup-arm ",
+    let regressed_cleanup_trace = responses_trace.replace(
         "TOOL_RESULT tool=function_call_output id=codex-cleanup-arm ",
+        "TOOL_RESULT tool=custom_tool_call_output id=codex-cleanup-arm ",
     );
     assert_ne!(
-        regressed_exec_trace,
+        regressed_cleanup_trace,
         responses_trace,
-        "Codex result-envelope fixture did not contain the custom exec result; {}",
+        "Codex result-envelope fixture did not contain the cleanup shell result; {}",
         responses_log.hint()
     );
-    responses_log.replace(&regressed_exec_trace);
-    let wrong_exec_envelope = validate_shim_trace_log(
+    responses_log.replace(&regressed_cleanup_trace);
+    let wrong_cleanup_envelope = validate_shim_trace_log(
         &responses_log.path,
         15,
         15,
         ShimTraceValidation::CodexTransparentMainToolResults,
     )
-    .expect_err("a declared custom exec result must not use a function result envelope");
+    .expect_err("a shell result must not use a custom-tool result envelope");
     assert!(
-        wrong_exec_envelope.to_string().contains("did not match expected tool"),
-        "custom exec envelope diagnostic changed: {wrong_exec_envelope:#}; {}",
+        wrong_cleanup_envelope.to_string().contains("did not match expected tool"),
+        "cleanup shell envelope diagnostic changed: {wrong_cleanup_envelope:#}; {}",
         responses_log.hint()
     );
 }

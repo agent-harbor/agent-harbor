@@ -596,11 +596,27 @@ pub struct RoleConfig {
     /// for a request to be identified as belonging to this role.
     /// Used for sub-agent detection: sub-agents have different system prompts.
     pub prompt_contains: Option<String>,
+    /// Stable tool-call ID whose result, when submitted by another role, must
+    /// wait until this role has reached a terminal model response.
+    ///
+    /// This is a scenario-level causal barrier for concurrent parent/child
+    /// rollouts. Matching the provider-neutral tool-call ID avoids scheduling
+    /// delays: the child continues through all of its scripted turns, while the
+    /// parent request carrying (for example) a spawn result is released only
+    /// after the child terminal response is ready.
+    pub parent_waits_for_terminal_after_tool: Option<String>,
+    /// Role that owns the parent tool call named by
+    /// [`Self::parent_waits_for_terminal_after_tool`].
+    ///
+    /// Requiring an explicit parent prevents a sibling role whose cumulative
+    /// request history happens to contain the same result from selecting or
+    /// releasing this role's terminal barrier.
+    pub parent_role: Option<String>,
     /// When true, the LlmMockServer holds this role's terminal, tool-free
     /// response after scenario playback until an `interrupt_agent` turn has
-    /// executed (or a safety timeout elapses). Tool-bearing responses flow
-    /// immediately so the role can initialize and complete its scripted tools
-    /// before remaining live for deterministic parent cancellation.
+    /// executed. The scenario fails explicitly if that boundary does not arrive
+    /// before the transport safety deadline. Tool-bearing responses flow
+    /// immediately so the role can initialize and complete its scripted tools.
     pub hold_until_interrupt: Option<bool>,
 }
 
