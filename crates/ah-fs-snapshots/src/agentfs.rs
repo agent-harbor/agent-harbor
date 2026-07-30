@@ -2753,7 +2753,21 @@ impl AgentFsProvider {
                 // this predicate only needs to filter obvious non-directories.
                 if let Some(current) =
                     fskit_mount_paths::resolve_current_mount_point(&pointer, Some(&legacy), |p| {
-                        p.is_dir()
+                        // Bounded stat: an unbounded `is_dir()` here hangs the
+                        // caller UNKILLABLY when the extension is wedged, which is
+                        // what produced the 480s `test_report_matrix_capabilities`
+                        // termination and orphaned the whole suite.
+                        match fskit_mount_paths::is_mount_dir_bounded(p) {
+                            Ok(is_dir) => is_dir,
+                            Err(reason) => {
+                                tracing::warn!(
+                                    path = %p.display(),
+                                    %reason,
+                                    "FSKit mount pointer target failed a bounded stat"
+                                );
+                                false
+                            }
+                        }
                     })
                 {
                     v.push(current);
@@ -2768,14 +2782,26 @@ impl AgentFsProvider {
         };
 
         for candidate in candidates {
-            if !candidate.is_dir() {
-                tracing::debug!(
-                    path = %candidate.display(),
-                    "FSKit mount candidate is not a directory, skipping"
-                );
-                continue;
+            // Bounded stat, same rationale as the pointer predicate above: a wedge
+            // must degrade to "skip this candidate" with a reason, never hang.
+            match fskit_mount_paths::is_mount_dir_bounded(&candidate) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::debug!(
+                        path = %candidate.display(),
+                        "FSKit mount candidate is not a directory, skipping"
+                    );
+                    continue;
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        path = %candidate.display(),
+                        %reason,
+                        "FSKit mount candidate failed a bounded stat, skipping"
+                    );
+                    continue;
+                }
             }
-
             // Verify mount is live by creating a control client and probing it.
             match fskit_control::FSKitControlClient::new(&candidate) {
                 Ok(control) => match control.snapshot_list() {
@@ -4309,12 +4335,18 @@ mod fskit_control {
     impl FSKitControlClient {
         pub fn new(mount_point: &Path) -> Result<Self> {
             // Use the mount point root directory as the xattr RPC target.
-            // We verify the mount point exists and is a directory.
-            if !mount_point.is_dir() {
-                return Err(Error::provider(format!(
-                    "FSKit mount point is not a directory: {}",
-                    mount_point.display()
-                )));
+            // Validate it with a *bounded* stat: an unbounded `is_dir()` against a
+            // wedged extension hangs this thread unkillably, which would defeat the
+            // watchdog `send_request` installs one call later (f7f6701a7).
+            match crate::fskit_mount_paths::is_mount_dir_bounded(mount_point) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(Error::provider(format!(
+                        "FSKit mount point is not a directory: {}",
+                        mount_point.display()
+                    )));
+                }
+                Err(reason) => return Err(Error::provider(reason)),
             }
             let control_path = mount_point.to_path_buf();
             Ok(Self {

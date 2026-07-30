@@ -127,9 +127,129 @@ pub fn resolve_current_mount_point(
     None
 }
 
+/// Upper bound on a single `stat(2)`-class probe of an FSKit mount root.
+///
+/// `Path::is_dir()` on a mount served by a wedged AgentFS FSKit extension never
+/// returns *and cannot be interrupted*: SIGKILL does not reap a thread parked
+/// inside an FSKit vnode operation, so the whole process becomes unkillable.
+/// This is the same hazard `FSKitControlClient::send_request` already bounds for
+/// the `setxattr`/`getxattr` control exchange (f7f6701a7, "bound the FSKit
+/// control RPC with a watchdog timeout", citing a 21-hour hang nextest could not
+/// clear); the stats that *precede* that exchange during mount discovery were
+/// left unbounded and reproduce the same hang.
+///
+/// A live extension answers a root `stat` in microseconds, so this bound only has
+/// to absorb host saturation, not slow work. Override with
+/// `AH_FSKIT_MOUNT_PROBE_TIMEOUT_MS` (milliseconds).
+pub fn mount_probe_timeout() -> std::time::Duration {
+    std::env::var("AH_FSKIT_MOUNT_PROBE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+        .unwrap_or_else(|| std::time::Duration::from_secs(10))
+}
+
+/// Run `probe` on a watchdog thread and wait at most `timeout` for its answer.
+///
+/// On timeout the worker is intentionally left detached: a thread stuck in an
+/// FSKit vnop cannot be reclaimed from user space, but it holds no lock the
+/// caller needs, and the caller still gets a description of what wedged. Split
+/// out from [`is_mount_dir_bounded`] so the timeout contract is unit-testable
+/// without an actually-wedged mount.
+fn bounded_probe<T, F>(what: &str, timeout: std::time::Duration, probe: F) -> Result<T, String>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel::<T>();
+    std::thread::Builder::new()
+        .name("fskit-mount-probe".to_string())
+        .spawn(move || {
+            let _ = tx.send(probe());
+        })
+        .map_err(|e| format!("failed to spawn probe thread for {what}: {e}"))?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(value) => Ok(value),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "{what} did not complete within {}s; the AgentFS FSKit extension is \
+             likely wedged. Recover with `ah system recover-agentfs-wedge` (or \
+             `kill -9` each AgentFSKitExtension pid). Adjust the bound via \
+             AH_FSKIT_MOUNT_PROBE_TIMEOUT_MS.",
+            timeout.as_secs()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!(
+            "probe worker for {what} terminated before answering"
+        )),
+    }
+}
+
+/// Wedge-safe replacement for `Path::is_dir()` on a *candidate FSKit mount root*.
+///
+/// `Ok(true)` / `Ok(false)` mean the `stat` completed and answered. `Err(reason)`
+/// means it did not complete within [`mount_probe_timeout`]; callers MUST treat
+/// that as "unusable mount" and surface the reason, never silently as "not a
+/// directory", so a wedge is reported rather than quietly reclassified.
+pub fn is_mount_dir_bounded(path: &Path) -> Result<bool, String> {
+    let probe_path = path.to_path_buf();
+    bounded_probe(
+        &format!("stat of FSKit mount root {}", path.display()),
+        mount_probe_timeout(),
+        move || probe_path.is_dir(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression guard for the `test_report_matrix_capabilities` 480s hang: a
+    /// probe that never answers must surface as a bounded error rather than block
+    /// the caller. Models a `stat` into a wedged AgentFS FSKit extension, where
+    /// the thread cannot even be killed.
+    #[test]
+    fn bounded_probe_reports_timeout_instead_of_hanging() {
+        let start = std::time::Instant::now();
+        let result: Result<(), String> = bounded_probe(
+            "wedged probe",
+            std::time::Duration::from_millis(150),
+            || std::thread::sleep(std::time::Duration::from_secs(3600)),
+        );
+        let elapsed = start.elapsed();
+
+        let reason = result.expect_err("a probe that never answers must not return Ok");
+        assert!(
+            reason.contains("did not complete within"),
+            "the error must explain the timeout, got: {reason}"
+        );
+        assert!(
+            reason.contains("wedged"),
+            "the error must point at the likely cause, got: {reason}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "the caller must be released promptly (took {elapsed:?}); an unbounded \
+             stat is what produced the unkillable 480s hang"
+        );
+    }
+
+    /// The bounded probe must still answer correctly for a healthy path — the
+    /// timeout must not come at the cost of accuracy.
+    #[test]
+    fn bounded_probe_answers_for_a_live_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            is_mount_dir_bounded(dir.path()),
+            Ok(true),
+            "an existing directory must answer true"
+        );
+        assert_eq!(
+            is_mount_dir_bounded(&dir.path().join("definitely-absent")),
+            Ok(false),
+            "a missing path must answer false, NOT an error"
+        );
+    }
+
     use std::collections::HashSet;
 
     /// Minimal model of the `livefsd` registry, keyed by `mountedOn` path.
