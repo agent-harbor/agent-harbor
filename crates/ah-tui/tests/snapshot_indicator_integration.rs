@@ -2009,6 +2009,8 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
     struct FixtureProcesses {
         root: Option<std::process::Child>,
         descendant: Option<TrackedProcess>,
+        namespace_client: Option<std::process::Child>,
+        replacement_pid_file: Option<PathBuf>,
     }
 
     impl Drop for FixtureProcesses {
@@ -2021,6 +2023,21 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 unsafe {
                     libc::kill(identity.pid, libc::SIGKILL);
                 }
+            }
+            if let Some(path) = self.replacement_pid_file.take() {
+                let replacement_pid = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|value| value.trim().parse::<i32>().ok())
+                    .filter(|pid| *pid > 1);
+                if let Some(pid) = replacement_pid {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+            if let Some(mut client) = self.namespace_client.take() {
+                let _ = client.kill();
+                let _ = client.wait();
             }
             if let Some(mut root) = self.root.take() {
                 let _ = root.kill();
@@ -2035,6 +2052,8 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
         let runtime = IsolatedAhRuntime::new(temp_dir.path())?;
         let shell = which::which("sh").context("locate shell for daemon cleanup fixture")?;
         let ready_file = temp_dir.path().join("descendant.pid");
+        let client_ready_file = temp_dir.path().join("namespace-client.ready");
+        let replacement_pid_file = temp_dir.path().join("replacement.pid");
 
         let stdout = std::fs::OpenOptions::new().append(true).open(&log.path)?;
         let stderr = stdout.try_clone()?;
@@ -2060,6 +2079,8 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                     .context("spawn daemon cleanup process-tree fixture")?,
             ),
             descendant: None,
+            namespace_client: None,
+            replacement_pid_file: Some(replacement_pid_file.clone()),
         };
         let root_pid = fixture.root.as_ref().expect("fixture root").id();
         let ready_deadline = Instant::now() + Duration::from_secs(2);
@@ -2082,6 +2103,42 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
         let descendant = capture_process(descendant_pid)?;
         fixture.descendant = Some(descendant);
 
+        let client_stdout = std::fs::OpenOptions::new().append(true).open(&log.path)?;
+        let client_stderr = client_stdout.try_clone()?;
+        fixture.namespace_client = Some(
+            std::process::Command::new(&shell)
+                .arg("-c")
+                .arg(
+                    "shell_path=$1; pid_file=$2; control_socket=$3; replacement_file=$4; ready_file=$5; spawn_replacement() { \"$shell_path\" -c \"while :; do sleep 300; done\" ah-test-replacement daemon serve --daemon-child --pid-file \"$pid_file\" --control-sock \"$control_socket\" & replacement=$!; printf '%s\\n' \"$replacement\" > \"$replacement_file\"; exit 0; }; trap spawn_replacement TERM; printf 'ready\\n' > \"$ready_file\"; while :; do sleep 300; done",
+                )
+                .arg("ah-test-namespace-client")
+                .arg(&shell)
+                .arg(&runtime.daemon_pid_file)
+                .arg(&runtime.daemon_control_sock)
+                .arg(&replacement_pid_file)
+                .arg(&client_ready_file)
+                .env("AH_DAEMON_PID_FILE", &runtime.daemon_pid_file)
+                .env("AH_DAEMON_CONTROL_SOCK", &runtime.daemon_control_sock)
+                .stdout(client_stdout)
+                .stderr(client_stderr)
+                .spawn()
+                .context("spawn daemon namespace client fixture")?,
+        );
+        let namespace_client_pid = fixture.namespace_client.as_ref().expect("client fixture").id();
+        let client_ready_deadline = Instant::now() + Duration::from_secs(2);
+        while !client_ready_file.exists() {
+            if let Some(status) =
+                fixture.namespace_client.as_mut().expect("client fixture").try_wait()?
+            {
+                anyhow::bail!("daemon namespace client exited before ready: {status}");
+            }
+            anyhow::ensure!(
+                Instant::now() < client_ready_deadline,
+                "daemon namespace client did not become ready within 2s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
         write_pid_file_atomic(
             &runtime.daemon_pid_file,
             &DaemonPidFile {
@@ -2101,12 +2158,21 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
             shell,
         );
         let terminated = process.terminate()?;
+        let replacement_pid =
+            std::fs::read_to_string(&replacement_pid_file)?.trim().parse::<u32>()?;
         anyhow::ensure!(
             terminated.contains(&root_pid) && terminated.contains(&(descendant_pid as u32)),
             "cleanup did not capture the exact root and descendant: {terminated:?}"
         );
+        anyhow::ensure!(
+            terminated.contains(&namespace_client_pid) && terminated.contains(&replacement_pid),
+            "cleanup did not capture namespace client {namespace_client_pid} and replacement daemon {replacement_pid}: {terminated:?}"
+        );
         let status = fixture.root.as_mut().expect("fixture root").wait()?;
         fixture.root = None;
+        let client_status = fixture.namespace_client.as_mut().expect("client fixture").wait()?;
+        fixture.namespace_client = None;
+        fixture.replacement_pid_file = None;
 
         let gone_deadline = Instant::now() + Duration::from_secs(2);
         while process_exists(descendant) && Instant::now() < gone_deadline {
@@ -2145,7 +2211,7 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
         );
 
         log.replace(&format!(
-            "root_pid={root_pid}\ndescendant_pid={descendant_pid}\nroot_status={status}\nterminated={terminated:?}\ncaller_pid={}\ncaller_rejected=true\n",
+            "root_pid={root_pid}\ndescendant_pid={descendant_pid}\nroot_status={status}\nnamespace_client_pid={namespace_client_pid}\nnamespace_client_status={client_status}\nreplacement_pid={replacement_pid}\nterminated={terminated:?}\ncaller_pid={}\ncaller_rejected=true\n",
             std::process::id()
         ));
         Ok(())

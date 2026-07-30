@@ -5,11 +5,13 @@
 //!
 //! The helpers in this module are feature-gated because they inspect the host
 //! process table. They are intentionally stricter than a PID-file-only kill:
-//! a process must match the expected executable, daemon command, PID-file path,
-//! and control-socket path before it or any of its descendants can be signaled.
+//! a process must match the expected executable and the test's private daemon
+//! endpoints before it or any of its descendants can be signaled. This includes
+//! clients that can auto-start a replacement daemon while cleanup is in flight.
 
 use crate::pidfile::{DaemonPidFile, read_pid_file_opt};
 use anyhow::{Context, Result};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,6 +23,8 @@ use tracing::warn;
 // before deterministic force termination.
 const TEST_DAEMON_GRACE_PERIOD: Duration = Duration::from_secs(6);
 const TEST_DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const TEST_DAEMON_QUIESCENCE_PERIOD: Duration = Duration::from_millis(250);
+const TEST_DAEMON_MAX_GENERATIONS: usize = 8;
 const SCOPED_DAEMON_ENV: [&str; 4] = [
     "AH_DAEMON_PID_FILE",
     "AH_DAEMON_CONTROL_SOCK",
@@ -75,10 +79,21 @@ impl TestDaemonEnvironment {
         Ok(Some(pid_file))
     }
 
+    fn environment_assignment(name: &str, value: &Path) -> OsString {
+        let mut assignment = OsString::from(name);
+        assignment.push("=");
+        assignment.push(value);
+        assignment
+    }
+
     fn snapshot_owned_process_tree(&self) -> Result<Vec<TestDaemonProcessIdentity>> {
         let system = System::new_all();
         let expected_executable =
             self.executable.canonicalize().unwrap_or_else(|_| self.executable.clone());
+        let expected_pid_environment =
+            Self::environment_assignment("AH_DAEMON_PID_FILE", &self.pid_file);
+        let expected_control_environment =
+            Self::environment_assignment("AH_DAEMON_CONTROL_SOCK", &self.control_socket);
         let candidates = system
             .processes()
             .iter()
@@ -102,14 +117,19 @@ impl TestDaemonEnvironment {
                 let has_control_socket = command.windows(2).any(|parts| {
                     parts[0] == "--control-sock" && Path::new(&parts[1]) == self.control_socket
                 });
-                (has_daemon_command && has_pid_file && has_control_socket)
-                    .then_some((*pid, process))
+                let is_daemon = has_daemon_command && has_pid_file && has_control_socket;
+                let is_namespace_client = pid.as_u32() != std::process::id()
+                    && process.environ().iter().any(|value| value == &expected_pid_environment)
+                    && process.environ().iter().any(|value| value == &expected_control_environment);
+                (is_daemon || is_namespace_client).then_some((*pid, process, is_daemon))
             })
             .collect::<Vec<_>>();
         let command_roots = candidates
             .iter()
-            .filter(|(_, process)| process.status() != ProcessStatus::Zombie)
-            .map(|(pid, _)| *pid)
+            .filter(|(_, process, is_daemon)| {
+                *is_daemon && process.status() != ProcessStatus::Zombie
+            })
+            .map(|(pid, _, _)| *pid)
             .collect::<Vec<_>>();
         let pid_file = self.read_owned_pid_file()?;
         let live_pid_file_root =
@@ -126,11 +146,33 @@ impl TestDaemonEnvironment {
                 );
             }
         }
-        if command_roots.is_empty() {
+        let candidate_pids = candidates
+            .iter()
+            .filter(|(_, process, _)| process.status() != ProcessStatus::Zombie)
+            .map(|(pid, _, _)| *pid)
+            .collect::<HashSet<_>>();
+        if candidate_pids.is_empty() {
             return Ok(Vec::new());
         }
 
-        for root_pid in &command_roots {
+        // Keep only top-level candidates. Descendant discovery below then gives
+        // every process a meaningful depth and preserves children-first signals.
+        let owned_roots = candidate_pids
+            .iter()
+            .copied()
+            .filter(|pid| {
+                let mut parent = system.process(*pid).and_then(|process| process.parent());
+                while let Some(parent_pid) = parent {
+                    if candidate_pids.contains(&parent_pid) {
+                        return false;
+                    }
+                    parent = system.process(parent_pid).and_then(|process| process.parent());
+                }
+                true
+            })
+            .collect::<Vec<_>>();
+
+        for root_pid in &owned_roots {
             if root_pid.as_u32() <= 1 || root_pid.as_u32() == std::process::id() {
                 anyhow::bail!(
                     "refusing unsafe owned test daemon PID {}",
@@ -145,10 +187,8 @@ impl TestDaemonEnvironment {
             })?;
         }
 
-        let mut depths = command_roots
-            .into_iter()
-            .map(|pid| (pid, 0usize))
-            .collect::<std::collections::HashMap<_, _>>();
+        let mut depths =
+            owned_roots.into_iter().map(|pid| (pid, 0usize)).collect::<HashMap<_, _>>();
         loop {
             let mut added = false;
             for (pid, process) in system.processes() {
@@ -224,32 +264,57 @@ impl TestDaemonEnvironment {
         }
     }
 
-    /// Terminate and verify the optional daemon tree belonging to this identity.
+    fn terminate_snapshot(identities: &[TestDaemonProcessIdentity]) -> Result<()> {
+        Self::signal(identities, ProcessSignal::Term);
+        let survivors = Self::wait_for_exit(identities, TEST_DAEMON_GRACE_PERIOD);
+        if survivors.is_empty() {
+            return Ok(());
+        }
+
+        Self::signal(&survivors, ProcessSignal::Kill);
+        let survivors = Self::wait_for_exit(&survivors, TEST_DAEMON_GRACE_PERIOD);
+        if !survivors.is_empty() {
+            anyhow::bail!(
+                "owned test daemon process tree did not terminate: {:?}",
+                survivors.iter().map(|identity| identity.pid).collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    /// Terminate and verify the optional daemon namespace belonging to this identity.
     ///
     /// An empty result is valid: direct/in-process test paths need not start a
-    /// daemon. If one did start, every captured descendant must be gone before
+    /// daemon. If a daemon or client did start, every captured descendant must
+    /// be gone and the namespace must remain empty for a quiescence period before
     /// this method reports success.
     pub fn terminate(&self) -> Result<Vec<u32>> {
-        let identities = self.snapshot_owned_process_tree()?;
-        if identities.is_empty() {
-            return Ok(Vec::new());
-        }
-        let captured_pids = identities.iter().map(|identity| identity.pid).collect::<Vec<_>>();
+        let mut captured_pids = BTreeSet::new();
+        let mut empty_since = None;
+        let mut generations = 0usize;
 
-        Self::signal(&identities, ProcessSignal::Term);
-        let survivors = Self::wait_for_exit(&identities, TEST_DAEMON_GRACE_PERIOD);
-        if !survivors.is_empty() {
-            Self::signal(&survivors, ProcessSignal::Kill);
-            let survivors = Self::wait_for_exit(&survivors, TEST_DAEMON_GRACE_PERIOD);
-            if !survivors.is_empty() {
+        loop {
+            let identities = self.snapshot_owned_process_tree()?;
+            if identities.is_empty() {
+                let first_empty = empty_since.get_or_insert_with(Instant::now);
+                if first_empty.elapsed() >= TEST_DAEMON_QUIESCENCE_PERIOD {
+                    return Ok(captured_pids.into_iter().collect());
+                }
+                std::thread::sleep(TEST_DAEMON_POLL_INTERVAL);
+                continue;
+            }
+
+            empty_since = None;
+            generations += 1;
+            if generations > TEST_DAEMON_MAX_GENERATIONS {
                 anyhow::bail!(
-                    "owned test daemon process tree did not terminate: {:?}",
-                    survivors.iter().map(|identity| identity.pid).collect::<Vec<_>>()
+                    "owned test daemon namespace kept respawning after {} cleanup generations",
+                    TEST_DAEMON_MAX_GENERATIONS
                 );
             }
+            captured_pids.extend(identities.iter().map(|identity| identity.pid));
+            Self::terminate_snapshot(&identities)?;
         }
-
-        Ok(captured_pids)
     }
 }
 
@@ -301,7 +366,7 @@ impl ScopedTestDaemonEnvironment {
         }
     }
 
-    /// Terminate the owned daemon tree and restore the prior environment.
+    /// Terminate the owned daemon namespace and restore the prior environment.
     pub fn cleanup(&mut self) -> Result<Vec<u32>> {
         let result = self.process.terminate();
         self.restore_environment();
