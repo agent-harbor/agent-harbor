@@ -20,8 +20,10 @@
 //!   install id returns 404 with the structured error body.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::net::TcpListener;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_ampa_manifest::AdapterManifest;
 use ah_bot_manager::{CreateChannelParams, CreateOrgInstallParams};
@@ -30,7 +32,7 @@ use ah_domain_types::executor_features::{
 };
 use ah_local_db::{DEFAULT_TENANT_ID, ExecutorFeaturesStore, TenantContext, TenantId};
 use ah_rest_server::{
-    DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
+    BoundServer, DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
     state::AppState,
 };
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -49,6 +51,39 @@ struct Claims {
     org_id: Option<String>,
     project_id: Option<String>,
     roles: Vec<String>,
+}
+
+fn write_test_log(name: &str, body: &str) -> PathBuf {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("ah-rest-server must live under crates");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root.join(path)
+            }
+        })
+        .unwrap_or_else(|| workspace_root.join("target"));
+    let log_dir = target_dir.join("test-logs/install-placement-info");
+    fs::create_dir_all(&log_dir)
+        .unwrap_or_else(|error| panic!("create {}: {error}", log_dir.display()));
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock must be after the Unix epoch")
+        .as_nanos();
+    let log = log_dir.join(format!("{name}-{}-{unique}.log", std::process::id()));
+    fs::write(&log, body).unwrap_or_else(|error| panic!("write {}: {error}", log.display()));
+    log
+}
+
+fn log_context(log: &Path) -> String {
+    let size = fs::metadata(log).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("log={} ({size} bytes)", log.display())
 }
 
 fn create_jwt_token(org_id: &str) -> String {
@@ -170,29 +205,39 @@ where
 }
 
 async fn spawn_test_server_with_config<F, Fut>(
-    mut config: ServerConfig,
+    config: ServerConfig,
     seed: F,
 ) -> (String, JoinHandle<()>, i64)
 where
     F: FnOnce(AppState) -> Fut,
     Fut: std::future::Future<Output = i64>,
 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("port");
-    drop(listener);
-    config.bind_addr = addr;
+    let (bind, bound, install_id) = bind_test_server_with_config(config, seed).await;
+    let handle = tokio::spawn(async move {
+        bound.serve().await.expect("server run");
+    });
+    wait_for_health(&bind).await;
+    (bind, handle, install_id)
+}
+
+async fn bind_test_server_with_config<F, Fut>(
+    mut config: ServerConfig,
+    seed: F,
+) -> (String, BoundServer, i64)
+where
+    F: FnOnce(AppState) -> Fut,
+    Fut: std::future::Future<Output = i64>,
+{
+    config.bind_addr = "127.0.0.1:0".parse().expect("test bind address");
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let state = deps.into_state();
     let install_id = seed(state.clone()).await;
 
     let server = Server::with_state(config, state).await.expect("server");
-    let bind = format!("http://{}", addr);
-    let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
-    });
-    wait_for_health(&bind).await;
-    (bind, handle, install_id)
+    let bound = server.bind().await.expect("bind server");
+    let bind = format!("http://{}", bound.local_addr());
+    (bind, bound, install_id)
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -210,6 +255,53 @@ async fn wait_for_health(base_url: &str) {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[tokio::test]
+#[serial(api_test)]
+async fn placement_info_fixture_reserves_ephemeral_listener_before_serve() {
+    let (base_url, bound, _) = bind_test_server_with_config(
+        ServerConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            enable_cors: true,
+            ..Default::default()
+        },
+        |_state| async move { 0 },
+    )
+    .await;
+    let addr = bound.local_addr();
+    let competing_bind = TcpListener::bind(addr);
+    let outcome = match &competing_bind {
+        Ok(_) => "unexpected competing bind success".to_string(),
+        Err(error) => format!("{:?}: {error}", error.kind()),
+    };
+    let log = write_test_log(
+        "listener-reservation",
+        &format!("base_url={base_url}\naddress={addr}\ncompeting_bind={outcome}\n"),
+    );
+
+    let error = match competing_bind {
+        Ok(listener) => {
+            drop(listener);
+            panic!(
+                "test fixture released its ephemeral listener before serve; {}",
+                log_context(&log)
+            );
+        }
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::AddrInUse,
+        "competing bind must fail because BoundServer owns the listener; {}",
+        log_context(&log)
+    );
+    assert_eq!(
+        base_url,
+        format!("http://{addr}"),
+        "fixture URL must expose BoundServer's actual address; {}",
+        log_context(&log)
+    );
 }
 
 /// E.2 verification entry `placement_info_rest_endpoint_returns_200_with_candidates`:
