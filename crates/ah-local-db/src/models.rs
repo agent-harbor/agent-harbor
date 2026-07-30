@@ -2532,6 +2532,7 @@ impl<'a> FeedbackRequestStore<'a> {
             params.attachments.as_ref().map(serde_json::to_string).transpose()?;
         let context_json = params.context.as_ref().map(serde_json::to_string).transpose()?;
 
+        let mut transaction = self.pool.begin().await?;
         let row = sqlx::query(
             r#"
             INSERT INTO feedback_requests (
@@ -2559,10 +2560,17 @@ impl<'a> FeedbackRequestStore<'a> {
         .bind(&now)
         .bind(&now)
         .bind(&params.expires_at)
-        .fetch_one(self.pool)
+        .fetch_one(&mut *transaction)
         .await?;
 
-        Self::map_row(&row)
+        let record = Self::map_row(&row)?;
+        // SQLite's SQLx executor returns from `fetch_one` after receiving the
+        // first RETURNING row, before its worker necessarily steps the statement
+        // to DONE. An explicit commit is queued behind that statement and makes
+        // the inserted row visible to other pooled connections before this API
+        // returns. See https://github.com/launchbadge/sqlx/blob/v0.8.0/sqlx-sqlite/src/connection/executor.rs.
+        transaction.commit().await?;
+        Ok(record)
     }
 
     /// Get a feedback request by its ID.
@@ -4765,60 +4773,78 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).expect("create test dir");
-        let log_path = root.join("test.log");
+        let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-local-db");
+        std::fs::create_dir_all(&log_dir).expect("create test log dir");
+        let log_path = log_dir.join(format!("feedback-readback-{}.log", uuid::Uuid::new_v4()));
         let mut log = std::fs::File::create(&log_path).expect("create log");
         writeln!(log, "root={}", root.display()).expect("write log");
 
         let db_path = root.join("state.sqlite");
         let url = format!("sqlite:{}", db_path.display());
-        let db = Database::open(&url, &crate::PoolConfig::default())
-            .await
-            .expect("open file-backed db");
+        let pool_config = crate::PoolConfig {
+            min_connections: 2,
+            max_connections: 2,
+            ..Default::default()
+        };
+        let db = Database::open(&url, &pool_config).await.expect("open file-backed db");
         insert_test_task(&db, "feedback-readback-task").await;
 
-        let mut joins = tokio::task::JoinSet::new();
-        for idx in 0..32 {
-            let pool = db.pool().clone();
-            joins.spawn(async move {
-                let tenant_ctx = TenantContext::default();
-                let feedback_store = FeedbackRequestStore::new(&pool, &tenant_ctx);
-                feedback_store
-                    .create(&CreateFeedbackRequestParams {
-                        task_id: "feedback-readback-task".to_string(),
-                        feedback_type: FeedbackType::Question,
-                        question: format!("Question {idx}?"),
-                        options: None,
-                        attachments: None,
-                        context: None,
-                        session_id: None,
-                        content_dir: None,
-                        timeout: None,
-                        expires_at: None,
-                    })
+        // Reserve one connection for reads. With a two-connection pool every
+        // create must use the other connection, so this catches a create that
+        // returns its SQLite RETURNING row before the write becomes visible to
+        // another pooled connection.
+        let mut reader = db.pool().acquire().await.expect("reserve reader connection");
+        let tenant_ctx = TenantContext::default();
+        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        for idx in 0..128 {
+            let feedback = feedback_store
+                .create(&CreateFeedbackRequestParams {
+                    task_id: "feedback-readback-task".to_string(),
+                    feedback_type: FeedbackType::Question,
+                    question: format!("Question {idx}?"),
+                    options: None,
+                    attachments: None,
+                    context: None,
+                    session_id: None,
+                    content_dir: None,
+                    timeout: None,
+                    expires_at: None,
+                })
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("feedback create failed: {err}; log={}", log_path.display())
+                });
+
+            let row =
+                sqlx::query("SELECT COUNT(*) FROM feedback_requests WHERE id = ? AND org_id = ?")
+                    .bind(feedback.id.0)
+                    .bind(tenant_ctx.org_id().as_str())
+                    .fetch_one(&mut *reader)
                     .await
-            });
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "cross-connection feedback read failed: {err}; log={}",
+                            log_path.display()
+                        )
+                    });
+            let visible: i64 = row.try_get(0).expect("decode visibility count");
+            writeln!(
+                log,
+                "iteration={idx} id={} visible={visible}",
+                feedback.id.0
+            )
+            .expect("write visibility result");
+            log.flush().expect("flush visibility result");
+            assert_eq!(
+                visible,
+                1,
+                "create must commit before returning to a different pooled reader; log={}",
+                log_path.display()
+            );
         }
 
-        let mut ids = Vec::new();
-        while let Some(result) = joins.join_next().await {
-            let record = result.expect("feedback create task joined").unwrap_or_else(|err| {
-                panic!(
-                    "feedback create/readback failed: {err}; log={}",
-                    log_path.display()
-                )
-            });
-            ids.push(record.id.0);
-        }
-
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(
-            ids.len(),
-            32,
-            "each concurrent feedback create must read back a distinct created row; log={}",
-            log_path.display()
-        );
-
+        drop(reader);
         db.close().await;
         std::fs::remove_dir_all(&root).expect("remove test dir");
     }
