@@ -1829,12 +1829,6 @@ impl PassthroughRecorder {
         // the foreground `fusion_flush_tick`.
         let mut fusion_flush_tick = tokio::time::interval(Duration::from_secs(1));
         fusion_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let recording_flush_period =
-            session.recording_flush_interval().filter(|period| !period.is_zero());
-        let mut recording_flush_tick =
-            tokio::time::interval(recording_flush_period.unwrap_or_else(|| Duration::from_secs(1)));
-        recording_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
         // Main event loop - process PTY events, injected input, and resize events
         loop {
             trace!("Recorder event loop tick");
@@ -1848,6 +1842,7 @@ impl PassthroughRecorder {
                 break;
             }
 
+            let recording_flush_deadline = session.recording_flush_deadline();
             tokio::select! {
                 _ = self.shutdown_notify.notified() => {
                     info!("Received shutdown notification, terminating");
@@ -1967,7 +1962,12 @@ impl PassthroughRecorder {
 
                 // A small final frame can otherwise remain buffered forever
                 // while the child waits for input and emits no further events.
-                _ = recording_flush_tick.tick(), if recording_flush_period.is_some() => {
+                _ = async {
+                    match recording_flush_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
                     if let Err(error) = session.flush_recording_if_due() {
                         warn!(%error, "Failed to flush due passthrough AHR block");
                     }
@@ -2219,12 +2219,6 @@ impl PassthroughRecorder {
         let mut stats = RecordingStats::new();
         let mut inject_rx_open = true;
         let mut resize_rx_open = true;
-        let recording_flush_period =
-            session.recording_flush_interval().filter(|period| !period.is_zero());
-        let mut recording_flush_tick =
-            tokio::time::interval(recording_flush_period.unwrap_or_else(|| Duration::from_secs(1)));
-        recording_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
         loop {
             trace!("Remote recorder event loop tick");
 
@@ -2236,6 +2230,7 @@ impl PassthroughRecorder {
                 break;
             }
 
+            let recording_flush_deadline = session.recording_flush_deadline();
             tokio::select! {
                 _ = self.shutdown_notify.notified() => {
                     info!("Received shutdown notification, terminating remote recording");
@@ -2283,7 +2278,12 @@ impl PassthroughRecorder {
                     }
                 }
 
-                _ = recording_flush_tick.tick(), if recording_flush_period.is_some() => {
+                _ = async {
+                    match recording_flush_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
                     if let Err(error) = session.flush_recording_if_due() {
                         warn!(%error, "Failed to flush due remote AHR block");
                     }

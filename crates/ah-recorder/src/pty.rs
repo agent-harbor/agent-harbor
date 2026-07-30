@@ -922,9 +922,12 @@ impl RecordingSession {
         }
     }
 
-    /// Timer period required to honor the AHR writer's pending-block budget.
-    pub fn recording_flush_interval(&self) -> Option<Duration> {
-        self.writer.as_ref().map(|writer| writer.lock().unwrap().max_block_time())
+    /// Deadline of the current pending AHR block, if recording is enabled and
+    /// the writer has buffered records.
+    pub fn recording_flush_deadline(&self) -> Option<std::time::Instant> {
+        self.writer
+            .as_ref()
+            .and_then(|writer| writer.lock().unwrap().pending_flush_deadline())
     }
 
     /// Process PTY events and write to .ahr file

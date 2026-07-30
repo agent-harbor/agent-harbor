@@ -297,6 +297,18 @@ impl AhrWriter {
         self.flush_if_due_at(Instant::now())
     }
 
+    /// Return the deadline of the current pending block.
+    ///
+    /// Recorder event loops should sleep until this deadline rather than use a
+    /// periodic interval anchored when the recorder was constructed. A periodic
+    /// interval can check just before a newly-started block becomes due and then
+    /// leave that block buffered for almost two full time budgets.
+    pub fn pending_flush_deadline(&self) -> Option<Instant> {
+        (!self.current_records.is_empty())
+            .then(|| self.block_start_time.checked_add(self.config.max_block_time))
+            .flatten()
+    }
+
     fn flush_if_due_at(&mut self, now: Instant) -> Result<bool> {
         if self.current_records.is_empty()
             || now.saturating_duration_since(self.block_start_time) < self.config.max_block_time
@@ -702,6 +714,71 @@ mod tests {
             log_hint()
         );
         writer.finalize()?;
+        writeln!(log, "result=ok")?;
+        Ok(())
+    }
+
+    /// A block that starts just after a recorder-wide periodic tick must expose
+    /// its own deadline instead of waiting for the following periodic tick.
+    #[test]
+    fn pending_block_deadline_is_anchored_to_first_record() -> Result<()> {
+        let (mut log, log_path) =
+            unique_test_log("pending-block-deadline-is-anchored-to-first-record")?;
+        writeln!(
+            log,
+            "test=pending_block_deadline_is_anchored_to_first_record"
+        )?;
+        let log_hint = || {
+            let size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({size} bytes)", log_path.display())
+        };
+
+        let output = NamedTempFile::new()?;
+        let budget = Duration::from_millis(250);
+        let mut writer = AhrWriter::create(
+            output.path(),
+            WriterConfig::default()
+                .with_max_block_size(1024 * 1024)
+                .with_max_block_time(budget),
+        )?;
+        writer.append_record(Record::Data(RecData::new(
+            now_ns(),
+            0,
+            b"frame after periodic tick".to_vec(),
+        )))?;
+
+        let periodic_anchor = Instant::now();
+        let previous_periodic_tick = periodic_anchor + budget;
+        let block_started = previous_periodic_tick + Duration::from_millis(1);
+        writer.block_start_time = block_started;
+        let deadline = writer.pending_flush_deadline().ok_or_else(|| {
+            anyhow::anyhow!("pending block has no flush deadline; {}", log_hint())
+        })?;
+        let next_periodic_tick = periodic_anchor + budget * 2;
+        let following_periodic_tick = periodic_anchor + budget * 3;
+        writeln!(
+            log,
+            "block_after_previous_tick={} deadline_after_next_tick={} deadline_before_following_tick={}",
+            block_started > previous_periodic_tick,
+            deadline > next_periodic_tick,
+            deadline < following_periodic_tick
+        )?;
+
+        anyhow::ensure!(
+            block_started > previous_periodic_tick && block_started < next_periodic_tick,
+            "fixture block did not start between periodic ticks; {}",
+            log_hint()
+        );
+        anyhow::ensure!(
+            deadline == block_started + budget,
+            "deadline was not anchored to the first record; {}",
+            log_hint()
+        );
+        anyhow::ensure!(
+            deadline > next_periodic_tick && deadline < following_periodic_tick,
+            "fixture must cover the interval phase race; {}",
+            log_hint()
+        );
         writeln!(log, "result=ok")?;
         Ok(())
     }

@@ -6351,17 +6351,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let mut fusion_flush_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     fusion_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // Honor AhrWriter's time-based block budget even when the agent paints one
-    // small final frame and then waits for input. append_record can only notice
-    // elapsed time when another event arrives; this timer makes the live AHR
-    // surface and crash-safety promise independent of future PTY traffic.
-    let recording_flush_period = session
-        .recording_flush_interval()
-        .filter(|period| !period.is_zero())
-        .unwrap_or_else(|| std::time::Duration::from_secs(1));
-    let mut recording_flush_tick = tokio::time::interval(recording_flush_period);
-    recording_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
@@ -6378,9 +6367,17 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             break;
         }
 
-        // Handle all events in unified tokio select (truly event-driven)
+        // Handle all events in unified tokio select (truly event-driven). The
+        // flush sleep follows the current block's first-record timestamp, so its
+        // latency is independent of recorder startup or earlier idle periods.
+        let recording_flush_deadline = session.recording_flush_deadline();
         tokio::select! {
-            _ = recording_flush_tick.tick() => {
+            _ = async {
+                match recording_flush_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                    None => future::pending::<()>().await,
+                }
+            } => {
                 if let Err(error) = session.flush_recording_if_due() {
                     error!(%error, "Failed to flush due AHR recording block");
                 }
