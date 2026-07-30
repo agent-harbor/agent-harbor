@@ -52,6 +52,14 @@
 //!    (via `GetModuleFileNameW` on the cdylib's HMODULE) and cache it
 //!    for the lifetime of the process.
 //!
+//! 5. **The shim's own diagnostic log directory** — whatever
+//!    `AGENTFS_INTERPOSE_LOG_DIR` points at (see `windows::log`).  Also
+//!    shim infrastructure rather than application I/O: without this the
+//!    §5.2 classifier treats the directory like any other
+//!    outside-workspace location and the M4 write-deny refuses the log
+//!    file, so switching diagnostics on would silently fall back to the
+//!    interleaved shared stderr pipe.
+//!
 //! ## What the skip-list does NOT cover
 //!
 //! The skip-list is for paths whose **identity** mandates pass-through.
@@ -144,6 +152,44 @@ const SKIP_DLL_BASENAMES: &[&str] = &[
 /// lifetime of the process; the shim DLL is never unloaded.
 static SHIM_DLL_PATH_NORMALIZED: OnceLock<Option<String>> = OnceLock::new();
 
+/// Normalised prefix of the shim's own diagnostic log directory
+/// (`AGENTFS_INTERPOSE_LOG_DIR`), or empty when the file sink is not
+/// configured.
+///
+/// This belongs on the skip-list for the same reason the shim's own DLL
+/// and its own daemon pipe do: it is *shim infrastructure*, not
+/// application I/O.  The path classifier would otherwise apply the normal
+/// §5.2 policy to it — a directory outside the workspace is
+/// `ReadOnlyPassthrough`, so the M4 write-deny refuses the log file's
+/// `CreateFileW(FILE_APPEND_DATA)` and the diagnostic channel a developer
+/// just switched on silently degrades back to the interleaved shared
+/// stderr pipe.  Skipping the directory keeps the sink working wherever
+/// the operator points it.
+///
+/// Stored as a lowercase, backslash-form prefix ending in `\` so a
+/// sibling directory with a common name stem (`…\logs-old`) cannot match.
+static LOG_DIR_PREFIX_NORMALIZED: OnceLock<String> = OnceLock::new();
+
+/// Record the shim's diagnostic log directory so its own writes bypass
+/// path classification.  Called once from `windows::log::init`.
+///
+/// Idempotent: the first non-empty value wins, which keeps the prefix
+/// stable for the lifetime of the process even if `init()` is re-run (as
+/// the unit tests do).
+pub fn set_log_dir_prefix(dir: &str) {
+    // Trim whitespace BEFORE separators.  A value of `"   "` would
+    // otherwise survive as a non-empty "directory" and register the
+    // prefix `"   \"`, and a value of `" \ "` would register `" \"` —
+    // both nonsense, and the second is one edit away from the bare
+    // separator that would match every path on the machine.
+    let trimmed = dir.trim().trim_end_matches(['\\', '/']).trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let normalized = format!("{}\\", trimmed.replace('/', "\\").to_lowercase());
+    let _ = LOG_DIR_PREFIX_NORMALIZED.set(normalized);
+}
+
 /// Normalise a path for skip-list comparison: lowercase, forward
 /// slashes.  Returns the normalised form.
 fn normalize_for_match(path: &OsStr) -> String {
@@ -189,6 +235,13 @@ pub fn is_path_skipped_normalized(normalized: &str) -> bool {
     // ── The shim DLL's own path ─────────────────────────────────────
     if let Some(shim) = shim_dll_path_normalized() {
         if !shim.is_empty() && normalized == shim {
+            return true;
+        }
+    }
+
+    // ── The shim's own diagnostic log directory ─────────────────────
+    if let Some(log_dir) = LOG_DIR_PREFIX_NORMALIZED.get() {
+        if normalized.starts_with(log_dir.as_str()) {
             return true;
         }
     }
@@ -377,6 +430,62 @@ mod tests {
         assert_eq!(
             normalize_for_match(os(r"C:/Foo/Bar.txt").as_os_str()),
             r"c:\foo\bar.txt"
+        );
+    }
+
+    /// Directory used by the log-dir skip tests.  A `OnceLock` backs the
+    /// registered prefix, so both tests below agree on one value; nextest
+    /// additionally runs each test in its own process, so neither can
+    /// observe the other's registration.
+    const TEST_LOG_DIR: &str = r"D:\ah\dev\shimlogs";
+
+    #[test]
+    fn log_dir_prefix_is_skipped_once_registered() {
+        // The shim's own diagnostic log directory must bypass path
+        // classification, otherwise the M4 outside-workspace write-deny
+        // refuses the log file the operator just asked for and the file
+        // sink silently degrades back to the shared stderr pipe.
+        set_log_dir_prefix(TEST_LOG_DIR);
+        assert!(is_path_skipped(
+            os(r"D:\ah\dev\shimlogs\agentfs-shim-gcc.exe-1234.log").as_os_str()
+        ));
+        // Case- and separator-insensitive, like every other skip rule.
+        assert!(is_path_skipped(
+            os(r"d:/AH/dev/ShimLogs/agentfs-shim-nim.exe-9.log").as_os_str()
+        ));
+        // A sibling directory sharing the name stem must NOT be skipped:
+        // the registered prefix ends in a separator precisely so
+        // `shimlogs-old` cannot alias `shimlogs`.
+        assert!(!is_path_skipped(
+            os(r"D:\ah\dev\shimlogs-old\secret.txt").as_os_str()
+        ));
+        // Unrelated workspace files are unaffected.
+        assert!(!is_path_skipped(
+            os(r"D:\ah\dev\ws\main.rs").as_os_str()
+        ));
+    }
+
+    #[test]
+    fn blank_log_dir_prefix_is_ignored() {
+        // A blank or separator-only value must never register a prefix: it
+        // would normalise to a bare separator, which every normalised NT
+        // path starts with, and the skip-list would then swallow the whole
+        // machine — silently disabling all interposition.
+        for blank in ["", "   ", r"\", "/", r" \ "] {
+            set_log_dir_prefix(blank);
+        }
+        assert!(
+            LOG_DIR_PREFIX_NORMALIZED.get().is_none(),
+            "a blank AGENTFS_INTERPOSE_LOG_DIR registered the prefix {:?}; a
+             prefix derived from a blank value matches every path and would
+             disable interposition wholesale",
+            LOG_DIR_PREFIX_NORMALIZED.get()
+        );
+        // A real value still registers afterwards.
+        set_log_dir_prefix(TEST_LOG_DIR);
+        assert_eq!(
+            LOG_DIR_PREFIX_NORMALIZED.get().map(String::as_str),
+            Some(r"d:\ah\dev\shimlogs\")
         );
     }
 }

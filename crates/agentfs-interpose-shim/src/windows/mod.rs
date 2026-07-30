@@ -263,13 +263,13 @@ pub fn init() {
             .unwrap_or_else(|_| "<unknown>".into());
         let cmdline = current_process_cmdline();
         let ppid = parent_pid();
-        eprintln!(
-            "[agentfs-interpose-shim] dll-loaded pid={pid} ppid={ppid} exe={exe} cmdline={cmdline:?}"
-        );
+        log::log_line(&format!(
+            "dll-loaded pid={pid} ppid={ppid} exe={exe} cmdline={cmdline:?}"
+        ));
         let pipe = std::env::var("AGENTFS_INTERPOSE_PIPE").unwrap_or_else(|_| "<unset>".into());
         let workdir =
             std::env::var("AGENTFS_INTERPOSE_WORKDIR").unwrap_or_else(|_| "<unset>".into());
-        eprintln!("[agentfs-interpose-shim] init pid={pid} pipe={pipe} workdir={workdir}");
+        log::log_line(&format!("init pid={pid} pipe={pipe} workdir={workdir}"));
     }
 
     // Milestone M3 (spec §5.2 row 5, `Blacklisted`): populate the
@@ -1244,19 +1244,19 @@ pub fn ensure_connected() -> bool {
     if log_enabled {
         let owner_pid = CONNECTION_OWNER_PID.load(Ordering::Acquire);
         if owner_pid != 0 && owner_pid != current_pid {
-            eprintln!(
-                "[agentfs-interpose-shim] inherited daemon connection from pid={owner_pid}; \
+            log::log_line(&format!(
+                "inherited daemon connection from pid={owner_pid}; \
                  reconnecting for pid={current_pid}"
-            );
+            ));
         } else {
-            eprintln!("[agentfs-interpose-shim] connecting to {}", pipe_name);
+            log::log_line(&format!("connecting to {pipe_name}"));
         }
     }
 
     match DaemonConnection::connect(pipe_name) {
         Ok(conn) => {
             if log_enabled {
-                eprintln!("[agentfs-interpose-shim] connected to daemon");
+                log::log_line("connected to daemon");
             }
             if let Some(slot) = CONNECTION.get() {
                 *slot.lock().unwrap() = conn;
@@ -1282,16 +1282,10 @@ pub fn ensure_connected() -> bool {
                 std::env::var("AGENTFS_INTERPOSE_FAIL_FAST").map(|v| v == "1").unwrap_or(false);
 
             if fail_fast {
-                eprintln!(
-                    "[agentfs-interpose-shim] FATAL: failed to connect to daemon: {}",
-                    e
-                );
+                log::log_line_unconditional(&format!("FATAL: failed to connect to daemon: {e}"));
                 std::process::exit(1);
             } else {
-                eprintln!(
-                    "[agentfs-interpose-shim] WARNING: failed to connect to daemon: {}",
-                    e
-                );
+                log::log_line_unconditional(&format!("WARNING: failed to connect to daemon: {e}"));
             }
             false
         }
@@ -1388,10 +1382,7 @@ fn apply_cross_process_init_response(
                 // so every per-close hook short-circuits.
                 KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
                 if log_enabled {
-                    eprintln!(
-                        "[agentfs-interpose-shim] cross-process-init: \
-                         empty list (per-close resolve disabled)"
-                    );
+                    log::log_line("cross-process-init: empty list (per-close resolve disabled)");
                 }
                 return;
             }
@@ -1414,11 +1405,10 @@ fn apply_cross_process_init_response(
             }
             KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
             if log_enabled {
-                eprintln!(
-                    "[agentfs-interpose-shim] cross-process-init: \
-                     populated {} inherited HANDLE(s); per-close resolve enabled",
-                    entry_count
-                );
+                log::log_line(&format!(
+                    "cross-process-init: populated {entry_count} inherited HANDLE(s); \
+                     per-close resolve enabled"
+                ));
             }
         }
         Ok(other) => {
@@ -1431,11 +1421,10 @@ fn apply_cross_process_init_response(
             // correctly — just without the Fix-2 performance win.
             KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
             if log_enabled {
-                eprintln!(
-                    "[agentfs-interpose-shim] cross-process-init: \
-                     unexpected response variant ({:?}), defaulting flag to true",
-                    other
-                );
+                log::log_line(&format!(
+                    "cross-process-init: unexpected response variant ({other:?}), \
+                     defaulting flag to true"
+                ));
             }
         }
         Err(e) => {
@@ -1443,11 +1432,9 @@ fn apply_cross_process_init_response(
             // — keep doing per-close queries.
             KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
             if log_enabled {
-                eprintln!(
-                    "[agentfs-interpose-shim] cross-process-init: \
-                     query failed ({}), defaulting flag to true",
-                    e
-                );
+                log::log_line(&format!(
+                    "cross-process-init: query failed ({e}), defaulting flag to true"
+                ));
             }
         }
     }
@@ -1534,10 +1521,10 @@ pub fn revalidate_cross_process_handles_lazy() {
     };
 
     if log_enabled {
-        eprintln!(
-            "[agentfs-interpose-shim] cross-process-revalidate: \
-             tick #{n} re-querying ListCrossProcessHandlesForPid"
-        );
+        log::log_line(&format!(
+            "cross-process-revalidate: tick #{n} re-querying \
+             ListCrossProcessHandlesForPid"
+        ));
     }
     apply_cross_process_init_response(response, log_enabled);
     // If the revalidate flipped the gate to `true`, mark this PID
@@ -1563,9 +1550,10 @@ pub fn log_enabled() -> bool {
 /// structured key=value line.
 #[allow(dead_code)]
 pub fn log(msg: &str) {
-    if log::is_enabled() {
-        eprintln!("[agentfs-interpose-shim] {}", msg);
-    }
+    // Routed through `log::log_line` so these ad-hoc diagnostics land in
+    // this process's own file when `AGENTFS_INTERPOSE_LOG_DIR` is set,
+    // instead of interleaving on the shared stderr pipe.
+    log::log_line(msg);
 }
 
 /// DLL entry point — called when the DLL is loaded into a process.

@@ -179,6 +179,50 @@
 
   - [ ] Verification: `just test-rust-single drive_wide_default_deny_blocks_writes_outside_workspace` passes. Regression: entire Windows Rust suite still green — the device-map install must not break =rustc.exe= self-exec or =link.exe= system-lib access if the workspace drive isn't the system drive.
 
+*** Decision record (2026-07-30): the per-process device map must redirect the workspace drive to the AgentFS overlay, never to an unreachable device
+
+  The =agentfs-interpose= launch path used to install its device map with
+  the workspace's drive letter pointing at =\Device\AgentFsSafetyNet_<id>=,
+  a device that deliberately does not exist, so that an unhooked syscall
+  aimed at the workspace would resolve to nothing.
+
+  That target is incompatible with the two requirements above.  A DOS
+  drive symlink is a whole-drive redirect: the workspace's drive also
+  hosts every other path the sandboxed child legitimately needs.  While
+  the device map was inert (its NT handles were closed right after
+  creation, so the object manager unlinked the drive name again — see
+  =DeviceMapHandles= in
+  =crates/ah-sandbox-windows/src/device_map_per_process.rs=) the redirect
+  silently did nothing and the conflict was invisible.  Once =4746bd2ce=
+  fixed the handle lifetime and made the map live, the unreachable target
+  took the whole drive down with it: =bash.exe=, its MSYS runtime DLLs and
+  the injected =agentfs_interpose_shim.dll= all became unresolvable, and
+  every interpose sandbox died at image load with =STATUS_DLL_NOT_FOUND=
+  (0xC0000135) before a single hook could run.  This directly contradicts
+  M4's "Ensure =ReadOnlyPassthrough= READS still succeed" and M5's
+  verification requirement that "the device-map install must not break
+  =rustc.exe= self-exec or =link.exe= system-lib access".
+
+  Resolution: interpose sessions now use the same target the WinFsp
+  transport uses — the AgentFS branch root, in device-absolute NT form.
+  The branch presents the drive-shaped layout (see
+  =specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md= § "Drive-Shaped
+  Branch Layout"), so non-workspace paths on that drive pass through to
+  the host volume while the workspace subtree stays CoW-isolated.  The
+  defense-in-depth property is preserved and strengthened: an unhooked
+  syscall aimed at the workspace now lands in the session's own overlay
+  rather than on the host workspace, and it does so through a target that
+  actually resolves.
+
+  =AGENTFS_INTERPOSE_SAFETY_NET=0= still disables the device map entirely
+  for a session, which is what lets
+  =e2e_windows_sandbox_interpose_no_safety_net_still_isolates= observe the
+  shim's hook coverage on its own.  The unreachable-target mechanism is
+  retained and still pinned by
+  =e2e_windows_sandbox_interpose_safety_net_catches_hook_gap=, which
+  exercises it against an unused drive letter where a whole-drive
+  redirect has no legitimate paths to sever.
+
 ** M6: Cross-platform regression pass
   :PROPERTIES:
   :status: partially_completed
