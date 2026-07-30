@@ -1378,6 +1378,40 @@ extension AgentFsVolume: FSVolume.Operations {
             }
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
+
+        // Drop the adapter's cached view of the item we just removed.
+        //
+        // `itemCache` and `opensByItem` are adapter-owned state; the core has no
+        // way to invalidate them. Nothing did: `itemDeactivationPolicy` opts into
+        // `deactivateItem` for removed items but that callback only logs, and
+        // neither `removeItem` nor `renameItem` touched the caches. A stale entry
+        // then RESURRECTS a deleted file — `unlink()` returns 0 and the very next
+        // `stat()` still succeeds, because the lookup is answered from cache
+        // instead of reaching the core's whiteout. Overlay makes this worse: a
+        // deleted lower-layer file must stay deleted via its whiteout, so a stale
+        // cache silently undoes the delete.
+        forgetCachedItem(agentItem)
+    }
+
+    /// Forget all adapter-side state for `item`, so the next lookup re-resolves
+    /// it through the core rather than answering from a stale cache.
+    ///
+    /// Safe to call for an item that was never cached.
+    private func forgetCachedItem(_ item: AgentFsItem) {
+        let fileID = item.attributes.fileID
+        let nodeId = item.id
+        itemCacheQueue.sync {
+            if itemCache[nodeId] === item {
+                itemCache.removeValue(forKey: nodeId)
+            }
+        }
+        handleStateQueue.sync {
+            if let handles = opensByItem.removeValue(forKey: fileID) {
+                for handle in handles {
+                    handleToPid.removeValue(forKey: handle)
+                }
+            }
+        }
     }
 
     func renameItem(
@@ -1419,6 +1453,13 @@ extension AgentFsVolume: FSVolume.Operations {
             } else {
                 throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
             }
+        }
+
+        // A rename ONTO an existing item destroys that item; drop the adapter's
+        // cached view of it for the same reason `removeItem` does, or the next
+        // lookup can answer from a cache entry for a file that no longer exists.
+        if let clobbered = overItem as? AgentFsItem, clobbered !== agentItem {
+            forgetCachedItem(clobbered)
         }
 
         agentItem.name = destinationName

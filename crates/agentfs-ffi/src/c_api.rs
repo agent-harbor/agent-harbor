@@ -2785,6 +2785,63 @@ mod tests {
         );
     }
 
+    /// Deleting an overlay pass-through file at the MOUNT ROOT must make it
+    /// stay deleted.
+    ///
+    /// `unlink` on a lower-only path has no upper node to remove, so it must
+    /// record a WHITEOUT; otherwise the next lookup falls through to the lower
+    /// layer and the file reappears. Observed through FSKit as `unlink()`
+    /// returning 0 while the very next `stat()` still succeeds
+    /// (`overlay_ops.rs` `test_overlay_recreate` / `test_overlay_metadata_mutation`).
+    ///
+    /// Uses mount-root paths deliberately: an earlier probe used
+    /// `/branches/<id>/...` and therefore exercised a different `af_resolve_id`
+    /// arm, which is how a real mount-root defect was missed.
+    #[test]
+    fn unlink_of_overlay_passthrough_at_mount_root_stays_deleted() {
+        let lower = tempfile::tempdir().expect("tempdir");
+        std::fs::write(lower.path().join("lower_only.txt"), b"DELETE_ME").unwrap();
+
+        let fs = create_test_fs();
+        let lower_root = CString::new(lower.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { af_set_overlay_root(fs, lower_root.as_ptr()) } as i32,
+            0,
+            "af_set_overlay_root must succeed"
+        );
+
+        let path = CString::new("/lower_only.txt").unwrap();
+
+        // Visible before deletion.
+        let mut attrs = [0u8; 64];
+        assert_eq!(
+            unsafe { af_getattr(fs, 1, path.as_ptr(), attrs.as_mut_ptr(), attrs.len()) } as i32,
+            0,
+            "the lower-only file must be visible before deletion"
+        );
+
+        assert_eq!(
+            unsafe { af_unlink(fs, 1, path.as_ptr()) } as i32,
+            0,
+            "unlink of a lower-only file must succeed"
+        );
+
+        // And GONE afterwards — this is the assertion that fails through FSKit.
+        let rc =
+            unsafe { af_getattr(fs, 1, path.as_ptr(), attrs.as_mut_ptr(), attrs.len()) } as i32;
+        assert_ne!(
+            rc, 0,
+            "a deleted pass-through file must NOT be resurrected by the lower layer \
+             (unlink must record a whiteout)"
+        );
+
+        let mut node_id = 0u64;
+        let mut parent_id = 0u64;
+        let rrc =
+            unsafe { af_resolve_id(fs, 1, path.as_ptr(), &mut node_id, &mut parent_id) } as i32;
+        assert_ne!(rrc, 0, "af_resolve_id must not resolve a whited-out path");
+    }
+
     /// Probe mirroring exactly what the FSKit extension does: configure the
     /// overlay root on a live FsCore, create a branch, then resolve + read a
     /// path that exists ONLY in the lower layer.

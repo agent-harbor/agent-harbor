@@ -114,6 +114,25 @@ case "$SYSTEM_SDKROOT" in
 /nix/store/*) SYSTEM_SDKROOT="" ;;
 esac
 echo "Using system Swift toolchain: DEVELOPER_DIR=$SYSTEM_DEVELOPER_DIR SDKROOT=${SYSTEM_SDKROOT:-<unset>}"
+# SwiftPM links `libs/libagentfs_fskit_unified.a` through linker FLAGS, which
+# creates no dependency edge on the archive. So when only the Rust side changes,
+# SwiftPM considers the executable up to date and SKIPS the link — and the deploy
+# then happily bundles, signs and installs a binary containing stale Rust. That
+# failure is silent and expensive: it produced a string of "the fix had no
+# effect" conclusions that were really "the fix was never in the binary",
+# including one chased across several hours.
+#
+# Force the relink whenever the archive is newer than the link product.
+invalidate_stale_link_product() {
+  local cfg_dir="$1"
+  local product="$SCRIPT_DIR/.build/$cfg_dir/AgentFSKitExtension"
+  local archive="$SCRIPT_DIR/libs/libagentfs_fskit_unified.a"
+  if [ -f "$product" ] && [ -f "$archive" ] && [ "$archive" -nt "$product" ]; then
+    echo "Rust archive is newer than the Swift link product — forcing relink"
+    rm -f "$product"
+  fi
+}
+
 swift_build() {
   # Always neutralize the leaked Nix env: pin DEVELOPER_DIR to the resolved system
   # toolchain and either set the resolved system SDK or unset SDKROOT so the system
@@ -129,11 +148,14 @@ swift_build() {
 if [ "$ARCH" = "universal" ]; then
   # Build for both architectures
   echo "Building Swift for arm64..."
+  invalidate_stale_link_product "arm64-apple-macosx/$CONFIGURATION"
   swift_build --configuration "$CONFIGURATION" --arch arm64
 
   echo "Building Swift for x86_64..."
+  invalidate_stale_link_product "x86_64-apple-macosx/$CONFIGURATION"
   swift_build --configuration "$CONFIGURATION" --arch x86_64
 else
+  invalidate_stale_link_product "arm64-apple-macosx/$CONFIGURATION"
   swift_build --configuration "$CONFIGURATION"
 fi
 
