@@ -3326,7 +3326,7 @@ setup-agent-harbor-xcode:
 build-fskit-test-host:
     just build-agentfs-extension-debug
     @echo "🔨 Building AgentHarborFSKitTestHost macOS app with Swift Package Manager (debug)..."
-    cd apps/macos/AgentHarbor && swift build --configuration debug
+    ./scripts/system-swift-build.sh apps/macos/AgentHarbor --configuration debug
     @echo "📦 Creating proper app bundle structure..."
     mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/MacOS"
     mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/Resources"
@@ -3371,7 +3371,7 @@ build-fskit-test-host:
 build-fskit-test-host-release:
     just build-agentfs-extension-release
     @echo "🔨 Building AgentHarborFSKitTestHost macOS app with Swift Package Manager (release)..."
-    cd apps/macos/AgentHarbor && swift build --configuration release
+    ./scripts/system-swift-build.sh apps/macos/AgentHarbor --configuration release
     @echo "📦 Creating proper app bundle structure..."
     mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/MacOS"
     mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Resources"
@@ -3416,7 +3416,7 @@ build-fskit-test-host-release:
 build-fskit-test-host-release-adhoc:
     just build-agentfs-extension-release
     @echo "🔨 Building AgentHarborFSKitTestHost macOS app with Swift Package Manager (release)..."
-    cd apps/macos/AgentHarbor && swift build --configuration release
+    ./scripts/system-swift-build.sh apps/macos/AgentHarbor --configuration release
     @echo "📦 Creating proper app bundle structure..."
     mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/MacOS"
     mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Resources"
@@ -3448,7 +3448,7 @@ build-fskit-test-host-release-adhoc:
 build-fskit-test-host-release-dev:
     just build-agentfs-extension-release
     @echo "🔨 Building AgentHarborFSKitTestHost macOS app with Swift Package Manager (release)..."
-    cd apps/macos/AgentHarbor && swift build --configuration release
+    ./scripts/system-swift-build.sh apps/macos/AgentHarbor --configuration release
     @echo "📦 Creating proper app bundle structure..."
     mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/MacOS"
     mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Resources"

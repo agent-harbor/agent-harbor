@@ -1,0 +1,311 @@
+#+TITLE: AgentFS Adapter Thinning Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Start with M1 (measurement harness) — every later milestone is scored against it, and without a number "thin" stays an opinion. M2 (WinFSP) is the largest single win and is independent of M3 (FUSE), so the Windows and Linux agents can run in parallel from the moment M1 lands. M5 (FSKit overlay defect) is macOS-only and currently BLOCKED on an unisolated root cause — see its notes before picking it up.
+  :last_updated: 2026-07-30
+  :current_milestone: M0 completed 2026-07-30. M5 partially advanced the same day: two product bugs fixed (missing InMemory marker; af_resolve_id lower fallback missing from the Regular/mount-root arm), copy_up now passes, and the residual symptom changed from zero-fill to cross-file content aliasing. M1-M4, M6 open; M5 still blocked.
+  :executive_summary: The design says the platform adapters (FUSE, WinFsp, FSKit) are thin layers that delegate semantics to the shared `FsCore`. An audit on 2026-07-30 found they are not, that the drift is unmeasured, and that the drift is exactly where recent defects came from. FSKit carried ~2.7k lines of Swift plus a ~4.7k-line FFI translation layer no other adapter traverses, and five sites where a core failure was discarded or logged-and-ignored — one of which aliased every overlay pass-through file onto a single kernel vnode, and could hand back a file handle belonging to a different file. WinFsp is the least thin of the three: its own 172-line fork of the path classifier, ~240 lines of adapter-side policy, TWO divergent error tables, and 20 `std::fs` call sites doing host I/O that never reaches the core. FUSE is the thinnest but carries an unproven identity-collision risk from two coexisting inode schemes. Crucially the *contract* is right — one synchronization authority in the core, adapters delegate — and this initiative is about restoring adherence to it, not revisiting it.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Restore, and then MEASURE, the "thin adapter" property for the three AgentFS platform adapters (FUSE/libfuse, WinFsp, FSKit), so that filesystem semantics live in `agentfs-core` and each adapter contains only what is irreducibly platform-specific. The goal is not aesthetic: every defect in the 2026-07-26..30 window traced to semantics that had leaked into an adapter, or to an adapter silently discarding a core result.
+  :related_specs: [[file:AgentFS.md][AgentFS.md]], [[file:AgentFS-Per-process-FS-mounts.md][AgentFS-Per-process-FS-mounts.md]], [[file:Branch-Directory-Architecture.md][Branch-Directory-Architecture.md]], [[file:AgentFS-WinFsp-Adapter.md][AgentFS-WinFsp-Adapter.md]], [[file:Windows-FS-Hooks.md][Windows-FS-Hooks.md]], [[file:macOS-FS-Hooks.md][macOS-FS-Hooks.md]], [[file:../../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  *What "thin" means here.* An adapter may own: the platform API shape
+  (FSKit's `FSVolume.Operations`, libfuse's op table, WinFsp's
+  `FileSystemContext`), the lifetime of platform objects it must hand
+  the kernel, string/encoding conversion, and the mapping from a core
+  error to the platform's error type. An adapter may NOT own:
+  existence and whiteout policy, identity allocation, permission
+  decisions, overlay merge behaviour, or its own path classifier.
+  Those are core semantics; three adapters implementing them three
+  ways is three chances to be wrong and one chance to notice.
+
+  *The synchronization contract is NOT up for revision.* `FsCore` is
+  the single synchronization authority: it is internally thread-safe
+  and adapters deliberately do not wrap core calls in locks of their
+  own. That is the correct design — one authority, no double-locking,
+  no adapter-side bottleneck. It places a standing obligation on the
+  core: never hold a global lock across blocking I/O. Commit
+  =96c21c070= is what happens when the core breaks that obligation
+  (`FsCore::read`/`write` held global mutexes across storage I/O and
+  every mount on the volume wedged unkillably). Milestones below that
+  touch locking are about ENFORCING that obligation, not re-litigating
+  it.
+
+  *Why the previous campaign did not stick.* =8215f72bc=
+  ("remove redundant state — FsCore handles concurrency") made the
+  right call and removed FSKit's adapter-side serialization. But it
+  left the now-pointless `coreQueue` in place as a `.concurrent`
+  queue, so 37 `coreQueue.sync` sites read like a lock while providing
+  no mutual exclusion at all. Five weeks later =308f0bd05= shipped a
+  fix titled "serialize af_resolve_id calls through coreQueue" —
+  serializing through a no-op, and covering only 2 of 4 call sites.
+  A cleanup that leaves a misleading husk behind is worse than no
+  cleanup. Every milestone here therefore requires the dead construct
+  to be REMOVED, not neutered.
+
+* Cross-platform execution notes
+  :PROPERTIES:
+  :status: informational
+  :END:
+
+  M2 (WinFsp) must be executed on Windows and M3 (FUSE) on Linux;
+  neither can be validated on macOS. M5 is macOS-only. M1, M4 and M6
+  are platform-independent.
+
+  *Do not trust a green run without checking the skip report.* Every
+  adapter suite turns a missing prerequisite into `skip_void!`, which
+  nextest reports as a PASS. During the audit "FUSE overlay 6/6
+  passed" was in fact six tracked skips — macFUSE is installed on the
+  audit host but its kernel extension is not loaded. Always diff
+  `.ci-skipped-tests/` before and after, and quote the counts in the
+  milestone verification block.
+
+* M0: Audit and the macOS fixes it justified
+  :PROPERTIES:
+  :status: completed
+  :depends_on:
+  :END:
+
+*** Deliverables
+    - [x] Audit the three adapters for thinness, with measurements (LOC, core-call sites, adapter-side decision counts)
+    - [x] =cfc17a8eb= — `af_resolve_id` resolved upper-layer only; lower-only paths returned NotFound, the FSKit adapter left `nodeId` at 0, and every pass-through path collapsed onto `itemCache[0]` with `fileID == .invalid`
+    - [x] =e2f5a4283= — four more identity-critical swallows (`createItem`, `createSymbolicLink`, `enumerateDirectory`, `getRegisteredPid`), plus `setXattr` returning SUCCESS for a failed control RPC
+    - [x] =e2f5a4283= — `FSKitMode` now honours `ModeConfig::base_dir`, so an FSKit volume can be mounted with a populated lower layer at all
+    - [x] Remove the misleading `coreQueue` (37 no-op `sync` sites) and document the real synchronization contract in its place
+    - [x] Extract =scripts/system-swift-build.sh= so `just deploy-fskit-extension-dev` works (it was failing on a Nix-vs-system Swift SDK mismatch, which is why nobody used the fast loop)
+
+*** Verification
+    - test_name: resolve_id_gives_overlay_passthrough_paths_distinct_identities
+      file: crates/agentfs-ffi/src/c_api.rs
+      description: Every overlay pass-through path gets a distinct, non-zero, stable, tag-disjoint identity. Confirmed to FAIL with only the lower-fallback arm disabled.
+      status: passing
+    - test_name: overlay_lower_only_path_is_readable_through_a_branch
+      file: crates/agentfs-ffi/src/c_api.rs
+      description: In-process proof that the CORE serves lower-only paths correctly (set_overlay_root -> branch -> resolve -> open -> read returns real bytes). Isolates M5 to the adapter.
+      status: passing
+
+*** Key Source Files
+    - =adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFsVolume.swift=
+    - =crates/agentfs-ffi/src/c_api.rs=
+    - =crates/agentfs/src/modes/fskit.rs=
+    - =scripts/system-swift-build.sh=
+
+* M1: Thinness measurement harness
+  :PROPERTIES:
+  :status: pending
+  :depends_on:
+  :END:
+
+*** Deliverables
+    - [ ] A checked-in metric per adapter: non-test LOC, count of core-call sites, count of adapter-side *decision* sites (branches on path class, error class, or existence), and count of sites that discard or swallow a core result
+    - [ ] A test that FAILS when any adapter's swallow-count is above its recorded baseline, so a new `let _ = af_*(...)` cannot land silently. This is the single highest-leverage deliverable in the initiative: M0's defects were all swallows, and four survived the campaign that was supposed to remove them
+    - [ ] Record the 2026-07-30 baselines: FUSE 4948 LOC / 109 core-call sites / 11 decision sites; WinFsp ~2278 / 40 / 109; FSKit 2680 Swift + 4665 FFI-and-bridge / 79
+    - [ ] Document the counting method so the numbers are reproducible rather than anecdotal
+
+*** Verification
+    - test_name: adapter_swallow_count_does_not_regress
+      file: TBD (suggest crates/agentfs-core/tests/ or a cargo-test-catalog check)
+      description: Parses each adapter for discarded core results and compares against the recorded baseline; fails on increase.
+      status: planned
+
+*** Implementation Details
+    Counting must include the Swift adapter, which `cargo test` cannot
+    reach — that gap is why the FSKit swallows were invisible. A small
+    script over the Swift source, invoked from a Rust test, is
+    sufficient; perfection in parsing is not required, monotonicity is.
+
+* M2: WinFsp adapter — delete the second implementation (WINDOWS)
+  :PROPERTIES:
+  :status: pending
+  :depends_on: M1
+  :END:
+
+*** Deliverables
+    - [ ] Delete WinFsp's private 172-line path classifier (`resolve_winfsp_path`) and route through =agentfs_core::path_classify=, which the spec already calls the canonical implementation
+    - [ ] Collapse the TWO divergent error tables (`map_fs_error`, 4 arms; `fs_error_to_errno`, 6 arms) into one, and reconcile them with the core's error set — divergent tables mean the same core error surfaces differently depending on which call path reached it
+    - [ ] Move the ~240 lines of adapter-side POLICY into the core: `deny_if_blacklisted`, `effective_policy_is_empty`, `deny_if_readonly_write`, `deny_if_readonly_write_by_context_path`, `deny_if_blacklisted_by_context_path`. Access policy is a core semantic; if Windows needs it and the other two do not, that is a sign the other two are missing enforcement, not that Windows should own it
+    - [ ] Audit the 20 `std::fs::` sites doing host I/O that never reaches `FsCore` (`passthrough_file_info`, `list_passthrough_dir`, `open`, `read`, `get_file_info`). Each is a place where the core's view and the kernel's view can disagree. Either route them through the core or document why the bypass is load-bearing
+    - [ ] `index_number: 0` is returned for EVERY file. Give WinFsp real identities from the same generator the other adapters use, or record explicitly why NTFS semantics make it safe (and add a test pinning that reasoning)
+
+*** Verification
+    - test_name: TBD — existing windows_sandbox_agentfs_* integration tests must stay green
+      file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
+      description: Behaviour-preserving refactor; the WinFsp CI runner mounts on Z: and exercises these end-to-end.
+      status: planned
+
+*** Outstanding Tasks
+    Must be executed and validated on Windows. Sequence the error-table
+    unification FIRST — it is small, it is pure cleanup, and it makes
+    the policy move reviewable.
+
+* M3: FUSE adapter — one identity scheme, not two (LINUX)
+  :PROPERTIES:
+  :status: pending
+  :depends_on: M1
+  :END:
+
+*** Deliverables
+    - [ ] FUSE currently runs TWO identity schemes simultaneously in one mount: `generate_inode()` (a 64-bit hash) for `/branches/<id>/...`, and `fuse_ino_from_node() = node_id + FIRST_DYNAMIC_INO` (linear) for the workspace namespace reached by the root fall-through. Both are live in the overlay `workspace_roots=["/"]` configuration the code explicitly calls out
+    - [ ] There is NO disjointness argument between them. Contrast `PASSTHROUGH_IDENTITY_TAG` in the FFI, which proves disjointness via the high bit because `allocate_node_id` never sets it. Establish an equivalent proof, or unify on one scheme
+    - [ ] Add the collision test: a `generate_inode` hash landing in the low linear range would alias a workspace node, and `node_id_from_inode` would then hand a branch inode back as a workspace node id. Structurally identical to the M0 defect
+    - [ ] Fix the same swallow FUSE shares with FSKit: `.unwrap_or(0)` on `resolve_path_in_branch_public`. FUSE survives it only because the path hash still separates entries when `node_id == 0` — accidental immunity, not designed immunity, and it will not survive a change to the identity function
+
+*** Verification
+    - test_name: TBD — an inode-disjointness property test
+      file: crates/agentfs-fuse-host/src/adapter.rs (tests section)
+      description: Asserts the two schemes cannot collide, or that only one scheme is live.
+      status: planned
+
+*** Outstanding Tasks
+    Must be executed on Linux, where FUSE actually runs. NOTE the audit
+    host had macFUSE installed but its kext unloaded, so every macOS
+    FUSE case is a silent skip — do not attempt to validate this on
+    macOS.
+
+* M4: Overlay corpus across all transports
+  :PROPERTIES:
+  :status: pending
+  :depends_on: M2, M3, M5
+  :END:
+
+*** Deliverables
+    - [ ] `overlay_fs_test!` currently emits Interpose ONLY. All three modes now honour `base_dir` (FUSE and WinFsp always did; FSKit since =e2f5a4283=), so widening it to `emit_overlay_transport_cases!` is a one-line change
+    - [ ] Overlay is the highest-semantic-density code in the system — identity allocation, whiteout policy, lower fallback — and it is currently exercised on exactly ONE transport. That single fact explains why the M0 defects shipped
+    - [ ] The interpose-only fixture is the only one with a NESTED lower path (`lower_dir/nested.txt`); the FUSE shell fixture is flat. Nesting is what exposed the M0 identity bug — make every fixture nested
+    - [ ] Blocked on M5: widening today adds six permanently-red FSKit cases
+
+*** Verification
+    - test_name: test_overlay_read_lower, test_overlay_copy_up, test_overlay_whiteout, test_overlay_readdir_merge, test_overlay_recreate, test_overlay_metadata_mutation, test_overlay_comprehensive
+      file: crates/agentfs/tests/shared_fs_tests.rs
+      description: Each must pass on interpose + fuse + fskit (+ winfsp on Windows), with the skip report showing no new skips.
+      status: planned
+
+* M5: FSKit overlay lower-read defect (MACOS, BLOCKED)
+  :PROPERTIES:
+  :status: blocked
+  :depends_on: M0
+  :END:
+
+*** Deliverables
+    - [ ] Isolate and fix: reading a file that exists only in the overlay's LOWER layer through an FSKit mount returns the correct SIZE but ALL ZERO BYTES. `ls -l` shows 13 bytes, `cat` returns 13 NULs — silently wrong data, not an error
+    - [ ] 6 of 7 overlay cases fail this way; `test_overlay_whiteout` passes, which is the highest-signal clue and should be the starting point (does it pass for the right reason, or vacuously because the lower layer is invisible?)
+
+*** Verification
+    - test_name: test_overlay_read_lower::case_3_fskit_inmemory
+      file: crates/agentfs/tests/shared_fs_tests.rs
+      description: Currently fails: expected b"LOWER_CONTENT", got 13 zero bytes.
+      status: failing
+
+*** Implementation Details
+    PROGRESS 2026-07-30 — two of the causes are FIXED and the symptom has
+    CHANGED. `test_overlay_copy_up` now passes (16/21, was 15/21).
+
+    FIXED #1 — the InMemory marker was never written.
+    `FSKitMode::setup` called plain `create_backing_image`, not
+    `create_backing_image_for_backstore`, so the image never carried
+    `AGENTHARBORFS_MARKER_INMEMORY`. Without it the extension's `loadResource`
+    picks the kernel-offloaded `blockmapFile` route, whose
+    `DeviceAllocatorBackend::allocate` reserves a device extent and — by explicit
+    design — does NOT write the data. Overlay copy-up then set the stream size
+    from the lower file's length while those blocks were never written, giving
+    the correct SIZE and all ZERO BYTES with no error anywhere. This is a
+    PRODUCT bug, not a test bug: any non-bump FSKit mount had it.
+
+    FIXED #2 — `af_resolve_id` had the lower fallback in only ONE of its two
+    arms. cfc17a8eb added it to `BranchPath`; the FSKit overlay tests run at the
+    MOUNT ROOT, so paths arrive as `/lower_file.txt` and take the `Regular` arm,
+    which had none. `af_getattr` meanwhile uses the pid-based
+    `should_fallback_to_lower` and DID fall back — that asymmetry between two
+    functions on the same path is what produced "right size, wrong data".
+
+    RESIDUAL SYMPTOM (different from the original report): CROSS-FILE CONTENT
+    ALIASING. Reading `lower_only.txt` returns `lower_file.txt`'s bytes
+    (`overlay_ops.rs:156`, expected "DELETE_ME", got "LOWER_CONTENT"). Two
+    distinct lower-only paths are sharing an item or handle. This is the
+    silently-wrong-data hazard the M0 audit predicted from
+    `opensByItem[.invalid]`, now reproducible. Still failing: read_lower,
+    recreate, metadata_mutation, readdir_merge, comprehensive.
+
+    BUILD-INTEGRITY TRAP, fix this FIRST or you will chase ghosts:
+    `just deploy-fskit-extension-dev` will happily ship a STALE
+    `libagentfs_fskit_unified.a`. Observed: the `.a` was 4 hours older than its
+    `agentfs-ffi` sources, and the deploy copied and signed it without warning,
+    so three consecutive "the fix didn't work" conclusions were drawn against
+    old code. Force it with
+    `cargo build --release --target aarch64-apple-darwin -p agentfs-fskit-unified`
+    (6s) before deploying, and ideally make the deploy refuse when the archive
+    is older than its sources.
+
+    ESTABLISHED, do not re-derive:
+    - The extension DOES apply the overlay root — `/tmp/agentfs-xattr-debug.log`
+      shows `setXattr overlay: result=0`.
+    - Inside the extension `af_resolve_id` returns NotFound (2) for lower-only
+      paths (`lookupItem: af_resolve_id failed ..., error: 2`). Since the FFI
+      fallback delegates existence to `getattr_in_branch`, that call is failing
+      in-extension.
+    - The CORE IS NOT AT FAULT: `overlay_lower_only_path_is_readable_through_a_branch`
+      performs the identical sequence in-process and returns the real bytes.
+
+    RULED OUT BY EXPERIMENT, do not repeat:
+    - stale extension binary (redeployed, unchanged)
+    - opening by identity rather than path (`obtainHandle` now falls back to
+      `af_open`; unchanged)
+    - lower-layer sandbox reachability (moved the lower layer into the
+      profile-authorized app-group container; unchanged)
+    - deployment method (full sanctioned `just deploy-fskit-extension`;
+      byte-identical failure)
+
+    ALSO RULED OUT: branch sealing. `BranchId::DEFAULT` is created
+    `sealed_from_lower: false`, sealing comes only from
+    `MaterializationMode::Eager`, and the FFI config defaults to `Lazy`. Decisive
+    independent argument: `ls -l` reporting the right size REQUIRES the lower
+    fallback to have succeeded, so sealing cannot have been active.
+
+    LEADS FOR THE ALIASING, in priority order:
+    1. `obtainHandle` reuses `opensByItem[item.attributes.fileID]?.last` before
+       opening. Confirm each lower-only path now gets a DISTINCT non-zero
+       `fileID` at the mount root (trace `opened handle N for id=` in the
+       extension log — `id=0` means the identity fix is not live, which given the
+       stale-artifact trap above usually means a stale `.a`).
+    2. `itemCache` is keyed on nodeId and invalidated only by `reclaimItem`;
+       `removeItem`/`renameItem` never touch it. Check for a stale entry serving
+       a second path.
+    3. After copy-up a path acquires a REAL upper NodeId while the cached
+       `FSItem` still carries the synthetic pass-through identity. Check whether
+       the two ever diverge for the same path.
+
+    SEPARATE, still open: mount-root `readdir` does not merge the lower layer.
+    `af_readdir`'s `Root` arm calls `readdir_plus_raw`, which iterates only the
+    upper `children` map, unlike the `readdir_plus_overlay` used by
+    `opendir_in_branch`. Keeps `readdir_merge` and `comprehensive` red
+    independently of the aliasing.
+
+*** Outstanding Tasks
+    macOS-only. Use `just deploy-fskit-extension-dev` (~4min) — NOT
+    `just deploy-fskit-extension` (~20min), and never a hand-rolled
+    bundle swap: doing so silently strips the FSKit entitlement,
+    because `codesign -d --entitlements -` emits a blob that
+    `codesign` then accepts "blindly".
+
+* M6: Make skips visible
+  :PROPERTIES:
+  :status: pending
+  :depends_on:
+  :END:
+
+*** Deliverables
+    - [ ] `run_fs_test` / `run_overlay_fs_test` turn a missing prerequisite into `skip_void!`, which nextest reports as a PASS. A developer "runs the FSKit tests" and sees 344 skips as successes
+    - [ ] Print a per-transport summary at the end of an adapter suite run: ran / skipped / reason. The information already exists in `.ci-skipped-tests/`; it is simply not in front of the person reading the result
+    - [ ] Consider a `AH_TEST_REQUIRE_TRANSPORTS=fskit,fuse` env gate that turns a skip into a hard failure, for CI jobs whose entire purpose is to exercise a transport (mirrors the existing `AH_REQUIRE_PLATFORM=1` precedent)
+    - [ ] There are ZERO Swift-side tests, so the adapter half of every FSKit defect is unreachable from `cargo test`. Even a minimal Swift test target would have caught the M0 swallows
+
+*** Verification
+    - test_name: TBD
+      file: crates/agentfs/tests/shared_fs_tests.rs
+      description: A run with a deliberately unavailable transport must report it prominently, and must fail when that transport is required.
+      status: planned

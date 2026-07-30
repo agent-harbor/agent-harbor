@@ -341,9 +341,18 @@ pub(crate) mod fskit_impl {
     async fn create_backing_image(
         temp_dir: &std::path::Path,
         size_mb: u32,
+        backstore: crate::hdiutil::FskitBackstore,
     ) -> Result<PathBuf, AgentFsError> {
         let image_path = temp_dir.join("backing.dmg");
-        crate::hdiutil::create_backing_image(&image_path, size_mb)
+        // Tag the image so the extension picks the right I/O path. Without the
+        // InMemory marker the extension takes the kernel-offloaded
+        // `blockmapFile` route, whose `DeviceAllocatorBackend::allocate`
+        // RESERVES an extent and deliberately does not write the data. Overlay
+        // copy-up then sets the stream size from the lower file's length while
+        // the reserved blocks are never written — so a lower-only file reads
+        // back at the correct SIZE and all ZERO BYTES. `ls -l` right, `cat`
+        // returns NULs: silently wrong data rather than an error.
+        crate::hdiutil::create_backing_image_for_backstore(&image_path, size_mb, backstore)
             .await
             .map_err(AgentFsError::MountFailed)?;
         Ok(image_path)
@@ -911,7 +920,16 @@ pub(crate) mod fskit_impl {
             } else {
                 DEFAULT_BACKING_IMAGE_SIZE_MB
             };
-            let backing_image = create_backing_image(temp_dir.path(), image_size_mb).await?;
+            // `use_bump_allocator` selects the kernel-offloaded backstore; anything
+            // else must run user-space I/O through the FsCore, which is what the
+            // InMemory marker selects.
+            let fskit_backstore = if config.use_bump_allocator {
+                crate::hdiutil::FskitBackstore::Default
+            } else {
+                crate::hdiutil::FskitBackstore::InMemory
+            };
+            let backing_image =
+                create_backing_image(temp_dir.path(), image_size_mb, fskit_backstore).await?;
 
             // Step 4: Attach the image as a raw block device.
             let device_path = attach_device(&backing_image).await?;

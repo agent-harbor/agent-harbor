@@ -1253,6 +1253,10 @@ async fn run_overlay_fs_test(
 /// The FSKit defect, established by direct evidence:
 ///   * the extension DOES apply the overlay root
 ///     (`/tmp/agentfs-xattr-debug.log`: `setXattr overlay: result=0`), but
+///   * (as of 2026-07-30 two causes are FIXED — see M5 in
+///     specs/Public/AgentFS/Adapter-Thinning.milestones.org — and the residual
+///     symptom is now CROSS-FILE CONTENT ALIASING, not zeros: reading
+///     lower_only.txt returns lower_file.txt's bytes)
 ///   * `af_resolve_id` then reports NotFound for lower-only paths
 ///     (extension log: `lookupItem: af_resolve_id failed ..., error: 2`), so
 ///   * items get no identity and the kernel — which already cached the size from
