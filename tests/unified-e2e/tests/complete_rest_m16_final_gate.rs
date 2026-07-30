@@ -150,9 +150,14 @@ fn signal_webui_process_group(pid: u32, signal: libc::c_int) {
 async fn e2e_complete_rest_task_details_full_surface() -> Result<()> {
     let root = repo_root()?;
     let evidence_dir = create_evidence_dir(&root)?;
-    let workspace = evidence_dir.join("workspace");
+    let workspace_tmpdir = create_workspace_tmpdir()?;
+    let workspace = workspace_tmpdir.path().join("workspace");
     fs::create_dir_all(&workspace)?;
     seed_workspace(&workspace)?;
+    fs::write(
+        evidence_dir.join("workspace-path.txt"),
+        format!("{}\n", workspace.display()),
+    )?;
 
     let server = start_m16_server(&evidence_dir).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
@@ -319,6 +324,13 @@ fn create_browser_tmpdir() -> Result<tempfile::TempDir> {
     }
 }
 
+fn create_workspace_tmpdir() -> Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("ah-m16-workspace.")
+        .tempdir()
+        .context("create isolated M16 workspace directory")
+}
+
 #[test]
 fn browser_journey_tmpdir_uses_short_unix_root() -> Result<()> {
     let (mut log, log_path) = create_test_log("browser_journey_tmpdir_uses_short_unix_root")?;
@@ -368,6 +380,34 @@ fn seed_workspace(workspace: &Path) -> Result<()> {
         workspace.join("Feature.milestones.org"),
         "* M16 Fixture\n** TODO Gate\n*** Deliverables\n- [ ] Render Task Details\n*** Verification\n- test_name: m16_fixture\n  status: pending\n",
     )?;
+    Ok(())
+}
+
+#[test]
+fn task_workspace_is_isolated_from_enclosing_git_checkout() -> Result<()> {
+    let (mut log, log_path) =
+        create_test_log("task_workspace_is_isolated_from_enclosing_git_checkout")?;
+    let temp_root = create_workspace_tmpdir()?;
+    let workspace = temp_root.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    seed_workspace(&workspace)?;
+
+    let top_level = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(&workspace)
+        .output()
+        .context("probe isolated workspace Git root")?;
+    log.write_all(&top_level.stdout)?;
+    log.write_all(&top_level.stderr)?;
+    if top_level.status.success() {
+        bail!(
+            "RepoMode::None workspace unexpectedly inherited Git root {}; test log: {}",
+            String::from_utf8_lossy(&top_level.stdout).trim(),
+            log_path.display()
+        );
+    }
+    writeln!(log, "workspace={}", workspace.display())?;
+    writeln!(log, "git_probe_status={}", top_level.status)?;
     Ok(())
 }
 
