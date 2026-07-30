@@ -1765,11 +1765,69 @@ impl SandboxRunArgs {
             // § "Drive-Shaped Branch Layout", which specifies the device
             // map + original-host-path CWD as a property of the WinFsp
             // transport, not of any particular CLI spelling.
+            //
+            // `AgentfsInterpose` is included as well, and that is a
+            // deliberate change of the interpose safety net's *target*
+            // (2026-07-30).  Rationale:
+            //
+            //   * The interpose safety net used to point the workspace's
+            //     drive letter at `\Device\AgentFsSafetyNet_<id>`, a
+            //     device that intentionally does not exist.  While the
+            //     per-process device map was inert (handles closed right
+            //     after creation, so the object manager unlinked the
+            //     `D:` name again — see `DeviceMapHandles`) that redirect
+            //     silently did nothing.  `4746bd2ce` fixed the handle
+            //     lifetime and thereby made it *live*, at which point the
+            //     unreachable target took every path on the workspace's
+            //     drive down with it — including the injected shim DLL
+            //     itself (`D:\…\target\release\agentfs_interpose_shim.dll`),
+            //     so the sandboxed child died at image load with
+            //     `STATUS_DLL_NOT_FOUND` (0xC0000135) before a single
+            //     hook could run.
+            //   * A whole-drive unreachable redirect also contradicts the
+            //     path-class contract: per
+            //     `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+            //     M4 ("Ensure `ReadOnlyPassthrough` READS still succeed —
+            //     the classifier decision must gate WRITES, not READS",
+            //     line 151) and M5's verification requirement ("the
+            //     device-map install must not break `rustc.exe` self-exec
+            //     or `link.exe` system-lib access if the workspace drive
+            //     isn't the system drive", line 180), out-of-workspace
+            //     paths on the workspace's drive MUST stay readable.
+            //   * Pointing the drive at the AgentFS branch root instead
+            //     satisfies both: the branch presents the drive-shaped
+            //     layout (`<branch>\ah\dev\…`, see
+            //     `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
+            //     § "Drive-Shaped Branch Layout"), so non-workspace paths
+            //     pass through to the host volume while the workspace
+            //     subtree is CoW-isolated.  An unhooked syscall aimed at
+            //     the workspace therefore lands in the session's own
+            //     overlay — never on the host workspace — which is
+            //     exactly the defense-in-depth property the safety net
+            //     was introduced for, now with a target that actually
+            //     resolves.
+            //
+            // The `InterposeSafetyNet` mechanism itself is retained (it is
+            // still what `run_in_job_object_with_dlls_and_safety_net`
+            // installs, and M4's
+            // `e2e_windows_sandbox_interpose_safety_net_catches_hook_gap`
+            // still pins it against an unused drive letter); only the
+            // production choice of target for the *workspace's* drive
+            // changes here.
+            //
+            // `AGENTFS_INTERPOSE_SAFETY_NET=0` still switches the device
+            // map off for interpose sessions.  That override exists so the
+            // leak tests can observe the shim's hook coverage *alone*
+            // (`e2e_windows_sandbox_interpose_no_safety_net_still_isolates`);
+            // honouring it here — not just in
+            // `build_interpose_safety_net` — is what keeps that test's
+            // power intact now that interpose uses the overlay target.
             let use_winfsp_overlay_redirect = provider_kind == SnapshotProviderKind::AgentFs
-                && matches!(
-                    fs_snapshots,
-                    FsSnapshotsType::Agentfs | FsSnapshotsType::AgentfsFuse
-                );
+                && match fs_snapshots {
+                    FsSnapshotsType::Agentfs | FsSnapshotsType::AgentfsFuse => true,
+                    FsSnapshotsType::AgentfsInterpose => interpose_device_map_enabled(),
+                    _ => false,
+                };
             // Every AgentFS sandbox mode on Windows — WinFsp overlay or
             // interpose — needs the shim/daemon plumbing and a CWD at the
             // logical host workspace path.
@@ -2544,8 +2602,35 @@ async fn prepare_workspace_with_fallback_owned(
                 ));
             }
 
-            let provider =
-                ah_fs_snapshots::AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse);
+            // The compiled §5.2 path-class policy must be attached for the
+            // `agentfs-fuse` / `agentfs-winfsp` spelling too, not only for
+            // the `agentfs` auto-select spelling.  Two reasons, both
+            // load-bearing on Windows:
+            //
+            //   1. It is the policy the branch enforces per-session
+            //      (blacklist / overlay-backed cache / carve-out —
+            //      `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+            //      §5.2, milestones M2–M4).  Without it those classes were
+            //      simply not enforced for this spelling.
+            //   2. `PathPolicyConfig::workspace_roots` is the ONLY
+            //      per-branch record of the workspace's absolute host
+            //      path, and the WinFsp host needs it to derive the
+            //      redirected drive's root for read-only passthrough (see
+            //      `drive_root_from_workspace_roots` in
+            //      `crates/agentfs-winfsp-host/src/main.rs`).  A single
+            //      host process serves branches for many workspaces, so
+            //      its process-wide `overlay.lower_root` cannot stand in:
+            //      when it does not match, passthrough fails closed and
+            //      the sandboxed child cannot even load its own image off
+            //      the redirected drive (`STATUS_DLL_NOT_FOUND`).
+            let provider = {
+                let p =
+                    ah_fs_snapshots::AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse);
+                match path_policy.clone() {
+                    Some(policy) => p.with_path_policy(policy),
+                    None => p,
+                }
+            };
             let capabilities = provider.detect_capabilities(workspace_path);
 
             if capabilities.score > 0 {
@@ -2599,9 +2684,24 @@ async fn prepare_workspace_with_fallback_owned(
                     "AgentFS interpose mode explicitly requested for sandbox"
                 );
 
-                let provider = ah_fs_snapshots::AgentFsProvider::with_mode(
-                    ah_fs_snapshots::AgentFsMode::Interpose,
-                );
+                // Same reasoning as the `AgentfsFuse` arm above: the
+                // per-branch §5.2 policy carries both the path classes the
+                // branch enforces and the workspace's absolute host path,
+                // which the WinFsp host needs to derive the redirected
+                // drive's root for read-only passthrough.  Interpose
+                // sessions install the same drive redirect (see
+                // `use_winfsp_overlay_redirect`), so omitting the policy
+                // here breaks the child's own image load exactly as it did
+                // for the WinFsp spelling.
+                let provider = {
+                    let p = ah_fs_snapshots::AgentFsProvider::with_mode(
+                        ah_fs_snapshots::AgentFsMode::Interpose,
+                    );
+                    match path_policy.clone() {
+                        Some(policy) => p.with_path_policy(policy),
+                        None => p,
+                    }
+                };
                 let capabilities = provider.detect_capabilities(workspace_path);
 
                 if capabilities.score > 0 {
@@ -4969,24 +5069,49 @@ fn wait_named_pipe(pipe_name: &str, timeout: std::time::Duration) -> bool {
 /// `\\?\` extended-length with no drive component) — in the latter
 /// case the device map has nothing to redirect and the hook coverage
 /// still applies.
+/// Whether an `agentfs-interpose` session may install a per-process
+/// device map at all.
+///
+/// Defaults ON.  `AGENTFS_INTERPOSE_SAFETY_NET=0` (or
+/// `false`/`off`/`no`/`disabled`) switches it OFF so the shim's hook
+/// coverage becomes the sole isolation mechanism for that session — which
+/// is what makes the leak tests able to surface a real hook-coverage
+/// regression instead of having it absorbed by the device map.  See M4 of
+/// `specs/Public/AgentFS/Windows-Interpose-Parity.milestones.org` and
+/// `e2e_windows_sandbox_interpose_no_safety_net_still_isolates`.
+///
+/// Consulted by BOTH interpose device-map variants — the AgentFS-overlay
+/// redirect (the production default) and the legacy unreachable-target
+/// safety net — so the override cannot be bypassed by whichever variant
+/// happens to be selected.
+#[cfg(target_os = "windows")]
+fn interpose_device_map_enabled() -> bool {
+    match std::env::var("AGENTFS_INTERPOSE_SAFETY_NET") {
+        Ok(v) => {
+            let trimmed = v.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "0" | "false" | "off" | "no" | "disabled") {
+                tracing::info!(
+                    target: "ah::sandbox::agentfs",
+                    "AGENTFS_INTERPOSE_SAFETY_NET is disabled (env override); \
+                     the shim's hook coverage is the sole isolation mechanism \
+                     for this session — leak tests will catch any regression."
+                );
+                false
+            } else {
+                true
+            }
+        }
+        Err(_) => true,
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn build_interpose_safety_net(
     workspace_path: &std::path::Path,
     cleanup_token: &str,
 ) -> Option<ah_sandbox_windows::InterposeSafetyNet> {
-    // Env-var override.  Anything that smells like a falsey value
-    // disables the safety net; anything else (or unset) leaves it on.
-    if let Ok(v) = std::env::var("AGENTFS_INTERPOSE_SAFETY_NET") {
-        let trimmed = v.trim().to_ascii_lowercase();
-        if matches!(trimmed.as_str(), "0" | "false" | "off" | "no" | "disabled") {
-            tracing::info!(
-                target: "ah::sandbox::agentfs",
-                "AGENTFS_INTERPOSE_SAFETY_NET is disabled (env override); \
-                 the shim's hook coverage is the sole isolation mechanism \
-                 for this session — leak tests will catch any regression."
-            );
-            return None;
-        }
+    if !interpose_device_map_enabled() {
+        return None;
     }
 
     // Extract the workspace's DOS drive letter (e.g. `D:`).  The path

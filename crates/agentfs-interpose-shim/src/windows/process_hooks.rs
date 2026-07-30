@@ -463,9 +463,9 @@ fn backstore_current_directory_for_child(logical_cwd: &str) -> Option<String> {
 
     if let Err(err) = std::fs::create_dir_all(&physical) {
         if super::log::is_enabled() {
-            eprintln!(
-                "[agentfs-interpose-shim] failed to create backstore cwd {physical:?}: {err}"
-            );
+            super::log::log_line(&format!(
+                "failed to create backstore cwd {physical:?}: {err}"
+            ));
         }
         return None;
     }
@@ -983,10 +983,10 @@ fn materialize_workspace_executable(original_path: &str) -> Option<MaterializedE
             }
             Err(err) => {
                 if super::log_enabled() {
-                    eprintln!(
-                        "[agentfs-interpose-shim] ExecMaterialize failed path={} error={}",
+                    super::log::log_line(&format!(
+                        "ExecMaterialize failed path={} error={}",
                         candidate.path, err
-                    );
+                    ));
                 }
                 log_hook_str(
                     "CreateProcess",
@@ -1248,6 +1248,13 @@ const PROPAGATED_ENV_VARS: &[&str] = &[
     super::ENV_INTERPOSE_BACKSTORE,
     "AGENTFS_INTERPOSE_FAIL_FAST",
     "AGENTFS_INTERPOSE_LOG",
+    // Per-process log-file directory.  Must propagate for the same
+    // MSYS2-env-strip reason as the entries below: the whole point of the
+    // per-process sink is that EVERY process in the tree writes its own
+    // file, so a grandchild that loses this var would silently fall back
+    // to the shared stderr pipe and re-introduce the interleaving the
+    // directory sink exists to eliminate.
+    super::log::ENV_INTERPOSE_LOG_DIR,
     "AGENTFS_CONTROL_PATH",
     // Milestone M3 (spec §5.2 row 5, `Blacklisted`): must be re-injected
     // into every shim-hosted child because MSYS2 / Cygwin bash strips
@@ -1736,11 +1743,12 @@ stackable_hooks::hook! {
         };
         if result == 0 && super::log::is_enabled() {
             let err = unsafe { GetLastError() };
-            eprintln!(
-                "[agentfs-interpose-shim] CreateProcessW DetourCreateProcessWithDllsW FAILED rc=0 GLE={err} app={:?} cmd={:?}",
+            super::log::log_line(&format!(
+                "CreateProcessW DetourCreateProcessWithDllsW FAILED rc=0 GLE={err} \
+                 app={:?} cmd={:?}",
                 app_name.as_deref().unwrap_or("<null>"),
                 cmd_line.as_deref().unwrap_or("<null>"),
-            );
+            ));
         }
         // Cygwin/MSYS2 fork-injection gap: see
         // `crates/agentfs-interpose-shim/src/windows/resume_hook.rs`

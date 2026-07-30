@@ -40,9 +40,9 @@ use {
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{
-        STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_DEVICE_REQUEST,
-        STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
-        STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_END_OF_FILE,
+        STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
+        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
     },
     Storage::FileSystem::{
         FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_READ_DATA,
@@ -196,13 +196,13 @@ struct AgentFsWinFsp {
     volume_label: Mutex<String>,
 }
 
-/// Strip a branch's workspace-prefix components off the tail of the
-/// overlay's `lower_root`, yielding the **drive root** the workspace
-/// lives on (e.g. `D:\ah\dev\agent-harbor` minus `["ah","dev",
+/// Strip a branch's workspace-prefix components off the tail of an
+/// absolute **workspace root**, yielding the **drive root** that
+/// workspace lives on (e.g. `D:\ah\dev\agent-harbor` minus `["ah","dev",
 /// "agent-harbor"]` → `D:\`).
 ///
 /// The two are related by construction: the prefix *is* the
-/// drive-relative path of the lower root (see
+/// drive-relative path of the workspace root (see
 /// `agentfs_core::config::workspace_prefix_for_path` and
 /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
 /// § "Drive-Shaped Branch Layout").  The check is componentwise and
@@ -227,6 +227,49 @@ fn drive_root_from_lower_root(lower_root: &Path, prefix: &[String]) -> Option<Pa
         root = root.parent()?.to_path_buf();
     }
     Some(root)
+}
+
+/// Pick the drive root for a branch out of the **per-branch** workspace
+/// roots recorded on its `PathPolicyConfig` (spec §5.2 row 1,
+/// "Workspace").
+///
+/// Why this exists rather than only consulting the host's global
+/// `overlay.lower_root`:
+///
+/// One `agentfs-winfsp-host` process serves branches for MANY different
+/// workspaces — that is the stated design property of the drive-shaped
+/// layout ("Each branch carries its OWN prefix, so a single shared WinFsp
+/// host process can serve overlays for many different workspaces
+/// concurrently", `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
+/// § "Drive-Shaped Branch Layout").  `FsConfig::overlay.lower_root`, by
+/// contrast, is a single process-wide value fixed at host startup from
+/// `--workspace-root`.  Deriving the drive root from it therefore only
+/// worked for the ONE branch whose workspace happens to equal the host's
+/// own: for every other branch the componentwise check failed, the
+/// fail-closed path disabled passthrough entirely, and every
+/// non-workspace path on the redirected drive resolved to
+/// `STATUS_OBJECT_NAME_NOT_FOUND`.  Because the redirect covers the whole
+/// drive letter, that includes the sandboxed child's own image and its
+/// imported DLLs, so the child died at load time with
+/// `STATUS_DLL_NOT_FOUND` (0xC0000135) — the exact opposite of M4's
+/// "Ensure `ReadOnlyPassthrough` READS still succeed" and M5's "must not
+/// break `rustc.exe` self-exec or `link.exe` system-lib access"
+/// (`specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+/// lines 151 and 180).
+///
+/// The branch's own policy carries the absolute host workspace path
+/// (`PathPolicyConfig::workspace_roots`, populated by
+/// `ah_sandbox::PathPolicyBuilder::workspace`), which is exactly the
+/// value `workspace_prefix_for_path` was applied to when the branch was
+/// created — so it is the authoritative per-branch source.
+///
+/// Each candidate is still validated with [`drive_root_from_lower_root`],
+/// so a policy listing an unrelated workspace cannot silently widen what
+/// the branch exposes: only a root whose tail matches this branch's
+/// prefix componentwise is accepted.
+#[cfg(target_os = "windows")]
+fn drive_root_from_workspace_roots(roots: &[PathBuf], prefix: &[String]) -> Option<PathBuf> {
+    roots.iter().find_map(|root| drive_root_from_lower_root(root, prefix))
 }
 
 /// Join a drive-relative path (`/blocksense-dev-deps/bin/gcc.exe`) onto a
@@ -453,17 +496,39 @@ impl AgentFsWinFsp {
     /// The **drive root** of the volume this branch's workspace lives
     /// on (e.g. `D:\` for a workspace at `D:\ah\dev\agent-harbor`).
     ///
-    /// Derivation: the branch's `workspace_prefix` is by construction
-    /// the drive-relative POSIX path of the overlay's `lower_root` (see
+    /// Derivation: the branch's `workspace_prefix` is by construction the
+    /// drive-relative POSIX path of that branch's workspace root (see
     /// `agentfs_core::config::workspace_prefix_for_path` and
     /// `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
     /// § "Drive-Shaped Branch Layout").  Stripping the prefix's
-    /// components off the tail of `lower_root` therefore yields exactly
-    /// the drive root — and the componentwise, case-insensitive check
-    /// makes the derivation fail closed (returning `None`, i.e. no
+    /// components off the tail of the workspace root therefore yields
+    /// exactly the drive root — and the componentwise, case-insensitive
+    /// check makes the derivation fail closed (returning `None`, i.e. no
     /// passthrough) if the two ever disagree.
+    ///
+    /// Two sources are consulted, in this order:
+    ///
+    /// 1. **The branch's own** `PathPolicyConfig::workspace_roots` (spec
+    ///    §5.2 row 1) — authoritative, because one host process serves
+    ///    branches for many different workspaces and this is the only
+    ///    per-branch record of the workspace's absolute host path.
+    /// 2. The host's process-wide `overlay.lower_root` — the legacy
+    ///    single-workspace case (a host started with `--workspace-root`
+    ///    equal to the branch's workspace, and any branch created without
+    ///    a per-branch policy, e.g. by `ah agent fs branch create`).
+    ///
+    /// Consulting (1) first is what makes the read-only passthrough
+    /// contract hold for EVERY branch instead of only the one whose
+    /// workspace matches the host's startup `--workspace-root`.  See
+    /// [`drive_root_from_workspace_roots`] for the failure mode that
+    /// ordering fixes.
     fn branch_drive_root(&self, branch_id: BranchId) -> Option<PathBuf> {
         let prefix = self.branch_prefix_components(branch_id);
+        if let Some(policy) = self.core.branch_path_policy(branch_id) {
+            if let Some(root) = drive_root_from_workspace_roots(&policy.workspace_roots, &prefix) {
+                return Some(root);
+            }
+        }
         let lower_root = self.core.config().overlay.lower_root.clone()?;
         drive_root_from_lower_root(&lower_root, &prefix)
     }
@@ -474,6 +539,45 @@ impl AgentFsWinFsp {
     /// `rel` is the drive-relative path (`/blocksense-dev-deps/gcc.exe`).
     fn passthrough_host_path(&self, branch_id: BranchId, rel: &Path) -> Option<PathBuf> {
         join_drive_relative(&self.branch_drive_root(branch_id)?, rel)
+    }
+
+    /// The absolute host path of this branch's **workspace root** — the
+    /// directory whose drive-relative form is the branch's
+    /// `workspace_prefix` (e.g. `D:\ah\dev\agent-harbor` for prefix
+    /// `/ah/dev/agent-harbor`).
+    ///
+    /// `None` when the branch has no drive shape (empty prefix) or its
+    /// drive root cannot be derived — the same fail-closed condition as
+    /// [`AgentFsWinFsp::branch_drive_root`].
+    fn branch_workspace_root(&self, branch_id: BranchId) -> Option<PathBuf> {
+        let prefix = self.branch_prefix_components(branch_id);
+        let mut root = self.branch_drive_root(branch_id)?;
+        for component in &prefix {
+            root.push(component);
+        }
+        Some(root)
+    }
+
+    /// The logical **host** path a branch-relative path corresponds to,
+    /// for feeding the lexical `classify_path` family.
+    ///
+    /// `branch_relative` is rooted at the branch's workspace (`/Cargo.toml`
+    /// means `<workspace>\Cargo.toml`), so the correct logical path is
+    /// that path joined onto the branch's own workspace root.  Getting
+    /// this right matters as soon as a branch carries a
+    /// `PathPolicyConfig`: the policy's `workspace_roots` hold absolute
+    /// host paths, so a logical path built from a *guessed* drive root
+    /// would not be under any workspace root and every in-workspace write
+    /// would classify as `ReadOnlyPassthrough` and be denied.
+    ///
+    /// Falls back to [`AgentFsWinFsp::reconstruct_logical_path`] when the
+    /// branch has no derivable workspace root, or when the join is refused
+    /// (a `..` segment) — both fail closed, i.e. towards a path that does
+    /// not match any workspace root rather than towards one that does.
+    fn branch_logical_path(&self, branch_id: BranchId, branch_relative: &Path) -> PathBuf {
+        self.branch_workspace_root(branch_id)
+            .and_then(|ws| join_drive_relative(&ws, branch_relative))
+            .unwrap_or_else(|| Self::reconstruct_logical_path(branch_relative))
     }
 
     /// Attributes for a real host object, in WinFsp's `FileInfo` shape.
@@ -498,6 +602,41 @@ impl AgentFsWinFsp {
         info.last_write_time = mtime;
         info.change_time = mtime;
         info
+    }
+
+    /// Turn a byte count into the return value WinFsp's `Read` operation
+    /// expects.
+    ///
+    /// **A zero-byte read MUST be reported as `STATUS_END_OF_FILE`, not as
+    /// success with `BytesTransferred = 0`.**  That is the contract every
+    /// WinFsp reference implementation follows: `memfs`'s `Read` returns
+    /// `STATUS_END_OF_FILE` up front when the offset is at or past the
+    /// file size, before it copies anything —
+    /// <https://github.com/winfsp/winfsp/blob/master/tst/memfs/memfs.cpp>
+    /// (`Read`), against the interface declared in
+    /// <https://github.com/winfsp/winfsp/blob/master/inc/winfsp/winfsp.h>
+    /// (`FSP_FILE_SYSTEM_INTERFACE::Read`).
+    ///
+    /// Returning `Ok(0)` instead makes the caller retry the identical
+    /// request forever: the FSD reports a successful transfer of nothing,
+    /// so the requester's "read until I have my bytes" loop makes no
+    /// progress and never sees EOF.  That is not a theoretical concern —
+    /// it is the observed failure mode.  MSYS2's runtime reads
+    /// `<git>\etc\nsswitch.conf` (211 bytes) with a 32 KiB request; the
+    /// follow-up request at `offset = 211` returned `Ok(0)` and every
+    /// sandboxed `bash` then span at 100 % CPU inside the loader,
+    /// deadlocking the whole `sandbox_workspace_agentfs_windows` suite
+    /// (nextest reported 360 s timeouts) once the read-only passthrough
+    /// made those host files reachable through the redirected drive at
+    /// all.
+    ///
+    /// The `expected == 0` guard keeps a genuine zero-length request
+    /// (WinFsp can issue one) a success rather than an EOF error.
+    fn read_result(transferred: usize, expected: usize) -> WinFspResult<u32> {
+        if transferred == 0 && expected != 0 {
+            return Err(FspError::NTSTATUS(STATUS_END_OF_FILE));
+        }
+        Ok(transferred as u32)
     }
 
     fn passthrough_io_error(err: &std::io::Error) -> FspError {
@@ -713,7 +852,7 @@ impl AgentFsWinFsp {
         }
         let category = match resolved {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
-                let logical = Self::reconstruct_logical_path(branch_path);
+                let logical = self.branch_logical_path(*branch_id, branch_path);
                 self.core.classify_path_for_branch(*branch_id, &logical)
             }
             ResolvedPath::WorkspacePath(ws_path) => {
@@ -819,7 +958,7 @@ impl AgentFsWinFsp {
         }
         let category = match resolved {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
-                let logical = Self::reconstruct_logical_path(branch_path);
+                let logical = self.branch_logical_path(*branch_id, branch_path);
                 self.core.classify_path_for_branch(*branch_id, &logical)
             }
             ResolvedPath::WorkspacePath(ws_path) => {
@@ -901,6 +1040,11 @@ impl AgentFsWinFsp {
     /// `classify_path`) because it's the physical→logical mapping that
     /// only the WinFsp layer knows — the classifier is deliberately
     /// lexical.
+    ///
+    /// Prefer [`AgentFsWinFsp::branch_logical_path`] whenever a
+    /// `BranchId` is in hand: it reconstructs the branch's OWN workspace
+    /// root instead of guessing a drive letter, and only falls back here
+    /// when the branch has no drive shape at all.
     fn reconstruct_logical_path(workspace_relative: &Path) -> PathBuf {
         let raw = workspace_relative.to_string_lossy();
         let mut s = String::with_capacity(raw.len() + 3);
@@ -1822,7 +1966,7 @@ impl FileSystemContext for AgentFsWinFsp {
                     Err(e) => return Err(Self::passthrough_io_error(&e)),
                 }
             }
-            return Ok(total as u32);
+            return Self::read_result(total, buffer.len());
         }
         let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
         // M3: Blacklisted read-time enforcement.  The `open` above already
@@ -1838,7 +1982,7 @@ impl FileSystemContext for AgentFsWinFsp {
             .core
             .read(&pid, handle, offset, buffer)
             .map_err(AgentFsWinFsp::map_fs_error)?;
-        Ok(read as u32)
+        Self::read_result(read, buffer.len())
     }
 
     fn write(
@@ -3033,11 +3177,86 @@ mod resolve_winfsp_path_tests {
 /// root.
 #[cfg(all(test, target_os = "windows"))]
 mod passthrough_path_tests {
-    use super::{drive_root_from_lower_root, join_drive_relative};
+    use super::{drive_root_from_lower_root, drive_root_from_workspace_roots, join_drive_relative};
     use std::path::{Path, PathBuf};
 
     fn prefix(components: &[&str]) -> Vec<String> {
         components.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// One host process serves branches for MANY workspaces, so the drive
+    /// root must come from the branch's OWN `workspace_roots`, never from
+    /// the host's process-wide `--workspace-root`.
+    ///
+    /// Regression gate for the defect that made `sandbox_workspace_agentfs_windows`
+    /// 3/27 with every failure reported as
+    /// `Sandboxed command exited with code -1073741515` (0xC0000135
+    /// `STATUS_DLL_NOT_FOUND`): the e2e suite's workspaces live under
+    /// `std::env::temp_dir()`, while the shared test host is started with
+    /// `--workspace-root D:\ah\dev\agent-harbor`.  Deriving the drive root
+    /// from that global value failed the componentwise check for every
+    /// such branch, the fail-closed path disabled passthrough entirely,
+    /// and the sandboxed child could no longer resolve its own image or
+    /// its imported DLLs on the redirected drive.
+    ///
+    /// The assertion is the positive contract required by
+    /// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+    /// M4 (line 151, "Ensure `ReadOnlyPassthrough` READS still succeed")
+    /// and M5 (line 180, the device map "must not break `rustc.exe`
+    /// self-exec or `link.exe` system-lib access").
+    #[test]
+    fn drive_root_comes_from_the_branch_policy_not_the_hosts_own_workspace() {
+        // The branch's workspace: a temp dir on C:, 6 components deep.
+        let branch_prefix =
+            prefix(&["Users", "zahary", "AppData", "Local", "Temp", ".tmpQ5cYD4"]);
+        let branch_workspace = PathBuf::from(r"C:\Users\zahary\AppData\Local\Temp\.tmpQ5cYD4");
+        // The host's own `--workspace-root`, which has nothing to do with
+        // this branch.
+        let host_lower_root = PathBuf::from(r"D:\ah\dev\agent-harbor");
+
+        assert_eq!(
+            drive_root_from_lower_root(&host_lower_root, &branch_prefix),
+            None,
+            "sanity: the host's global lower_root cannot describe this branch"
+        );
+        assert_eq!(
+            drive_root_from_workspace_roots(&[branch_workspace], &branch_prefix),
+            Some(PathBuf::from(r"C:\")),
+            "the branch's own §5.2 workspace root must yield its drive root, so \
+             non-workspace paths on the redirected drive (the child's own \
+             bash.exe, its MSYS runtime DLLs, System32) stay readable and \
+             executable instead of resolving to STATUS_OBJECT_NAME_NOT_FOUND"
+        );
+    }
+
+    /// A policy listing several workspaces must not widen what the branch
+    /// exposes: only the root whose tail matches THIS branch's prefix is
+    /// accepted, and an unrelated-only list still fails closed.
+    #[test]
+    fn only_a_matching_workspace_root_is_accepted() {
+        let branch_prefix = prefix(&["ws", "b"]);
+        let unrelated = PathBuf::from(r"E:\somewhere\else");
+        let matching = PathBuf::from(r"F:\ws\b");
+
+        assert_eq!(
+            drive_root_from_workspace_roots(
+                &[unrelated.clone(), matching.clone()],
+                &branch_prefix
+            ),
+            Some(PathBuf::from(r"F:\")),
+            "the matching root must be selected even when it is not first"
+        );
+        assert_eq!(
+            drive_root_from_workspace_roots(&[unrelated], &branch_prefix),
+            None,
+            "a policy with no matching workspace root must fail closed rather \
+             than expose an unrelated volume read-only"
+        );
+        assert_eq!(
+            drive_root_from_workspace_roots(&[], &branch_prefix),
+            None,
+            "an empty workspace_roots list must fall through, not guess"
+        );
     }
 
     /// The bench machine's exact shape: workspace `D:\ah\dev\agent-harbor`,

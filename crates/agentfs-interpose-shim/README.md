@@ -28,14 +28,15 @@ The AgentFS interpose shim is a dynamic library that intercepts filesystem opera
 
 The shim is configured entirely through environment variables, which must be set by the supervisor process before spawning child processes.
 
-| Variable                      | Description                                                                                                    | Default   | Required |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------------- | --------- | -------- |
-| `AGENTFS_INTERPOSE_ENABLED`   | Enable (`1`/`true`) or disable (`0`/`false`) the shim.                                                         | `true`    | No       |
-| `AGENTFS_INTERPOSE_SOCKET`    | Path to the AgentFS control UNIX-domain socket. Required for handshake.                                        | _(unset)_ | **Yes**  |
-| `AGENTFS_INTERPOSE_ALLOWLIST` | Comma-separated allow-list of executable basenames or path fragments. `*` allows all.                          | `*`       | No       |
-| `AGENTFS_INTERPOSE_LOG`       | When set to `0`/`false`, suppress shim diagnostics. Any other value keeps logging enabled.                     | `true`    | No       |
-| `AGENTFS_INTERPOSE_FAIL_FAST` | When set to `1`/`true`, terminate the process immediately on handshake failure. Otherwise, degrade gracefully. | `false`   | No       |
-| `AGENTFS_BRANCH_ID`           | Branch ID string for automatic process-to-branch binding. If set, the shim binds the process to this branch.   | _(unset)_ | No       |
+| Variable                      | Description                                                                                                                                                                                                                                         | Default   | Required |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | -------- |
+| `AGENTFS_INTERPOSE_ENABLED`   | Enable (`1`/`true`) or disable (`0`/`false`) the shim.                                                                                                                                                                                              | `true`    | No       |
+| `AGENTFS_INTERPOSE_SOCKET`    | Path to the AgentFS control UNIX-domain socket. Required for handshake.                                                                                                                                                                             | _(unset)_ | **Yes**  |
+| `AGENTFS_INTERPOSE_ALLOWLIST` | Comma-separated allow-list of executable basenames or path fragments. `*` allows all.                                                                                                                                                               | `*`       | No       |
+| `AGENTFS_INTERPOSE_LOG`       | When set to `0`/`false`, suppress shim diagnostics. Any other value keeps logging enabled.                                                                                                                                                          | `true`    | No       |
+| `AGENTFS_INTERPOSE_LOG_DIR`   | Windows only. Directory (must already exist) for **per-process** log files, one `agentfs-shim-<image>-<pid>.log` per shimmed process; also implies logging is enabled. Prefer a directory on a drive the sandbox does not redirect (e.g. `%TEMP%`). | _(unset)_ | No       |
+| `AGENTFS_INTERPOSE_FAIL_FAST` | When set to `1`/`true`, terminate the process immediately on handshake failure. Otherwise, degrade gracefully.                                                                                                                                      | `false`   | No       |
+| `AGENTFS_BRANCH_ID`           | Branch ID string for automatic process-to-branch binding. If set, the shim binds the process to this branch.                                                                                                                                        | _(unset)_ | No       |
 
 ### Supervisor Process Setup Example
 

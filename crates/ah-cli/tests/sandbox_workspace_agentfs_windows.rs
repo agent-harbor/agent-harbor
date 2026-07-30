@@ -217,9 +217,23 @@ fn resolve_test_bash() -> String {
                 let git_libexec = PathBuf::from(exec_path.trim());
                 if let Some(mingw) = git_libexec.parent().and_then(|p| p.parent()) {
                     if let Some(git_root) = mingw.parent() {
+                        // ORDER MATTERS: `usr\bin\bash.exe` is the real MSYS
+                        // bash image; `bin\bash.exe` is a launcher stub that
+                        // re-execs it through the *relative* path
+                        // `bin\..\usr\bin\bash.exe`.  A sandbox launch installs
+                        // a per-process device map that re-points the
+                        // workspace's whole drive letter at the AgentFS branch,
+                        // and the stub's `..`-bearing re-exec does not resolve
+                        // through it — the stub prints
+                        // "('…\bin\..\usr\bin\bash.exe' not found) / Need a
+                        // valid command-line" and exits before running anything,
+                        // which makes every test in this file fail for a reason
+                        // that has nothing to do with what it asserts.
+                        // Preferring the real image keeps the probe measuring
+                        // the sandbox instead of the launcher stub.
                         for cand in [
-                            git_root.join("bin").join("bash.exe"),
                             git_root.join("usr").join("bin").join("bash.exe"),
+                            git_root.join("bin").join("bash.exe"),
                         ] {
                             if cand.exists() {
                                 return cand.to_string_lossy().into_owned();
@@ -3272,4 +3286,238 @@ fn assert_passthrough_reachable_and_read_only(provider: &str) {
 #[test]
 fn windows_sandbox_agentfs_fuse_passthrough_is_reachable_and_read_only() {
     assert_passthrough_reachable_and_read_only("agentfs-fuse");
+}
+
+/// Same contract in `agentfs-interpose` mode.
+///
+/// This is the regression gate for the 2026-07-30 defect that made every
+/// interpose sandbox die at image load with `STATUS_DLL_NOT_FOUND`
+/// (0xC0000135, surfaced by `ah` as
+/// `Sandboxed command exited with code -1073741515`).
+///
+/// History: the interpose safety net pointed the *whole* workspace drive
+/// letter at `\Device\AgentFsSafetyNet_<id>` — a device that deliberately
+/// does not exist.  While the per-process device map was inert (its NT
+/// handles were closed immediately after creation, so the object manager
+/// unlinked the drive name again — see `DeviceMapHandles` in
+/// `crates/ah-sandbox-windows/src/device_map_per_process.rs`) that
+/// redirect silently did nothing and the gap was invisible.  `4746bd2ce`
+/// fixed the handle lifetime and made the map live, at which point the
+/// unreachable target took down every path on that drive: `bash.exe`, its
+/// MSYS runtime DLLs, and the injected `agentfs_interpose_shim.dll`
+/// itself.  Nothing ran, so no shim hook, daemon request or log line ever
+/// happened — the failure was upstream of the entire interpose mechanism.
+///
+/// Reaching this test through `assert_passthrough_reachable_and_read_only`
+/// is deliberate: it asserts the *positive* contract (non-workspace paths
+/// on the redirected drive stay readable AND executable) rather than one
+/// specific error code, so any future redirect target that severs the
+/// drive fails here regardless of which status the loader reports.
+#[test]
+fn windows_sandbox_agentfs_interpose_passthrough_is_reachable_and_read_only() {
+    assert_passthrough_reachable_and_read_only("agentfs-interpose");
+}
+
+// ── Concurrency: many processes, one sandbox, one daemon ─────────────
+//
+// The Nim bootstrap benchmark is the workload that exposed everything in
+// this file, and its defining property is *concurrency*: `koch` drives
+// `nim`, which spawns one `gcc.exe` per generated C file — dozens at a
+// time — and every one of them carries the injected shim and talks to the
+// single per-session `agentfs-daemon` over one named pipe.
+//
+// Nothing in the suite exercised that.  Every other test here runs a
+// single sandboxed `bash -c` doing a handful of sequential operations, so
+// a defect that only appears when N shim instances hammer one daemon
+// (pipe-instance exhaustion, a shared map keyed by something that
+// collides, an accept-loop window with no listening instance) is
+// invisible to them and shows up only as a 15-minute benchmark that dies
+// at a different phase on every run.
+//
+// The failure signature such a defect produces is specific: the shim maps
+// "daemon unreachable / transport failure / unexpected response" onto
+// Win32 `ERROR_GEN_FAILURE` (31) — see
+// `crates/agentfs-interpose-shim/src/windows/error_map.rs` and
+// `specs/Public/AgentFS/Windows-FS-Hooks.md:100` — which `FormatMessage`
+// renders as "A device attached to the system is not functioning."  The
+// test therefore asserts on both the per-operation exit statuses AND the
+// absence of that text, so a partially-swallowed transport failure cannot
+// pass as success.
+
+/// Number of concurrent shell chains the concurrency probe runs.  Chosen
+/// to exceed a typical core count so the chains genuinely overlap rather
+/// than being serialised by the scheduler.
+const CONCURRENCY_CHAINS: usize = 16;
+
+/// File operations per chain.  Each iteration spawns four short-lived
+/// child processes (`cat`, `cp`, `mv`, `rm`), each of which loads the
+/// shim and performs its own daemon handshake, so the probe drives on the
+/// order of `CONCURRENCY_CHAINS * CONCURRENCY_ITERS * 4` connections.
+const CONCURRENCY_ITERS: usize = 12;
+
+/// The `FormatMessage` rendering of Win32 `ERROR_GEN_FAILURE` (31), which
+/// is the code the shim returns for daemon-unreachable / transport
+/// failure.  Asserting on the text (not the numeric code) is what a
+/// sandboxed `bash` actually surfaces via `strerror`.
+const ERROR_GEN_FAILURE_TEXT: &str = "device attached to the system is not functioning";
+
+/// Marker a failing operation inside the probe prints, and the exact
+/// string both captured streams are searched for.
+///
+/// The probe script must NOT contain this string literally.  `ah agent
+/// sandbox` runs under `scripts/run-test-suite.sh`, which exports
+/// `AGENTFS_INTERPOSE_LOG=1`, and the shim's per-process `dll-loaded` line
+/// logs the child's full command line to stderr — so a script that spells
+/// the marker out puts it into `stderr` on every single run and the
+/// stderr half of the assertion can never be satisfied, no matter how
+/// healthy the sandbox is.  [`concurrency_failure_marker_pieces`] splits
+/// it so the shell reassembles the marker at runtime while the command
+/// line the shim echoes contains only the two halves.
+const CONCURRENCY_FAILURE_MARKER: &str = "OP_FAILED";
+
+/// The two halves of [`CONCURRENCY_FAILURE_MARKER`], as the probe script
+/// spells them.  Concatenating adjacent quoted strings is plain POSIX
+/// shell word construction (`"OP_""FAILED"` is one word, `OP_FAILED`), so
+/// the emitted marker is byte-identical to the constant while the script
+/// text is not.
+///
+/// Asserted equal to the constant by
+/// `concurrency_marker_is_not_spelled_literally_in_the_probe` below, so
+/// the two can never drift apart.
+fn concurrency_failure_marker_pieces() -> (&'static str, &'static str) {
+    ("OP_", "FAILED")
+}
+
+/// Many concurrent processes doing file I/O inside a single
+/// `agentfs-interpose` sandbox must all succeed.
+///
+/// Regression gate for concurrency-dependent daemon/transport defects.
+/// See the module comment above for why a single-process probe cannot
+/// catch them.
+#[test]
+fn windows_sandbox_agentfs_interpose_concurrent_processes_all_succeed() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        tracing::warn!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let ws_guard = fresh_git_workspace();
+    let ws_path = ws_guard.path().to_path_buf();
+
+    // Each chain runs in its own subshell (`( … ) &`) so operations within
+    // a chain stay ordered while the chains themselves overlap.  Every
+    // failing operation prints a distinct marker AND makes its chain exit
+    // non-zero, so a failure is visible both in the aggregate status and
+    // in the captured output.
+    let (marker_head, marker_tail) = concurrency_failure_marker_pieces();
+    let bash_cmd = format!(
+        "set -uo pipefail\n\
+         m=\"{marker_head}\"\"{marker_tail}\"\n\
+         mkdir -p concurrent || {{ echo MKDIR_FAILED; exit 30; }}\n\
+         for i in $(seq 1 {chains}); do\n\
+         (\n\
+         rc=0\n\
+         for j in $(seq 1 {iters}); do\n\
+         f=\"concurrent/f_${{i}}_${{j}}.txt\"\n\
+         printf 'payload %s %s\\n' \"$i\" \"$j\" > \"$f\" || {{ echo \"$m write $f\"; rc=1; }}\n\
+         cat \"$f\" > /dev/null || {{ echo \"$m read $f\"; rc=1; }}\n\
+         cp \"$f\" \"$f.copy\" || {{ echo \"$m copy $f\"; rc=1; }}\n\
+         mv \"$f.copy\" \"$f.moved\" || {{ echo \"$m rename $f\"; rc=1; }}\n\
+         rm -f \"$f.moved\" || {{ echo \"$m unlink $f\"; rc=1; }}\n\
+         done\n\
+         exit $rc\n\
+         ) &\n\
+         done\n\
+         failed=0\n\
+         for p in $(jobs -p); do wait \"$p\" || failed=$((failed+1)); done\n\
+         echo \"CONCURRENCY_DONE failed_chains=$failed\"\n\
+         exit $failed",
+        chains = CONCURRENCY_CHAINS,
+        iters = CONCURRENCY_ITERS,
+    );
+    // Self-check: if the probe script ever spells the marker literally
+    // again, the stderr half of the assertion below silently becomes
+    // impossible to satisfy.  Catch that here instead of debugging a
+    // permanently red test.
+    assert!(
+        !bash_cmd.contains(CONCURRENCY_FAILURE_MARKER),
+        "the probe script must not contain the literal marker \
+         `{CONCURRENCY_FAILURE_MARKER}` — the shim logs the child's full \
+         command line to stderr under AGENTFS_INTERPOSE_LOG=1, so a literal \
+         occurrence makes the stderr assertion below unsatisfiable.  \
+         Script:\n{bash_cmd}"
+    );
+
+    let (rc, stdout, stderr) =
+        run_sandbox(&ah, &ws_path, "agentfs-interpose", &bash_cmd, &control_path);
+    let log_path = write_sandbox_capture_log("interpose_concurrency", &stdout, &stderr);
+    let log_size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+
+    assert!(
+        stdout.contains("CONCURRENCY_DONE"),
+        "the concurrency probe never reached its final marker, so the \
+         sandboxed shell died partway through {chains} concurrent chains \
+         instead of completing them.  Full capture: {} ({log_size} bytes).\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+        chains = CONCURRENCY_CHAINS,
+    );
+    assert!(
+        !stdout.contains(CONCURRENCY_FAILURE_MARKER)
+            && !stderr.contains(CONCURRENCY_FAILURE_MARKER),
+        "at least one file operation failed while {chains} chains ran \
+         concurrently against a single agentfs-daemon.  Each chain on its \
+         own passes, so this is a concurrency defect in the shim-to-daemon \
+         transport or in per-connection daemon state — not a path-routing \
+         bug.  Full capture: {} ({log_size} bytes).\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+        chains = CONCURRENCY_CHAINS,
+    );
+    let gen_failure = stdout.to_ascii_lowercase().contains(ERROR_GEN_FAILURE_TEXT)
+        || stderr.to_ascii_lowercase().contains(ERROR_GEN_FAILURE_TEXT);
+    assert!(
+        !gen_failure,
+        "an operation reported Win32 ERROR_GEN_FAILURE (31) — \
+         \"{ERROR_GEN_FAILURE_TEXT}\".  That code is reserved by \
+         `crates/agentfs-interpose-shim/src/windows/error_map.rs` for \
+         'daemon unreachable / transport failure / unexpected response' \
+         (specs/Public/AgentFS/Windows-FS-Hooks.md:100), so seeing it here \
+         means a shim instance lost its daemon connection under \
+         concurrency.  Full capture: {} ({log_size} bytes).\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+    );
+    assert_eq!(
+        rc, 0,
+        "`ah agent sandbox --fs-snapshots agentfs-interpose` exited {rc} \
+         running {chains} concurrent file-I/O chains.  Full capture: {} \
+         ({log_size} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+        chains = CONCURRENCY_CHAINS,
+    );
+}
+
+/// The two halves the probe script prints must reassemble into exactly the
+/// string the assertion searches for — otherwise a real
+/// `OP_FAILED` line would be printed under a different name and the
+/// concurrency probe would report success while operations failed.
+#[test]
+fn concurrency_marker_is_not_spelled_literally_in_the_probe() {
+    let (head, tail) = concurrency_failure_marker_pieces();
+    assert_eq!(
+        format!("{head}{tail}"),
+        CONCURRENCY_FAILURE_MARKER,
+        "the probe's marker halves must concatenate to the exact string the \
+         assertion greps for, or a genuine operation failure would go \
+         unnoticed"
+    );
+    // Neither half may already contain the whole marker, which is what
+    // makes the shim's echoed command line free of it.
+    assert!(!head.contains(CONCURRENCY_FAILURE_MARKER));
+    assert!(!tail.contains(CONCURRENCY_FAILURE_MARKER));
 }

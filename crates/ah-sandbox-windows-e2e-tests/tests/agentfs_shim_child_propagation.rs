@@ -61,14 +61,19 @@ fn find_agentfs_shim_dll() -> PathBuf {
     candidate
 }
 
-/// Count the number of `[agentfs-interpose-shim] init pid=` lines in
-/// `stderr`.  Each such line corresponds to one process that loaded
-/// the shim DLL during DllMain (the ctor emits this when
-/// `AGENTFS_INTERPOSE_LOG=1`).
+/// Count the number of shim `init pid=` lines in `stderr`.  Each such
+/// line corresponds to one process that loaded the shim DLL during
+/// DllMain (the ctor emits this when `AGENTFS_INTERPOSE_LOG=1`).
+///
+/// The line carries the standard `[agentfs-interpose-shim] ts=… ft=…
+/// pid=… tid=…` preamble that `windows::log` prepends to every
+/// diagnostic, followed by the `init pid=…` body.  Both halves are
+/// required here so a line from an unrelated component (or a truncated
+/// interleaved write on the shared stderr pipe) cannot be miscounted.
 fn count_shim_inits(stderr: &str) -> usize {
     stderr
         .lines()
-        .filter(|l| l.contains("[agentfs-interpose-shim] init pid="))
+        .filter(|l| l.contains("[agentfs-interpose-shim] ") && l.contains(" init pid="))
         .count()
 }
 
