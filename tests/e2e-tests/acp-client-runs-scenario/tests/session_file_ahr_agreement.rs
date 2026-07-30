@@ -41,6 +41,7 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
 use acp_client_runs_scenario::version_matrix::agent_archive_dir_for;
 use ah_agents::session_watchers::{GrokSessionWatcher, SessionEntryType, SessionFileEvent};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
@@ -2179,6 +2180,12 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         return Ok(());
     }
     let temp_dir = tempfile::tempdir()?;
+    let ah_binary = ah_core::agent_executor::ah_full_path()
+        .map(PathBuf::from)
+        .map_err(anyhow::Error::msg)
+        .context("resolve the production ah binary for agreement daemon ownership")?;
+    let mut daemon_scope = ScopedTestDaemonEnvironment::install(temp_dir.path(), ah_binary)
+        .context("isolate auto-daemon state for session-file agreement test")?;
     let working_dir = temp_dir.path().join("workspace");
     std::fs::create_dir_all(&working_dir)?;
     init_git_repo(&working_dir, config.software)?;
@@ -3148,12 +3155,14 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     let server_cleanup = server.shutdown().await;
     let proxy_cleanup = proxy.kill().await;
     let orchestrator_cleanup = orchestrator.cleanup().await;
+    let daemon_cleanup = daemon_scope.cleanup();
 
     match test_outcome {
         Ok(Ok(())) => {
             server_cleanup.context("shut down agreement REST server")?;
             proxy_cleanup.context("shut down agreement proxy")?;
             orchestrator_cleanup.context("shut down agreement orchestrator")?;
+            daemon_cleanup.context("terminate agreement test auto-daemon tree")?;
             tracing::info!(
                 "[{}] Session file / AHR agreement test completed",
                 config.name,
@@ -3179,6 +3188,12 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                     config.name,
                 );
             }
+            if let Err(cleanup_error) = daemon_cleanup {
+                tracing::warn!(
+                    "[{}] daemon cleanup after error failed: {cleanup_error:#}",
+                    config.name,
+                );
+            }
             Err(error)
         }
         Err(panic_payload) => {
@@ -3197,6 +3212,12 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             if let Err(cleanup_error) = orchestrator_cleanup {
                 tracing::warn!(
                     "[{}] orchestrator cleanup after panic failed: {cleanup_error:#}",
+                    config.name,
+                );
+            }
+            if let Err(cleanup_error) = daemon_cleanup {
+                tracing::warn!(
+                    "[{}] daemon cleanup after panic failed: {cleanup_error:#}",
                     config.name,
                 );
             }

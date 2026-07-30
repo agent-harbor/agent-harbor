@@ -229,6 +229,10 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default idle timeout after the last event
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Per-workspace proxy trace used to distinguish an agent that never reached
+/// its first LLM request from a question that reached the render/recognize path.
+const NATIVE_TUI_PROXY_REQUEST_LOG: &str = "llm-api-proxy-requests.jsonl";
+
 /// Pre-populate `~/.claude.json` in `home_dir` with the flags claude
 /// checks before showing its first-time onboarding / trust-dialog /
 /// API-key-approval screens. Without this, launching `claude` against a
@@ -454,6 +458,39 @@ fn write_qwen_onboarding_skip(home_dir: &Path) -> std::io::Result<()> {
         serde_json::to_string_pretty(&settings)?,
     )?;
     Ok(())
+}
+
+/// Qwen 0.14.5's `NoColorTheme` exposes an empty gradient. Its startup header
+/// passes that empty array to `ink-gradient`, which rejects fewer than two color
+/// stops before Qwen can paint its composer or send an LLM request. Native-TUI
+/// tests run under `NO_COLOR=1`, so remove the inherited variable for Qwen's PTY
+/// child while leaving the test runner and every other child unchanged.
+fn enable_qwen_tui_colors(command: &mut CommandBuilder) {
+    command.env_remove("NO_COLOR");
+}
+
+fn is_shell_environment_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
+}
+
+/// Extract the POSIX environment assignments that precede the executable in a
+/// recorder shell command. These values must also reach `ah agent record` via
+/// its structured `--env` surface so recorder-owned monitoring resolves the
+/// same HOME/config roots as the PTY child.
+fn leading_shell_environment(command: &str) -> Result<Vec<(String, String)>> {
+    let mut environment = Vec::new();
+    for token in shell_words::split(command).context("parse recorder agent command")? {
+        let Some((name, value)) = token.split_once('=') else {
+            break;
+        };
+        if !is_shell_environment_name(name) {
+            break;
+        }
+        environment.push((name.to_string(), value.to_string()));
+    }
+    Ok(environment)
 }
 
 /// Pre-write GitHub Copilot CLI config under `<home>/.copilot` so real copilot
@@ -845,6 +882,11 @@ pub struct NativeTuiHarness {
     /// the Manager injecting the selection keystrokes into the PTY.
     native_tui_auto_answer: bool,
 
+    /// Run the native agent in the recorder-backed question flow. This is
+    /// distinct from `native_tui_auto_answer`: both Manager and human answer
+    /// modes need the question-capable native command and fresh-session setup.
+    native_tui_question_flow: bool,
+
     /// Recorder PTY geometry (columns) used when spawning under `ah agent
     /// record`. Defaults to `DEFAULT_COLS`; overridable via
     /// [`NativeTuiHarness::set_recorder_size`] so fixture generators can pin an
@@ -920,6 +962,7 @@ impl NativeTuiHarness {
             recorder: Mutex::new(None),
             external_proxy,
             native_tui_auto_answer: false,
+            native_tui_question_flow: false,
             rec_cols: DEFAULT_COLS,
             rec_rows: DEFAULT_ROWS,
             agent_binary_override: None,
@@ -937,6 +980,10 @@ impl NativeTuiHarness {
     /// the builder; only takes effect with `use_recorder`.
     pub fn set_native_tui_auto_answer(&mut self, enabled: bool) {
         self.native_tui_auto_answer = enabled;
+    }
+
+    fn set_native_tui_question_flow(&mut self, enabled: bool) {
+        self.native_tui_question_flow = enabled;
     }
 
     /// Return the port that downstream agent configuration must use.
@@ -1133,6 +1180,18 @@ impl NativeTuiHarness {
             .arg(&self.scenario_path)
             .arg("--agent-type")
             .arg(self.agent_type.proxy_agent_type());
+
+        // A question test that records terminal bytes but never reaches the
+        // proxy failed during agent startup/input, before parser detection was
+        // possible. Keep a unique per-workspace request trace so timeout errors
+        // and persisted artifacts can state which side of that boundary failed.
+        if self.native_tui_question_flow {
+            std_cmd
+                .arg("--request-log")
+                .arg(self.proxy_request_log_path())
+                .arg("--log-body")
+                .arg("--minimize-logs");
+        }
 
         // Enable the proxy's request-archive so a first-seen agent's tool-bearing
         // request is captured into the cross-version corpus
@@ -1365,7 +1424,8 @@ impl NativeTuiHarness {
         // shim. The native-TUI question pipe (`--agent-software amp` +
         // `--native-tui-auto-answer`) is INDEPENDENT of monitoring, so it stays
         // fully wired to recognize + answer amp's Approval Required dialog.
-        let mut env_vars: Vec<(String, String)> = Vec::new();
+        let mut env_vars =
+            leading_shell_environment(&agent_cmd).context("extract recorder child environment")?;
         let mut no_monitoring = false;
         if matches!(self.agent_type, AgentType::Amp) {
             no_monitoring = true;
@@ -1470,7 +1530,10 @@ impl NativeTuiHarness {
             // the injected prompt is dropped and the composer stays empty. Qwen
             // (Gemini-CLI fork) has the same Ink startup cost, so it gets the same
             // generous settle.
-            AgentType::Gemini | AgentType::Qwen => Duration::from_millis(12000),
+            AgentType::Gemini => Duration::from_millis(12000),
+            // Qwen no longer relies on a guessed startup delay. Both recorder
+            // prompt paths gate on its actual mounted composer before injecting.
+            AgentType::Qwen => Duration::from_millis(2000),
             // Copilot's Ink TUI runs offline detection, workspace init (session
             // store), IDE-lock scan, and skill/LSP setup before its composer
             // accepts input; under the recorder it needs a generous settle or the
@@ -1710,6 +1773,7 @@ impl NativeTuiHarness {
                     warn!("Failed to pre-write qwen onboarding-skip settings: {}", e);
                 }
                 cmd = CommandBuilder::new("qwen");
+                enable_qwen_tui_colors(&mut cmd);
                 cmd.env("HOME", &self.working_dir);
                 cmd.env("USERPROFILE", &self.working_dir);
                 cmd.env("OPENAI_API_KEY", "test-session");
@@ -1906,7 +1970,7 @@ impl NativeTuiHarness {
             }
             AgentType::Codex => {
                 let base_url = format!("http://localhost:{proxy_port}/v1");
-                if self.native_tui_auto_answer {
+                if self.native_tui_question_flow {
                     // Native-TUI question path (Agent-Question-Automation M12): launch
                     // the REAL native `codex` interactive TUI (NOT `codex-acp`, which
                     // is a stdio ACP JSON-RPC server with no terminal UI and therefore
@@ -2144,7 +2208,7 @@ impl NativeTuiHarness {
                 }
                 let home_str = self.working_dir.to_string_lossy().to_string();
                 Ok(format!(
-                    "HOME={} USERPROFILE={} OPENAI_API_KEY=test-session \
+                    "NO_COLOR= HOME={} USERPROFILE={} OPENAI_API_KEY=test-session \
                      OPENAI_BASE_URL={} GEMINI_CLI_TRUST_WORKSPACE=true \
                      qwen --yolo",
                     shell_escape::escape(home_str.clone().into()),
@@ -3200,10 +3264,13 @@ impl NativeTuiHarness {
     /// runtime, joining for the result — safe regardless of the caller's runtime
     /// flavor.
     fn inject_bytes_via_recorder(&self, bytes: Vec<u8>) -> Result<()> {
-        let socket_path = {
+        let (socket_path, recorder_output_hint) = {
             let guard = self.recorder.lock().unwrap();
             let recorder = guard.as_ref().context("Recorder not available")?;
-            recorder.session_socket().to_path_buf()
+            (
+                recorder.session_socket().to_path_buf(),
+                recorder.output_log_hint(),
+            )
         };
 
         let frame = ah_core::task_manager_wire::TaskManagerMessage::InjectInput(bytes)
@@ -3216,11 +3283,20 @@ impl NativeTuiHarness {
                 .context("build recorder-inject runtime")?;
             rt.block_on(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut socket = ah_ipc::connect(&socket_path)
+                let mut socket = ah_ipc::connect(&socket_path).await.with_context(|| {
+                    format!(
+                        "connect recorder session socket {}; {recorder_output_hint}",
+                        socket_path.display()
+                    )
+                })?;
+                socket
+                    .write_all(&frame)
                     .await
-                    .context("connect recorder session socket")?;
-                socket.write_all(&frame).await.context("write InjectInput frame")?;
-                socket.flush().await.context("flush InjectInput frame")?;
+                    .with_context(|| format!("write InjectInput frame; {recorder_output_hint}"))?;
+                socket
+                    .flush()
+                    .await
+                    .with_context(|| format!("flush InjectInput frame; {recorder_output_hint}"))?;
                 // The recorder's session-socket handler (record.rs
                 // `setup_session_socket`) streams the buffered PTY backlog to every
                 // follower BEFORE it enters its read loop for injected frames. If we
@@ -3260,35 +3336,72 @@ impl NativeTuiHarness {
     /// — a blocking `thread::join` here would be un-cancellable and could hang the
     /// test under host load if the socket connect/drain stalled.
     pub async fn deliver_human_answer(&self, answer: &str) -> Result<()> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let socket_path = {
+        use tokio::io::AsyncWriteExt;
+        let (socket_path, recorder_output_hint) = {
             let guard = self.recorder.lock().unwrap();
             let recorder = guard.as_ref().context("Recorder not available")?;
-            recorder.session_socket().to_path_buf()
+            (
+                recorder.session_socket().to_path_buf(),
+                recorder.output_log_hint(),
+            )
         };
         let frame = ah_core::task_manager_wire::TaskManagerMessage::DeliverQuestionAnswer(
             answer.as_bytes().to_vec(),
         )
         .to_length_prefixed_bytes();
 
-        let mut socket =
-            ah_ipc::connect(&socket_path).await.context("connect recorder session socket")?;
-        socket.write_all(&frame).await.context("write DeliverQuestionAnswer frame")?;
-        socket.flush().await.context("flush DeliverQuestionAnswer frame")?;
-        // Drain the backlog for a grace period so the recorder's writer completes
-        // and its read loop consumes our frame (see inject_bytes_via_recorder).
-        let mut scratch = [0u8; 8192];
-        let _ = tokio::time::timeout(Duration::from_millis(800), async {
-            loop {
-                match socket.read(&mut scratch).await {
-                    Ok(0) => break,
-                    Ok(_) => continue,
-                    Err(_) => break,
-                }
-            }
-        })
-        .await;
+        let mut socket = ah_ipc::connect(&socket_path).await.with_context(|| {
+            format!(
+                "connect recorder session socket {}; {recorder_output_hint}",
+                socket_path.display()
+            )
+        })?;
+        socket.write_all(&frame).await.with_context(|| {
+            format!("write DeliverQuestionAnswer frame; {recorder_output_hint}")
+        })?;
+        socket.flush().await.with_context(|| {
+            format!("flush DeliverQuestionAnswer frame; {recorder_output_hint}")
+        })?;
         Ok(())
+    }
+
+    /// Reconstruct the recorder's current terminal screen and run the same
+    /// production recognizer used by the live question pipe. A live recording
+    /// can temporarily end in a partial block, so callers retry read errors until
+    /// their operation deadline rather than treating one partial read as absence.
+    fn current_recorded_question(
+        &self,
+    ) -> Result<Option<ah_scenario_format::agent_question::tui::RecognizedQuestion>> {
+        use ah_agents::native_tui_question::{ScreenSize, recognize_from_bytes};
+
+        let ahr_path = self
+            .ahr_output_file
+            .as_deref()
+            .context("native-TUI question flow has no AHR output path")?;
+        let (question_agent, _) = self
+            .agent_type
+            .registry_agent()
+            .context("native-TUI agent has no question recognizer identity")?;
+        let mut reader = ah_recorder::AhrReader::new(ahr_path)
+            .with_context(|| format!("open live recording {}", ahr_path.display()))?;
+        let events = reader
+            .read_all_events()
+            .with_context(|| format!("read live recording {}", ahr_path.display()))?;
+        let mut terminal_bytes = Vec::new();
+        let mut size = ScreenSize::default();
+        for event in events {
+            match event {
+                ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
+                    size = ScreenSize::new(cols, rows);
+                }
+                ah_recorder::AhrEvent::Data { data, .. } => terminal_bytes.extend(data),
+                _ => {}
+            }
+        }
+        if terminal_bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(recognize_from_bytes(question_agent, &terminal_bytes, size))
     }
 
     /// Send a prompt to OpenCode using the `run` command.
@@ -3358,6 +3471,16 @@ impl NativeTuiHarness {
         self.working_dir.join("amp-framelog.jsonl")
     }
 
+    fn proxy_request_log_path(&self) -> PathBuf {
+        self.working_dir.join(NATIVE_TUI_PROXY_REQUEST_LOG)
+    }
+
+    fn proxy_received_agent_request(&self) -> bool {
+        fs::metadata(self.proxy_request_log_path())
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false)
+    }
+
     /// Count framelog lines whose JSON contains `needle` (a frame `kind`/`method`
     /// substring). Missing/short framelog reads as 0. Used to detect amp's engine
     /// connect (`engine-init`) and the user-message submit (`client_append_user_msg`).
@@ -3393,6 +3516,49 @@ impl NativeTuiHarness {
             return None;
         }
         Some(screen_from_bytes(&acc, size).screen().contents())
+    }
+
+    fn qwen_composer_ready_on_screen(screen: &str) -> bool {
+        const COMPOSER: &str = "Type your message or @path/to/file";
+        let composer_frames = screen.matches(COMPOSER).count();
+        composer_frames > 0 && (!screen.contains("Initializing") || composer_frames > 1)
+    }
+
+    fn qwen_composer_visible(&self) -> bool {
+        self.recorder_screen_text()
+            .as_deref()
+            .map(Self::qwen_composer_ready_on_screen)
+            .unwrap_or(false)
+    }
+
+    /// Wait for Qwen's real Ink composer to finish mounting. The caller owns the
+    /// deadline so startup readiness and question recognition share one bounded
+    /// interaction budget instead of stacking independent waits.
+    async fn wait_for_qwen_composer_until(&self, deadline: Instant) -> Result<()> {
+        loop {
+            if self.qwen_composer_visible() {
+                info!("Qwen native-TUI composer is mounted and ready for input");
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                anyhow::bail!(
+                    "Qwen native-TUI composer did not become ready before the interaction \
+                     deadline (proxy_received_request={}, ahr={}, request_log={})",
+                    self.proxy_received_agent_request(),
+                    self.ahr_output_file
+                        .as_deref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "<none>".to_string()),
+                    self.proxy_request_log_path().display(),
+                );
+            }
+            tokio::time::sleep(std::cmp::min(
+                Duration::from_millis(100),
+                deadline.saturating_duration_since(now),
+            ))
+            .await;
+        }
     }
 
     /// True when the recorder's live screen shows amp's MOUNTED interactive
@@ -4071,8 +4237,47 @@ impl NativeTuiHarness {
 
         let mut child_guard = self.pty_child.lock().unwrap();
         if let Some(ref mut child) = *child_guard {
-            debug!("Killing agent process");
-            child.kill().context("Failed to kill agent")?;
+            let pid = child.process_id();
+            debug!(?pid, "Stopping agent process tree");
+
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                if let Err(error) = ah_recorder::signal_pty_process(pid, libc::SIGTERM) {
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        child.kill().context("Failed to terminate agent")?;
+                    }
+                }
+            } else {
+                child.kill().context("Failed to terminate agent")?;
+            }
+            #[cfg(not(unix))]
+            child.kill().context("Failed to terminate agent")?;
+
+            let graceful_deadline = Instant::now() + Duration::from_secs(2);
+            let mut exited = false;
+            while Instant::now() < graceful_deadline {
+                if child.try_wait().context("poll agent after SIGTERM")?.is_some() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            if !exited {
+                #[cfg(unix)]
+                if let Some(pid) = pid {
+                    if let Err(error) = ah_recorder::signal_pty_process(pid, libc::SIGKILL) {
+                        if error.raw_os_error() != Some(libc::ESRCH) {
+                            child.kill().context("Failed to force-kill agent")?;
+                        }
+                    }
+                } else {
+                    child.kill().context("Failed to force-kill agent")?;
+                }
+                #[cfg(not(unix))]
+                child.kill().context("Failed to force-kill agent")?;
+                child.wait().context("Failed to reap force-killed agent")?;
+            }
         }
         *child_guard = None;
         *self.pty_master.lock().unwrap() = None;
@@ -4090,7 +4295,7 @@ impl NativeTuiHarness {
         let recorder = self.recorder.lock().unwrap().take();
         if let Some(mut recorder) = recorder {
             debug!("Killing recorder process");
-            recorder.kill().await.ok();
+            recorder.kill().await.context("stop and reap recorder process tree")?;
         }
         Ok(())
     }
@@ -4101,7 +4306,7 @@ impl NativeTuiHarness {
         let watcher = self.session_watcher.lock().unwrap().take();
         if let Some(mut watcher) = watcher {
             debug!("Stopping session watcher");
-            watcher.stop().await.ok();
+            watcher.stop().await.context("stop native-TUI session watcher")?;
         }
         *self.event_rx.lock().await = None;
         Ok(())
@@ -4113,7 +4318,7 @@ impl NativeTuiHarness {
         let proxy = self.proxy.lock().unwrap().take();
         if let Some(proxy) = proxy {
             debug!("Killing LLM API Proxy");
-            proxy.kill().await.ok();
+            proxy.kill().await.context("stop native-TUI LLM proxy")?;
         }
         Ok(())
     }
@@ -4123,6 +4328,9 @@ impl NativeTuiHarness {
 impl TestHarness for NativeTuiHarness {
     async fn send_prompt(&mut self, prompt: &str) -> Result<Vec<TestEvent>> {
         info!("NativeTuiHarness: send_prompt({})", prompt);
+
+        let qwen_interaction_deadline =
+            matches!(self.agent_type, AgentType::Qwen).then(|| Instant::now() + self.timeout);
 
         // Capture the initial prompt BEFORE spawning the agent so command builders
         // that bake the prompt into the launch command line (RA-Goose:
@@ -4164,6 +4372,13 @@ impl TestHarness for NativeTuiHarness {
             // so TYPE the prompt into it, GATED on the composer actually rendering on
             // the recorder screen (like the amp arm), instead of a blind inject.
             self.send_cursor_prompt_screen_gated(prompt).await?;
+        } else if matches!(self.agent_type, AgentType::Qwen) {
+            self.wait_for_qwen_composer_until(
+                qwen_interaction_deadline
+                    .context("Qwen interaction deadline was not initialized")?,
+            )
+            .await?;
+            self.send_pty_input(prompt)?;
         } else if matches!(self.agent_type, AgentType::Goose)
             && self.use_recorder
             && self.native_tui_auto_answer
@@ -4247,14 +4462,18 @@ impl TestHarness for NativeTuiHarness {
     async fn cleanup(&mut self) -> Result<()> {
         info!("NativeTuiHarness: cleanup");
 
-        // Stop the session watcher first
-        self.stop_watcher().await?;
-
-        // Kill the agent
-        self.kill_agent().await?;
-
-        // Kill the proxy
-        self.kill_proxy().await?;
+        // Attempt every owned component even when an earlier shutdown fails.
+        // Returning on the first error used to strand the remaining children.
+        let mut failures = Vec::new();
+        if let Err(error) = self.stop_watcher().await {
+            failures.push(format!("watcher: {error:#}"));
+        }
+        if let Err(error) = self.kill_agent().await {
+            failures.push(format!("agent: {error:#}"));
+        }
+        if let Err(error) = self.kill_proxy().await {
+            failures.push(format!("proxy: {error:#}"));
+        }
 
         // A dynamically assigned port belongs to the terminated child. Restore
         // the requested value so any later initialization starts from port 0
@@ -4262,6 +4481,10 @@ impl TestHarness for NativeTuiHarness {
         self.effective_proxy_port.store(self.requested_proxy_port, Ordering::Release);
 
         self.initialized.store(false, Ordering::Relaxed);
+
+        if !failures.is_empty() {
+            anyhow::bail!("native-TUI cleanup failed: {}", failures.join("; "));
+        }
 
         info!("NativeTuiHarness cleanup complete");
         Ok(())
@@ -4286,6 +4509,11 @@ impl NativeTuiHarness {
         answer: &str,
     ) -> Result<Vec<TestEvent>> {
         info!("NativeTuiHarness: send_prompt_delivering_human_answer({prompt}, {answer})");
+        anyhow::ensure!(
+            self.use_recorder && self.native_tui_question_flow && !self.native_tui_auto_answer,
+            "human native-TUI answer delivery requires recorder-backed question flow with auto-answer disabled"
+        );
+        let deadline = Instant::now() + self.timeout;
         self.initialize().await?;
 
         let mode_entries = self.resolved_native_mode_entries()?;
@@ -4294,33 +4522,61 @@ impl NativeTuiHarness {
             tokio::time::sleep(Duration::from_millis(1200)).await;
         }
 
+        if matches!(self.agent_type, AgentType::Qwen) {
+            self.wait_for_qwen_composer_until(deadline).await?;
+        }
         self.send_pty_input(prompt)?;
-        // Let the agent process the prompt, call the (mock) LLM, render the
-        // question, and let the recorder settle + park it.
-        tokio::time::sleep(Duration::from_millis(3000)).await;
 
-        if self.session_watcher.lock().unwrap().is_none() {
-            self.start_session_watcher().await?;
-        }
+        // The AHR stream is the authoritative surface for this flow. Wait until
+        // the production recognizer sees the parked question, deliver the answer,
+        // and finish as soon as the current screen advances away from it. This
+        // replaces the unrelated 90-second transcript search and fixed retry
+        // sleeps that previously consumed the matrix timeout.
+        let mut saw_question = false;
+        let mut next_delivery_at = Instant::now();
+        loop {
+            let read_error = match self.current_recorded_question() {
+                Ok(Some(question)) => {
+                    if !saw_question {
+                        info!(
+                            recognized_prompt = %question.prompt,
+                            "human native-TUI question rendered and parked"
+                        );
+                    }
+                    saw_question = true;
+                    if Instant::now() >= next_delivery_at {
+                        self.deliver_human_answer(answer)
+                            .await
+                            .context("deliver answer to parked native-TUI question")?;
+                        next_delivery_at = Instant::now() + Duration::from_millis(300);
+                    }
+                    None
+                }
+                Ok(None) if saw_question => {
+                    info!("human native-TUI answer accepted; question surface advanced");
+                    return Ok(Vec::new());
+                }
+                Ok(None) => None,
+                Err(error) => Some(error),
+            };
 
-        // Deliver the human answer across a window to cover render/park timing.
-        for _ in 0..6 {
-            if let Err(e) = self.deliver_human_answer(answer).await {
-                debug!("deliver_human_answer attempt failed (will retry): {e}");
+            if Instant::now() >= deadline {
+                let detail = read_error
+                    .map(|error| format!("; last live-recording error: {error:#}"))
+                    .unwrap_or_default();
+                let phase = if self.proxy_received_agent_request() {
+                    "question-render-or-recognition (proxy received an agent request)"
+                } else {
+                    "agent-startup-or-input (proxy received no agent request; parser detection was not reached)"
+                };
+                anyhow::bail!(
+                    "native-TUI human question did not complete within {:?} \
+                     (rendered={saw_question}, phase={phase}){detail}",
+                    self.timeout,
+                );
             }
-            tokio::time::sleep(Duration::from_millis(2000)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-
-        let events = self.collect_events().await?;
-        self.all_events.lock().unwrap().extend(events.clone());
-        if let Some(TestEvent::Status { state, .. }) = events.last() {
-            *self.last_stop_reason.lock().unwrap() = Some(match state {
-                TestState::Completed | TestState::Failed => StopReason::EndTurn,
-                TestState::Cancelled => StopReason::Cancelled,
-                _ => StopReason::EndTurn,
-            });
-        }
-        Ok(events)
     }
 }
 
@@ -4381,6 +4637,10 @@ pub struct NativeTuiHarnessBuilder {
     /// (Agent-Question-Automation M12). Requires `use_recorder`.
     native_tui_auto_answer: bool,
 
+    /// Enable the recorder-backed native question command/session setup for
+    /// either Manager auto-answer or human answer delivery.
+    native_tui_question_flow: bool,
+
     /// Optional recorder PTY geometry (cols, rows). When set, overrides the
     /// default 120x40 recorder size. Only meaningful with `use_recorder`.
     recorder_size: Option<(u16, u16)>,
@@ -4407,6 +4667,7 @@ impl NativeTuiHarnessBuilder {
             task_manager_socket: None,
             external_proxy: false,
             native_tui_auto_answer: false,
+            native_tui_question_flow: false,
             recorder_size: None,
             agent_binary_override: None,
         }
@@ -4522,6 +4783,20 @@ impl NativeTuiHarnessBuilder {
         self.native_tui_auto_answer = enabled;
         if enabled {
             self.use_recorder = true;
+            self.native_tui_question_flow = true;
+        }
+        self
+    }
+
+    /// Enable the recorder-backed native-TUI question flow without enabling
+    /// unattended answering. This is the human-answer mode: the recorder parks
+    /// the rendered question until `DeliverQuestionAnswer` arrives.
+    pub fn native_tui_question_flow(mut self, enabled: bool) -> Self {
+        self.native_tui_question_flow = enabled;
+        if enabled {
+            self.use_recorder = true;
+        } else {
+            self.native_tui_auto_answer = false;
         }
         self
     }
@@ -4600,7 +4875,7 @@ impl NativeTuiHarnessBuilder {
         // which has no such conversation ("No conversation found to continue"),
         // so the agent exits before ever asking. Skip seeding in that mode.
         let seeded_session_id = match self.agent_type {
-            AgentType::ClaudeCode if !self.native_tui_auto_answer => {
+            AgentType::ClaudeCode if !self.native_tui_question_flow => {
                 let seeder = SessionSeeder::new(&working_dir);
                 seeder
                     .seed_claude_code_session(&scenario)
@@ -4626,6 +4901,7 @@ impl NativeTuiHarnessBuilder {
             self.external_proxy,
         );
         harness.set_native_tui_auto_answer(self.native_tui_auto_answer);
+        harness.set_native_tui_question_flow(self.native_tui_question_flow);
         harness.set_agent_binary_override(self.agent_binary_override);
         if let Some((cols, rows)) = self.recorder_size {
             harness.set_recorder_size(cols, rows);
@@ -4694,6 +4970,173 @@ mod tests {
         Ok(shell_words::split(command)?
             .into_iter()
             .find_map(|token| token.strip_prefix(&prefix).map(str::to_owned)))
+    }
+
+    /// The recorder and its native-session watcher must receive the same
+    /// isolated Codex roots as the `sh -c` child. Keeping these assignments only
+    /// inside the shell command makes the watcher fall back to the host's global
+    /// Codex history and can exhaust the recorder's descriptor limit.
+    #[tokio::test]
+    async fn codex_recorder_extracts_isolated_roots_as_structured_environment() -> Result<()> {
+        let log = NativeTuiTestLog::new(
+            "codex_recorder_extracts_isolated_roots_as_structured_environment",
+        )?;
+        let temp_dir = TempDir::new().context("create isolated Codex recorder workspace")?;
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(12_348)
+            .native_tui_question_flow(true)
+            .build()
+            .await
+            .with_context(|| format!("build Codex recorder harness; {}", log.failure_hint()))?;
+        let command = harness
+            .build_agent_command_string()
+            .with_context(|| format!("build Codex recorder command; {}", log.failure_hint()))?;
+        let structured_environment = leading_shell_environment(&command).with_context(|| {
+            format!("extract leading Codex environment; {}", log.failure_hint())
+        })?;
+        log.append(format!("structured_environment={structured_environment:?}"))?;
+
+        let environment =
+            structured_environment.into_iter().collect::<std::collections::HashMap<_, _>>();
+        let expected_home = temp_dir.path().to_string_lossy().into_owned();
+        let expected_codex_home = temp_dir.path().join(".codex").to_string_lossy().into_owned();
+        anyhow::ensure!(
+            environment.get("HOME") == Some(&expected_home),
+            "structured recorder HOME did not match its isolated child: {:?}; {}",
+            environment.get("HOME"),
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            environment.get("CODEX_HOME") == Some(&expected_codex_home),
+            "structured recorder CODEX_HOME did not match its isolated child: {:?}; {}",
+            environment.get("CODEX_HOME"),
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            environment.get("OPENAI_BASE_URL").map(String::as_str)
+                == Some("http://localhost:12348/v1"),
+            "structured recorder environment lost the child proxy endpoint: {:?}; {}",
+            environment.get("OPENAI_BASE_URL"),
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            !environment.contains_key("model_provider"),
+            "shell assignments after the Codex executable were misclassified as environment: {environment:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Regression for Qwen 0.14.5 aborting its Ink UI before the first proxy
+    /// request when the Nix test shell's `NO_COLOR=1` selected an empty gradient.
+    /// Exercise both launch paths: the direct PTY command removes the inherited
+    /// variable, while the recorder shell command overrides it with an empty
+    /// value (which is false in Qwen's `process.env["NO_COLOR"]` check).
+    #[tokio::test]
+    async fn qwen_native_tui_neutralizes_no_color_before_startup() -> Result<()> {
+        let log = NativeTuiTestLog::new("qwen_native_tui_neutralizes_no_color_before_startup")?;
+        let temp_dir = TempDir::new().context("create Qwen launch regression workspace")?;
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+        log.append(format!("scenario={}", scenario_path.display()))?;
+        anyhow::ensure!(
+            scenario_path.exists(),
+            "test scenario does not exist: {}; {}",
+            scenario_path.display(),
+            log.failure_hint()
+        );
+
+        let mut inherited_command = CommandBuilder::new("qwen");
+        inherited_command.env("NO_COLOR", "1");
+        anyhow::ensure!(
+            inherited_command.get_env("NO_COLOR") == Some(std::ffi::OsStr::new("1")),
+            "regression fixture did not model inherited NO_COLOR; {}",
+            log.failure_hint()
+        );
+        enable_qwen_tui_colors(&mut inherited_command);
+        anyhow::ensure!(
+            inherited_command.get_env("NO_COLOR").is_none(),
+            "direct Qwen PTY command retained inherited NO_COLOR; {}",
+            log.failure_hint()
+        );
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Qwen)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(12_349)
+            .build()
+            .await
+            .with_context(|| format!("build Qwen harness; {}", log.failure_hint()))?;
+        let direct_command = harness
+            .build_agent_command()
+            .with_context(|| format!("build direct Qwen command; {}", log.failure_hint()))?;
+        anyhow::ensure!(
+            direct_command.get_env("NO_COLOR").is_none(),
+            "built direct Qwen PTY command retained inherited NO_COLOR; {}",
+            log.failure_hint()
+        );
+        let recorder_command = harness
+            .build_agent_command_string()
+            .with_context(|| format!("build Qwen recorder command; {}", log.failure_hint()))?;
+        let no_color = command_environment_value(&recorder_command, "NO_COLOR")
+            .with_context(|| format!("parse Qwen recorder command; {}", log.failure_hint()))?;
+        log.append(format!("recorder_command={recorder_command}"))?;
+        anyhow::ensure!(
+            no_color.as_deref() == Some(""),
+            "recorder Qwen command did not neutralize inherited NO_COLOR: {no_color:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The failed Qwen recording contained only recorder hook diagnostics. That
+    /// must never count as input readiness; prompt injection is allowed only
+    /// after Qwen's own composer marker is present and initialization has ended.
+    #[test]
+    fn qwen_prompt_readiness_requires_completed_real_composer_frame() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("qwen_prompt_readiness_requires_completed_real_composer_frame")?;
+        let hook_only = "[stackable-hooks] resolving hook chain\nShim Ready\nQwen - workspace";
+        let still_initializing = ">_ Qwen Code (v0.14.5)\nInitializing...\n\
+                                  Type your message or @path/to/file";
+        let ready = ">_ Qwen Code (v0.14.5)\nAPI Key | qwen3.5-plus\n\
+                     Type your message or @path/to/file\nYOLO mode";
+        let ready_with_retained_initializing = ">_ Qwen Code (v0.14.5)\nInitializing...\n\
+             Type your message or @path/to/file\nYOLO mode\n\
+             Type your message or @path/to/file\nYOLO mode";
+        log.append(format!("hook_only={hook_only:?}"))?;
+        log.append(format!("still_initializing={still_initializing:?}"))?;
+        log.append(format!("ready={ready:?}"))?;
+        log.append(format!(
+            "ready_with_retained_initializing={ready_with_retained_initializing:?}"
+        ))?;
+
+        anyhow::ensure!(
+            !NativeTuiHarness::qwen_composer_ready_on_screen(hook_only),
+            "recorder wrapper output was mistaken for a Qwen composer; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            !NativeTuiHarness::qwen_composer_ready_on_screen(still_initializing),
+            "Qwen's initializing frame was mistaken for input readiness; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            NativeTuiHarness::qwen_composer_ready_on_screen(ready),
+            "completed Qwen composer frame was not recognized; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            NativeTuiHarness::qwen_composer_ready_on_screen(ready_with_retained_initializing),
+            "Qwen redraw after initialization was hidden by retained terminal history; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
     }
 
     /// Regression for a full-suite race in which the portpicker-selected port

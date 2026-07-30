@@ -315,7 +315,9 @@ pub use session_watchers::{
 
 // Re-export recorder-side native session-file ingestion helpers (FM1).
 pub use session_watchers::recorder_ingest::{
-    agent_has_recorder_session_watcher, native_session_watch_roots, spawn_recorder_session_watcher,
+    NativeSessionWatchBaseline, agent_has_recorder_session_watcher,
+    capture_native_session_watch_baseline, native_session_watch_roots,
+    spawn_recorder_session_watcher, spawn_recorder_session_watcher_from_baseline,
 };
 
 // Convenience constructors for each agent

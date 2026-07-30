@@ -1829,6 +1829,11 @@ impl PassthroughRecorder {
         // the foreground `fusion_flush_tick`.
         let mut fusion_flush_tick = tokio::time::interval(Duration::from_secs(1));
         fusion_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let recording_flush_period =
+            session.recording_flush_interval().filter(|period| !period.is_zero());
+        let mut recording_flush_tick =
+            tokio::time::interval(recording_flush_period.unwrap_or_else(|| Duration::from_secs(1)));
+        recording_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         // Main event loop - process PTY events, injected input, and resize events
         loop {
@@ -1957,6 +1962,14 @@ impl PassthroughRecorder {
                 _ = fusion_flush_tick.tick(), if session_feed_active => {
                     if let Err(e) = session.flush_fusion_timed_out() {
                         warn!("Failed to flush timed-out fusion items: {}", e);
+                    }
+                }
+
+                // A small final frame can otherwise remain buffered forever
+                // while the child waits for input and emits no further events.
+                _ = recording_flush_tick.tick(), if recording_flush_period.is_some() => {
+                    if let Err(error) = session.flush_recording_if_due() {
+                        warn!(%error, "Failed to flush due passthrough AHR block");
                     }
                 }
 
@@ -2204,6 +2217,13 @@ impl PassthroughRecorder {
 
         let mut exit_status = ExitStatus { code: None };
         let mut stats = RecordingStats::new();
+        let mut inject_rx_open = true;
+        let mut resize_rx_open = true;
+        let recording_flush_period =
+            session.recording_flush_interval().filter(|period| !period.is_zero());
+        let mut recording_flush_tick =
+            tokio::time::interval(recording_flush_period.unwrap_or_else(|| Duration::from_secs(1)));
+        recording_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             trace!("Remote recorder event loop tick");
@@ -2227,27 +2247,45 @@ impl PassthroughRecorder {
                 }
 
                 // Forward follower-injected input to the remote PTY.
-                injected = self.inject_rx.recv() => {
-                    if let Some(bytes) = injected {
-                        debug!("Forwarding {} bytes of injected input to remote PTY", bytes.len());
-                        let mut w = remote_writer.lock().await;
-                        if let Err(e) = TaskManagerMessage::InjectInput(bytes).write_to(&mut *w).await {
-                            error!(error = %e, "Failed to forward injected input to remote PTY");
+                injected = self.inject_rx.recv(), if inject_rx_open => {
+                    match injected {
+                        Some(bytes) => {
+                            debug!("Forwarding {} bytes of injected input to remote PTY", bytes.len());
+                            let mut w = remote_writer.lock().await;
+                            if let Err(e) = TaskManagerMessage::InjectInput(bytes).write_to(&mut *w).await {
+                                error!(error = %e, "Failed to forward injected input to remote PTY");
+                            }
+                        }
+                        None => {
+                            inject_rx_open = false;
+                            debug!("Remote follower input channel closed; disabling branch");
                         }
                     }
                 }
 
                 // Forward follower resize requests to the remote PTY.
-                resize = self.resize_rx.recv() => {
-                    if let Some((cols, rows)) = resize {
-                        debug!("Forwarding resize {}x{} to remote PTY", cols, rows);
-                        let mut w = remote_writer.lock().await;
-                        if let Err(e) = TaskManagerMessage::PtyResize((cols, rows))
-                            .write_to(&mut *w)
-                            .await
-                        {
-                            error!(error = %e, "Failed to forward resize to remote PTY");
+                resize = self.resize_rx.recv(), if resize_rx_open => {
+                    match resize {
+                        Some((cols, rows)) => {
+                            debug!("Forwarding resize {}x{} to remote PTY", cols, rows);
+                            let mut w = remote_writer.lock().await;
+                            if let Err(e) = TaskManagerMessage::PtyResize((cols, rows))
+                                .write_to(&mut *w)
+                                .await
+                            {
+                                error!(error = %e, "Failed to forward resize to remote PTY");
+                            }
                         }
+                        None => {
+                            resize_rx_open = false;
+                            debug!("Remote follower resize channel closed; disabling branch");
+                        }
+                    }
+                }
+
+                _ = recording_flush_tick.tick(), if recording_flush_period.is_some() => {
+                    if let Err(error) = session.flush_recording_if_due() {
+                        warn!(%error, "Failed to flush due remote AHR block");
                     }
                 }
 
@@ -2301,6 +2339,11 @@ impl PassthroughRecorder {
         // The reader task exits on stream EOF / after PtyExit; make sure it is
         // not left running.
         reader_task.abort();
+        if let Err(error) = reader_task.await {
+            if !error.is_cancelled() {
+                warn!(%error, "Remote PTY reader task failed while joining shutdown");
+            }
+        }
 
         if let Err(e) = session.flush_fusion_all() {
             warn!("Failed to flush fusion buffer: {}", e);
@@ -3222,16 +3265,13 @@ mod tests {
     /// correctly by directly sending to the channel rather than going through
     /// the session socket protocol.
     ///
-    /// NOTE: This test is currently ignored because it requires more complex
-    /// timing coordination between the event loop and the inject channel.
-    /// The external PTY relay functionality is validated in the integration
-    /// tests in crates/ah-cli/tests.
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "Requires integration-level timing coordination; see ah-cli tests"]
     async fn test_external_pty_inject_channel() {
+        let mut log = TestLog::new("external_pty_inject_channel");
         let tmp_dir = tempfile::tempdir().expect("Failed to create temp dir");
         let socket_path = tmp_dir.path().join("session.sock");
+        log.record(format!("socket_path={}", socket_path.display()));
 
         // Create PTY pair
         let pair = create_pty_pair(80, 24).expect("Failed to create PTY pair");
@@ -3268,7 +3308,6 @@ mod tests {
         let (reader, writer) = master.split();
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let running = Arc::new(AtomicBool::new(true));
-        let shutdown_signal = running.clone();
 
         let mut recorder = PassthroughRecorder {
             config,
@@ -3281,6 +3320,7 @@ mod tests {
             running,
             shutdown_notify: Arc::new(Notify::new()),
         };
+        let shutdown = recorder.shutdown_handle();
 
         // Use LocalSet since PassthroughRecorder is not Send
         let local = tokio::task::LocalSet::new();
@@ -3290,47 +3330,55 @@ mod tests {
                 // Spawn the recorder event loop in LocalSet
                 let recorder_handle = tokio::task::spawn_local(async move { recorder.run().await });
 
-                // Give the recorder time to start
-                tokio::time::sleep(Duration::from_millis(50)).await;
-
                 // Send directly to the inject channel (bypassing session socket protocol)
                 inject_tx.send(b"direct inject\n".to_vec()).expect("Failed to send inject");
+                log.record("queued direct injection");
 
-                // Read from the slave side to verify the input was injected
-                let read_thread = std::thread::spawn(move || {
+                // Reading is blocking work. Awaiting spawn_blocking keeps this
+                // LocalSet free to run the recorder that consumes inject_rx.
+                let result = tokio::task::spawn_blocking(move || {
                     use std::io::Read;
                     let mut slave_file =
                         unsafe { std::fs::File::from_raw_fd(slave_dup.into_raw_fd()) };
                     let mut buf = [0u8; 64];
-                    unsafe {
-                        let flags = libc::fcntl(slave_file.as_raw_fd(), libc::F_GETFL);
-                        libc::fcntl(
-                            slave_file.as_raw_fd(),
-                            libc::F_SETFL,
-                            flags | libc::O_NONBLOCK,
-                        );
+                    let mut poll_fd = libc::pollfd {
+                        fd: slave_file.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let ready = unsafe { libc::poll(&mut poll_fd, 1, 2_000) };
+                    if ready <= 0 {
+                        return Err(format!(
+                            "PTY did not become readable: poll={ready}, errno={}",
+                            std::io::Error::last_os_error()
+                        ));
                     }
-                    let start = std::time::Instant::now();
-                    while start.elapsed() < std::time::Duration::from_secs(2) {
-                        match slave_file.read(&mut buf) {
-                            Ok(n) if n > 0 => {
-                                return Some(String::from_utf8_lossy(&buf[..n]).to_string());
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(std::time::Duration::from_millis(10));
-                            }
-                            _ => {}
-                        }
+                    if poll_fd.revents & libc::POLLIN == 0 {
+                        return Err(format!(
+                            "PTY became ready without input: revents={:#x}",
+                            poll_fd.revents
+                        ));
                     }
-                    None
-                });
+                    match slave_file.read(&mut buf) {
+                        Ok(n) if n > 0 => Ok(String::from_utf8_lossy(&buf[..n]).to_string()),
+                        Ok(n) => Err(format!("PTY returned an empty read: {n}")),
+                        Err(error) => Err(format!("PTY read failed: {error}")),
+                    }
+                })
+                .await
+                .expect("PTY read worker panicked");
+                log.record(format!("read_result={result:?}"));
 
-                // Wait for read result
-                let result = read_thread.join().expect("Read thread panicked");
-
-                // Signal shutdown
-                shutdown_signal.store(false, Ordering::SeqCst);
-                let _ = tokio::time::timeout(Duration::from_secs(1), recorder_handle).await;
+                shutdown.shutdown();
+                let recorder_result = tokio::time::timeout(Duration::from_secs(1), recorder_handle)
+                    .await
+                    .expect("recorder did not stop after shutdown")
+                    .expect("recorder task panicked")
+                    .expect("recorder run failed");
+                log.record(format!(
+                    "recorder_exit={:?}",
+                    recorder_result.exit_status.code
+                ));
 
                 assert!(
                     result.as_ref().map(|s| s.contains("direct")).unwrap_or(false),

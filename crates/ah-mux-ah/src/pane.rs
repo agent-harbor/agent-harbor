@@ -14,6 +14,8 @@
 //! created and inspected but PTY operations (spawn, read, write) return errors.
 
 #[cfg(unix)]
+use std::collections::HashMap;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::io;
 #[cfg(unix)]
@@ -21,6 +23,8 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 #[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use crate::terminal_state::{TermFeatures, TerminalState};
 #[cfg(unix)]
@@ -29,6 +33,8 @@ use nix::pty::{Winsize, openpty};
 use nix::sys::signal::{self, Signal};
 #[cfg(unix)]
 use nix::unistd::{self, ForkResult, Pid};
+#[cfg(unix)]
+use sysinfo::{Pid as SysPid, ProcessStatus, System};
 use tokio::sync::mpsc;
 use tracing::instrument;
 #[cfg(unix)]
@@ -60,6 +66,158 @@ pub enum PaneError {
 
     #[error("Channel send error")]
     ChannelSend,
+
+    #[cfg(unix)]
+    #[error("process tree did not terminate: {0}")]
+    ProcessTermination(String),
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct ProcessIdentity {
+    pid: Pid,
+    start_time: u64,
+    depth: usize,
+    #[cfg(target_os = "linux")]
+    pidfd: Result<
+        Arc<ah_proc_contain::linux::pidfd::PidFd>,
+        ah_proc_contain::linux::pidfd::PidFdError,
+    >,
+}
+
+#[cfg(unix)]
+fn process_identity(pid: Pid, start_time: u64, depth: usize) -> ProcessIdentity {
+    ProcessIdentity {
+        pid,
+        start_time,
+        depth,
+        #[cfg(target_os = "linux")]
+        pidfd: ah_proc_contain::linux::pidfd::PidFd::open(pid.as_raw() as u32).map(Arc::new),
+    }
+}
+
+#[cfg(unix)]
+fn snapshot_process_tree(root: Pid) -> Vec<ProcessIdentity> {
+    let system = System::new_all();
+    let root_sys = SysPid::from_u32(root.as_raw() as u32);
+    let Some(root_process) = system.process(root_sys) else {
+        return Vec::new();
+    };
+
+    let mut depths = HashMap::from([(root_sys, 0usize)]);
+    loop {
+        let mut found = false;
+        for (pid, process) in system.processes() {
+            if depths.contains_key(pid) {
+                continue;
+            }
+            let Some(parent) = process.parent() else {
+                continue;
+            };
+            let Some(parent_depth) = depths.get(&parent).copied() else {
+                continue;
+            };
+            depths.insert(*pid, parent_depth + 1);
+            found = true;
+        }
+        if !found {
+            break;
+        }
+    }
+
+    let mut identities = depths
+        .into_iter()
+        .filter_map(|(pid, depth)| {
+            let process = system.process(pid)?;
+            Some(process_identity(
+                Pid::from_raw(i32::try_from(pid.as_u32()).ok()?),
+                process.start_time(),
+                depth,
+            ))
+        })
+        .collect::<Vec<_>>();
+    identities.sort_by_key(|identity| std::cmp::Reverse(identity.depth));
+
+    if !identities.iter().any(|identity| identity.pid == root) {
+        identities.push(process_identity(root, root_process.start_time(), 0));
+    }
+    identities
+}
+
+#[cfg(unix)]
+fn surviving_processes(identities: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
+    let system = System::new_all();
+    identities
+        .iter()
+        .filter(|identity| process_identity_is_current(&system, identity))
+        .cloned()
+        .collect()
+}
+
+#[cfg(unix)]
+fn process_identity_is_current(system: &System, identity: &ProcessIdentity) -> bool {
+    let raw_pid = identity.pid.as_raw();
+    if raw_pid <= 1 || raw_pid == unistd::getpid().as_raw() {
+        return false;
+    }
+    system.process(SysPid::from_u32(raw_pid as u32)).is_some_and(|process| {
+        process.start_time() == identity.start_time && process.status() != ProcessStatus::Zombie
+    })
+}
+
+#[cfg(unix)]
+fn signal_process_identity(identity: &ProcessIdentity, signal_kind: Signal) -> bool {
+    let raw_pid = identity.pid.as_raw();
+    if raw_pid <= 1 || raw_pid == unistd::getpid().as_raw() {
+        return false;
+    }
+
+    // On Linux, the snapshot retains a stable kernel reference across every
+    // later identity check and signal delivery. A PID reused after capture can
+    // therefore never redirect the signal to the replacement process.
+    #[cfg(target_os = "linux")]
+    {
+        use ah_proc_contain::linux::pidfd::PidFdError;
+
+        match &identity.pidfd {
+            Ok(pidfd) => {
+                let system = System::new_all();
+                return process_identity_is_current(&system, identity)
+                    && pidfd.send_signal(signal_kind as i32).is_ok();
+            }
+            Err(PidFdError::NotSupported) => {}
+            Err(_) => return false,
+        }
+    }
+
+    // Other Unix kernels do not offer a portable pidfd equivalent. Refresh
+    // identity immediately before the positive-PID signal so a stale snapshot
+    // is never knowingly applied to a replacement process.
+    let system = System::new_all();
+    process_identity_is_current(&system, identity)
+        && signal::kill(identity.pid, signal_kind).is_ok()
+}
+
+#[cfg(unix)]
+fn send_tree_signal(
+    root: Pid,
+    identities: &[ProcessIdentity],
+    signal_kind: Signal,
+    signal_root: bool,
+) {
+    // The pane child creates a new session and is normally its process-group
+    // leader. Validate that ownership before using a negative PID: if session
+    // setup failed, the child can still share the caller's process group and a
+    // blind group signal would terminate Agent Harbor itself. The identity walk
+    // below remains the fallback and also reaches descendants that daemonized.
+    if signal_root {
+        let _ = ah_recorder::signal_pty_process(root.as_raw() as u32, signal_kind as libc::c_int);
+    }
+    for identity in identities {
+        if identity.pid != root {
+            let _ = signal_process_identity(identity, signal_kind);
+        }
+    }
 }
 
 /// State of the pane's child process
@@ -539,16 +697,63 @@ impl AhPane {
 
     /// Kill the child process
     pub fn kill(&mut self) -> Result<(), PaneError> {
-        if let Some(pid) = self.child_pid {
-            signal::kill(pid, Signal::SIGTERM)?;
-            // Give it a moment to terminate, then force kill
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        let Some(root_pid) = self.child_pid else {
+            return Ok(());
+        };
+
+        // Capture descendants while the root still owns them. Once the editor
+        // exits, daemonized helpers are reparented and can no longer be found by
+        // walking the root's process tree.
+        let identities = snapshot_process_tree(root_pid);
+        self.master_fd = None;
+        send_tree_signal(root_pid, &identities, Signal::SIGTERM, true);
+
+        let graceful_deadline = Instant::now() + Duration::from_secs(1);
+        let mut survivors;
+        loop {
             self.check_child_status();
-            if self.child_pid.is_some() {
-                signal::kill(pid, Signal::SIGKILL)?;
+            survivors = surviving_processes(&identities);
+            if survivors.is_empty() || Instant::now() >= graceful_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        if !survivors.is_empty() {
+            send_tree_signal(
+                root_pid,
+                &survivors,
+                Signal::SIGKILL,
+                self.child_pid.is_some(),
+            );
+            let force_deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                self.check_child_status();
+                survivors = surviving_processes(&survivors);
+                if survivors.is_empty() || Instant::now() >= force_deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
-        Ok(())
+
+        // A SIGKILLed direct child still needs waitpid. Polling above gives the
+        // kernel a bounded window to publish the exit; this final call performs
+        // the reap and updates pane state.
+        self.check_child_status();
+        if survivors.is_empty() && self.child_pid.is_none() {
+            return Ok(());
+        }
+
+        let mut remaining =
+            survivors.iter().map(|identity| identity.pid.as_raw()).collect::<Vec<_>>();
+        if self.child_pid.is_some() && !remaining.contains(&root_pid.as_raw()) {
+            remaining.push(root_pid.as_raw());
+        }
+        Err(PaneError::ProcessTermination(format!(
+            "root pid {} left pids {remaining:?} after TERM/KILL escalation",
+            root_pid.as_raw()
+        )))
     }
 }
 
@@ -557,7 +762,9 @@ impl Drop for AhPane {
     fn drop(&mut self) {
         // Try to gracefully terminate the child process
         if self.child_pid.is_some() {
-            self.kill().ok();
+            if let Err(error) = self.kill() {
+                warn!(%error, pane_id = %self.id, "Failed to terminate pane process tree during drop");
+            }
         }
     }
 }
@@ -600,6 +807,24 @@ impl AhPane {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn process_test_log(name: &str) -> (std::fs::File, std::path::PathBuf) {
+        use std::io::Write as _;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let path = std::env::temp_dir().join(format!(
+            "ah-mux-ah-{name}-{}-{}.log",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        let mut log = std::fs::File::create(&path).expect("create process identity test log");
+        writeln!(log, "test={name}").expect("initialize process identity test log");
+        (log, path)
+    }
+
     /// Verifies pane creation with correct initial state
     #[test]
     fn test_pane_creation() {
@@ -620,5 +845,53 @@ mod tests {
 
         pane.set_title("My Terminal".to_string());
         assert_eq!(pane.title(), "My Terminal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_or_caller_process_identity_is_never_signalled() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let (mut log, log_path) = process_test_log("stale-or-caller-process-identity");
+        let system = System::new_all();
+        let caller_pid = unistd::getpid();
+        let caller = system
+            .process(SysPid::from_u32(caller_pid.as_raw() as u32))
+            .expect("test runner process is visible");
+        let caller_identity = process_identity(caller_pid, caller.start_time(), 0);
+        assert!(
+            !signal_process_identity(&caller_identity, Signal::SIGTERM),
+            "caller identity was accepted; log={}",
+            log_path.display()
+        );
+
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn identity fixture");
+        let child_pid = Pid::from_raw(child.id() as i32);
+        let mut child_identity = snapshot_process_tree(child_pid)
+            .into_iter()
+            .find(|identity| identity.pid == child_pid)
+            .expect("capture child identity");
+        child_identity.start_time = child_identity.start_time.saturating_add(1);
+        assert!(
+            !signal_process_identity(&child_identity, Signal::SIGKILL),
+            "stale child identity was accepted; log={}",
+            log_path.display()
+        );
+        assert!(
+            child.try_wait().expect("query child state").is_none(),
+            "stale identity signal killed replacement fixture; log={}",
+            log_path.display()
+        );
+        child.kill().expect("kill identity fixture through owned handle");
+        child.wait().expect("reap identity fixture");
+        writeln!(log, "result=caller-and-stale-identities-rejected")
+            .expect("write process identity result");
     }
 }

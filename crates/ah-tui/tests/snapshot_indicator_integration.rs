@@ -52,6 +52,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ah_daemon::test_support::TestDaemonEnvironment;
 use ah_recorder::format::EVENT_TAG_TOOL_EXECUTION;
 use ah_recorder::{AhrEvent, LineIndex, TerminalState, replay_ahr_file};
 use ah_rest_api_contract::types::SessionEvent;
@@ -1607,13 +1608,14 @@ fn managed_agent_home(
     base_dir.join("agents").join(agent_name)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct IsolatedAhRuntime {
     ah_home: PathBuf,
     daemon_pid_file: PathBuf,
     daemon_control_sock: PathBuf,
     socket_dir: PathBuf,
     daemon_db_path: PathBuf,
+    daemon_process: Option<TestDaemonEnvironment>,
 }
 
 impl IsolatedAhRuntime {
@@ -1634,7 +1636,24 @@ impl IsolatedAhRuntime {
             socket_dir,
             daemon_db_path: ah_home.join("daemon.sqlite"),
             ah_home,
+            daemon_process: None,
         })
+    }
+
+    fn track_daemon(&mut self, executable: PathBuf) {
+        self.daemon_process = Some(TestDaemonEnvironment::new(
+            self.daemon_pid_file.clone(),
+            self.daemon_control_sock.clone(),
+            executable,
+        ));
+    }
+
+    fn terminate_daemon(&self) -> anyhow::Result<Vec<u32>> {
+        self.daemon_process
+            .as_ref()
+            .map(TestDaemonEnvironment::terminate)
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
 
     fn agent_home(&self, agent_name: &str) -> PathBuf {
@@ -1661,6 +1680,14 @@ impl IsolatedAhRuntime {
                 self.daemon_db_path.to_string_lossy().into_owned(),
             ),
         ]
+    }
+}
+
+impl Drop for IsolatedAhRuntime {
+    fn drop(&mut self) {
+        if let Err(error) = self.terminate_daemon() {
+            eprintln!("failed to terminate isolated ah daemon during drop: {error:#}");
+        }
     }
 }
 
@@ -1951,6 +1978,183 @@ fn isolated_ah_runtime_aligns_seeded_home_with_spawned_env() {
 }
 
 #[test]
+fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow::Result<()> {
+    use ah_daemon::pidfile::{DaemonPidFile, write_pid_file_atomic};
+    use sysinfo::{Pid as SysPid, ProcessStatus, System};
+
+    #[derive(Clone, Copy)]
+    struct TrackedProcess {
+        pid: i32,
+        start_time: u64,
+    }
+
+    fn capture_process(pid: i32) -> anyhow::Result<TrackedProcess> {
+        let system = System::new_all();
+        let process = system
+            .process(SysPid::from_u32(pid.try_into()?))
+            .context("daemon fixture process disappeared before identity capture")?;
+        Ok(TrackedProcess {
+            pid,
+            start_time: process.start_time(),
+        })
+    }
+
+    fn process_exists(identity: TrackedProcess) -> bool {
+        let system = System::new_all();
+        system.process(SysPid::from_u32(identity.pid as u32)).is_some_and(|process| {
+            process.start_time() == identity.start_time && process.status() != ProcessStatus::Zombie
+        })
+    }
+
+    struct FixtureProcesses {
+        root: Option<std::process::Child>,
+        descendant: Option<TrackedProcess>,
+    }
+
+    impl Drop for FixtureProcesses {
+        fn drop(&mut self) {
+            if let Some(identity) = self
+                .descendant
+                .take()
+                .filter(|identity| identity.pid > 1 && process_exists(*identity))
+            {
+                unsafe {
+                    libc::kill(identity.pid, libc::SIGKILL);
+                }
+            }
+            if let Some(mut root) = self.root.take() {
+                let _ = root.kill();
+                let _ = root.wait();
+            }
+        }
+    }
+
+    let log = SnapshotRegressionLog::new("isolated-daemon-tree-cleanup")?;
+    let result = (|| -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let runtime = IsolatedAhRuntime::new(temp_dir.path())?;
+        let shell = which::which("sh").context("locate shell for daemon cleanup fixture")?;
+        let ready_file = temp_dir.path().join("descendant.pid");
+
+        let stdout = std::fs::OpenOptions::new().append(true).open(&log.path)?;
+        let stderr = stdout.try_clone()?;
+        let mut fixture = FixtureProcesses {
+            root: Some(
+                std::process::Command::new(&shell)
+                    .arg("-c")
+                    .arg("sleep 300 & child=$!; printf '%s\\n' \"$child\" > \"$1\"; wait")
+                    .arg("ah-test-daemon-fixture")
+                    .arg(&ready_file)
+                    .args([
+                        OsStr::new("daemon"),
+                        OsStr::new("serve"),
+                        OsStr::new("--daemon-child"),
+                        OsStr::new("--pid-file"),
+                        runtime.daemon_pid_file.as_os_str(),
+                        OsStr::new("--control-sock"),
+                        runtime.daemon_control_sock.as_os_str(),
+                    ])
+                    .stdout(stdout)
+                    .stderr(stderr)
+                    .spawn()
+                    .context("spawn daemon cleanup process-tree fixture")?,
+            ),
+            descendant: None,
+        };
+        let root_pid = fixture.root.as_ref().expect("fixture root").id();
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        let descendant_pid = loop {
+            if let Ok(contents) = std::fs::read_to_string(&ready_file) {
+                break contents
+                    .trim()
+                    .parse::<i32>()
+                    .context("parse daemon fixture descendant PID")?;
+            }
+            if let Some(status) = fixture.root.as_mut().expect("fixture root").try_wait()? {
+                anyhow::bail!("daemon cleanup fixture exited before ready: {status}");
+            }
+            anyhow::ensure!(
+                Instant::now() < ready_deadline,
+                "daemon cleanup fixture did not report its descendant within 2s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let descendant = capture_process(descendant_pid)?;
+        fixture.descendant = Some(descendant);
+
+        write_pid_file_atomic(
+            &runtime.daemon_pid_file,
+            &DaemonPidFile {
+                pid: root_pid,
+                version: "test-fixture".to_string(),
+                started_at: "test-fixture".to_string(),
+                control_sock: runtime.daemon_control_sock.clone(),
+                rest: None,
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )?;
+        let process = TestDaemonEnvironment::new(
+            runtime.daemon_pid_file.clone(),
+            runtime.daemon_control_sock.clone(),
+            shell,
+        );
+        let terminated = process.terminate()?;
+        anyhow::ensure!(
+            terminated.contains(&root_pid) && terminated.contains(&(descendant_pid as u32)),
+            "cleanup did not capture the exact root and descendant: {terminated:?}"
+        );
+        let status = fixture.root.as_mut().expect("fixture root").wait()?;
+        fixture.root = None;
+
+        let gone_deadline = Instant::now() + Duration::from_secs(2);
+        while process_exists(descendant) && Instant::now() < gone_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        anyhow::ensure!(
+            !process_exists(descendant),
+            "daemon fixture descendant {descendant_pid} survived cleanup"
+        );
+        fixture.descendant = None;
+
+        let caller_runtime = IsolatedAhRuntime::new(&temp_dir.path().join("caller"))?;
+        write_pid_file_atomic(
+            &caller_runtime.daemon_pid_file,
+            &DaemonPidFile {
+                pid: std::process::id(),
+                version: "test-fixture".to_string(),
+                started_at: "test-fixture".to_string(),
+                control_sock: caller_runtime.daemon_control_sock.clone(),
+                rest: None,
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )?;
+        let caller_guard = TestDaemonEnvironment::new(
+            caller_runtime.daemon_pid_file.clone(),
+            caller_runtime.daemon_control_sock.clone(),
+            std::env::current_exe()?,
+        );
+        let caller_error =
+            caller_guard.terminate().expect_err("cleanup must reject the caller process");
+        anyhow::ensure!(
+            caller_error.to_string().contains("refusing unsafe test daemon PID"),
+            "unexpected caller-safety diagnostic: {caller_error:#}"
+        );
+
+        log.replace(&format!(
+            "root_pid={root_pid}\ndescendant_pid={descendant_pid}\nroot_status={status}\nterminated={terminated:?}\ncaller_pid={}\ncaller_rejected=true\n",
+            std::process::id()
+        ));
+        Ok(())
+    })();
+
+    result.map_err(|error| anyhow::anyhow!("{error:#}; {}", log.hint()))
+}
+
+#[test]
 fn claude_interactive_config_submits_prompt_through_pty_input() {
     let config = claude_config();
 
@@ -2140,6 +2344,12 @@ struct TestHarness {
     recording_path: Option<PathBuf>,
     /// Local provider-shaped pass-through task used by transparent-capture tests.
     provider_passthrough_task: Option<tokio::task::JoinHandle<()>>,
+    /// Exact identity boundary for the daemon auto-started by `ah <agent>`.
+    ah_runtime: IsolatedAhRuntime,
+    /// Keep private runtime and workspace paths alive until daemon cleanup.
+    _temp_dir: tempfile::TempDir,
+    /// Keep the expected-event socket directory alive for the recorder lifetime.
+    _notification_socket_dir: tempfile::TempDir,
 }
 
 impl TestHarness {
@@ -2178,7 +2388,8 @@ impl TestHarness {
         // path matches what agents see after resolving their own path.
         let temp_dir = tempfile::tempdir()?;
         let temp_canonical = temp_dir.path().canonicalize()?;
-        let ah_runtime = IsolatedAhRuntime::new(&temp_canonical)?;
+        let mut ah_runtime = IsolatedAhRuntime::new(&temp_canonical)?;
+        ah_runtime.track_daemon(ah_bin.clone());
         let workspace = temp_canonical.join("workspace");
         std::fs::create_dir_all(&workspace)?;
 
@@ -2561,10 +2772,6 @@ impl TestHarness {
 
         let recorder = program.spawn().await?;
 
-        // Keep temp dirs alive by leaking them (cleaned up on process exit)
-        std::mem::forget(temp_dir);
-        std::mem::forget(notification_socket_dir);
-
         Ok(Self {
             recorder,
             proxy,
@@ -2574,6 +2781,9 @@ impl TestHarness {
             trace_log_path,
             recording_path,
             provider_passthrough_task: provider_passthrough.map(|(_, handle)| handle),
+            ah_runtime,
+            _temp_dir: temp_dir,
+            _notification_socket_dir: notification_socket_dir,
         })
     }
 
@@ -3042,6 +3252,12 @@ impl TestHarness {
         if let Some(task) = &self.provider_passthrough_task {
             task.abort();
         }
+        self.ah_runtime.terminate_daemon().unwrap_or_else(|error| {
+            panic!(
+                "failed to terminate daemon owned by {} snapshot harness: {error:#}",
+                self.agent_name
+            )
+        });
     }
 }
 
@@ -3051,6 +3267,13 @@ impl Drop for TestHarness {
             task.abort();
         }
         let _ = self.proxy.start_kill();
+
+        if let Err(error) = self.ah_runtime.terminate_daemon() {
+            eprintln!(
+                "failed to terminate daemon owned by {} snapshot harness during drop: {error:#}",
+                self.agent_name
+            );
+        }
 
         #[cfg(unix)]
         {

@@ -67,6 +67,8 @@ pub use pty_utils::{
     send_pty_slave,
     setup_controlling_terminal,
 };
+#[cfg(unix)]
+pub use pty_utils::{PtySignalTarget, signal_pty_process, validated_pty_signal_target};
 pub use snapshot_association::{NO_EXPECTED_EVENT, SnapshotEventAssociation};
 pub use snapshot_payload::{
     AhrSnapshotPayload, AhrSnapshotPayloadReader, SnapshotBlobPayload, SnapshotPayloadIndex,

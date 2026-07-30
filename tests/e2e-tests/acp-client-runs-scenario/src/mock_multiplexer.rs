@@ -29,10 +29,114 @@
 use ah_mux_core::{
     CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
 };
+use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use std::process::Child;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use sysinfo::{Pid as SysPid, ProcessStatus, Signal as ProcessSignal, System};
 use tracing::{debug, info, warn};
+use wait_timeout::ChildExt;
+
+const PROCESS_GRACE_PERIOD: Duration = Duration::from_secs(2);
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy, Debug)]
+struct ProcessIdentity {
+    pid: u32,
+    start_time: u64,
+    depth: usize,
+}
+
+fn snapshot_process_tree(root_pid: u32) -> Vec<ProcessIdentity> {
+    let system = System::new_all();
+    let root = SysPid::from_u32(root_pid);
+    let Some(root_process) = system.process(root) else {
+        return Vec::new();
+    };
+    let mut depths = HashMap::from([(root, 0usize)]);
+    loop {
+        let mut added = false;
+        for (pid, process) in system.processes() {
+            if process.thread_kind().is_some() || depths.contains_key(pid) {
+                continue;
+            }
+            let Some(parent_depth) = process.parent().and_then(|parent| depths.get(&parent)) else {
+                continue;
+            };
+            depths.insert(*pid, parent_depth + 1);
+            added = true;
+        }
+        if !added {
+            break;
+        }
+    }
+    let mut identities = depths
+        .into_iter()
+        .filter_map(|(pid, depth)| {
+            system.process(pid).map(|process| ProcessIdentity {
+                pid: pid.as_u32(),
+                start_time: process.start_time(),
+                depth,
+            })
+        })
+        .collect::<Vec<_>>();
+    if !identities.iter().any(|identity| identity.pid == root_pid) {
+        identities.push(ProcessIdentity {
+            pid: root_pid,
+            start_time: root_process.start_time(),
+            depth: 0,
+        });
+    }
+    identities.sort_by_key(|identity| identity.depth);
+    identities
+}
+
+fn surviving_processes(identities: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
+    let system = System::new_all();
+    identities
+        .iter()
+        .copied()
+        .filter(|identity| {
+            system.process(SysPid::from_u32(identity.pid)).is_some_and(|process| {
+                process.start_time() == identity.start_time
+                    && process.status() != ProcessStatus::Zombie
+            })
+        })
+        .collect()
+}
+
+fn signal_processes(identities: &[ProcessIdentity], signal: ProcessSignal) {
+    let system = System::new_all();
+    for identity in identities {
+        if identity.pid <= 1 || identity.pid == std::process::id() {
+            warn!(
+                pid = identity.pid,
+                ?signal,
+                "refusing unsafe mock-multiplexer signal target"
+            );
+            continue;
+        }
+        let Some(process) = system.process(SysPid::from_u32(identity.pid)) else {
+            continue;
+        };
+        if process.start_time() == identity.start_time && process.status() != ProcessStatus::Zombie
+        {
+            let _ = process.kill_with(signal);
+        }
+    }
+}
+
+fn wait_for_processes(identities: &[ProcessIdentity], timeout: Duration) -> Vec<ProcessIdentity> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let survivors = surviving_processes(identities);
+        if survivors.is_empty() || Instant::now() >= deadline {
+            return survivors;
+        }
+        std::thread::sleep(PROCESS_POLL_INTERVAL);
+    }
+}
 
 /// Mock multiplexer that spawns real processes without terminal UI
 ///
@@ -79,18 +183,83 @@ impl MockMultiplexer {
     }
 
     /// Kill all spawned processes and wait for them to terminate
-    pub fn kill_all_processes(&self) {
+    pub fn kill_all_processes(&self) -> Result<Vec<u32>> {
         let mut state = self.state.lock().unwrap();
+        let mut terminated = Vec::new();
+        let mut errors = Vec::new();
         for (pane_id, mut child) in state.processes.drain() {
-            info!("Killing process for pane {}", pane_id);
-            if let Err(e) = child.kill() {
-                warn!("Failed to kill process for pane {}: {}", pane_id, e);
+            let root_pid = child.id();
+            let identities = snapshot_process_tree(root_pid);
+            if identities.is_empty() {
+                errors.push(format!(
+                    "pane {pane_id} root PID {root_pid} was not inspectable before cleanup"
+                ));
             }
-            // Wait for the process to prevent zombies
-            match child.wait() {
-                Ok(status) => debug!("Process for pane {} exited with: {}", pane_id, status),
-                Err(e) => warn!("Failed to wait for process {}: {}", pane_id, e),
+            terminated.extend(identities.iter().map(|identity| identity.pid));
+            info!(
+                pane_id,
+                root_pid,
+                descendants = identities.len().saturating_sub(1),
+                "terminating mock pane process tree"
+            );
+
+            signal_processes(&identities, ProcessSignal::Term);
+            let survivors = wait_for_processes(&identities, PROCESS_GRACE_PERIOD);
+            if !survivors.is_empty() {
+                let mut deepest_first = survivors;
+                deepest_first.sort_by_key(|identity| std::cmp::Reverse(identity.depth));
+                signal_processes(&deepest_first, ProcessSignal::Kill);
+                let survivors = wait_for_processes(&deepest_first, PROCESS_GRACE_PERIOD);
+                if !survivors.is_empty() {
+                    errors.push(format!(
+                        "pane {pane_id} left process IDs {:?} alive",
+                        survivors.iter().map(|identity| identity.pid).collect::<Vec<_>>()
+                    ));
+                }
             }
+
+            // The shell wrapper is our direct child. Ensure it is dead before
+            // the blocking reap, including the process-inspection failure path.
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    debug!("Process for pane {} exited with: {}", pane_id, status);
+                }
+                Ok(None) => {
+                    let kill_error = child.kill().err();
+                    match child.wait_timeout(PROCESS_GRACE_PERIOD) {
+                        Ok(Some(status)) => {
+                            debug!("Process for pane {} exited with: {}", pane_id, status);
+                        }
+                        Ok(None) => {
+                            let detail = kill_error
+                                .map(|error| format!("; kill failed: {error}"))
+                                .unwrap_or_default();
+                            errors.push(format!(
+                                "process for pane {pane_id} did not exit within {:?} after forced termination{detail}",
+                                PROCESS_GRACE_PERIOD
+                            ));
+                        }
+                        Err(error) => errors.push(format!(
+                            "failed to wait for process for pane {pane_id} after forced termination: {error}"
+                        )),
+                    }
+                }
+                Err(error) => {
+                    let inspect_error = error;
+                    let _ = child.kill();
+                    let reap_result = child.wait_timeout(PROCESS_GRACE_PERIOD);
+                    errors.push(format!(
+                        "failed to inspect process for pane {pane_id} before reap: {inspect_error}; bounded reap result: {reap_result:?}"
+                    ));
+                }
+            }
+        }
+        terminated.sort_unstable();
+        terminated.dedup();
+        if errors.is_empty() {
+            Ok(terminated)
+        } else {
+            Err(anyhow!(errors.join("; ")))
         }
     }
 
@@ -164,7 +333,9 @@ impl Drop for MockMultiplexer {
         // (Arc strong_count == 1 means we're the only owner)
         if Arc::strong_count(&self.state) == 1 {
             debug!("MockMultiplexer: cleaning up spawned processes on drop");
-            self.kill_all_processes();
+            if let Err(error) = self.kill_all_processes() {
+                warn!(%error, "failed to clean up mock multiplexer process trees");
+            }
         }
     }
 }
@@ -374,9 +545,23 @@ mod tests {
     /// Tests split_pane with command spawns real process and tracks count.
     #[test]
     fn test_mock_multiplexer_spawns_processes() {
+        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/mock_multiplexer");
+        std::fs::create_dir_all(&log_dir).expect("create mock multiplexer test log directory");
+        let log_path = log_dir.join(format!(
+            "running-process-cleanup-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&log_path, "test=test_mock_multiplexer_spawns_processes\n")
+            .expect("create unique mock multiplexer cleanup log");
+        let log_hint = || {
+            let size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({size} bytes)", log_path.display())
+        };
+
         let mux = MockMultiplexer::new();
 
-        // Spawn a process that sleeps briefly
+        // Keep the process alive so cleanup, rather than natural exit, owns the reap.
         let pane_id = mux
             .split_pane(
                 None,
@@ -384,21 +569,71 @@ mod tests {
                 SplitDirection::Vertical,
                 None,
                 &CommandOptions::default(),
-                Some("sleep 0.1"),
+                Some("sleep 30"),
             )
-            .unwrap();
+            .unwrap_or_else(|error| panic!("spawn mock pane process: {error}; {}", log_hint()));
 
         assert!(pane_id.starts_with("mock-pane-"));
 
         // Verify process was spawned
-        assert_eq!(mux.process_count(), 1, "Should have spawned 1 process");
+        assert_eq!(
+            mux.process_count(),
+            1,
+            "Should have spawned 1 process; {}",
+            log_hint()
+        );
+        let identities = {
+            let state = mux.state.lock().expect("lock mock multiplexer state");
+            let child = state
+                .processes
+                .get(&pane_id)
+                .expect("spawned pane must retain its child handle");
+            snapshot_process_tree(child.id())
+        };
+        assert!(
+            !identities.is_empty(),
+            "spawned pane root must be inspectable; {}",
+            log_hint()
+        );
 
-        // Wait a bit for the process to complete
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        let cleanup_started = Instant::now();
+        let cleanup_result = mux.kill_all_processes();
+        let cleanup_elapsed = cleanup_started.elapsed();
+        let survivors = surviving_processes(&identities)
+            .into_iter()
+            .map(|identity| identity.pid)
+            .collect::<Vec<_>>();
+        std::fs::write(
+            &log_path,
+            format!(
+                "test=test_mock_multiplexer_spawns_processes\ntracked={:?}\ncleanup_elapsed={cleanup_elapsed:?}\ncleanup_result={cleanup_result:?}\nsurvivors={survivors:?}\n",
+                identities.iter().map(|identity| identity.pid).collect::<Vec<_>>()
+            ),
+        )
+        .expect("write mock multiplexer cleanup diagnostics");
 
-        // Kill all processes (the sleep should already be done, but cleanup anyway)
-        mux.kill_all_processes();
-        assert_eq!(mux.process_count(), 0, "Processes should be cleaned up");
+        cleanup_result.unwrap_or_else(|error| {
+            panic!(
+                "clean up mock multiplexer process tree: {error}; {}",
+                log_hint()
+            )
+        });
+        assert!(
+            cleanup_elapsed < PROCESS_GRACE_PERIOD * 3,
+            "mock multiplexer cleanup exceeded its bounded termination budget ({cleanup_elapsed:?}); {}",
+            log_hint()
+        );
+        assert!(
+            survivors.is_empty(),
+            "mock multiplexer left tracked processes alive: {survivors:?}; {}",
+            log_hint()
+        );
+        assert_eq!(
+            mux.process_count(),
+            0,
+            "Processes should be cleaned up; {}",
+            log_hint()
+        );
     }
 
     /// Verifies split_pane without command does not spawn process.

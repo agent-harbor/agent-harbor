@@ -1,0 +1,323 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Ownership-safe process cleanup for tests that exercise auto-daemonization.
+//!
+//! The helpers in this module are feature-gated because they inspect the host
+//! process table. They are intentionally stricter than a PID-file-only kill:
+//! a process must match the expected executable, daemon command, PID-file path,
+//! and control-socket path before it or any of its descendants can be signaled.
+
+use crate::pidfile::{DaemonPidFile, read_pid_file_opt};
+use anyhow::{Context, Result};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use sysinfo::{Pid as SysPid, ProcessStatus, Signal as ProcessSignal, System};
+use tracing::warn;
+
+// The production daemon can spend up to five seconds flushing its uploader on
+// SIGTERM. Give that specified shutdown pass one second of scheduling headroom
+// before deterministic force termination.
+const TEST_DAEMON_GRACE_PERIOD: Duration = Duration::from_secs(6);
+const TEST_DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const SCOPED_DAEMON_ENV: [&str; 4] = [
+    "AH_DAEMON_PID_FILE",
+    "AH_DAEMON_CONTROL_SOCK",
+    "AH_DAEMON_DB_PATH",
+    "AH_SOCKET_DIR",
+];
+
+#[derive(Clone, Copy, Debug)]
+struct TestDaemonProcessIdentity {
+    pid: u32,
+    start_time: u64,
+    depth: usize,
+}
+
+/// Exact identity boundary for an optional daemon owned by one test.
+#[derive(Debug)]
+pub struct TestDaemonEnvironment {
+    pid_file: PathBuf,
+    control_socket: PathBuf,
+    executable: PathBuf,
+}
+
+impl TestDaemonEnvironment {
+    /// Define the executable and private endpoints that identify one test daemon.
+    pub fn new(pid_file: PathBuf, control_socket: PathBuf, executable: PathBuf) -> Self {
+        Self {
+            pid_file,
+            control_socket,
+            executable,
+        }
+    }
+
+    fn read_owned_pid_file(&self) -> Result<Option<DaemonPidFile>> {
+        let Some(pid_file) = read_pid_file_opt(&self.pid_file)? else {
+            return Ok(None);
+        };
+        if pid_file.pid <= 1 || pid_file.pid == std::process::id() {
+            anyhow::bail!(
+                "refusing unsafe test daemon PID {} from {}",
+                pid_file.pid,
+                self.pid_file.display()
+            );
+        }
+        if pid_file.control_sock != self.control_socket {
+            anyhow::bail!(
+                "test daemon PID file {} advertised unexpected control socket {} (expected {})",
+                self.pid_file.display(),
+                pid_file.control_sock.display(),
+                self.control_socket.display()
+            );
+        }
+        Ok(Some(pid_file))
+    }
+
+    fn snapshot_owned_process_tree(&self) -> Result<Vec<TestDaemonProcessIdentity>> {
+        let system = System::new_all();
+        let expected_executable =
+            self.executable.canonicalize().unwrap_or_else(|_| self.executable.clone());
+        let candidates = system
+            .processes()
+            .iter()
+            .filter_map(|(pid, process)| {
+                // Linux exposes userland threads in this map. Only a thread
+                // group leader can own the daemon PID file.
+                if process.thread_kind().is_some() {
+                    return None;
+                }
+                let actual_executable = process.exe()?.canonicalize().ok()?;
+                if actual_executable != expected_executable {
+                    return None;
+                }
+                let command = process.cmd();
+                let has_daemon_command =
+                    command.windows(2).any(|parts| parts[0] == "daemon" && parts[1] == "serve")
+                        && command.iter().any(|part| part == "--daemon-child");
+                let has_pid_file = command
+                    .windows(2)
+                    .any(|parts| parts[0] == "--pid-file" && Path::new(&parts[1]) == self.pid_file);
+                let has_control_socket = command.windows(2).any(|parts| {
+                    parts[0] == "--control-sock" && Path::new(&parts[1]) == self.control_socket
+                });
+                (has_daemon_command && has_pid_file && has_control_socket)
+                    .then_some((*pid, process))
+            })
+            .collect::<Vec<_>>();
+        let command_roots = candidates
+            .iter()
+            .filter(|(_, process)| process.status() != ProcessStatus::Zombie)
+            .map(|(pid, _)| *pid)
+            .collect::<Vec<_>>();
+        let pid_file = self.read_owned_pid_file()?;
+        let live_pid_file_root =
+            pid_file.as_ref().map(|pid_file| SysPid::from_u32(pid_file.pid)).filter(|pid| {
+                system
+                    .process(*pid)
+                    .is_some_and(|process| process.status() != ProcessStatus::Zombie)
+            });
+        if let Some(pid_file_root) = live_pid_file_root {
+            if !command_roots.contains(&pid_file_root) {
+                anyhow::bail!(
+                    "live PID-file process {} does not match the owned test daemon executable and arguments",
+                    pid_file_root.as_u32()
+                );
+            }
+        }
+        if command_roots.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        for root_pid in &command_roots {
+            if root_pid.as_u32() <= 1 || root_pid.as_u32() == std::process::id() {
+                anyhow::bail!(
+                    "refusing unsafe owned test daemon PID {}",
+                    root_pid.as_u32()
+                );
+            }
+            system.process(*root_pid).with_context(|| {
+                format!(
+                    "owned test daemon PID {} disappeared during process inspection",
+                    root_pid.as_u32()
+                )
+            })?;
+        }
+
+        let mut depths = command_roots
+            .into_iter()
+            .map(|pid| (pid, 0usize))
+            .collect::<std::collections::HashMap<_, _>>();
+        loop {
+            let mut added = false;
+            for (pid, process) in system.processes() {
+                if process.thread_kind().is_some() || depths.contains_key(pid) {
+                    continue;
+                }
+                let Some(parent_depth) = process.parent().and_then(|parent| depths.get(&parent))
+                else {
+                    continue;
+                };
+                depths.insert(*pid, parent_depth + 1);
+                added = true;
+            }
+            if !added {
+                break;
+            }
+        }
+
+        let mut identities = depths
+            .into_iter()
+            .filter_map(|(pid, depth)| {
+                system.process(pid).map(|process| TestDaemonProcessIdentity {
+                    pid: pid.as_u32(),
+                    start_time: process.start_time(),
+                    depth,
+                })
+            })
+            .collect::<Vec<_>>();
+        identities.sort_by_key(|identity| std::cmp::Reverse(identity.depth));
+        Ok(identities)
+    }
+
+    fn survivors(identities: &[TestDaemonProcessIdentity]) -> Vec<TestDaemonProcessIdentity> {
+        let system = System::new_all();
+        identities
+            .iter()
+            .copied()
+            .filter(|identity| {
+                system.process(SysPid::from_u32(identity.pid)).is_some_and(|process| {
+                    process.start_time() == identity.start_time
+                        && process.status() != ProcessStatus::Zombie
+                })
+            })
+            .collect()
+    }
+
+    fn signal(identities: &[TestDaemonProcessIdentity], signal: ProcessSignal) {
+        let system = System::new_all();
+        for identity in identities {
+            let Some(process) = system.process(SysPid::from_u32(identity.pid)) else {
+                continue;
+            };
+            if process.start_time() != identity.start_time
+                || process.status() == ProcessStatus::Zombie
+            {
+                continue;
+            }
+            let _ = process.kill_with(signal);
+        }
+    }
+
+    fn wait_for_exit(
+        identities: &[TestDaemonProcessIdentity],
+        timeout: Duration,
+    ) -> Vec<TestDaemonProcessIdentity> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let survivors = Self::survivors(identities);
+            if survivors.is_empty() || Instant::now() >= deadline {
+                return survivors;
+            }
+            std::thread::sleep(TEST_DAEMON_POLL_INTERVAL);
+        }
+    }
+
+    /// Terminate and verify the optional daemon tree belonging to this identity.
+    ///
+    /// An empty result is valid: direct/in-process test paths need not start a
+    /// daemon. If one did start, every captured descendant must be gone before
+    /// this method reports success.
+    pub fn terminate(&self) -> Result<Vec<u32>> {
+        let identities = self.snapshot_owned_process_tree()?;
+        if identities.is_empty() {
+            return Ok(Vec::new());
+        }
+        let captured_pids = identities.iter().map(|identity| identity.pid).collect::<Vec<_>>();
+
+        Self::signal(&identities, ProcessSignal::Term);
+        let survivors = Self::wait_for_exit(&identities, TEST_DAEMON_GRACE_PERIOD);
+        if !survivors.is_empty() {
+            Self::signal(&survivors, ProcessSignal::Kill);
+            let survivors = Self::wait_for_exit(&survivors, TEST_DAEMON_GRACE_PERIOD);
+            if !survivors.is_empty() {
+                anyhow::bail!(
+                    "owned test daemon process tree did not terminate: {:?}",
+                    survivors.iter().map(|identity| identity.pid).collect::<Vec<_>>()
+                );
+            }
+        }
+
+        Ok(captured_pids)
+    }
+}
+
+/// Process-local environment scope for a daemon that a test may auto-start.
+///
+/// Nextest runs each test in its own process, so overriding these variables
+/// isolates the daemon from every other test while preserving production's
+/// normal auto-daemonization behavior inside the test.
+pub struct ScopedTestDaemonEnvironment {
+    process: TestDaemonEnvironment,
+    original_env: Vec<(&'static str, Option<OsString>)>,
+    cleaned: bool,
+}
+
+impl ScopedTestDaemonEnvironment {
+    /// Install private daemon endpoints in this test process's environment.
+    pub fn install(root: &Path, executable: PathBuf) -> Result<Self> {
+        let daemon_dir = root.join("test-daemon");
+        let socket_dir = daemon_dir.join("sockets");
+        std::fs::create_dir_all(&socket_dir)
+            .context("create isolated test daemon socket directory")?;
+
+        let pid_file = daemon_dir.join("server.pid");
+        let control_socket = daemon_dir.join("control.sock");
+        let db_path = daemon_dir.join("daemon.sqlite");
+        let original_env = SCOPED_DAEMON_ENV
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect::<Vec<_>>();
+
+        std::env::set_var("AH_DAEMON_PID_FILE", &pid_file);
+        std::env::set_var("AH_DAEMON_CONTROL_SOCK", &control_socket);
+        std::env::set_var("AH_DAEMON_DB_PATH", &db_path);
+        std::env::set_var("AH_SOCKET_DIR", &socket_dir);
+
+        Ok(Self {
+            process: TestDaemonEnvironment::new(pid_file, control_socket, executable),
+            original_env,
+            cleaned: false,
+        })
+    }
+
+    fn restore_environment(&mut self) {
+        for (key, value) in self.original_env.drain(..) {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+
+    /// Terminate the owned daemon tree and restore the prior environment.
+    pub fn cleanup(&mut self) -> Result<Vec<u32>> {
+        let result = self.process.terminate();
+        self.restore_environment();
+        self.cleaned = result.is_ok();
+        result
+    }
+}
+
+impl Drop for ScopedTestDaemonEnvironment {
+    fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        if let Err(error) = self.process.terminate() {
+            warn!(%error, "failed to terminate scoped test daemon during drop");
+        }
+        self.restore_environment();
+    }
+}

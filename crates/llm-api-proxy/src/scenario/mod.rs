@@ -4100,7 +4100,11 @@ impl ScenarioSession {
             });
         }
 
-        if let Some(system) = payload.get("system").and_then(extract_text_from_content) {
+        if let Some(system) = payload
+            .get("system")
+            .map(Self::extract_all_text_from_content)
+            .filter(|text| !text.trim().is_empty())
+        {
             messages.push(RequestTextMessage {
                 role: "system".to_string(),
                 text: system,
@@ -9563,22 +9567,20 @@ timeline:
                         "text": "Create a file called test.txt with the content \"Hello World\""
                     }]
                 }],
-                "system": [{
-                    "type": "text",
-                    "text": "Generate a concise, sentence-case title. Return JSON with a single \"title\" field."
-                }],
-                "output_config": {
-                    "format": {
-                        "type": "json_schema",
-                        "schema": {
-                            "type": "object",
-                            "properties": {
-                                "title": { "type": "string" }
-                            },
-                            "required": ["title"]
-                        }
+                "system": [
+                    {
+                        "type": "text",
+                        "text": "x-anthropic-billing-header: cc_version=2.1.220.25c; cc_entrypoint=cli;"
+                    },
+                    {
+                        "type": "text",
+                        "text": "You are Claude Code, Anthropic's official CLI for Claude."
+                    },
+                    {
+                        "type": "text",
+                        "text": "Generate a concise, sentence-case title (3-7 words) that captures the main topic or goal of this coding session. Return JSON with a single \"title\" field."
                     }
-                },
+                ],
                 "tools": [],
                 "stream": true
             }),
@@ -9665,6 +9667,121 @@ timeline:
             Some("tool_use")
         );
         assert!(session.scenario_started);
+    }
+
+    /// Claude Code 2.1.220 concurrently requests a session title and its first
+    /// model turn. The title request must remain out-of-band, while the first
+    /// real turn must retain the scenario's blocking question. This exact
+    /// ordering caught both stale version capability data and accidental
+    /// scenario-cursor consumption by utility requests.
+    #[tokio::test]
+    async fn claude_2_1_220_title_then_prompt_serves_ask_user_question() {
+        let mut log = TestLog::new("claude_2_1_220_title_then_prompt_serves_ask_user_question");
+        let yaml = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/scenarios/e2e/native_tui_ask_user_question.yaml"),
+        )
+        .expect("read native_tui_ask_user_question.yaml");
+        let scenario = parse_scenario(&yaml);
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Claude,
+            "2.1.220".to_string(),
+            None,
+        );
+
+        let title_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "<session>Add authentication to the API</session>"
+                    }]
+                }],
+                "system": [
+                    {
+                        "type": "text",
+                        "text": "x-anthropic-billing-header: cc_version=2.1.220.25c; cc_entrypoint=cli;"
+                    },
+                    {
+                        "type": "text",
+                        "text": "You are Claude Code, Anthropic's official CLI for Claude."
+                    },
+                    {
+                        "type": "text",
+                        "text": "Generate a concise, sentence-case title (3-7 words). Return JSON with a single \"title\" field."
+                    }
+                ],
+                "tools": [],
+                "stream": true
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "claude-2.1.220-title".to_string(),
+            streaming: true,
+        };
+
+        let title_response = session
+            .process_request(&title_request, &scenario)
+            .await
+            .expect("title request should receive a synthetic response");
+        let title_sse =
+            title_response.sse_data.expect("streaming title response should include SSE");
+        let _ = writeln!(log.file, "title_sse={title_sse}");
+        assert_eq!(
+            collect_anthropic_sse_text(&title_sse),
+            r#"{"title":"Test session"}"#
+        );
+        assert_eq!(session.current_event_index, 0);
+        assert!(!session.scenario_started);
+        assert_eq!(session.requests_served, 0);
+
+        let prompt_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": "Add authentication to the API — pick the approach you think is best and ask me if unsure"
+                }],
+                "system": [{
+                    "type": "text",
+                    "text": "You are Claude Code, Anthropic's official CLI for Claude."
+                }],
+                "tools": [
+                    {"name": "AskUserQuestion", "input_schema": {"type": "object"}},
+                    {"name": "Bash", "input_schema": {"type": "object"}}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "claude-2.1.220-real-prompt".to_string(),
+            streaming: false,
+        };
+
+        let prompt_response = session
+            .process_request(&prompt_request, &scenario)
+            .await
+            .expect("real prompt should receive the blocking question");
+        let payload = serde_json::to_value(&prompt_response.payload).expect("payload to JSON");
+        let _ = writeln!(log.file, "prompt_payload={payload}");
+        let tool_uses = payload["content"]
+            .as_array()
+            .expect("Anthropic response content should be an array")
+            .iter()
+            .filter(|block| block["type"] == "tool_use")
+            .collect::<Vec<_>>();
+        assert_eq!(payload["stop_reason"], "tool_use");
+        assert_eq!(tool_uses.len(), 1, "question turn must remain blocking");
+        assert_eq!(tool_uses[0]["name"], "AskUserQuestion");
+        assert_eq!(
+            tool_uses[0]["input"]["questions"][0]["question"],
+            "Which authentication method should I implement?"
+        );
+        assert!(session.scenario_started);
+        assert_eq!(session.requests_served, 1);
     }
 
     #[tokio::test]

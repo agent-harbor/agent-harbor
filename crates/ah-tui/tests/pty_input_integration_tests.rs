@@ -37,8 +37,9 @@
 
 mod common;
 
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -48,6 +49,37 @@ use nix::pty::openpty;
 use nix::sys::termios::{self, SetArg};
 
 use ah_tui::terminal::key_event_to_bytes_with_features;
+
+struct PtyTestLog {
+    path: PathBuf,
+}
+
+impl PtyTestLog {
+    fn new() -> Self {
+        let (mut file, path) = common::create_test_log("pty_input_integration");
+        writeln!(
+            file,
+            "test=pty_input_integration_crossterm_event_reader\nlog={}",
+            path.display()
+        )
+        .expect("initialize PTY integration test log");
+        Self { path }
+    }
+}
+
+impl Drop for PtyTestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr(),
+                "PTY integration test log available at {} ({} bytes)",
+                self.path.display(),
+                size
+            );
+        }
+    }
+}
 
 /// Harness that redirects stdin to a PTY slave and runs crossterm's event reader.
 ///
@@ -229,14 +261,7 @@ impl Drop for PtyEventHarness {
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn pty_input_integration_crossterm_event_reader() {
-    if !std::io::stdin().is_terminal() {
-        // crossterm's INTERNAL_EVENT_READER requires real TTY stdin;
-        // under nextest stdin is a pipe, causing the reader thread to hang.
-        eprintln!("Skipping pty_input_integration: stdin is not a TTY");
-        return;
-    }
-
-    let (_log, _log_path) = common::create_test_log("pty_input_integration");
+    let _log = PtyTestLog::new();
 
     let h = PtyEventHarness::new();
 

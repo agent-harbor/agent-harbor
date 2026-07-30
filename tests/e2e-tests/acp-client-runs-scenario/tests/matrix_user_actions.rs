@@ -22,11 +22,13 @@
 use acp_client_runs_scenario::local_task_harness::LocalTaskHarnessBuilder;
 use acp_client_runs_scenario::test_event_matcher::TestEventMatcher;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
+use ah_daemon::pidfile::is_pid_alive;
 use ah_scenario_format::Scenario;
-use anyhow::Result;
-use ci_skip_tracker::skip_if_path_missing;
+use anyhow::{Context, Result};
 use serial_test::serial;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tempfile::TempDir;
 use tracing::{info, warn};
@@ -55,6 +57,41 @@ fn scenarios_dir() -> PathBuf {
         .join("scenarios")
 }
 
+fn unique_process_lifecycle_log(test_name: &str) -> Result<PathBuf> {
+    let directory =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/local-task-harness");
+    fs::create_dir_all(&directory)
+        .with_context(|| format!("create lifecycle log directory {}", directory.display()))?;
+    let path = directory.join(format!(
+        "{test_name}-{}-{}.log",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut log = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("create unique lifecycle log {}", path.display()))?;
+    writeln!(log, "test={test_name}")?;
+    log.flush()?;
+    Ok(path)
+}
+
+fn append_lifecycle_log(path: &Path, message: &str) -> Result<()> {
+    let mut log = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .with_context(|| format!("open lifecycle log {}", path.display()))?;
+    writeln!(log, "{message}")?;
+    log.flush()?;
+    Ok(())
+}
+
+fn lifecycle_log_reference(path: &Path) -> String {
+    let size = fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("diagnostic log: {} ({size} bytes)", path.display())
+}
+
 /// Test: User Inputs Event from user-inputs scenario
 ///
 /// This test verifies that userInputs events trigger proper event flow and
@@ -70,7 +107,11 @@ async fn test_user_inputs_via_local_harness() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("event-types").join("user-inputs.yaml");
 
-    skip_if_path_missing!(&scenario_path, "Scenario file");
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "required user-input scenario is missing: {}",
+        scenario_path.display()
+    );
 
     // Use 30-second timeout to account for process startup variability
     // (mock-agent → ah agent record → ah agent start → ACP connection)
@@ -163,11 +204,16 @@ async fn test_user_inputs_via_local_harness() -> Result<()> {
 async fn test_user_cancel_via_local_harness() -> Result<()> {
     init_logging();
     info!("Test: test_user_cancel_via_local_harness");
+    let lifecycle_log = unique_process_lifecycle_log("user-cancel-process-cleanup")?;
 
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("event-types").join("user-cancel.yaml");
 
-    skip_if_path_missing!(&scenario_path, "Scenario file");
+    anyhow::ensure!(
+        scenario_path.is_file(),
+        "required user-cancel scenario is missing: {}",
+        scenario_path.display()
+    );
 
     // Use 30-second timeout to account for process startup variability
     // (mock-agent → ah agent record → ah agent start → ACP connection)
@@ -230,7 +276,31 @@ async fn test_user_cancel_via_local_harness() -> Result<()> {
     matcher.validate_final_state()?;
     info!("Content validation passed: {} events matched", events.len());
 
-    harness.cleanup().await?;
+    harness
+        .cleanup()
+        .await
+        .with_context(|| lifecycle_log_reference(&lifecycle_log))?;
+    let owned_processes = harness.terminated_owned_process_ids().to_vec();
+    append_lifecycle_log(
+        &lifecycle_log,
+        &format!("terminated_owned_processes={owned_processes:?}"),
+    )?;
+    anyhow::ensure!(
+        !owned_processes.is_empty(),
+        "the user-cancel path must terminate its recorder/agent process tree so cleanup is exercised; {}",
+        lifecycle_log_reference(&lifecycle_log)
+    );
+    let survivors = owned_processes
+        .iter()
+        .copied()
+        .filter(|pid| is_pid_alive(*pid))
+        .collect::<Vec<_>>();
+    append_lifecycle_log(&lifecycle_log, &format!("survivors={survivors:?}"))?;
+    anyhow::ensure!(
+        survivors.is_empty(),
+        "LocalTaskHarness cleanup left recorder/agent descendants alive: {survivors:?}; {}",
+        lifecycle_log_reference(&lifecycle_log)
+    );
 
     info!("Test completed");
     Ok(())

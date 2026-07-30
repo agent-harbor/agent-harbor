@@ -33,11 +33,11 @@ use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use ah_agents::session_watchers::create_watcher_for_path;
 use ah_core::observed_events::AgentType as CoreAgentType;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_env_set, skip_if_path_missing};
 use futures::{StreamExt, stream};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tracing::{info, warn};
 
@@ -86,29 +86,37 @@ fn native_tui_agents() -> [AgentType; 8] {
     ]
 }
 
-const NATIVE_TUI_QUESTION_PER_AGENT_CAP: Duration = Duration::from_secs(60);
 const NATIVE_TUI_QUESTION_HARNESS_TIMEOUT: Duration = Duration::from_secs(50);
 const NATIVE_TUI_QUESTION_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
-// RA-Grok adds a 5th StructuredChoice agent (Codex/Claude/Gemini/Qwen/Grok), so
-// the per-agent worst case is 60s x 5 + 30s = 330s. Bump the focused-profile
-// ceiling to 360s (60s period x terminate-after 6) so
-// `native_tui_question_per_agent_cap_fits_single_profile_timeout` still holds; the
-// matching `.config/nextest.toml` native-TUI PTY override must grow in lockstep.
-const NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(360);
-const NATIVE_TUI_QUESTION_TIMEOUT_HEADROOM: Duration = Duration::from_secs(30);
 const NATIVE_TUI_SMOKE_MAX_CONCURRENCY: usize = 4;
 const NATIVE_TUI_SMOKE_PER_AGENT_CAP: Duration = Duration::from_secs(100);
 const NATIVE_TUI_SMOKE_SINGLE_PROFILE_TIMEOUT: Duration = Duration::from_secs(240);
 const NATIVE_TUI_SMOKE_TIMEOUT_HEADROOM: Duration = Duration::from_secs(30);
 
-fn write_native_tui_test_log(name: &str, content: &str) {
+fn write_native_tui_test_log(name: &str, content: &str) -> PathBuf {
     let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("test-logs")
         .join("matrix_native_tui");
     std::fs::create_dir_all(&log_dir).expect("create native-TUI test log directory");
     let log_path = log_dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
-    std::fs::write(log_path, content).expect("write native-TUI test log");
+    std::fs::write(&log_path, content).expect("write native-TUI test log");
+    log_path
+}
+
+fn append_native_tui_test_log(path: &std::path::Path, content: &str) {
+    use std::io::Write;
+
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("open native-TUI test log");
+    writeln!(file, "{content}").expect("append native-TUI test log");
+}
+
+fn native_tui_log_hint(path: &std::path::Path) -> String {
+    let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("log={} ({size} bytes)", path.display())
 }
 
 fn assert_text_event_contains(events: &[TestEvent], needle: &str, source: &str) {
@@ -329,6 +337,91 @@ fn ahr_final_screen(ahr_path: &std::path::Path) -> Option<String> {
         return None;
     }
     Some(screen_from_bytes(&acc, size).screen().contents())
+}
+
+/// Preserve a failed real-agent recording after its temporary workspace is
+/// dropped. The binary AHR is the authoritative evidence; the adjacent text
+/// log makes the final terminal state quickly inspectable. Both paths are
+/// unique so concurrent package tests cannot overwrite one another.
+fn persist_native_tui_failure_artifacts(
+    agent: AgentType,
+    source_ahr: &std::path::Path,
+    source_request_log: &std::path::Path,
+) -> String {
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-logs")
+        .join("matrix_native_tui");
+    let artifact_id = uuid::Uuid::new_v4();
+    let ahr_path = log_dir.join(format!(
+        "native-tui-question-failure-{agent:?}-{artifact_id}.ahr"
+    ));
+    let screen_path = log_dir.join(format!(
+        "native-tui-question-failure-{agent:?}-{artifact_id}.screen.log"
+    ));
+    let request_path = log_dir.join(format!(
+        "native-tui-question-failure-{agent:?}-{artifact_id}.requests.jsonl"
+    ));
+
+    let result = (|| -> Result<(u64, u64, u64)> {
+        std::fs::create_dir_all(&log_dir)
+            .with_context(|| format!("create artifact directory {}", log_dir.display()))?;
+        let ahr_size = std::fs::copy(source_ahr, &ahr_path).with_context(|| {
+            format!(
+                "copy failed native-TUI recording {} to {}",
+                source_ahr.display(),
+                ahr_path.display()
+            )
+        })?;
+        let screen = ahr_final_screen(source_ahr)
+            .unwrap_or_else(|| "<no terminal screen could be reconstructed>".to_string());
+        let body = format!(
+            "agent={agent:?}\nsource={}\nahr={} ({ahr_size} bytes)\n\n{screen}\n",
+            source_ahr.display(),
+            ahr_path.display()
+        );
+        std::fs::write(&screen_path, body)
+            .with_context(|| format!("write terminal artifact {}", screen_path.display()))?;
+        let screen_size = std::fs::metadata(&screen_path)?.len();
+        if source_request_log
+            .metadata()
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false)
+        {
+            std::fs::copy(source_request_log, &request_path).with_context(|| {
+                format!(
+                    "copy native-TUI proxy request log {} to {}",
+                    source_request_log.display(),
+                    request_path.display()
+                )
+            })?;
+        } else {
+            std::fs::write(
+                &request_path,
+                format!(
+                    "no agent request reached the proxy; expected source={}\n",
+                    source_request_log.display()
+                ),
+            )
+            .with_context(|| format!("write request diagnostic {}", request_path.display()))?;
+        }
+        let request_size = std::fs::metadata(&request_path)?.len();
+        Ok((ahr_size, screen_size, request_size))
+    })();
+
+    match result {
+        Ok((ahr_size, screen_size, request_size)) => format!(
+            "ahr={} ({ahr_size} bytes); screen_log={} ({screen_size} bytes); \
+             request_log={} ({request_size} bytes)",
+            ahr_path.display(),
+            screen_path.display(),
+            request_path.display(),
+        ),
+        Err(error) => format!(
+            "failed to persist native-TUI artifacts from {}: {error:#}",
+            source_ahr.display()
+        ),
+    }
 }
 
 /// Scan the recording for the FIRST recognizable native-TUI question the real
@@ -838,27 +931,26 @@ async fn e2e_native_tui_question_real_agent_grok() -> Result<()> {
     init_logging();
     info!("Test: e2e_native_tui_question_real_agent_grok");
 
-    if !cfg!(unix) {
-        skip!("PTY support requires Unix-like platform");
-    }
-    skip_if_env_set!(
-        "AH_TEST_GROK_INCOMPATIBLE",
-        "Grok binary is incompatible with this host (runner pre-flight)"
+    anyhow::ensure!(cfg!(unix), "PTY support requires a Unix-like platform");
+    anyhow::ensure!(
+        std::env::var_os("AH_TEST_GROK_INCOMPATIBLE").is_none(),
+        "AH_TEST_GROK_INCOMPATIBLE is set; refusing to report a skipped Grok lifecycle test"
     );
-    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!(
-        "grok",
-        "Native-TUI ask_user_question E2E requires the grok binary"
-    );
+    which::which("llm-api-proxy")
+        .map_err(|error| anyhow::anyhow!("llm-api-proxy is unavailable: {error}"))?;
+    which::which("grok").map_err(|error| {
+        anyhow::anyhow!("native-TUI ask_user_question E2E requires grok: {error}")
+    })?;
 
     let scenario_path = native_tui_question_scenario(AgentType::Grok)
         .expect("Grok has a native-TUI question scenario");
-    skip_if_path_missing!(
-        &scenario_path,
-        "Grok native-TUI question scenario not found"
+    anyhow::ensure!(
+        scenario_path.exists(),
+        "Grok native-TUI question scenario not found: {}",
+        scenario_path.display()
     );
 
-    let (recognized_prompt, continued) = match drive_native_tui_question_roundtrip(
+    let (recognized_prompt, continued) = drive_native_tui_question_roundtrip(
         AgentType::Grok,
         scenario_path,
         ah_scenario_format::agent_question::QuestionAgent::Grok,
@@ -866,14 +958,9 @@ async fn e2e_native_tui_question_real_agent_grok() -> Result<()> {
         None,
     )
     .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => skip!(&format!(
-            "real Grok native-TUI spawn/drive under `ah agent record` did not complete \
-             (proxy/PTY under host load, or native Grok could not be driven): {error}. Re-run \
-             in isolation with --test-threads 1."
-        )),
-    };
+    .map_err(|error| {
+        error.context("real Grok native-TUI spawn/drive under `ah agent record` did not complete")
+    })?;
     let rendered = recognized_prompt.is_some();
 
     info!(
@@ -902,21 +989,17 @@ async fn e2e_native_tui_question_real_agent_grok() -> Result<()> {
             );
             Ok(())
         }
-        (true, true) => skip!(&format!(
-            "Grok round-trip completed (notes.md written) but the FIRST recognized native-TUI \
-             surface was {recognized_prompt:?}, not the genuine ask_user_question auth question. \
-             Not scored as an RA-Grok pass."
-        )),
-        (true, false) => skip!(&format!(
-            "Real Grok rendered a recognizable native-TUI question ({recognized_prompt:?}) and \
-             the recorder pipe injected the answer, but the same Grok did not reach the \
-             post-answer scenario step (notes.md unchanged). See the logged FINAL AGENT SCREEN \
-             for where it is stuck."
-        )),
-        (false, _) => skip!(
-            "Real Grok native TUI did not render a recognizable ask_user_question surface under \
-             the production `ah agent record` pipe. The recorder pipe IS wired; it had no \
-             recognizable question to answer."
+        (true, true) => anyhow::bail!(
+            "Grok round-trip completed (notes.md written) but the first recognized native-TUI \
+             surface was {recognized_prompt:?}, not the genuine ask_user_question auth question"
+        ),
+        (true, false) => anyhow::bail!(
+            "real Grok rendered a recognizable native-TUI question ({recognized_prompt:?}) and \
+             the recorder injected the answer, but Grok did not reach the post-answer scenario step"
+        ),
+        (false, _) => anyhow::bail!(
+            "real Grok did not render a recognizable ask_user_question surface under the \
+             production `ah agent record` pipe"
         ),
     }
 }
@@ -1889,18 +1972,6 @@ fn native_tui_question_scenario(agent: AgentType) -> Option<PathBuf> {
     }
 }
 
-fn structured_native_tui_question_agent_count() -> usize {
-    native_tui_agents()
-        .into_iter()
-        .filter(|agent| {
-            matches!(
-                native_tui_question_verdict(*agent),
-                Some((NativeTuiQuestionVerdict::StructuredChoice, _))
-            )
-        })
-        .count()
-}
-
 /// Drive one real agent through the production recorder pipe for a native-TUI
 /// question and report whether the real terminal rendered a recognizable question
 /// and the same agent continued past the answer. `auto_answer` selects the Manager
@@ -1947,6 +2018,7 @@ async fn drive_native_tui_question_roundtrip_pinned(
         .timeout(NATIVE_TUI_QUESTION_HARNESS_TIMEOUT)
         .idle_timeout(NATIVE_TUI_QUESTION_IDLE_TIMEOUT)
         .capture_terminal_output(true)
+        .native_tui_question_flow(true)
         .native_tui_auto_answer(auto_answer)
         .ahr_output_file(&ahr_path);
     if let Some(binary) = binary_override {
@@ -1956,39 +2028,69 @@ async fn drive_native_tui_question_roundtrip_pinned(
 
     let prompt = "Add authentication to the API — pick the approach you think is best and \
                   ask me if unsure";
-    match &human_answer {
-        // Human path: park the question, then deliver the human answer (option
-        // label) through the recorder's deliver_answer seam.
-        Some(answer) => {
-            harness.send_prompt_delivering_human_answer(prompt, answer).await?;
+    let drive_result = async {
+        match &human_answer {
+            // Human path: park the question, then deliver the human answer (option
+            // label) through the recorder's deliver_answer seam.
+            Some(answer) => {
+                harness.send_prompt_delivering_human_answer(prompt, answer).await?;
+            }
+            // Manager path: auto-answer ON — the recorder pipe answers deterministically.
+            None => {
+                harness.send_prompt(prompt).await?;
+            }
         }
-        // Manager path: auto-answer ON — the recorder pipe answers deterministically.
-        None => {
-            harness.send_prompt(prompt).await?;
+        // The post-answer step can require MORE than one native-TUI surface: after the
+        // agent answers the genuine question, its scripted `runCmd` follow-up may raise
+        // a SECOND consent (e.g. Gemini's `run_shell_command` "Allow execution of
+        // [echo]?" approval under `--approval-mode auto_edit`) that the pipe must also
+        // recognize + auto-answer before the echo runs and `notes.md` is written. Poll
+        // the authoritative filesystem effect so the recorder stays alive long enough
+        // for the pipe to drive the whole sequence, instead of racing a fixed sleep.
+        let continuation_marker = "Implementing JWT authentication";
+        let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            if std::fs::read_to_string(&notes_path)
+                .unwrap_or_default()
+                .contains(continuation_marker)
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= poll_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        Ok::<(), anyhow::Error>(())
     }
-    // The post-answer step can require MORE than one native-TUI surface: after the
-    // agent answers the genuine question, its scripted `runCmd` follow-up may raise
-    // a SECOND consent (e.g. Gemini's `run_shell_command` "Allow execution of
-    // [echo]?" approval under `--approval-mode auto_edit`) that the pipe must also
-    // recognize + auto-answer before the echo runs and `notes.md` is written. Poll
-    // the authoritative filesystem effect so the recorder stays alive long enough
-    // for the pipe to drive the whole sequence, instead of racing a fixed sleep.
-    let continuation_marker = "Implementing JWT authentication";
-    let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
-    loop {
-        if std::fs::read_to_string(&notes_path)
-            .unwrap_or_default()
-            .contains(continuation_marker)
-        {
-            break;
+    .await;
+    let cleanup_result = harness.cleanup().await;
+    let failure_artifacts = if drive_result.is_err() || cleanup_result.is_err() {
+        Some(persist_native_tui_failure_artifacts(
+            agent,
+            &ahr_path,
+            &temp_dir.path().join("llm-api-proxy-requests.jsonl"),
+        ))
+    } else {
+        None
+    };
+    match (drive_result, cleanup_result) {
+        (Err(drive_error), Err(cleanup_error)) => {
+            let artifacts = failure_artifacts.as_deref().unwrap_or("artifacts unavailable");
+            return Err(drive_error.context(format!(
+                "native-TUI drive also failed cleanup: {cleanup_error:#}; {artifacts}"
+            )));
         }
-        if tokio::time::Instant::now() >= poll_deadline {
-            break;
+        (Err(error), Ok(())) => {
+            let artifacts = failure_artifacts.as_deref().unwrap_or("artifacts unavailable");
+            return Err(error.context(artifacts.to_string()));
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        (Ok(()), Err(error)) => {
+            let artifacts = failure_artifacts.as_deref().unwrap_or("artifacts unavailable");
+            return Err(error.context(format!("native-TUI round-trip cleanup failed; {artifacts}")));
+        }
+        (Ok(()), Ok(())) => {}
     }
-    harness.cleanup().await.ok();
 
     // Opt-in debug hook: persist the .ahr for byte-for-byte inspection of the
     // real agent's question TUI (set AH_DEBUG_AHR to a destination path). No-op
@@ -2007,7 +2109,7 @@ async fn drive_native_tui_question_roundtrip_pinned(
     // Gemini: the .ahr ends parked at "Allow execution of [echo]?" with `notes.md`
     // still unwritten).
     let notes = std::fs::read_to_string(&notes_path).unwrap_or_default();
-    let continued = notes.contains(continuation_marker);
+    let continued = notes.contains("Implementing JWT authentication");
 
     // Diagnostic: whenever the round-trip is not a full pass (question not
     // recognized, or the agent did not continue), dump the FINAL rendered screen
@@ -2168,19 +2270,11 @@ fn assert_native_tui_manager_decision_golden(
     );
 }
 
-/// Shared matrix driver: for each native-TUI agent, record an explicit verdict
-/// and, for a StructuredChoice agent with a binary + a native-TUI question
-/// scenario, drive the real round-trip in the given mode. Returns the number of
-/// agents that got a verdict (asserted == the full matrix by callers).
-///
-/// `human=false` is the Manager path (auto-answer ON: the recorder pipe answers
-/// deterministically) and asserts the native-TUI Manager-decision golden.
-/// `human=true` is the human path (auto-answer OFF: the question parks and the
-/// harness delivers a human answer through the recorder's `deliver_answer` seam
-/// via `TaskManagerMessage::DeliverQuestionAnswer`). Both drive the real agent
-/// under the production recorder pipe (LLM-only mocked) when a binary + scenario
-/// exist; otherwise an honest tracked-skip / unsupported verdict.
-async fn run_native_tui_question_matrix(human: bool, mode_label: &str) -> usize {
+/// Assert that every matrix agent has an explicit question-surface verdict and
+/// every structured agent has a committed scenario. Real-agent execution is
+/// deliberately one test per agent: an aggregate timeout must never abandon an
+/// owning thread while its recorder and PTY descendants continue running.
+fn assert_native_tui_question_matrix_coverage(manager_path: bool, mode_label: &str) -> usize {
     let mut verdicts = 0usize;
     for agent in native_tui_agents() {
         let Some((verdict, question_agent)) = native_tui_question_verdict(agent) else {
@@ -2194,171 +2288,127 @@ async fn run_native_tui_question_matrix(human: bool, mode_label: &str) -> usize 
             "M14 native-TUI question verdict"
         );
 
-        match verdict {
-            NativeTuiQuestionVerdict::NoNativeTuiSurface
-            | NativeTuiQuestionVerdict::ApprovalPromptOnly => {
-                // Honest UNSUPPORTED verdict: no structured native-TUI question to
-                // drive an M14 round-trip. Recorded, never silently omitted.
-                info!(
-                    ?agent,
-                    "M14 {mode_label}: no structured native-TUI question surface (verdict \
-                     {verdict:?}) — unsupported for the question round-trip"
-                );
-            }
-            NativeTuiQuestionVerdict::StructuredChoice => {
-                let test_name = format!("e2e_native_tui_question_{mode_label}_{agent:?}");
-                // Manager path: assert the deterministic native-TUI Manager-DECISION
-                // golden (scenario-derived, honest analogue of the ACP M8
-                // assembled-prompt golden), regardless of binary availability — so
-                // the Manager's native-TUI decision policy is gated even when the
-                // real agent cannot run on this host.
-                if !human {
-                    if let Some(golden_scenario) = native_tui_question_scenario(agent) {
-                        if golden_scenario.exists() {
-                            assert_native_tui_manager_decision_golden(
-                                question_agent,
-                                &golden_scenario,
-                            );
-                        }
-                    }
-                }
-                if !is_agent_available(agent) {
-                    ci_skip_tracker::record_skipped_test(
-                        &test_name,
-                        &format!(
-                            "{agent:?} has a structured native-TUI question surface but its binary \
-                             is unavailable on this host — tracked skip{}.",
-                            if human {
-                                ""
-                            } else {
-                                " (Manager-decision golden still asserted above)"
-                            }
-                        ),
-                    );
-                    continue;
-                }
-                let Some(scenario_path) = native_tui_question_scenario(agent) else {
-                    ci_skip_tracker::record_skipped_test(
-                        &test_name,
-                        &format!(
-                            "{agent:?} has a structured native-TUI question surface but no \
-                             native-TUI question scenario is authored yet — tracked gap (no fake \
-                             scenario substituted)."
-                        ),
-                    );
-                    continue;
-                };
-                if !scenario_path.exists() {
-                    ci_skip_tracker::record_skipped_test(
-                        &test_name,
-                        &format!(
-                            "native-TUI question scenario missing at {}",
-                            scenario_path.display()
-                        ),
-                    );
-                    continue;
-                }
-
-                // Human path: deliver the recommended option label (the answer the
-                // scenario's post-answer step keys on); Manager path: auto-answer.
-                let human_answer = if human {
-                    Some(native_tui_recommended_answer(
-                        question_agent,
-                        &scenario_path,
-                    ))
-                } else {
-                    None
-                };
-                let auto_answer = !human;
-
-                // Hard per-agent wall-clock bound: the real round-trip drives a
-                // real agent under the harness, but under host contention
-                // spawn/settle/collect (and the recorder's blocking socket ops)
-                // can stall longer, and the drive future is not `Send` (nor
-                // cancellable at a sync-blocking call). Run it on a DEDICATED OS
-                // thread with its own runtime — the future is built inside the
-                // thread so only the `Send` owned args cross the boundary — and
-                // bound OUR wait with `recv_timeout`, abandoning the thread on
-                // timeout so a slow agent degrades to an honest tracked skip
-                // rather than hanging the whole matrix test. Keep this cap below
-                // the focused `profile.single` PTY timeout budget for all
-                // StructuredChoice agents; see
-                // `native_tui_question_per_agent_cap_fits_single_profile_timeout`.
-                let (done_tx, done_rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build()
-                    {
-                        Ok(rt) => rt,
-                        Err(e) => {
-                            let _ = done_tx.send(Err(anyhow::anyhow!("build drive runtime: {e}")));
-                            return;
-                        }
-                    };
-                    let r = rt.block_on(drive_native_tui_question_roundtrip(
-                        agent,
-                        scenario_path,
-                        question_agent,
-                        auto_answer,
-                        human_answer,
-                    ));
-                    let _ = done_tx.send(r);
-                });
-                let result = match done_rx.recv_timeout(NATIVE_TUI_QUESTION_PER_AGENT_CAP) {
-                    Ok(inner) => inner,
-                    Err(_) => {
-                        ci_skip_tracker::record_skipped_test(
-                            &test_name,
-                            &format!(
-                                "real {agent:?} native-TUI {mode_label} round-trip exceeded the \
-                                 {}s per-agent cap under host load — tracked skip. Re-run \
-                                 isolated at low load.",
-                                NATIVE_TUI_QUESTION_PER_AGENT_CAP.as_secs()
-                            ),
-                        );
-                        continue;
-                    }
-                };
-                match result {
-                    Ok((Some(prompt), true)) => {
-                        info!(
-                            ?agent,
-                            ?prompt,
-                            "M14 {mode_label} GENUINE PASS: real agent rendered the native-TUI \
-                             question, the recorder pipe answered it, and the same agent continued."
-                        );
-                    }
-                    Ok((Some(prompt), false)) => ci_skip_tracker::record_skipped_test(
-                        &test_name,
-                        &format!(
-                            "real {agent:?} rendered a recognizable native-TUI question \
-                             ({prompt:?}) and the recorder pipe injected the answer, but the same \
-                             agent did not reach the post-answer step (agent-continuation blocker, \
-                             not a pipe gap). Re-run isolated at low load."
-                        ),
-                    ),
-                    Ok((None, _)) => ci_skip_tracker::record_skipped_test(
-                        &test_name,
-                        &format!(
-                            "real {agent:?} did not render a recognizable native-TUI question \
-                             under the production recorder pipe (native mode-entry / recognizer \
-                             not established for this build). The pipe IS wired; it had no \
-                             recognizable question to answer."
-                        ),
-                    ),
-                    Err(error) => ci_skip_tracker::record_skipped_test(
-                        &test_name,
-                        &format!(
-                            "real {agent:?} native-TUI spawn/drive did not complete ({error}) — \
-                             proxy/PTY under host load, or the agent could not be driven. Re-run \
-                             isolated with --test-threads 1."
-                        ),
-                    ),
-                }
+        if verdict == NativeTuiQuestionVerdict::StructuredChoice {
+            let scenario_path = native_tui_question_scenario(agent)
+                .unwrap_or_else(|| panic!("{agent:?} structured verdict requires a scenario"));
+            assert!(
+                scenario_path.exists(),
+                "{agent:?} native-TUI question scenario missing at {}",
+                scenario_path.display()
+            );
+            if manager_path {
+                assert_native_tui_manager_decision_golden(question_agent, &scenario_path);
             }
         }
     }
     verdicts
 }
+
+async fn run_native_tui_human_question_agent(agent: AgentType) -> Result<()> {
+    let test_name = format!("e2e_native_tui_question_human_path_{agent:?}");
+    let log_path = write_native_tui_test_log(
+        &test_name,
+        &format!(
+            "agent={agent:?}\nmode=human-path\nstarted_at={:?}\n",
+            chrono::Utc::now()
+        ),
+    );
+    let log_hint = || native_tui_log_hint(&log_path);
+
+    anyhow::ensure!(cfg!(unix), "PTY support requires Unix; {}", log_hint());
+    which::which("llm-api-proxy")
+        .with_context(|| format!("llm-api-proxy unavailable; {}", log_hint()))?;
+    let native_binary = agent
+        .native_tui_binary()
+        .with_context(|| format!("{agent:?} has no native-TUI binary; {}", log_hint()))?;
+    which::which(native_binary)
+        .with_context(|| format!("{native_binary} unavailable for {agent:?}; {}", log_hint()))?;
+
+    let Some((verdict, question_agent)) = native_tui_question_verdict(agent) else {
+        anyhow::bail!(
+            "{agent:?} has no explicit native-TUI question verdict; {}",
+            log_hint()
+        );
+    };
+    anyhow::ensure!(
+        verdict == NativeTuiQuestionVerdict::StructuredChoice,
+        "{agent:?} is not a structured native-TUI question agent ({verdict:?}); {}",
+        log_hint()
+    );
+    let scenario_path = native_tui_question_scenario(agent).with_context(|| {
+        format!(
+            "{agent:?} has no native-TUI question scenario; {}",
+            log_hint()
+        )
+    })?;
+    anyhow::ensure!(
+        scenario_path.exists(),
+        "native-TUI question scenario missing at {}; {}",
+        scenario_path.display(),
+        log_hint()
+    );
+    let answer = native_tui_recommended_answer(question_agent, &scenario_path);
+    let started = Instant::now();
+    let outcome = drive_native_tui_question_roundtrip(
+        agent,
+        scenario_path,
+        question_agent,
+        false,
+        Some(answer),
+    )
+    .await;
+    match outcome {
+        Ok((recognized_prompt, continued)) => {
+            append_native_tui_test_log(
+                &log_path,
+                &format!(
+                    "elapsed={:?}\nrecognized_prompt={recognized_prompt:?}\ncontinued={continued}",
+                    started.elapsed()
+                ),
+            );
+            anyhow::ensure!(
+                recognized_prompt.is_some(),
+                "real {agent:?} did not render a recognizable native-TUI question; {}",
+                log_hint()
+            );
+            anyhow::ensure!(
+                continued,
+                "real {agent:?} did not reach the post-answer continuation step; {}",
+                log_hint()
+            );
+            Ok(())
+        }
+        Err(error) => {
+            append_native_tui_test_log(
+                &log_path,
+                &format!("elapsed={:?}\nerror={error:#}", started.elapsed()),
+            );
+            Err(error.context(format!(
+                "real {agent:?} human native-TUI round-trip failed; {}",
+                log_hint()
+            )))
+        }
+    }
+}
+
+macro_rules! human_question_agent_test {
+    ($name:ident, $agent:expr) => {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $name() -> Result<()> {
+            init_logging();
+            run_native_tui_human_question_agent($agent).await
+        }
+    };
+}
+
+human_question_agent_test!(e2e_native_tui_question_human_path_codex, AgentType::Codex);
+human_question_agent_test!(
+    e2e_native_tui_question_human_path_claude,
+    AgentType::ClaudeCode
+);
+human_question_agent_test!(e2e_native_tui_question_human_path_grok, AgentType::Grok);
+human_question_agent_test!(e2e_native_tui_question_human_path_gemini, AgentType::Gemini);
+human_question_agent_test!(e2e_native_tui_question_human_path_qwen, AgentType::Qwen);
 
 /// M14 human-path: for each supported native-TUI agent, an explicit verdict; and
 /// where a genuine structured native-TUI question surface + binary + scenario
@@ -2367,18 +2417,10 @@ async fn run_native_tui_question_matrix(human: bool, mode_label: &str) -> usize 
 /// the same agent continues. The out-of-band human deliver seam itself is
 /// unit-proven (RecorderQuestionPipe::deliver_answer + native_tui_question_pipe
 /// tests); this matrix proves the real-agent detection/park + continuation.
-#[tokio::test(flavor = "multi_thread")]
-async fn e2e_native_tui_question_human_path_per_agent() -> Result<()> {
+#[test]
+fn e2e_native_tui_question_human_path_per_agent() -> Result<()> {
     init_logging();
-    if !cfg!(unix) {
-        skip!("PTY support requires Unix-like platform");
-    }
-    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-
-    // Human path: assert full per-agent verdict coverage; for a StructuredChoice
-    // agent with a binary + scenario, park the real question and deliver a human
-    // answer through the recorder's deliver_answer seam, then verify continuation.
-    let verdicts = run_native_tui_question_matrix(true, "human-path").await;
+    let verdicts = assert_native_tui_question_matrix_coverage(false, "human-path");
     assert_eq!(
         verdicts,
         native_tui_agents()
@@ -2388,29 +2430,6 @@ async fn e2e_native_tui_question_human_path_per_agent() -> Result<()> {
         "every native-TUI matrix agent must get an explicit M14 human-path verdict"
     );
     Ok(())
-}
-
-#[test]
-fn native_tui_question_per_agent_cap_fits_single_profile_timeout() {
-    let structured_agents = structured_native_tui_question_agent_count() as u32;
-    let worst_case = NATIVE_TUI_QUESTION_PER_AGENT_CAP * structured_agents
-        + NATIVE_TUI_QUESTION_TIMEOUT_HEADROOM;
-
-    assert!(
-        NATIVE_TUI_QUESTION_HARNESS_TIMEOUT < NATIVE_TUI_QUESTION_PER_AGENT_CAP,
-        "inner harness timeout must expire before the outer per-agent cap so slow \
-         agents return a tracked skip instead of continuing on abandoned threads"
-    );
-    assert!(
-        worst_case <= NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT,
-        "native-TUI question matrix can outlive the focused nextest PTY timeout: \
-         structured_agents={structured_agents}, per_agent_cap={:?}, headroom={:?}, \
-         worst_case={:?}, timeout={:?}",
-        NATIVE_TUI_QUESTION_PER_AGENT_CAP,
-        NATIVE_TUI_QUESTION_TIMEOUT_HEADROOM,
-        worst_case,
-        NATIVE_TUI_QUESTION_SINGLE_PROFILE_TIMEOUT
-    );
 }
 
 #[test]
@@ -2435,20 +2454,13 @@ fn native_tui_smoke_concurrency_fits_single_profile_timeout() {
     );
 }
 
-/// M14 Manager-path: for each supported native-TUI agent, an explicit verdict;
-/// and where runnable, the real agent asks a genuine native-TUI question, the M12
-/// recorder pipe parks + the Manager (auto-answer ON) answers it, and the same
-/// real agent continues to completion. Honest per-agent pass / tracked-skip /
-/// unsupported verdict; the LLM is the only mocked boundary.
-#[tokio::test(flavor = "multi_thread")]
-async fn e2e_native_tui_question_manager_path_golden_per_agent() -> Result<()> {
+/// M14 Manager-path coverage and decision-golden gate. Real Manager round-trips
+/// are the dedicated per-agent `e2e_native_tui_question_real_agent_*` tests, so
+/// one aggregate test never owns several live PTY trees under one deadline.
+#[test]
+fn e2e_native_tui_question_manager_path_golden_per_agent() -> Result<()> {
     init_logging();
-    if !cfg!(unix) {
-        skip!("PTY support requires Unix-like platform");
-    }
-    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-
-    let verdicts = run_native_tui_question_matrix(false, "manager-path").await;
+    let verdicts = assert_native_tui_question_matrix_coverage(true, "manager-path");
     assert_eq!(
         verdicts,
         native_tui_agents()
