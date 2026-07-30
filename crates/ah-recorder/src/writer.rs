@@ -437,7 +437,13 @@ fn recover_append_tail(file: &mut File) -> Result<u64> {
             );
         }
 
-        let payload_start = position + BLOCK_HEADER_SIZE as u64;
+        // Follow the field decoder's actual cursor rather than recomputing the
+        // payload position from `header_len`. Version 1 records the aligned C
+        // structure size (48 bytes) in that field, while its established
+        // field-by-field wire encoding occupies 44 bytes. Normal readers have
+        // always consumed the payload from the decoder cursor.
+        let payload_start =
+            file.stream_position().context("Failed to query AHR block payload position")?;
         let payload_end = payload_start
             .checked_add(u64::from(header.compressed_len))
             .context("AHR compressed block length overflow")?;
@@ -787,6 +793,17 @@ mod tests {
     /// the next block or resetting its PTY-byte offset domain.
     #[test]
     fn append_recovers_incomplete_tail_and_preserves_offsets() -> Result<()> {
+        let (mut log, log_path) =
+            unique_test_log("append-recovers-incomplete-tail-and-preserves-offsets")?;
+        writeln!(
+            log,
+            "test=append_recovers_incomplete_tail_and_preserves_offsets"
+        )?;
+        let log_hint = || {
+            let size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({size} bytes)", log_path.display())
+        };
+
         let temp = NamedTempFile::new()?;
         let path = temp.path().to_path_buf();
         let mut writer = AhrWriter::create(&path, WriterConfig::default())?;
@@ -797,14 +814,36 @@ mod tests {
         )))?;
         writer.flush_current_block()?;
         drop(writer);
+        let complete_len = std::fs::metadata(&path)?.len();
 
         {
             let mut file = OpenOptions::new().append(true).open(&path)?;
             file.write_all(&[0x41, 0x48, 0x52])?;
         }
+        anyhow::ensure!(
+            std::fs::metadata(&path)?.len() == complete_len + 3,
+            "fixture did not append its partial header; {}",
+            log_hint()
+        );
 
         let mut resumed = AhrWriter::open_append(&path, WriterConfig::default())?;
-        assert_eq!(resumed.global_byte_off(), b"before crash".len() as u64);
+        writeln!(
+            log,
+            "complete_len={complete_len} recovered_len={} recovered_offset={}",
+            std::fs::metadata(&path)?.len(),
+            resumed.global_byte_off()
+        )?;
+        anyhow::ensure!(
+            std::fs::metadata(&path)?.len() == complete_len,
+            "recovery did not truncate exactly the incomplete tail; {}",
+            log_hint()
+        );
+        anyhow::ensure!(
+            resumed.global_byte_off() == b"before crash".len() as u64,
+            "recovery reset the PTY byte offset to {}; {}",
+            resumed.global_byte_off(),
+            log_hint()
+        );
         resumed.append_record(Record::Data(RecData::new(
             now_ns(),
             resumed.global_byte_off(),
@@ -821,9 +860,25 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(data.len(), 2);
-        assert_eq!(data[0].start_byte_off, 0);
-        assert_eq!(data[1].start_byte_off, b"before crash".len() as u64);
+        anyhow::ensure!(
+            data.len() == 2,
+            "recovery replayed {data:?}; {}",
+            log_hint()
+        );
+        anyhow::ensure!(
+            data[0].start_byte_off == 0 && data[0].bytes == b"before crash",
+            "first recovered DATA record changed: {:?}; {}",
+            data[0],
+            log_hint()
+        );
+        anyhow::ensure!(
+            data[1].start_byte_off == b"before crash".len() as u64
+                && data[1].bytes == b"after recovery",
+            "appended DATA record did not continue the stream: {:?}; {}",
+            data[1],
+            log_hint()
+        );
+        writeln!(log, "result=ok")?;
         Ok(())
     }
 }
