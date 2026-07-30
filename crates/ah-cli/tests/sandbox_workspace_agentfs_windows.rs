@@ -2,17 +2,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #![cfg(target_os = "windows")]
-// This test file uses `eprintln!` for two purposes:
-//   1. `[skip]` messages when a Windows-side prerequisite (WinFsp mount,
+// This file writes two kinds of developer-facing message:
+//   1. `[skip]` lines when a Windows-side prerequisite (WinFsp mount,
 //      Detours harness) is not present — the test returns early so the
 //      developer sees why it was a no-op.
-//   2. `=== fork-probe ===` diagnostic dumps on failure so the CI log
-//      contains the child process's captured output next to the assertion.
-// The workspace-level ban on `println!` / `eprintln!` targets production
-// service code; these are integration-test skip/diagnostic writes, same
-// category as `#[test]`-only writes elsewhere in the tree. Suppress the
-// lint at file scope with rationale rather than case-by-case.
-#![allow(clippy::disallowed_methods)]
+//   2. diagnostic dumps (`=== fork-probe ===`, captured child output) so
+//      a CI log carries the context next to the assertion.
+// Both go through the `skip` / `diag` helpers below, which write with
+// `writeln!(std::io::stdout(), …)`.  `clippy.toml` disallows
+// `std::io::_print` / `std::io::_eprint` repo-wide (see
+// `specs/Public/Logging-Guidelines.md`), so `println!` / `eprintln!` are
+// out — and routing every message through two helpers is better than a
+// file-scope `allow` regardless, because it keeps the format in one
+// place.  Same pattern as `crates/agentfs-daemon/tests/windows_fd_open.rs`.
 
 //! Windows file-isolation integration tests for `ah agent sandbox` with
 //! the AgentFS provider.
@@ -262,6 +264,47 @@ fn resolve_test_bash() -> String {
 
 /// Run `ah agent sandbox --fs-snapshots <provider> -- bash -c '<cmd>'` and
 /// return (exit_code, stdout, stderr). Inherits `AGENTFS_CONTROL_PATH`.
+///
+/// `extra_env` is applied on top; every caller goes through this so the
+/// argv/`current_dir` shape stays in one place.
+fn run_sandbox_with_env(
+    ah: &std::path::Path,
+    cwd: &std::path::Path,
+    provider: &str,
+    bash_cmd: &str,
+    control_path: &std::path::Path,
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> (i32, String, String) {
+    let bash = resolve_test_bash();
+    let mut cmd = Command::new(ah);
+    cmd.args([
+        "agent",
+        "sandbox",
+        "--fs-snapshots",
+        provider,
+        "--",
+        &bash,
+        "-c",
+        bash_cmd,
+    ])
+    .env("AGENTFS_CONTROL_PATH", control_path)
+    .current_dir(cwd);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().expect("ah agent sandbox spawn");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The plain form: the child inherits the harness environment as-is,
+/// which under `scripts/run-test-suite.sh` means the shim's per-hook
+/// traces land on the child's stderr.  Tests that assert on those traces
+/// want exactly that; tests that measure what the child program printed
+/// want [`run_sandbox_with_shim_log_files`] instead.
 fn run_sandbox(
     ah: &std::path::Path,
     cwd: &std::path::Path,
@@ -269,27 +312,90 @@ fn run_sandbox(
     bash_cmd: &str,
     control_path: &std::path::Path,
 ) -> (i32, String, String) {
-    let bash = resolve_test_bash();
-    let output = Command::new(ah)
-        .args([
-            "agent",
-            "sandbox",
-            "--fs-snapshots",
-            provider,
-            "--",
-            &bash,
-            "-c",
-            bash_cmd,
-        ])
-        .env("AGENTFS_CONTROL_PATH", control_path)
-        .current_dir(cwd)
-        .output()
-        .expect("ah agent sandbox spawn");
-    (
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    run_sandbox_with_env(ah, cwd, provider, bash_cmd, control_path, &[])
+}
+
+/// `run_sandbox`, but with the shim's diagnostic channel moved OFF the
+/// sandboxed child's stderr and into one file per process.
+///
+/// Use this — not `run_sandbox` — for any test whose assertion measures
+/// what the *child program* printed.
+///
+/// Why it is needed: `scripts/run-test-suite.sh` exports
+/// `AGENTFS_INTERPOSE_LOG=1` for the whole suite so failures capture
+/// full hook traces.  The shim's default sink is "whatever stderr the
+/// process inherited"
+/// (`crates/agentfs-interpose-shim/src/windows/log.rs`, "Sinks: shared
+/// stderr vs. per-process files"), so with that variable set every
+/// shimmed process in the tree writes `[agentfs-interpose-shim] …` lines
+/// onto the child's own stderr.  A probe that merges stderr into the
+/// stream it measures (`… 2>&1 | grep -c .`, or
+/// `VAR="$(cmd 2>&1)"`) then counts the shim's diagnostics as program
+/// output: `cmd /c dir /b listing 2>&1 | grep -c .` reported 58 for a
+/// 12-entry directory, and the first line of a `$(mkdir … 2>&1)`
+/// capture was a hook trace instead of mkdir's error text.  Those are
+/// artefacts of the diagnostic channel, not of the behaviour under test,
+/// and they mask the real signal in BOTH directions.
+///
+/// The same `log.rs` section documents the fix: pointing
+/// `AGENTFS_INTERPOSE_LOG_DIR` at an existing directory switches every
+/// process to `agentfs-shim-<image>-<pid>.log` files there.  Nothing is
+/// lost — the traces are still captured, and per-process files are
+/// strictly more readable than the interleaved shared pipe — but the
+/// child's stderr once again carries only the child's own output.
+///
+/// The directory must be on a drive the sandbox does not redirect (a
+/// launch installs a per-process device map over the workspace's drive
+/// letter), and the shim deliberately does not create it, so we create
+/// it under the system temp dir here.  Returns the directory alongside
+/// the captured output so a failing assertion can point at the traces.
+fn run_sandbox_with_shim_log_files(
+    ah: &std::path::Path,
+    cwd: &std::path::Path,
+    provider: &str,
+    bash_cmd: &str,
+    control_path: &std::path::Path,
+    test_name: &str,
+) -> (i32, String, String, PathBuf) {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let log_dir = std::env::temp_dir().join(format!(
+        "ah-shim-log-{test_name}-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&log_dir).unwrap_or_else(|err| {
+        panic!(
+            "failed to create shim log directory {}: {err}",
+            log_dir.display()
+        )
+    });
+    let (rc, stdout, stderr) = run_sandbox_with_env(
+        ah,
+        cwd,
+        provider,
+        bash_cmd,
+        control_path,
+        &[("AGENTFS_INTERPOSE_LOG_DIR", log_dir.as_os_str())],
+    );
+    (rc, stdout, stderr, log_dir)
+}
+
+/// Emit a `[skip]` line for a test that cannot run in this environment.
+///
+/// Goes to stdout via `writeln!` rather than `eprintln!` because
+/// `clippy.toml` disallows `std::io::_eprint` repo-wide (see
+/// `specs/Public/Logging-Guidelines.md`); this mirrors the `skip`
+/// helper in `crates/agentfs-daemon/tests/windows_fd_open.rs`.
+fn skip(test_name: &str, reason: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "[skip] {test_name}: {reason}");
+}
+
+/// Emit a free-form diagnostic dump (captured output, probe results) so a
+/// failing run has the context next to the assertion.  Same
+/// stdout-via-`writeln!` reason as [`skip`].
+fn diag(message: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "{message}");
 }
 
 /// The core file-isolation assertion. Lives outside the individual
@@ -734,10 +840,10 @@ fn windows_sandbox_agentfs_interpose_can_read_workspace_file() {
 #[test]
 fn e2e_windows_sandbox_interpose_reads_lower_layer_file() {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
-            "[skip] e2e_windows_sandbox_interpose_reads_lower_layer_file: \
-             AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
-             or start `agentfs-winfsp-host Z:` before running this test."
+        skip(
+            "e2e_windows_sandbox_interpose_reads_lower_layer_file",
+            "AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test.",
         );
         return;
     };
@@ -780,6 +886,274 @@ fn e2e_windows_sandbox_interpose_reads_lower_layer_file() {
          expected substring:\n{content}\n\
          stdout:\n{stdout}\n\
          stderr:\n{stderr}",
+    );
+}
+
+/// Regression: the outside-workspace write-deny must report
+/// **"already exists"**, not **"access denied"**, when the directory it
+/// refuses to create is already there.
+///
+/// Production symptom (Nim bootstrap bench, `bench-nim-bootstrap.sh`'s
+/// post-measurement sanity probe): a stock `nim c -r bench_smoke.nim`
+/// with no `--nimcache` writes to `getHomeDir()/nimcache`, i.e.
+/// `%USERPROFILE%\nimcache\<proj>_d`, which is outside the sandboxed
+/// workspace.  Nim's `os.createDir` walks the target's ancestors with
+/// an exclusive create and, like every other recursive mkdir, treats
+/// `ERROR_ALREADY_EXISTS` as "fine, continue" and anything else as
+/// fatal.  The shim answered `ERROR_ACCESS_DENIED` for the FIRST
+/// pre-existing ancestor — the shim log read
+///
+/// ```text
+/// hook=CreateDirectoryW raw=C:\Users\ resolved=- req=ro-passthrough-write-deny outcome=error:5
+/// ```
+///
+/// — so the walk aborted at `C:\Users\` and the bench died with
+/// `cannot create directory:` after all five measured phases had
+/// completed.
+///
+/// The isolation contract is unchanged and is re-pinned below: creating
+/// a genuinely NEW outside-workspace directory is still denied and
+/// still must not appear on the host.  Only the *reported error* for a
+/// no-op create changes, to match what the real API returns.
+///
+/// Both hook families are exercised, because the two path classes reach
+/// different code:
+/// * MSYS/Cygwin `mkdir` lowers to `NtCreateFile(FILE_CREATE,
+///   FILE_DIRECTORY_FILE)` (`nt_hooks::NtCreateFile`);
+/// * `cmd.exe`'s `mkdir` — and Nim's, and every other Win32 caller —
+///   uses `kernel32!CreateDirectoryW` (`hooks::CreateDirectoryW`).
+#[test]
+fn windows_sandbox_agentfs_interpose_mkdir_over_existing_outside_dir_reports_already_exists() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        skip(
+            "windows_sandbox_agentfs_interpose_mkdir_over_existing_outside_dir_reports_already_exists",
+            "AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test.",
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+
+    // A pre-existing directory tree OUTSIDE the workspace, standing in
+    // for `%USERPROFILE%` / `%USERPROFILE%\nimcache` in the bench.
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let existing = outside.path().join("already").join("there");
+    std::fs::create_dir_all(&existing).expect("seed pre-existing outside dir");
+    let existing_bash = bash_single_quote(&path_for_bash(&existing));
+    // `cmd.exe` needs the native backslash spelling, and MSYS must be
+    // told not to path-mangle `/c` into `C:\`.
+    let existing_win = bash_single_quote(&existing.to_string_lossy());
+    // A directory that does NOT exist — creating it is a real write and
+    // must stay denied.
+    let fresh = outside.path().join("brand-new-must-not-appear");
+    let fresh_bash = bash_single_quote(&path_for_bash(&fresh));
+
+    let bash_cmd = format!(
+        "set +e\n\
+         EXISTING={existing_bash}\n\
+         EXISTING_WIN={existing_win}\n\
+         FRESH={fresh_bash}\n\
+         CMD_EXE=\"$(cygpath -u \"${{SYSTEMROOT:-C:\\\\Windows}}\" 2>/dev/null)/System32/cmd.exe\"\n\
+         [ -x \"$CMD_EXE\" ] || CMD_EXE=/c/Windows/System32/cmd.exe\n\
+         if mkdir -p \"$EXISTING\" 2>&1; then echo MKDIR_P_EXISTING_OK; else echo MKDIR_P_EXISTING_FAILED; fi\n\
+         echo \"MKDIR_EXCL: $(mkdir \"$EXISTING\" 2>&1)\"\n\
+         echo \"CMD_MKDIR: $(MSYS2_ARG_CONV_EXCL='*' \"$CMD_EXE\" /c mkdir \"$EXISTING_WIN\" 2>&1)\"\n\
+         if mkdir \"$FRESH\" 2>/dev/null; then echo MKDIR_FRESH_OK; else echo MKDIR_FRESH_DENIED; fi\n\
+         exit 0\n",
+    );
+
+    // The probe captures `mkdir`'s own diagnostics with `2>&1`, so the
+    // shim's hook traces must not share that stream — see
+    // `run_sandbox_with_shim_log_files`.
+    let (rc, stdout, stderr, shim_log_dir) = run_sandbox_with_shim_log_files(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        &bash_cmd,
+        &control_path,
+        "mkdir_over_existing_outside_dir",
+    );
+    let log = write_sandbox_capture_log(
+        "mkdir_over_existing_outside_dir_reports_already_exists",
+        &stdout,
+        &stderr,
+    );
+    let ctx = format!(
+        "full capture: {}\nshim hook traces: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log.display(),
+        shim_log_dir.display()
+    );
+
+    assert_eq!(rc, 0, "sandbox invocation itself failed ({rc}).\n{ctx}");
+
+    // 1. The NT path (`NtCreateFile(FILE_CREATE)`): a recursive mkdir
+    //    whose every component already exists is a pure no-op on the
+    //    host and must succeed.
+    assert!(
+        stdout.contains("MKDIR_P_EXISTING_OK"),
+        "`mkdir -p` over an ALREADY-EXISTING outside-workspace directory failed inside \
+         the sandbox.  Nothing is created by that call, so the read-only-passthrough \
+         write-deny must not fire — this is the exact failure that killed the Nim \
+         bootstrap bench's sanity probe.\n{ctx}"
+    );
+
+    // 2. The same call made exclusively must report EEXIST, which is
+    //    what the host reports — NOT EACCES.
+    let excl = stdout
+        .lines()
+        .find(|l| l.starts_with("MKDIR_EXCL: "))
+        .unwrap_or_else(|| panic!("no MKDIR_EXCL line in sandbox output.\n{ctx}"));
+    assert!(
+        excl.contains("File exists"),
+        "exclusive `mkdir` over an existing outside-workspace directory must fail with \
+         EEXIST (`File exists`) exactly as it does on the host; got {excl:?}.  \
+         `Permission denied` here means the shim is still substituting \
+         ACCESS_DENIED for OBJECT_NAME_COLLISION, which aborts every recursive \
+         mkdir that walks a pre-existing outside-workspace path.\n{ctx}"
+    );
+    assert!(
+        !excl.contains("Permission denied"),
+        "exclusive `mkdir` over an existing outside-workspace directory reported \
+         `Permission denied`; the host reports `File exists`.\n{ctx}"
+    );
+
+    // 3. The kernel32 path (`CreateDirectoryW`) — the one Nim uses.
+    let cmd_line = stdout
+        .lines()
+        .find(|l| l.starts_with("CMD_MKDIR: "))
+        .unwrap_or_else(|| panic!("no CMD_MKDIR line in sandbox output.\n{ctx}"));
+    assert!(
+        cmd_line.contains("already exists"),
+        "`cmd.exe /c mkdir` over an existing outside-workspace directory must report \
+         `already exists` (ERROR_ALREADY_EXISTS), the same as on the host; got \
+         {cmd_line:?}.  This leg covers `kernel32!CreateDirectoryW`, which is the API \
+         Nim's `os.createDir` calls.\n{ctx}"
+    );
+    assert!(
+        !cmd_line.contains("Access is denied"),
+        "`cmd.exe /c mkdir` over an existing outside-workspace directory reported \
+         `Access is denied` (ERROR_ACCESS_DENIED); the host reports \
+         ERROR_ALREADY_EXISTS.\n{ctx}"
+    );
+
+    // 4. Isolation is unchanged: a genuinely new outside-workspace
+    //    directory is still refused, and still never reaches the host.
+    assert!(
+        stdout.contains("MKDIR_FRESH_DENIED"),
+        "ISOLATION REGRESSION: creating a NEW directory outside the workspace \
+         succeeded.  Only no-op creates over pre-existing paths may report \
+         `already exists`; real creations must stay denied.\n{ctx}"
+    );
+    assert!(
+        !fresh.exists(),
+        "ISOLATION VIOLATION: the sandbox created {} on the host.\n{ctx}",
+        fresh.display()
+    );
+}
+
+/// Regression: a Win32 `FindFirstFileW` / `FindNextFileW` walk over a
+/// workspace directory must see EVERY entry, not just the first one.
+///
+/// `Request::DirRead` hands the shim the whole remaining listing and
+/// advances the daemon's own cursor, so the shim owns whatever does not
+/// fit in the caller's buffer.  It used to throw that surplus away, and
+/// because `FindFirstFileW` sets `ReturnSingleEntry`, "whatever fits"
+/// was ONE entry — the next `FindNextFileW` then got
+/// `ERROR_NO_MORE_FILES`.  Any Win32 caller (`cmd.exe`'s `dir`, Nim's
+/// `os.walkDir`, .NET's `Directory.EnumerateFiles`, installers) saw a
+/// one-file directory.
+///
+/// `cmd.exe /c dir /b` is the smallest faithful driver: `dir` is a
+/// `cmd` builtin, so the enumeration happens inside a Win32 process
+/// that the shim has injected, and its output is one line per entry.
+/// MSYS `ls` would NOT catch this — Cygwin passes a large buffer with
+/// `ReturnSingleEntry` clear, which is why the bug hid for so long.
+#[test]
+fn windows_sandbox_agentfs_interpose_win32_dir_enumeration_is_not_truncated() {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        skip(
+            "windows_sandbox_agentfs_interpose_win32_dir_enumeration_is_not_truncated",
+            "AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test.",
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+
+    // Seed the directory in the LOWER layer so the listing the sandbox
+    // must reproduce is unambiguous and host-visible.
+    const SEEDED: usize = 12;
+    let listing_dir = ws_path.join("listing");
+    std::fs::create_dir(&listing_dir).expect("create listing dir");
+    for i in 0..SEEDED {
+        std::fs::write(
+            listing_dir.join(format!("entry-{i:02}-with-a-longish-name.txt")),
+            "x",
+        )
+        .expect("seed listing entry");
+    }
+
+    // `dir /b` prints one bare name per line and nothing else.
+    let bash_cmd = "CMD_EXE=\"$(cygpath -u \"${SYSTEMROOT:-C:\\\\Windows}\" 2>/dev/null)/System32/cmd.exe\"\n\
+         [ -x \"$CMD_EXE\" ] || CMD_EXE=/c/Windows/System32/cmd.exe\n\
+         echo \"BASH_COUNT=$(ls listing | wc -l)\"\n\
+         echo \"CMD_COUNT=$(MSYS2_ARG_CONV_EXCL='*' \"$CMD_EXE\" /c dir /b listing 2>&1 | grep -c .)\"\n";
+
+    // `dir /b listing 2>&1 | grep -c .` counts lines, so the shim's hook
+    // traces must not share cmd.exe's stderr — see
+    // `run_sandbox_with_shim_log_files`.
+    let (rc, stdout, stderr, shim_log_dir) = run_sandbox_with_shim_log_files(
+        &ah,
+        ws_path,
+        "agentfs-interpose",
+        bash_cmd,
+        &control_path,
+        "win32_dir_enumeration",
+    );
+    let log = write_sandbox_capture_log(
+        "win32_dir_enumeration_is_not_truncated",
+        &stdout,
+        &stderr,
+    );
+    let ctx = format!(
+        "full capture: {}\nshim hook traces: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log.display(),
+        shim_log_dir.display()
+    );
+
+    assert_eq!(rc, 0, "sandbox invocation itself failed ({rc}).\n{ctx}");
+
+    let parse = |key: &str| -> usize {
+        stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(key))
+            .unwrap_or_else(|| panic!("no `{key}` line in sandbox output.\n{ctx}"))
+            .trim()
+            .parse()
+            .unwrap_or_else(|e| panic!("`{key}` is not a number: {e}.\n{ctx}"))
+    };
+
+    // Sanity: the POSIX-side view must be complete, otherwise the test
+    // is measuring a broken fixture rather than the Win32 path.
+    assert_eq!(
+        parse("BASH_COUNT="),
+        SEEDED,
+        "the sandbox cannot even see all {SEEDED} seeded entries through MSYS `ls`; \
+         the overlay read path is broken, not just the Win32 enumeration.\n{ctx}"
+    );
+    assert_eq!(
+        parse("CMD_COUNT="),
+        SEEDED,
+        "Win32 directory enumeration is TRUNCATED: `cmd /c dir /b listing` saw fewer \
+         than the {SEEDED} entries that exist.  The shim is discarding the directory \
+         entries that did not fit the caller's first buffer instead of serving them on \
+         the next FindNextFileW.\n{ctx}"
     );
 }
 
@@ -2444,9 +2818,10 @@ fn e2e_windows_sandbox_interpose_deferred_delete_on_close() {
 #[test]
 fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
-            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
-             or start `agentfs-winfsp-host Z:` before running this test."
+        skip(
+            "e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink",
+            "AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test.",
         );
         return;
     };
@@ -2608,10 +2983,10 @@ fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() 
 #[test]
 fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
-            "[skip] e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises: \
-             AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
-             or start `agentfs-winfsp-host Z:` before running this test."
+        skip(
+            "e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises",
+            "AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test.",
         );
         return;
     };
@@ -2737,17 +3112,17 @@ fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
         let entries: Vec<_> = std::fs::read_dir(&fork_probe_dir)
             .map(|d| d.filter_map(|e| e.ok()).collect())
             .unwrap_or_default();
-        eprintln!(
+        diag(&format!(
             "\n=== fork-probe: shim init() fired in {} processes (dir={}) ===",
             entries.len(),
             fork_probe_dir.display()
-        );
+        ));
         for entry in &entries {
             if let Ok(content) = std::fs::read_to_string(entry.path()) {
-                eprintln!("  - {}", content.trim());
+                diag(&format!("  - {}", content.trim()));
             }
         }
-        eprintln!("=== end fork-probe ===\n");
+        diag("=== end fork-probe ===\n");
     }
 
     assert_eq!(
@@ -2808,10 +3183,10 @@ fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
 #[test]
 fn e2e_windows_sandbox_interpose_git_fetch_head_visibility() {
     let Some(control_path) = resolve_agentfs_control_path() else {
-        eprintln!(
-            "[skip] e2e_windows_sandbox_interpose_git_fetch_head_visibility: \
-             AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
-             or start `agentfs-winfsp-host Z:` before running this test."
+        skip(
+            "e2e_windows_sandbox_interpose_git_fetch_head_visibility",
+            "AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test.",
         );
         return;
     };
@@ -2867,13 +3242,13 @@ fn e2e_windows_sandbox_interpose_git_fetch_head_visibility() {
 
     // Always dump the captured output so a failing run makes clear
     // which of the three markers fired.
-    eprintln!(
+    diag(&format!(
         "\n=== e2e_windows_sandbox_interpose_git_fetch_head_visibility ===\n\
          rc={rc}\n\
          --- stdout ---\n{stdout}\n\
          --- stderr ---\n{stderr}\n\
          === end ===\n"
-    );
+    ));
 
     assert_eq!(
         rc, 0,

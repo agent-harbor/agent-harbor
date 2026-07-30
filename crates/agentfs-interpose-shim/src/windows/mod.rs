@@ -826,6 +826,60 @@ pub fn is_outside_workspace_fs_path(input: &str) -> bool {
     workspace_absolute(input).is_none()
 }
 
+/// Does `input` already name an existing object on the **host**
+/// filesystem?
+///
+/// Used exclusively by the M4 read-only-passthrough write-deny (spec
+/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3,
+/// "Read-only passthrough — Read-only host access") to separate two
+/// cases that the deny previously conflated:
+///
+///   * **The target does not exist** — creating it would really mutate
+///     the host, so the deny is correct (`ERROR_ACCESS_DENIED` /
+///     `STATUS_ACCESS_DENIED`).
+///   * **The target already exists** — an exclusive create *creates
+///     nothing*.  The real API answers `ERROR_ALREADY_EXISTS` /
+///     `STATUS_OBJECT_NAME_COLLISION` and leaves the host untouched, so
+///     the shim must answer the same.  Substituting `ACCESS_DENIED`
+///     there is not "stricter", it is *wrong*: every recursive mkdir
+///     (`mkdir -p`, Rust `create_dir_all`, Nim `os.createDir`, Python
+///     `os.makedirs`, …) walks the target's ancestors with an exclusive
+///     create and treats "already exists" as "fine, continue" but
+///     `ACCESS_DENIED` as fatal — so the walk died on the FIRST
+///     pre-existing ancestor (`C:\Users\`) even when the caller's real
+///     target was somewhere it was perfectly entitled to create.
+///
+/// Reporting existence leaks nothing: read-only passthrough already
+/// serves `GetFileAttributesW` / `NtQueryAttributesFile` on these paths
+/// verbatim.  Blacklisted paths never reach here — every caller checks
+/// [`is_blacklisted`] first.
+///
+/// The call re-enters this shim's own `GetFileAttributesW` hook, which
+/// classifies an outside-workspace path as `passthrough` and forwards
+/// to the real API; there is no recursion because that hook never
+/// creates anything.
+pub fn host_path_exists(input: &str) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(lpFileName: *const u16) -> u32;
+    }
+    /// `INVALID_FILE_ATTRIBUTES` — `GetFileAttributesW`'s failure sentinel.
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+
+    // Feed the API a plain Win32 path: `GetFileAttributesW` does not
+    // understand the `\??\` NT-namespace prefix the `Nt*` hooks see.
+    let dos_path = match canonicalize_for_daemon(input) {
+        Some(p) => p,
+        None => return false,
+    };
+    let wide: Vec<u16> = OsStr::new(&dos_path).encode_wide().chain(std::iter::once(0)).collect();
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES
+}
+
 fn normalized_windows_prefix_path(path: &str) -> String {
     strip_windows_namespace_prefix(path)
         .replace('/', "\\")
@@ -2422,6 +2476,75 @@ mod tests {
                 is_outside_workspace_fs_path(probe),
                 "`{probe}` must classify as an outside-workspace filesystem path so the \
                  M4 directory-creation deny fires for it"
+            );
+        }
+    }
+
+    // ── M4 deny must not swallow "already exists" ───────────────────
+    //
+    // `host_path_exists` is the predicate that lets the outside-
+    // workspace write-deny answer ERROR_ALREADY_EXISTS /
+    // STATUS_OBJECT_NAME_COLLISION (what the real API returns, and what
+    // every recursive mkdir treats as "fine, continue") instead of
+    // ERROR_ACCESS_DENIED (fatal) when the target is already there.
+    // Getting it wrong in either direction is a bug:
+    //   * false negative on an existing path ⇒ `mkdir -p` /
+    //     `os.createDir` / `create_dir_all` abort on the first
+    //     pre-existing component outside the workspace;
+    //   * false positive on a missing path ⇒ the shim reports
+    //     "already exists" for something it just refused to create,
+    //     and the caller silently proceeds as if the directory were
+    //     usable.
+
+    /// Existing host objects — in every path spelling the hooks see —
+    /// must be reported as existing.
+    #[test]
+    fn host_path_exists_reports_existing_outside_workspace_objects() {
+        for probe in [
+            // Plain Win32 directory.
+            r"C:\Windows",
+            // Trailing separator: `CreateDirectoryW` sees this shape
+            // when a recursive mkdir walks `C:\Users\`.
+            "C:\\Windows\\",
+            // NT-namespace form: what the `Nt*` hooks receive.
+            r"\??\C:\Windows",
+            // Forward slashes: MSYS/Cygwin tools emit these.
+            "C:/Windows",
+            // An existing *file*, not just a directory — `FILE_CREATE`
+            // collides with those too.
+            r"C:\Windows\System32\kernel32.dll",
+        ] {
+            assert!(
+                host_path_exists(probe),
+                "`{probe}` exists on every Windows host; reporting it as missing makes the \
+                 M4 write-deny return ERROR_ACCESS_DENIED where the real API returns \
+                 ERROR_ALREADY_EXISTS, which aborts every recursive mkdir that walks it"
+            );
+        }
+    }
+
+    /// Missing paths — and non-filesystem NT object names — must NOT be
+    /// reported as existing, so the deny still fires for a genuine
+    /// outside-workspace creation.
+    #[test]
+    fn host_path_exists_reports_missing_and_non_filesystem_paths_as_absent() {
+        for probe in [
+            // A directory nobody has.
+            r"C:\Windows\agentfs-shim-definitely-not-here-9f3a1c",
+            // Missing leaf under an existing parent.
+            r"C:\Windows\System32\agentfs-shim-missing-4b2e.dll",
+            // Not a filesystem shape at all: `canonicalize_for_daemon`
+            // refuses these, and so must we.
+            r"\??\MountPointManager",
+            r"\\.\pipe\agentfs-interpose-test",
+            "NUL",
+            "",
+        ] {
+            assert!(
+                !host_path_exists(probe),
+                "`{probe}` must not be reported as an existing host object — doing so would \
+                 make the M4 write-deny answer ERROR_ALREADY_EXISTS for a path it actually \
+                 refused to create, hiding the denial from the caller"
             );
         }
     }

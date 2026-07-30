@@ -1376,11 +1376,19 @@ impl AgentFsDaemon {
     }
 
     /// Handle a dir_read request
+    /// On failure the FsCore error is returned **alongside its POSIX
+    /// errno** so the caller can put a faithful errno on the wire.
+    /// Reporting a placeholder instead is not cosmetic: the interpose
+    /// shim turns the errno into an NTSTATUS, and an unmapped value
+    /// collapses to `STATUS_UNSUCCESSFUL`, which Win32 renders as the
+    /// famously unhelpful `A device attached to the system is not
+    /// functioning.` — the only symptom the Nim bootstrap bench ever
+    /// showed for a stale directory-stream id.
     pub fn handle_dir_read(
         &mut self,
         handle: u64,
         client_pid: u32,
-    ) -> Result<Vec<DirEntry>, String> {
+    ) -> Result<Vec<DirEntry>, (String, u32)> {
         debug!(
             component = COMPONENT,
             "AgentFsDaemon: dir_read(handle={}, pid={})", handle, client_pid
@@ -1432,10 +1440,12 @@ impl AgentFsDaemon {
                 warn!(
                     component = COMPONENT,
                     operation = "dir_read",
+                    handle = handle,
                     error = ?e,
                     "FsCore readdir failed"
                 );
-                Err(format!("readdir failed: {:?}", e))
+                let errno = fs_error_to_errno(&e);
+                Err((format!("readdir failed: {:?}", e), errno))
             }
         }
     }
@@ -3501,16 +3511,17 @@ pub fn handle_client_connection_with_options(
                                         let response = Response::dir_read(entries);
                                         send_response(&mut stream, &response);
                                     }
-                                    Err(e) => {
+                                    Err((e, errno)) => {
                                         warn!(
                                             component = COMPONENT,
                                             operation = "dir_read",
                                             error = %e,
+                                            errno = errno,
                                             "dir_read failed"
                                         );
                                         let response = Response::error(
                                             format!("dir_read failed: {}", e),
-                                            Some(3),
+                                            Some(errno),
                                         );
                                         send_response(&mut stream, &response);
                                     }
