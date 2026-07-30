@@ -217,7 +217,23 @@ ah_phase_step() {
 # When the script exits early, make sure we don't leave a half-printed
 # phase header dangling without an END marker — the harness expects each
 # START to be paired with an END.
+#
+# The END marker alone is DANGEROUSLY ambiguous, though: a phase that
+# died half-way through gets an END with a perfectly plausible elapsed
+# time, so the harness report — and anyone reading it — sees "all phases
+# completed" for a run that actually aborted mid-phase.  That misreading
+# cost a full debugging cycle on the Nim bootstrap bench: `koch tools`
+# failed, the trap emitted `AH_BENCH_PHASE_END=koch-tools elapsed=212.557`,
+# and the failure was attributed to the *next* command in the script.
+# So whenever the trap fires with a phase still open, shout about it on
+# stderr with the real exit status.
 _ah_bench_emit_end_on_exit() {
+  local rc=$?
+  if [ -n "$_ah_bench_phase_name" ]; then
+    printf '\n=== ABORTED: phase %s was still active when the script exited (status %s) — its AH_BENCH_PHASE_END below is a trap artifact, NOT a completed phase ===\n' \
+      "$_ah_bench_phase_name" "$rc" >&2
+  fi
   ah_phase_end || true
+  return $rc
 }
 trap _ah_bench_emit_end_on_exit EXIT

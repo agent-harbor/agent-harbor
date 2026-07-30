@@ -1430,6 +1430,20 @@ stackable_hooks::hook! {
                     return 0;
                 }
                 if super::is_outside_workspace_fs_path(&path) {
+                    // An outside-workspace directory that ALREADY exists
+                    // creates nothing: the real API answers
+                    // ERROR_ALREADY_EXISTS and leaves the host untouched,
+                    // so read-only passthrough must answer the same.
+                    // Denying instead broke every recursive mkdir whose
+                    // target lies outside the workspace *and* outside the
+                    // workspace's own ancestor chain — the walk aborts on
+                    // the first pre-existing component.  See
+                    // `super::host_path_exists`.
+                    if super::host_path_exists(&path) {
+                        log_hook_str("CreateDirectoryW", Some(&path), None, "ro-passthrough-exists", Outcome::Error(ERROR_ALREADY_EXISTS));
+                        set_last_error(ERROR_ALREADY_EXISTS);
+                        return 0;
+                    }
                     log_hook_str("CreateDirectoryW", Some(&path), None, "ro-passthrough-write-deny", Outcome::Error(ERROR_ACCESS_DENIED));
                     set_last_error(ERROR_ACCESS_DENIED);
                     return 0;

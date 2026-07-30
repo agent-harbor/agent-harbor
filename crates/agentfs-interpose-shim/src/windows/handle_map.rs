@@ -110,6 +110,29 @@ fn synthesize_file_fd_id(handle: HANDLE) -> u64 {
     (handle as usize as u64) | SYNTHETIC_FILE_FD_ID_BIT
 }
 
+/// Is `fd_id` a **synthetic** key rather than a real daemon-side id?
+///
+/// Synthetic keys exist purely to give each `fd_id = 0` open its own
+/// `by_fd_id` row; they mean "the daemon allocated NO server-side
+/// stream for this handle".  Any hook that forwards an `fd_id` to the
+/// daemon MUST check this first — sending a synthetic key over the
+/// wire makes the daemon look up a `HandleId` it never issued.
+///
+/// That is exactly how the Nim bootstrap bench died: `windows_fd_open`
+/// answers `fd_id = 0` when it cannot allocate a directory stream (the
+/// documented "fall back to kernel pass-through for that one HANDLE"
+/// path), `register` turned the 0 into a synthetic key, and
+/// `nt_query_directory_via_daemon`'s `fd_id == 0` guard therefore
+/// never fired.  The resulting `Request::DirRead(<synthetic>)` made
+/// the daemon's `readdir_all` return `InvalidArgument`, which the shim
+/// mapped to `STATUS_UNSUCCESSFUL` → `ERROR_GEN_FAILURE` → the bare
+/// `A device attached to the system is not functioning.` that
+/// `cmd.exe` printed before `koch tools` gave up.
+#[inline]
+pub fn is_synthetic_fd_id(fd_id: u64) -> bool {
+    fd_id & SYNTHETIC_FILE_FD_ID_BIT != 0
+}
+
 /// What kind of object the HANDLE refers to.  Determines which set of
 /// handle-based hooks the entry is relevant to (file/dir → `Nt*` /
 /// `*FileInformation*` / `*FileTime`; find-handle → `FindNextFileW` /
@@ -159,6 +182,32 @@ pub struct FdState {
     /// the close-site hook reads this flag and — if set — routes
     /// `Request::Unlink` before the kernel releases the HANDLE.
     pub pending_delete: bool,
+    /// Directory entries fetched from the daemon that did NOT fit in
+    /// the caller's last `NtQueryDirectoryFile(Ex)` buffer, held here
+    /// so the caller's NEXT call can consume them.
+    ///
+    /// The daemon's `Request::DirRead` hands back the whole remaining
+    /// listing in one response and advances its own cursor, so the
+    /// shim is the only place the surplus can live.  Without this
+    /// buffer the surplus was dropped on the floor and the caller saw
+    /// a silently TRUNCATED directory — one entry for any
+    /// `FindFirstFileW`/`FindNextFileW` caller, since `FindFirstFileW`
+    /// sets `ReturnSingleEntry`.
+    pub pending_dir_entries: Vec<PendingDirEntry>,
+}
+
+/// One buffered directory entry (see [`FdState::pending_dir_entries`]).
+///
+/// Mirrors the fields `nt_hooks`' formatter needs; kept here rather
+/// than in `nt_hooks` so the handle map owns its own storage type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDirEntry {
+    /// UTF-16 encoded file name (no NUL terminator).
+    pub name_utf16: Vec<u16>,
+    /// Whether the entry is a directory.
+    pub is_dir: bool,
+    /// Entry length in bytes.
+    pub len: u64,
 }
 
 /// A read-only view of a `HandleEntry` reconstructed from the
@@ -347,8 +396,41 @@ impl HandleMap {
                 fd_id: effective_fd_id,
                 refcount: 1,
                 pending_delete: false,
+                pending_dir_entries: Vec::new(),
             })),
         );
+    }
+
+    /// Take (and clear) the directory entries buffered for `fd_id` by a
+    /// previous partial `NtQueryDirectoryFile(Ex)` fill.  Returns an
+    /// empty vec when nothing is buffered or the fd_id is unknown.
+    pub fn take_pending_dir_entries(&self, fd_id: u64) -> Vec<PendingDirEntry> {
+        match self.lookup_state(fd_id) {
+            Some(state_arc) => {
+                let mut state = state_arc.lock().expect("FdState mutex poisoned");
+                std::mem::take(&mut state.pending_dir_entries)
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Buffer directory entries that did not fit in the caller's
+    /// buffer so the next call can serve them.  Replaces whatever was
+    /// buffered before (the caller has just taken it).
+    ///
+    /// Passing an EMPTY vec therefore *clears* the surplus.  That is the
+    /// documented way to discard a stale tail, which
+    /// `NtQueryDirectoryFile(RestartScan = TRUE)` must do — a restarted
+    /// scan starts at the first entry of the directory and must not
+    /// replay the end of the scan it abandoned.
+    ///
+    /// A no-op when `fd_id` is not tracked: a handle the shim never
+    /// registered has no enumeration to resume.
+    pub fn set_pending_dir_entries(&self, fd_id: u64, entries: Vec<PendingDirEntry>) {
+        if let Some(state_arc) = self.lookup_state(fd_id) {
+            let mut state = state_arc.lock().expect("FdState mutex poisoned");
+            state.pending_dir_entries = entries;
+        }
     }
 
     /// Register a NEW HANDLE for an EXISTING fd_id (the
@@ -578,6 +660,10 @@ impl HandleMap {
             if pending_delete {
                 state.pending_delete = true;
             }
+            // A fd_id swap only happens on RestartScan, which by
+            // definition abandons the previous enumeration position —
+            // any buffered surplus from the old scan is stale.
+            state.pending_dir_entries.clear();
         } else {
             by_fd_id.insert(
                 new_fd_id,
@@ -587,6 +673,7 @@ impl HandleMap {
                     fd_id: new_fd_id,
                     refcount: 1,
                     pending_delete,
+                    pending_dir_entries: Vec::new(),
                 })),
             );
         }
@@ -1073,6 +1160,90 @@ mod tests {
         let r = map.unregister(h0).unwrap();
         assert!(r.was_last);
         assert_eq!(map.fd_id_count(), 0);
+    }
+
+    /// The surplus-entry buffer must round-trip per fd_id, be consumed
+    /// exactly once, and never leak across handles.  This is what makes
+    /// a `FindFirstFileW` / `FindNextFileW` walk over a workspace
+    /// directory see every entry instead of only the first one.
+    #[test]
+    fn pending_dir_entries_round_trip_and_drain_once() {
+        let map = HandleMap::new();
+        let dir = fake_handle(0x2000);
+        let other = fake_handle(0x2001);
+        map.register(dir, OsString::from("C:/ws/bin"), HandleKind::Directory, 7);
+        map.register(
+            other,
+            OsString::from("C:/ws/lib"),
+            HandleKind::Directory,
+            8,
+        );
+
+        assert!(
+            map.take_pending_dir_entries(7).is_empty(),
+            "a freshly registered handle has no buffered surplus"
+        );
+
+        let surplus = vec![
+            PendingDirEntry {
+                name_utf16: "b.txt".encode_utf16().collect(),
+                is_dir: false,
+                len: 5,
+            },
+            PendingDirEntry {
+                name_utf16: "sub".encode_utf16().collect(),
+                is_dir: true,
+                len: 0,
+            },
+        ];
+        map.set_pending_dir_entries(7, surplus.clone());
+
+        assert!(
+            map.take_pending_dir_entries(8).is_empty(),
+            "another directory handle must not see fd_id 7's surplus"
+        );
+
+        assert_eq!(
+            map.take_pending_dir_entries(7),
+            surplus,
+            "the buffered surplus must come back verbatim"
+        );
+        assert!(
+            map.take_pending_dir_entries(7).is_empty(),
+            "the surplus must be consumed exactly once — serving it twice would duplicate \
+             directory entries into the caller's listing"
+        );
+
+        // An unknown fd_id is a no-op in both directions, never a panic.
+        map.set_pending_dir_entries(9999, surplus);
+        assert!(map.take_pending_dir_entries(9999).is_empty());
+    }
+
+    /// `register` substitutes a synthetic key for the daemon's
+    /// `fd_id = 0` sentinel, and that key must be recognisable as
+    /// "no daemon-side stream" — otherwise hooks forward it to the
+    /// daemon as if it were a real `FsCore::HandleId`.
+    #[test]
+    fn register_marks_zero_fd_id_opens_as_synthetic() {
+        let map = HandleMap::new();
+        let h = fake_handle(0x31c8);
+        map.register(h, OsString::from("C:/ws/bin"), HandleKind::Directory, 0);
+        let entry = map.lookup(h).expect("registered");
+        assert_ne!(entry.fd_id, 0, "0 is replaced by a unique synthetic key");
+        assert!(
+            is_synthetic_fd_id(entry.fd_id),
+            "an fd_id = 0 open must stay identifiable as having NO daemon stream; \
+             fd_id = 0x{:x} was not recognised as synthetic, which is how a bogus \
+             Request::DirRead reached the daemon",
+            entry.fd_id
+        );
+
+        // A real daemon id is left alone and is NOT synthetic.
+        let h2 = fake_handle(0x31cc);
+        map.register(h2, OsString::from("C:/ws/lib"), HandleKind::Directory, 12);
+        let entry2 = map.lookup(h2).expect("registered");
+        assert_eq!(entry2.fd_id, 12);
+        assert!(!is_synthetic_fd_id(entry2.fd_id));
     }
 
     #[test]

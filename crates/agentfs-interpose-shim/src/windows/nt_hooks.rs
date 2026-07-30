@@ -50,9 +50,10 @@ use windows_sys::Win32::Foundation::HANDLE;
 
 use super::error_map::{
     STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_DAEMON_UNREACHABLE,
-    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_FILES, STATUS_SUCCESS,
-    STATUS_UNSUCCESSFUL, posix_errno_to_ntstatus,
+    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_FILES,
+    STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, posix_errno_to_ntstatus,
 };
+use super::handle_map::PendingDirEntry;
 use super::log::{Outcome, log_hook_str};
 use super::skiplist::is_path_skipped_normalized;
 
@@ -276,11 +277,41 @@ pub(crate) fn unicode_string_to_string(s: *const UNICODE_STRING) -> Option<Strin
     }
 }
 
-fn is_absolute_or_namespaced_path(path: &str) -> bool {
+/// Does `path` name a target that **ignores** `ObjectAttributes.RootDirectory`?
+///
+/// Only two shapes do: a drive-letter path (`D:\…`), and a rooted NT /
+/// Win32 *namespace* path (`\??\…`, `\\?\…`, `\\.\…`, `\Device\…`, or a
+/// UNC `\\server\share`).  Everything else is resolved relative to the
+/// `RootDirectory` handle.
+///
+/// A bare `\Name` does NOT qualify, even though it starts with a
+/// separator.  That distinction matters because Windows' console driver
+/// opens its sub-objects exactly that way: after obtaining a handle to
+/// `\Device\ConDrv\Connect`, ntdll's console code issues
+/// `NtCreateFile` with `RootDirectory` = that handle and `ObjectName` =
+/// `\Reference` (also `\Input`, `\Output`, `\Server`).  Treating those
+/// as absolute paths made [`object_attributes_path`] hand
+/// `"\Reference"` to the filesystem classifier, which resolved it
+/// against the current drive, found it outside the workspace, and
+/// answered `STATUS_ACCESS_DENIED` — 760 times in a single Nim
+/// bootstrap bench run.  That directly contradicts the invariant
+/// documented on the M4 deny in `NtCreateFile` below ("NT device /
+/// named-pipe / reserved-console names return false and pass
+/// through"): a console object is not a filesystem path and the shim
+/// must never deny it.
+fn ignores_root_directory(path: &str) -> bool {
     let bytes = path.as_bytes();
-    path.starts_with('\\')
-        || path.starts_with('/')
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    // `\??\`, `\\?\`, `\\.\` and UNC `\\server\…` all start with two
+    // separators or the NT `\??\` alias.
+    if path.starts_with(r"\??\") || path.starts_with(r"\\") || path.starts_with("//") {
+        return true;
+    }
+    // `\Device\…` — the NT device tree root.
+    let lowered = path.to_ascii_lowercase().replace('/', "\\");
+    lowered.starts_with(r"\device\")
 }
 
 /// Collapse `.` and `..` segments in `path` without touching the filesystem.
@@ -321,6 +352,12 @@ pub(super) fn lexical_normalize_path(path: std::path::PathBuf) -> std::path::Pat
 fn resolve_handle_relative_path(root: HANDLE, relative: &str) -> Option<String> {
     let entry = super::handle_map::get().lookup(root)?;
     let mut joined = std::path::PathBuf::from(entry.original_path);
+    // A handle-relative name may carry a leading separator (ConDrv's
+    // `\Reference` shape).  `PathBuf::push` treats a rooted component as
+    // a full replacement, which would silently discard the root
+    // directory, so strip the separators first and keep the join
+    // relative.
+    let relative = relative.trim_start_matches(['\\', '/']);
     if !relative.is_empty() {
         joined.push(relative);
     }
@@ -339,13 +376,16 @@ fn object_attributes_path(oa: *const OBJECT_ATTRIBUTES) -> Option<String> {
         let oa = &*oa;
         let path = unicode_string_to_string(oa.ObjectName)?;
         if !oa.RootDirectory.is_null() {
-            // Absolute ObjectName values ignore RootDirectory. Relative
-            // values are common in Git checkout hot paths: Git opens a
-            // directory once, then creates children by NtCreateFile with
-            // RootDirectory set to that directory handle. Passing those
-            // through bypasses the overlay and can silently drop nested
-            // checkout files.
-            if is_absolute_or_namespaced_path(&path) {
+            // Drive-letter and namespaced ObjectName values ignore
+            // RootDirectory. Relative values are common in Git checkout
+            // hot paths: Git opens a directory once, then creates
+            // children by NtCreateFile with RootDirectory set to that
+            // directory handle. Passing those through bypasses the
+            // overlay and can silently drop nested checkout files.
+            //
+            // A bare `\Name` is RELATIVE here, not absolute — see
+            // `ignores_root_directory` for why (ConDrv console objects).
+            if ignores_root_directory(&path) {
                 return Some(path);
             }
             return resolve_handle_relative_path(oa.RootDirectory, &path);
@@ -745,6 +785,35 @@ stackable_hooks::hook! {
                     let disposition_writes = nt_disposition_forces_write(CreateDisposition);
                     let access_writes = (DesiredAccess & M4_WRITE_ACCESS_MASK) != 0;
                     if disposition_writes || access_writes {
+                        // An EXCLUSIVE create (`FILE_CREATE`) against a
+                        // target that already exists creates nothing —
+                        // the real API answers
+                        // STATUS_OBJECT_NAME_COLLISION and leaves the
+                        // host untouched, so read-only passthrough must
+                        // answer the same.  This is the NT-level twin of
+                        // the `CreateDirectoryW` case: Cygwin/MSYS
+                        // `mkdir -p` issues FILE_CREATE +
+                        // FILE_DIRECTORY_FILE for every component of the
+                        // target path, and a spurious ACCESS_DENIED on
+                        // the first pre-existing component aborts the
+                        // whole walk.  Only FILE_CREATE gets this
+                        // treatment: FILE_SUPERSEDE / FILE_OVERWRITE{,_IF}
+                        // and plain write access DO mutate an existing
+                        // object, so those keep the deny.  See
+                        // `super::host_path_exists`.
+                        if (CreateDisposition & 0xF) == FILE_CREATE
+                            && super::host_path_exists(&raw_path)
+                        {
+                            log_hook_str(
+                                "NtCreateFile",
+                                Some(&raw_path),
+                                None,
+                                "ro-passthrough-exists",
+                                Outcome::Error(STATUS_OBJECT_NAME_COLLISION as u32),
+                            );
+                            write_iosb(IoStatusBlock, STATUS_OBJECT_NAME_COLLISION, 0);
+                            return STATUS_OBJECT_NAME_COLLISION;
+                        }
                         log_hook_str(
                             "NtCreateFile",
                             Some(&raw_path),
@@ -1566,6 +1635,7 @@ struct FILE_NAMES_INFORMATION_HEADER {
 /// `Response::DirRead`.  Carries the minimum the
 /// `write_dir_entries_to_buffer` helper needs to format any of the
 /// supported FILE_INFORMATION_CLASS variants.
+#[derive(Clone)]
 pub(crate) struct DirEntryView {
     /// UTF-16 encoded name.  Computed once at decode time so the
     /// per-class formatters can copy raw bytes without re-encoding.
@@ -1577,6 +1647,26 @@ pub(crate) struct DirEntryView {
     /// field from directory-query results when deciding whether a
     /// discovered `.exe` is runnable.
     pub len: u64,
+}
+
+impl From<PendingDirEntry> for DirEntryView {
+    fn from(e: PendingDirEntry) -> Self {
+        Self {
+            name_utf16: e.name_utf16,
+            is_dir: e.is_dir,
+            len: e.len,
+        }
+    }
+}
+
+impl From<&DirEntryView> for PendingDirEntry {
+    fn from(e: &DirEntryView) -> Self {
+        Self {
+            name_utf16: e.name_utf16.clone(),
+            is_dir: e.is_dir,
+            len: e.len,
+        }
+    }
 }
 
 /// Byte offset of the variable-length `FileName` field for a given
@@ -1760,8 +1850,12 @@ pub(crate) unsafe fn write_one_entry(
 /// `single` honours the NtQueryDirectoryFile `ReturnSingleEntry`
 /// parameter — at most ONE entry is written when true.
 ///
+/// Thin wrapper over [`write_dir_entries_to_buffer_counted`] for
+/// callers that only need the byte count.
+///
 /// # Safety
 /// `buf` must be valid for writes of at least `buf_len` bytes.
+#[cfg(test)]
 pub(crate) unsafe fn write_dir_entries_to_buffer(
     buf: *mut u8,
     buf_len: usize,
@@ -1769,6 +1863,31 @@ pub(crate) unsafe fn write_dir_entries_to_buffer(
     class: u32,
     single: bool,
 ) -> Result<usize, NTSTATUS> {
+    unsafe { write_dir_entries_to_buffer_counted(buf, buf_len, entries, class, single) }
+        .map(|(bytes, _count)| bytes)
+}
+
+/// As [`write_dir_entries_to_buffer`], but also reports **how many
+/// entries** were actually formatted.
+///
+/// The count is what makes resumable enumeration possible: a caller
+/// whose buffer holds fewer entries than we have must be able to hand
+/// the un-formatted tail back on its next call.  Before this existed,
+/// `nt_query_directory_via_daemon` drained the daemon's whole dir
+/// stream, wrote whatever fit, and DISCARDED the rest — so a
+/// `FindFirstFileW`/`FindNextFileW` caller (which sets
+/// `ReturnSingleEntry` on the first call) saw exactly ONE entry per
+/// directory and then `ERROR_NO_MORE_FILES`.
+///
+/// # Safety
+/// `buf` must be valid for writes of at least `buf_len` bytes.
+pub(crate) unsafe fn write_dir_entries_to_buffer_counted(
+    buf: *mut u8,
+    buf_len: usize,
+    entries: &[DirEntryView],
+    class: u32,
+    single: bool,
+) -> Result<(usize, usize), NTSTATUS> {
     if dir_info_file_name_offset(class).is_none() {
         return Err(STATUS_INVALID_INFO_CLASS);
     }
@@ -1820,15 +1939,89 @@ pub(crate) unsafe fn write_dir_entries_to_buffer(
             }
         }
     }
-    Ok(offset)
+    Ok((offset, written_count))
+}
+
+/// Format as many of `entries` as fit into the caller's buffer and hand
+/// whatever is left back to `fd_id`'s surplus buffer so the caller's
+/// NEXT `NtQueryDirectoryFile{,Ex}` call serves it.
+///
+/// This is the whole of the shim's resumable-enumeration contract, in
+/// one place:
+///
+/// * **Partial fill is success.**  A caller whose buffer holds fewer
+///   entries than are available gets `STATUS_SUCCESS` plus the entries
+///   that fit; the remainder is buffered here.  That is what the real
+///   `NtQueryDirectoryFile` does — the caller is expected to keep
+///   calling until the enumeration reports end-of-enumeration.  See the
+///   `Length` / `ReturnSingleEntry` remarks in
+///   <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwquerydirectoryfile>
+///   and
+///   <https://learn.microsoft.com/en-us/windows/win32/api/ntifs/nf-ntifs-ntquerydirectoryfileex>.
+///
+///   The shim has no choice about owning the surplus: `Request::DirRead`
+///   returns the whole remaining listing in one response and advances
+///   the daemon's own cursor, so entries the caller's buffer could not
+///   take are unrecoverable from the daemon.  Dropping them is a
+///   silent truncation that no status code communicates.  Measured on
+///   the pre-fix build: `cmd.exe /c dir /b` over a 12-file workspace
+///   directory listed exactly **one** file, because `cmd`'s first
+///   `NtQueryDirectoryFileEx` sets `ReturnSingleEntry` (so "whatever
+///   fits" is one entry) and its second call was then answered
+///   `STATUS_NO_MORE_FILES` by the already-drained daemon stream.
+///   `kernel32!FindFirstFileW` lowers to the same shape, so every Win32
+///   directory walk — `os.walkDir`, `Directory.EnumerateFiles`,
+///   installers — saw a one-file directory.  MSYS/Cygwin `ls` did NOT,
+///   which is why the bug hid: it passes a large buffer with
+///   `ReturnSingleEntry` clear, so its single call took all 12.
+///
+/// * **A failed fill owes the entries back.**  When not even one entry
+///   fits, the real API answers `STATUS_BUFFER_OVERFLOW` and the caller
+///   retries with a bigger buffer — so the entries must still be there
+///   on the retry.  We took them out of the surplus buffer to try the
+///   fill, so every error path puts them back.
+///
+/// # Safety
+/// `buf` must be valid for writes of at least `buf_len` bytes.
+unsafe fn fill_buffer_and_retain_surplus(
+    fd_id: u64,
+    buf: *mut u8,
+    buf_len: usize,
+    entries: &[DirEntryView],
+    class: u32,
+    single: bool,
+) -> Result<usize, NTSTATUS> {
+    match unsafe { write_dir_entries_to_buffer_counted(buf, buf_len, entries, class, single) } {
+        Ok((bytes_written, written_count)) => {
+            // `written_count == entries.len()` leaves the surplus buffer
+            // empty (the caller already drained it), which is exactly
+            // right: the next call re-asks the daemon and gets the
+            // empty response that ends the enumeration.
+            if written_count < entries.len() {
+                super::handle_map::get().set_pending_dir_entries(
+                    fd_id,
+                    entries[written_count..].iter().map(PendingDirEntry::from).collect(),
+                );
+            }
+            Ok(bytes_written)
+        }
+        Err(status) => {
+            super::handle_map::get()
+                .set_pending_dir_entries(fd_id, entries.iter().map(PendingDirEntry::from).collect());
+            Err(status)
+        }
+    }
 }
 
 /// Fetch directory entries from the daemon, looping `Request::DirRead`
-/// calls until either the stream is exhausted (the daemon returns
-/// `entries.is_empty()`) or we have enough entries to fill the
-/// caller's buffer.  We over-fetch slightly (16 entries beyond what
-/// fits) so partial-buffer cases don't lose entries that the next
-/// call would have to refetch via RestartScan.
+/// calls until the stream is exhausted (the daemon returns
+/// `entries.is_empty()`).
+///
+/// The daemon answers a single `Request::DirRead` with the whole
+/// remaining listing (`AgentFsDaemon::handle_dir_read` calls
+/// `FsCore::readdir_all`), so in practice this loops exactly twice: once
+/// for the listing, once for the empty terminator.  The loop shape is
+/// kept because the wire protocol permits streaming.
 ///
 /// For RestartScan semantics, the caller closes + reopens the daemon
 /// dir stream BEFORE invoking this function — that resets the
@@ -1980,13 +2173,21 @@ unsafe fn nt_query_directory_via_daemon(
         return NtQueryDirOutcome::Passthrough;
     }
 
-    // If the daemon didn't allocate a dir stream at open time
-    // (fd_id == 0), we have no choice but to pass through.  This
-    // shouldn't happen for any directory open performed via the M3.7
-    // codepath, but defensive fallback covers (a) older daemons that
-    // pre-date the fd_id wire extension and (b) the "dir stream
-    // allocation failed" branch in `windows_fd_open`.
-    if entry.fd_id == 0 {
+    // If the daemon didn't allocate a dir stream at open time, we have
+    // no choice but to pass through.  This shouldn't happen for any
+    // directory open performed via the M3.7 codepath, but defensive
+    // fallback covers (a) older daemons that pre-date the fd_id wire
+    // extension and (b) the "dir stream allocation failed" branch in
+    // `windows_fd_open`.
+    //
+    // Both spellings of "no dir stream" must be caught: the daemon's
+    // own `fd_id = 0` sentinel, AND the SYNTHETIC key that
+    // `handle_map::register` substitutes for 0 to keep each such open
+    // in its own `by_fd_id` row.  Checking only `== 0` let the
+    // synthetic key reach `Request::DirRead`, where the daemon has no
+    // matching `HandleId` — see `handle_map::is_synthetic_fd_id` for
+    // the bench failure this produced.
+    if entry.fd_id == 0 || super::handle_map::is_synthetic_fd_id(entry.fd_id) {
         log_hook_str(
             api,
             None,
@@ -2013,6 +2214,26 @@ unsafe fn nt_query_directory_via_daemon(
                 // because this HANDLE was the sole holder of the
                 // restart-scan dir stream).
                 super::handle_map::get().update_fd_id(file_handle, active_fd_id);
+                // RestartScan abandons the enumeration position, so
+                // anything this handle had buffered from the previous
+                // scan is stale and MUST NOT be replayed:
+                //
+                //   RestartScan — "Set to TRUE if the scan is to start
+                //   at the first entry in the directory.  Set to FALSE
+                //   if resuming the scan from a previous call."
+                //   https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwquerydirectoryfile
+                //   (`NtQueryDirectoryFileEx` spells the same thing
+                //   `QueryFlags & SL_RESTART_SCAN`.)
+                //
+                // `update_fd_id` clears the surplus as a side effect of
+                // swapping rows, but it short-circuits when the daemon
+                // hands back the SAME stream id (`old == new`), which
+                // would leave the stale tail in place and make a
+                // restarted scan emit the end of the abandoned one
+                // before its own first entry.  Clear explicitly so the
+                // invariant does not depend on the daemon's id
+                // allocation.
+                super::handle_map::get().set_pending_dir_entries(active_fd_id, Vec::new());
             }
             Err(status) => {
                 log_hook_str(
@@ -2028,31 +2249,87 @@ unsafe fn nt_query_directory_via_daemon(
         }
     }
 
-    // Fetch entries from the daemon.
-    let mut entries = match drain_daemon_dir_entries(active_fd_id) {
-        Ok(e) => e,
-        Err(status) => {
-            log_hook_str(
-                api,
-                None,
-                Some(&original_path),
-                "DirRead",
-                Outcome::Error(status as u32),
-            );
-            write_iosb(iosb, status, 0);
-            return NtQueryDirOutcome::Handled(status);
+    // Validate the output buffer BEFORE touching any enumeration state.
+    // Both the surplus buffer and the daemon's own cursor are consumed
+    // destructively below, so bailing out after either would strand the
+    // entries we can no longer re-fetch — the caller would get
+    // STATUS_INVALID_PARAMETER for this call and a short listing for
+    // every call after it.
+    if file_information.is_null() || length == 0 {
+        log_hook_str(
+            api,
+            None,
+            Some(&original_path),
+            "DirRead",
+            Outcome::Error(STATUS_INVALID_PARAMETER as u32),
+        );
+        write_iosb(iosb, STATUS_INVALID_PARAMETER, 0);
+        return NtQueryDirOutcome::Handled(STATUS_INVALID_PARAMETER);
+    }
+
+    // Serve anything a previous partial fill left over BEFORE asking
+    // the daemon for more — see `fill_buffer_and_retain_surplus` for why
+    // the shim, not the daemon, owns the un-consumed tail.  Consuming it
+    // first is what makes the enumeration resumable instead of
+    // truncated.
+    let carried_over: Vec<DirEntryView> = super::handle_map::get()
+        .take_pending_dir_entries(active_fd_id)
+        .into_iter()
+        .map(DirEntryView::from)
+        .collect();
+    let served_from_surplus = !carried_over.is_empty();
+    let mut entries = if served_from_surplus {
+        carried_over
+    } else {
+        // Fetch entries from the daemon.
+        match drain_daemon_dir_entries(active_fd_id) {
+            Ok(e) => e,
+            Err(status) => {
+                log_hook_str(
+                    api,
+                    None,
+                    Some(&original_path),
+                    "DirRead",
+                    Outcome::Error(status as u32),
+                );
+                write_iosb(iosb, status, 0);
+                return NtQueryDirOutcome::Handled(status);
+            }
         }
     };
 
-    // Apply the FileName mask.
-    if let Some(mask) = file_name_mask.as_deref() {
-        let mask_lower = mask.to_ascii_lowercase();
-        entries.retain(|e| {
-            let name: String = std::char::decode_utf16(e.name_utf16.iter().copied())
-                .filter_map(|r| r.ok())
-                .collect();
-            matches_name_mask(&name, &mask_lower)
-        });
+    // Apply the FileName mask — but ONLY to entries freshly fetched from
+    // the daemon.
+    //
+    // The NT search pattern belongs to the *scan*, not to the
+    // individual call: it is captured when the enumeration starts (the
+    // first query on the handle, or any query with `RestartScan`) and is
+    // then retained for the rest of the scan, so a continuation query's
+    // `FileName` argument does not re-select which entries are visible:
+    //
+    //   "The FileName is used as a search expression and is captured on
+    //    the very first call to NtQueryDirectoryFileEx for a given
+    //    handle.  Subsequent calls to NtQueryDirectoryFileEx will use
+    //    the search expression set in the first call.  The FileName
+    //    parameter passed to subsequent calls will be ignored."
+    //   https://learn.microsoft.com/en-us/windows/win32/api/ntifs/nf-ntifs-ntquerydirectoryfileex
+    //   https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwquerydirectoryfile
+    //
+    // Entries carried over from a previous call were already filtered by
+    // the pattern that started the scan.  Re-filtering them with
+    // whatever this call happens to pass would drop entries the caller
+    // is entitled to see — a silent truncation of exactly the kind the
+    // surplus buffer exists to prevent.
+    if !served_from_surplus {
+        if let Some(mask) = file_name_mask.as_deref() {
+            let mask_lower = mask.to_ascii_lowercase();
+            entries.retain(|e| {
+                let name: String = std::char::decode_utf16(e.name_utf16.iter().copied())
+                    .filter_map(|r| r.ok())
+                    .collect();
+                matches_name_mask(&name, &mask_lower)
+            });
+        }
     }
 
     if entries.is_empty() {
@@ -2067,22 +2344,12 @@ unsafe fn nt_query_directory_via_daemon(
         return NtQueryDirOutcome::Handled(STATUS_NO_MORE_FILES);
     }
 
-    // Format into the caller's buffer.
-    if file_information.is_null() || length == 0 {
-        log_hook_str(
-            api,
-            None,
-            Some(&original_path),
-            "DirRead",
-            Outcome::Error(STATUS_INVALID_PARAMETER as u32),
-        );
-        write_iosb(iosb, STATUS_INVALID_PARAMETER, 0);
-        return NtQueryDirOutcome::Handled(STATUS_INVALID_PARAMETER);
-    }
+    // Format into the caller's buffer (validated above).
     let buf = file_information as *mut u8;
     let buf_len = length as usize;
     let status = match unsafe {
-        write_dir_entries_to_buffer(
+        fill_buffer_and_retain_surplus(
+            active_fd_id,
             buf,
             buf_len,
             &entries,
@@ -2362,6 +2629,112 @@ mod tests {
         assert_eq!(out, r"D:\workspace\checkout\sibling.txt");
 
         let _ = handle_map::get().unregister(root);
+    }
+
+    /// Regression: Windows' console driver opens its sub-objects with
+    /// `RootDirectory` = the `\Device\ConDrv\Connect` handle and a
+    /// leading-backslash relative `ObjectName` (`\Reference`, `\Input`,
+    /// `\Output`, `\Server`).  Those must resolve through the handle
+    /// map — which returns `None` for the unregistered console handle,
+    /// so the hook passes through to ntdll.
+    ///
+    /// Before the fix, the leading `\` made them look absolute, the M4
+    /// outside-workspace write-deny classified `\Reference` as a
+    /// filesystem path on the current drive, and every console-object
+    /// open was answered `STATUS_ACCESS_DENIED` (760 times in one Nim
+    /// bootstrap bench run).
+    #[test]
+    fn object_attributes_path_treats_condrv_leading_slash_names_as_handle_relative() {
+        for name in [r"\Reference", r"\Input", r"\Output", r"\Server"] {
+            let (us, _buf) = make_unicode_string(name);
+            let oa = OBJECT_ATTRIBUTES {
+                Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+                // A console handle the shim never registered.
+                RootDirectory: 0x7ea1 as HANDLE,
+                ObjectName: &us as *const UNICODE_STRING,
+                Attributes: 0,
+                SecurityDescriptor: std::ptr::null(),
+                SecurityQualityOfService: std::ptr::null(),
+            };
+            let out = object_attributes_path(&oa as *const OBJECT_ATTRIBUTES);
+            assert!(
+                out.is_none(),
+                "`{name}` with a non-NULL RootDirectory is a handle-relative NT object \
+                 name, not a filesystem path; returning Some(...) lets the M4 deny answer \
+                 STATUS_ACCESS_DENIED for a console object, got {out:?}"
+            );
+        }
+    }
+
+    /// The complement: a leading-backslash relative name against a
+    /// handle the shim DOES track must join onto that directory rather
+    /// than replacing it (`PathBuf::push` of a rooted component would
+    /// silently drop the root).
+    #[test]
+    fn object_attributes_path_joins_leading_slash_relative_onto_registered_root() {
+        let root = 0x1234_567a as HANDLE;
+        let fd_id = 0xabc0_fff0;
+        handle_map::get().register(
+            root,
+            std::ffi::OsString::from(r"D:\workspace\checkout"),
+            handle_map::HandleKind::Directory,
+            fd_id,
+        );
+
+        let (us, _buf) = make_unicode_string(r"\nested\file.txt");
+        let oa = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: root,
+            ObjectName: &us as *const UNICODE_STRING,
+            Attributes: 0,
+            SecurityDescriptor: std::ptr::null(),
+            SecurityQualityOfService: std::ptr::null(),
+        };
+        let out =
+            object_attributes_path(&oa as *const OBJECT_ATTRIBUTES).expect("path should resolve");
+        assert_eq!(
+            out, r"D:\workspace\checkout\nested\file.txt",
+            "a leading separator on a handle-relative name must not discard the root \
+             directory the handle stands for"
+        );
+
+        let _ = handle_map::get().unregister(root);
+    }
+
+    /// `RootDirectory` is ignored only for drive-letter and namespaced
+    /// names.  Pinning both sides keeps the classifier honest.
+    #[test]
+    fn ignores_root_directory_only_for_drive_letter_and_namespaced_names() {
+        for absolute in [
+            r"C:\Windows",
+            r"d:/tmp",
+            r"\??\C:\foo",
+            r"\\?\C:\foo",
+            r"\\.\PhysicalDrive0",
+            r"\\server\share\f.txt",
+            r"\Device\HarddiskVolume3\x",
+            r"\device\condrv\connect",
+        ] {
+            assert!(
+                ignores_root_directory(absolute),
+                "`{absolute}` is drive-letter or namespaced, so RootDirectory is ignored"
+            );
+        }
+        for relative in [
+            "foo.txt",
+            r"sub\foo.txt",
+            r"..\sibling",
+            r"\Reference",
+            r"\Input",
+            // A single-separator name that merely *looks* device-ish.
+            r"\DeviceLike",
+        ] {
+            assert!(
+                !ignores_root_directory(relative),
+                "`{relative}` must be resolved against RootDirectory, not treated as an \
+                 absolute filesystem path"
+            );
+        }
     }
 
     #[test]
@@ -2720,6 +3093,111 @@ mod tests {
         assert_eq!(name_at(&buf, 0, name_len_at(&buf, 0)), "a.txt");
     }
 
+    /// Regression: the formatter must report how many entries it
+    /// actually consumed, because the surplus has to survive into the
+    /// caller's next `NtQueryDirectoryFile(Ex)` call.
+    ///
+    /// `FindFirstFileW` sets `ReturnSingleEntry`, so before the count
+    /// existed the shim wrote entry 0, threw entries 1..n away, and the
+    /// following `FindNextFileW` got `ERROR_NO_MORE_FILES` — every
+    /// Win32 directory walk over a workspace directory saw exactly ONE
+    /// file.  Reproduced end-to-end as `cmd /c dir /b bin` listing 1 of
+    /// 31 files inside an interpose sandbox.
+    #[test]
+    fn write_dir_entries_to_buffer_counted_reports_single_entry_consumption() {
+        let entries = vec![
+            fake_entry("a.txt", false),
+            fake_entry("b.txt", false),
+            fake_entry("c.txt", false),
+        ];
+        let mut buf = vec![0u8; 1024];
+        let (_bytes, count) = unsafe {
+            write_dir_entries_to_buffer_counted(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &entries,
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                true, /* single */
+            )
+        }
+        .expect("write should succeed");
+        assert_eq!(
+            count, 1,
+            "ReturnSingleEntry consumes exactly one entry; the caller must be told so it \
+             can buffer the other {} for the next call",
+            entries.len() - 1
+        );
+    }
+
+    /// The same contract for the buffer-too-small case: the count must
+    /// match how many entries were actually laid down, so the tail is
+    /// buffered rather than lost.
+    #[test]
+    fn write_dir_entries_to_buffer_counted_reports_partial_fill_consumption() {
+        let entries: Vec<DirEntryView> = (0..20)
+            .map(|i| fake_entry(&format!("entry-{i:02}-with-a-longish-name.txt"), false))
+            .collect();
+        // Deliberately too small for all 20 but big enough for several.
+        let mut buf = vec![0u8; 400];
+        let (bytes, count) = unsafe {
+            write_dir_entries_to_buffer_counted(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &entries,
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                false,
+            )
+        }
+        .expect("a partial fill is success, not an error");
+        assert!(
+            count >= 1 && count < entries.len(),
+            "expected a genuine partial fill, got count={count} of {}",
+            entries.len()
+        );
+        assert!(bytes <= buf.len(), "must not overrun the caller's buffer");
+        // And the last written entry must terminate the chain so the
+        // caller does not walk into the un-written region.
+        let mut offset = 0usize;
+        let mut walked = 0usize;
+        loop {
+            walked += 1;
+            let next = next_offset_at(&buf, offset) as usize;
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+        assert_eq!(
+            walked, count,
+            "the NextEntryOffset chain must contain exactly the entries we counted"
+        );
+    }
+
+    /// A synthetic (no-daemon-stream) fd_id must never be mistaken for
+    /// a real `FsCore::HandleId`.
+    #[test]
+    fn synthetic_fd_ids_are_distinguishable_from_real_daemon_handle_ids() {
+        // Real FsCore HandleIds are a monotonic u64 from 1 upward.
+        for real in [1u64, 2, 42, 1_000_000, (1u64 << 62) - 1] {
+            assert!(
+                !super::super::handle_map::is_synthetic_fd_id(real),
+                "{real} is in the range FsCore allocates; treating it as synthetic would \
+                 make the shim pass a genuine directory enumeration through to the kernel \
+                 and bypass the overlay"
+            );
+        }
+        // The shim's synthetic keys carry bit 63.
+        for handle_bits in [0x1u64, 0xa4, 0x1c8, 0xffff_ffff] {
+            let synthetic = handle_bits | (1u64 << 63);
+            assert!(
+                super::super::handle_map::is_synthetic_fd_id(synthetic),
+                "0x{synthetic:x} is a synthetic key; sending it to the daemon as a dir \
+                 stream id yields readdir InvalidArgument → STATUS_UNSUCCESSFUL → \
+                 ERROR_GEN_FAILURE"
+            );
+        }
+    }
+
     #[test]
     fn write_dir_entries_to_buffer_handles_directory_attribute() {
         // Mix of file and directory entries — attrs bit must reflect kind.
@@ -2827,6 +3305,324 @@ mod tests {
             ),
             "nim.exe"
         );
+    }
+
+    /// Decode the `FileName` of every entry in a filled
+    /// FILE_DIRECTORY_INFORMATION buffer by walking the
+    /// `NextEntryOffset` chain — i.e. exactly the way a Win32 caller
+    /// (`kernel32!FindNextFileW`, `cmd.exe`'s `dir`) reads it.
+    fn decode_filled_buffer(buf: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let len = name_len_at(buf, offset);
+            out.push(name_at(buf, offset, len));
+            let next = next_offset_at(buf, offset) as usize;
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+        out
+    }
+
+    /// The end-to-end resumable-enumeration contract, exercised through
+    /// the same two primitives production uses: the buffer filler
+    /// (`fill_buffer_and_retain_surplus`) and the handle map's surplus
+    /// buffer (`take_pending_dir_entries`).
+    ///
+    /// A caller that keeps calling until end-of-enumeration MUST see
+    /// every entry, exactly once, in the order the daemon reported them
+    /// — no matter how small its buffer is.  Before the surplus buffer
+    /// existed, entry 0 was written and the rest were dropped on the
+    /// floor, so `cmd.exe`'s `dir /b` over a 12-file workspace
+    /// directory listed only the ones that fit its FIRST buffer and the
+    /// continuation call was answered "no more files".
+    #[test]
+    fn resumable_enumeration_serves_every_entry_exactly_once() {
+        let map = handle_map::get();
+        // A dedicated fd_id / HANDLE pair so this test cannot collide
+        // with the other tests that share the process-wide handle map.
+        let fd_id = 0x0d17_5ca0u64;
+        let handle = 0x0d17_5ca0usize as HANDLE;
+        map.register(
+            handle,
+            std::ffi::OsString::from(r"D:\ws\listing"),
+            handle_map::HandleKind::Directory,
+            fd_id,
+        );
+
+        let names: Vec<String> =
+            (0..12).map(|i| format!("entry-{i:02}-with-a-longish-name.txt")).collect();
+        let all: Vec<DirEntryView> = names.iter().map(|n| fake_entry(n, false)).collect();
+
+        // A buffer far too small for the whole listing, so the fill is
+        // partial on every round.
+        const SMALL: usize = 256;
+        let mut seen: Vec<String> = Vec::new();
+        let mut pending: Vec<DirEntryView> = all.clone();
+        let mut rounds = 0usize;
+        loop {
+            rounds += 1;
+            assert!(
+                rounds <= names.len() + 2,
+                "the enumeration must terminate; it has run {rounds} rounds for \
+                 {} entries, which means the surplus is being re-served instead of \
+                 consumed",
+                names.len()
+            );
+            let mut buf = vec![0u8; SMALL];
+            let res = unsafe {
+                fill_buffer_and_retain_surplus(
+                    fd_id,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &pending,
+                    dir_info_class::FILE_DIRECTORY_INFORMATION,
+                    /*single*/ false,
+                )
+            };
+            match res {
+                Ok(bytes) => {
+                    assert!(bytes <= SMALL, "must never overrun the caller's buffer");
+                    seen.extend(decode_filled_buffer(&buf));
+                }
+                Err(status) => panic!("a partial fill must be success, got {status:#x}"),
+            }
+            // The next call takes whatever the fill could not consume —
+            // exactly what `nt_query_directory_via_daemon` does before
+            // it asks the daemon for more.
+            pending = map
+                .take_pending_dir_entries(fd_id)
+                .into_iter()
+                .map(DirEntryView::from)
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            rounds > 1,
+            "the fixture must actually force a partial fill, otherwise it proves nothing"
+        );
+        assert_eq!(
+            seen, names,
+            "every directory entry must be served exactly once and in the daemon's \
+             order across the whole NtQueryDirectoryFile loop"
+        );
+
+        // Enumeration exhausted: the surplus buffer is empty, so the
+        // next call re-asks the daemon and gets the response that ends
+        // the scan.  Formatting an empty listing is the shim's
+        // end-of-enumeration signal.
+        assert!(map.take_pending_dir_entries(fd_id).is_empty());
+        let mut buf = vec![0u8; SMALL];
+        let err = unsafe {
+            fill_buffer_and_retain_surplus(
+                fd_id,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &[],
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                false,
+            )
+        }
+        .expect_err("an exhausted enumeration must not report success");
+        assert_eq!(
+            err, STATUS_NO_MORE_FILES,
+            "end-of-enumeration is STATUS_NO_MORE_FILES, which kernel32 surfaces as \
+             ERROR_NO_MORE_FILES — the code every FindNextFileW loop terminates on"
+        );
+
+        let _ = map.unregister(handle);
+    }
+
+    /// A `ReturnSingleEntry` caller — which is what
+    /// `kernel32!FindFirstFileW` lowers to — must still walk the whole
+    /// directory across successive calls.
+    #[test]
+    fn resumable_enumeration_honours_return_single_entry_without_losing_the_tail() {
+        let map = handle_map::get();
+        let fd_id = 0x0d17_51a6u64;
+        let handle = 0x0d17_51a6usize as HANDLE;
+        map.register(
+            handle,
+            std::ffi::OsString::from(r"D:\ws\bin"),
+            handle_map::HandleKind::Directory,
+            fd_id,
+        );
+
+        let names = ["a.txt", "b.txt", "sub", "z.txt"];
+        let mut pending: Vec<DirEntryView> = names
+            .iter()
+            .map(|n| fake_entry(n, *n == "sub"))
+            .collect();
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..names.len() {
+            // A generous buffer — the only thing limiting the fill is
+            // ReturnSingleEntry.
+            let mut buf = vec![0u8; 4096];
+            let bytes = unsafe {
+                fill_buffer_and_retain_surplus(
+                    fd_id,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &pending,
+                    dir_info_class::FILE_DIRECTORY_INFORMATION,
+                    /*single*/ true,
+                )
+            }
+            .expect("each single-entry fill is a success");
+            assert!(bytes > 0);
+            let decoded = decode_filled_buffer(&buf);
+            assert_eq!(
+                decoded.len(),
+                1,
+                "ReturnSingleEntry must place exactly one entry in the buffer"
+            );
+            seen.extend(decoded);
+            pending = map
+                .take_pending_dir_entries(fd_id)
+                .into_iter()
+                .map(DirEntryView::from)
+                .collect();
+        }
+        assert_eq!(
+            seen, names,
+            "a FindFirstFileW/FindNextFileW walk must see every entry; seeing only the \
+             first is the truncation that made `dir /b` report a one-file directory"
+        );
+        assert!(
+            pending.is_empty(),
+            "the surplus must be fully drained after {} single-entry calls",
+            names.len()
+        );
+
+        let _ = map.unregister(handle);
+    }
+
+    /// A fill that cannot place even ONE entry answers
+    /// `STATUS_BUFFER_OVERFLOW`, which tells the caller to retry with a
+    /// bigger buffer.  The retry must therefore still find the entries:
+    /// the failed attempt already took them out of the surplus buffer,
+    /// so it owes them back.  Dropping them there is a silent
+    /// truncation that no status code communicates.
+    #[test]
+    fn a_failed_fill_returns_the_entries_to_the_surplus_buffer() {
+        let map = handle_map::get();
+        let fd_id = 0x0d17_0e3fu64;
+        let handle = 0x0d17_0e3fusize as HANDLE;
+        map.register(
+            handle,
+            std::ffi::OsString::from(r"D:\ws\lib"),
+            handle_map::HandleKind::Directory,
+            fd_id,
+        );
+
+        let entries = vec![fake_entry("a-long-enough-name.txt", false), fake_entry("b.txt", false)];
+        // FILE_DIRECTORY_INFORMATION's FileName starts at byte 64, so a
+        // 32-byte buffer cannot hold any entry at all.
+        let mut tiny = vec![0u8; 32];
+        let err = unsafe {
+            fill_buffer_and_retain_surplus(
+                fd_id,
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                &entries,
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                false,
+            )
+        }
+        .expect_err("a buffer too small for one entry must not report success");
+        assert_eq!(err, STATUS_BUFFER_OVERFLOW);
+
+        // The retry with a real buffer sees the SAME entries.
+        let retained: Vec<DirEntryView> = map
+            .take_pending_dir_entries(fd_id)
+            .into_iter()
+            .map(DirEntryView::from)
+            .collect();
+        assert_eq!(
+            retained.len(),
+            entries.len(),
+            "STATUS_BUFFER_OVERFLOW means `retry with a larger buffer`, so the entries \
+             must survive the failed attempt; losing them truncates the listing with no \
+             error visible to the caller"
+        );
+        let mut buf = vec![0u8; 4096];
+        let bytes = unsafe {
+            fill_buffer_and_retain_surplus(
+                fd_id,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &retained,
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                false,
+            )
+        }
+        .expect("the retry with a large buffer succeeds");
+        assert!(bytes > 0);
+        assert_eq!(
+            decode_filled_buffer(&buf),
+            vec!["a-long-enough-name.txt".to_string(), "b.txt".to_string()],
+            "the retry must serve the entries the overflowing call could not"
+        );
+
+        let _ = map.unregister(handle);
+    }
+
+    /// `RestartScan = TRUE` restarts at the first entry of the
+    /// directory, so any surplus buffered for the abandoned scan must be
+    /// discarded.  `handle_map::set_pending_dir_entries(fd, vec![])` is
+    /// the mechanism `nt_query_directory_via_daemon` uses for that; pin
+    /// that it really clears, because `update_fd_id` alone does not when
+    /// the daemon re-issues the same stream id.
+    #[test]
+    fn restart_scan_clear_discards_the_abandoned_scans_surplus() {
+        let map = handle_map::get();
+        let fd_id = 0x0d17_ae57u64;
+        let handle = 0x0d17_ae57usize as HANDLE;
+        map.register(
+            handle,
+            std::ffi::OsString::from(r"D:\ws\restart"),
+            handle_map::HandleKind::Directory,
+            fd_id,
+        );
+
+        let mut buf = vec![0u8; 256];
+        let entries: Vec<DirEntryView> =
+            (0..8).map(|i| fake_entry(&format!("stale-{i:02}-entry.txt"), false)).collect();
+        let _ = unsafe {
+            fill_buffer_and_retain_surplus(
+                fd_id,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &entries,
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                false,
+            )
+        }
+        .expect("partial fill succeeds");
+        let stale = map.take_pending_dir_entries(fd_id);
+        assert!(
+            !stale.is_empty(),
+            "the fixture must leave a surplus behind, otherwise it proves nothing"
+        );
+        // Put it back so the clear below is what actually removes it.
+        map.set_pending_dir_entries(fd_id, stale);
+
+        // What the RestartScan branch does when the daemon hands back
+        // the SAME stream id.
+        assert!(map.update_fd_id(handle, fd_id));
+        map.set_pending_dir_entries(fd_id, Vec::new());
+        assert!(
+            map.take_pending_dir_entries(fd_id).is_empty(),
+            "a restarted scan must start at the directory's first entry; replaying the \
+             tail of the abandoned scan reports entries out of order and can duplicate \
+             them once the restarted scan reaches them again"
+        );
+
+        let _ = map.unregister(handle);
     }
 
     #[test]
