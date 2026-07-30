@@ -370,6 +370,26 @@ pub fn attempt_linux_retarget(plan: &LinuxRetargetPlan) -> RetargetAttempt {
     }
 }
 
+/// Live NT objects backing each retargeted `<device-map-dir>\<drive>`
+/// symbolic link, keyed by `"<directory>|<drive>"`.
+///
+/// The drive symlink created by a retarget is a **temporary** NT object:
+/// the object manager unlinks its name from the private device-map
+/// directory as soon as the last handle to it closes.  Dropping the
+/// guard returned by `retarget_process_device_map` would therefore
+/// delete the retarget the instant this function returned, leaving the
+/// editor process resolving the drive letter through the shadow
+/// directory to the real host volume.  Parking the guard here keeps it
+/// alive; re-targeting the same drive drops the previous guard (after
+/// the new symlink has replaced it), so nothing accumulates beyond one
+/// object per live redirect.
+#[allow(clippy::type_complexity)]
+static WINDOWS_RETARGET_HANDLES: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, ah_sandbox_windows::device_map_per_process::DeviceMapHandles>,
+    >,
+> = std::sync::OnceLock::new();
+
 pub fn attempt_windows_retarget(plan: &WindowsRetargetPlan) -> RetargetAttempt {
     let result = ah_sandbox_windows::device_map_per_process::retarget_process_device_map(
         &ah_sandbox_windows::device_map_per_process::DeviceMapRetargetPlan {
@@ -380,7 +400,19 @@ pub fn attempt_windows_retarget(plan: &WindowsRetargetPlan) -> RetargetAttempt {
         },
     );
     match result {
-        Ok(report) => RetargetAttempt::Retargeted(report.message),
+        Ok((report, handles)) => {
+            let key = format!("{}|{}", plan.device_map_directory, plan.drive);
+            let store = WINDOWS_RETARGET_HANDLES
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(mut map) = store.lock() {
+                // Insert first, then drop the superseded guard: the new
+                // symlink has already replaced the old name, so the old
+                // guard's close is a pure resource release.
+                let previous = map.insert(key, handles);
+                drop(previous);
+            }
+            RetargetAttempt::Retargeted(report.message)
+        }
         Err(err) => RetargetAttempt::Blocked(err.blocked_message()),
     }
 }

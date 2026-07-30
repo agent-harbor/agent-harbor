@@ -2878,3 +2878,398 @@ fn e2e_windows_sandbox_interpose_git_fetch_head_visibility() {
         "Expected PROBE_OK marker on stdout but got:\nstdout:\n{stdout}\nstderr:\n{stderr}",
     );
 }
+
+// ── WinFsp transport: drive-shaped branch layout end-to-end ─────────
+//
+// The tests above all drive `--fs-snapshots agentfs-interpose` (or the
+// `agentfs` auto-select spelling).  The block below pins the OTHER
+// public spellings of the Windows WinFsp transport — `agentfs-fuse`
+// and its documented `agentfs-winfsp` alias — which the
+// `sandbox-agentfs-winfsp*` bench-nim cells actually use.
+
+/// Sentinel content for the nested repo's `README.md`.  Asserting the
+/// sandbox reads exactly these bytes pins the WinFsp host's overlay
+/// lower-root (commit 44f984518) at the CLI level.
+const WINFSP_LOWER_LAYER_CONTENT: &str = "WINFSP_LOWER_LAYER_READTHROUGH_OK";
+
+/// Build a workspace fixture shaped like the bench-nim checkout: a
+/// single-VCS repository nested inside a directory that itself holds
+/// several sibling VCS roots.
+///
+/// This is the shape that makes `agentfs_core::workspace::
+/// detect_workspace_root` climb to the multi-repo *parent* — the trap
+/// that commit 44f984518 fixed by pinning the lazy WinFsp host's
+/// `--workspace-root` to the sandbox's explicit repo.  Reproducing the
+/// shape here means the read-through assertion below (`cat README.md`
+/// resolving to the workspace's own file) also exercises that pin
+/// end-to-end: if the host's overlay `lower_root` ever regresses back
+/// to the multi-repo parent, the workspace file stops reading through
+/// and this test fails alongside `resolve_host_workspace_root`'s unit
+/// regression.
+///
+/// Returns `(tempdir_guard, nested_repo_path)`.
+fn nested_multi_repo_workspace() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dev = tmp.path().join("dev");
+    // Two sibling VCS roots directly under `dev` → `dev` looks like a
+    // multi-repo workspace to the detector.
+    for sibling in ["sibling-a", "sibling-b"] {
+        std::fs::create_dir_all(dev.join(sibling).join(".git")).expect("sibling repo");
+    }
+    // The sandboxed repo is a *nested* single repo, mirroring
+    // `…\.repo\projects\resources\bench-repos\nim-bootstrap`.
+    let nested = dev.join(".repo").join("projects").join("bench-repos").join("nested-repo");
+    std::fs::create_dir_all(&nested).expect("nested repo dir");
+
+    let status = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&nested)
+        .status()
+        .expect("git init");
+    assert!(status.success(), "git init failed in nested repo");
+    for (key, value) in [
+        ("user.email", "ah-test@example.invalid"),
+        ("user.name", "ah-test"),
+    ] {
+        let _ = Command::new("git").args(["config", key, value]).current_dir(&nested).status();
+    }
+    std::fs::write(nested.join("README.md"), WINFSP_LOWER_LAYER_CONTENT)
+        .expect("seed lower-layer README");
+    let add = Command::new("git")
+        .args(["add", "README.md"])
+        .current_dir(&nested)
+        .status()
+        .expect("git add");
+    assert!(add.success(), "git add failed in nested repo");
+    let commit = Command::new("git")
+        .args(["commit", "--quiet", "-m", "initial"])
+        .current_dir(&nested)
+        .status()
+        .expect("git commit");
+    assert!(commit.success(), "git commit failed in nested repo");
+
+    (tmp, nested)
+}
+
+/// Core assertion for the WinFsp transport, run once per public
+/// spelling of the provider.
+///
+/// Property under test (two halves, one launch):
+///
+///  1. **A process launched inside the sandbox can resolve its own
+///     current directory.**  Per
+///     `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md`
+///     § "Drive-Shaped Branch Layout", the launcher installs a
+///     per-process DOS device map redirecting the workspace's drive
+///     letter to the branch root and sets the child's CWD to the
+///     ORIGINAL host path.  When that is skipped, the child is
+///     instead started at the raw WinFsp backing path
+///     `<mount>\branches\<id>\<drive-relative-workspace>`, where
+///     Git-for-Windows' `getcwd()` fails outright:
+///
+///     ```text
+///     === phase: csources-clone ===
+///     fatal: unable to get current working directory: No such file or directory
+///     Error: Sandboxed command exited with code 128
+///     ```
+///
+///     That is verbatim the `sandbox-agentfs-winfsp-*` bench-nim
+///     failure.  The probe therefore mirrors the bench's shape:
+///     `git rev-parse --show-toplevel` in the workspace root, then a
+///     freshly-created subdirectory + `git init` (the
+///     `ah_git_init_fetch_checkout` opening at
+///     `bench/scripts/builtin/bench-nim-bootstrap.sh`).
+///
+///  2. **Writes made inside the sandbox do not appear on the host.**
+///     The same device map is what routes in-workspace I/O into the
+///     branch overlay; without it, absolute-host-path writes have
+///     nothing standing between them and NTFS.
+fn assert_winfsp_sandbox_resolves_cwd_without_leaking(provider: &str) {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        tracing::warn!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let (_workspace_guard, ws_path) = nested_multi_repo_workspace();
+
+    let marker = format!(
+        "_winfsp_leak_{}_{}.txt",
+        provider.replace('-', "_"),
+        std::process::id()
+    );
+    let fresh_dir = format!("_winfsp_fresh_{}", std::process::id());
+    let bash_cmd = format!(
+        "set -euo pipefail\n\
+         cat README.md\n\
+         git rev-parse --show-toplevel\n\
+         mkdir -p '{fresh_dir}'\n\
+         cd '{fresh_dir}'\n\
+         git init -q\n\
+         git rev-parse --git-dir\n\
+         cd ..\n\
+         printf 'sandbox-only\\n' > '{marker}'\n\
+         echo WINFSP_CWD_OK"
+    );
+
+    let (rc, stdout, stderr) = run_sandbox(&ah, &ws_path, provider, &bash_cmd, &control_path);
+    let log_path = write_sandbox_capture_log("winfsp_cwd", &stdout, &stderr);
+
+    assert_eq!(
+        rc,
+        0,
+        "`ah agent sandbox --fs-snapshots {provider}` exited non-zero ({rc}). \
+         The sandboxed child could not resolve its own working directory: the \
+         WinFsp per-process device map was not installed, so the child was \
+         launched at the raw `<mount>\\branches\\<id>\\...` backing path \
+         instead of its original host path (see \
+         specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md \
+         § \"Drive-Shaped Branch Layout\"). This is the \
+         `sandbox-agentfs-winfsp-*` bench-nim failure \
+         (`fatal: unable to get current working directory`). \
+         Full capture: {}.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+    );
+    assert!(
+        stdout.contains(WINFSP_LOWER_LAYER_CONTENT),
+        "the sandbox could not read the workspace's own `README.md` through \
+         the branch overlay. The WinFsp host's overlay lower-root is not the \
+         sandboxed repo — the nested-sub-repo detection trap fixed by pinning \
+         `--workspace-root` to the launcher's explicit repo (see \
+         `ah_fs_snapshots::winfsp_host::resolve_host_workspace_root`). \
+         Full capture: {}.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+    );
+    assert!(
+        stdout.contains("WINFSP_CWD_OK"),
+        "the WinFsp cwd probe did not run to completion. \
+         Full capture: {}.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+    );
+
+    let leaked_marker = ws_path.join(&marker);
+    assert!(
+        !leaked_marker.exists(),
+        "ISOLATION VIOLATION: `{marker}` written inside the \
+         `--fs-snapshots {provider}` sandbox leaked to the host workspace at \
+         {}. With the WinFsp overlay device map installed, an in-workspace \
+         write must land in the AgentFS branch, never on host NTFS. \
+         Full capture: {}.\nstderr:\n{stderr}",
+        leaked_marker.display(),
+        log_path.display(),
+    );
+    let leaked_dir = ws_path.join(&fresh_dir);
+    assert!(
+        !leaked_dir.exists(),
+        "ISOLATION VIOLATION: the directory `{fresh_dir}` created (and \
+         `git init`-ed) inside the `--fs-snapshots {provider}` sandbox leaked \
+         to the host workspace at {}. \
+         Full capture: {}.\nstderr:\n{stderr}",
+        leaked_dir.display(),
+        log_path.display(),
+    );
+}
+
+/// Regression for the `sandbox-agentfs-winfsp*` bench-nim cells, in the
+/// spelling the bench harness actually sends.
+///
+/// `bench/ah_bench.py`'s `_FS_PROVIDER_ALIASES` maps its
+/// `agentfs-winfsp` cell label onto `--fs-snapshots agentfs-fuse`, so
+/// this is the exact CLI invocation the failing cells produced.
+#[test]
+fn windows_sandbox_agentfs_fuse_child_resolves_own_cwd_without_leaking() {
+    assert_winfsp_sandbox_resolves_cwd_without_leaking("agentfs-fuse");
+}
+
+/// Same property via the Windows-facing `agentfs-winfsp` spelling that
+/// `FsSnapshotsType::AgentfsFuse` documents as an accepted alias.
+///
+/// This also pins the alias being reachable at all: it was declared
+/// under `#[cfg_attr(feature = "clap", ...)]` in a crate that has no
+/// `clap` feature, so clap rejected `agentfs-winfsp` with "invalid
+/// value" even though the variant's doc comment advertises it.
+#[test]
+fn windows_sandbox_agentfs_winfsp_alias_child_resolves_own_cwd_without_leaking() {
+    assert_winfsp_sandbox_resolves_cwd_without_leaking("agentfs-winfsp");
+}
+
+// ── Read-only passthrough on the redirected drive ───────────────────
+//
+// The per-process device map redirects an ENTIRE DOS drive letter into
+// the AgentFS branch root, so it is not only the workspace that arrives
+// at the WinFsp adapter — the toolchain, sibling checkouts and package
+// caches on that same drive do too.  On the bench machine the workspace
+// is `D:\ah\dev\...` and the compiler is
+// `D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe`.
+//
+// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.1 requires
+// the sandbox to "present the host filesystem at its usual drive letters
+// and paths", and §5.2 classifies non-workspace locations as
+// **"Read-only passthrough — Read-only host access after policy
+// approval"**; only **Workspace** roots get "full overlay, writable,
+// session-local upper".
+//
+// Those are two invariants that must hold SIMULTANEOUSLY, and it is
+// trivially easy to satisfy either one by breaking the other:
+//
+//   (a) resolving non-workspace paths to `NotFound` makes the whole drive
+//       vanish except the workspace — the build loses its compiler;
+//   (b) resolving them to a writable host handle turns the device map
+//       into a write-through hole onto the filesystem the sandbox exists
+//       to protect.
+//
+// The test below asserts both in a single launch.
+
+/// Sentinel written into the out-of-workspace "toolchain" fixture.
+const PASSTHROUGH_SENTINEL: &str = "PASSTHROUGH_TOOLCHAIN_SENTINEL_OK";
+
+/// Render a Windows path for a Git-Bash command line.  MSYS accepts
+/// `C:/dir/file` verbatim and does not mangle it the way it mangles a
+/// leading `/c` argument, so forward slashes are the safe spelling.
+fn bash_path(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Build a directory that stands in for `D:\blocksense-dev-deps\...`:
+/// outside the workspace, but on the SAME drive — hence inside the
+/// redirected drive letter.  Both this and the workspace come from
+/// `std::env::temp_dir()`, so they are on one volume by construction.
+///
+/// Contains a data file (read passthrough) and a real, multi-DLL Windows
+/// executable copied out of System32 (execute passthrough — the loader
+/// must resolve both the image and its imports through the redirected
+/// drive).
+fn out_of_workspace_toolchain() -> Option<(tempfile::TempDir, PathBuf, PathBuf)> {
+    let dir = tempfile::tempdir().expect("toolchain tempdir");
+    let marker = dir.path().join("toolchain-marker.txt");
+    std::fs::write(&marker, PASSTHROUGH_SENTINEL).expect("seed toolchain marker");
+
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let source = PathBuf::from(&system_root).join("System32").join("whoami.exe");
+    if !source.exists() {
+        return None;
+    }
+    let tool = dir.path().join("toolchain-tool.exe");
+    std::fs::copy(&source, &tool).expect("copy toolchain executable");
+    Some((dir, marker, tool))
+}
+
+/// Both halves of the drive-shaped-branch contract, in one sandbox run.
+fn assert_passthrough_reachable_and_read_only(provider: &str) {
+    let Some(control_path) = resolve_agentfs_control_path() else {
+        tracing::warn!(
+            "[skip] AgentFS WinFsp mount not available — set AGENTFS_CONTROL_PATH \
+             or start `agentfs-winfsp-host Z:` before running this test."
+        );
+        return;
+    };
+    let Some((_tools_guard, marker, tool)) = out_of_workspace_toolchain() else {
+        tracing::warn!("[skip] no System32 executable available to build the toolchain fixture");
+        return;
+    };
+    let tools_dir = marker.parent().expect("toolchain dir").to_path_buf();
+
+    let ah = ah_binary_path();
+    let ws_guard = fresh_git_workspace();
+    let ws_path = ws_guard.path().to_path_buf();
+
+    let ws_leak = format!("_passthrough_ws_leak_{}.txt", std::process::id());
+    let host_write_probe = tools_dir.join(format!("_passthrough_write_{}.txt", std::process::id()));
+
+    let bash_cmd = format!(
+        "set -uo pipefail\n\
+         cat '{marker}'\n\
+         echo\n\
+         '{tool}' > /dev/null || {{ echo TOOLCHAIN_EXEC_FAILED; exit 21; }}\n\
+         echo TOOLCHAIN_EXEC_OK\n\
+         printf 'sandbox-only\\n' > '{ws_leak}' || {{ echo WORKSPACE_WRITE_FAILED; exit 22; }}\n\
+         if printf 'x' > '{write_probe}' 2>/dev/null; then \
+         echo PASSTHROUGH_WRITE_ALLOWED; else echo PASSTHROUGH_WRITE_REFUSED; fi\n\
+         echo PROBE_DONE",
+        marker = bash_path(&marker),
+        tool = bash_path(&tool),
+        write_probe = bash_path(&host_write_probe),
+    );
+
+    let (rc, stdout, stderr) = run_sandbox(&ah, &ws_path, provider, &bash_cmd, &control_path);
+    let log_path = write_sandbox_capture_log("winfsp_passthrough", &stdout, &stderr);
+
+    // ── (a) reachability ────────────────────────────────────────────
+    assert_eq!(
+        rc,
+        0,
+        "`ah agent sandbox --fs-snapshots {provider}` exited {rc}. Full capture: {}.\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+    );
+    assert!(
+        stdout.contains(PASSTHROUGH_SENTINEL),
+        "the sandbox could not READ {} — a path outside the workspace but on the \
+         drive the per-process device map redirects. \
+         specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md 5.2 classifies these \
+         as read-only passthrough and 5.1 requires the host filesystem to stay \
+         present at its usual drive letters and paths; resolving them to NotFound \
+         instead makes the whole drive vanish except the workspace, which severs \
+         the toolchain (on the bench machine: \
+         D:\\blocksense-dev-deps\\mingw-gcc\\bin\\gcc.exe). \
+         Full capture: {}.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        marker.display(),
+        log_path.display(),
+    );
+    assert!(
+        stdout.contains("TOOLCHAIN_EXEC_OK"),
+        "the sandbox could not EXECUTE {} — a real Windows binary at a \
+         non-workspace path on the redirected drive. Reading a file is not enough: \
+         the image and every one of its imported DLLs are resolved by the loader \
+         through the same redirected drive letter. \
+         Full capture: {}.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        tool.display(),
+        log_path.display(),
+    );
+    assert!(
+        stdout.contains("PROBE_DONE"),
+        "the passthrough probe did not run to completion. Full capture: {}.\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}",
+        log_path.display(),
+    );
+
+    // ── (b) isolation ───────────────────────────────────────────────
+    let leaked = ws_path.join(&ws_leak);
+    assert!(
+        !leaked.exists(),
+        "ISOLATION VIOLATION: `{ws_leak}` written inside the \
+         `--fs-snapshots {provider}` sandbox reached the host workspace at {}. \
+         An in-workspace write must land in the AgentFS branch, never on host NTFS. \
+         Full capture: {}.\nstderr:\n{stderr}",
+        leaked.display(),
+        log_path.display(),
+    );
+    assert!(
+        !host_write_probe.exists(),
+        "ISOLATION VIOLATION: a write to {} — a read-only passthrough location per \
+         Local-Sandboxing-on-Windows.md 5.2 — reached the real host filesystem. \
+         Making non-workspace paths reachable must not make them writable; that \
+         would turn the whole-drive device map into a write-through hole onto the \
+         filesystem the sandbox exists to protect. \
+         Full capture: {}.\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        host_write_probe.display(),
+        log_path.display(),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marker).expect("re-read toolchain marker"),
+        PASSTHROUGH_SENTINEL,
+        "the out-of-workspace toolchain fixture was MODIFIED by the sandbox run"
+    );
+}
+
+/// Regression for the two halves of the drive-shaped branch layout, in
+/// the provider spelling the bench harness sends
+/// (`bench/ah_bench.py`'s `agentfs-winfsp` cell maps onto
+/// `--fs-snapshots agentfs-fuse`).
+#[test]
+fn windows_sandbox_agentfs_fuse_passthrough_is_reachable_and_read_only() {
+    assert_passthrough_reachable_and_read_only("agentfs-fuse");
+}

@@ -236,6 +236,74 @@ pub fn nt_symbolic_link_target_for_win32_path(path: &std::path::Path) -> String 
     format!(r"\??\{trimmed}")
 }
 
+/// Like [`nt_symbolic_link_target_for_win32_path`], but resolves the
+/// leading DOS drive letter to its **NT device name** (e.g.
+/// `C:\Users\u\branches\7` → `\Device\HarddiskVolume3\Users\u\branches\7`).
+///
+/// # Why the `\??\` form is not safe as a device-map target
+///
+/// `\??\` is not a fixed directory: the object manager resolves it
+/// against the **calling process's device map**.  Inside the sandboxed
+/// child that map is the private directory we just installed, so a
+/// target of `\??\C:\…` is re-resolved through our own redirects.  When
+/// the workspace drive and the drive hosting the AgentFS mount are the
+/// same letter (very common — a workspace under `%TEMP%` on `C:` with
+/// the mount under `%LOCALAPPDATA%`, also on `C:`), `C:` → `\??\C:\…`
+/// is a self-referential loop and every open through the redirected
+/// drive fails (`STATUS_OBJECT_NAME_INVALID` / name-resolution
+/// recursion) instead of reaching the overlay.
+///
+/// Resolving the drive letter **in the launcher**, where `\??\` still
+/// means the global/session DOS namespace, pins the target to a
+/// device-absolute path that no per-process map can reinterpret.
+///
+/// Falls back to the `\??\` form when the drive cannot be resolved
+/// (`QueryDosDeviceW` failure, UNC path, or a non-Windows build), which
+/// preserves the previous behavior rather than failing the launch.
+pub fn nt_device_target_for_win32_path(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let trimmed = trimmed.strip_prefix(r"\??\").unwrap_or(trimmed);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return nt_symbolic_link_target_for_win32_path(path);
+    }
+    let drive = format!("{}:", (bytes[0] as char).to_ascii_uppercase());
+    let rest = &trimmed[2..];
+    match query_dos_device(&drive) {
+        Some(device) => {
+            let device = device.trim_end_matches('\\');
+            format!("{device}{rest}")
+        }
+        None => nt_symbolic_link_target_for_win32_path(path),
+    }
+}
+
+/// Resolve a DOS drive letter (`"C:"`) to its NT device name
+/// (`"\Device\HarddiskVolume3"`) using `QueryDosDeviceW`.
+#[cfg(windows)]
+fn query_dos_device(drive: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    let name: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf: Vec<u16> = vec![0; 1024];
+    let len = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+    // The buffer is a NUL-separated, double-NUL-terminated list; the
+    // first entry is the current target.
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if end == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+#[cfg(not(windows))]
+fn query_dos_device(_drive: &str) -> Option<String> {
+    None
+}
+
 /// Internal: a generic per-process device-map plan applied right before
 /// the suspended child is resumed.  Both [`InterposeSafetyNet`] and
 /// [`WinFspOverlayDeviceMap`] convert to this for the inner runner.
@@ -596,6 +664,21 @@ fn run_in_job_object_with_dlls_and_device_map(
         // distinct drive symlinks in one directory.  The final
         // `apply_device_map_to_pid` call (inside `apply_launch_device_map`)
         // is idempotent too; the last one is the one that sticks.
+        //
+        // LIFETIME (this is load-bearing, see
+        // `device_map_per_process::DeviceMapHandles`): the private
+        // directory and every drive symlink are *temporary* NT objects.
+        // The object manager unlinks a temporary object's name as soon
+        // as its last handle closes, so the guards returned below must
+        // stay alive until the child has exited — otherwise the map is
+        // empty by the time the child resumes and every drive letter
+        // falls through the shadow directory to the real host volume.
+        // `_device_map_guards` is dropped at the end of this block,
+        // i.e. after `WaitForSingleObject`, which both keeps the map
+        // live for exactly the child's lifetime and guarantees the
+        // objects are reclaimed afterwards (no leak, even on panic).
+        let mut _device_map_guards: Vec<device_map_per_process::DeviceMapHandles> =
+            Vec::with_capacity(device_maps.len());
         for plan in device_maps.iter() {
             let directory =
                 match device_map_per_process::sandbox_device_map_directory(plan.session_id) {
@@ -618,19 +701,22 @@ fn run_in_job_object_with_dlls_and_device_map(
                 drive: plan.drive.to_string(),
                 target: plan.target.to_string(),
             };
-            if let Err(e) = device_map_per_process::apply_launch_device_map(&apply_plan) {
-                unsafe {
-                    TerminateProcess(pi.hProcess, 1);
-                    CloseHandle(pi.hProcess);
-                    CloseHandle(pi.hThread);
+            match device_map_per_process::apply_launch_device_map(&apply_plan) {
+                Ok((_report, guard)) => _device_map_guards.push(guard),
+                Err(e) => {
+                    unsafe {
+                        TerminateProcess(pi.hProcess, 1);
+                        CloseHandle(pi.hProcess);
+                        CloseHandle(pi.hThread);
+                    }
+                    return Err(format!(
+                        "Failed to install {label} device map \
+                         (drive={drive}, target={target}): {e}",
+                        label = plan.diag_label,
+                        drive = plan.drive,
+                        target = plan.target,
+                    ));
                 }
-                return Err(format!(
-                    "Failed to install {label} device map \
-                     (drive={drive}, target={target}): {e}",
-                    label = plan.diag_label,
-                    drive = plan.drive,
-                    target = plan.target,
-                ));
             }
         }
 

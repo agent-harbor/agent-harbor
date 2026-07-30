@@ -88,6 +88,17 @@ pub struct SandboxSession {
     pub registry: Option<crate::session_registry::SessionRegistry>,
     /// Namespace strategy for the sandbox drive.
     pub namespace_mode: LaunchNamespaceMode,
+    /// NT named objects (private device-map directory + drive symlink)
+    /// kept alive for the lifetime of this session.
+    ///
+    /// These objects are *temporary* in NT object-manager terms: their
+    /// names are unlinked from the parent directory as soon as the last
+    /// handle closes, which would silently turn the per-process device
+    /// map into a no-op and let the sandboxed process fall through to
+    /// the real host drive.  See
+    /// [`crate::device_map_per_process::DeviceMapHandles`].
+    device_map_handles:
+        std::sync::Mutex<Vec<crate::device_map_per_process::DeviceMapHandles>>,
 }
 
 impl SandboxSession {
@@ -129,6 +140,7 @@ impl SandboxSession {
             appcontainer_name: None,
             registry: None,
             namespace_mode: LaunchNamespaceMode::DriveSubst,
+            device_map_handles: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -163,6 +175,7 @@ impl SandboxSession {
                 directory,
                 initial_target: target,
             },
+            device_map_handles: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -318,7 +331,7 @@ impl SandboxSession {
             initial_target,
         } = &self.namespace_mode
         {
-            crate::device_map_per_process::apply_launch_device_map(
+            let (_report, handles) = crate::device_map_per_process::apply_launch_device_map(
                 &crate::device_map_per_process::DeviceMapLaunchPlan {
                     editor_pid,
                     directory: directory.clone(),
@@ -326,6 +339,12 @@ impl SandboxSession {
                     target: initial_target.clone(),
                 },
             )?;
+            // Anchor the NT objects to the session: dropping them here
+            // would unlink the drive symlink before the editor ever
+            // resolved a path through it.
+            if let Ok(mut guard) = self.device_map_handles.lock() {
+                guard.push(handles);
+            }
         }
         Ok(())
     }

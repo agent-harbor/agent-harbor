@@ -28,6 +28,12 @@ tempfile = { workspace = true }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Storage_FileSystem",
+  # `FormatMessageW` + `GetModuleHandleW`: used to decode an opaque
+  # NTSTATUS/HRESULT from a WinFsp entry point into text at startup.
+  # ntdll owns the NTSTATUS message table, so the module handle is
+  # required (FORMAT_MESSAGE_FROM_SYSTEM alone does not cover NTSTATUS).
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_LibraryLoader",
 ] }
 winfsp = { version = "0.11", default-features = false, features = [
   "stable",

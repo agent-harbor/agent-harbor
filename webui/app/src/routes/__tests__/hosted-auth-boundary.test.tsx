@@ -8,6 +8,7 @@ import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
 import type { Component, JSX } from 'solid-js';
 
 import { PlatformProvider, type PlatformCapabilities } from '~/contexts/PlatformContext';
+import AppLayout from '../(app)';
 import AdminLayout from '../admin';
 import PortalLayout from '../portal';
 
@@ -27,6 +28,14 @@ vi.mock('@solidjs/router', () => ({
 vi.mock('@solidjs/meta', () => ({
   Meta: () => null,
   Title: (props: { children: JSX.Element }) => <>{props.children}</>,
+}));
+
+vi.mock('../../components/layout/Navbar', () => ({
+  Navbar: () => <nav data-testid="app-navbar">App navigation</nav>,
+}));
+
+vi.mock('../../components/layout/Footer', () => ({
+  Footer: () => <footer data-testid="app-footer">App footer</footer>,
 }));
 
 const HOSTED_CAPABILITIES: PlatformCapabilities = {
@@ -93,6 +102,19 @@ function renderAdmin(pathname = '/admin') {
   ));
 }
 
+function renderApp() {
+  routerState.pathname = '/';
+  const App = AppLayout as unknown as Component<{ children: JSX.Element }>;
+
+  return render(() => (
+    <PlatformProvider>
+      <App>
+        <div data-testid="app-content">Protected dashboard content</div>
+      </App>
+    </PlatformProvider>
+  ));
+}
+
 function renderPortal() {
   routerState.pathname = '/portal';
   const Portal = PortalLayout as unknown as Component<{ children: JSX.Element }>;
@@ -115,6 +137,32 @@ describe('hosted auth route boundary', () => {
     cleanup();
     vi.unstubAllGlobals();
     vi.clearAllMocks();
+  });
+
+  it('blocks the hosted dashboard shell when the current-user contract is unavailable', async () => {
+    const fetchMock = mockPlatformFetch(HOSTED_CAPABILITIES, { status: 404 });
+
+    renderApp();
+
+    expect(await screen.findByText('Authentication required')).toBeTruthy();
+    expect(screen.queryByTestId('app-content')).toBeNull();
+    expect(screen.queryByTestId('app-navbar')).toBeNull();
+    expect(screen.queryByTestId('app-footer')).toBeNull();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/user/me',
+      expect.objectContaining({ credentials: 'same-origin' }),
+    );
+  });
+
+  it('allows the local dashboard shell without fetching a user session', async () => {
+    const fetchMock = mockPlatformFetch(LOCAL_CAPABILITIES);
+
+    renderApp();
+
+    expect(await screen.findByTestId('app-content')).toBeTruthy();
+    expect(screen.getByTestId('app-navbar')).toBeTruthy();
+    expect(screen.getByTestId('app-footer')).toBeTruthy();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
   });
 
   it('blocks hosted unauthenticated sessions from rendering admin content or navigation', async () => {

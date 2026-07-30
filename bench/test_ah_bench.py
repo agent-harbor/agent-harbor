@@ -179,6 +179,29 @@ class NimBootstrapScriptTests(LoggedBenchTestCase):
         self.assertNotIn("--clang.exe:cc", script)
         self.assertNotIn("--clang.linkerexe:cc", script)
 
+    def test_nim_cache_is_relocated_on_windows_too(self) -> None:
+        """The compiler cache must land inside the measured workspace on
+        every platform, not just POSIX.
+
+        Nim resolves its default cache through
+        `compiler/options.nim:getOsCacheDir`, which on Windows is
+        `getHomeDir()/"nimcache"` where `getHomeDir()` reads `USERPROFILE`
+        — `HOME`/`XDG_CACHE_HOME` are the POSIX spelling only.  With just
+        those two exported, the final stock-invocation sanity probe
+        (`bin/nim.exe c -r bench_smoke.nim`, the one nim invocation that
+        deliberately passes no `--nimcache`) wrote to
+        `%USERPROFILE%\\nimcache` — outside the sandbox workspace, where
+        AgentFS's outside-workspace write-deny refuses it — and every
+        AgentFS bench-nim cell failed *after* all five measured phases had
+        already completed.
+        """
+        script = self._script()
+
+        self.assertIn('export HOME="$repo_root/.bench-home"', script)
+        self.assertIn('export XDG_CACHE_HOME="$repo_root/.bench-cache"', script)
+        self.assertIn('USERPROFILE="$(cygpath -w "$HOME")"', script)
+        self.assertIn("export USERPROFILE", script)
+
 
 class ConfigSelectionTests(LoggedBenchTestCase):
     def test_custom_script_matrix_honors_config_filter(self) -> None:
@@ -249,6 +272,100 @@ class CellNamePlatformGateTests(LoggedBenchTestCase):
         gates = ah_bench._CELL_NAME_PLATFORM_GATES
         self.assertNotIn("agentfs-winfsp", gates)
         self.assertNotIn("agentfs-winfsp-in-memory", gates)
+
+
+class ScriptedCellBackstoreTests(LoggedBenchTestCase):
+    """`--run-script` cells must honour their declared backstore.
+
+    `just bench-nim` runs every cell through `run_custom_script`, which
+    used to build its sandbox environment from scratch and never consult
+    `BenchConfig.agentfs_backstore`.  Consequences:
+
+    * `sandbox-agentfs-winfsp-in-memory` ran with the AgentFS host's
+      *default* HostFs backstore — the cell measured the same thing as
+      `sandbox-agentfs-winfsp` while its name, description and report
+      column all claimed "in-memory".
+    * No scripted cell got the `bench-tmp/` backstore relocation that
+      `run_ah_sandbox` applies, so the upper layer landed inside the
+      measured checkout and its blobs were counted by the `du -sb`
+      working-tree figures the report attributes to the build.
+    """
+
+    @staticmethod
+    def _capture_sandbox_env(config: ah_bench.BenchConfig) -> dict[str, str]:
+        """Run `run_custom_script`'s sandbox arm with `subprocess.run` stubbed
+        out, returning the environment it would have handed the child."""
+        captured: dict[str, dict[str, str]] = {}
+
+        def fake_run(cmd, **kwargs):  # noqa: ANN001, ANN003
+            captured["env"] = dict(kwargs["env"])
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = tmp_path / "repo"
+            repo_dir.mkdir()
+            script = tmp_path / "bench.sh"
+            script.write_text("true\n", encoding="utf-8")
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(ah_bench.subprocess, "run", fake_run))
+                stack.enter_context(
+                    patch.object(ah_bench, "check_workspace_clean", return_value=None)
+                )
+                stack.enter_context(patch.object(ah_bench, "_find_daemon_socket", return_value=None))
+                ah_bench.run_custom_script(
+                    script_path=script,
+                    repo_dir=repo_dir,
+                    config=config,
+                    ah_binary=tmp_path / "ah",
+                    work_dir=tmp_path / "work",
+                )
+        return captured["env"]
+
+    def test_in_memory_scripted_cell_requests_in_memory_backstore(self) -> None:
+        env = self._capture_sandbox_env(
+            ah_bench.BenchConfig(
+                name="sandbox-agentfs-winfsp-in-memory",
+                description="AH sandbox, fs-snapshots=agentfs-fuse, backstore=in-memory",
+                fs_snapshots="agentfs-fuse",
+                agentfs_backstore="in-memory",
+            )
+        )
+        self.assertEqual(
+            env.get("AH_AGENTFS_BACKSTORE"),
+            "in-memory",
+            "the in-memory cell must forward AH_AGENTFS_BACKSTORE to the AgentFS "
+            "host, otherwise it silently measures the default HostFs backstore "
+            f"and the cell name is a lie. {self.failure_hint()}",
+        )
+
+    def test_hostfs_scripted_cell_relocates_backstore_out_of_the_repo(self) -> None:
+        config = ah_bench.BenchConfig(
+            name="sandbox-agentfs-interpose-hostfs",
+            description="AH sandbox, fs-snapshots=agentfs-interpose, backstore=hostfs",
+            fs_snapshots="agentfs-interpose",
+            agentfs_backstore="hostfs",
+        )
+        env = self._capture_sandbox_env(config)
+        self.assertEqual(env.get("AH_AGENTFS_BACKSTORE"), "hostfs")
+        root = env.get("AH_AGENTFS_BACKSTORE_ROOT")
+        self.assertIsNotNone(
+            root,
+            f"hostfs cells must pin a per-cell backstore root. {self.failure_hint()}",
+        )
+        expected = REPO_ROOT / "bench-tmp" / "agentfs-backstore" / config.name
+        self.assertEqual(Path(root), expected)
+
+    def test_cell_without_backstore_override_leaves_env_untouched(self) -> None:
+        env = self._capture_sandbox_env(
+            ah_bench.BenchConfig(
+                name="sandbox-agentfs-winfsp",
+                description="AH sandbox, fs-snapshots=agentfs-fuse",
+                fs_snapshots="agentfs-fuse",
+            )
+        )
+        self.assertNotIn("AH_AGENTFS_BACKSTORE", env)
+        self.assertNotIn("AH_AGENTFS_BACKSTORE_ROOT", env)
 
 
 class BuiltinRecipeProviderTests(LoggedBenchTestCase):

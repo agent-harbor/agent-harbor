@@ -1112,6 +1112,42 @@ def run_vanilla(
             remove_vanilla_worktree(repo_dir, wt_path)
 
 
+def apply_agentfs_backstore_env(config: BenchConfig, env: dict[str, str]) -> None:
+    """Translate ``BenchConfig.agentfs_backstore`` into the host env vars.
+
+    The cell can request ``hostfs`` or ``in-memory``; the env var is read
+    by the AH WinFsp / FUSE host launcher in ``ah-fs-snapshots`` and
+    translated into a ``--backstore`` CLI flag on the spawned host.  When
+    unset, the host picks ``FsConfig::for_workspace``'s default.
+
+    For comparison cells we additionally point the ``hostfs`` backstore at
+    a per-cell root under ``bench-tmp/`` and wipe it before each run, so
+    every measurement starts from a clean slate (no cross-cell reflink
+    sharing, no stale upper-layer files from a previous run distorting
+    timings) and so the backstore never lands inside the *measured*
+    checkout — where its blobs would both trip ``check_workspace_clean``
+    and inflate the ``du -sb``/``wt_bytes`` disk figures the report
+    attributes to the build itself.
+
+    Shared by BOTH sandbox entry points.  ``run_custom_script`` (the
+    ``--run-script`` path that ``just bench-nim`` uses) previously dropped
+    ``config.agentfs_backstore`` on the floor, so the
+    ``sandbox-agentfs-*-in-memory`` cells silently ran with the host's
+    default HostFs backstore — i.e. they did not test the configuration
+    their name and description advertise — and no scripted cell got the
+    ``bench-tmp/`` relocation.
+    """
+    if not config.agentfs_backstore:
+        return
+    env["AH_AGENTFS_BACKSTORE"] = config.agentfs_backstore
+    if config.agentfs_backstore == "hostfs":
+        backstore_root = REPO_ROOT / "bench-tmp" / "agentfs-backstore" / config.name
+        if backstore_root.exists():
+            shutil.rmtree(backstore_root, ignore_errors=True)
+        backstore_root.mkdir(parents=True, exist_ok=True)
+        env["AH_AGENTFS_BACKSTORE_ROOT"] = str(backstore_root)
+
+
 def run_ah_sandbox(
     project: ProjectDef,
     repo_dir: Path,
@@ -1160,25 +1196,7 @@ def run_ah_sandbox(
         if socket:
             env["AH_FS_SNAPSHOTS_DAEMON_SOCKET"] = socket
 
-    # AgentFS backstore mode override per BenchConfig.  The cell can
-    # request `hostfs` or `in-memory`; the env var is read by the AH
-    # WinFsp / FUSE host launcher in `ah-fs-snapshots` and translated
-    # into a `--backstore` CLI flag on the spawned host.  When
-    # unset, the host picks `FsConfig::for_workspace`'s default
-    # (HostFs at <workspace>/.ah/backstore).
-    #
-    # For comparison cells we use a per-cell backstore root + wipe it
-    # before each run so every measurement starts from a clean slate
-    # (no cross-cell reflink sharing, no stale upper-layer files from
-    # a previous run distorting timings).
-    if config.agentfs_backstore:
-        env["AH_AGENTFS_BACKSTORE"] = config.agentfs_backstore
-        if config.agentfs_backstore == "hostfs":
-            backstore_root = REPO_ROOT / "bench-tmp" / "agentfs-backstore" / config.name
-            if backstore_root.exists():
-                shutil.rmtree(backstore_root, ignore_errors=True)
-            backstore_root.mkdir(parents=True, exist_ok=True)
-            env["AH_AGENTFS_BACKSTORE_ROOT"] = str(backstore_root)
+    apply_agentfs_backstore_env(config, env)
 
     # Capture the pre-run change-set (post-warmup baseline) so the
     # post-run integrity check flags only artifacts the sandboxed run
@@ -1459,6 +1477,11 @@ def run_custom_script(
         socket = _find_daemon_socket(ah_binary)
         if socket:
             env["AH_FS_SNAPSHOTS_DAEMON_SOCKET"] = socket
+    # Same backstore selection the non-scripted sandbox arm applies.
+    # Without this the `sandbox-agentfs-*-in-memory` cells ran with the
+    # host's *default* backstore, and every scripted AgentFS cell wrote
+    # its upper layer into the measured checkout.
+    apply_agentfs_backstore_env(config, env)
 
     try:
         spawn_ns = time.time_ns()

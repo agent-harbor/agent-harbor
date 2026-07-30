@@ -223,16 +223,30 @@ const M4_WRITE_ACCESS_MASK: u32 = GENERIC_WRITE
 /// * `FILE_OVERWRITE_IF` (5) — opens existing and truncates, creates if
 ///   missing.
 ///
-/// The remaining dispositions (`FILE_OPEN`, `FILE_CREATE`,
-/// `FILE_OPEN_IF`) are *conditional* writes: they only mutate the target
-/// when `DesiredAccess` also asks for write access, and the M4 mask
-/// above already catches that.  Splitting the check this way avoids
-/// double-denying a plain `FILE_CREATE` with `GENERIC_READ`
-/// (theoretical, but the SDK docs allow it — see `ZwCreateFile`).
+/// * `FILE_CREATE` (2) — creates a NEW object and fails if one already
+///   exists.  This one used to be treated as a *conditional* write on
+///   the theory that it only mutates when `DesiredAccess` asks for
+///   write.  That is wrong, and it is exactly how directory creation
+///   escaped the M4 deny: `CreateDirectoryW` (and MSYS/Cygwin `mkdir`,
+///   which calls `NtCreateFile` directly) issues
+///   `FILE_CREATE` + `FILE_DIRECTORY_FILE` with `DesiredAccess =
+///   FILE_LIST_DIRECTORY | SYNCHRONIZE` — **no write bits at all** — so
+///   neither `M4_WRITE_ACCESS_MASK` nor the old disposition set fired
+///   and the directory was really created on host NTFS.  The same holds
+///   for a `FILE_CREATE` of a plain file with `GENERIC_READ`: NTFS
+///   still creates a zero-byte file.  A disposition whose entire
+///   purpose is "bring a new object into existence" is a write.
+///
+/// The remaining dispositions (`FILE_OPEN`, `FILE_OPEN_IF`) stay
+/// conditional: `FILE_OPEN` never creates, and `FILE_OPEN_IF` only
+/// creates when the target is missing — a read-intent `FILE_OPEN_IF`
+/// on an existing outside-workspace file (e.g. `open(O_RDONLY|O_CREAT)`
+/// against a toolchain header) must keep working, and any genuine
+/// write intent is already caught by `M4_WRITE_ACCESS_MASK`.
 fn nt_disposition_forces_write(create_disposition: u32) -> bool {
     matches!(
         create_disposition & 0xF,
-        FILE_SUPERSEDE | FILE_OVERWRITE | FILE_OVERWRITE_IF
+        FILE_SUPERSEDE | FILE_CREATE | FILE_OVERWRITE | FILE_OVERWRITE_IF
     )
 }
 
@@ -716,6 +730,17 @@ stackable_hooks::hook! {
                 // in `crates/ah-cli/tests/sandbox_path_classes.rs`.
                 if super::is_outside_workspace_fs_path(&raw_path)
                     && !super::is_carveout(&raw_path)
+                    // `mkdir -p` into the workspace walks its ancestors
+                    // (the drive root, then each parent) with
+                    // FILE_CREATE + FILE_DIRECTORY_FILE.  Those all
+                    // exist, so the real call answers
+                    // STATUS_OBJECT_NAME_COLLISION and the recursive
+                    // mkdir continues; denying them instead breaks every
+                    // `mkdir -p` / `create_dir_all` that targets the
+                    // workspace.  Nothing can be created here - the
+                    // workspace root exists, hence so does every
+                    // ancestor.  See `is_workspace_ancestor_dir`.
+                    && !super::is_workspace_ancestor_dir(&raw_path)
                 {
                     let disposition_writes = nt_disposition_forces_write(CreateDisposition);
                     let access_writes = (DesiredAccess & M4_WRITE_ACCESS_MASK) != 0;
@@ -819,6 +844,17 @@ stackable_hooks::hook! {
                 // workspace unless the target is a carveout.
                 if super::is_outside_workspace_fs_path(&raw_path)
                     && !super::is_carveout(&raw_path)
+                    // `mkdir -p` into the workspace walks its ancestors
+                    // (the drive root, then each parent) with
+                    // FILE_CREATE + FILE_DIRECTORY_FILE.  Those all
+                    // exist, so the real call answers
+                    // STATUS_OBJECT_NAME_COLLISION and the recursive
+                    // mkdir continues; denying them instead breaks every
+                    // `mkdir -p` / `create_dir_all` that targets the
+                    // workspace.  Nothing can be created here - the
+                    // workspace root exists, hence so does every
+                    // ancestor.  See `is_workspace_ancestor_dir`.
+                    && !super::is_workspace_ancestor_dir(&raw_path)
                     && (DesiredAccess & M4_WRITE_ACCESS_MASK) != 0
                 {
                     log_hook_str(

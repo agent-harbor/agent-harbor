@@ -121,17 +121,19 @@ impl WinFspHost {
     ///
     /// The host receives `--workspace-root <ws>` so its
     /// `FsConfig::for_workspace`-derived defaults (HostFs backstore at
-    /// `<ws>/.ah/backstore`, overlay enabled, materialization=Eager;
-    /// see `specs/Public/Configuration.md` § "[agentfs]") line up with
-    /// the AH-side workspace.  When workspace detection fails (no VCS
-    /// in scope), the host falls back to its own CWD-based detection.
+    /// `agentfs_core::config::default_backstore_root(<ws>)` — a per-user
+    /// directory OUTSIDE the workspace — overlay enabled,
+    /// materialization=Lazy; see `specs/Public/Configuration.md`
+    /// § "[agentfs]") line up with the AH-side workspace.  When
+    /// workspace detection fails (no VCS in scope), the host falls back
+    /// to its own CWD-based detection.
     ///
     /// Env-var overrides forwarded to the host (intended for the
     /// bench harness; not part of any stable API):
     /// - `AH_AGENTFS_BACKSTORE` — `hostfs` (default) or `in-memory`
     /// - `AH_AGENTFS_BACKSTORE_ROOT` — path; only meaningful when
     ///   the backstore mode is `hostfs`.  Defaults to
-    ///   `<workspace>/.ah/backstore`.
+    ///   `agentfs_core::config::default_backstore_root(<workspace>)`.
     /// - `AH_AGENTFS_MATERIALIZATION` — `lazy` (default) or `eager`
     pub fn start_at_default() -> Result<Self> {
         Self::start_at_default_with_workspace(None)
@@ -532,6 +534,11 @@ fn prepare_mount_point(mount_point: &Path) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("mount point {} has no parent", mount_point.display()))?;
     std::fs::create_dir_all(parent)
         .with_context(|| format!("creating parent {}", parent.display()))?;
+    // MUST come before the `read_dir` probe below: a dangling mount-point
+    // junction reports `ErrorKind::NotFound` from every path-following API,
+    // so `read_dir` would classify it as "nothing here" and let the caller
+    // walk into an unmountable path.  See the function's own doc comment.
+    remove_dangling_mount_point_link(mount_point)?;
     match std::fs::read_dir(mount_point) {
         Ok(mut it) => {
             if it.next().is_some() {
@@ -552,6 +559,121 @@ fn prepare_mount_point(mount_point: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => { /* expected */ }
         Err(error) => return Err(error.into()),
     }
+    Ok(())
+}
+
+/// Remove a **dangling reparse point** (WinFsp directory mount point)
+/// left behind at `mount_point`, if there is one.
+///
+/// # The failure this exists to prevent
+///
+/// WinFsp mounts a filesystem onto a *directory* by creating that
+/// directory and stamping it with an `IO_REPARSE_TAG_MOUNT_POINT`
+/// reparse point naming the volume device it just created
+/// (`\Device\Volume{GUID}\`) — see
+/// <https://github.com/winfsp/winfsp/blob/master/src/dll/mount.c>
+/// (`FspMountSet_Directory`).  On an orderly unmount, and also when the
+/// host process is merely killed, the FSD reverses that.  It cannot
+/// reverse it when the operating system stops running underneath it:
+/// after a bugcheck, a hard reset or a power loss, the NTFS reparse
+/// point survives the reboot but the volume it names does not.
+///
+/// What is left is a directory entry that enumerates fine from its
+/// parent but that **nothing can open**: every path-following operation
+/// resolves the reparse target, fails to find `\Device\Volume{…}`, and
+/// returns `STATUS_OBJECT_PATH_NOT_FOUND` (0xC000003A).
+///
+/// The trap is that Rust maps the Win32 spelling of that
+/// (`ERROR_PATH_NOT_FOUND`, 3) to [`std::io::ErrorKind::NotFound`], the
+/// very same kind it reports for a path that genuinely does not exist.
+/// [`prepare_mount_point`] therefore used to conclude "nothing here,
+/// nothing to clean up" and hand the path straight to WinFsp, which died
+/// on `FspFileSystemSetMountPoint` with a bare
+///
+/// ```text
+/// Error: 0xD000003A
+/// ```
+///
+/// (`HRESULT_FROM_NT(STATUS_OBJECT_PATH_NOT_FOUND)` — the `0x1000_0000`
+/// FACILITY_NT bit over `0xC000003A`), and the sandbox reported only
+/// "exited before the control socket was ready".
+///
+/// # Why this is safe
+///
+/// * [`std::fs::symlink_metadata`] opens with
+///   `FILE_FLAG_OPEN_REPARSE_POINT`, so it inspects the link itself and
+///   succeeds where `metadata`/`read_dir` fail — that is exactly what
+///   distinguishes "dangling link" from "absent".
+/// * We only remove the entry once we have *confirmed* it is
+///   unreachable.  A **live** WinFsp mount is also a reparse point, but
+///   it opens fine, so it falls through to `prepare_mount_point`'s
+///   existing non-empty check and is never touched here.
+/// * [`std::fs::remove_dir`] on a junction unlinks the junction only; it
+///   never recurses into, or deletes, whatever the junction named.  (The
+///   target is a dead volume device in the real case anyway.)
+fn remove_dangling_mount_point_link(mount_point: &Path) -> Result<()> {
+    // `symlink_metadata` does not follow the reparse point, so it tells
+    // us whether an entry exists at all.
+    let link_meta = match std::fs::symlink_metadata(mount_point) {
+        Ok(meta) => meta,
+        // Genuinely absent (or a parent component is missing) — nothing
+        // to clean up.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "inspecting existing mount point {} (symlink_metadata)",
+                    mount_point.display()
+                )
+            });
+        }
+    };
+    if !link_meta.file_type().is_symlink() {
+        // A plain directory or file: not our business here.  The caller's
+        // empty/non-empty handling covers it.
+        return Ok(());
+    }
+
+    // It IS a reparse point.  Is it still traversable?  If yes it is a
+    // live mount (or a healthy junction the operator put there on
+    // purpose) and we must not disturb it.
+    match std::fs::metadata(mount_point) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => { /* dangling */ }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "probing reparse point at mount point {}",
+                    mount_point.display()
+                )
+            });
+        }
+    }
+
+    let target = std::fs::read_link(mount_point)
+        .map(|t| t.display().to_string())
+        .unwrap_or_else(|_| "<unreadable>".to_string());
+    tracing::warn!(
+        mount = %mount_point.display(),
+        %target,
+        "removing stale WinFsp mount-point reparse point left by an unclean \
+         shutdown; its target volume no longer exists"
+    );
+    // `remove_dir` unlinks a junction/directory-symlink without touching
+    // its target.  Fall back to `remove_file` for a *file* symlink, which
+    // is not a shape WinFsp produces but is cheap to tolerate.
+    std::fs::remove_dir(mount_point)
+        .or_else(|_| std::fs::remove_file(mount_point))
+        .with_context(|| {
+            format!(
+                "removing stale mount-point reparse point {} -> {target}. It is a \
+                 dangling junction whose target volume is gone (left behind when the \
+                 machine stopped without letting the WinFsp FSD clean up), and it makes \
+                 every open of that path fail with STATUS_OBJECT_PATH_NOT_FOUND \
+                 (0xC000003A)",
+                mount_point.display()
+            )
+        })?;
     Ok(())
 }
 
@@ -996,6 +1118,205 @@ mod workspace_root_tests {
             nested_canon,
             "an explicit workspace/repo must be honored verbatim, never \
              re-derived from CWD"
+        );
+    }
+}
+
+/// Regression tests for stale WinFsp mount points.
+///
+/// A directory mount point is an NTFS reparse point naming the WinFsp
+/// volume device.  When the machine stops without letting the WinFsp FSD
+/// clean up (bugcheck / hard reset / power loss) the reparse point
+/// survives the reboot and the volume does not, leaving a **dangling
+/// junction** at the canonical mount path
+/// (`%LOCALAPPDATA%\AgentHarbor\agentfs`).
+///
+/// Observed failure before the fix — a single opaque line in
+/// `target/release/agentfs-winfsp-host.log`:
+///
+/// ```text
+/// Error: 0xD000003A
+/// ```
+///
+/// `0xD000003A` is `HRESULT_FROM_NT(STATUS_OBJECT_PATH_NOT_FOUND)`,
+/// raised by `FspFileSystemSetMountPoint`, and it surfaced to the user
+/// only as "agentfs-winfsp-host (pid N) exited before the control socket
+/// was ready".
+#[cfg(all(test, windows))]
+mod stale_mount_point_tests {
+    use super::{prepare_mount_point, remove_dangling_mount_point_link};
+    use std::path::{Path, PathBuf};
+
+    /// Build a dangling directory junction at `<dir>/link`.
+    ///
+    /// A junction to a since-deleted directory reproduces the *exact*
+    /// failure mode of a junction to a since-deleted volume device — both
+    /// resolve to `STATUS_OBJECT_PATH_NOT_FOUND` on every path-following
+    /// open — while needing no WinFsp mount, no reboot, and no
+    /// privileges.  `mklink /J` creates junctions without
+    /// `SeCreateSymbolicLinkPrivilege` (unlike `std::os::windows::fs::
+    /// symlink_dir`, which needs Developer Mode or elevation).
+    fn dangling_junction(dir: &Path) -> PathBuf {
+        let target = dir.join("gone");
+        let link = dir.join("link");
+        std::fs::create_dir_all(&target).expect("create junction target");
+        let status = std::process::Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+        std::fs::remove_dir(&target).expect("remove junction target");
+        link
+    }
+
+    /// The trap itself, pinned so nobody "simplifies"
+    /// [`remove_dangling_mount_point_link`] back to a `metadata` /
+    /// `read_dir` probe.
+    ///
+    /// Windows reports `ERROR_PATH_NOT_FOUND` (3) for a traversal through
+    /// a dead reparse target, and Rust maps it to the same
+    /// [`std::io::ErrorKind::NotFound`] it uses for a path that is simply
+    /// absent.  Only `symlink_metadata` (which opens with
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`) can tell the two apart.
+    #[test]
+    fn dangling_junction_is_indistinguishable_from_absent_via_metadata() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let link = dangling_junction(tmp.path());
+
+        assert_eq!(
+            std::fs::metadata(&link).map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "a dangling reparse point must look absent to `metadata` — that is \
+             the whole reason `prepare_mount_point` needs `symlink_metadata`"
+        );
+        assert_eq!(
+            std::fs::read_dir(&link).map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "…and equally absent to `read_dir`"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("symlink_metadata must still see the link itself")
+                .file_type()
+                .is_symlink(),
+            "symlink_metadata is the only probe that distinguishes a dangling \
+             reparse point from an absent path"
+        );
+    }
+
+    /// The regression: `prepare_mount_point` must leave the path
+    /// genuinely free for `FspFileSystemSetMountPoint` to claim.
+    ///
+    /// Before the fix it returned `Ok(())` with the dangling junction
+    /// still in place, and the host died with `Error: 0xD000003A`.
+    #[test]
+    fn prepare_mount_point_clears_a_dangling_mount_point_junction() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let link = dangling_junction(tmp.path());
+
+        prepare_mount_point(&link).expect("prepare_mount_point must clear a stale mount point");
+
+        match std::fs::symlink_metadata(&link) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            other => panic!(
+                "stale mount-point junction {} survived prepare_mount_point \
+                 ({other:?}). WinFsp's FspFileSystemSetMountPoint then fails with \
+                 STATUS_OBJECT_PATH_NOT_FOUND (0xC000003A, surfaced as HRESULT \
+                 0xD000003A) and the host exits before the control file appears.",
+                link.display(),
+            ),
+        }
+    }
+
+    /// A junction whose target is alive is a **live mount** as far as we
+    /// can tell, and must survive untouched — removing it would tear down
+    /// a mount another host is serving.
+    #[test]
+    fn live_reparse_point_is_left_alone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("live-target");
+        let link = tmp.path().join("live-link");
+        std::fs::create_dir_all(&target).expect("create live target");
+        let status = std::process::Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        remove_dangling_mount_point_link(&link)
+            .expect("a traversable reparse point is not an error");
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "a LIVE reparse point was deleted; that would unmount a filesystem \
+             another agentfs-winfsp-host is currently serving"
+        );
+    }
+
+    /// Removing the junction must never touch what it pointed at.  (In
+    /// the real case the target is a dead volume device, but a
+    /// `remove_dir_all`-style implementation would be catastrophic on a
+    /// junction that still resolves to real data.)
+    #[test]
+    fn clearing_a_junction_does_not_delete_its_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("payload");
+        let link = tmp.path().join("mnt");
+        std::fs::create_dir_all(&target).expect("create target");
+        std::fs::write(target.join("keep.txt"), b"precious").expect("seed target");
+        let status = std::process::Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+
+        // `remove_dir` on a junction unlinks the junction only.
+        std::fs::remove_dir(&link).expect("remove junction");
+        assert!(
+            target.join("keep.txt").exists(),
+            "unlinking a junction deleted its target's contents"
+        );
+    }
+
+    /// An ordinary empty leftover directory keeps its existing handling
+    /// (removed so WinFsp can claim the leaf), and a non-empty one still
+    /// refuses loudly.  Pinned so the new reparse-point branch cannot
+    /// swallow either case.
+    #[test]
+    fn plain_directories_keep_their_existing_handling() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let empty = tmp.path().join("empty-leftover");
+        std::fs::create_dir_all(&empty).expect("create empty leftover");
+        prepare_mount_point(&empty).expect("empty leftover must be reclaimed");
+        assert!(!empty.exists(), "empty leftover mount dir was not removed");
+
+        let occupied = tmp.path().join("occupied");
+        std::fs::create_dir_all(&occupied).expect("create occupied");
+        std::fs::write(occupied.join("data.txt"), b"x").expect("seed occupied");
+        let err = prepare_mount_point(&occupied)
+            .expect_err("a non-empty mount point must still be refused");
+        assert!(
+            err.to_string().contains("not empty"),
+            "unexpected error for a non-empty mount point: {err}"
+        );
+        assert!(
+            occupied.join("data.txt").exists(),
+            "refusing a non-empty mount point must not delete anything"
         );
     }
 }
