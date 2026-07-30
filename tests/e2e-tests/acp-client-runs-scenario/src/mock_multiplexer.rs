@@ -34,7 +34,10 @@ use std::collections::HashMap;
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sysinfo::{Pid as SysPid, ProcessStatus, Signal as ProcessSignal, System};
+use sysinfo::{
+    Pid as SysPid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal as ProcessSignal,
+    System,
+};
 use tracing::{debug, info, warn};
 use wait_timeout::ChildExt;
 
@@ -49,7 +52,12 @@ struct ProcessIdentity {
 }
 
 fn snapshot_process_tree(root_pid: u32) -> Vec<ProcessIdentity> {
-    let system = System::new_all();
+    // Parent, start-time, and status data are part of sysinfo's minimal process
+    // refresh. Avoid collecting CPU, memory, executable, and environment data
+    // for every host process: a loaded development machine can have thousands
+    // of entries, and cleanup must remain bounded independently of that count.
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
     let root = SysPid::from_u32(root_pid);
     let Some(root_process) = system.process(root) else {
         return Vec::new();
@@ -92,8 +100,25 @@ fn snapshot_process_tree(root_pid: u32) -> Vec<ProcessIdentity> {
     identities
 }
 
-fn surviving_processes(identities: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
-    let system = System::new_all();
+fn refresh_identity_processes(system: &mut System, identities: &[ProcessIdentity]) {
+    let pids = identities
+        .iter()
+        .map(|identity| SysPid::from_u32(identity.pid))
+        .collect::<Vec<_>>();
+    if pids.is_empty() {
+        return;
+    }
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        true,
+        ProcessRefreshKind::new(),
+    );
+}
+
+fn surviving_processes_from(
+    system: &System,
+    identities: &[ProcessIdentity],
+) -> Vec<ProcessIdentity> {
     identities
         .iter()
         .copied()
@@ -106,8 +131,16 @@ fn surviving_processes(identities: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
         .collect()
 }
 
+#[cfg(test)]
+fn surviving_processes(identities: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
+    let mut system = System::new();
+    refresh_identity_processes(&mut system, identities);
+    surviving_processes_from(&system, identities)
+}
+
 fn signal_processes(identities: &[ProcessIdentity], signal: ProcessSignal) {
-    let system = System::new_all();
+    let mut system = System::new();
+    refresh_identity_processes(&mut system, identities);
     for identity in identities {
         if identity.pid <= 1 || identity.pid == std::process::id() {
             warn!(
@@ -129,8 +162,10 @@ fn signal_processes(identities: &[ProcessIdentity], signal: ProcessSignal) {
 
 fn wait_for_processes(identities: &[ProcessIdentity], timeout: Duration) -> Vec<ProcessIdentity> {
     let deadline = Instant::now() + timeout;
+    let mut system = System::new();
     loop {
-        let survivors = surviving_processes(identities);
+        refresh_identity_processes(&mut system, identities);
+        let survivors = surviving_processes_from(&system, identities);
         if survivors.is_empty() || Instant::now() >= deadline {
             return survivors;
         }
@@ -595,6 +630,15 @@ mod tests {
             "spawned pane root must be inspectable; {}",
             log_hint()
         );
+        let mut targeted_system = System::new();
+        refresh_identity_processes(&mut targeted_system, &identities);
+        let caller_pid = SysPid::from_u32(std::process::id());
+        assert!(
+            targeted_system.process(caller_pid).is_none(),
+            "known-process refresh must not scan unrelated caller PID {}; {}",
+            caller_pid.as_u32(),
+            log_hint()
+        );
 
         let cleanup_started = Instant::now();
         let cleanup_result = mux.kill_all_processes();
@@ -606,8 +650,9 @@ mod tests {
         std::fs::write(
             &log_path,
             format!(
-                "test=test_mock_multiplexer_spawns_processes\ntracked={:?}\ncleanup_elapsed={cleanup_elapsed:?}\ncleanup_result={cleanup_result:?}\nsurvivors={survivors:?}\n",
-                identities.iter().map(|identity| identity.pid).collect::<Vec<_>>()
+                "test=test_mock_multiplexer_spawns_processes\ntracked={:?}\ntargeted_processes={}\ncleanup_elapsed={cleanup_elapsed:?}\ncleanup_result={cleanup_result:?}\nsurvivors={survivors:?}\n",
+                identities.iter().map(|identity| identity.pid).collect::<Vec<_>>(),
+                targeted_system.processes().len(),
             ),
         )
         .expect("write mock multiplexer cleanup diagnostics");
