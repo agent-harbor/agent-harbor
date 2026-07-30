@@ -65,7 +65,9 @@
   `.ci-skipped-tests/` before and after, and quote the counts in the
   milestone verification block.
 
-* M0: Audit and the macOS fixes it justified
+* Milestones
+
+** M0: Audit and the macOS fixes it justified
   :PROPERTIES:
   :status: completed
   :depends_on:
@@ -95,9 +97,9 @@
     - =crates/agentfs/src/modes/fskit.rs=
     - =scripts/system-swift-build.sh=
 
-* M1: Thinness measurement harness
+** M1: Thinness measurement harness
   :PROPERTIES:
-  :status: pending
+  :status: planned
   :depends_on:
   :END:
 
@@ -111,7 +113,7 @@
     - test_name: adapter_swallow_count_does_not_regress
       file: TBD (suggest crates/agentfs-core/tests/ or a cargo-test-catalog check)
       description: Parses each adapter for discarded core results and compares against the recorded baseline; fails on increase.
-      status: planned
+      status: pending
 
 *** Implementation Details
     Counting must include the Swift adapter, which `cargo test` cannot
@@ -119,9 +121,9 @@
     script over the Swift source, invoked from a Rust test, is
     sufficient; perfection in parsing is not required, monotonicity is.
 
-* M2: WinFsp adapter — delete the second implementation (WINDOWS)
+** M2: WinFsp adapter — delete the second implementation (WINDOWS)
   :PROPERTIES:
-  :status: pending
+  :status: planned
   :depends_on: M1
   :END:
 
@@ -136,16 +138,16 @@
     - test_name: TBD — existing windows_sandbox_agentfs_* integration tests must stay green
       file: crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs
       description: Behaviour-preserving refactor; the WinFsp CI runner mounts on Z: and exercises these end-to-end.
-      status: planned
+      status: pending
 
 *** Outstanding Tasks
     Must be executed and validated on Windows. Sequence the error-table
     unification FIRST — it is small, it is pure cleanup, and it makes
     the policy move reviewable.
 
-* M3: FUSE adapter — one identity scheme, not two (LINUX)
+** M3: FUSE adapter — one identity scheme, not two (LINUX)
   :PROPERTIES:
-  :status: pending
+  :status: planned
   :depends_on: M1
   :END:
 
@@ -159,7 +161,7 @@
     - test_name: TBD — an inode-disjointness property test
       file: crates/agentfs-fuse-host/src/adapter.rs (tests section)
       description: Asserts the two schemes cannot collide, or that only one scheme is live.
-      status: planned
+      status: pending
 
 *** Outstanding Tasks
     Must be executed on Linux, where FUSE actually runs. NOTE the audit
@@ -167,9 +169,9 @@
     FUSE case is a silent skip — do not attempt to validate this on
     macOS.
 
-* M4: Overlay corpus across all transports
+** M4: Overlay corpus across all transports
   :PROPERTIES:
-  :status: pending
+  :status: planned
   :depends_on: M2, M3, M5
   :END:
 
@@ -183,9 +185,9 @@
     - test_name: test_overlay_read_lower, test_overlay_copy_up, test_overlay_whiteout, test_overlay_readdir_merge, test_overlay_recreate, test_overlay_metadata_mutation, test_overlay_comprehensive
       file: crates/agentfs/tests/shared_fs_tests.rs
       description: Each must pass on interpose + fuse + fskit (+ winfsp on Windows), with the skip report showing no new skips.
-      status: planned
+      status: pending
 
-* M5: FSKit overlay lower-read defect (MACOS, BLOCKED)
+** M5: FSKit overlay lower-read defect (MACOS, BLOCKED)
   :PROPERTIES:
   :status: blocked
   :depends_on: M0
@@ -292,9 +294,9 @@
     because `codesign -d --entitlements -` emits a blob that
     `codesign` then accepts "blindly".
 
-* M6: Make skips visible
+** M6: Make skips visible
   :PROPERTIES:
-  :status: pending
+  :status: planned
   :depends_on:
   :END:
 
@@ -308,4 +310,4 @@
     - test_name: TBD
       file: crates/agentfs/tests/shared_fs_tests.rs
       description: A run with a deliberately unavailable transport must report it prominently, and must fail when that transport is required.
-      status: planned
+      status: pending
