@@ -1256,7 +1256,11 @@ async fn run_overlay_fs_test(
 ///   * (as of 2026-07-30 two causes are FIXED — see M5 in
 ///     specs/Public/AgentFS/Adapter-Thinning.milestones.org — and the residual
 ///     symptom is now CROSS-FILE CONTENT ALIASING, not zeros: reading
-///     lower_only.txt returns lower_file.txt's bytes)
+///     lower_only.txt returns lower_file.txt's bytes). As of the same day
+///     read_lower and copy_up PASS on FSKit; the residual four are
+///     recreate/metadata_mutation (unlink leaves an upper node behind, so a
+///     deleted pass-through file is resurrected) and readdir_merge/comprehensive
+///     (mount-root readdir does not merge the lower layer).
 ///   * `af_resolve_id` then reports NotFound for lower-only paths
 ///     (extension log: `lookupItem: af_resolve_id failed ..., error: 2`), so
 ///   * items get no identity and the kernel — which already cached the size from

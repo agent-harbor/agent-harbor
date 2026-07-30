@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Start with M1 (measurement harness) — every later milestone is scored against it, and without a number "thin" stays an opinion. M2 (WinFSP) is the largest single win and is independent of M3 (FUSE), so the Windows and Linux agents can run in parallel from the moment M1 lands. M5 (FSKit overlay defect) is macOS-only and currently BLOCKED on an unisolated root cause — see its notes before picking it up.
   :last_updated: 2026-07-30
-  :current_milestone: M0 completed 2026-07-30. M5 partially advanced the same day: two product bugs fixed (missing InMemory marker; af_resolve_id lower fallback missing from the Regular/mount-root arm), copy_up now passes, and the residual symptom changed from zero-fill to cross-file content aliasing. M1-M4, M6 open; M5 still blocked.
+  :current_milestone: M0 completed 2026-07-30. M5 substantially advanced the same day: THREE bugs fixed (missing InMemory marker; af_resolve_id lower fallback missing from the Regular/mount-root arm; SwiftPM shipping stale Rust). FSKit overlay corpus 15/21 -> 17/21 — read_lower and copy_up now pass. Four cases remain, with concrete leads. M1-M4, M6 open.
   :executive_summary: The design says the platform adapters (FUSE, WinFsp, FSKit) are thin layers that delegate semantics to the shared `FsCore`. An audit on 2026-07-30 found they are not, that the drift is unmeasured, and that the drift is exactly where recent defects came from. FSKit carried ~2.7k lines of Swift plus a ~4.7k-line FFI translation layer no other adapter traverses, and five sites where a core failure was discarded or logged-and-ignored — one of which aliased every overlay pass-through file onto a single kernel vnode, and could hand back a file handle belonging to a different file. WinFsp is the least thin of the three: its own 172-line fork of the path classifier, ~240 lines of adapter-side policy, TWO divergent error tables, and 20 `std::fs` call sites doing host I/O that never reaches the core. FUSE is the thinnest but carries an unproven identity-collision risk from two coexisting inode schemes. Crucially the *contract* is right — one synchronization authority in the core, adapters delegate — and this initiative is about restoring adherence to it, not revisiting it.
   :END:
 
@@ -225,15 +225,42 @@
     `should_fallback_to_lower` and DID fall back — that asymmetry between two
     functions on the same path is what produced "right size, wrong data".
 
-    RESIDUAL SYMPTOM (different from the original report): CROSS-FILE CONTENT
-    ALIASING. Reading `lower_only.txt` returns `lower_file.txt`'s bytes
-    (`overlay_ops.rs:156`, expected "DELETE_ME", got "LOWER_CONTENT"). Two
-    distinct lower-only paths are sharing an item or handle. This is the
-    silently-wrong-data hazard the M0 audit predicted from
-    `opensByItem[.invalid]`, now reproducible. Still failing: read_lower,
-    recreate, metadata_mutation, readdir_merge, comprehensive.
+    FIXED #3 — the build shipped stale Rust (see BUILD INTEGRITY below). Once a
+    genuinely fresh binary ran, `read_lower` and `copy_up` PASS: the overlay
+    corpus on FSKit went 15/21 -> 17/21. The earlier "cross-file content
+    aliasing" symptom was a consequence of the stale binary and is gone.
 
-    BUILD-INTEGRITY TRAP, fix this FIRST or you will chase ghosts:
+    STILL FAILING (4), with leads:
+    - `recreate`, `metadata_mutation`: `unlink()` returns 0 but the next
+      `stat()` still succeeds — a deleted pass-through file is RESURRECTED.
+      Traced: `upper_ok` flips false -> true across the read, i.e. opening the
+      file copies it up into an upper node, and the subsequent unlink does not
+      clear that node. The core is NOT at fault:
+      `unlink_of_overlay_passthrough_at_mount_root_stays_deleted`
+      (crates/agentfs-ffi) performs the same sequence in-process and the file
+      stays deleted. Adapter-side `itemCache`/`opensByItem` invalidation was
+      added to `removeItem`/`renameItem` and did NOT resolve it, so look at the
+      unlink path itself for a copied-up pass-through file.
+    - `readdir_merge`, `comprehensive`: mount-root `readdir` does not merge the
+      lower layer (`af_readdir`'s `Root` arm calls `readdir_plus_raw`, which has
+      no overlay union, unlike the `readdir_plus_overlay` used by
+      `opendir_in_branch`).
+
+    BUILD INTEGRITY — ROOT CAUSE FOUND AND FIXED (2026-07-30):
+    SwiftPM links `libs/libagentfs_fskit_unified.a` through linker FLAGS, which
+    creates NO dependency edge on the archive. When only the Rust side changed,
+    SwiftPM considered the executable up to date and SKIPPED the link, so the
+    deploy bundled, signed and installed a binary containing stale Rust —
+    silently, exiting 0. Observed with the link product THREE HOURS older than
+    the archive. This invalidated a long series of "the fix had no effect"
+    conclusions that were really "the fix was never in the binary", and it is
+    the single biggest time sink in this initiative so far.
+    `adapters/macos/xcode/AgentFSKitExtension/build.sh` now compares timestamps
+    and forces the relink ("Rust archive is newer than the Swift link product").
+    If you see an FSKit change apparently having no effect, CHECK FOR THAT LINE
+    before forming any hypothesis.
+
+    HISTORICAL (superseded by the fix above):
     `just deploy-fskit-extension-dev` will happily ship a STALE
     `libagentfs_fskit_unified.a`. Observed: the `.a` was 4 hours older than its
     `agentfs-ffi` sources, and the deploy copied and signed it without warning,
@@ -293,6 +320,53 @@
     bundle swap: doing so silently strips the FSKit entitlement,
     because `codesign -d --entitlements -` emits a blob that
     `codesign` then accepts "blindly".
+
+** M7: Reclaim deleted content in InMemoryBackend (CROSS-PLATFORM)
+  :PROPERTIES:
+  :status: planned
+  :depends_on: M0
+  :END:
+
+   Found while fixing the FSKit capacity defect (see M0). Independent of
+   it, and it outlives that fix: with the ceiling now correct at 20 GiB
+   rather than 64 MiB the symptom takes far longer to appear, but a
+   long-lived mount still ends up returning ENOSPC no matter how much
+   has been deleted.
+
+   `InMemoryBackend::used_bytes` only ever grows. `decrement_refcount`
+   is the function that would shrink it and it has ZERO call sites —
+   nothing releases content when a file is unlinked or a node dropped.
+
+   The blocker is that refcounts do not track every reference, so
+   calling the existing function would be silent DATA LOSS rather than
+   a fix:
+
+   - `allocate` and `clone_cow` increment — the only two callers of
+     `increment_refcount`.
+   - `FsCore::clone_node_cow_recursive`, which is how branch and
+     snapshot creation duplicate a file, builds a fresh
+     `StreamState::shared(stream.content_id, ..)` per stream and never
+     tells the backend. Two branches then share one `ContentId` at
+     refcount 1, so deleting the file in either frees content the other
+     is still reading.
+
+   Both halves must land together — either alone makes things worse:
+
+*** Deliverables
+    - [ ] `StorageBackend::retain(ContentId)` / `release(ContentId)`, defaulting to no-ops so capacity-unaware backends are unaffected
+    - [ ] Call `retain` on EVERY path that duplicates a `ContentId` into a new `StreamState`. `clone_node_cow_recursive` is the known one; audit for others before relying on it — a missed path is the corrupting direction, not the leaking one
+    - [ ] Call `release` where content ownership ends: `unlink` once `remaining_links == 0 && !has_open_handles`, last-close of a handle to a deleted file, and the losing clone in `ensure_stream_cow`'s race check (vfs.rs, where the leak is already acknowledged in a comment)
+    - [ ] Drop the `#[allow(dead_code)]` on `decrement_refcount`
+
+*** Verification
+    - test_name: TBD
+      file: crates/agentfs-core/src/storage.rs
+      description: Writing N bytes, deleting the file, and writing N bytes again must succeed against a backend whose capacity is only slightly above N — today the second write fails with NoSpace.
+      status: pending
+    - test_name: TBD
+      file: crates/agentfs-core/src/vfs.rs
+      description: Content shared by two branches must survive deletion in one of them; read the file back through the other branch and compare bytes. This is the regression that makes the naive fix dangerous.
+      status: pending
 
 ** M6: Make skips visible
   :PROPERTIES:

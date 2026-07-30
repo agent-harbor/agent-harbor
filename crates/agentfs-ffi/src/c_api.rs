@@ -2635,6 +2635,60 @@ pub unsafe extern "C" fn af_init_device_allocator(
     AfResult::AfOk
 }
 
+/// Set the aggregate capacity, in bytes, that the storage backend enforces
+/// and that `statfs` advertises.
+///
+/// The user-space (InMemory) counterpart of `af_init_device_allocator`: an
+/// adapter that mounts a volume of a known size calls exactly one of the two,
+/// depending on which backstore the mount selected, so the volume's advertised
+/// size always matches the limit the core enforces.
+///
+/// Passing 0 means "no limit".
+///
+/// Returns `AfErrUnsupported` when the active backend does not enforce a
+/// capacity (e.g. the device allocator, whose capacity is fixed at init).
+#[no_mangle]
+pub unsafe extern "C" fn af_set_memory_limit(fs: AfFs, max_bytes: u64) -> AfResult {
+    tracing::info!("af_set_memory_limit: fs={}, max_bytes={}", fs, max_bytes);
+
+    let core = match get_core(fs) {
+        Some(c) => c,
+        None => {
+            tracing::error!("af_set_memory_limit: fs handle {} not found", fs);
+            return AfResult::AfErrInval;
+        }
+    };
+
+    let limit = if max_bytes == 0 {
+        None
+    } else {
+        Some(max_bytes)
+    };
+    match core.set_memory_limit(limit) {
+        Ok(()) => AfResult::AfOk,
+        Err(e) => fs_error_to_af_result(&e),
+    }
+}
+
+/// Aggregate capacity, in bytes, that the active storage backend enforces.
+///
+/// Adapters report this as the volume size so that the space a volume
+/// advertises and the space the core will actually hand out are the same
+/// number by construction, rather than two constants maintained separately.
+///
+/// Returns 0 for an unknown handle, and `u64::MAX` when the backend enforces
+/// no limit.
+#[no_mangle]
+pub unsafe extern "C" fn af_capacity_bytes(fs: AfFs) -> u64 {
+    match get_core(fs) {
+        Some(core) => core.capacity_bytes().unwrap_or(u64::MAX),
+        None => {
+            tracing::error!("af_capacity_bytes: fs handle {} not found", fs);
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2649,6 +2703,92 @@ mod tests {
         assert_eq!(result as i32, 0, "af_fs_create should succeed");
         assert!(handle > 0, "handle should be non-zero");
         handle
+    }
+
+    /// A volume must never advertise more space than the core will hand out.
+    ///
+    /// Regression test for an FSKit mount that reported 20 GiB free through
+    /// `statfs` while its core enforced a hardcoded 64 MiB ceiling: ordinary
+    /// writes and truncates failed with ENOSPC on a volume `df` called empty,
+    /// and `test_large_file_ops2` failed at "truncate to 10MB" for the
+    /// InMemory backstore while the BumpAllocator case passed.
+    ///
+    /// Asserts the invariant rather than any particular number, so it also
+    /// fails if the two values are ever wired to separate sources again.
+    #[test]
+    fn advertised_capacity_matches_the_enforced_limit() {
+        let fs = create_test_fs();
+
+        let capacity = 8 * 1024 * 1024u64;
+        assert_eq!(
+            unsafe { af_set_memory_limit(fs, capacity) } as i32,
+            0,
+            "af_set_memory_limit must succeed for the InMemory backstore"
+        );
+        assert_eq!(
+            unsafe { af_capacity_bytes(fs) },
+            capacity,
+            "the capacity reported to adapters must be the one just set"
+        );
+
+        // Writing within the limit succeeds...
+        let path = CString::new("/within.bin").unwrap();
+        let options = CString::new(r#"{"read":true,"write":true,"create":true}"#).unwrap();
+        let mut handle = 0u64;
+        assert_eq!(
+            unsafe { af_open(fs, 1, path.as_ptr(), options.as_ptr(), &mut handle) } as i32,
+            0,
+            "creating a file must succeed"
+        );
+        assert_eq!(
+            unsafe { af_truncate(fs, 1, path.as_ptr(), capacity / 2) } as i32,
+            0,
+            "a truncate well inside the advertised capacity must succeed — this is \
+             the operation that failed with ENOSPC when the enforced limit was \
+             unrelated to the advertised one"
+        );
+        assert_eq!(
+            unsafe { af_close(fs, 1, handle) } as i32,
+            0,
+            "close must succeed"
+        );
+
+        // ...and past it fails, so the advertised figure is not a fiction.
+        let big = CString::new("/beyond.bin").unwrap();
+        let mut h2 = 0u64;
+        assert_eq!(
+            unsafe { af_open(fs, 1, big.as_ptr(), options.as_ptr(), &mut h2) } as i32,
+            0,
+            "creating the second file must succeed"
+        );
+        assert_ne!(
+            unsafe { af_truncate(fs, 1, big.as_ptr(), capacity * 4) } as i32,
+            0,
+            "exceeding the advertised capacity must fail, otherwise the number \
+             adapters publish is meaningless"
+        );
+        assert_eq!(
+            unsafe { af_close(fs, 1, h2) } as i32,
+            0,
+            "close must succeed"
+        );
+    }
+
+    /// `af_set_memory_limit(0)` means "no ceiling".
+    #[test]
+    fn zero_memory_limit_means_unlimited() {
+        let fs = create_test_fs();
+        assert_eq!(
+            unsafe { af_set_memory_limit(fs, 0) } as i32,
+            0,
+            "clearing the limit must succeed"
+        );
+        assert_eq!(
+            unsafe { af_capacity_bytes(fs) },
+            u64::MAX,
+            "an absent ceiling must be reported as unlimited, not as zero — \
+             zero would make adapters advertise a full volume"
+        );
     }
 
     fn do_control_request(fs: u64, request: Request) -> Response {
@@ -2782,6 +2922,198 @@ mod tests {
             &buf[..got as usize],
             b"LOWER_CONTENT",
             "mount-root lower-only file must read real content, not zeros"
+        );
+    }
+
+    /// Deleting an overlay pass-through file at the MOUNT ROOT must make it
+    /// stay deleted.
+    ///
+    /// `unlink` on a lower-only path has no upper node to remove, so it must
+    /// record a WHITEOUT; otherwise the next lookup falls through to the lower
+    /// layer and the file reappears. Observed through FSKit as `unlink()`
+    /// returning 0 while the very next `stat()` still succeeds
+    /// (`overlay_ops.rs` `test_overlay_recreate` / `test_overlay_metadata_mutation`).
+    ///
+    /// Uses mount-root paths deliberately: an earlier probe used
+    /// `/branches/<id>/...` and therefore exercised a different `af_resolve_id`
+    /// arm, which is how a real mount-root defect was missed.
+    #[test]
+    fn unlink_of_overlay_passthrough_at_mount_root_stays_deleted() {
+        let lower = tempfile::tempdir().expect("tempdir");
+        std::fs::write(lower.path().join("lower_only.txt"), b"DELETE_ME").unwrap();
+
+        let fs = create_test_fs();
+        let lower_root = CString::new(lower.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { af_set_overlay_root(fs, lower_root.as_ptr()) } as i32,
+            0,
+            "af_set_overlay_root must succeed"
+        );
+
+        let path = CString::new("/lower_only.txt").unwrap();
+
+        // Visible before deletion.
+        let mut attrs = [0u8; 64];
+        assert_eq!(
+            unsafe { af_getattr(fs, 1, path.as_ptr(), attrs.as_mut_ptr(), attrs.len()) } as i32,
+            0,
+            "the lower-only file must be visible before deletion"
+        );
+
+        assert_eq!(
+            unsafe { af_unlink(fs, 1, path.as_ptr()) } as i32,
+            0,
+            "unlink of a lower-only file must succeed"
+        );
+
+        // And GONE afterwards — this is the assertion that fails through FSKit.
+        let rc =
+            unsafe { af_getattr(fs, 1, path.as_ptr(), attrs.as_mut_ptr(), attrs.len()) } as i32;
+        assert_ne!(
+            rc, 0,
+            "a deleted pass-through file must NOT be resurrected by the lower layer \
+             (unlink must record a whiteout)"
+        );
+
+        let mut node_id = 0u64;
+        let mut parent_id = 0u64;
+        let rrc =
+            unsafe { af_resolve_id(fs, 1, path.as_ptr(), &mut node_id, &mut parent_id) } as i32;
+        assert_ne!(rrc, 0, "af_resolve_id must not resolve a whited-out path");
+    }
+
+    /// Same as `unlink_of_overlay_passthrough_at_mount_root_stays_deleted`, but
+    /// the file is OPENED AND READ before being unlinked.
+    ///
+    /// That single extra step is the whole point of this test. Reading a
+    /// pass-through file copies it up, so the unlink no longer takes
+    /// `FsCore::unlink`'s `Err(NotFound)` arm (which whiteouts unconditionally)
+    /// but the `Ok(...)` arm, whose whiteout is guarded by an extra
+    /// `lower_fs.stat(path)` probe. A regression in that guard resurrects the
+    /// file: `unlink()` returns 0 and the very next `stat()` still succeeds.
+    ///
+    /// The read-free variant above passes even when this one fails, which is why
+    /// it missed the defect that `test_overlay_recreate` and
+    /// `test_overlay_metadata_mutation` were reporting through FSKit — there,
+    /// every realistic access pattern reads before deleting.
+    #[test]
+    fn unlink_after_read_of_overlay_passthrough_stays_deleted() {
+        let lower = tempfile::tempdir().expect("tempdir");
+        std::fs::write(lower.path().join("lower_only.txt"), b"DELETE_ME").unwrap();
+
+        let fs = create_test_fs();
+        let lower_root = CString::new(lower.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { af_set_overlay_root(fs, lower_root.as_ptr()) } as i32,
+            0,
+            "af_set_overlay_root must succeed"
+        );
+
+        let path = CString::new("/lower_only.txt").unwrap();
+
+        // Read it first — this is what copies the file up into the upper layer.
+        let options = CString::new(r#"{"read":true,"write":false}"#).unwrap();
+        let mut handle = 0u64;
+        assert_eq!(
+            unsafe { af_open(fs, 1, path.as_ptr(), options.as_ptr(), &mut handle) } as i32,
+            0,
+            "opening a lower-only file for read must succeed"
+        );
+        let mut buf = [0u8; 32];
+        let mut got = 0u32;
+        assert_eq!(
+            unsafe {
+                af_read(
+                    fs,
+                    1,
+                    handle,
+                    0,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut got,
+                )
+            } as i32,
+            0,
+            "reading a lower-only file must succeed"
+        );
+        assert_eq!(
+            &buf[..got as usize],
+            b"DELETE_ME",
+            "read must return the lower bytes"
+        );
+        assert_eq!(
+            unsafe { af_close(fs, 1, handle) } as i32,
+            0,
+            "close must succeed"
+        );
+
+        assert_eq!(
+            unsafe { af_unlink(fs, 1, path.as_ptr()) } as i32,
+            0,
+            "unlink of a read-then-deleted lower-only file must succeed"
+        );
+
+        let mut attrs = [0u8; 64];
+        let rc =
+            unsafe { af_getattr(fs, 1, path.as_ptr(), attrs.as_mut_ptr(), attrs.len()) } as i32;
+        assert_ne!(
+            rc, 0,
+            "a pass-through file that was READ before being deleted must stay deleted; \
+             copy-up on read must not defeat the unlink whiteout"
+        );
+
+        // And it must be re-creatable afterwards, with the NEW content winning
+        // over the lower layer's — the `test_overlay_recreate` scenario.
+        let create_opts = CString::new(r#"{"read":true,"write":true,"create":true}"#).unwrap();
+        let mut h2 = 0u64;
+        assert_eq!(
+            unsafe { af_open(fs, 1, path.as_ptr(), create_opts.as_ptr(), &mut h2) } as i32,
+            0,
+            "re-creating a whited-out path must succeed"
+        );
+        let fresh = b"RECREATED";
+        let mut written = 0u32;
+        assert_eq!(
+            unsafe {
+                af_write(
+                    fs,
+                    1,
+                    h2,
+                    0,
+                    fresh.as_ptr(),
+                    fresh.len() as u32,
+                    &mut written,
+                )
+            } as i32,
+            0,
+            "writing the re-created file must succeed"
+        );
+        let mut buf2 = [0u8; 32];
+        let mut got2 = 0u32;
+        assert_eq!(
+            unsafe {
+                af_read(
+                    fs,
+                    1,
+                    h2,
+                    0,
+                    buf2.as_mut_ptr(),
+                    buf2.len() as u32,
+                    &mut got2,
+                )
+            } as i32,
+            0,
+            "reading back the re-created file must succeed"
+        );
+        assert_eq!(
+            &buf2[..got2 as usize],
+            fresh,
+            "the re-created file must return its OWN content, not the lower layer's"
+        );
+        assert_eq!(
+            unsafe { af_close(fs, 1, h2) } as i32,
+            0,
+            "close must succeed"
         );
     }
 

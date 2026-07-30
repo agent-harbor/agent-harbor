@@ -5259,15 +5259,58 @@ impl FsCore {
     }
 
     // Statistics
+    /// Set the storage backend's aggregate capacity, in bytes.
+    ///
+    /// Exists because a mount's true capacity is not known when the core is
+    /// constructed. The FSKit adapter creates an `FsCore` in `loadResource`
+    /// and only afterwards learns the block device's geometry; before this,
+    /// its bridge passed a hardcoded 64 MiB ceiling that had nothing to do
+    /// with the 20 GiB volume the user asked for, so mounts ran out of space
+    /// almost immediately.
+    ///
+    /// `statfs` reports whatever is set here, so the advertised size and the
+    /// enforced limit cannot drift apart.
+    pub fn set_memory_limit(&self, max_bytes: Option<u64>) -> FsResult<()> {
+        self.storage.set_capacity_bytes(max_bytes)
+    }
+
+    /// The aggregate capacity the storage backend enforces, or `None` when it
+    /// enforces none.
+    ///
+    /// This is the single source of truth for "how big is this volume";
+    /// `statfs` and every adapter's volume-statistics call derive their answer
+    /// from it rather than keeping their own constant.
+    ///
+    /// Deliberately does NOT fall back to `config.memory.max_bytes_in_memory`.
+    /// That value is already baked into the backend at construction, so
+    /// consulting it again is redundant — and worse, it would resurrect the
+    /// construction-time figure after an explicit
+    /// `set_memory_limit(None)`, turning "unlimited" back into a stale
+    /// ceiling. For a backend that enforces nothing, reporting the config
+    /// number would advertise a limit no code applies.
+    pub fn capacity_bytes(&self) -> Option<u64> {
+        self.storage.capacity_bytes()
+    }
+
     pub fn stats(&self) -> FsStats {
         let branches = self.branches.lock().unwrap();
         let snapshots = self.snapshots.lock().unwrap();
         let handles = self.handles.lock().unwrap();
 
-        // For now, we only track in-memory storage
-        // TODO: Add actual byte counting when storage backend supports it
-        let bytes_in_memory = 0; // Placeholder
-        let bytes_spilled = 0; // Placeholder
+        // Report the storage backend's own accounting when it keeps exact
+        // figures. Backends that can't answer cheaply return `None` and are
+        // reported as 0, which is what every backend used to report
+        // unconditionally: this was a hardcoded placeholder, and the FSKit
+        // adapter derives its `statfs` free-space figure from it, so `df`
+        // showed a volume as completely empty while it was refusing writes
+        // with ENOSPC.
+        //
+        // `bytes_spilled` stays 0 until a spilling backend exists to report it
+        // (`MemoryPolicy::spill_directory` is plumbed but unimplemented);
+        // there is no accounting to read yet, so inventing one would be worse
+        // than the honest zero.
+        let bytes_in_memory = self.storage.usage_bytes().unwrap_or(0);
+        let bytes_spilled = 0;
 
         FsStats {
             branches: branches.len() as u32,
@@ -11720,12 +11763,18 @@ impl FsCore {
         let _ = pid; // unused in simplified implementation
         let _ = path; // unused in simplified implementation
 
-        // Derive total bytes from the configured memory policy. If unset,
-        // fall back to a generous default so large self-hosting builds
-        // (e.g. agent-harbor's own cargo workspace) don't trip on
-        // `df`-style capacity checks.
+        // Report the capacity the storage backend actually ENFORCES, falling
+        // back to the configured memory policy and then to a generous default
+        // so large self-hosting builds (e.g. agent-harbor's own cargo
+        // workspace) don't trip on `df`-style capacity checks.
+        //
+        // Asking the backend first matters because the capacity can be set
+        // after construction (`StorageBackend::set_capacity_bytes`): the FSKit
+        // adapter only learns its block device's geometry in `loadResource`.
+        // Reading `config` alone reported the stale construction-time value,
+        // so `df` and the allocator disagreed.
         const DEFAULT_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB
-        let total_bytes = self.config.memory.max_bytes_in_memory.unwrap_or(DEFAULT_TOTAL_BYTES);
+        let total_bytes = self.capacity_bytes().unwrap_or(DEFAULT_TOTAL_BYTES);
 
         let block_size: u32 = 4096;
         let total_blocks = total_bytes / block_size as u64;
