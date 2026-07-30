@@ -201,9 +201,38 @@ class AgentFsVolume: FSVolume {
         var handle: UInt64 = 0
         let pid = getCallingPid()
         let optionsJson = "{\"read\":true,\"write\":\(wantsWrite)}"
-        let result = coreQueue.sync {
+        var result = {
             optionsJson.withCString { options_cstr in
                 af_open_by_id(fsHandle, pid, item.attributes.fileID.rawValue, options_cstr, &handle)
+            }
+}()
+
+        if result != 0 && !item.pathBytes.isEmpty {
+            // Opening by identity cannot work for an overlay PASS-THROUGH file:
+            // such a path exists only in the lower layer, so there is no upper
+            // node for an id to name. Only the path-based `af_open` runs
+            // `copy_up_from_lower`, which materializes the lower content into the
+            // upper layer and makes subsequent reads return real bytes.
+            //
+            // Without this fallback a lower-only file opened for read produced a
+            // handle-less item: the kernel had already cached the size from the
+            // read-through `getattr`, so it issued a read for that many bytes,
+            // got nothing back, and zero-filled the range. `ls -l` showed the
+            // right size while `cat` returned NUL bytes — silently wrong data,
+            // not an error. Exposed by the overlay corpus once it was allowed to
+            // run against FSKit (`test_overlay_read_lower` and friends).
+            let byIdResult = result
+            result = {
+                optionsJson.withCString { options_cstr in
+                    withNullTerminatedCStr(item.pathBytes) { cPath in
+                        af_open(fsHandle, pid, cPath, options_cstr, &handle)
+                    }
+                }
+}()
+            if result == 0 {
+                logger.debug(
+                    "obtainHandle: af_open_by_id failed (\(byIdResult)) for a pass-through item; opened by path instead"
+                )
             }
         }
 
@@ -283,6 +312,26 @@ class AgentFsVolume: FSVolume {
     private static let controlRpcXattrBytes = Data("user.afs.rpc".utf8)
     /// Pending control response buffer, keyed by file handle.
     private var controlResponses: [UInt64: Data] = [:]
+    // SYNCHRONIZATION CONTRACT
+    // ------------------------
+    // FsCore is the single synchronization authority for filesystem state: it is
+    // internally thread-safe, and this adapter deliberately does NOT wrap core
+    // calls in a lock of its own. That is the intended design — one authority, no
+    // double-locking, no adapter-side bottleneck — and it puts a standing
+    // obligation on the core NOT to hold a global lock across blocking I/O (see
+    // 96c21c070, where it did, and every mount on the volume wedged).
+    //
+    // A `coreQueue` used to wrap all 37 core call sites. It was declared
+    // `.concurrent`, so `sync` on it ran the block inline and provided NO mutual
+    // exclusion at all — pure ceremony that read like a lock. It actively misled:
+    // 308f0bd05 ("serialize af_resolve_id calls through coreQueue") was a fix
+    // routed through a mechanism that had been a no-op for five weeks. Removed
+    // rather than kept, because a construct reviewers mistake for a lock is worse
+    // than no construct.
+    //
+    // The queues below are DIFFERENT: they are serial and they protect real
+    // adapter-owned state (the item cache, the handle tables, the per-PID control
+    // RPC slots). They stay.
     private let controlQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.control")
     /// Next synthetic handle ID for control file opens.
     private var nextControlHandle: UInt64 = 0xAF_00_0001
@@ -362,7 +411,6 @@ class AgentFsVolume: FSVolume {
     /// Used by `FSVolumeKernelOffloadedIOOperations` to pack extents.
     fileprivate var blockDeviceResource: FSBlockDeviceResource?
     fileprivate let coreHandle: UnsafeMutableRawPointer?
-    fileprivate let coreQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.core", attributes: .concurrent)
 
     /// Generate unique item IDs using the shared generator
     private static func generateItemID() -> UInt64 {
@@ -477,19 +525,27 @@ class AgentFsVolume: FSVolume {
             &registeredPid
         )
 
-        let value: UInt32
-        if result == 0 {
-            value = registeredPid
-            logger.debug("Registered PID \(identity.pid)@\(identity.pidVersion) as \(registeredPid) uid=\(identity.uid) gid=\(identity.gid)")
-        } else {
-            logger.error("Failed to register PID \(identity.pid)@\(identity.pidVersion); result=\(result)")
-            value = UInt32(identity.pid)
+        if result != 0 {
+            // Registration failed, so the core has no identity for this process.
+            // Falling back to the raw host pid means every downstream permission
+            // check and per-process branch lookup runs against an identity the
+            // core never registered.
+            //
+            // Deliberately do NOT cache this fallback: caching it pinned the bogus
+            // value for the lifetime of the volume, so registration was never
+            // retried even after the transient cause cleared. Leaving the cache
+            // empty makes the next call retry.
+            logger.error(
+                "Failed to register PID \(identity.pid)@\(identity.pidVersion); result=\(result). Falling back to the raw host pid for THIS call only — core-side identity is absent, so permission checks are unreliable until registration succeeds."
+            )
+            return UInt32(identity.pid)
         }
 
+        logger.debug("Registered PID \(identity.pid)@\(identity.pidVersion) as \(registeredPid) uid=\(identity.uid) gid=\(identity.gid)")
         processCacheLock.lock()
-        processCache[key] = value
+        processCache[key] = registeredPid
         processCacheLock.unlock()
-        return value
+        return registeredPid
     }
 
     /// Get the registered PID for a handle.
@@ -563,9 +619,7 @@ extension AgentFsVolume: FSVolume.Operations {
         let result = FSStatFSResult(fileSystemTypeName: "AgentHarborFS")
 
         // Get actual statistics from AgentFS core
-        let fsId = coreQueue.sync { () -> UInt64? in
-            coreHandle.map { UInt64(UInt(bitPattern: $0)) }
-        }
+        let fsId = coreHandle.map { UInt64(UInt(bitPattern: $0)) }
 
         guard let fsId = fsId else {
             logger.warning("volumeStatistics: no core handle available, using defaults")
@@ -655,12 +709,12 @@ extension AgentFsVolume: FSVolume.Operations {
 
     fileprivate func fetchAttributesFor(_ agentItem: AgentFsItem) throws -> FSItem.Attributes {
         var buffer = [CChar](repeating: 0, count: 64)
-        let ok = coreQueue.sync { () -> Bool in
+        let ok = {
             let callingPid = getCallingPid()
             return withNullTerminatedCStr(agentItem.pathBytes) { cPath in
                 af_getattr(fsHandle, callingPid, cPath, &buffer, buffer.count)
             } == 0
-        }
+}()
         guard ok else { throw fs_errorForPOSIXError(POSIXError.EIO.rawValue) }
 
         let size = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self) }
@@ -750,32 +804,32 @@ extension AgentFsVolume: FSVolume.Operations {
         // Handle size change (truncate) — this is how macOS translates ftruncate() on FSKit volumes
         if newAttributes.isValid(.size) {
             let newSize = newAttributes.size
-            let rc = coreQueue.sync {
+            let rc = {
                 withNullTerminatedCStr(agentItem.pathBytes) { cPath in
                     af_truncate(fsHandle, getCallingPid(), cPath, newSize)
                 }
-            }
+}()
             if rc != 0, let err = afResultToFSKitError(rc) { throw err }
         }
 
         if newAttributes.isValid(.mode) {
             let mode = newAttributes.mode
-            let rc = coreQueue.sync {
+            let rc = {
                 withNullTerminatedCStr(agentItem.pathBytes) { cPath in
                     af_set_mode(fsHandle, getCallingPid(), cPath, mode)
                 }
-            }
+}()
             if rc != 0, let err = afResultToFSKitError(rc) { throw err }
         }
 
         if newAttributes.isValid(.uid) || newAttributes.isValid(.gid) {
             let uid = newAttributes.uid
             let gid = newAttributes.gid
-            let rc = coreQueue.sync {
+            let rc = {
                 withNullTerminatedCStr(agentItem.pathBytes) { cPath in
                     af_set_owner(fsHandle, getCallingPid(), cPath, uid, gid)
                 }
-            }
+}()
             if rc != 0, let err = afResultToFSKitError(rc) { throw err }
         }
 
@@ -790,11 +844,11 @@ extension AgentFsVolume: FSVolume.Operations {
         if newAttributes.isValid(.changeTime) { needTimes = true }
         if newAttributes.isValid(.birthTime) { needTimes = true }
         if needTimes {
-            let rc = coreQueue.sync {
+            let rc = {
                 withNullTerminatedCStr(agentItem.pathBytes) { cPath in
                     af_set_times(fsHandle, getCallingPid(), cPath, atime, mtime, ctime, birthtime)
                 }
-            }
+}()
             if rc != 0, let err = afResultToFSKitError(rc) { throw err }
         }
 
@@ -876,23 +930,23 @@ extension AgentFsVolume: FSVolume.Operations {
 
         var nodeId: UInt64 = 0
         var parentId: UInt64 = 0
-        let resolveResult = coreQueue.sync {
+        let resolveResult = {
             withNullTerminatedCStr(fullPathBytes) { cPath in
                 af_resolve_id(fsHandle, getCallingPid(), cPath, &nodeId, &parentId)
             }
-        }
+}()
         if resolveResult != 0 {
             let debugPath = String(decoding: fullPathBytes, as: UTF8.self)
             logger.debug("lookupItem: af_resolve_id failed for \(debugPath), error: \(resolveResult)")
         }
 
         var buffer = [CChar](repeating: 0, count: 64)
-        let result = coreQueue.sync { () -> Int32 in
+        let result = {
             withNullTerminatedCStr(fullPathBytes) { cPath in
                 let callingPid = getCallingPid()
                 return af_getattr(fsHandle, callingPid, cPath, &buffer, buffer.count)
             }
-        }
+}()
 
         if result != 0 {
             // Debug: uncomment for lookup error tracing
@@ -1019,7 +1073,7 @@ extension AgentFsVolume: FSVolume.Operations {
 
         for (handle, storedPid) in handlesToClose {
             let pidForHandle = storedPid ?? getCallingPid()
-            let result = coreQueue.sync { af_close(fsHandle, pidForHandle, handle) }
+            let result = af_close(fsHandle, pidForHandle, handle)
             if result != 0 {
                 logger.warning("reclaimItem: failed to close handle \(handle), error: \(result)")
             }
@@ -1038,11 +1092,11 @@ extension AgentFsVolume: FSVolume.Operations {
         }
 
         var buffer = [CChar](repeating: 0, count: 4096)
-        let result = coreQueue.sync { () -> Int32 in
+        let result = {
             withNullTerminatedCStr(agentItem.pathBytes) { cPath in
                 af_readlink(fsHandle, getCallingPid(), cPath, &buffer, buffer.count)
             }
-        }
+}()
 
         if result != 0 {
             if let error = afResultToFSKitError(result) {
@@ -1087,9 +1141,7 @@ extension AgentFsVolume: FSVolume.Operations {
         if type == .directory {
             // Use path-based af_mkdir which is branch-aware via resolve_branch_path
             let result: Int32 = fullPath.withCString { cPath in
-                coreQueue.sync {
-                    af_mkdir(fsHandle, callingPid, cPath, mode)
-                }
+                af_mkdir(fsHandle, callingPid, cPath, mode)
             }
             if result != 0 {
                 if let error = afResultToFSKitError(result) { throw error }
@@ -1106,9 +1158,7 @@ extension AgentFsVolume: FSVolume.Operations {
             default:           mknodMode = mode
             }
             let result: Int32 = fullPath.withCString { cPath in
-                coreQueue.sync {
-                    af_mknod(fsHandle, callingPid, cPath, mknodMode, 0)
-                }
+                af_mknod(fsHandle, callingPid, cPath, mknodMode, 0)
             }
             if result != 0 {
                 if let error = afResultToFSKitError(result) { throw error }
@@ -1120,9 +1170,7 @@ extension AgentFsVolume: FSVolume.Operations {
             let optionsJson = "{\"read\":true,\"write\":true,\"create\":true,\"truncate\":false}"
             let result: Int32 = fullPath.withCString { cPath in
                 optionsJson.withCString { options_cstr in
-                    coreQueue.sync {
-                        af_open(fsHandle, callingPid, cPath, options_cstr, &handle)
-                    }
+                    af_open(fsHandle, callingPid, cPath, options_cstr, &handle)
                 }
             }
             if result != 0 {
@@ -1130,18 +1178,33 @@ extension AgentFsVolume: FSVolume.Operations {
                 throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
             }
             // Close the handle immediately — openItem will re-open when needed
-            coreQueue.sync {
-                _ = af_close(fsHandle, callingPid, handle)
-            }
+            _ = af_close(fsHandle, callingPid, handle)
         }
 
-        // Resolve the node ID for the newly created item
+        // Resolve the node ID for the newly created item.
+        //
+        // This MUST NOT be discarded. FSKit binds kernel vnode identity to the
+        // `FSItem` object and to `attributes.fileID`; if identity is unavailable
+        // we cannot hand the kernel a usable item. Swallowing the failure left
+        // `createdNodeId` at 0, which produced an uncached item with
+        // `fileID == .invalid` — and every such item aliases onto the single
+        // `opensByItem[.invalid]` bucket, so `obtainHandle` could return a handle
+        // belonging to a different file. We just created this item, so the core
+        // must be able to resolve it; failing here means genuine inconsistency,
+        // and reporting EIO is safer than publishing a poisoned identity. A later
+        // `lookupItem` re-resolves the item cleanly.
         var createdNodeId: UInt64 = 0
         var _parentId: UInt64 = 0
-        coreQueue.sync {
+        let createdResolveResult: Int32 = {
             withNullTerminatedCStr(pathBytes) { cPath in
-                _ = af_resolve_id(fsHandle, callingPid, cPath, &createdNodeId, &_parentId)
+                af_resolve_id(fsHandle, callingPid, cPath, &createdNodeId, &_parentId)
             }
+}()
+        if createdResolveResult != 0 || createdNodeId == 0 {
+            logger.error(
+                "createItem: af_resolve_id failed for \(fullPath) (result=\(createdResolveResult), nodeId=\(createdNodeId)); refusing to publish an item without a valid identity"
+            )
+            throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
 
         // Build AgentFsItem and cache it — FSKit requires object identity stability
@@ -1180,13 +1243,13 @@ extension AgentFsVolume: FSVolume.Operations {
         let linkBytes = constructPathBytes(for: name, in: directory)
         let targetCString = contents.string ?? ""
 
-        let result = coreQueue.sync {
+        let result = {
             withNullTerminatedCStr(linkBytes) { link_cstr in
                 targetCString.withCString { target_cstr in
                     af_symlink(fsHandle, getCallingPid(), target_cstr, link_cstr)
                 }
             }
-        }
+}()
 
         if result != 0 {
             if let error = afResultToFSKitError(result) {
@@ -1196,11 +1259,22 @@ extension AgentFsVolume: FSVolume.Operations {
             }
         }
 
-        // Resolve node ID and cache the new symlink item
+        // Resolve node ID and cache the new symlink item.
+        //
+        // Same contract as `createItem`: identity is not optional, and a
+        // swallowed failure aliases this item onto `opensByItem[.invalid]`.
         var symlinkNodeId: UInt64 = 0
         var symlinkParentId: UInt64 = 0
-        withNullTerminatedCStr(linkBytes) { cPath in
-            _ = af_resolve_id(fsHandle, getCallingPid(), cPath, &symlinkNodeId, &symlinkParentId)
+        let symlinkResolveResult: Int32 = {
+            withNullTerminatedCStr(linkBytes) { cPath in
+                af_resolve_id(fsHandle, getCallingPid(), cPath, &symlinkNodeId, &symlinkParentId)
+            }
+}()
+        if symlinkResolveResult != 0 || symlinkNodeId == 0 {
+            logger.error(
+                "createSymbolicLink: af_resolve_id failed (result=\(symlinkResolveResult), nodeId=\(symlinkNodeId)); refusing to publish a symlink without a valid identity"
+            )
+            throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
 
         let item: AgentFsItem = itemCacheQueue.sync {
@@ -1239,13 +1313,13 @@ extension AgentFsVolume: FSVolume.Operations {
         let oldPathBytes = sourceItem.pathBytes
         let newPathBytes = constructPathBytes(for: name, in: destDir)
 
-        let result: Int32 = coreQueue.sync {
+        let result: Int32 = {
             withNullTerminatedCStr(oldPathBytes) { cOld in
                 withNullTerminatedCStr(newPathBytes) { cNew in
                     af_link(fsHandle, getCallingPid(), cOld, cNew)
                 }
             }
-        }
+}()
 
         if result != 0 {
             if let error = afResultToFSKitError(result) {
@@ -1286,7 +1360,7 @@ extension AgentFsVolume: FSVolume.Operations {
 
         let itemType = agentItem.attributes.type
         let pid = getCallingPid()
-        let result: Int32 = coreQueue.sync {
+        let result: Int32 = {
             withNullTerminatedCStr(itemBytes) { cPath in
                 if itemType == .directory {
                     af_rmdir(fsHandle, pid, cPath)
@@ -1294,7 +1368,7 @@ extension AgentFsVolume: FSVolume.Operations {
                     af_unlink(fsHandle, pid, cPath)
                 }
             }
-        }
+}()
 
         dbg("removeItem result=\(result) for path=\(debugPath)")
 
@@ -1329,13 +1403,13 @@ extension AgentFsVolume: FSVolume.Operations {
 
         // The VFS rename() handles overwrites atomically — no need to pre-remove
         // the destination. FSKit passes overItem when the destination exists.
-        let result = coreQueue.sync {
+        let result = {
             withNullTerminatedCStr(sourceBytes) { src_cstr in
                 withNullTerminatedCStr(destBytes) { dst_cstr in
                     af_rename(fsHandle, getCallingPid(), src_cstr, dst_cstr)
                 }
             }
-        }
+}()
 
         dbg("renameItem result=\(result) src=\(srcDebug) dst=\(dstDebug)")
 
@@ -1403,7 +1477,7 @@ extension AgentFsVolume: FSVolume.Operations {
         var outLen: size_t = 0
         let result: Int32 = buffer.withUnsafeMutableBytes { bufPtr in
             let byteCount = bufPtr.count
-            return coreQueue.sync {
+            return {
                 withNullTerminatedCStr(dirBytes) { cDir in
                     af_readdir(
                         fsHandle,
@@ -1414,7 +1488,7 @@ extension AgentFsVolume: FSVolume.Operations {
                         &outLen
                     )
                 }
-            }
+}()
         }
 
         if result != 0 {
@@ -1479,7 +1553,7 @@ extension AgentFsVolume: FSVolume.Operations {
                 var statBuffer = [UInt8](repeating: 0, count: 64)
                 let statResult: Int32 = statBuffer.withUnsafeMutableBytes { statPtr in
                     let statCount = statPtr.count
-                    return coreQueue.sync {
+                    return {
                         withNullTerminatedCStr(entryPathBytes) { cPath in
                             af_getattr(
                                 fsHandle,
@@ -1489,7 +1563,7 @@ extension AgentFsVolume: FSVolume.Operations {
                                 statCount
                             )
                         }
-                    }
+}()
                 }
 
                 var entryType: FSItem.ItemType = .file
@@ -1528,14 +1602,28 @@ extension AgentFsVolume: FSVolume.Operations {
                     entryAttributes = attrs
                 }
 
+                // Identity for the entry.
                 var nodeId: UInt64 = 0
                 var parentId: UInt64 = 0
-                let resolveRes = withNullTerminatedCStr(entryPathBytes) { cPath in
-                    af_resolve_id(fsHandle, getCallingPid(), cPath, &nodeId, &parentId)
-                }
-                if resolveRes != 0 {
+                let resolveRes: Int32 = {
+                    withNullTerminatedCStr(entryPathBytes) { cPath in
+                        af_resolve_id(fsHandle, getCallingPid(), cPath, &nodeId, &parentId)
+                    }
+}()
+                if resolveRes != 0 || nodeId == 0 {
+                    // Do NOT pack the entry with `.invalid`. Every entry that did
+                    // so shared one identity, so the kernel bound them to one
+                    // vnode and `opensByItem[.invalid]` could serve a handle for a
+                    // different file — silently wrong content, which is worse than
+                    // an omission. The entry came from the core's own enumeration
+                    // and `af_getattr` above already answered for it, so a failure
+                    // here is a genuine internal inconsistency: log it loudly and
+                    // skip rather than publish a poisoned identity.
                     let debugPath = String(decoding: entryPathBytes, as: UTF8.self)
-                    logger.debug("enumerateDirectory: af_resolve_id failed for \(debugPath), error: \(resolveRes)")
+                    logger.error(
+                        "enumerateDirectory: af_resolve_id failed for \(debugPath) (result=\(resolveRes), nodeId=\(nodeId)); skipping entry rather than packing an invalid identity"
+                    )
+                    continue
                 }
                 // Update parentID if af_resolve_id returned one (for synthetic paths)
                 if parentId != 0, let pid = FSItem.Identifier(rawValue: parentId) {
@@ -1673,9 +1761,7 @@ extension AgentFsVolume: FSVolume.OpenCloseOperations {
 
         let result: Int32 = withNullTerminatedCStr(agentItem.pathBytes) { cPath in
             optionsJson.withCString { options_cstr in
-                coreQueue.sync {
-                    af_open(fsHandle, callingPid, cPath, options_cstr, &handle)
-                }
+                af_open(fsHandle, callingPid, cPath, options_cstr, &handle)
             }
         }
 
@@ -1738,7 +1824,7 @@ extension AgentFsVolume: FSVolume.OpenCloseOperations {
         agentItem.userData = record.2
 
         let pidForHandle = record.1 ?? getCallingPid()
-        let result = coreQueue.sync { af_close(fsHandle, pidForHandle, record.0) }
+        let result = af_close(fsHandle, pidForHandle, record.0)
 
         if result != 0 {
             logger.warning("close: failed to close handle \(record.0), error: \(result)")
@@ -1789,17 +1875,17 @@ extension AgentFsVolume: FSVolume.ReadWriteOperations {
         let (handle, pidForHandle, transient) = try obtainHandle(for: agentItem, wantsWrite: false)
         defer {
             if transient {
-                _ = coreQueue.sync { af_close(fsHandle, pidForHandle, handle) }
+                _ = af_close(fsHandle, pidForHandle, handle)
             }
         }
 
         var bytesRead: UInt32 = 0
         var readData = Data(count: length)
-        let result = coreQueue.sync { () -> Int32 in
+        let result = {
             return readData.withUnsafeMutableBytes { bufferPtr in
                 af_read(fsHandle, pidForHandle, handle, UInt64(offset), bufferPtr.baseAddress, UInt32(length), &bytesRead)
             }
-        }
+}()
 
         if result != 0 {
             if let error = afResultToFSKitError(result) {
@@ -1848,7 +1934,7 @@ extension AgentFsVolume: FSVolume.ReadWriteOperations {
                 throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
             }
             let payload = data.subdata(in: 4..<expectedTotal)
-            let responsePayload = coreQueue.sync { executeControlRequest(payload) }
+            let responsePayload = executeControlRequest(payload)
             // Frame the response with 4-byte LE length prefix
             var framedResponse = Data(count: 4)
             var respLen = UInt32(responsePayload.count)
@@ -1867,15 +1953,15 @@ extension AgentFsVolume: FSVolume.ReadWriteOperations {
         let (handle, pidForHandle, transient) = try obtainHandle(for: agentItem, wantsWrite: true)
         defer {
             if transient {
-                _ = coreQueue.sync { af_close(fsHandle, pidForHandle, handle) }
+                _ = af_close(fsHandle, pidForHandle, handle)
             }
         }
         var bytesWritten: UInt32 = 0
-        let result = coreQueue.sync { () -> Int32 in
+        let result = {
             return data.withUnsafeBytes { bufferPtr in
                 af_write(fsHandle, pidForHandle, handle, UInt64(offset), bufferPtr.baseAddress, UInt32(data.count), &bytesWritten)
             }
-        }
+}()
 
         if result != 0 {
             if let error = afResultToFSKitError(result) {
@@ -1932,7 +2018,7 @@ extension AgentFsVolume: FSVolume.XattrOperations {
             var outLen: size_t = 0
             let rc: Int32 = buffer.withUnsafeMutableBytes { bufPtr in
                 let byteCount = bufPtr.count
-                return coreQueue.sync {
+                return {
                     withNullTerminatedCStr(agentItem.pathBytes) { cPath in
                         nameBytes.withUnsafeBytes { namePtr in
                             af_xattr_get(
@@ -1946,7 +2032,7 @@ extension AgentFsVolume: FSVolume.XattrOperations {
                             )
                         }
                     }
-                }
+}()
             }
 
             if rc == Int32(POSIXError.ERANGE.rawValue) {
@@ -2013,12 +2099,19 @@ extension AgentFsVolume: FSVolume.XattrOperations {
                 return af_control_request(handleId, base, payload.count, &responseBuffer, maxResponseLen, &actualLen)
             }
             AgentFsVolume.debugLog("setXattr RPC: FFI returned \(ffiResult), actualLen=\(actualLen)")
-            let responsePayload: Data
-            if ffiResult == 0 && actualLen > 0 {
-                responsePayload = Data(responseBuffer.prefix(actualLen))
-            } else {
-                responsePayload = Data()
+            if ffiResult != 0 {
+                // Reporting success here made `setxattr(2)` return 0 for a control
+                // operation that FAILED, and stashed a zero-length framed response.
+                // The client (FSKitControlClient::send_request) then could not
+                // distinguish "the RPC failed" from "the RPC legitimately returned
+                // nothing" — it surfaced later as an opaque response-decode error.
+                // The client DOES map a setxattr errno to a clean provider error,
+                // so failing here is both correct and more useful.
+                logger.error("setXattr control RPC failed: af_control_request returned \(ffiResult)")
+                throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
             }
+            let responsePayload: Data =
+                actualLen > 0 ? Data(responseBuffer.prefix(actualLen)) : Data()
             AgentFsVolume.debugLog("setXattr RPC: got response \(responsePayload.count) bytes")
             // Frame the response with 4-byte LE length prefix
             var framedResponse = Data(count: 4)
@@ -2110,7 +2203,7 @@ extension AgentFsVolume: FSVolume.XattrOperations {
         }
         var nameBytes = [UInt8](name.data)
         nameBytes.append(0)
-        let rc: Int32 = coreQueue.sync {
+        let rc: Int32 = {
             withNullTerminatedCStr(agentItem.pathBytes) { cPath in
                 nameBytes.withUnsafeBytes { namePtr in
                     if let value = value {
@@ -2136,7 +2229,7 @@ extension AgentFsVolume: FSVolume.XattrOperations {
                     }
                 }
             }
-        }
+}()
         if rc != 0, let err = afResultToFSKitError(rc) { throw err }
     }
 
@@ -2149,7 +2242,7 @@ extension AgentFsVolume: FSVolume.XattrOperations {
             var outLen: size_t = 0
             let rc: Int32 = buffer.withUnsafeMutableBytes { bufPtr in
                 let byteCount = bufPtr.count
-                return coreQueue.sync {
+                return {
                     withNullTerminatedCStr(agentItem.pathBytes) { cPath in
                         af_xattr_list(
                             fsHandle,
@@ -2160,7 +2253,7 @@ extension AgentFsVolume: FSVolume.XattrOperations {
                             &outLen
                         )
                     }
-                }
+}()
             }
 
             if rc == Int32(POSIXError.ERANGE.rawValue) {
@@ -2270,7 +2363,7 @@ extension AgentFsVolumeOffloaded: FSVolumeKernelOffloadedIOOperations {
         var extents = [AfBlockExtent](repeating: AfBlockExtent(device_offset: 0, length: 0), count: 16)
         var count: UInt32 = 0
 
-        let result: Int32 = coreQueue.sync {
+        let result: Int32 = {
             branchHex.withCString { branchCStr in
                 subpath.withCString { pathCStr in
                     af_blockmap_file(
@@ -2286,7 +2379,7 @@ extension AgentFsVolumeOffloaded: FSVolumeKernelOffloadedIOOperations {
                     )
                 }
             }
-        }
+}()
 
         if result != 0 {
             if let error = afResultToFSKitError(result) { throw error }
@@ -2325,7 +2418,7 @@ extension AgentFsVolumeOffloaded: FSVolumeKernelOffloadedIOOperations {
         let (branchHex, subpath) = parseBranchPath(agentItem.pathBytes)
 
         // Notify Rust VFS so it updates file size metadata.
-        let _ = coreQueue.sync {
+        let _ = {
             branchHex.withCString { branchCStr in
                 subpath.withCString { pathCStr in
                     af_complete_io(
@@ -2338,7 +2431,7 @@ extension AgentFsVolumeOffloaded: FSVolumeKernelOffloadedIOOperations {
                     )
                 }
             }
-        }
+}()
 
         // Refresh cached attributes so FSKit sees updated size/times.
         if isWrite {

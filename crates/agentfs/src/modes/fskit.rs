@@ -341,9 +341,18 @@ pub(crate) mod fskit_impl {
     async fn create_backing_image(
         temp_dir: &std::path::Path,
         size_mb: u32,
+        backstore: crate::hdiutil::FskitBackstore,
     ) -> Result<PathBuf, AgentFsError> {
         let image_path = temp_dir.join("backing.dmg");
-        crate::hdiutil::create_backing_image(&image_path, size_mb)
+        // Tag the image so the extension picks the right I/O path. Without the
+        // InMemory marker the extension takes the kernel-offloaded
+        // `blockmapFile` route, whose `DeviceAllocatorBackend::allocate`
+        // RESERVES an extent and deliberately does not write the data. Overlay
+        // copy-up then sets the stream size from the lower file's length while
+        // the reserved blocks are never written — so a lower-only file reads
+        // back at the correct SIZE and all ZERO BYTES. `ls -l` right, `cat`
+        // returns NULs: silently wrong data rather than an error.
+        crate::hdiutil::create_backing_image_for_backstore(&image_path, size_mb, backstore)
             .await
             .map_err(AgentFsError::MountFailed)?;
         Ok(image_path)
@@ -736,6 +745,55 @@ pub(crate) mod fskit_impl {
         payload
     }
 
+    /// Point the mounted volume's overlay lower layer at `lower_root`.
+    ///
+    /// Writes the `user.afs.overlay` xattr on the mount root; the Swift extension
+    /// handles that name by calling `af_set_overlay_root()`, which enables overlay
+    /// mode and installs the lower filesystem (see `AgentFsVolume.setXattr`).
+    ///
+    /// Without this, `ModeConfig::base_dir` was silently ignored for FSKit — the
+    /// mount came up with overlay DISABLED, so there was no way to stand up an
+    /// FSKit volume with a populated lower layer and therefore no way to run the
+    /// overlay test corpus against this adapter. `WinFsp` already honoured
+    /// `base_dir` (see `modes/winfsp.rs`); FSKit was the odd one out, which is why
+    /// overlay-specific FSKit defects (identity for lower-only paths) shipped
+    /// unnoticed.
+    async fn configure_overlay_xattr(
+        mount_point: &std::path::Path,
+        lower_root: &std::path::Path,
+    ) -> Result<(), AgentFsError> {
+        let lower = lower_root.to_string_lossy().to_string();
+        debug!(
+            "Setting overlay xattr on {}: lower_root={}",
+            mount_point.display(),
+            lower
+        );
+
+        let output = Command::new("xattr")
+            .arg("-w")
+            .arg("user.afs.overlay")
+            .arg(&lower)
+            .arg(mount_point.as_os_str())
+            .output()
+            .await
+            .map_err(|e| {
+                AgentFsError::MountFailed(format!(
+                    "Failed to run xattr to configure overlay: {}",
+                    e
+                ))
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AgentFsError::MountFailed(format!(
+                "Failed to set overlay xattr (lower_root={}): {}",
+                lower,
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
     async fn configure_backstore_xattr(
         mount_point: &std::path::Path,
         capacity_bytes: u64,
@@ -862,7 +920,16 @@ pub(crate) mod fskit_impl {
             } else {
                 DEFAULT_BACKING_IMAGE_SIZE_MB
             };
-            let backing_image = create_backing_image(temp_dir.path(), image_size_mb).await?;
+            // `use_bump_allocator` selects the kernel-offloaded backstore; anything
+            // else must run user-space I/O through the FsCore, which is what the
+            // InMemory marker selects.
+            let fskit_backstore = if config.use_bump_allocator {
+                crate::hdiutil::FskitBackstore::Default
+            } else {
+                crate::hdiutil::FskitBackstore::InMemory
+            };
+            let backing_image =
+                create_backing_image(temp_dir.path(), image_size_mb, fskit_backstore).await?;
 
             // Step 4: Attach the image as a raw block device.
             let device_path = attach_device(&backing_image).await?;
@@ -925,6 +992,23 @@ pub(crate) mod fskit_impl {
                     return Err(e);
                 }
                 info!("BumpAllocator backstore configured on {}", device_path);
+            }
+
+            // Step 9: Configure the overlay lower layer if the caller supplied one.
+            // `base_dir` is what makes an overlay mount testable: it becomes the
+            // read-only lower layer (see `ModeConfig::base_dir`).
+            if let Some(base_dir) = config.base_dir.as_ref() {
+                if let Err(e) = configure_overlay_xattr(&mount_point, base_dir).await {
+                    warn!("Failed to configure overlay lower root: {}", e);
+                    let _ = unmount(&mount_point).await;
+                    let _ = detach_device(&device_path).await;
+                    return Err(e);
+                }
+                info!(
+                    "Overlay lower root configured on {}: {}",
+                    mount_point.display(),
+                    base_dir.display()
+                );
             }
 
             // Step 10: Store state for teardown.

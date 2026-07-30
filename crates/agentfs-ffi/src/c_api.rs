@@ -635,12 +635,50 @@ pub unsafe extern "C" fn af_resolve_id(
     match resolve_branch_path(path_str) {
         ResolvedBranchPath::Root | ResolvedBranchPath::Regular => {
             // Pass through to default resolution
-            match core.resolve_path_public(pid_ref, Path::new(path_str)) {
+            let path = Path::new(path_str);
+            match core.resolve_path_public(pid_ref, path) {
                 Ok((nid, pid_opt)) => {
                     unsafe {
                         *out_node_id = nid;
                         if !out_parent_id.is_null() {
                             *out_parent_id = pid_opt.unwrap_or(0);
+                        }
+                    }
+                    AfResult::AfOk
+                }
+                // No upper node — but the path may exist in the overlay's lower
+                // layer. This is the MOUNT-ROOT counterpart of the pass-through
+                // identity minted in the `BranchPath` arm below, and it matters
+                // just as much: the FSKit overlay corpus uses the mount point
+                // itself as its working directory, so `/lower_file.txt` arrives
+                // here as `Regular`, never as `BranchPath`. `resolve_path_public`
+                // walks only the upper layer, so it reported NotFound while
+                // `af_getattr` (which does fall back to the lower layer) reported
+                // the real size. The adapter only logs the resolve failure and
+                // leaves `nodeId == 0`, collapsing every lower-only path onto
+                // `itemCache[0]` with `fileID == .invalid`, which is why `ls -l`
+                // showed the right size while `cat` returned NUL bytes.
+                //
+                // `getattr` is the authority on existence: it applies the
+                // overlay-enabled, branch-not-sealed and whiteout rules.
+                Err(agentfs_core::FsError::NotFound) => {
+                    if core.getattr(pid_ref, path).is_err() {
+                        return AfResult::AfErrNotFound;
+                    }
+                    // Mint the identity against the branch this process is bound
+                    // to, so the same lower path stays distinct across branches
+                    // (see `passthrough_identity`). Unbound processes serve the
+                    // mount root from the default branch, matching
+                    // `FsCore::branch_for_process`.
+                    let branch = core
+                        .get_process_branch_binding(pid)
+                        .unwrap_or(agentfs_core::BranchId::DEFAULT);
+                    unsafe {
+                        *out_node_id = passthrough_identity(branch, path);
+                        // Leave the parent unset for the same reason as the
+                        // branch arm: there is no upper parent NodeId to report.
+                        if !out_parent_id.is_null() {
+                            *out_parent_id = 0;
                         }
                     }
                     AfResult::AfOk
@@ -2633,6 +2671,187 @@ mod tests {
 
         Response::from_ssz_bytes(&response_buf[..actual_len])
             .expect("Response SSZ decode should succeed")
+    }
+
+    /// Regression: `af_resolve_id` must serve overlay lower-only paths at the
+    /// MOUNT ROOT, not only under `/branches/<id>/`.
+    ///
+    /// The FSKit overlay corpus (`test_overlay_read_lower` and friends in
+    /// `crates/agentfs/tests/shared_fs_tests.rs`) uses the mount point itself as
+    /// its working directory (`modes/fskit.rs` returns `mount_point` as
+    /// `SetupResult::working_dir`), so every path the extension hands to
+    /// `af_resolve_id` looks like `/lower_file.txt` — classified `Regular`, not
+    /// `BranchPath`. The `Regular` arm calls `resolve_path_public`, which walks
+    /// only the UPPER layer and has no lower fallback, so it returned NotFound
+    /// while `af_getattr` (which does fall back, via `should_fallback_to_lower`)
+    /// happily reported the real 13-byte size. The adapter only logs the
+    /// resolve failure and leaves `nodeId == 0`, aliasing every lower-only path
+    /// onto `itemCache[0]` with `fileID == .invalid`
+    /// (`AgentFsVolume.swift` lookupItem) — hence `ls -l` showing 13 bytes while
+    /// `cat` returns 13 NULs.
+    #[test]
+    fn overlay_lower_only_path_resolves_at_mount_root() {
+        let lower = tempfile::tempdir().expect("tempdir");
+        std::fs::write(lower.path().join("lower_file.txt"), b"LOWER_CONTENT").unwrap();
+        std::fs::create_dir(lower.path().join("lower_dir")).unwrap();
+        std::fs::write(lower.path().join("lower_dir/nested.txt"), b"NESTED_LOWER").unwrap();
+
+        let fs = create_test_fs();
+        let lower_root = CString::new(lower.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { af_set_overlay_root(fs, lower_root.as_ptr()) } as i32,
+            0,
+            "af_set_overlay_root must succeed"
+        );
+
+        // No branch is created: the extension serves the mount root from the
+        // DEFAULT branch (`branch_for_process` falls back to `BranchId::DEFAULT`,
+        // which `create_root_directory` marks `sealed_from_lower: false`).
+        let resolve = |rel: &str| -> (i32, u64) {
+            let c_path = CString::new(rel).unwrap();
+            let mut node_id = 0u64;
+            let mut parent_id = 0u64;
+            let rc = unsafe {
+                af_resolve_id(fs, 1, c_path.as_ptr(), &mut node_id, &mut parent_id) as i32
+            };
+            (rc, node_id)
+        };
+
+        // Sanity: `af_getattr` already reports the real size for the same path.
+        // That asymmetry is the defect — the kernel caches this size and then
+        // zero-fills the read because the item has no identity.
+        let mut attrs = [0u8; 64];
+        let c_file = CString::new("/lower_file.txt").unwrap();
+        let grc = unsafe { af_getattr(fs, 1, c_file.as_ptr(), attrs.as_mut_ptr(), attrs.len()) };
+        assert_eq!(grc as i32, 0, "af_getattr must serve the lower-only path");
+        let size = u64::from_le_bytes(attrs[..8].try_into().unwrap());
+        assert_eq!(size, 13, "af_getattr must report the real lower-layer size");
+
+        let (rc_file, id_file) = resolve("/lower_file.txt");
+        assert_eq!(
+            rc_file, 0,
+            "af_resolve_id must resolve a lower-only file at the mount root"
+        );
+        assert_ne!(
+            id_file, 0,
+            "mount-root lower-only file must not get identity 0"
+        );
+
+        let (rc_dir, id_dir) = resolve("/lower_dir");
+        assert_eq!(
+            rc_dir, 0,
+            "af_resolve_id must resolve a lower-only directory at the mount root"
+        );
+        let (rc_nested, id_nested) = resolve("/lower_dir/nested.txt");
+        assert_eq!(
+            rc_nested, 0,
+            "af_resolve_id must resolve a NESTED lower-only path at the mount root"
+        );
+        assert_ne!(id_dir, 0);
+        assert_ne!(id_nested, 0);
+        assert_ne!(id_file, id_dir, "distinct paths need distinct identities");
+        assert_ne!(
+            id_file, id_nested,
+            "distinct paths need distinct identities"
+        );
+        assert_ne!(id_dir, id_nested, "distinct paths need distinct identities");
+
+        // And the content must read through at the mount root, not zeros.
+        let options = CString::new(r#"{"read":true,"write":false}"#).unwrap();
+        let mut handle = 0u64;
+        let orc = unsafe { af_open(fs, 1, c_file.as_ptr(), options.as_ptr(), &mut handle) } as i32;
+        assert_eq!(
+            orc, 0,
+            "af_open by mount-root path must open a lower-only file"
+        );
+        let mut buf = [0u8; 13];
+        let mut got = 0u32;
+        let rrc = unsafe {
+            af_read(
+                fs,
+                1,
+                handle,
+                0,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut got,
+            )
+        } as i32;
+        assert_eq!(rrc, 0, "af_read must succeed");
+        assert_eq!(
+            &buf[..got as usize],
+            b"LOWER_CONTENT",
+            "mount-root lower-only file must read real content, not zeros"
+        );
+    }
+
+    /// Probe mirroring exactly what the FSKit extension does: configure the
+    /// overlay root on a live FsCore, create a branch, then resolve + read a
+    /// path that exists ONLY in the lower layer.
+    ///
+    /// Added while chasing an FSKit-only failure where `af_resolve_id` returned
+    /// NotFound for lower-only paths even though the extension had successfully
+    /// applied the overlay root. This isolates "core cannot serve lower-only
+    /// paths in a branch" from "the FSKit adapter/sandbox cannot".
+    #[test]
+    fn overlay_lower_only_path_is_readable_through_a_branch() {
+        let lower = tempfile::tempdir().expect("tempdir");
+        std::fs::write(lower.path().join("lower_file.txt"), b"LOWER_CONTENT").unwrap();
+
+        let fs = create_test_fs();
+        let lower_root = CString::new(lower.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { af_set_overlay_root(fs, lower_root.as_ptr()) } as i32,
+            0,
+            "af_set_overlay_root must succeed"
+        );
+
+        let snapshot = match do_control_request(fs, Request::snapshot_create(None, None)) {
+            Response::SnapshotCreate(resp) => String::from_utf8(resp.snapshot.id).unwrap(),
+            other => panic!("expected SnapshotCreate, got {other:?}"),
+        };
+        let branch = match do_control_request(fs, Request::branch_create(snapshot, None)) {
+            Response::BranchCreate(resp) => String::from_utf8(resp.branch.id).unwrap(),
+            other => panic!("expected BranchCreate, got {other:?}"),
+        };
+
+        // 1. identity must resolve for the lower-only path
+        let path = CString::new(format!("/branches/{branch}/lower_file.txt")).unwrap();
+        let mut node_id = 0u64;
+        let mut parent_id = 0u64;
+        let rc =
+            unsafe { af_resolve_id(fs, 1, path.as_ptr(), &mut node_id, &mut parent_id) } as i32;
+        assert_eq!(
+            rc, 0,
+            "af_resolve_id must resolve a lower-only path in a branch"
+        );
+
+        // 2. and the CONTENT must come back, not zeros. This is the assertion the
+        //    FSKit overlay corpus fails on (`test_overlay_read_lower`).
+        let options = CString::new(r#"{"read":true,"write":false}"#).unwrap();
+        let mut handle = 0u64;
+        let orc = unsafe { af_open(fs, 1, path.as_ptr(), options.as_ptr(), &mut handle) } as i32;
+        assert_eq!(orc, 0, "af_open by path must open a lower-only file");
+
+        let mut buf = [0u8; 13];
+        let mut got = 0u32;
+        let rrc = unsafe {
+            af_read(
+                fs,
+                1,
+                handle,
+                0,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut got,
+            )
+        } as i32;
+        assert_eq!(rrc, 0, "af_read must succeed");
+        assert_eq!(
+            &buf[..got as usize],
+            b"LOWER_CONTENT",
+            "lower-only file must read through with real content, not zeros"
+        );
     }
 
     /// Regression: every overlay pass-through (lower-only) path must get a
