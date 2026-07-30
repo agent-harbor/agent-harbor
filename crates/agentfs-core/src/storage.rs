@@ -69,6 +69,29 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
         None
     }
 
+    /// Return the backend's aggregate capacity in bytes, when it enforces one.
+    ///
+    /// `statfs` reports this as the volume size, so a backend that returns
+    /// `Some(n)` here MUST fail allocations past `n` and vice versa. Keeping
+    /// both answers behind one method is what stops the advertised size and
+    /// the enforced limit from drifting apart — a divergence that previously
+    /// let an FSKit volume advertise 20 GB of free space while the core
+    /// refused writes past 64 MiB, so `df` looked healthy while every write
+    /// returned ENOSPC.
+    fn capacity_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    /// Change the backend's aggregate capacity at runtime.
+    ///
+    /// Needed because a mount's real capacity is not known when the core is
+    /// constructed: the FSKit adapter creates the core in `loadResource` and
+    /// only then learns the block device's geometry. Backends that do not
+    /// enforce a capacity return `Unsupported`.
+    fn set_capacity_bytes(&self, _max_bytes: Option<u64>) -> FsResult<()> {
+        Err(FsError::Unsupported)
+    }
+
     /// Allocate a new content slot whose initial bytes are reflinked
     /// (block-cloned) from `src_path` on the host filesystem.  This is
     /// the fast path for overlay copy-up from the lower layer: when
@@ -158,7 +181,12 @@ pub struct InMemoryBackend {
     next_id: Mutex<u64>,
     data: Mutex<HashMap<ContentId, Vec<u8>>>,
     used_bytes: Mutex<u64>,
-    max_bytes: Option<u64>,
+    /// Aggregate byte ceiling, or `None` for unlimited.
+    ///
+    /// Behind a `Mutex` rather than a plain field because the FSKit adapter
+    /// only learns the mount's real capacity after the core exists (see
+    /// `StorageBackend::set_capacity_bytes`).
+    max_bytes: Mutex<Option<u64>>,
     refcounts: Mutex<HashMap<ContentId, usize>>,
     sealed: Mutex<HashMap<ContentId, bool>>,
 }
@@ -177,7 +205,7 @@ impl InMemoryBackend {
             next_id: Mutex::new(1),
             data: Mutex::new(HashMap::new()),
             used_bytes: Mutex::new(0),
-            max_bytes,
+            max_bytes: Mutex::new(max_bytes),
             refcounts: Mutex::new(HashMap::new()),
             sealed: Mutex::new(HashMap::new()),
         }
@@ -199,7 +227,7 @@ impl InMemoryBackend {
 
     fn reserve_growth(&self, used_bytes: &mut u64, growth: u64) -> FsResult<()> {
         let next = used_bytes.checked_add(growth).ok_or(FsError::NoSpace)?;
-        if self.max_bytes.is_some_and(|limit| next > limit) {
+        if self.max_bytes.lock().unwrap().is_some_and(|limit| next > limit) {
             return Err(FsError::NoSpace);
         }
         *used_bytes = next;
@@ -211,7 +239,32 @@ impl InMemoryBackend {
         *refcounts.entry(id).or_insert(0) += 1;
     }
 
-    #[allow(dead_code)] // Called by future drop logic for reference-managed content; suppress until integrated
+    /// Drop one reference, freeing the content (and its bytes, for quota
+    /// purposes) when the last one goes.
+    ///
+    /// UNCALLED, AND UNSAFE TO CALL AS THINGS STAND. Wiring this into `unlink`
+    /// would be silent data loss, because the refcounts it consults do not
+    /// track every reference:
+    ///
+    ///   * `allocate` and `clone_cow` increment (the only two call sites of
+    ///     `increment_refcount`), but
+    ///   * `FsCore::clone_node_cow_recursive` — how branch and snapshot
+    ///     creation duplicate a file — builds a fresh
+    ///     `StreamState::shared(stream.content_id, ..)` for every stream
+    ///     WITHOUT telling the backend. Two branches then reference one
+    ///     `ContentId` at refcount 1.
+    ///
+    /// Deleting the file in either branch would take that count to 0 and free
+    /// content the other branch is still reading. A leak is the safe failure
+    /// here and the deliberate choice; freeing early is not.
+    ///
+    /// The consequence is that `used_bytes` only ever grows, so a long-lived
+    /// mount eventually returns ENOSPC no matter how much has been deleted.
+    /// Fixing it means making refcounts cover branch/snapshot sharing FIRST
+    /// (a `retain` on every path that duplicates a `ContentId`), and only then
+    /// releasing on unlink. Both halves have to land together — either one
+    /// alone makes things worse.
+    #[allow(dead_code)]
     fn decrement_refcount(&self, id: ContentId) {
         let mut refcounts = self.refcounts.lock().unwrap();
         if let Some(count) = refcounts.get_mut(&id) {
@@ -233,6 +286,19 @@ impl InMemoryBackend {
 impl StorageBackend for InMemoryBackend {
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn capacity_bytes(&self) -> Option<u64> {
+        *self.max_bytes.lock().unwrap()
+    }
+
+    /// Lowering the ceiling below current usage is accepted: it stops further
+    /// growth without invalidating content that is already allocated and
+    /// referenced. Rejecting it would leave the caller no way to shrink a
+    /// volume at all, and discarding live content to fit would be data loss.
+    fn set_capacity_bytes(&self, max_bytes: Option<u64>) -> FsResult<()> {
+        *self.max_bytes.lock().unwrap() = max_bytes;
+        Ok(())
     }
 
     fn read(&self, id: ContentId, offset: u64, buf: &mut [u8]) -> FsResult<usize> {

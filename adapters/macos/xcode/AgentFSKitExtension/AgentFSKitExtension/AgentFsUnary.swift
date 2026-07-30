@@ -108,6 +108,29 @@ final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
             if hasInMemoryMarker(blockDevice) {
                 logger.info("Block device with InMemory marker (\(blockDevice.bsdName, privacy: .public)) — using user-space I/O, default InMemory backstore")
                 volume = AgentFsVolume(resource: resource, coreHandle: coreHandle)
+
+                // Size the InMemory backstore to the volume the user actually
+                // created. The block device's geometry is the only statement of
+                // that intent available here, and it is what `statfs` reports,
+                // so deriving the enforced ceiling from the same number keeps
+                // "space the volume advertises" and "space the core will hand
+                // out" identical by construction.
+                //
+                // Without this the core kept a default ceiling unrelated to the
+                // mount, and writes failed with ENOSPC long before the volume
+                // was full.
+                let fsHandle = UInt64(UInt(bitPattern: coreHandle!))
+                let deviceCapacity = UInt64(blockDevice.blockCount) * UInt64(blockDevice.blockSize)
+                let rc = af_set_memory_limit(fsHandle, deviceCapacity)
+                if rc != 0 {
+                    // Not fatal: the core keeps its default ceiling, which may be
+                    // larger or smaller than the volume. Log loudly because the
+                    // symptom (premature ENOSPC, or overcommitting host memory)
+                    // shows up far from here.
+                    logger.error("Failed to set InMemory capacity to \(deviceCapacity) bytes (rc=\(rc)); the core's default ceiling applies and will not match this volume's advertised size")
+                } else {
+                    logger.info("InMemory backstore capacity set to \(deviceCapacity) bytes")
+                }
             } else {
                 logger.info("Block device detected (\(blockDevice.bsdName, privacy: .public)) — using kernel-offloaded I/O")
                 volume = AgentFsVolumeOffloaded(resource: resource, coreHandle: coreHandle)

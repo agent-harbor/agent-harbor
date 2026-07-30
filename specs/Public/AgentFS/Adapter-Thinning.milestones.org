@@ -321,6 +321,53 @@
     because `codesign -d --entitlements -` emits a blob that
     `codesign` then accepts "blindly".
 
+** M7: Reclaim deleted content in InMemoryBackend (CROSS-PLATFORM)
+  :PROPERTIES:
+  :status: planned
+  :depends_on: M0
+  :END:
+
+   Found while fixing the FSKit capacity defect (see M0). Independent of
+   it, and it outlives that fix: with the ceiling now correct at 20 GiB
+   rather than 64 MiB the symptom takes far longer to appear, but a
+   long-lived mount still ends up returning ENOSPC no matter how much
+   has been deleted.
+
+   `InMemoryBackend::used_bytes` only ever grows. `decrement_refcount`
+   is the function that would shrink it and it has ZERO call sites —
+   nothing releases content when a file is unlinked or a node dropped.
+
+   The blocker is that refcounts do not track every reference, so
+   calling the existing function would be silent DATA LOSS rather than
+   a fix:
+
+   - `allocate` and `clone_cow` increment — the only two callers of
+     `increment_refcount`.
+   - `FsCore::clone_node_cow_recursive`, which is how branch and
+     snapshot creation duplicate a file, builds a fresh
+     `StreamState::shared(stream.content_id, ..)` per stream and never
+     tells the backend. Two branches then share one `ContentId` at
+     refcount 1, so deleting the file in either frees content the other
+     is still reading.
+
+   Both halves must land together — either alone makes things worse:
+
+*** Deliverables
+    - [ ] `StorageBackend::retain(ContentId)` / `release(ContentId)`, defaulting to no-ops so capacity-unaware backends are unaffected
+    - [ ] Call `retain` on EVERY path that duplicates a `ContentId` into a new `StreamState`. `clone_node_cow_recursive` is the known one; audit for others before relying on it — a missed path is the corrupting direction, not the leaking one
+    - [ ] Call `release` where content ownership ends: `unlink` once `remaining_links == 0 && !has_open_handles`, last-close of a handle to a deleted file, and the losing clone in `ensure_stream_cow`'s race check (vfs.rs, where the leak is already acknowledged in a comment)
+    - [ ] Drop the `#[allow(dead_code)]` on `decrement_refcount`
+
+*** Verification
+    - test_name: TBD
+      file: crates/agentfs-core/src/storage.rs
+      description: Writing N bytes, deleting the file, and writing N bytes again must succeed against a backend whose capacity is only slightly above N — today the second write fails with NoSpace.
+      status: pending
+    - test_name: TBD
+      file: crates/agentfs-core/src/vfs.rs
+      description: Content shared by two branches must survive deletion in one of them; read the file back through the other branch and compare bytes. This is the regression that makes the naive fix dangerous.
+      status: pending
+
 ** M6: Make skips visible
   :PROPERTIES:
   :status: planned

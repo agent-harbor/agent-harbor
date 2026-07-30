@@ -299,8 +299,16 @@ pub struct FsCore {
 impl FsCore {
     /// Create a new FsCore instance with default configuration
     pub fn new() -> Result<Self> {
-        // Create default config JSON
-        let config_json = r#"{"max_memory_bytes": 67108864, "max_open_handles": 1024, "max_branches": 10, "max_snapshots": 10}"#;
+        // Deliberately no `max_memory_bytes`: the core's own default applies
+        // until the adapter learns the mount's real capacity and calls
+        // `af_set_memory_limit` (see `AgentFsUnary.loadResource`).
+        //
+        // This used to hardcode 67108864 (64 MiB) for every FSKit mount,
+        // three orders of magnitude below the capacity such a volume is
+        // created with and advertises through `statfs`. Because the volume
+        // reported 20 GiB free, the shortfall surfaced only as unexplained
+        // ENOSPC on ordinary writes and truncates.
+        let config_json = r#"{"max_open_handles": 1024, "max_branches": 10, "max_snapshots": 10}"#;
         let config_cstr = CString::new(config_json).map_err(|_| BridgeError::InvalidUtf8)?;
 
         let mut handle: u64 = 0;

@@ -148,6 +148,18 @@ func af_init_device_allocator(
     _ block_size: UInt64
 ) -> Int32
 
+/// User-space counterpart of `af_init_device_allocator`: tells the core how
+/// large the mounted volume is when I/O runs through the InMemory backstore.
+/// 0 means "no limit".
+@_silgen_name("af_set_memory_limit")
+func af_set_memory_limit(_ fs: UInt64, _ max_bytes: UInt64) -> Int32
+
+/// Capacity the core enforces, in bytes; `UInt64.max` when unlimited.
+/// Reported verbatim as the volume size so `df` cannot disagree with the
+/// allocator.
+@_silgen_name("af_capacity_bytes")
+func af_capacity_bytes(_ fs: UInt64) -> UInt64
+
 @available(macOS 15.4, *)
 private struct ProcessIdentityKey: Hashable {
     let pid: pid_t
@@ -659,13 +671,29 @@ extension AgentFsVolume: FSVolume.Operations {
             result.blockSize = 4096
             result.ioSize = 4096
 
-            // Estimate total space based on memory usage and configuration.
-            // 20GB matches the BumpAllocator capacity used for test filesystems
-            // and the value set by configure_backstore_xattr in fskit.rs.
-            let memoryLimit: UInt64 = 20 * 1024 * 1024 * 1024
-            let totalBytes = max(memoryLimit, bytesInMemory + bytesSpilled + 100 * 1024 * 1024) // At least 100MB
+            // Capacity comes from the core, which is the component that
+            // enforces it — the adapter must not invent its own number.
+            //
+            // This previously hardcoded 20 GiB "to match the BumpAllocator
+            // capacity used for test filesystems". That constant was right for
+            // exactly one mount configuration and silently wrong for every
+            // other, and it hid a real defect: the core was enforcing a limit
+            // unrelated to the mount, so the volume reported 20 GiB free while
+            // refusing writes with ENOSPC. `df` cannot contradict the allocator
+            // if both read the same value.
+            //
+            // `UInt64.max` means the core enforces no ceiling, and 0 means the
+            // handle was rejected. Reporting either verbatim would make `df`
+            // print a nonsensical volume size, so both fall back to a
+            // large-but-plausible figure.
+            let reported = af_capacity_bytes(fsId)
+            let unlimitedDisplayCapacity: UInt64 = 64 * 1024 * 1024 * 1024
+            let totalBytes = (reported == UInt64.max || reported == 0)
+                ? unlimitedDisplayCapacity
+                : reported
+            let usedBytes = min(bytesInMemory + bytesSpilled, totalBytes)
             result.totalBlocks = totalBytes / 4096
-            result.availableBlocks = (totalBytes - bytesInMemory - bytesSpilled) / 4096
+            result.availableBlocks = (totalBytes - usedBytes) / 4096
             result.freeBlocks = result.availableBlocks
 
             // File count based on open handles and estimated capacity
