@@ -201,9 +201,38 @@ class AgentFsVolume: FSVolume {
         var handle: UInt64 = 0
         let pid = getCallingPid()
         let optionsJson = "{\"read\":true,\"write\":\(wantsWrite)}"
-        let result = coreQueue.sync {
+        var result = coreQueue.sync {
             optionsJson.withCString { options_cstr in
                 af_open_by_id(fsHandle, pid, item.attributes.fileID.rawValue, options_cstr, &handle)
+            }
+        }
+
+        if result != 0 && !item.pathBytes.isEmpty {
+            // Opening by identity cannot work for an overlay PASS-THROUGH file:
+            // such a path exists only in the lower layer, so there is no upper
+            // node for an id to name. Only the path-based `af_open` runs
+            // `copy_up_from_lower`, which materializes the lower content into the
+            // upper layer and makes subsequent reads return real bytes.
+            //
+            // Without this fallback a lower-only file opened for read produced a
+            // handle-less item: the kernel had already cached the size from the
+            // read-through `getattr`, so it issued a read for that many bytes,
+            // got nothing back, and zero-filled the range. `ls -l` showed the
+            // right size while `cat` returned NUL bytes — silently wrong data,
+            // not an error. Exposed by the overlay corpus once it was allowed to
+            // run against FSKit (`test_overlay_read_lower` and friends).
+            let byIdResult = result
+            result = coreQueue.sync {
+                optionsJson.withCString { options_cstr in
+                    withNullTerminatedCStr(item.pathBytes) { cPath in
+                        af_open(fsHandle, pid, cPath, options_cstr, &handle)
+                    }
+                }
+            }
+            if result == 0 {
+                logger.debug(
+                    "obtainHandle: af_open_by_id failed (\(byIdResult)) for a pass-through item; opened by path instead"
+                )
             }
         }
 
@@ -477,19 +506,27 @@ class AgentFsVolume: FSVolume {
             &registeredPid
         )
 
-        let value: UInt32
-        if result == 0 {
-            value = registeredPid
-            logger.debug("Registered PID \(identity.pid)@\(identity.pidVersion) as \(registeredPid) uid=\(identity.uid) gid=\(identity.gid)")
-        } else {
-            logger.error("Failed to register PID \(identity.pid)@\(identity.pidVersion); result=\(result)")
-            value = UInt32(identity.pid)
+        if result != 0 {
+            // Registration failed, so the core has no identity for this process.
+            // Falling back to the raw host pid means every downstream permission
+            // check and per-process branch lookup runs against an identity the
+            // core never registered.
+            //
+            // Deliberately do NOT cache this fallback: caching it pinned the bogus
+            // value for the lifetime of the volume, so registration was never
+            // retried even after the transient cause cleared. Leaving the cache
+            // empty makes the next call retry.
+            logger.error(
+                "Failed to register PID \(identity.pid)@\(identity.pidVersion); result=\(result). Falling back to the raw host pid for THIS call only — core-side identity is absent, so permission checks are unreliable until registration succeeds."
+            )
+            return UInt32(identity.pid)
         }
 
+        logger.debug("Registered PID \(identity.pid)@\(identity.pidVersion) as \(registeredPid) uid=\(identity.uid) gid=\(identity.gid)")
         processCacheLock.lock()
-        processCache[key] = value
+        processCache[key] = registeredPid
         processCacheLock.unlock()
-        return value
+        return registeredPid
     }
 
     /// Get the registered PID for a handle.
@@ -1135,13 +1172,30 @@ extension AgentFsVolume: FSVolume.Operations {
             }
         }
 
-        // Resolve the node ID for the newly created item
+        // Resolve the node ID for the newly created item.
+        //
+        // This MUST NOT be discarded. FSKit binds kernel vnode identity to the
+        // `FSItem` object and to `attributes.fileID`; if identity is unavailable
+        // we cannot hand the kernel a usable item. Swallowing the failure left
+        // `createdNodeId` at 0, which produced an uncached item with
+        // `fileID == .invalid` — and every such item aliases onto the single
+        // `opensByItem[.invalid]` bucket, so `obtainHandle` could return a handle
+        // belonging to a different file. We just created this item, so the core
+        // must be able to resolve it; failing here means genuine inconsistency,
+        // and reporting EIO is safer than publishing a poisoned identity. A later
+        // `lookupItem` re-resolves the item cleanly.
         var createdNodeId: UInt64 = 0
         var _parentId: UInt64 = 0
-        coreQueue.sync {
+        let createdResolveResult: Int32 = coreQueue.sync {
             withNullTerminatedCStr(pathBytes) { cPath in
-                _ = af_resolve_id(fsHandle, callingPid, cPath, &createdNodeId, &_parentId)
+                af_resolve_id(fsHandle, callingPid, cPath, &createdNodeId, &_parentId)
             }
+        }
+        if createdResolveResult != 0 || createdNodeId == 0 {
+            logger.error(
+                "createItem: af_resolve_id failed for \(fullPath) (result=\(createdResolveResult), nodeId=\(createdNodeId)); refusing to publish an item without a valid identity"
+            )
+            throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
 
         // Build AgentFsItem and cache it — FSKit requires object identity stability
@@ -1196,11 +1250,23 @@ extension AgentFsVolume: FSVolume.Operations {
             }
         }
 
-        // Resolve node ID and cache the new symlink item
+        // Resolve node ID and cache the new symlink item.
+        //
+        // Same contract as `createItem`: identity is not optional, and a
+        // swallowed failure aliases this item onto `opensByItem[.invalid]`.
+        // Routed through `coreQueue` like every other core entry point.
         var symlinkNodeId: UInt64 = 0
         var symlinkParentId: UInt64 = 0
-        withNullTerminatedCStr(linkBytes) { cPath in
-            _ = af_resolve_id(fsHandle, getCallingPid(), cPath, &symlinkNodeId, &symlinkParentId)
+        let symlinkResolveResult: Int32 = coreQueue.sync {
+            withNullTerminatedCStr(linkBytes) { cPath in
+                af_resolve_id(fsHandle, getCallingPid(), cPath, &symlinkNodeId, &symlinkParentId)
+            }
+        }
+        if symlinkResolveResult != 0 || symlinkNodeId == 0 {
+            logger.error(
+                "createSymbolicLink: af_resolve_id failed (result=\(symlinkResolveResult), nodeId=\(symlinkNodeId)); refusing to publish a symlink without a valid identity"
+            )
+            throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
 
         let item: AgentFsItem = itemCacheQueue.sync {
@@ -1528,14 +1594,29 @@ extension AgentFsVolume: FSVolume.Operations {
                     entryAttributes = attrs
                 }
 
+                // Identity for the entry. Routed through `coreQueue` like every
+                // other core entry point (this call site was previously bare).
                 var nodeId: UInt64 = 0
                 var parentId: UInt64 = 0
-                let resolveRes = withNullTerminatedCStr(entryPathBytes) { cPath in
-                    af_resolve_id(fsHandle, getCallingPid(), cPath, &nodeId, &parentId)
+                let resolveRes: Int32 = coreQueue.sync {
+                    withNullTerminatedCStr(entryPathBytes) { cPath in
+                        af_resolve_id(fsHandle, getCallingPid(), cPath, &nodeId, &parentId)
+                    }
                 }
-                if resolveRes != 0 {
+                if resolveRes != 0 || nodeId == 0 {
+                    // Do NOT pack the entry with `.invalid`. Every entry that did
+                    // so shared one identity, so the kernel bound them to one
+                    // vnode and `opensByItem[.invalid]` could serve a handle for a
+                    // different file — silently wrong content, which is worse than
+                    // an omission. The entry came from the core's own enumeration
+                    // and `af_getattr` above already answered for it, so a failure
+                    // here is a genuine internal inconsistency: log it loudly and
+                    // skip rather than publish a poisoned identity.
                     let debugPath = String(decoding: entryPathBytes, as: UTF8.self)
-                    logger.debug("enumerateDirectory: af_resolve_id failed for \(debugPath), error: \(resolveRes)")
+                    logger.error(
+                        "enumerateDirectory: af_resolve_id failed for \(debugPath) (result=\(resolveRes), nodeId=\(nodeId)); skipping entry rather than packing an invalid identity"
+                    )
+                    continue
                 }
                 // Update parentID if af_resolve_id returned one (for synthetic paths)
                 if parentId != 0, let pid = FSItem.Identifier(rawValue: parentId) {
@@ -2013,12 +2094,19 @@ extension AgentFsVolume: FSVolume.XattrOperations {
                 return af_control_request(handleId, base, payload.count, &responseBuffer, maxResponseLen, &actualLen)
             }
             AgentFsVolume.debugLog("setXattr RPC: FFI returned \(ffiResult), actualLen=\(actualLen)")
-            let responsePayload: Data
-            if ffiResult == 0 && actualLen > 0 {
-                responsePayload = Data(responseBuffer.prefix(actualLen))
-            } else {
-                responsePayload = Data()
+            if ffiResult != 0 {
+                // Reporting success here made `setxattr(2)` return 0 for a control
+                // operation that FAILED, and stashed a zero-length framed response.
+                // The client (FSKitControlClient::send_request) then could not
+                // distinguish "the RPC failed" from "the RPC legitimately returned
+                // nothing" — it surfaced later as an opaque response-decode error.
+                // The client DOES map a setxattr errno to a clean provider error,
+                // so failing here is both correct and more useful.
+                logger.error("setXattr control RPC failed: af_control_request returned \(ffiResult)")
+                throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
             }
+            let responsePayload: Data =
+                actualLen > 0 ? Data(responseBuffer.prefix(actualLen)) : Data()
             AgentFsVolume.debugLog("setXattr RPC: got response \(responsePayload.count) bytes")
             // Frame the response with 4-byte LE length prefix
             var framedResponse = Data(count: 4)

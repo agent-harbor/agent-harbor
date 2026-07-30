@@ -2635,6 +2635,75 @@ mod tests {
             .expect("Response SSZ decode should succeed")
     }
 
+    /// Probe mirroring exactly what the FSKit extension does: configure the
+    /// overlay root on a live FsCore, create a branch, then resolve + read a
+    /// path that exists ONLY in the lower layer.
+    ///
+    /// Added while chasing an FSKit-only failure where `af_resolve_id` returned
+    /// NotFound for lower-only paths even though the extension had successfully
+    /// applied the overlay root. This isolates "core cannot serve lower-only
+    /// paths in a branch" from "the FSKit adapter/sandbox cannot".
+    #[test]
+    fn overlay_lower_only_path_is_readable_through_a_branch() {
+        let lower = tempfile::tempdir().expect("tempdir");
+        std::fs::write(lower.path().join("lower_file.txt"), b"LOWER_CONTENT").unwrap();
+
+        let fs = create_test_fs();
+        let lower_root = CString::new(lower.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { af_set_overlay_root(fs, lower_root.as_ptr()) } as i32,
+            0,
+            "af_set_overlay_root must succeed"
+        );
+
+        let snapshot = match do_control_request(fs, Request::snapshot_create(None, None)) {
+            Response::SnapshotCreate(resp) => String::from_utf8(resp.snapshot.id).unwrap(),
+            other => panic!("expected SnapshotCreate, got {other:?}"),
+        };
+        let branch = match do_control_request(fs, Request::branch_create(snapshot, None)) {
+            Response::BranchCreate(resp) => String::from_utf8(resp.branch.id).unwrap(),
+            other => panic!("expected BranchCreate, got {other:?}"),
+        };
+
+        // 1. identity must resolve for the lower-only path
+        let path = CString::new(format!("/branches/{branch}/lower_file.txt")).unwrap();
+        let mut node_id = 0u64;
+        let mut parent_id = 0u64;
+        let rc =
+            unsafe { af_resolve_id(fs, 1, path.as_ptr(), &mut node_id, &mut parent_id) } as i32;
+        assert_eq!(
+            rc, 0,
+            "af_resolve_id must resolve a lower-only path in a branch"
+        );
+
+        // 2. and the CONTENT must come back, not zeros. This is the assertion the
+        //    FSKit overlay corpus fails on (`test_overlay_read_lower`).
+        let options = CString::new(r#"{"read":true,"write":false}"#).unwrap();
+        let mut handle = 0u64;
+        let orc = unsafe { af_open(fs, 1, path.as_ptr(), options.as_ptr(), &mut handle) } as i32;
+        assert_eq!(orc, 0, "af_open by path must open a lower-only file");
+
+        let mut buf = [0u8; 13];
+        let mut got = 0u32;
+        let rrc = unsafe {
+            af_read(
+                fs,
+                1,
+                handle,
+                0,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut got,
+            )
+        } as i32;
+        assert_eq!(rrc, 0, "af_read must succeed");
+        assert_eq!(
+            &buf[..got as usize],
+            b"LOWER_CONTENT",
+            "lower-only file must read through with real content, not zeros"
+        );
+    }
+
     /// Regression: every overlay pass-through (lower-only) path must get a
     /// distinct, non-zero, stable identity from `af_resolve_id`.
     ///

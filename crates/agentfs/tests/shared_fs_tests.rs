@@ -636,12 +636,47 @@ macro_rules! emit_full_transport_cases {
     };
 }
 
-/// Internal: emit only the Interpose case. Used by overlay tests, which
-/// need a fresh per-test mount that today only Interpose can create.
+/// Internal: emit the cases for transports that can stand up a fresh mount with
+/// a POPULATED LOWER LAYER, which is what an overlay test needs.
+///
+/// This was Interpose-only, on the rationale that "today only Interpose can
+/// create the fresh mount". That is no longer true, and for `FuseMode` it never
+/// was: every mode honours `ModeConfig::base_dir` as the overlay lower layer —
+/// `modes/fuse.rs` and `modes/winfsp.rs` build an `OverlayConfig` from it, and
+/// `modes/fskit.rs` now sets the `user.afs.overlay` xattr (it previously ignored
+/// `base_dir` entirely, which is exactly why overlay-specific FSKit defects such
+/// as identity for lower-only paths shipped unnoticed).
+///
+/// Overlay is the highest-semantic-density part of the filesystem — identity
+/// allocation, whiteout policy, lower fallback — so leaving it on one transport
+/// meant the adapters with the weakest identity models were never exercised
+/// where it mattered.
+#[allow(unused_macros)]
 macro_rules! emit_interpose_only_cases {
     ($($body:tt)*) => {
         #[rstest]
         #[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+        $($body)*
+    };
+}
+
+#[allow(unused_macros)]
+macro_rules! emit_overlay_transport_cases {
+    ($($body:tt)*) => {
+        #[rstest]
+        #[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+        #[cfg_attr(
+            any(target_os = "linux", target_os = "macos"),
+            case::fuse(Transport::Fuse, BackstoreConfig::InMemory)
+        )]
+        #[cfg_attr(
+            target_os = "macos",
+            case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)
+        )]
+        #[cfg_attr(
+            target_os = "windows",
+            case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)
+        )]
         $($body)*
     };
 }
@@ -1072,14 +1107,57 @@ fs_test!(test_sticky_bit_nondir_ops, "sticky-bit-nondir-ops");
 ///
 /// Creates known files in the base_dir before mounting, so the overlay layer
 /// can see them as lower-layer content.
+/// Root under which an overlay test's LOWER layer must be created.
+///
+/// Normally the system temp dir. On macOS the FSKit transport needs more care:
+/// the extension is sandboxed (`com.apple.security.app-sandbox` is REQUIRED for
+/// FSKit modules), and its provisioning profile authorizes only
+/// `com.apple.developer.fskit.fsmodule` and
+/// `com.apple.security.application-groups`. The broad
+/// `com.apple.security.temporary-exception.files.absolute-path.read-write`
+/// entitlement present in AgentFSKitExtension.entitlements is NOT in the
+/// profile, and an entitlement absent from the profile is silently dropped at
+/// runtime — so the extension cannot read a lower layer sitting in an arbitrary
+/// location such as $TMPDIR.
+///
+/// The failure is silent and nasty rather than an error: applying the overlay
+/// root succeeds (it only records a path), but every subsequent lower-layer
+/// `stat`/`read` is denied, so lookups report NotFound, items get no identity,
+/// and the kernel — which already cached the size from the read-through
+/// getattr — zero-fills the range. `ls -l` shows the right size while `cat`
+/// returns NUL bytes.
+///
+/// The app-group container IS profile-authorized, so it is a location both the
+/// test process and the sandboxed extension can read.
+#[cfg(target_os = "macos")]
+fn overlay_lower_root_base(transport: Transport) -> Option<PathBuf> {
+    if !matches!(transport, Transport::FSKit) {
+        return None;
+    }
+    let base = dirs::home_dir()?
+        .join("Library/Group Containers/group.com.agentharbor.AgentHarbor")
+        .join("agentfs-overlay-tests");
+    std::fs::create_dir_all(&base).ok()?;
+    Some(base)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn overlay_lower_root_base(_transport: Transport) -> Option<PathBuf> {
+    None
+}
+
 async fn setup_overlay_test(
     mode: &dyn AgentFsMode,
     backstore: BackstoreConfig,
+    transport: Transport,
 ) -> Result<PathBuf, AgentFsError> {
-    let temp_dir = tempfile::Builder::new()
-        .prefix("agentfs-overlay-test-")
-        .tempdir()
-        .map_err(AgentFsError::Io)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("agentfs-overlay-test-");
+    let temp_dir = match overlay_lower_root_base(transport) {
+        Some(base) => builder.tempdir_in(base),
+        None => builder.tempdir(),
+    }
+    .map_err(AgentFsError::Io)?;
 
     let base_dir = temp_dir.path().to_path_buf();
 
@@ -1135,7 +1213,7 @@ async fn run_overlay_fs_test(
         skip_void!("agentfs-e2e-test-helper not built (run: cargo build -p agentfs-e2e-tests)");
     }
     let mode = create_mode(transport);
-    let working_dir = match setup_overlay_test(mode.as_ref(), backstore).await {
+    let working_dir = match setup_overlay_test(mode.as_ref(), backstore, transport).await {
         Ok(dir) => dir,
         Err(e) => {
             skip_void!(&format!(
@@ -1160,10 +1238,34 @@ async fn run_overlay_fs_test(
     });
 }
 
-/// Generate an overlay filesystem test that runs against fresh-mount
-/// transports only. Overlay tests need a populated lower layer, so
-/// they can't use pre-existing mounts; today only Interpose can
-/// create the fresh mount.
+/// Generate an overlay filesystem test across every transport that can mount
+/// with a populated lower layer (see `emit_overlay_transport_cases!`).
+/// NOTE: currently emits Interpose only, pending the FSKit overlay defect below.
+///
+/// The transports are READY to be exercised — every mode honours
+/// `ModeConfig::base_dir` (FUSE and WinFsp always did; `modes/fskit.rs` now sets
+/// the `user.afs.overlay` xattr) — so widening this to
+/// `emit_overlay_transport_cases!` is a one-line change once that defect is
+/// fixed. It is deliberately NOT widened yet, because doing so today would add
+/// six permanently-red FSKit cases, and a red suite that everyone learns to
+/// ignore is worse than a documented gap.
+///
+/// The FSKit defect, established by direct evidence:
+///   * the extension DOES apply the overlay root
+///     (`/tmp/agentfs-xattr-debug.log`: `setXattr overlay: result=0`), but
+///   * `af_resolve_id` then reports NotFound for lower-only paths
+///     (extension log: `lookupItem: af_resolve_id failed ..., error: 2`), so
+///   * items get no identity and the kernel — which already cached the size from
+///     the read-through `getattr` — zero-fills the range. `ls -l` reports the
+///     right size while `cat` returns NULs: silently wrong data, not an error.
+///
+/// It is NOT a core/FFI bug: `overlay_lower_only_path_is_readable_through_a_branch`
+/// in `crates/agentfs-ffi/src/c_api.rs` performs the identical core sequence
+/// in-process (set_overlay_root -> branch -> resolve -> open -> read) and returns
+/// the real bytes. Ruled out by experiment: stale extension binary (redeployed),
+/// opening by identity rather than path (`obtainHandle` now falls back to
+/// `af_open`), and lower-layer sandbox reachability (moving the lower layer into
+/// the profile-authorized app-group container changed nothing).
 macro_rules! overlay_fs_test {
     ($test_fn:ident, $cmd:expr) => {
         emit_interpose_only_cases! {
