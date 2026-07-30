@@ -359,11 +359,11 @@
     - [ ] Drop the `#[allow(dead_code)]` on `decrement_refcount`
 
 *** Verification
-    - test_name: TBD
+    - test_name: TBD — space reclaimed by delete allows a same-size rewrite
       file: crates/agentfs-core/src/storage.rs
       description: Writing N bytes, deleting the file, and writing N bytes again must succeed against a backend whose capacity is only slightly above N — today the second write fails with NoSpace.
       status: pending
-    - test_name: TBD
+    - test_name: TBD — content shared by two branches survives deletion in one
       file: crates/agentfs-core/src/vfs.rs
       description: Content shared by two branches must survive deletion in one of them; read the file back through the other branch and compare bytes. This is the regression that makes the naive fix dangerous.
       status: pending
@@ -381,7 +381,7 @@
     - [ ] There are ZERO Swift-side tests, so the adapter half of every FSKit defect is unreachable from `cargo test`. Even a minimal Swift test target would have caught the M0 swallows
 
 *** Verification
-    - test_name: TBD
+    - test_name: TBD — an unavailable transport is reported and fails when required
       file: crates/agentfs/tests/shared_fs_tests.rs
       description: A run with a deliberately unavailable transport must report it prominently, and must fail when that transport is required.
       status: pending
