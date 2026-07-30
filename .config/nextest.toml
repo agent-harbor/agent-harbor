@@ -64,9 +64,11 @@ final-status-level = "skip"
 # Mark tests "slow" after 30s and kill them after 2 periods (60s),
 # with a 10s grace period before SIGKILL (Unix).
 slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
-# Keep enough room for matrix tests that run across multiple agents, IDE
-# harnesses, and full macOS workspace discovery without aborting healthy tests.
-global-timeout = "90m"
+# Do not set a suite-wide global timeout. The catalog contains serialized
+# real-agent and IDE matrices, so catalog growth can leave a healthy queued
+# test with only seconds to run before a fixed wall-clock deadline. Per-test
+# slow-timeouts below still terminate an individual test that stops making
+# progress.
 
 # Emit JUnit XML report for every nextest run.
 # Output lands in target/nextest/default/junit.xml (already gitignored).

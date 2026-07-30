@@ -37,7 +37,7 @@ proc_source() {
       continue
     fi
     case "$comm" in
-    ah | llm-api-proxy | ah-fs-snapshot* | agentfs-daemon | wezterm-mux-ser) ;;
+    ah | llm-api-proxy | ah-fs-snapshot* | agentfs-daemon | node | wezterm-mux-ser) ;;
     *) continue ;;
     esac
 
@@ -106,6 +106,16 @@ collect_test_pids() {
     # binary and temp hash so cleanup cannot touch a developer recording or a
     # concurrently tested worktree.
     if [[ "$args" == "$repo_root"/target/*"/ah agent record --out-file "*"/.aht-${repo_hash}/run-"* ]]; then
+      printf '%s\n' "$pid"
+      continue
+    fi
+
+    # The unified recording/replay tests launch the TypeScript loop driver.
+    # If nextest is interrupted, Node can outlive the Rust test process and
+    # keep its REST task and workspace alive. Require both this worktree's
+    # built entry point and its hashed test temp root before claiming it.
+    if [[ "$args" == *"$repo_root/packages/loop-driver/dist/cli.js run "* &&
+      "$args" == *"/.aht-${repo_hash}/run-"* ]]; then
       printf '%s\n' "$pid"
       continue
     fi
