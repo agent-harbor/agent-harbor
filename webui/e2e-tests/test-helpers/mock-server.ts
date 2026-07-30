@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { randomUUID } from 'node:crypto';
+
 /**
  * Mock Server Test Helper
  *
@@ -181,12 +183,31 @@ export class MockServerClient {
 export class TestContext {
   public readonly tenantId: string;
   public readonly projectId: string | undefined;
+  /**
+   * Opaque id identifying THIS context to the mock control plane.
+   *
+   * Sent with every `/__mock__/expect` and `/__mock__/state` write and with
+   * `/__mock__/reset`, so teardown removes only the fixtures this context
+   * registered.
+   *
+   * Several specs must seed the shared, well-known `default` tenant — the WebUI
+   * `/tasks/:id` route carries no `?org_id=`, so its API calls fall back to it —
+   * and with `workers: 2` two of them overlap locally. Before per-owner
+   * teardown, the first spec to finish reset the WHOLE tenant and silently wiped
+   * the other's fixtures mid-run: that is what made the M66 Task Details
+   * ah-browser spec time out waiting for `[data-testid="task-details"]`, because
+   * its starting-points expectation had been dropped and the route rendered
+   * not-found. See `specs/Public/Mock-Server-Design.md` principle 5
+   * ("Parallel Safety").
+   */
+  public readonly ownerId: string;
   private baseUrl: string;
 
   constructor(baseUrl: string, tenantId: string, projectId?: string) {
     this.baseUrl = baseUrl;
     this.tenantId = tenantId;
     this.projectId = projectId;
+    this.ownerId = randomUUID();
   }
 
   /**
@@ -241,6 +262,7 @@ export class TestContext {
       body: JSON.stringify({
         org_id: this.tenantId,
         project_id: this.projectId,
+        owner: this.ownerId,
         method: config.method,
         url_pattern:
           typeof config.urlPattern === 'string' ? config.urlPattern : config.urlPattern.value,
@@ -419,6 +441,7 @@ export class TestContext {
       body: JSON.stringify({
         org_id: this.tenantId,
         project_id: this.projectId,
+        owner: this.ownerId,
         sessions: fullSessions,
         drafts: [],
       }),
@@ -605,6 +628,7 @@ export class TestContext {
       body: JSON.stringify({
         org_id: this.tenantId,
         project_id: this.projectId,
+        owner: this.ownerId,
         sessions: [],
         drafts: fullDrafts,
       }),
@@ -670,6 +694,10 @@ export class TestContext {
   async cleanup(): Promise<void> {
     const params = new URLSearchParams({
       org_id: this.tenantId,
+      // Owner-scoped teardown: drop only what THIS context registered. A shared
+      // tenant (notably `default`) survives this reset while a peer still holds
+      // fixtures in it; the server removes the tenant once its last owner leaves.
+      owner: this.ownerId,
     });
     if (this.projectId !== undefined) {
       params.append('project_id', this.projectId);

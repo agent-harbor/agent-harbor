@@ -28,7 +28,7 @@ use axum::{
 };
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, info};
@@ -257,6 +257,22 @@ pub struct TenantMockState {
     pub captured_requests: Vec<CapturedRequest>,
     /// Request/response expectations.
     pub expectations: Vec<Expectation>,
+    /// Mock-control contexts (one per E2E `TestContext`) holding state here.
+    ///
+    /// Well-known tenants — notably the `"default"` fallback that
+    /// [`tenant_key_candidates_from_uri`] serves `?org_id=`-less requests from —
+    /// are seeded concurrently by several specs, because WebUI routes such as
+    /// `/tasks/:id` never propagate a tenant. Teardown must therefore be
+    /// per-owner: a spec may only drop what it registered, or it silently wipes a
+    /// peer's fixtures mid-run. See `specs/Public/Mock-Server-Design.md` design
+    /// principle 5 ("Parallel Safety").
+    pub owners: HashSet<String>,
+    /// For each seeded session id, every owner that registered it. Two specs can
+    /// seed byte-identical fixtures into a shared tenant (the two M66 Task
+    /// Details specs do), so a session must outlive all but its last owner.
+    pub session_owners: HashMap<String, HashSet<String>>,
+    /// Same multi-owner bookkeeping for drafts.
+    pub draft_owners: HashMap<String, HashSet<String>>,
 }
 
 impl TenantMockState {
@@ -315,6 +331,66 @@ impl TenantMockState {
         }
     }
 
+    /// Record that `owner` has registered state in this tenant.
+    pub fn register_owner(&mut self, owner: Option<&str>) {
+        if let Some(owner) = owner {
+            self.owners.insert(owner.to_string());
+        }
+    }
+
+    /// Attribute already-added session ids to `owner`.
+    pub fn claim_sessions(&mut self, owner: Option<&str>, session_ids: &[String]) {
+        let Some(owner) = owner else { return };
+        for session_id in session_ids {
+            self.session_owners
+                .entry(session_id.clone())
+                .or_default()
+                .insert(owner.to_string());
+        }
+    }
+
+    /// Attribute already-added draft ids to `owner`.
+    pub fn claim_drafts(&mut self, owner: Option<&str>, draft_ids: &[String]) {
+        let Some(owner) = owner else { return };
+        for draft_id in draft_ids {
+            self.draft_owners.entry(draft_id.clone()).or_default().insert(owner.to_string());
+        }
+    }
+
+    /// Owners that still hold fixtures in this tenant.
+    pub fn owner_count(&self) -> usize {
+        self.owners.len()
+    }
+
+    /// Drop everything `owner` registered, leaving every other owner's
+    /// expectations, sessions and drafts intact. Sessions/drafts a peer also
+    /// registered are released by that peer's own reset, not this one.
+    pub fn remove_owner(&mut self, owner: &str) -> OwnerRemoval {
+        self.owners.remove(owner);
+
+        let before = self.expectations.len();
+        self.expectations
+            .retain(|expectation| expectation.owner.as_deref() != Some(owner));
+        let expectations_removed = before - self.expectations.len();
+
+        let released_session_ids = release_owned_ids(&mut self.session_owners, owner);
+        for session_id in &released_session_ids {
+            self.remove_session(session_id);
+            self.events.remove(session_id);
+        }
+        let released_draft_ids = release_owned_ids(&mut self.draft_owners, owner);
+        for draft_id in &released_draft_ids {
+            self.drafts.remove(draft_id);
+        }
+
+        OwnerRemoval {
+            expectations_removed,
+            sessions_removed: released_session_ids.len(),
+            drafts_removed: released_draft_ids.len(),
+            released_session_ids,
+        }
+    }
+
     /// Get sessions, optionally filtered by status.
     pub fn get_sessions(&self, status_filter: Option<&str>) -> Vec<Session> {
         if let Some(status) = status_filter {
@@ -364,8 +440,43 @@ impl TenantMockState {
     }
 }
 
+/// What an owner-scoped [`TenantMockState::remove_owner`] dropped.
+#[derive(Debug, Default)]
+pub struct OwnerRemoval {
+    pub expectations_removed: usize,
+    pub sessions_removed: usize,
+    pub drafts_removed: usize,
+    /// Session ids no live owner references any more, so the caller can drop
+    /// them from the global session index.
+    pub released_session_ids: Vec<String>,
+}
+
+/// Drop `owner` from every entry of an id -> owners map, returning the ids whose
+/// last owner just released them.
+fn release_owned_ids(
+    owners_by_id: &mut HashMap<String, HashSet<String>>,
+    owner: &str,
+) -> Vec<String> {
+    let mut released = Vec::new();
+    owners_by_id.retain(|id, owners| {
+        if !owners.remove(owner) {
+            return true;
+        }
+        if owners.is_empty() {
+            released.push(id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    released
+}
+
 pub struct Expectation {
     pub id: String,
+    /// The mock-control context that registered this expectation, when the
+    /// caller supplied one. Owner-scoped resets remove only their own.
+    pub owner: Option<String>,
     pub matcher: RequestMatcher,
     pub response: MockResponse,
     pub times_matched: usize,
@@ -397,6 +508,11 @@ pub struct CapturedRequest {
 pub struct ExpectRequestBody {
     pub org_id: String,
     pub project_id: Option<String>,
+    /// Opaque id of the registering mock-control context. Supplied by the E2E
+    /// helper so `DELETE /__mock__/reset?owner=...` tears down only this
+    /// context's fixtures when the tenant is shared.
+    #[serde(default)]
+    pub owner: Option<String>,
     pub method: Option<String>,
     pub url_pattern: String,
     pub response: MockResponseConfig,
@@ -420,6 +536,11 @@ pub struct ExpectResponse {
 pub struct StateRequestBody {
     pub org_id: String,
     pub project_id: Option<String>,
+    /// Opaque id of the registering mock-control context. Supplied by the E2E
+    /// helper so `DELETE /__mock__/reset?owner=...` tears down only this
+    /// context's fixtures when the tenant is shared.
+    #[serde(default)]
+    pub owner: Option<String>,
     #[serde(default)]
     pub sessions: Vec<Session>,
     #[serde(default)]
@@ -471,6 +592,11 @@ pub struct EmitLinkSpansResponse {
 pub struct ResetQuery {
     pub org_id: String,
     pub project_id: Option<String>,
+    /// Opaque id of the registering mock-control context. Supplied by the E2E
+    /// helper so `DELETE /__mock__/reset?owner=...` tears down only this
+    /// context's fixtures when the tenant is shared.
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -478,6 +604,10 @@ pub struct ResetResponse {
     pub expectations_removed: usize,
     pub sessions_removed: usize,
     pub drafts_removed: usize,
+    /// True when the reset dropped the whole tenant (its last owner left).
+    pub tenant_removed: bool,
+    /// Owners that still hold fixtures in this tenant after the reset.
+    pub owners_remaining: usize,
 }
 
 #[derive(Deserialize)]
@@ -697,25 +827,34 @@ async fn expect_request(
 ) -> Result<Json<ExpectResponse>, (StatusCode, String)> {
     let key = TenantKey::new(body.org_id, body.project_id);
     let expectation_id = Uuid::new_v4().to_string();
+    let owner = body.owner.clone();
 
     // DashMap provides per-entry locking, no global lock needed
-    let mut tenant = state.get_or_create_tenant(key.clone());
+    {
+        let mut tenant = state.get_or_create_tenant(key.clone());
+        tenant.register_owner(owner.as_deref());
+        tenant.expectations.push(Expectation {
+            id: expectation_id.clone(),
+            owner: owner.clone(),
+            matcher: RequestMatcher {
+                method: body.method,
+                url_pattern: body.url_pattern,
+            },
+            response: MockResponse {
+                status: body.response.status,
+                body: body.response.body,
+                headers: body.response.headers,
+            },
+            times_matched: 0,
+        });
+    }
 
-    tenant.expectations.push(Expectation {
-        id: expectation_id.clone(),
-        matcher: RequestMatcher {
-            method: body.method,
-            url_pattern: body.url_pattern,
-        },
-        response: MockResponse {
-            status: body.response.status,
-            body: body.response.body,
-            headers: body.response.headers,
-        },
-        times_matched: 0,
-    });
-
-    info!(org_id = %key.org_id, expectation_id = %expectation_id, "Created mock expectation");
+    info!(
+        org_id = %key.org_id,
+        owner = owner.as_deref().unwrap_or("-"),
+        expectation_id = %expectation_id,
+        "Created mock expectation"
+    );
 
     Ok(Json(ExpectResponse {
         expectation_id,
@@ -733,14 +872,19 @@ async fn set_state(
     let sessions_count = body.sessions.len();
     let drafts_count = body.drafts.len();
 
-    // Extract session IDs before adding them
+    // Extract session/draft IDs before the payload is moved into the tenant
     let session_ids: Vec<String> = body.sessions.iter().map(|s| s.id.clone()).collect();
+    let draft_ids: Vec<String> = body.drafts.iter().map(|d| d.id.clone()).collect();
+    let owner = body.owner.clone();
 
     // DashMap provides per-entry locking
     {
         let mut tenant = state.get_or_create_tenant(key.clone());
+        tenant.register_owner(owner.as_deref());
         tenant.add_sessions(body.sessions);
         tenant.add_drafts(body.drafts);
+        tenant.claim_sessions(owner.as_deref(), &session_ids);
+        tenant.claim_drafts(owner.as_deref(), &draft_ids);
     }
 
     // Register all sessions in the global index for O(1) lookups
@@ -892,12 +1036,71 @@ async fn terminal_input(
 }
 
 /// Handler for resetting a tenant's mock state.
-/// Removes all sessions from the global index.
+///
+/// With `?owner=<context-id>` the reset is **owner-scoped**: it drops only the
+/// expectations/sessions/drafts that context registered, and removes the tenant
+/// itself only once its last owner has left. Tenants such as the `"default"`
+/// fallback are seeded concurrently by several specs (the WebUI `/tasks/:id`
+/// route carries no `?org_id=`, so those specs have nowhere else to put their
+/// fixtures); removing the whole tenant on the first cleanup wiped a peer's
+/// fixtures mid-run, violating `specs/Public/Mock-Server-Design.md` principle 5
+/// ("Parallel Safety"). Without `owner` the legacy whole-tenant wipe is kept for
+/// callers that own their tenant exclusively.
 async fn reset_tenant(
     State(state): State<MockControlState>,
     Query(query): Query<ResetQuery>,
 ) -> Result<Json<ResetResponse>, (StatusCode, String)> {
     let key = TenantKey::new(query.org_id, query.project_id);
+
+    if let Some(owner) = query.owner.as_deref() {
+        // Scope the tenant guard: DashMap would deadlock if it were still held
+        // when remove_tenant() runs below.
+        let removal = {
+            let Some(mut tenant) = state.get_tenant_mut(&key) else {
+                debug!(org_id = %key.org_id, owner, "Tenant not found for owner-scoped reset");
+                return Ok(Json(ResetResponse {
+                    expectations_removed: 0,
+                    sessions_removed: 0,
+                    drafts_removed: 0,
+                    tenant_removed: false,
+                    owners_remaining: 0,
+                }));
+            };
+            tenant.remove_owner(owner)
+        };
+        for session_id in &removal.released_session_ids {
+            state.unregister_session(session_id);
+        }
+
+        // The last owner leaving also clears tenant-wide state that has no owner
+        // (captured requests), which keeps single-owner teardown — the per-test
+        // unique tenants — byte-identical to the previous behaviour.
+        let owners_remaining =
+            state.get_tenant(&key).map(|tenant| tenant.owner_count()).unwrap_or(0);
+        let tenant_removed = if owners_remaining == 0 {
+            if let Some(tenant_state) = state.remove_tenant(&key) {
+                state.unregister_tenant_sessions(&tenant_state);
+            }
+            true
+        } else {
+            false
+        };
+
+        info!(
+            org_id = %key.org_id,
+            owner,
+            tenant_removed,
+            owners_remaining,
+            "Reset owner mock state"
+        );
+        return Ok(Json(ResetResponse {
+            expectations_removed: removal.expectations_removed,
+            sessions_removed: removal.sessions_removed,
+            drafts_removed: removal.drafts_removed,
+            tenant_removed,
+            owners_remaining,
+        }));
+    }
 
     if let Some(tenant_state) = state.remove_tenant(&key) {
         // Unregister all sessions from the global index
@@ -907,6 +1110,8 @@ async fn reset_tenant(
             expectations_removed: tenant_state.expectations.len(),
             sessions_removed: tenant_state.sessions.len(),
             drafts_removed: tenant_state.drafts.len(),
+            tenant_removed: true,
+            owners_remaining: 0,
         };
 
         info!(org_id = %key.org_id, "Reset tenant mock state");
@@ -917,6 +1122,8 @@ async fn reset_tenant(
             expectations_removed: 0,
             sessions_removed: 0,
             drafts_removed: 0,
+            tenant_removed: false,
+            owners_remaining: 0,
         }))
     }
 }
@@ -986,6 +1193,138 @@ mod tests {
     }
 
     /// Helper to create a test Session with minimal required fields.
+    /// Two specs must be able to share the well-known `default` tenant — the
+    /// WebUI `/tasks/:id` route carries no `?org_id=`, so its API calls resolve
+    /// there — and one finishing must NOT wipe the other's fixtures.
+    ///
+    /// This is the M66 Task Details race: `reset` dropped the whole tenant, so
+    /// the first spec to finish deleted a concurrently-running peer's
+    /// starting-points expectation, the route rendered not-found, and the peer's
+    /// 60s wait for `[data-testid="task-details"]` timed out with
+    /// SELECTOR_NOT_FOUND. Spec: `specs/Public/Mock-Server-Design.md`
+    /// principle 5 ("Parallel Safety").
+    #[tokio::test]
+    async fn owner_scoped_reset_leaves_a_peers_fixtures_in_a_shared_tenant() {
+        let log_path = test_log_path("owner_scoped_reset_leaves_a_peers_fixtures");
+        let state = MockControlState::new();
+        let shared = "default".to_string();
+        // Both owners seed the SAME session id, as the two M66 specs do (they
+        // call the same seeding helper), so ownership must be multi-owner.
+        let session = make_test_session("m66-focused-review-session", &shared, None);
+
+        for owner in ["owner-a", "owner-b"] {
+            set_state(
+                State(state.clone()),
+                Json(StateRequestBody {
+                    org_id: shared.clone(),
+                    project_id: None,
+                    owner: Some(owner.to_string()),
+                    sessions: vec![session.clone()],
+                    drafts: Vec::new(),
+                }),
+            )
+            .await
+            .map(|_| ())
+            .expect("seed state");
+
+            expect_request(
+                State(state.clone()),
+                Json(ExpectRequestBody {
+                    org_id: shared.clone(),
+                    project_id: None,
+                    owner: Some(owner.to_string()),
+                    method: Some("GET".to_string()),
+                    url_pattern: format!("/api/v1/tasks/task-{owner}/sessions"),
+                    response: MockResponseConfig {
+                        status: 200,
+                        body: serde_json::json!({ "total": 2 }),
+                        headers: HashMap::new(),
+                    },
+                }),
+            )
+            .await
+            .map(|_| ())
+            .expect("seed expectation");
+        }
+
+        let key = TenantKey::new(shared.clone(), None);
+        assert_eq!(
+            state.get_tenant(&key).expect("tenant").expectations.len(),
+            2,
+            "both owners' expectations should be registered; log={}",
+            log_path.display()
+        );
+
+        // owner-a finishes first and cleans up.
+        let reset = reset_tenant(
+            State(state.clone()),
+            Query(ResetQuery {
+                org_id: shared.clone(),
+                project_id: None,
+                owner: Some("owner-a".to_string()),
+            }),
+        )
+        .await
+        .expect("owner-scoped reset");
+        assert_eq!(
+            reset.0.expectations_removed,
+            1,
+            "log={}",
+            log_path.display()
+        );
+        // The shared session is still needed by owner-b, so it is NOT released.
+        assert_eq!(reset.0.sessions_removed, 0, "log={}", log_path.display());
+        assert!(!reset.0.tenant_removed, "log={}", log_path.display());
+        assert_eq!(reset.0.owners_remaining, 1, "log={}", log_path.display());
+
+        // owner-b's fixtures survive — this is the assertion that fails without
+        // owner scoping.
+        let tenant = state.get_tenant(&key).expect("tenant must survive");
+        assert_eq!(tenant.expectations.len(), 1, "log={}", log_path.display());
+        assert_eq!(
+            tenant.expectations[0].matcher.url_pattern,
+            "/api/v1/tasks/task-owner-b/sessions",
+            "the surviving expectation must be owner-b's; log={}",
+            log_path.display()
+        );
+        drop(tenant);
+        assert!(
+            state.get_session_by_id("m66-focused-review-session").is_some(),
+            "the shared session must still resolve; log={}",
+            log_path.display()
+        );
+
+        // owner-b's own cleanup then removes everything, index included.
+        let reset = reset_tenant(
+            State(state.clone()),
+            Query(ResetQuery {
+                org_id: shared.clone(),
+                project_id: None,
+                owner: Some("owner-b".to_string()),
+            }),
+        )
+        .await
+        .expect("owner-scoped reset");
+        assert_eq!(
+            reset.0.expectations_removed,
+            1,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(reset.0.sessions_removed, 1, "log={}", log_path.display());
+        assert!(reset.0.tenant_removed, "log={}", log_path.display());
+        assert!(
+            state.get_tenant(&key).is_none(),
+            "log={}",
+            log_path.display()
+        );
+        assert!(
+            state.get_session_by_id("m66-focused-review-session").is_none(),
+            "log={}",
+            log_path.display()
+        );
+    }
+
     fn make_test_session(
         session_id: &str,
         org_id: &str,
@@ -1268,6 +1607,7 @@ mod tests {
             let mut tenant = state.get_or_create_tenant(tenant_key.clone());
             tenant.expectations.push(Expectation {
                 id: "expect-starting-point-gc".to_string(),
+                owner: None,
                 matcher: RequestMatcher {
                     method: Some("GET".to_string()),
                     url_pattern: "/api/v1/starting-points/gc/status".to_string(),
@@ -1286,6 +1626,7 @@ mod tests {
             event_headers.insert("Content-Type".to_string(), "text/event-stream".to_string());
             tenant.expectations.push(Expectation {
                 id: "expect-session-events".to_string(),
+                owner: None,
                 matcher: RequestMatcher {
                     method: Some("GET".to_string()),
                     url_pattern: "/api/v1/sessions/session-1/events".to_string(),
