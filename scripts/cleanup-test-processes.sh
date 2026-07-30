@@ -166,8 +166,63 @@ kill_test_pids() {
   fi
 }
 
+# ── Windows: release worktree-owned binaries that block the next build ────
+#
+# Everything above walks `/proc`, which on an MSYS shell does not see
+# Windows-native processes at all — so on Windows this script used to be a
+# no-op and stale test daemons survived every run.
+#
+# That is not cosmetic. Windows refuses to replace a RUNNING executable, so a
+# single `agentfs-winfsp-host.exe` left over from an earlier AgentFS test run
+# makes the very next `just test-rust` die during `build-rust-test-binaries`:
+#
+#     error: failed to remove file `target\debug\agentfs-winfsp-host.exe`
+#     Access is denied. (os error 5)
+#
+# which reads like a product failure but is pure leftover state.
+#
+# Killing these is safe: the AgentFS Windows tests lazy auto-spawn a host when
+# none is running (`resolve_agentfs_control_path` in
+# crates/ah-cli/tests/sandbox_workspace_agentfs_windows.rs), exactly like the
+# Linux `ensure_test_agentfs_daemon` pattern — so a host removed here is
+# recreated on demand by whichever test needs it.
+#
+# Scoping matches the rest of this script's conservatism: a process is killed
+# ONLY when its image path lives under THIS worktree's `target/`, so a sibling
+# worktree running its own suite is never touched.
+cleanup_windows_worktree_binaries() {
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW* | MSYS* | CYGWIN*) ;;
+  *) return 0 ;;
+  esac
+  command -v powershell.exe >/dev/null 2>&1 || return 0
+  [[ "${AH_TEST_CLEANUP_DRY_RUN:-0}" == "1" ]] && return 0
+
+  # Native (backslash) spelling of the worktree root for the path comparison.
+  local win_root
+  win_root="$(cygpath -w "$repo_root" 2>/dev/null || printf '%s' "$repo_root")"
+
+  AH_CLEANUP_WIN_ROOT="$win_root" powershell.exe -NoProfile -NonInteractive \
+    -Command '
+      $root = $env:AH_CLEANUP_WIN_ROOT
+      if (-not $root) { exit 0 }
+      $names = @("agentfs-winfsp-host","agentfs-daemon","ah","mock_server","ah-admin-api")
+      Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object {
+          $_.ExecutablePath -and
+          ($names -contains [System.IO.Path]::GetFileNameWithoutExtension($_.Name)) -and
+          $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)
+        } |
+        ForEach-Object {
+          Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+      exit 0
+    ' >/dev/null 2>&1 || true
+}
+
 mapfile -t pids < <(collect_test_pids | sort -n | uniq)
 kill_test_pids "${pids[@]}"
+cleanup_windows_worktree_binaries
 
 if [[ "${AH_TEST_CLEANUP_DRY_RUN:-0}" != "1" ]]; then
   rm -rf "$repo_root/target/test-runtime/wezterm" 2>/dev/null || true
