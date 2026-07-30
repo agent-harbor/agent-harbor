@@ -937,8 +937,20 @@ fn windows_sandbox_agentfs_interpose_mkdir_over_existing_outside_dir_reports_alr
     let workspace = fresh_git_workspace();
     let ws_path = workspace.path();
 
-    // A pre-existing directory tree OUTSIDE the workspace, standing in
-    // for `%USERPROFILE%` / `%USERPROFILE%\nimcache` in the bench.
+    // A pre-existing directory tree OUTSIDE the workspace.
+    //
+    // NOTE: this is deliberately a *generic* outside-workspace tree, not
+    // a stand-in for the bench's Nim cache. `bench-nim-bootstrap.sh`
+    // redirects `HOME`/`XDG_CACHE_HOME`/`USERPROFILE` into the workspace
+    // precisely so the Nim cache is a WORKSPACE path; it never exercises
+    // outside-workspace policy. Per
+    // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 a
+    // build cache that must stay outside the workspace belongs to the
+    // *Overlay-backed cache* class (`--overlay`: "Read existing host data
+    // at same path; writes copy-up into session upper; discarded at
+    // teardown") — covered by
+    // `sandbox_path_classes::overlay_cache_reads_host_data_writes_stay_session_local`,
+    // NOT by the default-deny class this test pins.
     let outside = tempfile::tempdir().expect("outside tempdir");
     let existing = outside.path().join("already").join("there");
     std::fs::create_dir_all(&existing).expect("seed pre-existing outside dir");
