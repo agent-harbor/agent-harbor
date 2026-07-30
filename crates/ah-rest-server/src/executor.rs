@@ -696,7 +696,20 @@ fn resolve_shared_fskit_mount() -> Option<PathBuf> {
     ah_fs_snapshots::fskit_mount_paths::resolve_current_mount_point(
         &cache.join("fskit_mount.current"),
         Some(&cache.join("fskit_mount")),
-        |p| p.is_dir(),
+        // Bounded stat: an unbounded `is_dir()` against a wedged AgentFS FSKit
+        // extension parks this thread in a vnode op that SIGKILL cannot reap. A
+        // wedge must degrade to "no shared mount" — the caller then reports the
+        // handoff failure — instead of hanging the executor.
+        |p| {
+            ah_fs_snapshots::fskit_mount_paths::is_mount_dir_bounded(p).unwrap_or_else(|reason| {
+                tracing::warn!(
+                    path = %p.display(),
+                    %reason,
+                    "shared FSKit mount failed a bounded stat"
+                );
+                false
+            })
+        },
     )
 }
 

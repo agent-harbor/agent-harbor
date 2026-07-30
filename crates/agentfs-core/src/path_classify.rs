@@ -153,6 +153,28 @@ pub fn generate_inode(branch_id: BranchId, path: &Path, node_id: u64) -> u64 {
     branch_id.0.rotate_left(32) ^ path_hash ^ node_id
 }
 
+/// Non-Unix counterpart of [`generate_inode`].
+///
+/// `OsStr` exposes no guaranteed byte view on Windows, so the path bytes come
+/// from the lossy transcoding instead. The algorithm — and therefore the
+/// uniqueness reasoning documented above — is identical; only the byte source
+/// differs, and generated inodes are never persisted nor compared across hosts.
+///
+/// This exists so callers in cross-platform crates (notably `agentfs-ffi`, which
+/// builds for Windows too) can share one identity generator instead of forking
+/// the algorithm per platform.
+#[cfg(not(unix))]
+pub fn generate_inode(branch_id: BranchId, path: &Path, node_id: u64) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    path.to_string_lossy().as_bytes().hash(&mut hasher);
+    let path_hash = hasher.finish();
+
+    branch_id.0.rotate_left(32) ^ path_hash ^ node_id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -570,6 +570,45 @@ fn fs_error_to_af_result(err: &agentfs_core::FsError) -> AfResult {
     }
 }
 
+/// Identity-space tag for overlay pass-through (lower-only) items.
+///
+/// `FsCore::allocate_node_id` hands out real node IDs from a monotonic counter,
+/// so the high bit is never set for an upper-layer node. Tagging synthetic
+/// identities with it keeps the two spaces provably disjoint, so `af_open_by_id`
+/// — which expects a real `NodeId` — can never mistake a pass-through identity
+/// for an openable upper node and silently operate on the wrong file.
+const PASSTHROUGH_IDENTITY_TAG: u64 = 1u64 << 63;
+
+/// Stable, unique identity for a path that exists only in the overlay's lower
+/// layer (i.e. has no upper node yet).
+///
+/// Adapters key file identity on this value. The FSKit extension in particular
+/// uses it for its `FSItem` cache, its per-item open-handle table, and the
+/// `fileID` the kernel binds vnode identity to
+/// (`adapters/macos/xcode/AgentFSKitExtension/.../AgentFsVolume.swift`,
+/// `lookupItem`).
+///
+/// Before this existed, `af_resolve_id` returned `AfErrNotFound` for every
+/// lower-only path and the Swift adapter — which only *logs* that failure — left
+/// its `nodeId` at its initial `0`. Every pass-through path therefore collapsed
+/// onto `itemCache[0]`, one shared `FSItem`, and `fileID == .invalid`. The first
+/// pass-through lookup's file type won that shared vnode, so any *nested*
+/// pass-through path became unreachable: inside an `agentfs-fskit` workspace
+/// `[ -f koch.nim ]` succeeded while `[ -f config/build_config.txt ]` failed,
+/// which is what broke the `bench-nim` agentfs-fskit cell. The aliased
+/// per-item open-handle table was additionally able to hand back a handle
+/// belonging to a different file.
+///
+/// Entropy comes from the canonical generator shared with the FUSE adapter
+/// (`agentfs_core::path_classify::generate_inode`, see
+/// `specs/Public/AgentFS/Branch-Directory-Architecture.md` §"Inode Number
+/// Uniqueness"): mixing `branch_id` keeps the same lower file distinct across
+/// branches, and mixing the path keeps distinct files distinct within a branch.
+/// `node_id` is 0 by construction — there is no upper node yet.
+fn passthrough_identity(branch_id: agentfs_core::BranchId, subpath: &std::path::Path) -> u64 {
+    PASSTHROUGH_IDENTITY_TAG | agentfs_core::path_classify::generate_inode(branch_id, subpath, 0)
+}
+
 /// Resolve a path to internal node ID and parent ID for stable identity mapping on adapters
 #[no_mangle]
 pub unsafe extern "C" fn af_resolve_id(
@@ -637,12 +676,42 @@ pub unsafe extern "C" fn af_resolve_id(
         }
         ResolvedBranchPath::BranchPath(branch_id, subpath) => {
             // Resolve path within the branch
-            match core.resolve_path_in_branch_public(branch_id, pid_ref, Path::new(subpath)) {
+            let subpath = Path::new(subpath);
+            match core.resolve_path_in_branch_public(branch_id, pid_ref, subpath) {
                 Ok((nid, pid_opt)) => {
                     unsafe {
                         *out_node_id = nid;
                         if !out_parent_id.is_null() {
                             *out_parent_id = pid_opt.unwrap_or(0);
+                        }
+                    }
+                    AfResult::AfOk
+                }
+                // No upper node. The path may still exist in the overlay's lower
+                // layer — the normal case for a pass-through read of the source
+                // workspace, which `getattr_in_branch` and `opendir_in_branch`
+                // both serve. Such items still need a stable, unique identity,
+                // so mint a tagged one rather than failing and letting adapters
+                // alias them all onto identity 0 (see `passthrough_identity`).
+                //
+                // `getattr_in_branch` is the authority on whether the path
+                // actually exists: it applies the overlay-enabled,
+                // branch-not-sealed and whiteout rules. Ask it instead of
+                // duplicating that policy here, so a whiteout (deleted from the
+                // lower layer) still correctly reports NotFound.
+                Err(agentfs_core::FsError::NotFound) => {
+                    if core.getattr_in_branch(branch_id, pid_ref, subpath).is_err() {
+                        return AfResult::AfErrNotFound;
+                    }
+                    unsafe {
+                        *out_node_id = passthrough_identity(branch_id, subpath);
+                        // Leave the parent unset: adapters fall back to the
+                        // identity of the directory item they already hold,
+                        // which is authoritative here — an upper parent NodeId
+                        // would disagree with the synthetic branch-root identity
+                        // that `ResolvedBranchPath::BranchRoot` reports for `/`.
+                        if !out_parent_id.is_null() {
+                            *out_parent_id = 0;
                         }
                     }
                     AfResult::AfOk
@@ -2564,6 +2633,122 @@ mod tests {
 
         Response::from_ssz_bytes(&response_buf[..actual_len])
             .expect("Response SSZ decode should succeed")
+    }
+
+    /// Regression: every overlay pass-through (lower-only) path must get a
+    /// distinct, non-zero, stable identity from `af_resolve_id`.
+    ///
+    /// `af_resolve_id` used to consult only the upper layer, so any path that
+    /// existed solely in the overlay's lower layer returned `AfErrNotFound`. The
+    /// FSKit adapter only *logs* that failure and leaves its `nodeId` at `0`, so
+    /// every pass-through path collapsed onto one shared `FSItem`
+    /// (`itemCache[0]`) with `fileID == .invalid`. The first such lookup's file
+    /// type won the shared kernel vnode, which made *nested* pass-through paths
+    /// unreachable: inside an `agentfs-fskit` workspace `[ -f koch.nim ]`
+    /// succeeded while `[ -f config/build_config.txt ]` failed, breaking the
+    /// `bench-nim` agentfs-fskit cell. The same aliasing let the adapter's
+    /// per-item handle table return a handle belonging to a different file.
+    ///
+    /// Spec: `specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md` — each
+    /// branch "provides a complete overlaid view of the baseline filesystem".
+    #[test]
+    fn resolve_id_gives_overlay_passthrough_paths_distinct_identities() {
+        // Lower layer holds a nested layout that exists ONLY below, mirroring
+        // the Nim checkout shape that exposed this.
+        let lower = tempfile::tempdir().expect("tempdir");
+        std::fs::write(lower.path().join("koch.nim"), b"# stage0\n").unwrap();
+        std::fs::create_dir(lower.path().join("config")).unwrap();
+        std::fs::write(
+            lower.path().join("config").join("build_config.txt"),
+            b"nim_csourcesUrl=https://example.invalid/csources_v3\n",
+        )
+        .unwrap();
+
+        let fs = create_test_fs();
+        let lower_root = CString::new(lower.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { af_set_overlay_root(fs, lower_root.as_ptr()) } as i32,
+            0,
+            "af_set_overlay_root should succeed"
+        );
+
+        let snapshot = match do_control_request(fs, Request::snapshot_create(None, None)) {
+            Response::SnapshotCreate(resp) => String::from_utf8(resp.snapshot.id).unwrap(),
+            other => panic!("expected SnapshotCreate, got {other:?}"),
+        };
+        let branch = match do_control_request(fs, Request::branch_create(snapshot, None)) {
+            Response::BranchCreate(resp) => String::from_utf8(resp.branch.id).unwrap(),
+            other => panic!("expected BranchCreate, got {other:?}"),
+        };
+
+        let resolve = |rel: &str| -> (i32, u64) {
+            let path = format!("/branches/{branch}/{rel}");
+            let c_path = CString::new(path).unwrap();
+            let mut node_id = 0u64;
+            let mut parent_id = 0u64;
+            let rc = unsafe {
+                af_resolve_id(fs, 1, c_path.as_ptr(), &mut node_id, &mut parent_id) as i32
+            };
+            (rc, node_id)
+        };
+
+        // A top-level and a NESTED lower-only path. Both must resolve, and the
+        // nested one is the case that regressed.
+        let (rc_top, id_top) = resolve("koch.nim");
+        assert_eq!(rc_top, 0, "top-level pass-through path must resolve");
+        let (rc_dir, id_dir) = resolve("config");
+        assert_eq!(rc_dir, 0, "pass-through directory must resolve");
+        let (rc_nested, id_nested) = resolve("config/build_config.txt");
+        assert_eq!(
+            rc_nested, 0,
+            "NESTED pass-through path must resolve; failing here is the defect \
+             that made [ -f config/build_config.txt ] fail under agentfs-fskit"
+        );
+
+        // Non-zero: identity 0 is what the adapter aliases on.
+        for (label, id) in [
+            ("koch.nim", id_top),
+            ("config", id_dir),
+            ("config/build_config.txt", id_nested),
+        ] {
+            assert_ne!(id, 0, "{label} must not resolve to identity 0");
+        }
+
+        // Distinct: a shared identity is what collapsed them onto one vnode.
+        assert_ne!(
+            id_top, id_dir,
+            "distinct paths must get distinct identities"
+        );
+        assert_ne!(
+            id_top, id_nested,
+            "distinct paths must get distinct identities"
+        );
+        assert_ne!(
+            id_dir, id_nested,
+            "distinct paths must get distinct identities"
+        );
+
+        // Stable: the adapter caches by identity, so repeated lookups of the
+        // same path must agree or the cache would fragment per lookup.
+        assert_eq!(
+            resolve("config/build_config.txt").1,
+            id_nested,
+            "identity must be stable"
+        );
+
+        // Disjoint from real upper node IDs, so `af_open_by_id` can never
+        // confuse the two spaces.
+        for (label, id) in [("koch.nim", id_top), ("config", id_dir)] {
+            assert_ne!(
+                id & PASSTHROUGH_IDENTITY_TAG,
+                0,
+                "{label} identity must carry the pass-through tag"
+            );
+        }
+
+        // A path absent from BOTH layers must still be NotFound.
+        let (rc_missing, _) = resolve("definitely-not-here.txt");
+        assert_ne!(rc_missing, 0, "a path in neither layer must not resolve");
     }
 
     #[test]
