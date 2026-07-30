@@ -460,9 +460,7 @@ mod tests {
             os(r"D:\ah\dev\shimlogs-old\secret.txt").as_os_str()
         ));
         // Unrelated workspace files are unaffected.
-        assert!(!is_path_skipped(
-            os(r"D:\ah\dev\ws\main.rs").as_os_str()
-        ));
+        assert!(!is_path_skipped(os(r"D:\ah\dev\ws\main.rs").as_os_str()));
     }
 
     #[test]

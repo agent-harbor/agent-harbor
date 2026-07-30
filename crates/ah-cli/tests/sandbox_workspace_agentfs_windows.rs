@@ -3880,7 +3880,8 @@ fn windows_sandbox_agentfs_interpose_concurrent_processes_all_succeed() {
         log_path.display(),
     );
     assert_eq!(
-        rc, 0,
+        rc,
+        0,
         "`ah agent sandbox --fs-snapshots agentfs-interpose` exited {rc} \
          running {chains} concurrent file-I/O chains.  Full capture: {} \
          ({log_size} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",

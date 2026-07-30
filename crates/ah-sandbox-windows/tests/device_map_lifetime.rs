@@ -255,7 +255,8 @@ fn launched_child_sees_the_redirected_drive() {
         session_id: session_id.clone(),
     };
 
-    let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
+    let comspec =
+        std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
     let command = vec![
         comspec,
         "/c".to_string(),
