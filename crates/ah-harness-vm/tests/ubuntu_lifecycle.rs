@@ -189,9 +189,9 @@ async fn ubuntu_lifecycle() {
     info!("VM instance created successfully");
 
     // Step 3: Start the VM.
-    // This launches QEMU with the -daemonize flag, causing it to run in the background.
-    // The start() method waits for QEMU to daemonize and locates the VM process.
-    info!("Starting VM (QEMU will daemonize)");
+    // This launches QEMU as a tracked foreground child so process cleanup remains
+    // tied to the harness lifecycle.
+    info!("Starting foreground QEMU VM");
     vm.start().await.expect("Failed to start VM");
     info!("VM started successfully");
 

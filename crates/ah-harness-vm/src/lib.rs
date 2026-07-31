@@ -124,7 +124,7 @@
 //! - OpenCore: <https://github.com/acidanthera/OpenCorePkg>
 //! - OSX-KVM: <https://github.com/kholia/OSX-KVM>
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(missing_docs)]
 
 #[cfg(not(windows))]
@@ -144,19 +144,28 @@ pub use test_isolation::{
 
 use anyhow::{Context, Result};
 use std::net::TcpListener;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 const QEMU_START_PORT_RETRY_ATTEMPTS: usize = 5;
-const QEMU_DAEMONIZE_TIMEOUT: Duration = Duration::from_secs(180);
-const QEMU_DAEMONIZE_TIMEOUT_CLEANUP_GRACE: Duration = Duration::from_secs(10);
+const QEMU_STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
+const QEMU_STARTUP_STABILITY_GRACE: Duration = Duration::from_millis(500);
+const QEMU_STDERR_TAIL_LIMIT: usize = 64 * 1024;
+const QEMU_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const QEMU_FORCE_KILL_TIMEOUT: Duration = Duration::from_secs(5);
+const QEMU_DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const QEMU_DROP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Escape a string for safe use in shell commands.
 ///
@@ -257,8 +266,9 @@ pub struct VMConfig {
 /// # Process Management
 ///
 /// The implementation tracks the QEMU process and ensures proper cleanup:
-/// - Process is started with daemonization flag
-/// - PID is tracked for graceful shutdown
+/// - QEMU remains a foreground child of the harness
+/// - Linux configures a kernel parent-death signal for abrupt harness exits
+/// - The owned child handle remains the authority for shutdown and reaping
 /// - Orphan detection verifies no QEMU processes remain after stop
 pub struct VMInstance {
     /// Configuration for this VM instance.
@@ -271,10 +281,13 @@ pub struct VMInstance {
     /// This is set by `start()` and cleared by `stop()`.
     process: Option<Child>,
 
-    /// PID of the QEMU process for manual termination if needed.
-    /// The daemonized QEMU process may not be the direct child, so we track
-    /// the PID separately by parsing ps output.
+    /// Cached PID of the foreground QEMU process for status and diagnostics.
+    ///
+    /// Process ownership and force termination always use `process`.
     qemu_pid: Option<i32>,
+
+    /// Task draining QEMU stderr so the guest cannot block on a full pipe.
+    stderr_task: Option<JoinHandle<()>>,
 }
 
 impl VMInstance {
@@ -345,28 +358,29 @@ impl VMInstance {
             vm_result_path: PathBuf::from(result_link),
             process: None,
             qemu_pid: None,
+            stderr_task: None,
         })
     }
 
     /// Start the VM.
     ///
     /// This method launches the QEMU process using the run-vm script from the Nix
-    /// build result. The VM is started with the `-daemonize` flag, which causes
-    /// QEMU to fork into the background after initialization.
+    /// build result. QEMU remains in the foreground so the harness retains a real
+    /// child handle for its entire lifetime.
     ///
     /// # Process Management
     ///
-    /// The daemonization means:
-    /// - The initial QEMU process exits immediately after forking
-    /// - The actual VM runs as a separate daemon process
-    /// - We need to find the QEMU PID by name after starting
+    /// On Linux, QEMU configures `PR_SET_PDEATHSIG` before `exec`. A parent-PID
+    /// check closes the race where the harness could exit before the signal is
+    /// installed. The generated run script uses `exec`, so the setting remains
+    /// active on the final QEMU process without requiring an external wrapper.
     ///
     /// # Errors
     ///
     /// Returns `VMError::StartFailed` if:
     /// - The run-vm script is not found
     /// - QEMU fails to start
-    /// - We cannot find the QEMU process after daemonization
+    /// - QEMU exits or fails to claim the forwarded SSH port during startup
     ///
     /// # Example
     ///
@@ -431,168 +445,94 @@ impl VMInstance {
     }
 
     async fn start_with_script(&mut self, run_vm_script: &Path) -> Result<(), VMError> {
-        // Start the QEMU process with daemonization.
-        // The -daemonize flag causes QEMU to fork and run in the background.
-        // We capture stdout/stderr for debugging purposes.
-        let mut child = Command::new(run_vm_script)
-            .arg("-daemonize")
-            .env("AH_VM_SSH_PORT", self.config.ssh_port.to_string())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("Failed to spawn QEMU process")?;
+        if !host_forward_port_available(self.config.ssh_port)? {
+            return Err(qemu_host_forward_conflict(self.config.ssh_port));
+        }
 
-        // Wait for the initial process to exit (it forks and daemonizes).
-        // This should happen quickly (within a few seconds).
-        let status = match timeout(QEMU_DAEMONIZE_TIMEOUT, child.wait()).await {
-            Ok(wait_result) => wait_result.context("Failed to wait for QEMU process")?,
-            Err(_elapsed) => {
-                let cleanup = self.cleanup_after_daemonize_timeout(&mut child).await;
+        let mut command = qemu_launch_command(run_vm_script);
+        command
+            .env("AH_VM_SSH_PORT", self.config.ssh_port.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = command.spawn().map_err(|err| {
+            VMError::StartFailed(format!(
+                "Failed to spawn QEMU foreground process via {}: {err}",
+                run_vm_script.display()
+            ))
+        })?;
+        let qemu_pid = child.id().ok_or_else(|| {
+            VMError::StartFailed("Failed to get foreground QEMU process ID".to_string())
+        })? as i32;
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stderr_task = child
+            .stderr
+            .take()
+            .map(|stream| spawn_bounded_stderr_capture(stream, Arc::clone(&stderr)));
+
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().map_err(|err| {
+                VMError::StartFailed(format!("Failed to inspect QEMU startup status: {err}"))
+            })? {
+                finish_stderr_capture(stderr_task).await;
                 return Err(VMError::StartFailed(format!(
-                    "Timeout waiting for QEMU to daemonize after {:?}; {}",
-                    QEMU_DAEMONIZE_TIMEOUT, cleanup
+                    "QEMU process exited with status {}: {}",
+                    status,
+                    captured_stderr(&stderr)
                 )));
             }
-        };
 
-        if !status.success() {
-            // Read stderr to get error details.
-            let stderr = if let Some(mut stderr_stream) = child.stderr.take() {
-                let mut reader = BufReader::new(&mut stderr_stream);
-                let mut error_output = String::new();
-                while let Ok(line) = reader.read_line(&mut error_output).await {
-                    if line == 0 {
-                        break;
-                    }
+            if !host_forward_port_available(self.config.ssh_port)? {
+                sleep(QEMU_STARTUP_STABILITY_GRACE).await;
+                if let Some(status) = child.try_wait().map_err(|err| {
+                    VMError::StartFailed(format!("Failed to inspect QEMU startup status: {err}"))
+                })? {
+                    finish_stderr_capture(stderr_task).await;
+                    return Err(VMError::StartFailed(format!(
+                        "QEMU process exited with status {}: {}",
+                        status,
+                        captured_stderr(&stderr)
+                    )));
                 }
-                error_output
-            } else {
-                "No stderr available".to_string()
-            };
 
-            return Err(VMError::StartFailed(format!(
-                "QEMU process exited with status {}: {}",
-                status, stderr
-            )));
-        }
-
-        info!("QEMU process daemonized, searching for VM process");
-
-        // After daemonization, find the actual QEMU process. QEMU can return
-        // from the short-lived launcher before the daemonized process has a
-        // stable command line visible in `ps`, especially immediately after a
-        // failed host-forward retry, so poll briefly before declaring failure.
-        let qemu_pid = self.find_qemu_process_with_retry(Duration::from_secs(10)).await?;
-        self.qemu_pid = Some(qemu_pid);
-
-        info!(
-            "VM {} started successfully with PID {}",
-            self.config.name, qemu_pid
-        );
-
-        // Store a placeholder for the process (the daemonized process is not tracked
-        // directly as a Child, but we keep this field for consistency).
-        // In practice, we'll use qemu_pid for termination.
-        // Set process to Some to indicate the VM is running.
-        self.process = Some(child);
-
-        Ok(())
-    }
-
-    async fn cleanup_after_daemonize_timeout(&self, child: &mut Child) -> String {
-        let mut cleanup_notes = Vec::new();
-
-        if let Ok(qemu_pid) = self.find_qemu_process().await {
-            match self.terminate_qemu_pid(qemu_pid, QEMU_DAEMONIZE_TIMEOUT_CLEANUP_GRACE).await {
-                Ok(()) => cleanup_notes.push(format!(
-                    "terminated matching daemonized QEMU process {qemu_pid}"
-                )),
-                Err(err) => cleanup_notes.push(format!(
-                    "failed to terminate matching daemonized QEMU process {qemu_pid}: {err}"
-                )),
+                info!(
+                    "VM {} started successfully with foreground PID {}",
+                    self.config.name, qemu_pid
+                );
+                self.qemu_pid = Some(qemu_pid);
+                self.process = Some(child);
+                self.stderr_task = stderr_task;
+                return Ok(());
             }
-        } else {
-            cleanup_notes.push(format!(
-                "no matching daemonized QEMU process found for result path {} and SSH port {}",
-                self.vm_result_path.display(),
-                self.config.ssh_port
-            ));
-        }
 
-        match child.start_kill() {
-            Ok(()) => cleanup_notes.push("signaled the QEMU launcher process".to_string()),
-            Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
-                cleanup_notes.push("QEMU launcher process had already exited".to_string());
-            }
-            Err(err) => {
-                cleanup_notes.push(format!("failed to signal the QEMU launcher process: {err}"))
-            }
-        }
-
-        cleanup_notes.join("; ")
-    }
-
-    async fn find_qemu_process_with_retry(&self, wait: Duration) -> Result<i32, VMError> {
-        let started = Instant::now();
-
-        loop {
-            match self.find_qemu_process().await {
-                Ok(pid) => return Ok(pid),
-                Err(err) => {
-                    if started.elapsed() >= wait {
-                        return Err(err);
-                    }
-                    sleep(Duration::from_millis(250)).await;
+            if started.elapsed() >= QEMU_STARTUP_TIMEOUT {
+                let cleanup = terminate_tracked_child(
+                    &mut child,
+                    qemu_pid,
+                    Duration::ZERO,
+                    QEMU_FORCE_KILL_TIMEOUT,
+                )
+                .await;
+                if cleanup.is_ok() {
+                    finish_stderr_capture(stderr_task).await;
+                } else {
+                    abort_stderr_capture(stderr_task);
                 }
+                return Err(VMError::StartFailed(format!(
+                    "Timeout waiting for foreground QEMU to claim SSH forwarding port {} after {:?}; cleanup: {}; stderr: {}",
+                    self.config.ssh_port,
+                    QEMU_STARTUP_TIMEOUT,
+                    cleanup
+                        .err()
+                        .map_or_else(|| "process terminated".to_string(), |err| err.to_string()),
+                    captured_stderr(&stderr)
+                )));
             }
+
+            sleep(Duration::from_millis(50)).await;
         }
-    }
-
-    /// Find the QEMU process PID owned by this VM instance.
-    ///
-    /// This method searches process command lines for both this VM's Nix build
-    /// result path and its forwarded SSH port. Matching only the newest global
-    /// QEMU process is unsafe when multiple VM sessions run concurrently.
-    ///
-    /// # Errors
-    /// Returns `VMError::StartFailed` if no matching QEMU process is found.
-    async fn find_qemu_process(&self) -> Result<i32, VMError> {
-        let vm_result_paths = vm_result_path_candidates(&self.vm_result_path);
-        let vm_result_path_refs = vm_result_paths.iter().map(String::as_str).collect::<Vec<_>>();
-        let output = Command::new("ps")
-            .args(["-eo", "pid=,args="])
-            .output()
-            .await
-            .context("Failed to run ps")?;
-
-        if !output.status.success() {
-            return Err(VMError::StartFailed(
-                "Could not inspect QEMU processes (ps returned an error)".to_string(),
-            ));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let pids = owned_qemu_pids_from_ps(&stdout, &vm_result_path_refs, self.config.ssh_port);
-        if pids.is_empty() {
-            return Err(VMError::StartFailed(format!(
-                "No QEMU process found for VM result candidates {:?} and forwarded SSH port {} after daemonization",
-                vm_result_paths, self.config.ssh_port
-            )));
-        }
-
-        if pids.len() > 1 {
-            warn!(
-                vm = %self.config.name,
-                vm_result_candidates = ?vm_result_paths,
-                ssh_port = self.config.ssh_port,
-                pids = ?pids,
-                "multiple matching QEMU processes found; using newest matching PID"
-            );
-        }
-
-        // `ps` returns processes in PID order on the target platforms we use; the
-        // highest matching PID is the newest among processes owned by this VM.
-        Ok(*pids.last().unwrap())
     }
 
     /// Wait for SSH to become available on the VM.
@@ -1063,22 +1003,32 @@ impl VMInstance {
     pub async fn stop(&mut self) -> Result<(), VMError> {
         info!("Stopping VM: {}", self.config.name);
 
-        // Check if VM is running.
-        if self.process.is_none() && self.qemu_pid.is_none() {
+        let Some(mut child) = self.process.take() else {
             warn!("VM {} is not running", self.config.name);
             return Err(VMError::ProcessNotRunning);
-        }
-
-        // Get the PID to terminate.
-        let pid = self.qemu_pid.ok_or(VMError::ProcessNotRunning)?;
+        };
+        let Some(pid) = self.qemu_pid.take() else {
+            abort_stderr_capture(self.stderr_task.take());
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(VMError::ProcessNotRunning);
+        };
 
         info!("Terminating QEMU process with PID {}", pid);
 
-        self.terminate_qemu_pid(pid, Duration::from_secs(10)).await?;
-
-        // Clear the process state.
-        self.process = None;
-        self.qemu_pid = None;
+        let termination = terminate_tracked_child(
+            &mut child,
+            pid,
+            QEMU_SHUTDOWN_TIMEOUT,
+            QEMU_FORCE_KILL_TIMEOUT,
+        )
+        .await;
+        if termination.is_ok() {
+            finish_stderr_capture(self.stderr_task.take()).await;
+        } else {
+            abort_stderr_capture(self.stderr_task.take());
+        }
+        termination?;
 
         // Verify no orphan QEMU processes remain.
         // This is critical to prevent resource leaks in test environments.
@@ -1090,64 +1040,6 @@ impl VMInstance {
 
         info!("VM {} stopped successfully", self.config.name);
         Ok(())
-    }
-
-    async fn terminate_qemu_pid(
-        &self,
-        pid: i32,
-        shutdown_timeout: Duration,
-    ) -> Result<(), VMError> {
-        // SIGTERM allows the process to clean up resources before exiting.
-        // See: https://www.gnu.org/software/libc/manual/html_node/Termination-Signals.html
-        if let Err(e) = send_sigterm(pid) {
-            warn!("Failed to send SIGTERM to PID {}: {}", pid, e);
-            // Process might have already exited, which is fine.
-            // We'll verify below.
-        }
-
-        let start = std::time::Instant::now();
-
-        loop {
-            if !self.is_process_running(pid).await {
-                info!("QEMU process {} has exited", pid);
-                return Ok(());
-            }
-
-            if start.elapsed() >= shutdown_timeout {
-                warn!(
-                    "QEMU process {} did not exit after SIGTERM, sending SIGKILL",
-                    pid
-                );
-
-                if let Err(e) = send_sigkill(pid) {
-                    return Err(VMError::StopFailed(format!(
-                        "Failed to send SIGKILL to PID {}: {}",
-                        pid, e
-                    )));
-                }
-
-                sleep(Duration::from_secs(1)).await;
-
-                if self.is_process_running(pid).await {
-                    return Err(VMError::StopFailed(format!(
-                        "QEMU process {} is still running after SIGKILL",
-                        pid
-                    )));
-                }
-
-                return Ok(());
-            }
-
-            sleep(Duration::from_millis(500)).await;
-        }
-    }
-
-    /// Check if a process with the given PID is running.
-    async fn is_process_running(&self, pid: i32) -> bool {
-        // Use kill with signal 0 to check if process exists.
-        // Signal 0 doesn't actually send a signal, but performs error checking.
-        // See: https://man7.org/linux/man-pages/man2/kill.2.html
-        process_exists(pid)
     }
 
     /// Check if there are any orphan QEMU processes running for this VM.
@@ -1200,28 +1092,274 @@ impl VMInstance {
 // This provides defense-in-depth against resource leaks.
 impl Drop for VMInstance {
     fn drop(&mut self) {
-        if let Some(pid) = self.qemu_pid {
+        if let Some(stderr_task) = self.stderr_task.take() {
+            stderr_task.abort();
+        }
+
+        let Some(mut child) = self.process.take() else {
+            self.qemu_pid = None;
+            return;
+        };
+
+        let child_pid = child.id().map(|pid| pid as i32);
+        if self.qemu_pid != child_pid {
+            warn!(
+                vm = %self.config.name,
+                cached_pid = ?self.qemu_pid,
+                child_pid = ?child_pid,
+                "VM process state disagreed during Drop; using the owned child handle"
+            );
+        }
+        self.qemu_pid = None;
+
+        if let Some(pid) = child_pid {
             warn!(
                 "VMInstance for {} dropped while running, terminating process {}",
                 self.config.name, pid
             );
+        }
 
-            // We can't use async in Drop, so we use blocking kill.
-            // This is a best-effort cleanup - if it fails, the process will
-            // remain as an orphan, which should be caught by test verification.
-            let _ = send_sigterm(pid);
-
-            // Wait a moment for graceful shutdown.
-            std::thread::sleep(Duration::from_secs(2));
-
-            // Force kill if still running.
-            let _ = send_sigkill(pid);
+        if let Err(err) = terminate_tracked_child_blocking(
+            &mut child,
+            QEMU_DROP_SHUTDOWN_TIMEOUT,
+            QEMU_FORCE_KILL_TIMEOUT,
+        ) {
+            warn!(
+                vm = %self.config.name,
+                error = %err,
+                "failed to synchronously terminate QEMU during Drop"
+            );
         }
     }
 }
 
 fn qemu_start_failed_due_to_hostfwd_port_conflict(message: &str) -> bool {
     message.contains("hostfwd=") && message.contains("Could not set up host forwarding rule")
+}
+
+fn qemu_host_forward_conflict(ssh_port: u16) -> VMError {
+    VMError::StartFailed(format!(
+        "QEMU process could not start with -netdev user,id=net0,hostfwd=tcp::{ssh_port}-:22: \
+         Could not set up host forwarding rule 'tcp::{ssh_port}-:22'"
+    ))
+}
+
+fn host_forward_port_available(ssh_port: u16) -> Result<bool, VMError> {
+    match TcpListener::bind(("0.0.0.0", ssh_port)) {
+        Ok(_listener) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => Ok(false),
+        Err(err) => Err(VMError::StartFailed(format!(
+            "Failed to inspect SSH forwarding port {ssh_port}: {err}"
+        ))),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn qemu_launch_command(run_vm_script: &Path) -> Command {
+    let mut command = Command::new(run_vm_script);
+    let expected_parent = nix::unistd::Pid::this();
+
+    // SAFETY: `set_pdeathsig` and `getppid` are syscall wrappers. The closure
+    // performs no allocation between fork and exec; fixed errno values carry
+    // failures back through `Command::spawn`.
+    // See: https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html
+    unsafe {
+        command.as_std_mut().pre_exec(move || {
+            nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL)
+                .map_err(|errno| std::io::Error::from_raw_os_error(errno as i32))?;
+            if nix::unistd::getppid() != expected_parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+#[cfg(not(target_os = "linux"))]
+fn qemu_launch_command(run_vm_script: &Path) -> Command {
+    Command::new(run_vm_script)
+}
+
+fn spawn_bounded_stderr_capture(
+    mut stream: tokio::process::ChildStderr,
+    stderr: Arc<Mutex<Vec<u8>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => read,
+            };
+            let mut tail = stderr.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            tail.extend_from_slice(&chunk[..read]);
+            if tail.len() > QEMU_STDERR_TAIL_LIMIT {
+                let excess = tail.len() - QEMU_STDERR_TAIL_LIMIT;
+                tail.drain(..excess);
+            }
+        }
+    })
+}
+
+async fn finish_stderr_capture(stderr_task: Option<JoinHandle<()>>) {
+    if let Some(stderr_task) = stderr_task {
+        let _ = stderr_task.await;
+    }
+}
+
+fn abort_stderr_capture(stderr_task: Option<JoinHandle<()>>) {
+    if let Some(stderr_task) = stderr_task {
+        stderr_task.abort();
+    }
+}
+
+fn captured_stderr(stderr: &Arc<Mutex<Vec<u8>>>) -> String {
+    let tail = stderr.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if tail.is_empty() {
+        "no stderr output".to_string()
+    } else {
+        String::from_utf8_lossy(&tail).into_owned()
+    }
+}
+
+async fn terminate_tracked_child(
+    child: &mut Child,
+    pid: i32,
+    shutdown_timeout: Duration,
+    force_kill_timeout: Duration,
+) -> Result<(), VMError> {
+    if child
+        .try_wait()
+        .map_err(|err| VMError::StopFailed(format!("Failed to inspect PID {pid}: {err}")))?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    // SIGTERM allows QEMU to flush its runtime state before exiting on Unix.
+    // Windows starts termination through the owned process handle instead.
+    // See: https://www.gnu.org/software/libc/manual/html_node/Termination-Signals.html
+    if let Err(err) = request_qemu_shutdown(child, pid) {
+        warn!("Failed to request shutdown of QEMU child {}: {}", pid, err);
+    }
+
+    match timeout(shutdown_timeout, child.wait()).await {
+        Ok(Ok(_status)) => {
+            info!("QEMU process {} has exited", pid);
+            return Ok(());
+        }
+        Ok(Err(err)) => {
+            return Err(VMError::StopFailed(format!(
+                "Failed to wait for QEMU process {pid}: {err}"
+            )));
+        }
+        Err(_) => {
+            warn!(
+                "QEMU process {} did not exit after its shutdown request, force-killing it",
+                pid
+            );
+        }
+    }
+
+    if force_kill_or_reap_exited_child(child, pid)? {
+        return Ok(());
+    }
+    match timeout(force_kill_timeout, child.wait()).await {
+        Ok(Ok(_status)) => Ok(()),
+        Ok(Err(err)) => Err(VMError::StopFailed(format!(
+            "Failed to reap QEMU process {pid} after SIGKILL: {err}"
+        ))),
+        Err(_) => Err(VMError::StopFailed(format!(
+            "QEMU process {pid} was not reaped within {force_kill_timeout:?} after SIGKILL"
+        ))),
+    }
+}
+
+fn terminate_tracked_child_blocking(
+    child: &mut Child,
+    shutdown_timeout: Duration,
+    force_kill_timeout: Duration,
+) -> Result<(), VMError> {
+    if child
+        .try_wait()
+        .map_err(|err| VMError::StopFailed(format!("Failed to inspect QEMU child: {err}")))?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let pid = child
+        .id()
+        .ok_or_else(|| VMError::StopFailed("Running QEMU child had no process ID".to_string()))?
+        as i32;
+
+    // On Unix, a child reported as running remains unreaped, so its PID cannot
+    // be reused before the next `try_wait`. Windows has no SIGTERM equivalent,
+    // so shutdown starts through its owned process handle there.
+    if let Err(err) = request_qemu_shutdown(child, pid) {
+        warn!("Failed to request shutdown of QEMU child {}: {}", pid, err);
+    }
+
+    if poll_tracked_child_blocking(child, pid, shutdown_timeout)? {
+        return Ok(());
+    }
+
+    warn!(
+        "QEMU child {} did not exit after its shutdown request, force-killing the owned child",
+        pid
+    );
+    if force_kill_or_reap_exited_child(child, pid)? {
+        return Ok(());
+    }
+
+    if poll_tracked_child_blocking(child, pid, force_kill_timeout)? {
+        Ok(())
+    } else {
+        Err(VMError::StopFailed(format!(
+            "QEMU child {pid} was not reaped within {force_kill_timeout:?} after force-kill"
+        )))
+    }
+}
+
+fn force_kill_or_reap_exited_child(child: &mut Child, pid: i32) -> Result<bool, VMError> {
+    let Err(kill_err) = child.start_kill() else {
+        return Ok(false);
+    };
+
+    match child.try_wait() {
+        Ok(Some(_status)) => Ok(true),
+        Ok(None) => Err(VMError::StopFailed(format!(
+            "Failed to force-kill QEMU child {pid}: {kill_err}"
+        ))),
+        Err(wait_err) => Err(VMError::StopFailed(format!(
+            "Failed to force-kill QEMU child {pid}: {kill_err}; \
+             failed to inspect it afterward: {wait_err}"
+        ))),
+    }
+}
+
+fn poll_tracked_child_blocking(
+    child: &mut Child,
+    pid: i32,
+    wait: Duration,
+) -> Result<bool, VMError> {
+    let started = Instant::now();
+    loop {
+        if child
+            .try_wait()
+            .map_err(|err| VMError::StopFailed(format!("Failed to reap QEMU child {pid}: {err}")))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let remaining = wait.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        std::thread::sleep(QEMU_DROP_POLL_INTERVAL.min(remaining));
+    }
 }
 
 fn owned_qemu_pids_from_ps(ps_output: &str, vm_result_paths: &[&str], ssh_port: u16) -> Vec<i32> {
@@ -1293,7 +1431,7 @@ fn pick_available_host_forward_port() -> Result<u16, VMError> {
 }
 
 #[cfg(unix)]
-fn send_sigterm(pid: i32) -> std::result::Result<(), String> {
+fn request_qemu_shutdown(_child: &mut Child, pid: i32) -> std::result::Result<(), String> {
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(pid),
         nix::sys::signal::Signal::SIGTERM,
@@ -1302,19 +1440,11 @@ fn send_sigterm(pid: i32) -> std::result::Result<(), String> {
 }
 
 #[cfg(windows)]
-fn send_sigterm(pid: i32) -> std::result::Result<(), String> {
-    let status = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string()])
-        .status()
-        .map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("taskkill /PID {} failed with {}", pid, status))
-    }
+fn request_qemu_shutdown(child: &mut Child, _pid: i32) -> std::result::Result<(), String> {
+    child.start_kill().map_err(|err| err.to_string())
 }
 
-#[cfg(unix)]
+#[cfg(all(test, target_os = "linux"))]
 fn send_sigkill(pid: i32) -> std::result::Result<(), String> {
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(pid),
@@ -1323,37 +1453,280 @@ fn send_sigkill(pid: i32) -> std::result::Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-#[cfg(windows)]
-fn send_sigkill(pid: i32) -> std::result::Result<(), String> {
-    let status = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .status()
-        .map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("taskkill /PID {} /F failed with {}", pid, status))
-    }
-}
-
-#[cfg(unix)]
-fn process_exists(pid: i32) -> bool {
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
-}
-
-#[cfg(windows)]
-fn process_exists(pid: i32) -> bool {
-    std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {}", pid)])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .is_some_and(|s| s.contains(&pid.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use std::fs::{self, OpenOptions};
+    #[cfg(target_os = "linux")]
+    use std::io::Write;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(target_os = "linux")]
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(target_os = "linux")]
+    const LIFECYCLE_TEST_NAME: &str = "tests::abrupt_harness_exit_terminates_foreground_qemu";
+    #[cfg(target_os = "linux")]
+    const LIFECYCLE_TEST_ROLE: &str = "AH_QEMU_LIFECYCLE_TEST_ROLE";
+    #[cfg(target_os = "linux")]
+    const LIFECYCLE_TEST_LOG: &str = "AH_QEMU_LIFECYCLE_TEST_LOG";
+    #[cfg(target_os = "linux")]
+    const LIFECYCLE_TEST_READY: &str = "AH_QEMU_LIFECYCLE_TEST_READY";
+    #[cfg(target_os = "linux")]
+    const LIFECYCLE_TEST_PID: &str = "AH_QEMU_LIFECYCLE_TEST_PID";
+    #[cfg(target_os = "linux")]
+    const LIFECYCLE_TEST_SCRIPT: &str = "AH_QEMU_LIFECYCLE_TEST_SCRIPT";
+
+    #[cfg(target_os = "linux")]
+    fn append_lifecycle_test_log_at(log_path: &Path, message: &str) {
+        let mut log =
+            OpenOptions::new().append(true).open(log_path).expect("open lifecycle test log");
+        writeln!(log, "pid={}: {message}", std::process::id()).expect("append lifecycle test log");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn append_lifecycle_test_log(message: &str) {
+        let log_path =
+            PathBuf::from(std::env::var_os(LIFECYCLE_TEST_LOG).expect("test log is configured"));
+        append_lifecycle_test_log_at(&log_path, message);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create_lifecycle_test_log() -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is after Unix epoch")
+            .as_nanos();
+        let log_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/logs");
+        fs::create_dir_all(&log_directory).expect("create lifecycle test log directory");
+        let path = log_directory.join(format!(
+            "ah-harness-vm-abrupt-parent-{}-{unique}.log",
+            std::process::id()
+        ));
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .expect("create unique lifecycle test log");
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_fake_qemu_script(
+        directory: &Path,
+        log_path: &Path,
+        ready_path: Option<&Path>,
+        ignore_sigterm: bool,
+    ) -> PathBuf {
+        fs::create_dir_all(directory).expect("create fake QEMU script directory");
+        let script = directory.join("run-vm");
+        let ready_export = ready_path.map_or_else(String::new, |path| {
+            format!(
+                "export {LIFECYCLE_TEST_READY}={}\n",
+                shell_escape(&path.to_string_lossy())
+            )
+        });
+        let signal_setup = if ignore_sigterm { "trap '' TERM\n" } else { "" };
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 export {LIFECYCLE_TEST_ROLE}=qemu\n\
+                 export {LIFECYCLE_TEST_LOG}={}\n\
+                 {ready_export}\
+                 {signal_setup}\
+                 exec {} --exact {} --nocapture\n",
+                shell_escape(&log_path.to_string_lossy()),
+                shell_escape(
+                    &std::env::current_exe()
+                        .expect("resolve current test executable")
+                        .to_string_lossy()
+                ),
+                shell_escape(LIFECYCLE_TEST_NAME)
+            ),
+        )
+        .expect("write fake QEMU launcher");
+        let mut permissions = fs::metadata(&script).expect("stat fake QEMU launcher").permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&script, permissions).expect("make fake QEMU launcher executable");
+        script
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_failing_qemu_script(directory: &Path) -> PathBuf {
+        fs::create_dir_all(directory).expect("create failing QEMU script directory");
+        let script = directory.join("run-vm-failure");
+        fs::write(
+            &script,
+            "#!/bin/sh\necho 'intentional fake QEMU startup failure' >&2\nexit 42\n",
+        )
+        .expect("write failing QEMU launcher");
+        let mut permissions =
+            fs::metadata(&script).expect("stat failing QEMU launcher").permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&script, permissions).expect("make failing QEMU launcher executable");
+        script
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_file(path: &Path, wait: Duration, log_path: &Path) {
+        let started = Instant::now();
+        while !path.exists() {
+            assert!(
+                started.elapsed() < wait,
+                "timed out waiting for {}; full output log: {} ({} bytes)",
+                path.display(),
+                log_path.display(),
+                fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_entry_exists(pid: i32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_is_running(pid: i32) -> bool {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        stat.rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().next())
+            .is_some_and(|state| state != "Z" && state != "X")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_process_exit(pid: i32, wait: Duration, log_path: &Path) {
+        let started = Instant::now();
+        while process_is_running(pid) {
+            assert!(
+                started.elapsed() < wait,
+                "PID {pid} survived its harness parent; full output log: {} ({} bytes)",
+                log_path.display(),
+                fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct TestChildGuard {
+        child: Option<std::process::Child>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl TestChildGuard {
+        fn new(child: std::process::Child) -> Self {
+            Self { child: Some(child) }
+        }
+
+        fn child_mut(&mut self) -> &mut std::process::Child {
+            self.child.as_mut().expect("test child is present")
+        }
+
+        fn disarm(&mut self) {
+            self.child = None;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TestChildGuard {
+        fn drop(&mut self) {
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct TestPidGuard {
+        pid: Option<i32>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl TestPidGuard {
+        fn new(pid: i32) -> Self {
+            Self { pid: Some(pid) }
+        }
+
+        fn disarm(&mut self) {
+            self.pid = None;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TestPidGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.pid {
+                let _ = send_sigkill(pid);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_fake_qemu_role() -> ! {
+        append_lifecycle_test_log("fake QEMU started");
+        let _ssh_listener = std::env::var("AH_VM_SSH_PORT").ok().map(|port| {
+            TcpListener::bind(("0.0.0.0", port.parse::<u16>().expect("parse fake SSH port")))
+                .expect("bind fake QEMU SSH port")
+        });
+        if let Some(ready_path) = std::env::var_os(LIFECYCLE_TEST_READY) {
+            fs::write(PathBuf::from(ready_path), std::process::id().to_string())
+                .expect("write fake QEMU ready file");
+        }
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_harness_parent_role() -> ! {
+        append_lifecycle_test_log("abrupt-termination harness started");
+        let run_vm_script = PathBuf::from(
+            std::env::var_os(LIFECYCLE_TEST_SCRIPT).expect("fake QEMU script is configured"),
+        );
+        let pid_path =
+            PathBuf::from(std::env::var_os(LIFECYCLE_TEST_PID).expect("PID path is configured"));
+        let log_path =
+            PathBuf::from(std::env::var_os(LIFECYCLE_TEST_LOG).expect("log path is configured"));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build parent-role runtime");
+        let child = runtime.block_on(async {
+            let log = OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .expect("open fake QEMU output log");
+            let mut command = qemu_launch_command(&run_vm_script);
+            command
+                .env(LIFECYCLE_TEST_ROLE, "qemu")
+                .stdout(Stdio::from(
+                    log.try_clone().expect("clone fake QEMU output log"),
+                ))
+                .stderr(Stdio::from(log));
+            command.spawn().expect("spawn parent-death-guarded fake QEMU")
+        });
+        let pid = child.id().expect("fake QEMU has a PID") as i32;
+        fs::write(&pid_path, pid.to_string()).expect("write fake QEMU PID");
+        append_lifecycle_test_log(&format!("spawned fake QEMU PID {pid}"));
+
+        // Deliberately retain the child without running Drop. The outer test
+        // sends SIGKILL to this process to exercise the kernel lifecycle guard.
+        std::mem::forget(child);
+        drop(runtime);
+        loop {
+            std::thread::park();
+        }
+    }
 
     #[test]
     fn test_vm_config_creation() {
@@ -1381,6 +1754,328 @@ mod tests {
         assert!(!qemu_start_failed_due_to_hostfwd_port_conflict(
             "QEMU process exited with status exit status: 1: disk image is corrupt"
         ));
+        assert!(qemu_start_failed_due_to_hostfwd_port_conflict(
+            &qemu_host_forward_conflict(44347).to_string()
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn abrupt_harness_exit_terminates_foreground_qemu() {
+        match std::env::var(LIFECYCLE_TEST_ROLE).as_deref() {
+            Ok("qemu") => run_fake_qemu_role(),
+            Ok("parent") => run_harness_parent_role(),
+            _ => {}
+        }
+
+        let log_path = create_lifecycle_test_log();
+        // Child roles receive this path before they execute any test code, so
+        // the file captures the complete multi-process regression output.
+        let temp = tempfile::tempdir().expect("create lifecycle test directory");
+
+        append_lifecycle_test_log_at(&log_path, "outer lifecycle regression started");
+
+        let retry_result = temp.path().join("retry-result");
+        let retry_ready = temp.path().join("retry-ready");
+        write_fake_qemu_script(
+            &retry_result.join("bin"),
+            &log_path,
+            Some(&retry_ready),
+            false,
+        );
+        let occupied_port =
+            TcpListener::bind("0.0.0.0:0").expect("reserve initial fake QEMU SSH port");
+        let initial_port =
+            occupied_port.local_addr().expect("inspect reserved fake QEMU SSH port").port();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build normal-stop runtime");
+        runtime.block_on(async {
+            let mut vm = VMInstance {
+                config: VMConfig {
+                    name: "normal-stop-fake-qemu".to_string(),
+                    vm_package: "unused-by-regression".to_string(),
+                    ssh_port: initial_port,
+                    ssh_username: "unused".to_string(),
+                    ssh_key_path: PathBuf::from("unused"),
+                },
+                vm_result_path: retry_result,
+                process: None,
+                qemu_pid: None,
+                stderr_task: None,
+            };
+            vm.start().await.unwrap_or_else(|err| {
+                panic!(
+                    "fake QEMU failed to start after host-forward retry: {err}; full output log: {} ({} bytes)",
+                    log_path.display(),
+                    fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+                )
+            });
+            wait_for_file(&retry_ready, Duration::from_secs(10), &log_path);
+            let pid = vm.qemu_pid.expect("started fake QEMU has a PID");
+            assert_ne!(
+                vm.ssh_port(),
+                initial_port,
+                "occupied host-forward port was not replaced; full output log: {} ({} bytes)",
+                log_path.display(),
+                fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+            );
+            assert!(
+                vm.is_running() && process_is_running(pid),
+                "fake QEMU was not running after retry; full output log: {} ({} bytes)",
+                log_path.display(),
+                fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+            );
+            append_lifecycle_test_log_at(
+                &log_path,
+                &format!("normal stop terminating fake QEMU PID {pid}"),
+            );
+            vm.stop().await.expect("normal VMInstance shutdown succeeds");
+            assert!(
+                !process_is_running(pid),
+                "normal shutdown did not reap fake QEMU PID {pid}; full output log: {} ({} bytes)",
+                log_path.display(),
+                fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+            );
+
+            let failure_script = write_failing_qemu_script(&temp.path().join("failure"));
+            let mut failed_vm = VMInstance {
+                config: VMConfig {
+                    name: "startup-failure-fake-qemu".to_string(),
+                    vm_package: "unused-by-regression".to_string(),
+                    ssh_port: pick_available_host_forward_port()
+                        .expect("allocate fake startup-failure port"),
+                    ssh_username: "unused".to_string(),
+                    ssh_key_path: PathBuf::from("unused"),
+                },
+                vm_result_path: temp.path().to_path_buf(),
+                process: None,
+                qemu_pid: None,
+                stderr_task: None,
+            };
+            let error = failed_vm
+                .start_with_script(&failure_script)
+                .await
+                .expect_err("failing fake QEMU must report a startup error");
+            let error = error.to_string();
+            append_lifecycle_test_log_at(&log_path, &format!("startup error: {error}"));
+            assert!(
+                error.contains("status") && error.contains("intentional fake QEMU startup failure"),
+                "startup failure omitted exit status or stderr: {error}; full output log: {} ({} bytes)",
+                log_path.display(),
+                fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+            );
+            assert!(
+                failed_vm.process.is_none() && failed_vm.qemu_pid.is_none(),
+                "failed startup retained running state; full output log: {} ({} bytes)",
+                log_path.display(),
+                fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+            );
+        });
+        drop(occupied_port);
+
+        let abrupt_ready = temp.path().join("abrupt-ready");
+        let abrupt_pid = temp.path().join("abrupt-pid");
+        let run_vm_script =
+            write_fake_qemu_script(&temp.path().join("abrupt"), &log_path, None, false);
+        let log = OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .expect("open abrupt-parent output log");
+        let parent = std::process::Command::new(
+            std::env::current_exe().expect("resolve current test executable"),
+        )
+        .args(["--exact", LIFECYCLE_TEST_NAME, "--nocapture"])
+        .env(LIFECYCLE_TEST_ROLE, "parent")
+        .env(LIFECYCLE_TEST_LOG, &log_path)
+        .env(LIFECYCLE_TEST_READY, &abrupt_ready)
+        .env(LIFECYCLE_TEST_PID, &abrupt_pid)
+        .env(LIFECYCLE_TEST_SCRIPT, &run_vm_script)
+        .stdout(Stdio::from(
+            log.try_clone().expect("clone abrupt-parent output log"),
+        ))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .expect("spawn disposable harness parent");
+        let mut parent = TestChildGuard::new(parent);
+
+        wait_for_file(&abrupt_ready, Duration::from_secs(10), &log_path);
+        wait_for_file(&abrupt_pid, Duration::from_secs(10), &log_path);
+        let qemu_pid = fs::read_to_string(&abrupt_pid)
+            .expect("read fake QEMU PID")
+            .trim()
+            .parse::<i32>()
+            .expect("parse fake QEMU PID");
+        let mut qemu_cleanup = TestPidGuard::new(qemu_pid);
+        assert!(
+            process_is_running(qemu_pid),
+            "fake QEMU PID {qemu_pid} was not running before parent termination; full output log: {} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+
+        let parent_pid = parent.child_mut().id() as i32;
+        append_lifecycle_test_log_at(
+            &log_path,
+            &format!("sending SIGKILL to harness PID {parent_pid} with fake QEMU PID {qemu_pid}"),
+        );
+        send_sigkill(parent_pid).expect("SIGKILL disposable harness parent");
+        let status = parent.child_mut().wait().expect("reap disposable harness parent");
+        parent.disarm();
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "harness parent was not abruptly terminated; full output log: {} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+
+        wait_for_process_exit(qemu_pid, Duration::from_secs(5), &log_path);
+        qemu_cleanup.disarm();
+        append_lifecycle_test_log_at(
+            &log_path,
+            "fake QEMU exited after abrupt harness termination",
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vm_instance_drop_reaps_owned_child_without_signaling_cached_pid() {
+        let log_path = create_lifecycle_test_log();
+        let temp = tempfile::tempdir().expect("create Drop lifecycle test directory");
+        let sentinel_ready = temp.path().join("sentinel-ready");
+        let qemu_ready = temp.path().join("qemu-ready");
+
+        append_lifecycle_test_log_at(&log_path, "VMInstance Drop regression started");
+        let log = OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .expect("open Drop regression output log");
+        let sentinel = std::process::Command::new(
+            std::env::current_exe().expect("resolve current test executable"),
+        )
+        .args(["--exact", LIFECYCLE_TEST_NAME, "--nocapture"])
+        .env(LIFECYCLE_TEST_ROLE, "qemu")
+        .env(LIFECYCLE_TEST_LOG, &log_path)
+        .env(LIFECYCLE_TEST_READY, &sentinel_ready)
+        .stdout(Stdio::from(
+            log.try_clone().expect("clone Drop regression output log"),
+        ))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .expect("spawn unrelated sentinel process");
+        let sentinel_pid = sentinel.id() as i32;
+        let mut sentinel = TestChildGuard::new(sentinel);
+        wait_for_file(&sentinel_ready, Duration::from_secs(10), &log_path);
+
+        let qemu_script = write_fake_qemu_script(
+            &temp.path().join("drop"),
+            &log_path,
+            Some(&qemu_ready),
+            true,
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build Drop regression runtime");
+        let mut child = runtime.block_on(async {
+            let log = OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .expect("open fake QEMU output log");
+            let mut command = qemu_launch_command(&qemu_script);
+            command
+                .stdout(Stdio::from(
+                    log.try_clone().expect("clone fake QEMU output log"),
+                ))
+                .stderr(Stdio::from(log))
+                .kill_on_drop(true);
+            command.spawn().expect("spawn SIGTERM-resistant fake QEMU")
+        });
+        let qemu_pid = child.id().expect("fake QEMU has a PID") as i32;
+        let mut qemu_cleanup = TestPidGuard::new(qemu_pid);
+        wait_for_file(&qemu_ready, Duration::from_secs(10), &log_path);
+        assert!(
+            process_is_running(qemu_pid) && process_is_running(sentinel_pid),
+            "test processes were not running before Drop; full output log: {} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+        assert!(
+            !poll_tracked_child_blocking(&mut child, qemu_pid, Duration::ZERO)
+                .expect("poll live child at zero-duration boundary"),
+            "zero-duration poll incorrectly reported a live child as reaped; \
+             full output log: {} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+        assert!(
+            !poll_tracked_child_blocking(&mut child, qemu_pid, Duration::from_nanos(1))
+                .expect("poll live child at sub-clock-resolution boundary"),
+            "one-nanosecond poll incorrectly reported a live child as reaped; \
+             full output log: {} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+        assert!(
+            process_is_running(qemu_pid),
+            "deadline-boundary polls changed child state; full output log: {} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+
+        let vm = VMInstance {
+            config: VMConfig {
+                name: "drop-fake-qemu".to_string(),
+                vm_package: "unused-by-regression".to_string(),
+                ssh_port: pick_available_host_forward_port()
+                    .expect("allocate unused fake Drop-test port"),
+                ssh_username: "unused".to_string(),
+                ssh_key_path: PathBuf::from("unused"),
+            },
+            vm_result_path: temp.path().to_path_buf(),
+            process: Some(child),
+            // Model stale/reused PID state: Drop must trust only the owned Child.
+            qemu_pid: Some(sentinel_pid),
+            stderr_task: None,
+        };
+
+        append_lifecycle_test_log_at(
+            &log_path,
+            &format!(
+                "dropping VM with owned PID {qemu_pid} and unrelated cached PID {sentinel_pid}"
+            ),
+        );
+        let drop_started = Instant::now();
+        drop(vm);
+        let drop_elapsed = drop_started.elapsed();
+
+        assert!(
+            drop_elapsed >= QEMU_DROP_SHUTDOWN_TIMEOUT,
+            "Drop returned before the SIGTERM-resistant child required force-kill \
+             ({drop_elapsed:?}); full output log: {} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+        assert!(
+            !process_entry_exists(qemu_pid),
+            "Drop did not synchronously reap owned fake QEMU PID {qemu_pid}; full output log: {} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+        assert!(
+            sentinel.child_mut().try_wait().expect("inspect unrelated sentinel").is_none()
+                && process_is_running(sentinel_pid),
+            "Drop signaled unrelated cached PID {sentinel_pid}; full output log: {} ({} bytes)",
+            log_path.display(),
+            fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+        qemu_cleanup.disarm();
+        append_lifecycle_test_log_at(
+            &log_path,
+            &format!("Drop reaped owned PID {qemu_pid} and preserved unrelated PID {sentinel_pid}"),
+        );
     }
 
     #[test]
@@ -1472,10 +2167,10 @@ mod tests {
     }
 
     #[test]
-    fn qemu_pid_selection_matches_lifecycle_daemonized_snapshot_argv() {
+    fn qemu_pid_selection_matches_lifecycle_foreground_snapshot_argv() {
         let ps = "\
-          1048686 /nix/store/qemu/bin/qemu-system-x86_64 -M pc -enable-kvm -cpu host -m 2048 -smp 2 -display none -snapshot -drive file=/workspace/crates/ah-harness-vm/result-test-ubuntu-lifecycle/disk.qcow2,if=virtio,format=qcow2,cache=writeback -drive file=/workspace/crates/ah-harness-vm/result-test-ubuntu-lifecycle/seed.iso,if=virtio,format=raw,media=cdrom,readonly=on -netdev user,id=net0,hostfwd=tcp::37553-:22 -device virtio-net-pci,netdev=net0 -daemonize
-          1049999 /nix/store/qemu/bin/qemu-system-x86_64 -drive file=/workspace/crates/ah-harness-vm/result-test-ubuntu-lifecycle/disk.qcow2,if=virtio -netdev user,id=net0,hostfwd=tcp::37554-:22 -daemonize
+          1048686 /nix/store/qemu/bin/qemu-system-x86_64 -M pc -enable-kvm -cpu host -m 2048 -smp 2 -display none -snapshot -drive file=/workspace/crates/ah-harness-vm/result-test-ubuntu-lifecycle/disk.qcow2,if=virtio,format=qcow2,cache=writeback -drive file=/workspace/crates/ah-harness-vm/result-test-ubuntu-lifecycle/seed.iso,if=virtio,format=raw,media=cdrom,readonly=on -netdev user,id=net0,hostfwd=tcp::37553-:22 -device virtio-net-pci,netdev=net0
+          1049999 /nix/store/qemu/bin/qemu-system-x86_64 -drive file=/workspace/crates/ah-harness-vm/result-test-ubuntu-lifecycle/disk.qcow2,if=virtio -netdev user,id=net0,hostfwd=tcp::37554-:22
         ";
 
         assert_eq!(
@@ -1485,16 +2180,16 @@ mod tests {
                 37553,
             ),
             vec![1048686],
-            "daemonize-timeout cleanup must find only the QEMU process for this VM result path and SSH port"
+            "foreground cleanup must find only the QEMU process for this VM result path and SSH port"
         );
     }
 
     #[test]
-    fn qemu_daemonize_timeout_leaves_full_suite_headroom() {
+    fn qemu_startup_timeout_leaves_full_suite_headroom() {
         assert!(
-            QEMU_DAEMONIZE_TIMEOUT >= Duration::from_secs(180),
-            "QEMU daemonization can be delayed by full-suite CPU and KVM \
-             contention; the harness must wait long enough to observe startup \
+            QEMU_STARTUP_TIMEOUT >= Duration::from_secs(180),
+            "QEMU startup can be delayed by full-suite CPU and KVM contention; \
+             the harness must wait long enough to observe the forwarding port \
              before failing"
         );
     }
