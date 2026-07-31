@@ -192,6 +192,68 @@ jobs:
           path: webui/app/test-results/
           retention-days: 7
 
+  # Renders every story in headless Chromium and fails on any uncaught render
+  # error. This is the ONLY suite that exercises `webui/shared/dist`: every
+  # other WebUI config aliases @agent-harbor/webui-shared to its `src`, so unit,
+  # scenario, and the builds are blind by construction to defects in the shared
+  # package's published output (e.g. icons emitted as data-URI strings rather
+  # than components, which fails only at render time and so ships CI-green).
+  storybook-tests:
+    name: Storybook Story Tests
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 15
+
+    steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Install JS deps
+        run: yarn install --immutable
+
+      - name: Install Playwright browsers
+        run: just webui-install-browsers
+
+      # The recipe starts its own Storybook on port 6099, waits for readiness,
+      # runs the test-runner against it, and tears the server down on exit.
+      - name: Run Storybook story tests
+        run: just webui-test-storybook --junit
+        timeout-minutes: 12
+
+      - name: Upload test results
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: storybook-test-results
+          path: webui/app/test-results/
+          retention-days: 7
+
   e2e-tests:
     name: E2E Tests (Playwright)
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
@@ -372,6 +434,7 @@ jobs:
       - build-matrix
       - unit-tests
       - scenario-tests
+      - storybook-tests
       - e2e-tests
       - accessibility-tests
       - performance-tests
@@ -391,6 +454,10 @@ jobs:
           fi
           if [ "${{ needs.scenario-tests.result }}" != "success" ]; then
             echo "Scenario tests failed"
+            exit 1
+          fi
+          if [ "${{ needs.storybook-tests.result }}" != "success" ]; then
+            echo "Storybook story tests failed"
             exit 1
           fi
 
