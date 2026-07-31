@@ -15,6 +15,11 @@ readonly -a AH_ZFS_TEST_REQUIRED_DELEGATIONS=(
   userprop
 )
 
+# Populated by ah_zfs_test_delegation_is_complete after a conclusive
+# inspection. Callers can report the exact incomplete state without parsing
+# `zfs allow` independently.
+AH_ZFS_TEST_MISSING_DELEGATIONS=""
+
 ah_zfs_test_required_delegations_csv() {
   local IFS=,
   printf '%s\n' "${AH_ZFS_TEST_REQUIRED_DELEGATIONS[*]}"
@@ -25,15 +30,21 @@ ah_zfs_test_delegation_is_complete() {
   local dataset="$2"
   local allow_output
   local command_status
+  local missing_delegations
   local required_delegations
 
+  AH_ZFS_TEST_MISSING_DELEGATIONS=""
+
   required_delegations="$(ah_zfs_test_required_delegations_csv)"
-  if allow_output="$(LC_ALL=C zfs allow "$dataset" 2>/dev/null)"; then
+  if allow_output="$(LC_ALL=C zfs allow "$dataset" 2>&1)"; then
     :
   else
     command_status=$?
     printf 'Failed to inspect ZFS permissions for %s (status %s).\n' \
       "$dataset" "$command_status" >&2
+    if [ -n "$allow_output" ]; then
+      printf 'zfs allow diagnostic: %s\n' "$allow_output" >&2
+    fi
     # Status 1 is reserved below for a successfully parsed but incomplete
     # delegation. Keep command failures distinct so callers never repair after
     # an inconclusive inspection.
@@ -46,15 +57,17 @@ ah_zfs_test_delegation_is_complete() {
   # ancestors apply to the target; local grants on ancestors and descendent
   # grants on the target do not.
   # https://openzfs.github.io/openzfs-docs/man/master/8/zfs-allow.8.html
-  AH_ZFS_EXPECTED_USER="$user" \
-    AH_ZFS_EXPECTED_DATASET="$dataset" \
-    AH_ZFS_REQUIRED_DELEGATIONS="$required_delegations" \
-    awk '
+  if missing_delegations="$({
+    AH_ZFS_EXPECTED_USER="$user" \
+      AH_ZFS_EXPECTED_DATASET="$dataset" \
+      AH_ZFS_REQUIRED_DELEGATIONS="$required_delegations" \
+      awk '
       BEGIN {
         required_count = split(ENVIRON["AH_ZFS_REQUIRED_DELEGATIONS"], required, ",")
         target = ENVIRON["AH_ZFS_EXPECTED_DATASET"]
         saw_dataset_block = 0
         saw_nonempty_record = 0
+        malformed = 0
       }
 
       function is_descendent(dataset, ancestor) {
@@ -89,8 +102,14 @@ ah_zfs_test_delegation_is_complete() {
         next
       }
 
+      $0 == "Permission sets:" || $0 == "Create time permissions:" {
+        applicable_scope = 0
+        next
+      }
+
       /^[^[:space:]]/ {
         applicable_scope = 0
+        malformed = 1
         next
       }
 
@@ -108,16 +127,62 @@ ah_zfs_test_delegation_is_complete() {
       END {
         # OpenZFS emits no text when a dataset has no delegation at all.
         # Non-empty output without a dataset block is malformed.
-        if (!saw_dataset_block && saw_nonempty_record) {
+        if ((!saw_dataset_block && saw_nonempty_record) || malformed) {
           exit 2
         }
         for (permission = 1; permission <= required_count; permission++) {
           if (!(required[permission] in granted)) {
-            exit 1
+            printf "%s%s", separator, required[permission]
+            separator = ","
           }
+        }
+        if (length(separator) > 0) {
+          printf "\n"
         }
       }
     ' <<<"$allow_output"
+  })"; then
+    :
+  else
+    command_status=$?
+    return "$command_status"
+  fi
+
+  AH_ZFS_TEST_MISSING_DELEGATIONS="$missing_delegations"
+  [ -z "$AH_ZFS_TEST_MISSING_DELEGATIONS" ]
+}
+
+# Strict readiness check shared by shell diagnostics and Rust integration
+# tests. A missing grant is a hard failure, while an inconclusive `zfs allow`
+# inspection retains the helper's distinct status 2.
+ah_require_zfs_test_delegation() {
+  local user="$1"
+  local dataset="$2"
+  local command_status
+  local required_delegations
+
+  if ah_zfs_test_delegation_is_complete "$user" "$dataset"; then
+    printf "ZFS delegation for '%s' is complete for user '%s'.\n" \
+      "$dataset" "$user"
+    return 0
+  else
+    command_status=$?
+  fi
+
+  required_delegations="$(ah_zfs_test_required_delegations_csv)"
+  if [ "$command_status" -eq 1 ]; then
+    printf "ZFS delegation for '%s' is incomplete for user '%s'.\n" \
+      "$dataset" "$user" >&2
+    printf 'Missing delegated permissions: %s\n' \
+      "$AH_ZFS_TEST_MISSING_DELEGATIONS" >&2
+    printf 'Required delegated permissions: %s\n' \
+      "$required_delegations" >&2
+  else
+    printf "ZFS delegation readiness for '%s' could not be verified for user '%s'.\n" \
+      "$dataset" "$user" >&2
+  fi
+  printf "Run 'just create-test-filesystems' to repair the ZFS test environment.\n" >&2
+  return "$command_status"
 }
 
 ah_ensure_zfs_test_dataset_access() {

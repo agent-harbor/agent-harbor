@@ -10,6 +10,7 @@
 //! duplication of hardcoded paths.
 
 use std::path::PathBuf;
+use std::process::Command;
 
 /// Cache directory for test filesystem backing files
 pub fn cache_dir() -> PathBuf {
@@ -157,8 +158,6 @@ pub fn get_btrfs_test_mount_point() -> Result<std::path::PathBuf, anyhow::Error>
 /// # Returns
 /// The mount point path if the ZFS dataset exists and is mounted, otherwise an error.
 pub fn get_zfs_test_mount_point() -> Result<std::path::PathBuf, anyhow::Error> {
-    use std::process::Command;
-
     let dataset_path = zfs::dataset_path();
 
     // Get the mountpoint using zfs get command (same as check-test-filesystems.sh)
@@ -166,15 +165,7 @@ pub fn get_zfs_test_mount_point() -> Result<std::path::PathBuf, anyhow::Error> {
         .args(["get", "-H", "-o", "value", "mountpoint", &dataset_path])
         .output()?;
 
-    if !output.status.success() {
-        return Err(anyhow::anyhow!(
-            "Failed to get ZFS mountpoint for dataset {}: {}",
-            dataset_path,
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-
-    let mountpoint = String::from_utf8(output.stdout)?.trim().to_string();
+    let mountpoint = checked_zfs_property(&dataset_path, "mountpoint", output)?;
 
     if mountpoint.is_empty() || mountpoint == "-" {
         return Err(anyhow::anyhow!(
@@ -192,21 +183,79 @@ pub fn get_zfs_test_mount_point() -> Result<std::path::PathBuf, anyhow::Error> {
         .args(["get", "-H", "-o", "value", "mounted", &dataset_path])
         .output()?;
 
-    if mounted_output.status.success() {
-        let mounted = String::from_utf8(mounted_output.stdout)?.trim().to_string();
-        if mounted != "yes" {
-            return Err(anyhow::anyhow!(
-                "ZFS dataset {} has mountpoint {} but is not mounted (mounted={}). \
-                 Run 'sudo zfs mount {}' or 'just create-test-filesystems'",
-                dataset_path,
-                mountpoint,
-                mounted,
-                dataset_path
-            ));
-        }
+    let mounted = checked_zfs_property(&dataset_path, "mounted", mounted_output)?;
+    if mounted != "yes" {
+        return Err(anyhow::anyhow!(
+            "ZFS dataset {} has mountpoint {} but is not mounted (mounted={}). \
+             Run 'sudo zfs mount {}' or 'just create-test-filesystems'",
+            dataset_path,
+            mountpoint,
+            mounted,
+            dataset_path
+        ));
     }
 
     Ok(std::path::PathBuf::from(mountpoint))
+}
+
+fn checked_zfs_property(
+    dataset_path: &str,
+    property: &str,
+    output: std::process::Output,
+) -> Result<String, anyhow::Error> {
+    if !output.status.success() {
+        return Err(anyhow::anyhow!(
+            "Failed to get ZFS {property} for dataset {dataset_path} (status {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    Ok(String::from_utf8(output.stdout)?.trim().to_string())
+}
+
+/// Require the current user to have the complete delegation needed by ZFS
+/// snapshot integration tests.
+///
+/// The authoritative permission parser lives in the test-filesystem shell
+/// tooling because `zfs allow` has no machine-readable output format. Keeping
+/// this Rust preflight as a strict script invocation prevents the integration
+/// test and the developer-facing readiness check from drifting apart.
+pub fn require_zfs_test_delegation(dataset_path: &str) -> Result<(), anyhow::Error> {
+    let checker = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("scripts/check-zfs-test-delegation.sh");
+    require_zfs_test_delegation_with_checker(&checker, dataset_path)
+}
+
+fn require_zfs_test_delegation_with_checker(
+    checker: &std::path::Path,
+    dataset_path: &str,
+) -> Result<(), anyhow::Error> {
+    let output = Command::new("bash").arg(checker).arg(dataset_path).output().map_err(|error| {
+        anyhow::anyhow!(
+            "Failed to execute ZFS delegation readiness checker {}: {error}",
+            checker.display()
+        )
+    })?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let readiness = if output.status.code() == Some(1) {
+        "has incomplete delegation"
+    } else {
+        "delegation could not be verified"
+    };
+    Err(anyhow::anyhow!(
+        "ZFS test dataset {dataset_path} {readiness} for snapshot integration tests (checker status {}).\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        stdout.trim(),
+        stderr.trim()
+    ))
 }
 
 /// Determine the best available test filesystem root for integration tests.
@@ -225,5 +274,152 @@ pub fn get_preferred_test_filesystem_root() -> Option<std::path::PathBuf> {
     match get_zfs_test_mount_point() {
         Ok(mount) if mount.exists() => Some(mount),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checked_zfs_property, require_zfs_test_delegation_with_checker};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_test_log(test_name: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
+        let directory =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/ah-cli-test-config");
+        fs::create_dir_all(&directory).expect("create test log directory");
+        directory.join(format!("{test_name}-{}-{nonce}.log", std::process::id()))
+    }
+
+    #[test]
+    fn zfs_delegation_preflight_propagates_incomplete_environment() {
+        let temp = tempfile::tempdir().expect("create temporary checker directory");
+        let checker = temp.path().join("checker.sh");
+        let invocation_log = temp.path().join("checker.sh.args");
+        fs::write(
+            &checker,
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$1\" > \"$0.args\"\necho \"Missing delegated permissions: clone,userprop\" >&2\necho \"Run 'just create-test-filesystems' to repair the ZFS test environment.\" >&2\nexit 1\n",
+        )
+        .expect("write fake readiness checker");
+
+        let result =
+            require_zfs_test_delegation_with_checker(&checker, "rpool/AH_test_zfs/test_dataset");
+        let error = result.expect_err("incomplete ZFS delegation must fail preflight");
+        let invocation = fs::read_to_string(&invocation_log).expect("read checker invocation");
+        let error_text = error.to_string();
+        let test_log = unique_test_log("zfs-delegation-preflight-incomplete");
+        fs::write(
+            &test_log,
+            format!("invocation={invocation}error={error_text}\n"),
+        )
+        .expect("write full test log");
+
+        assert_eq!(invocation.trim(), "rpool/AH_test_zfs/test_dataset");
+        assert!(
+            error_text.contains("Missing delegated permissions: clone,userprop"),
+            "preflight error must preserve the exact missing delegation; log={}",
+            test_log.display()
+        );
+        assert!(
+            error_text.contains("has incomplete delegation")
+                && !error_text.contains("delegation could not be verified"),
+            "preflight must classify a conclusive missing grant as incomplete; log={}",
+            test_log.display()
+        );
+        assert!(
+            error_text.contains("just create-test-filesystems"),
+            "preflight error must preserve actionable remediation; log={}",
+            test_log.display()
+        );
+    }
+
+    #[test]
+    fn zfs_delegation_preflight_preserves_one_literal_dataset_argument() {
+        let temp = tempfile::tempdir().expect("create temporary checker directory");
+        let checker = temp.path().join("checker with spaces.sh");
+        let invocation_log = temp.path().join("checker with spaces.sh.args");
+        fs::write(
+            &checker,
+            "#!/usr/bin/env bash\nprintf '%s\\0' \"$@\" > \"$0.args\"\nexit 0\n",
+        )
+        .expect("write fake readiness checker");
+        let marker = temp.path().join("injected");
+        let dataset = format!("rpool/test dataset;touch {}", marker.display());
+
+        require_zfs_test_delegation_with_checker(&checker, &dataset)
+            .expect("successful checker must pass preflight");
+        let invocation = fs::read(&invocation_log).expect("read checker invocation");
+        let test_log = unique_test_log("zfs-delegation-preflight-literal-argument");
+        fs::write(&test_log, &invocation).expect("write full test log");
+
+        assert_eq!(invocation, format!("{dataset}\0").as_bytes());
+        assert!(
+            !marker.exists(),
+            "dataset argument must never be interpreted by a shell; log={}",
+            test_log.display()
+        );
+    }
+
+    #[test]
+    fn zfs_delegation_preflight_preserves_inconclusive_checker_status() {
+        let temp = tempfile::tempdir().expect("create temporary checker directory");
+        let checker = temp.path().join("checker.sh");
+        fs::write(
+            &checker,
+            "#!/usr/bin/env bash\necho 'Failed to inspect ZFS permissions' >&2\nexit 2\n",
+        )
+        .expect("write fake readiness checker");
+
+        let error = require_zfs_test_delegation_with_checker(&checker, "rpool/test")
+            .expect_err("inconclusive checker must fail preflight");
+        let error_text = error.to_string();
+        let test_log = unique_test_log("zfs-delegation-preflight-inconclusive");
+        fs::write(&test_log, format!("{error_text}\n")).expect("write full test log");
+
+        assert!(
+            error_text.contains("exit status: 2"),
+            "preflight must preserve the distinct checker status; log={}",
+            test_log.display()
+        );
+        assert!(
+            error_text.contains("Failed to inspect ZFS permissions"),
+            "preflight must preserve the inspection failure; log={}",
+            test_log.display()
+        );
+        assert!(
+            error_text.contains("delegation could not be verified")
+                && !error_text.contains("has incomplete delegation"),
+            "preflight must not misclassify inconclusive inspection as incomplete; log={}",
+            test_log.display()
+        );
+    }
+
+    #[test]
+    fn zfs_mounted_property_command_failure_is_not_treated_as_mounted() {
+        let output = std::process::Command::new("bash")
+            .args(["-c", "printf 'permission denied' >&2; exit 17"])
+            .output()
+            .expect("run property command fixture");
+
+        let error = checked_zfs_property("rpool/test", "mounted", output)
+            .expect_err("failed mounted inspection must not be treated as mounted");
+        let error_text = error.to_string();
+        let test_log = unique_test_log("zfs-mounted-property-command-failure");
+        fs::write(&test_log, format!("{error_text}\n")).expect("write full test log");
+
+        assert!(
+            error_text.contains("ZFS mounted"),
+            "error must identify the failed property; log={}",
+            test_log.display()
+        );
+        assert!(
+            error_text.contains("exit status: 17") && error_text.contains("permission denied"),
+            "error must preserve command status and diagnostics; log={}",
+            test_log.display()
+        );
     }
 }

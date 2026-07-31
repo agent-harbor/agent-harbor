@@ -6492,15 +6492,27 @@ exit {}
         let log_dir = unique_task_test_log_dir("integration_test_agent_start_fs_snapshots");
 
         // Get the ZFS test filesystem mount point (platform-specific)
-        let zfs_test_mount = match crate::test_config::get_zfs_test_mount_point() {
-            Ok(mount) if mount.exists() => mount,
-            _ => {
-                // Skip test if ZFS test filesystem is not available
-                println!("Skipping ZFS test: ZFS test filesystem not available");
-                return Ok(());
-            }
-        };
+        let zfs_test_mount = crate::test_config::get_zfs_test_mount_point()
+            .context("ZFS snapshot integration test requires a mounted ZFS test dataset")?;
+        anyhow::ensure!(
+            zfs_test_mount.is_dir(),
+            "ZFS snapshot integration test mountpoint is not a directory: {}",
+            zfs_test_mount.display()
+        );
         let zfs_dataset = crate::test_config::zfs::dataset_path();
+        // A mounted dataset is not sufficient: owned snapshot properties and
+        // clone cleanup require the complete delegated permission set. Fail
+        // before launching the privileged daemon or mock-agent scenario so a
+        // stale test environment cannot masquerade as a product regression.
+        if let Err(error) = crate::test_config::require_zfs_test_delegation(&zfs_dataset) {
+            let readiness_log = log_dir.join("zfs-delegation-readiness.log");
+            fs::write(&readiness_log, format!("{error:#}\n"))
+                .with_context(|| format!("write {}", readiness_log.display()))?;
+            return Err(error.context(format!(
+                "ZFS delegation readiness log: {}",
+                readiness_log.display()
+            )));
+        }
         let daemon = ensure_zfs_snapshot_daemon(&log_dir, &zfs_dataset)?;
         let _daemon_socket_env =
             EnvVarGuard::set("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon.socket_path());
