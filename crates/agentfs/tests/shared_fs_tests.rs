@@ -1240,43 +1240,32 @@ async fn run_overlay_fs_test(
 
 /// Generate an overlay filesystem test across every transport that can mount
 /// with a populated lower layer (see `emit_overlay_transport_cases!`).
-/// NOTE: currently emits Interpose only, pending the FSKit overlay defect below.
 ///
-/// The transports are READY to be exercised — every mode honours
-/// `ModeConfig::base_dir` (FUSE and WinFsp always did; `modes/fskit.rs` now sets
-/// the `user.afs.overlay` xattr) — so widening this to
-/// `emit_overlay_transport_cases!` is a one-line change once that defect is
-/// fixed. It is deliberately NOT widened yet, because doing so today would add
-/// six permanently-red FSKit cases, and a red suite that everyone learns to
-/// ignore is worse than a documented gap.
+/// Overlay is the highest-semantic-density part of the filesystem — identity
+/// allocation, whiteout policy, lower fallback — and it ran on Interpose ALONE
+/// until 2026-07-31. That is why a run of FSKit-specific overlay defects
+/// shipped unnoticed; every one of them was found within hours of this matrix
+/// being widened, and none was reachable from the Interpose case.
 ///
-/// The FSKit defect, established by direct evidence:
-///   * the extension DOES apply the overlay root
-///     (`/tmp/agentfs-xattr-debug.log`: `setXattr overlay: result=0`), but
-///   * (as of 2026-07-30 two causes are FIXED — see M5 in
-///     specs/Public/AgentFS/Adapter-Thinning.milestones.org — and the residual
-///     symptom is now CROSS-FILE CONTENT ALIASING, not zeros: reading
-///     lower_only.txt returns lower_file.txt's bytes). As of the same day
-///     read_lower and copy_up PASS on FSKit; the residual four are
-///     recreate/metadata_mutation (unlink leaves an upper node behind, so a
-///     deleted pass-through file is resurrected) and readdir_merge/comprehensive
-///     (mount-root readdir does not merge the lower layer).
-///   * `af_resolve_id` then reports NotFound for lower-only paths
-///     (extension log: `lookupItem: af_resolve_id failed ..., error: 2`), so
-///   * items get no identity and the kernel — which already cached the size from
-///     the read-through `getattr` — zero-fills the range. `ls -l` reports the
-///     right size while `cat` returns NULs: silently wrong data, not an error.
+/// The four defects it caught, all now fixed (M5 in
+/// specs/Public/AgentFS/Adapter-Thinning.milestones.org):
+///   * FSKit mounts never wrote the InMemory backstore marker, so copy-up set
+///     a stream size for blocks that were never written — a lower-only file
+///     read back at the right size and ALL ZEROS.
+///   * `af_resolve_id` had the lower-layer fallback in only one of its two
+///     arms, and the FSKit mount root takes the other one.
+///   * A pass-through file's identity CHANGED when it was copied up, which
+///     makes the FSKit kernel silently stop dispatching `removeItem`:
+///     `unlink()` returned 0 without deleting anything.
+///   * `FsCore::readdir_plus_raw` — the entry point adapters use — had its own
+///     traversal that read only the upper layer, so pass-through files were
+///     missing from `ls` entirely.
 ///
-/// It is NOT a core/FFI bug: `overlay_lower_only_path_is_readable_through_a_branch`
-/// in `crates/agentfs-ffi/src/c_api.rs` performs the identical core sequence
-/// in-process (set_overlay_root -> branch -> resolve -> open -> read) and returns
-/// the real bytes. Ruled out by experiment: stale extension binary (redeployed),
-/// opening by identity rather than path (`obtainHandle` now falls back to
-/// `af_open`), and lower-layer sandbox reachability (moving the lower layer into
-/// the profile-authorized app-group container changed nothing).
+/// Keep every transport in this matrix. Each of the above was invisible from
+/// the transport that was already covered.
 macro_rules! overlay_fs_test {
     ($test_fn:ident, $cmd:expr) => {
-        emit_interpose_only_cases! {
+        emit_overlay_transport_cases! {
             #[tokio::test]
             async fn $test_fn(
                 #[case] transport: Transport,

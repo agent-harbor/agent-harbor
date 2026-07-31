@@ -105,15 +105,19 @@ fn parse_nix_let_u32(text: &str, binding: &str, source: &Path) -> u32 {
 
 fn write_fake_executable(dir: &Path, name: &str) {
     let path = dir.join(name);
-    fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap_or_else(|error| {
+    write_executable_script(&path, "#!/bin/sh\nexit 0\n");
+}
+
+fn write_executable_script(path: &Path, contents: &str) {
+    fs::write(path, contents).unwrap_or_else(|error| {
         panic!(
-            "failed to write fake executable {}: {error}",
+            "failed to write executable fixture {}: {error}",
             path.display()
         )
     });
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap_or_else(|error| {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap_or_else(|error| {
         panic!(
-            "failed to chmod fake executable {}: {error}",
+            "failed to chmod executable fixture {}: {error}",
             path.display()
         )
     });
@@ -1000,8 +1004,9 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
         "starting-point stage must honor the configured Nix devshell warmed by the Layer-3 recipe"
     );
     assert!(
-        common.contains("ah_project_verify_cached_devshell_agent_clis")
-            && common.contains("cached agent devshell cannot resolve $cmd")
+        common.contains("ah_project_verify_devshell_agent_clis")
+            && common.contains("ah_project_verify_cached_devshell_agent_clis")
+            && common.contains("$AH_PROJECT_DEVSHELL_COMMAND_SURFACE cannot resolve $cmd")
             && common.contains("ah_project_install_cached_devshell_tool_shims")
             && common.contains("$HOME/.local/state/nix/profile/bin")
             && common.contains("cached agent devshell sanitized PATH cannot resolve $cmd")
@@ -1009,7 +1014,7 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
             && common.contains("cargo-sort")
             && common.contains("markdownlint-cli2")
             && common.contains("taplo"),
-        "shared project helper must fail image materialization when the cached agent devshell or Codex's sanitized tool PATH cannot resolve reviewer agent CLIs, test-runner tools, fast search tools, and review-time hook tools"
+        "shared project helper must fail image materialization when the active development shell or Codex's sanitized tool PATH cannot resolve reviewer agent CLIs, test-runner tools, fast search tools, and review-time hook tools"
     );
     let devshell = std::fs::read_to_string(repo.join("nix").join("devshell.nix"))
         .expect("read nix/devshell.nix");
@@ -1492,6 +1497,238 @@ ah_project_run_devshell_command true
         log.contains("args=true"),
         "helper should preserve command arguments for the cached wrapper; log={log:?}"
     );
+}
+
+#[test]
+fn agent_harbor_bootstrap_final_verification_prefers_cached_devshell_with_direct_fallback() {
+    let repo = repo_root();
+    let stages = repo.join("scripts").join("dev-vm").join("stages");
+    let common_script = stages.join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let project_dir = temp.path().join("project");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    fs::create_dir_all(&project_dir).expect("create project fixture dir");
+    fs::create_dir_all(&devshell_bin_dir).expect("create devshell fixture bin dir");
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, None);
+    write_fake_executable(&devshell_bin_dir, "true");
+
+    let host_path = std::env::var_os("PATH").unwrap_or_default();
+    let host_path_without_cached_wrapper = std::env::split_paths(&host_path)
+        .filter(|dir| !dir.join("ah-agent-devshell-exec").is_file())
+        .collect::<Vec<_>>();
+    let host_path_without_cached_wrapper =
+        std::env::join_paths(host_path_without_cached_wrapper).expect("join fixture PATH");
+
+    let cached_wrapper = r#"#!/usr/bin/env bash
+set -euo pipefail
+{
+  printf 'cached|shell=%s|args=' "${AH_AGENT_NIX_DEVSHELL:-}"
+  printf '%q ' "$@"
+  printf '\n'
+  printf 'cached|required=%s\n' "${AH_PROJECT_CACHED_DEVSHELL_REQUIRED_COMMANDS:-}"
+} >>"${AH_TEST_BOOTSTRAP_INVOCATION_LOG:?}"
+
+bash_path="${BASH:-}"
+if [[ "$bash_path" != /* ]]; then
+  bash_path="$(command -v bash)"
+fi
+if [[ "${1:-}" == "bash" ]]; then
+  shift
+  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}" exec "$bash_path" "$@"
+fi
+PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}" exec "$@"
+"#;
+    let fake_nix = r#"#!/usr/bin/env bash
+set -euo pipefail
+{
+  printf 'nix|args='
+  printf '%q ' "$@"
+  printf '\n'
+  printf 'nix|required=%s\n' "${AH_PROJECT_CACHED_DEVSHELL_REQUIRED_COMMANDS:-}"
+} >>"${AH_TEST_BOOTSTRAP_INVOCATION_LOG:?}"
+
+if [[ "${AH_TEST_EXPECT_NO_NIX:-0}" == "1" ]]; then
+  echo "FAIL: final verification called nix despite a cached devshell wrapper" >&2
+  exit 86
+fi
+
+found_command=0
+while [[ "$#" -gt 0 ]]; do
+  if [[ "$1" == "--command" ]]; then
+    shift
+    found_command=1
+    break
+  fi
+  shift
+done
+if [[ "$found_command" != "1" || "$#" -eq 0 ]]; then
+  echo "FAIL: fake nix expected a develop --command invocation" >&2
+  exit 64
+fi
+
+bash_path="${BASH:-}"
+if [[ "$bash_path" != /* ]]; then
+  bash_path="$(command -v bash)"
+fi
+if [[ "${1:-}" == "bash" ]]; then
+  shift
+  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}" exec "$bash_path" "$@"
+fi
+PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}" exec "$@"
+"#;
+
+    let bootstrap_cases = [
+        (
+            "linux_vm",
+            stages.join("agent-harbor-linux-vm-bootstrap.sh"),
+            "echo \">>> [Linux VM bootstrap] verification\" >&2",
+        ),
+        (
+            "devcontainer",
+            stages.join("agent-harbor-devcontainer-bootstrap.sh"),
+            "echo \">>> [SC28 bootstrap] verification\" >&2",
+        ),
+    ];
+    let mut results = Vec::new();
+    let mut evidence = String::new();
+
+    for (substrate, script_path, verification_marker) in bootstrap_cases {
+        let script = fs::read_to_string(&script_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", script_path.display()));
+        let marker_offset = script.find(verification_marker).unwrap_or_else(|| {
+            panic!(
+                "{} must contain final verification marker {verification_marker:?}",
+                script_path.display()
+            )
+        });
+        let verification_block = &script[marker_offset..];
+        let block_path = temp.path().join(format!("{substrate}-final-verification.sh"));
+        fs::write(&block_path, verification_block)
+            .unwrap_or_else(|error| panic!("write {}: {error}", block_path.display()));
+        evidence.push_str(&format!(
+            "=== {substrate} inspected final verification block ===\n{verification_block}\n"
+        ));
+
+        for cached in [true, false] {
+            let mode = if cached { "cached" } else { "direct-fallback" };
+            let bin_dir = temp.path().join(format!("{substrate}-{mode}-bin"));
+            fs::create_dir_all(&bin_dir).expect("create bootstrap fixture bin dir");
+            write_executable_script(&bin_dir.join("nix"), fake_nix);
+            if cached {
+                write_executable_script(&bin_dir.join("ah-agent-devshell-exec"), cached_wrapper);
+            }
+
+            let invocation_log = temp.path().join(format!("{substrate}-{mode}-invocations.log"));
+            let path = std::env::join_paths(
+                std::iter::once(bin_dir.clone())
+                    .chain(std::env::split_paths(&host_path_without_cached_wrapper)),
+            )
+            .expect("construct bootstrap fixture PATH");
+            let output = Command::new("bash")
+                .arg("-c")
+                .arg(
+                    r#"
+set -euo pipefail
+source "$1"
+BASE_FLAVOR=nixos
+NIX_REQUIRED=1
+source "$2"
+"#,
+                )
+                .arg("--")
+                .arg(&common_script)
+                .arg(&block_path)
+                .current_dir(&project_dir)
+                .env("PATH", path)
+                .env("AH_NIX_DEVSHELL", "ci")
+                .env("AH_PROJECT_NIX_USE_SUDO", "0")
+                .env("AH_PROJECT_NIX_RETRY_ATTEMPTS", "1")
+                .env("AH_PROJECT_CODEX_SANITIZED_PATH", &devshell_bin_dir)
+                .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+                .env("AH_TEST_BOOTSTRAP_INVOCATION_LOG", &invocation_log)
+                .env("AH_TEST_EXPECT_NO_NIX", if cached { "1" } else { "0" })
+                .output()
+                .unwrap_or_else(|error| {
+                    panic!("run {substrate} final verification in {mode} mode: {error}")
+                });
+            let invocations = fs::read_to_string(&invocation_log).unwrap_or_default();
+            evidence.push_str(&format!(
+                "=== {substrate} {mode} execution ===\nstatus: {}\nstdout:\n{}\nstderr:\n{}\ninvocations:\n{}\n",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                invocations
+            ));
+            results.push((substrate, mode, cached, output, invocations));
+        }
+    }
+
+    let evidence_log = write_test_evidence_log(
+        "agent_harbor_bootstrap_final_verification_prefers_cached_devshell_with_direct_fallback",
+        evidence.as_bytes(),
+    );
+    let expected_commands = REQUIRED_REVIEW_DEVSHELL_TOOLS.to_vec();
+
+    for (substrate, mode, cached, output, invocations) in results {
+        assert!(
+            output.status.success(),
+            "{substrate} final verification failed in {mode} mode; full evidence written to {}",
+            evidence_log.display()
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("development environment: usable"),
+            "{substrate} {mode} verification did not complete the true probe; full evidence written to {}",
+            evidence_log.display()
+        );
+
+        let invocation_kind = if cached { "cached" } else { "nix" };
+        let command_invocations = invocations
+            .lines()
+            .filter(|line| {
+                if cached {
+                    line.starts_with("cached|shell=") && line.contains("|args=")
+                } else {
+                    line.starts_with("nix|args=")
+                }
+            })
+            .count();
+        assert_eq!(
+            command_invocations,
+            2,
+            "{substrate} {mode} must run true and required-tool verification through {invocation_kind}; full evidence written to {}",
+            evidence_log.display()
+        );
+        let verified_command_sets = invocations
+            .lines()
+            .filter_map(|line| line.strip_prefix(&format!("{invocation_kind}|required=")))
+            .map(|commands| commands.split_whitespace().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert!(
+            verified_command_sets.iter().any(|commands| commands == &expected_commands),
+            "{substrate} {mode} did not inspect the complete required tool set; full evidence written to {}",
+            evidence_log.display()
+        );
+
+        if cached {
+            assert!(
+                !invocations.lines().any(|line| line.starts_with("nix|")),
+                "{substrate} final verification must not call nix when the cached wrapper exists; full evidence written to {}",
+                evidence_log.display()
+            );
+            assert!(
+                stderr.contains("verifying cached agent devshell shims on Codex sanitized PATH"),
+                "{substrate} cached verification must retain sanitized-path shim checks; full evidence written to {}",
+                evidence_log.display()
+            );
+        } else {
+            assert!(
+                stderr.contains("verifying development shell command surface"),
+                "{substrate} fallback must explicitly verify the direct development shell; full evidence written to {}",
+                evidence_log.display()
+            );
+        }
+    }
 }
 
 #[test]
@@ -4575,6 +4812,15 @@ fn create_git_bundle_for_test(repo: &Path, bundle: &Path, commit: &str) {
 }
 
 fn write_test_log(label: &str, output: &std::process::Output) -> PathBuf {
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("status: {}\n\nstdout:\n", output.status).as_bytes());
+    body.extend_from_slice(&output.stdout);
+    body.extend_from_slice(b"\n\nstderr:\n");
+    body.extend_from_slice(&output.stderr);
+    write_test_evidence_log(label, &body)
+}
+
+fn write_test_evidence_log(label: &str, body: &[u8]) -> PathBuf {
     let safe_label = label.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4583,11 +4829,6 @@ fn write_test_log(label: &str, output: &std::process::Output) -> PathBuf {
     let log_dir = repo_root().join("target").join("test-logs");
     fs::create_dir_all(&log_dir).expect("create test log dir");
     let log_path = log_dir.join(format!("{safe_label}-{}-{now}.log", std::process::id()));
-    let mut body = Vec::new();
-    body.extend_from_slice(format!("status: {}\n\nstdout:\n", output.status).as_bytes());
-    body.extend_from_slice(&output.stdout);
-    body.extend_from_slice(b"\n\nstderr:\n");
-    body.extend_from_slice(&output.stderr);
     fs::write(&log_path, body).expect("write test log");
     log_path
 }

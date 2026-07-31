@@ -200,11 +200,11 @@ interface AutomationRpcModule {
     minWrittenAtMs: number,
     fsOps: {
       closeSync: typeof fs.closeSync;
-      existsSync: typeof fs.existsSync;
-      fstatSync: typeof fs.fstatSync;
-      lstatSync: typeof fs.lstatSync;
-      openSync: typeof fs.openSync;
-      readFileSync: typeof fs.readFileSync;
+      existsSync: (path: string) => boolean;
+      fstatSync: (fd: number) => fs.Stats;
+      lstatSync: (path: string) => fs.Stats;
+      openSync: (path: string, flags: number) => number;
+      readFileSync: (fd: number, encoding: 'utf8') => string;
     },
   ) => number | null;
   resolveManagedAutomationUserDataDir: (profilePath: string) => string;
@@ -2184,6 +2184,132 @@ test.describe('modern browser automation path', () => {
       );
       expect(textProbes).toHaveLength(2);
       expect(textProbes[0]).toContain('Session Timeline');
+    });
+  });
+
+  test('sessionEvalScript preserves text wait errors when script and operation deadlines match', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('text-wait-timeout-profile');
+      const timeoutMs = 400;
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: timeoutMs,
+            },
+          },
+          1141,
+        );
+        const openResponse = rpcResponse(openMessages, 1141);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const evalMessages = await invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'text-wait-timeout-profile', root: profilePath },
+            script: [
+              'await new Promise(resolve => setTimeout(resolve, 275));',
+              'await browser.waitForText("Definitely Missing Review Target",',
+              `  { timeout: ${timeoutMs} });`,
+              'return "unreachable";',
+            ].join('\n'),
+            options: { timeoutMs },
+          },
+          1142,
+        );
+
+        const evalResponse = rpcResponse(evalMessages, 1142);
+        const evalResult = evalResponse.result as {
+          result: unknown;
+          error?: { code: string; message: string };
+        };
+        expect(evalResult.result).toBeNull();
+        expect(evalResult.error).toEqual({
+          code: 'SELECTOR_NOT_FOUND',
+          message: 'text not found before timeout: Definitely Missing Review Target',
+        });
+        expect(state.browserWindows[0].closed).toBe(false);
+      } finally {
+        await shutdownServer(server);
+      }
+
+      const textProbes = state.executeJavaScriptCalls.filter(source =>
+        source.includes('pageText.includes'),
+      );
+      expect(textProbes.length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  test('sessionEvalScript generic watchdog still bounds a hanging script', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('hanging-script-timeout-profile');
+      const timeoutMs = 100;
+      let testGuard: ReturnType<typeof setTimeout> | undefined;
+
+      try {
+        const openMessages = await invokeRpc(
+          server,
+          'sessionOpen',
+          {
+            profile: profilePath,
+            options: {
+              startUrl: 'about:blank',
+              headless: true,
+              timeout: 300000,
+            },
+          },
+          1143,
+        );
+        const openResponse = rpcResponse(openMessages, 1143);
+        expect(openResponse.result).toEqual(expect.any(String));
+
+        const evalCall = invokeRpc(
+          server,
+          'sessionEvalScript',
+          {
+            instance_id: openResponse.result,
+            profile: { name: 'hanging-script-timeout-profile', root: profilePath },
+            script: 'await new Promise(() => undefined); return "unreachable";',
+            options: { timeoutMs },
+          },
+          1144,
+        );
+        const evalMessages = await Promise.race([
+          evalCall,
+          new Promise<never>((_, reject) => {
+            testGuard = setTimeout(
+              () => reject(new Error('sessionEvalScript watchdog exceeded 1500ms')),
+              1500,
+            );
+          }),
+        ]);
+
+        const evalResponse = rpcResponse(evalMessages, 1144);
+        const evalResult = evalResponse.result as {
+          result: unknown;
+          error?: { code: string; message: string };
+        };
+        expect(evalResult.result).toBeNull();
+        expect(evalResult.error).toEqual({
+          code: 'TIMEOUT',
+          message: 'browser script timed out',
+        });
+      } finally {
+        if (testGuard !== undefined) {
+          clearTimeout(testGuard);
+        }
+        await shutdownServer(server);
+      }
     });
   });
 

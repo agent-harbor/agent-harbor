@@ -1954,7 +1954,10 @@ fn execute_browser_script_electron_blocking(
                 "memoryCapBytes": request.options.memory_cap_bytes,
             }
         }),
-        request.timeout,
+        // The script itself still uses the user-requested timeout above. Keep
+        // listening during the worker's existing grace period so Electron can
+        // return the typed error produced at that deadline.
+        request.timeout + ELECTRON_WORKER_TIMEOUT_GRACE,
     );
     let shutdown_result = client.shutdown();
     if let Err(err) = shutdown_result {

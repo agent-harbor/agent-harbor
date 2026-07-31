@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start with M1 (measurement harness) — every later milestone is scored against it, and without a number "thin" stays an opinion. M2 (WinFSP) is the largest single win and is independent of M3 (FUSE), so the Windows and Linux agents can run in parallel from the moment M1 lands. M5 (FSKit overlay defect) is macOS-only and currently BLOCKED on an unisolated root cause — see its notes before picking it up.
-  :last_updated: 2026-07-30
-  :current_milestone: M0 completed 2026-07-30. M5 substantially advanced the same day: THREE bugs fixed (missing InMemory marker; af_resolve_id lower fallback missing from the Regular/mount-root arm; SwiftPM shipping stale Rust). FSKit overlay corpus 15/21 -> 17/21 — read_lower and copy_up now pass. Four cases remain, with concrete leads. M1-M4, M6 open.
+  :next_steps: Start with M1 (measurement harness) — every later milestone is scored against it, and without a number "thin" stays an opinion. M2 (WinFSP) is the largest single win and is independent of M3 (FUSE), so the Windows and Linux agents can run in parallel from the moment M1 lands. M5 and M4 are DONE; read M5's notes first — the four defects it found are the concrete argument for M2 and M3, and its two process lessons (SwiftPM shipping stale Rust, deploys destroying the shared mount) will bite anyone iterating on an adapter. M7 (unreclaimed content) is cross-platform and independent.
+  :last_updated: 2026-07-31
+  :current_milestone: M0, M4 and M5 are DONE. The FSKit overlay corpus went 15/21 -> 21/21 across four independent defects (InMemory marker; af_resolve_id's missing mount-root arm; identity changing across copy-up, which made FSKit stop dispatching removeItem; readdir_plus_raw ignoring the lower layer). The overlay matrix now runs on every transport the host can mount — widening it is what found all four. M1, M2, M3, M6 open; M7 (unreclaimed content in InMemoryBackend) newly filed.
   :executive_summary: The design says the platform adapters (FUSE, WinFsp, FSKit) are thin layers that delegate semantics to the shared `FsCore`. An audit on 2026-07-30 found they are not, that the drift is unmeasured, and that the drift is exactly where recent defects came from. FSKit carried ~2.7k lines of Swift plus a ~4.7k-line FFI translation layer no other adapter traverses, and five sites where a core failure was discarded or logged-and-ignored — one of which aliased every overlay pass-through file onto a single kernel vnode, and could hand back a file handle belonging to a different file. WinFsp is the least thin of the three: its own 172-line fork of the path classifier, ~240 lines of adapter-side policy, TWO divergent error tables, and 20 `std::fs` call sites doing host I/O that never reaches the core. FUSE is the thinnest but carries an unproven identity-collision risk from two coexisting inode schemes. Crucially the *contract* is right — one synchronization authority in the core, adapters delegate — and this initiative is about restoring adherence to it, not revisiting it.
   :END:
 
@@ -171,37 +171,77 @@
 
 ** M4: Overlay corpus across all transports
   :PROPERTIES:
-  :status: planned
-  :depends_on: M2, M3, M5
+  :status: done
+  :depends_on: M5
   :END:
 
+   DONE 2026-07-31. `overlay_fs_test!` emits every transport the host can
+   mount, and the FSKit corpus is 21/21. Widening it was the single
+   highest-yield change in this campaign: FOUR distinct FSKit defects were
+   found within hours, none of which was reachable from the Interpose case
+   that was already covered. See M5.
+
 *** Deliverables
-    - [ ] `overlay_fs_test!` currently emits Interpose ONLY. All three modes now honour `base_dir` (FUSE and WinFsp always did; FSKit since =e2f5a4283=), so widening it to `emit_overlay_transport_cases!` is a one-line change
-    - [ ] Overlay is the highest-semantic-density code in the system — identity allocation, whiteout policy, lower fallback — and it is currently exercised on exactly ONE transport. That single fact explains why the M0 defects shipped
+    - [X] `overlay_fs_test!` emits every transport the host can mount (was Interpose ONLY). All three modes honour `base_dir`
+    - [X] Overlay is the highest-semantic-density code in the system — identity allocation, whiteout policy, lower fallback — and it WAS exercised on exactly ONE transport. That single fact explains why the M0 defects shipped, and widening it immediately proved the point
     - [ ] The interpose-only fixture is the only one with a NESTED lower path (`lower_dir/nested.txt`); the FUSE shell fixture is flat. Nesting is what exposed the M0 identity bug — make every fixture nested
-    - [ ] Blocked on M5: widening today adds six permanently-red FSKit cases
+    - [X] No longer blocked: M5 is resolved, so widening added ZERO red cases
 
 *** Verification
     - test_name: test_overlay_read_lower, test_overlay_copy_up, test_overlay_whiteout, test_overlay_readdir_merge, test_overlay_recreate, test_overlay_metadata_mutation, test_overlay_comprehensive
       file: crates/agentfs/tests/shared_fs_tests.rs
       description: Each must pass on interpose + fuse + fskit (+ winfsp on Windows), with the skip report showing no new skips.
-      status: pending
+      status: passing (21/21 on this macOS host: interpose + fskit. FUSE cases skip because the macFUSE kext is not loaded here — an infrastructure gap, not a code gap.)
 
-** M5: FSKit overlay lower-read defect (MACOS, BLOCKED)
+** M5: FSKit overlay defects (MACOS)
   :PROPERTIES:
-  :status: blocked
+  :status: done
   :depends_on: M0
   :END:
 
+   DONE 2026-07-31 — 21/21. What began as one defect ("lower-only reads
+   return zeros") turned out to be FOUR independent ones, each masking the
+   next, which is why the symptom kept changing rather than disappearing as
+   fixes landed:
+
+   1. FSKit mounts never wrote the InMemory backstore marker, so the
+      kernel-offloaded route was selected and copy-up set a stream size for
+      blocks that were never written. Right size, all zeros, no error.
+   2. `af_resolve_id` had the lower-layer fallback in only ONE of its two
+      arms. The FSKit mount root serves `/f.txt` through the other one.
+   3. A pass-through file's identity CHANGED when it was copied up. FSKit
+      binds kernel vnode identity to that value and, when it changes,
+      silently stops dispatching `removeItem` — `unlink()` returned 0
+      without deleting, and the file was still there on the next `stat()`.
+   4. `FsCore::readdir_plus_raw`, the entry point adapters use, had its own
+      traversal that read only the upper layer. Pass-through files were
+      missing from `ls` entirely. It now delegates to `readdir_plus`, so
+      overlay policy exists in exactly one place.
+
+   Two process lessons worth more than the fixes:
+
+   * A build-integrity trap cost several wrong conclusions. SwiftPM links
+     the Rust archive via linker FLAGS, so there is no dependency edge: when
+     only Rust changed it skipped the relink and shipped, signed and
+     installed a STALE binary, exiting 0. A long run of "the fix had no
+     effect" findings were really "the fix was never in the binary".
+     `build.sh` now forces the relink when the archive is newer.
+   * `deploy-fskit-extension-dev` restarts fskitd, which DESTROYS the shared
+     test mount. Tests that use it then report as passes via `skip_void!`.
+     Always re-run `just create-test-filesystems` (or remount) after a
+     deploy, and check `.ci-skipped-tests/` before believing a green run.
+
 *** Deliverables
-    - [ ] Isolate and fix: reading a file that exists only in the overlay's LOWER layer through an FSKit mount returns the correct SIZE but ALL ZERO BYTES. `ls -l` shows 13 bytes, `cat` returns 13 NULs — silently wrong data, not an error
-    - [ ] 6 of 7 overlay cases fail this way; `test_overlay_whiteout` passes, which is the highest-signal clue and should be the starting point (does it pass for the right reason, or vacuously because the lower layer is invisible?)
+    - [X] Reading a lower-only file through an FSKit mount returned the correct SIZE but ALL ZERO BYTES — silently wrong data, not an error. Cause (1) above
+    - [X] `unlink()` of a pass-through file returned 0 without deleting it. Cause (3) above
+    - [X] Pass-through files were absent from readdir. Cause (4) above
+    - [X] All 21 overlay cases pass on FSKit + Interpose
 
 *** Verification
     - test_name: test_overlay_read_lower::case_3_fskit_inmemory
       file: crates/agentfs/tests/shared_fs_tests.rs
-      description: Currently fails: expected b"LOWER_CONTENT", got 13 zero bytes.
-      status: failing
+      description: Was failing (expected b"LOWER_CONTENT", got 13 zero bytes); now passes, along with the other 20 cases in the corpus.
+      status: passing
 
 *** Implementation Details
     PROGRESS 2026-07-30 — two of the causes are FIXED and the symptom has

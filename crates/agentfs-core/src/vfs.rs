@@ -840,6 +840,31 @@ impl FsCore {
         }
     }
 
+    /// Does this path name a file that the overlay's LOWER layer provides —
+    /// whether or not it has since been copied up into the upper layer?
+    ///
+    /// Adapters need this to keep a file's identity STABLE across copy-up.
+    /// FSKit (and any adapter that binds kernel vnode identity to the id we
+    /// report) must return the same identity for a path before and after the
+    /// first write: on macOS, an identity that changes under the kernel makes
+    /// it silently stop dispatching `removeItem`, so `unlink()` returns
+    /// success having done nothing and the file appears to resurrect.
+    ///
+    /// Deliberately independent of whether an upper node exists — that is the
+    /// whole point. It answers "did this path originate below?", which does
+    /// not change when the file is copied up, rather than "where does this
+    /// path live right now?", which does.
+    ///
+    /// Whiteouts count as absent: a deleted lower entry no longer provides the
+    /// path, so a file later recreated there is a genuinely new file and is
+    /// entitled to a fresh identity.
+    pub fn lower_layer_provides(&self, pid: &PID, path: &Path) -> bool {
+        if !self.should_fallback_to_lower(pid) || self.is_whiteout(pid, path) {
+            return false;
+        }
+        self.lower_fs.as_ref().is_some_and(|lower| lower.stat(path).is_ok())
+    }
+
     /// Check if a path is whiteout (deleted from lower layer) in the current branch.
     fn is_whiteout(&self, pid: &PID, path: &Path) -> bool {
         let branch_id = self.branch_for_process(pid);
@@ -9325,79 +9350,51 @@ impl FsCore {
         Ok(result)
     }
 
-    /// Like readdir_plus, but returns raw name bytes for each entry for adapters that need exact bytes
+    /// Like `readdir_plus`, but yields each entry's raw name bytes for adapters
+    /// that must reproduce names exactly (a name is bytes on POSIX, not
+    /// necessarily valid UTF-8).
+    ///
+    /// Delegates to `readdir_plus` and substitutes raw bytes afterwards, rather
+    /// than walking the directory itself. It used to have its own traversal that
+    /// read ONLY the upper layer, so any adapter calling it saw no lower-layer
+    /// entries at all: on an overlay mount, `ls` at the FSKit mount root omitted
+    /// every pass-through file (`test_overlay_readdir_merge`,
+    /// `test_overlay_comprehensive`). Overlay policy — whiteouts, backstore
+    /// merge, upper-shadows-lower — now exists in exactly one place, so the two
+    /// entry points cannot disagree again.
     pub fn readdir_plus_raw(&self, pid: &PID, path: &Path) -> FsResult<Vec<(Vec<u8>, Attributes)>> {
-        let (node_id, _) = self.resolve_path(pid, path)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let merged = self.readdir_plus(pid, path)?;
 
-        match &node.kind {
-            NodeKind::Directory { children } => {
-                if self.config.security.enforce_posix_permissions {
-                    if let Some(user) = self.user_for_process(pid) {
-                        if !self.allowed_for_user(node, &user, true, false, true) {
-                            return Err(FsError::AccessDenied);
-                        }
-                    }
+        // Upper nodes may have preserved their original name bytes at create
+        // time; prefer those. Lower-layer entries only ever carry `String`
+        // names, so they pass through unchanged.
+        let raw_names: HashMap<String, Vec<u8>> = match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                match nodes.get(&node_id).map(|node| &node.kind) {
+                    Some(NodeKind::Directory { children }) => children
+                        .iter()
+                        .filter_map(|(name, child_id)| {
+                            let raw = nodes.get(child_id)?.xattrs.get("user.agentfs.rawname")?;
+                            Some((name.clone(), raw.clone()))
+                        })
+                        .collect(),
+                    _ => HashMap::new(),
                 }
-                // Sort internal names for stable order
-                let mut names: Vec<_> = children.keys().cloned().collect();
-                names.sort();
-
-                let mut entries = Vec::new();
-                for name in names {
-                    let child_id = children.get(&name).ok_or(FsError::NotFound)?;
-                    let child_node = nodes.get(child_id).ok_or(FsError::NotFound)?;
-
-                    let (is_dir, is_symlink, len) = match &child_node.kind {
-                        NodeKind::Directory { .. } => (true, false, 0),
-                        NodeKind::File { streams } => {
-                            let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
-                            (false, false, size)
-                        }
-                        NodeKind::Symlink { target } => (false, true, target.len() as u64),
-                    };
-
-                    let attributes = Attributes {
-                        len,
-                        times: child_node.times,
-                        uid: child_node.uid,
-                        gid: child_node.gid,
-                        is_dir,
-                        is_symlink,
-                        special_kind: child_node.special_kind.clone(),
-                        nlink: child_node.nlink,
-                        mode_user: FileMode {
-                            read: true,
-                            write: true,
-                            exec: is_dir,
-                        },
-                        mode_group: FileMode {
-                            read: true,
-                            write: false,
-                            exec: is_dir,
-                        },
-                        mode_other: FileMode {
-                            read: true,
-                            write: false,
-                            exec: false,
-                        },
-                        mode_bits: child_node.mode,
-                    };
-
-                    // Prefer raw name bytes preserved at create time, fallback to internal name bytes
-                    let raw_bytes = child_node
-                        .xattrs
-                        .get("user.agentfs.rawname")
-                        .cloned()
-                        .unwrap_or_else(|| name.as_bytes().to_vec());
-
-                    entries.push((raw_bytes, attributes));
-                }
-                Ok(entries)
             }
-            _ => Err(FsError::NotADirectory),
-        }
+            // A directory that exists only in the lower layer has no upper node
+            // and therefore no preserved raw names — not an error.
+            Err(_) => HashMap::new(),
+        };
+
+        Ok(merged
+            .into_iter()
+            .map(|(entry, attrs)| {
+                let bytes =
+                    raw_names.get(&entry.name).cloned().unwrap_or_else(|| entry.name.into_bytes());
+                (bytes, attrs)
+            })
+            .collect())
     }
 
     /// Open a directory handle

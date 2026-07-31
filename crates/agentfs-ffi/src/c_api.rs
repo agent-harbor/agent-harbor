@@ -638,6 +638,32 @@ pub unsafe extern "C" fn af_resolve_id(
             let path = Path::new(path_str);
             match core.resolve_path_public(pid_ref, path) {
                 Ok((nid, pid_opt)) => {
+                    // An upper node exists — but if the LOWER layer also
+                    // provides this path, the upper node is a copy-up of it and
+                    // the file's identity must not change just because it was
+                    // written to. Keep reporting the pass-through identity.
+                    //
+                    // Letting it change is not cosmetic. FSKit binds kernel
+                    // vnode identity to this value, and when it changes under
+                    // the kernel it silently STOPS DISPATCHING `removeItem`:
+                    // `unlink()` returns 0, the adapter is never told, and the
+                    // file is still there on the next `stat`. That is exactly
+                    // what `test_overlay_recreate` and
+                    // `test_overlay_metadata_mutation` were reporting — both
+                    // touch the file (copying it up, and so changing its
+                    // identity) before deleting it.
+                    if core.lower_layer_provides(pid_ref, path) {
+                        let branch = core
+                            .get_process_branch_binding(pid)
+                            .unwrap_or(agentfs_core::BranchId::DEFAULT);
+                        unsafe {
+                            *out_node_id = passthrough_identity(branch, path);
+                            if !out_parent_id.is_null() {
+                                *out_parent_id = 0;
+                            }
+                        }
+                        return AfResult::AfOk;
+                    }
                     unsafe {
                         *out_node_id = nid;
                         if !out_parent_id.is_null() {
@@ -717,6 +743,21 @@ pub unsafe extern "C" fn af_resolve_id(
             let subpath = Path::new(subpath);
             match core.resolve_path_in_branch_public(branch_id, pid_ref, subpath) {
                 Ok((nid, pid_opt)) => {
+                    // Identity must survive copy-up here for the same reason as
+                    // in the `Regular` arm above: a file that came from the
+                    // lower layer keeps the identity it was first published
+                    // with, so an adapter that binds vnode identity to it does
+                    // not see the file swapped out from under it on first
+                    // write.
+                    if core.lower_layer_provides(pid_ref, subpath) {
+                        unsafe {
+                            *out_node_id = passthrough_identity(branch_id, subpath);
+                            if !out_parent_id.is_null() {
+                                *out_parent_id = 0;
+                            }
+                        }
+                        return AfResult::AfOk;
+                    }
                     unsafe {
                         *out_node_id = nid;
                         if !out_parent_id.is_null() {
@@ -2703,6 +2744,130 @@ mod tests {
         assert_eq!(result as i32, 0, "af_fs_create should succeed");
         assert!(handle > 0, "handle should be non-zero");
         handle
+    }
+
+    /// A pass-through file's identity must not change when it is copied up.
+    ///
+    /// Adapters bind kernel object identity to what `af_resolve_id` reports.
+    /// On FSKit, an identity that changes under the kernel makes it silently
+    /// stop dispatching `removeItem` — `unlink()` returns 0, the adapter is
+    /// never called, and the file is still there on the next `stat()`. That
+    /// was the failure behind `test_overlay_recreate` and
+    /// `test_overlay_metadata_mutation`: both mutate the file (copying it up)
+    /// before deleting it, and the in-extension trace showed the same path
+    /// resolving first to a pass-through identity and then to a real node id.
+    ///
+    /// The identity is only required to be STABLE, not to have any particular
+    /// value, so that is what this asserts.
+    #[test]
+    fn passthrough_identity_survives_copy_up() {
+        let lower = tempfile::tempdir().expect("tempdir");
+        std::fs::write(lower.path().join("f.txt"), b"LOWER").unwrap();
+
+        let fs = create_test_fs();
+        let lower_root = CString::new(lower.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { af_set_overlay_root(fs, lower_root.as_ptr()) } as i32,
+            0
+        );
+
+        let path = CString::new("/f.txt").unwrap();
+        let resolve = || {
+            let (mut nid, mut par) = (0u64, 0u64);
+            let rc = unsafe { af_resolve_id(fs, 1, path.as_ptr(), &mut nid, &mut par) } as i32;
+            (rc, nid)
+        };
+
+        let (rc_before, id_before) = resolve();
+        assert_eq!(rc_before, 0, "a lower-only path must resolve");
+        assert_ne!(
+            id_before & PASSTHROUGH_IDENTITY_TAG,
+            0,
+            "a lower-only path must carry the pass-through tag"
+        );
+
+        // Write to it — this copies the file up into the upper layer.
+        let options = CString::new(r#"{"read":true,"write":true}"#).unwrap();
+        let mut handle = 0u64;
+        assert_eq!(
+            unsafe { af_open(fs, 1, path.as_ptr(), options.as_ptr(), &mut handle) } as i32,
+            0,
+            "opening a lower file for write must succeed"
+        );
+        let data = b"UPPER";
+        let mut written = 0u32;
+        assert_eq!(
+            unsafe {
+                af_write(
+                    fs,
+                    1,
+                    handle,
+                    0,
+                    data.as_ptr(),
+                    data.len() as u32,
+                    &mut written,
+                )
+            } as i32,
+            0,
+            "writing must succeed"
+        );
+        assert_eq!(unsafe { af_close(fs, 1, handle) } as i32, 0);
+
+        let (rc_after, id_after) = resolve();
+        assert_eq!(rc_after, 0, "the path must still resolve after copy-up");
+        assert_eq!(
+            id_after, id_before,
+            "identity MUST survive copy-up; a change here makes FSKit stop \
+             dispatching removeItem, so unlink() succeeds without deleting"
+        );
+
+        // And once deleted it must be gone, not resurrected from the lower layer.
+        assert_eq!(
+            unsafe { af_unlink(fs, 1, path.as_ptr()) } as i32,
+            0,
+            "unlink must succeed"
+        );
+        let (rc_deleted, _) = resolve();
+        assert_ne!(
+            rc_deleted, 0,
+            "a deleted pass-through file must not resolve"
+        );
+    }
+
+    /// A file that never existed below keeps its real node id — the stable
+    /// identity above must not swallow ordinary upper-only files.
+    #[test]
+    fn upper_only_file_keeps_its_real_node_identity() {
+        let lower = tempfile::tempdir().expect("tempdir");
+        let fs = create_test_fs();
+        let lower_root = CString::new(lower.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { af_set_overlay_root(fs, lower_root.as_ptr()) } as i32,
+            0
+        );
+
+        let path = CString::new("/fresh.txt").unwrap();
+        let options = CString::new(r#"{"read":true,"write":true,"create":true}"#).unwrap();
+        let mut handle = 0u64;
+        assert_eq!(
+            unsafe { af_open(fs, 1, path.as_ptr(), options.as_ptr(), &mut handle) } as i32,
+            0,
+            "creating an upper-only file must succeed"
+        );
+        assert_eq!(unsafe { af_close(fs, 1, handle) } as i32, 0);
+
+        let (mut nid, mut par) = (0u64, 0u64);
+        assert_eq!(
+            unsafe { af_resolve_id(fs, 1, path.as_ptr(), &mut nid, &mut par) } as i32,
+            0,
+            "an upper-only file must resolve"
+        );
+        assert_eq!(
+            nid & PASSTHROUGH_IDENTITY_TAG,
+            0,
+            "a file with no lower-layer counterpart must report its real node \
+             id, not a synthetic pass-through identity"
+        );
     }
 
     /// A volume must never advertise more space than the core will hand out.
