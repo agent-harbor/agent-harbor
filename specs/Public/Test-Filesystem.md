@@ -1,5 +1,7 @@
 # Test Filesystem Architecture
 
+<!-- cspell:ignore userprop -->
+
 ## Purpose
 
 Agent Harbor tests exercise multiple working-copy modes (`in_place`,
@@ -158,6 +160,15 @@ just start-ah-fs-snapshots-daemon   # start privileged daemon, mount FUSE/interp
 | Btrfs subvolume (Linux only)   | `~/.cache/agent-harbor/btrfs_backing.img` on `/dev/loop99` | 2 GB   | `~/.cache/agent-harbor/btrfs_mount/test_subvol`                          |
 | APFS sparse image (macOS only) | `~/.cache/agent-harbor/apfs_backing.sparseimage`           | 2 GB   | `/Volumes/AH_test_apfs`                                                  |
 | FSKit/AgentFS (macOS only)     | `~/.cache/agent-harbor/fskit_backing.dmg`                  | 100 MB | `~/.cache/agent-harbor/fskit_mount`                                      |
+
+The ZFS test dataset delegates
+`snapshot,clone,create,destroy,mount,mountpoint,userprop` to the invoking user.
+`clone` is required for ZFS CoW and branch starting points. `userprop` is
+required because the snapshot lifecycle records `ah:*` user properties
+atomically with `zfs snapshot -o` and `zfs clone -o`. Re-running `just
+create-test-filesystems` checks every required permission on existing native
+and file-backed datasets and reapplies the complete delegation when any
+permission is missing.
 
 ### Daemon startup
 
