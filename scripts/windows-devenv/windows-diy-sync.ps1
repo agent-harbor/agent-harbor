@@ -406,6 +406,7 @@ $shfmtVersion = $versions["DIY_SHFMT_VERSION"]
 $addlicenseVersion = $versions["DIY_ADDLICENSE_VERSION"]
 $mailpitVersion = $versions["DIY_MAILPIT_VERSION"]
 $ergoVersion = $versions["DIY_ERGO_VERSION"]
+$postgresqlVersion = $versions["DIY_POSTGRESQL_VERSION"]
 $goVersion = $versions["DIY_GO_VERSION"]
 $dendriteVersion = $versions["DIY_DENDRITE_VERSION"]
 $cspellVersion = $versions["DIY_CSPELL_VERSION"]
@@ -503,6 +504,10 @@ $wixDir = Join-Path $InstallRoot "wix\$wixVersion"
 # Piper TTS Windows runtime: content-addressable cache keyed by the upstream
 # release tag.
 $piperDir = if (-not [string]::IsNullOrWhiteSpace($piperVersion)) { Join-Path $InstallRoot "piper\$piperVersion" } else { $null }
+# PostgreSQL: content-addressable cache keyed by the EnterpriseDB asset id
+# ("<postgres-version>-<edb-build>"). The zip carries its own top-level
+# `pgsql\` directory, which we keep verbatim.
+$postgresqlDir = if (-not [string]::IsNullOrWhiteSpace($postgresqlVersion)) { Join-Path $InstallRoot "postgresql\$postgresqlVersion" } else { $null }
 $corepackHome = Join-Path $InstallRoot "corepack"
 $nodeToolsDir = Join-Path $worktreeEnvDir "node-tools"
 $nodeToolsSourceDir = Join-Path $PSScriptRoot "node-tools"
@@ -537,6 +542,7 @@ Ensure-Dir $windowsTerminalDir
 Ensure-Dir $tmuxDir
 Ensure-Dir $wixDir
 if ($piperDir) { Ensure-Dir $piperDir }
+if ($postgresqlDir) { Ensure-Dir $postgresqlDir }
 Ensure-Dir $corepackHome
 Ensure-Dir $worktreeEnvDir
 Ensure-Dir $nodeToolsDir
@@ -1006,6 +1012,70 @@ if ($Force -or -not (Test-Path $ergoExe)) {
 }
 if (-not (Test-Path $ergoExe)) {
   throw "ergo.exe not found at $ergoExe after ergo sync."
+}
+
+# -- PostgreSQL server + client tools -------------------------------------
+# Mirrors `nix/devshell.nix` `pkgs.postgresql_16`. Required by the
+# multi-tenant development mode and by the PostgreSQL cases in
+# `crates/ah-local-db/tests/tenant_to_org_migration.rs`, which stand up their
+# own throwaway cluster by shelling out to initdb / pg_ctl / createdb; without
+# those on PATH the tests panic at launch instead of asserting anything.
+#
+# The artifact is the official PostgreSQL community Windows x64 binary zip
+# published by EnterpriseDB - the headless counterpart of the interactive
+# installer (https://www.postgresql.org/download/windows/ -> "Download the
+# installer"/"binaries"). It expands to a single top-level `pgsql\` directory
+# holding bin/lib/share; we keep that shape verbatim (same as the Go toolchain
+# below) because the server locates its `share` tree relative to the
+# executable, so bin/ must stay a sibling of share/.
+#
+# EnterpriseDB publishes x64 only; ARM64 hosts run these binaries under the
+# Windows x64 emulation layer (same fallback as ergo / piper above).
+#
+# Two payloads are deleted right after extraction: `pgAdmin 4` (~690 MB of the
+# ~845 MB unpacked archive) and `StackBuilder` are GUI tools that nothing in
+# this repo invokes, and they dominate the on-disk footprint.
+#
+# Extraction goes through the in-box tar.exe (libarchive - the same tool the
+# LLVM and WiX steps use) rather than Expand-Archive, which takes minutes on
+# an archive of this size.
+if ($postgresqlDir) {
+  $postgresqlRoot = Join-Path $postgresqlDir "pgsql"
+  $postgresqlBin = Join-Path $postgresqlRoot "bin"
+  # The four binaries the repo actually drives: initdb/pg_ctl/createdb for the
+  # ephemeral test cluster, psql for interactive/dev-mode use.
+  $postgresqlExeNames = @("initdb.exe", "pg_ctl.exe", "psql.exe", "createdb.exe")
+  $postgresqlMissing = @($postgresqlExeNames | Where-Object { -not (Test-Path (Join-Path $postgresqlBin $_)) })
+  if ($Force -or $postgresqlMissing.Count -gt 0) {
+    $postgresqlAsset = "postgresql-$postgresqlVersion-windows-x64-binaries.zip"
+    $postgresqlUrl = "https://get.enterprisedb.com/postgresql/$postgresqlAsset"
+    $postgresqlZip = Join-Path $tempDir ("postgresql-" + [Guid]::NewGuid().ToString("N") + ".zip")
+    Download-File -Url $postgresqlUrl -OutFile $postgresqlZip
+    $postgresqlSha = Get-RequiredSha256 -Versions $versions -Key "POSTGRESQL_SHA256_WINDOWS_X64"
+    Assert-FileSha256 -Path $postgresqlZip -Expected $postgresqlSha -Label $postgresqlAsset
+    $tarExe = Join-Path $env:WINDIR "System32\tar.exe"
+    if (-not (Test-Path $tarExe)) {
+      throw "Windows tar.exe not found at $tarExe (required to extract the PostgreSQL binaries zip)."
+    }
+    & $tarExe -xf $postgresqlZip -C $postgresqlDir
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to extract PostgreSQL archive $postgresqlAsset"
+    }
+    foreach ($unused in @("pgAdmin 4", "StackBuilder")) {
+      $unusedDir = Join-Path $postgresqlRoot $unused
+      if (Test-Path -LiteralPath $unusedDir) {
+        Remove-Item -LiteralPath $unusedDir -Recurse -Force
+      }
+    }
+    # The archive is large (~325 MB); don't leave it parked in the shared cache.
+    Remove-Item -LiteralPath $postgresqlZip -Force -ErrorAction SilentlyContinue
+  }
+  foreach ($postgresqlExeName in $postgresqlExeNames) {
+    $postgresqlExe = Join-Path $postgresqlBin $postgresqlExeName
+    if (-not (Test-Path $postgresqlExe)) {
+      throw "$postgresqlExeName not found at $postgresqlExe after PostgreSQL sync."
+    }
+  }
 }
 
 # -- Go toolchain (for dendrite build below) ------------------------------
@@ -2014,6 +2084,9 @@ Write-Host "Rust hooks: cargo-sort=$cargoSortVersion taplo-cli=$taploCliVersion 
 Write-Host "Standalone hooks: shfmt=$shfmtVersion addlicense=$addlicenseVersion"
 if (-not [string]::IsNullOrWhiteSpace($winfspVersion)) {
   Write-Host "WinFsp: $winfspVersion"
+}
+if (-not [string]::IsNullOrWhiteSpace($postgresqlVersion)) {
+  Write-Host "PostgreSQL: $postgresqlVersion"
 }
 Write-Host "AI agents: opencode=$opencodeVersion codex=$codexVersion codex-acp=$codexAcpVersion claude-code=$claudeCodeVersion claude-code-acp=$claudeCodeAcpVersion goose=$gooseVersion gemini=$geminiVersion qwen=$qwenVersion copilot=$copilotVersion"
 Write-Host "codex versions (M2 rolling window): $($codexVersions -join ', ')"

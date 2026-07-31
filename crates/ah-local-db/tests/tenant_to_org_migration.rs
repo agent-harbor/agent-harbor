@@ -14,10 +14,10 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::str::FromStr;
 use tempfile::TempDir;
 
@@ -255,11 +255,54 @@ fn current_up_migration(source: &Migrator, version: i64) -> &sqlx::migrate::Migr
         .unwrap_or_else(|| panic!("current up migration {version}"))
 }
 
+/// Drain a capture file created by [`run_command`] back into memory.
+fn read_captured_stream(file: &mut File, label: &str, stream: &str) -> Vec<u8> {
+    file.seek(SeekFrom::Start(0))
+        .unwrap_or_else(|error| panic!("rewind {label} {stream} capture: {error}"));
+    let mut buffer = Vec::new();
+    file.read_to_end(&mut buffer)
+        .unwrap_or_else(|error| panic!("read {label} {stream} capture: {error}"));
+    buffer
+}
+
+/// Run one of the PostgreSQL command-line tools, recording its full output in
+/// the per-test log and asserting it succeeded.
+///
+/// stdout/stderr are captured through temporary FILES rather than the pipes
+/// that `Command::output()` would set up. That is load-bearing on Windows:
+/// `pg_ctl start` does not exec the postmaster directly, it launches it via
+/// `cmd.exe` (so the shell can apply the `-l` redirection) and it does so with
+/// `bInheritHandles = TRUE`. The intermediate `cmd.exe` therefore inherits
+/// whatever stdout/stderr handles `pg_ctl` was given, and it stays alive for as
+/// long as the server does. With pipes, `Command::output()` reads both pipes
+/// until EOF, and EOF never arrives while that `cmd.exe` holds the write ends -
+/// so the call blocks for the entire lifetime of the cluster even though
+/// `pg_ctl` itself exited in well under a second. Files have no such EOF
+/// handshake: `status()` returns as soon as the tool exits, and the captured
+/// bytes are still there to be read afterwards.
 fn run_command(log: &mut TestLog, label: &str, command: &mut Command) -> Output {
     log.record(format!("running {label}: {command:?}"));
-    let output = command
-        .output()
+    let mut stdout_capture = tempfile::tempfile()
+        .unwrap_or_else(|error| panic!("create {label} stdout capture: {error}"));
+    let mut stderr_capture = tempfile::tempfile()
+        .unwrap_or_else(|error| panic!("create {label} stderr capture: {error}"));
+    let stdout_handle = stdout_capture
+        .try_clone()
+        .unwrap_or_else(|error| panic!("clone {label} stdout capture: {error}"));
+    let stderr_handle = stderr_capture
+        .try_clone()
+        .unwrap_or_else(|error| panic!("clone {label} stderr capture: {error}"));
+    let status = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_handle))
+        .stderr(Stdio::from(stderr_handle))
+        .status()
         .unwrap_or_else(|error| panic!("failed to launch {label}: {error}"));
+    let output = Output {
+        status,
+        stdout: read_captured_stream(&mut stdout_capture, label, "stdout"),
+        stderr: read_captured_stream(&mut stderr_capture, label, "stderr"),
+    };
     log.record(format!(
         "{label} status={}\nstdout:\n{}\nstderr:\n{}",
         output.status,
@@ -358,11 +401,18 @@ impl EphemeralPostgres {
 
 impl Drop for EphemeralPostgres {
     fn drop(&mut self) {
+        // Same rationale as `run_command`: never hand this process a pipe that
+        // a surviving PostgreSQL grandchild could keep open. Teardown discards
+        // the output anyway, so route it straight to the null device and wait
+        // only on the tool's own exit.
         let _ = Command::new("pg_ctl")
             .arg("-D")
             .arg(self.data.path())
             .args(["-m", "immediate", "stop"])
-            .output();
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 

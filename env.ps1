@@ -544,6 +544,7 @@ $wixVersion = $versions["DIY_WIX_VERSION"]
 $piperVersion = $versions["DIY_PIPER_VERSION"]
 $mailpitVersion = $versions["DIY_MAILPIT_VERSION"]
 $ergoVersion = $versions["DIY_ERGO_VERSION"]
+$postgresqlVersion = $versions["DIY_POSTGRESQL_VERSION"]
 $dendriteVersion = $versions["DIY_DENDRITE_VERSION"]
 $mingwGccVersion = $versions["DIY_MINGW_GCC_VERSION"]
 $msvcToolsVersion = $versions["WINDOWS_VCTOOLS_VERSION"]
@@ -604,6 +605,15 @@ $mailpitBinDir = if (-not [string]::IsNullOrWhiteSpace($mailpitVersion)) { Join-
 $mailpitExe = if ($mailpitBinDir) { Join-Path $mailpitBinDir "mailpit.exe" } else { $null }
 $ergoBinDir = if (-not [string]::IsNullOrWhiteSpace($ergoVersion)) { Join-Path $InstallRoot "ergo\$ergoVersion" } else { $null }
 $ergoExe = if ($ergoBinDir) { Join-Path $ergoBinDir "ergo.exe" } else { $null }
+# PostgreSQL: the multi-tenant dev mode needs `psql`, and the PostgreSQL cases
+# in `crates/ah-local-db/tests/tenant_to_org_migration.rs` stand up an
+# ephemeral cluster via `initdb` / `pg_ctl` / `createdb`. The EnterpriseDB
+# binary zip keeps its own `pgsql\` prefix, so `bin` stays a sibling of
+# `share` - which is what the server expects when resolving its share tree
+# relative to the executable. Mirrors `nix/devshell.nix` `pkgs.postgresql_16`.
+$postgresqlBinDir = if (-not [string]::IsNullOrWhiteSpace($postgresqlVersion)) { Join-Path $InstallRoot "postgresql\$postgresqlVersion\pgsql\bin" } else { $null }
+$postgresqlExeNames = @("initdb.exe", "pg_ctl.exe", "psql.exe", "createdb.exe")
+$initdbExe = if ($postgresqlBinDir) { Join-Path $postgresqlBinDir "initdb.exe" } else { $null }
 $dendriteBinDir = if (-not [string]::IsNullOrWhiteSpace($dendriteVersion)) { Join-Path $InstallRoot "dendrite\$dendriteVersion" } else { $null }
 $dendriteExe = if ($dendriteBinDir) { Join-Path $dendriteBinDir "dendrite.exe" } else { $null }
 $dendriteGenerateKeysExe = if ($dendriteBinDir) { Join-Path $dendriteBinDir "generate-keys.exe" } else { $null }
@@ -681,7 +691,8 @@ $vsRequires = Get-VsRequiredComponents -HostArch $hostArch
 Ensure-VisualStudioComponents -RequiresComponents $vsRequires
 
 $piperNeedsSync = ($piperBinDir -ne $null) -and ((-not (Test-Path $piperExe)) -or (-not (Test-Path $piperMarker)))
-if ($Sync -or $piperNeedsSync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not (Test-Path $nodeExe) -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not (Test-Path $pythonToolsPython) -or -not $clangDir -or -not (Test-Path (Join-Path $jqDir "jq.exe")) -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not $neovimExe -or -not (Test-Path $neovimExe) -or -not $wtExe -or -not (Test-Path $wtExe) -or -not (Test-Path $tmuxExe) -or -not (Test-Path $wixCandleExe) -or -not (Test-Path $wixLightExe) -or -not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd) -or -not (Test-Path $justExe) -or -not (Test-Path $nextestExe) -or -not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe) -or -not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe) -or -not $winfspInstalled -or -not (Test-Path $opencodeShim) -or -not (Test-Path $codexShim) -or -not (Test-Path $codexAcpShim) -or -not (Test-Path $claudeShim) -or -not (Test-Path $claudeCodeAcpShim) -or -not (Test-Path $gooseShim)) {
+$postgresqlNeedsSync = ($postgresqlBinDir -ne $null) -and (-not (Test-Path $initdbExe))
+if ($Sync -or $piperNeedsSync -or $postgresqlNeedsSync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not (Test-Path $nodeExe) -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not (Test-Path $pythonToolsPython) -or -not $clangDir -or -not (Test-Path (Join-Path $jqDir "jq.exe")) -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not $neovimExe -or -not (Test-Path $neovimExe) -or -not $wtExe -or -not (Test-Path $wtExe) -or -not (Test-Path $tmuxExe) -or -not (Test-Path $wixCandleExe) -or -not (Test-Path $wixLightExe) -or -not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd) -or -not (Test-Path $justExe) -or -not (Test-Path $nextestExe) -or -not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe) -or -not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe) -or -not $winfspInstalled -or -not (Test-Path $opencodeShim) -or -not (Test-Path $codexShim) -or -not (Test-Path $codexAcpShim) -or -not (Test-Path $claudeShim) -or -not (Test-Path $claudeCodeAcpShim) -or -not (Test-Path $gooseShim)) {
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $envScriptsDir "windows-diy-sync.ps1") -InstallRoot $InstallRoot
   $nodeDir = Join-Path $nodeRoot "node-v$nodeVersion-$nodeTarget"
   $yarnCmd = Join-Path $nodeDir "yarn.cmd"
@@ -732,6 +743,13 @@ if ($mailpitBinDir -and -not (Test-Path $mailpitExe)) {
 }
 if ($ergoBinDir -and -not (Test-Path $ergoExe)) {
   throw "ergo $ergoVersion not found at $ergoExe. Run scripts/windows-devenv/windows-diy-sync.ps1."
+}
+if ($postgresqlBinDir) {
+  foreach ($exe in $postgresqlExeNames) {
+    if (-not (Test-Path (Join-Path $postgresqlBinDir $exe))) {
+      throw "PostgreSQL $postgresqlVersion missing $exe under $postgresqlBinDir. Run scripts/windows-devenv/windows-diy-sync.ps1."
+    }
+  }
 }
 if ($dendriteBinDir) {
   foreach ($exe in @($dendriteExe, $dendriteGenerateKeysExe, $dendriteGenerateConfigExe)) {
@@ -801,6 +819,7 @@ $pathDirs += @($devBinDir, $customToolsDir, $nodeToolsBinDir, $repoNodeModulesBi
 if ($piperBinDir) { $pathDirs += $piperBinDir }
 if ($mailpitBinDir) { $pathDirs += $mailpitBinDir }
 if ($ergoBinDir) { $pathDirs += $ergoBinDir }
+if ($postgresqlBinDir) { $pathDirs += $postgresqlBinDir }
 if ($dendriteBinDir) { $pathDirs += $dendriteBinDir }
 if ($winfspBinDir) { $pathDirs += $winfspBinDir }
 $env:PATH = ($pathDirs -join ";") + ";" + $env:PATH
