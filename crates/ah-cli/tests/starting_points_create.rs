@@ -290,6 +290,13 @@ async fn test_cli_starting_points_create_with_build() {
     let work_dir = TempDir::new().unwrap();
     let provider = create_provider(work_dir.path());
 
+    // Build outputs are normally ignored. A clean-build starting point is the
+    // post-build filesystem state, so it must retain the artifact even though
+    // this Git provider's ordinary snapshot policy is tracked-files only.
+    std::fs::write(repo_dir.path().join(".gitignore"), "flag.txt\n").unwrap();
+    run_git(repo_dir.path(), &["add", ".gitignore"]);
+    run_git(repo_dir.path(), &["commit", "-m", "ignore build artifact"]);
+
     let args = CreateArgs {
         repo: repo_dir.path().to_str().unwrap().to_string(),
         commit: None,
@@ -304,12 +311,31 @@ async fn test_cli_starting_points_create_with_build() {
 
     let repo_str = std::fs::canonicalize(repo_dir.path()).unwrap().to_str().unwrap().to_string();
 
-    // Find the CleanBuild starting point.
+    // Find both starting points. The pristine baseline must not gain the
+    // ignored artifact merely because clean builds require a complete
+    // post-build snapshot.
     let all = provider.list(&repo_str).await.unwrap();
+    let clone_sp = all
+        .iter()
+        .find(|sp| sp.kind == StartingPointKind::CleanClone)
+        .expect("should have a CleanClone starting point");
     let build_sp = all
         .iter()
         .find(|sp| sp.kind == StartingPointKind::CleanBuild)
         .expect("should have a CleanBuild starting point");
+
+    let clone_workspace = provider
+        .prepare_workspace(
+            clone_sp,
+            ah_domain_types::fs_snapshots::WorkingCopyMode::Worktree,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !clone_workspace.exec_path.join("flag.txt").exists(),
+        "clean clone must remain free of the ignored build artifact"
+    );
+    provider.cleanup_workspace(&clone_workspace).await.unwrap();
 
     // Prepare a workspace from the build starting point and verify the
     // build artifact exists.
@@ -330,6 +356,7 @@ async fn test_cli_starting_points_create_with_build() {
         content.trim() == "built",
         "flag.txt should contain 'built', got: {content:?}"
     );
+    provider.cleanup_workspace(&workspace).await.unwrap();
 }
 
 // ---------------------------------------------------------------------------

@@ -25,7 +25,6 @@
 //! by a real temporary Git repository. The only mock is the simulated build
 //! command (e.g. `echo built > build-output.txt`).
 
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -161,12 +160,18 @@ fn create_git_provider(temp_base: &Path) -> GitProvider {
 /// (kept alive so that the filesystem resources are not dropped mid-test).
 struct TestServer {
     base_url: String,
-    _server_handle: tokio::task::JoinHandle<()>,
+    server_handle: tokio::task::JoinHandle<()>,
     repo_url: String,
     commit: String,
     /// Keep the temp dirs alive for the lifetime of the test.
     _repo_dir: TempDir,
     _work_dir: TempDir,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.server_handle.abort();
+    }
 }
 
 /// Spawn a test REST server with a `HostFsStartingPointProvider` backed by a
@@ -190,14 +195,8 @@ async fn spawn_server_with_starting_points() -> TestServer {
     // the Layer 2 provider that the REST handlers interact with.
     let provider = Arc::new(HostFsStartingPointProvider::new(Box::new(git_provider)));
 
-    // Bind to an ephemeral port so tests can run in parallel without
-    // conflicting on a fixed port.
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
-    let addr = listener.local_addr().expect("get local addr");
-    drop(listener);
-
     let config = ServerConfig {
-        bind_addr: addr,
+        bind_addr: "127.0.0.1:0".parse().expect("parse loopback bind address"),
         deployment_mode: DeploymentMode::SingleUser,
         enable_cors: true,
         ..ServerConfig::default()
@@ -213,17 +212,21 @@ async fn spawn_server_with_starting_points() -> TestServer {
 
     let server = Server::with_state(config, state).await.expect("create server");
 
-    let base_url = format!("http://{}", addr);
+    // Keep ownership of the kernel-assigned port from allocation through
+    // serving. Releasing a probe listener here would allow another parallel
+    // test or process to claim the port before `Server::run` binds it.
+    let bound = server.bind().await.expect("bind server");
+    let base_url = format!("http://{}", bound.local_addr());
 
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        bound.serve().await.expect("server run");
     });
 
     wait_for_health(&base_url).await;
 
     TestServer {
         base_url,
-        _server_handle: handle,
+        server_handle: handle,
         repo_url,
         commit,
         _repo_dir: repo_dir,
@@ -276,6 +279,7 @@ async fn wait_for_health(base_url: &str) {
 #[tokio::test]
 async fn e2e_starting_points_rest_workflow() {
     let mut log = TestLog::new("e2e_starting_points_rest_workflow");
+    log.record("Starting atomically bound REST server");
 
     let server = spawn_server_with_starting_points().await;
     let base_url = &server.base_url;

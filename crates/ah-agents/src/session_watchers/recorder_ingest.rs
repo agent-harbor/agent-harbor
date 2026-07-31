@@ -22,7 +22,8 @@
 //!
 //! [`SessionFileEvent`]: crate::session_watchers::SessionFileEvent
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +40,93 @@ use crate::session_watchers::{
 
 /// Poll interval while waiting for the agent's native session file to appear.
 const DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Files present before the recorded child starts, with enough identity to
+/// distinguish untouched history from a resumed session that begins changing.
+///
+/// A recorder must not start one persistent watcher per historical session.
+/// Large Codex homes can contain thousands of rollout files; opening all of
+/// them exhausts the recorder's descriptor limit and takes down unrelated IPC
+/// listeners. Only files absent from this baseline, or files whose state later
+/// changes, can belong to the current recording.
+#[derive(Clone, Debug, Default)]
+pub struct NativeSessionWatchBaseline {
+    files: HashMap<PathBuf, NativeSessionFileState>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct NativeSessionFileState {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    identity: NativeSessionFileIdentity,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NativeSessionFileIdentity {
+    primary: u64,
+    secondary: u64,
+}
+
+impl NativeSessionFileState {
+    fn from_metadata(metadata: &Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            identity: native_session_file_identity(metadata),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn native_session_file_identity(metadata: &Metadata) -> NativeSessionFileIdentity {
+    use std::os::unix::fs::MetadataExt as _;
+
+    NativeSessionFileIdentity {
+        primary: metadata.dev(),
+        secondary: metadata.ino(),
+    }
+}
+
+#[cfg(windows)]
+fn native_session_file_identity(metadata: &Metadata) -> NativeSessionFileIdentity {
+    use std::os::windows::fs::MetadataExt as _;
+
+    NativeSessionFileIdentity {
+        primary: u64::from(metadata.volume_serial_number().unwrap_or_default()),
+        secondary: metadata.file_index().unwrap_or_default(),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn native_session_file_identity(metadata: &Metadata) -> NativeSessionFileIdentity {
+    let created = metadata
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    NativeSessionFileIdentity {
+        primary: created.map(|duration| duration.as_secs()).unwrap_or_default(),
+        secondary: created.map(|duration| u64::from(duration.subsec_nanos())).unwrap_or_default(),
+    }
+}
+
+fn minimum_forwarded_offset(
+    agent: &AgentType,
+    previous: &NativeSessionFileState,
+    current: &NativeSessionFileState,
+) -> u64 {
+    // OpenCode's SQLite and multi-file watchers expose a logical event index,
+    // not a byte position in the database/session metadata file. Comparing that
+    // index with Metadata::len() would suppress every event from a resumed
+    // store. Its watcher performs its own seen-event tracking, so retain that
+    // native cursor domain. The append-only JSONL watchers use byte offsets.
+    if matches!(agent, AgentType::OpenCode) || current.identity != previous.identity {
+        0
+    } else if current.len >= previous.len {
+        previous.len
+    } else {
+        0
+    }
+}
 
 /// Whether the recorder knows how to watch a native session file for this agent.
 pub fn agent_has_recorder_session_watcher(agent: &AgentType) -> bool {
@@ -182,6 +270,30 @@ fn collect_native_session_files(root: &Path, agent: &AgentType, out: &mut Vec<Pa
     }
 }
 
+/// Capture the native session files that predate a recorded child launch.
+///
+/// Callers capture this before spawning the child and pass it back to
+/// [`spawn_recorder_session_watcher_from_baseline`]. Discovery then opens only
+/// files created or changed by the current recording.
+pub fn capture_native_session_watch_baseline(
+    agent: &AgentType,
+    env: &[(String, String)],
+) -> NativeSessionWatchBaseline {
+    let mut found = Vec::new();
+    for root in native_session_watch_roots(agent, env) {
+        collect_native_session_files(&root, agent, &mut found);
+    }
+    let files = found
+        .into_iter()
+        .filter_map(|path| {
+            std::fs::metadata(&path)
+                .ok()
+                .map(|metadata| (path, NativeSessionFileState::from_metadata(&metadata)))
+        })
+        .collect();
+    NativeSessionWatchBaseline { files }
+}
+
 fn make_watcher(agent: &AgentType, path: PathBuf) -> Option<Box<dyn SessionFileWatcher>> {
     Some(match agent {
         AgentType::ClaudeCode => Box::new(ClaudeCodeSessionWatcher::new(path)),
@@ -208,12 +320,31 @@ pub fn spawn_recorder_session_watcher(
     env: Vec<(String, String)>,
     stop: Arc<AtomicBool>,
 ) -> Option<mpsc::Receiver<SessionFileEvent>> {
+    // Preserve the original public API contract: callers that do not opt into
+    // launch-time isolation receive every event already present in discovered
+    // session files. Recorder launchers that need to exclude historical files
+    // capture a pre-spawn baseline explicitly and use the companion function.
+    spawn_recorder_session_watcher_from_baseline(
+        agent,
+        env,
+        NativeSessionWatchBaseline::default(),
+        stop,
+    )
+}
+
+/// Spawn recorder-side ingestion using a baseline captured before child launch.
+pub fn spawn_recorder_session_watcher_from_baseline(
+    agent: AgentType,
+    env: Vec<(String, String)>,
+    baseline: NativeSessionWatchBaseline,
+    stop: Arc<AtomicBool>,
+) -> Option<mpsc::Receiver<SessionFileEvent>> {
     if !agent_has_recorder_session_watcher(&agent) {
         return None;
     }
     let (tx, rx) = mpsc::channel(512);
     tokio::spawn(async move {
-        run_watch_loop(agent, env, stop, tx).await;
+        run_watch_loop(agent, env, baseline, stop, tx).await;
     });
     Some(rx)
 }
@@ -221,6 +352,7 @@ pub fn spawn_recorder_session_watcher(
 async fn run_watch_loop(
     agent: AgentType,
     env: Vec<(String, String)>,
+    baseline: NativeSessionWatchBaseline,
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<SessionFileEvent>,
 ) {
@@ -251,9 +383,20 @@ async fn run_watch_loop(
         found.sort();
 
         for session_file in found {
-            if !watched_files.insert(session_file.clone()) {
+            if watched_files.contains(&session_file) {
                 continue;
             }
+            let Ok(metadata) = std::fs::metadata(&session_file) else {
+                continue;
+            };
+            let current = NativeSessionFileState::from_metadata(&metadata);
+            let minimum_offset = match baseline.files.get(&session_file) {
+                None => 0,
+                Some(previous) if previous != &current => {
+                    minimum_forwarded_offset(&agent, previous, &current)
+                }
+                Some(_) => continue,
+            };
             let Some(mut watcher) = make_watcher(&agent, session_file.clone()) else {
                 continue;
             };
@@ -277,10 +420,11 @@ async fn run_watch_loop(
                     continue;
                 }
             };
+            watched_files.insert(session_file);
             let tx = tx.clone();
             let stop = stop.clone();
             tokio::spawn(async move {
-                forward_events(watcher, rx, tx, stop).await;
+                forward_events(watcher, rx, tx, stop, minimum_offset).await;
             });
         }
 
@@ -293,12 +437,16 @@ async fn forward_events(
     mut rx: mpsc::Receiver<SessionFileEvent>,
     tx: mpsc::Sender<SessionFileEvent>,
     stop: Arc<AtomicBool>,
+    minimum_offset: u64,
 ) {
     loop {
         tokio::select! {
             event = rx.recv() => {
                 match event {
                     Some(ev) => {
+                        if ev.file_offset < minimum_offset {
+                            continue;
+                        }
                         if tx.send(ev).await.is_err() {
                             break;
                         }
@@ -319,6 +467,79 @@ async fn forward_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_watchers::SessionEntryType;
+    use anyhow::{Context, Result};
+
+    struct RecorderIngestTestLog {
+        path: PathBuf,
+    }
+
+    impl RecorderIngestTestLog {
+        fn new(test_name: &str) -> Result<Self> {
+            let directory =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/recorder-ingest");
+            std::fs::create_dir_all(&directory).with_context(|| {
+                format!(
+                    "create recorder-ingest log directory {}",
+                    directory.display()
+                )
+            })?;
+            let path = directory.join(format!(
+                "{test_name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::write(&path, format!("test={test_name}\n"))
+                .with_context(|| format!("initialize recorder-ingest log {}", path.display()))?;
+            Ok(Self { path })
+        }
+
+        fn append(&self, line: impl AsRef<str>) -> Result<()> {
+            use std::io::Write as _;
+
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .with_context(|| format!("open recorder-ingest log {}", self.path.display()))?;
+            writeln!(log, "{}", line.as_ref())
+                .with_context(|| format!("append recorder-ingest log {}", self.path.display()))
+        }
+
+        fn failure_hint(&self) -> String {
+            let size = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({size} bytes)", self.path.display())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_descriptors_below(root: &Path) -> Result<Vec<PathBuf>> {
+        let mut descriptors = Vec::new();
+        for entry in std::fs::read_dir("/proc/self/fd").context("read /proc/self/fd")? {
+            let entry = entry.context("read /proc/self/fd entry")?;
+            let Ok(target) = std::fs::read_link(entry.path()) else {
+                continue;
+            };
+            if target.starts_with(root) {
+                descriptors.push(target);
+            }
+        }
+        descriptors.sort();
+        Ok(descriptors)
+    }
+
+    fn codex_user_message(content: &str) -> String {
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:00.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": content }]
+            }
+        })
+        .to_string()
+            + "\n"
+    }
 
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -379,5 +600,231 @@ mod tests {
     fn no_watcher_for_unwatched_agent() {
         assert!(!agent_has_recorder_session_watcher(&AgentType::MockAgent));
         assert!(agent_has_recorder_session_watcher(&AgentType::Codex));
+    }
+
+    /// The original watcher entry point is intentionally history-aware. Only
+    /// recorder launchers that capture a pre-spawn baseline may exclude files
+    /// that already exist when the watcher starts.
+    #[tokio::test]
+    async fn legacy_watcher_replays_existing_session_file() -> Result<()> {
+        let log = RecorderIngestTestLog::new("legacy-watcher-replays-existing-session-file")?;
+        let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
+        let codex_home = temp.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/07/29");
+        std::fs::create_dir_all(&sessions).context("create Codex sessions directory")?;
+        let session_path = sessions.join("rollout-existing.jsonl");
+        std::fs::write(&session_path, codex_user_message("existing recording"))
+            .with_context(|| format!("write existing rollout {}", session_path.display()))?;
+        let watcher_env = env(&[
+            (
+                "CODEX_HOME",
+                codex_home.to_str().context("UTF-8 Codex home")?,
+            ),
+            ("HOME", temp.path().to_str().context("UTF-8 test home")?),
+        ]);
+        log.append(format!("existing_session={}", session_path.display()))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events =
+            spawn_recorder_session_watcher(AgentType::Codex, watcher_env, stop.clone())
+                .context("Codex recorder watcher unavailable")?;
+        let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .with_context(|| format!("wait for existing rollout event; {}", log.failure_hint()))?
+            .with_context(|| format!("recorder watcher closed; {}", log.failure_hint()))?;
+        log.append(format!(
+            "event_offset={} event={:?}",
+            event.file_offset, event.entry_type
+        ))?;
+        anyhow::ensure!(
+            matches!(
+                &event.entry_type,
+                SessionEntryType::UserMessage { content } if content == "existing recording"
+            ),
+            "legacy watcher did not replay the existing rollout: {:?}; {}",
+            event.entry_type,
+            log.failure_hint()
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// OpenCode watcher offsets are logical event indices. They must never be
+    /// compared with the byte length of its SQLite or metadata file.
+    #[test]
+    fn opencode_baseline_preserves_native_event_offset_domain() -> Result<()> {
+        let log =
+            RecorderIngestTestLog::new("opencode-baseline-preserves-native-event-offset-domain")?;
+        let previous = NativeSessionFileState {
+            len: 64 * 1024,
+            modified: None,
+            identity: NativeSessionFileIdentity {
+                primary: 1,
+                secondary: 1,
+            },
+        };
+        let current = NativeSessionFileState {
+            len: 72 * 1024,
+            modified: None,
+            identity: previous.identity,
+        };
+        let opencode_offset = minimum_forwarded_offset(&AgentType::OpenCode, &previous, &current);
+        let codex_offset = minimum_forwarded_offset(&AgentType::Codex, &previous, &current);
+        log.append(format!(
+            "previous_len={} current_len={} opencode_offset={} codex_offset={}",
+            previous.len, current.len, opencode_offset, codex_offset
+        ))?;
+        anyhow::ensure!(
+            opencode_offset == 0,
+            "OpenCode logical event index was filtered by file byte length: {opencode_offset}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            codex_offset == previous.len,
+            "Codex append-only byte cursor lost its baseline: {codex_offset}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Atomic replacement is a new byte stream even when the path and length
+    /// resemble a baseline file. Its events must be forwarded from byte zero.
+    #[test]
+    fn replaced_codex_rollout_restarts_forwarding_at_zero() -> Result<()> {
+        let log = RecorderIngestTestLog::new("replaced-codex-rollout-restarts-forwarding-at-zero")?;
+        let temp = tempfile::TempDir::new().context("create replacement fixture directory")?;
+        let baseline_path = temp.path().join("rollout.jsonl");
+        let replacement_path = temp.path().join("replacement.jsonl");
+        std::fs::write(&baseline_path, vec![b'a'; 4096]).context("write baseline rollout")?;
+        std::fs::write(&replacement_path, vec![b'b'; 8192]).context("write replacement rollout")?;
+        let previous = NativeSessionFileState::from_metadata(
+            &std::fs::metadata(&baseline_path).context("baseline metadata")?,
+        );
+        let replacement = NativeSessionFileState::from_metadata(
+            &std::fs::metadata(&replacement_path).context("replacement metadata")?,
+        );
+        anyhow::ensure!(
+            previous.identity != replacement.identity,
+            "fixture files unexpectedly share identity; {}",
+            log.failure_hint()
+        );
+        let offset = minimum_forwarded_offset(&AgentType::Codex, &previous, &replacement);
+        log.append(format!(
+            "previous={previous:?} replacement={replacement:?} offset={offset}"
+        ))?;
+        anyhow::ensure!(
+            offset == 0,
+            "replacement inherited stale baseline offset {offset}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A recorder must not replay or retain one open descriptor per historical
+    /// Codex rollout. Only a file created or changed after the pre-spawn baseline
+    /// belongs to the recorded child.
+    #[tokio::test]
+    async fn codex_baseline_ignores_historical_rollouts_and_bounds_descriptors() -> Result<()> {
+        const HISTORICAL_FILES: usize = 256;
+        let log = RecorderIngestTestLog::new(
+            "codex-baseline-ignores-historical-rollouts-and-bounds-descriptors",
+        )?;
+        let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
+        let codex_home = temp.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/07/29");
+        std::fs::create_dir_all(&sessions).context("create isolated Codex sessions directory")?;
+
+        for index in 0..HISTORICAL_FILES {
+            let path = sessions.join(format!("rollout-{index:04}-historical.jsonl"));
+            std::fs::write(&path, codex_user_message("historical recording"))
+                .with_context(|| format!("write historical rollout {}", path.display()))?;
+        }
+        let watcher_env = env(&[
+            (
+                "CODEX_HOME",
+                codex_home.to_str().context("UTF-8 Codex home")?,
+            ),
+            ("HOME", temp.path().to_str().context("UTF-8 test home")?),
+        ]);
+        let baseline = capture_native_session_watch_baseline(&AgentType::Codex, &watcher_env);
+        log.append(format!(
+            "sessions={} historical_files={} baseline_files={}",
+            sessions.display(),
+            HISTORICAL_FILES,
+            baseline.files.len()
+        ))?;
+        anyhow::ensure!(
+            baseline.files.len() == HISTORICAL_FILES,
+            "pre-spawn baseline missed historical rollouts: expected {HISTORICAL_FILES}, got {}; {}",
+            baseline.files.len(),
+            log.failure_hint()
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher_from_baseline(
+            AgentType::Codex,
+            watcher_env,
+            baseline,
+            stop.clone(),
+        )
+        .context("Codex recorder watcher unavailable")?;
+        let current_path = sessions.join("rollout-zzzz-current.jsonl");
+        std::fs::write(&current_path, codex_user_message("current recording"))
+            .with_context(|| format!("write current rollout {}", current_path.display()))?;
+
+        let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .with_context(|| format!("wait for current rollout event; {}", log.failure_hint()))?
+            .with_context(|| format!("recorder watcher closed; {}", log.failure_hint()))?;
+        log.append(format!(
+            "first_event_offset={} first_event={:?}",
+            event.file_offset, event.entry_type
+        ))?;
+        anyhow::ensure!(
+            matches!(
+                &event.entry_type,
+                SessionEntryType::UserMessage { content } if content == "current recording"
+            ),
+            "historical rollout was replayed before the current recording: {:?}; {}",
+            event.entry_type,
+            log.failure_hint()
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let descriptors = open_descriptors_below(&sessions)?;
+            log.append(format!("open_session_descriptors={descriptors:?}"))?;
+            anyhow::ensure!(
+                descriptors.len() <= 2,
+                "recorder retained descriptors for historical rollouts: {descriptors:?}; {}",
+                log.failure_hint()
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
+        #[cfg(target_os = "linux")]
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if open_descriptors_below(&sessions)?.is_empty() {
+                    return Result::<()>::Ok(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "watcher descriptors were not released; {}",
+                log.failure_hint()
+            )
+        })??;
+        log.append("result=ok")?;
+        Ok(())
     }
 }

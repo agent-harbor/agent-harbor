@@ -222,6 +222,27 @@ fn init_tracing() {
         .try_init();
 }
 
+fn rest_matrix_log_path(test_name: &str) -> Result<PathBuf> {
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-logs")
+        .join("rest_api_sandbox_matrix");
+    std::fs::create_dir_all(&log_dir)
+        .with_context(|| format!("create REST matrix log directory {}", log_dir.display()))?;
+    Ok(log_dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4())))
+}
+
+fn write_rest_matrix_log(path: &Path, lines: &[String]) -> Result<()> {
+    let content = format!("{}\n", lines.join("\n"));
+    std::fs::write(path, content)
+        .with_context(|| format!("write REST matrix diagnostics {}", path.display()))
+}
+
+fn rest_matrix_log_hint(path: &Path) -> String {
+    let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("log={} ({} bytes)", path.display(), size)
+}
+
 /// Get the scenarios directory path.
 fn scenarios_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios")
@@ -2035,27 +2056,28 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
     use acp_client_runs_scenario::agent_types::AgentType;
 
     init_tracing();
+    let log_path = rest_matrix_log_path("mock-agent-working-copy")?;
+    let mut diagnostics = vec!["test=test_rest_api_with_mock_agent_matrix".to_string()];
+    write_rest_matrix_log(&log_path, &diagnostics)?;
 
-    // Verify mock-agent is available - fail fast if not
     let caps = TestFilesystemCapabilities::detect();
-    if !caps.is_agent_available(AgentType::MockAgent) {
-        panic!("mock-agent binary not available. Run 'just build-rust' to build it.");
-    }
-
+    anyhow::ensure!(
+        caps.is_agent_available(AgentType::MockAgent),
+        "mock-agent binary not available. Run 'just build-rust' to build it; {}",
+        rest_matrix_log_hint(&log_path)
+    );
     caps.log_capabilities();
 
-    // Get scenario file - fail fast if not found
     let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
-    if !scenario_path.exists() {
-        panic!(
-            "Scenario file not found: {}. Ensure scenario files are created.",
-            scenario_path.display()
-        );
-    }
+    anyhow::ensure!(
+        scenario_path.exists(),
+        "Scenario file not found: {}. Ensure scenario files are created; {}",
+        scenario_path.display(),
+        rest_matrix_log_hint(&log_path)
+    );
 
-    // Build working copy modes to test
     let mut modes_to_test = vec!["in_place", "git_worktree"];
-    if caps.agentfs_ready {
+    if caps.is_mode_available("overlay") {
         modes_to_test.push("overlay");
     }
     if caps.zfs_ready || caps.btrfs_ready {
@@ -2067,42 +2089,85 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
         modes_to_test
     );
 
-    let mut passed = 0;
-    let mut failed = 0;
-    // Track workspaces created on the test filesystem for cleanup
+    let attempted = modes_to_test.len();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
     let mut test_root_workspaces: Vec<PathBuf> = vec![];
 
     for mode in modes_to_test {
         info!("--- Testing mode: {} ---", mode);
+        diagnostics.push(format!("mode={mode} status=starting"));
+        write_rest_matrix_log(&log_path, &diagnostics)?;
 
-        // For "snapshot" mode, the workspace must be on the test filesystem
-        // (ZFS/Btrfs) because the daemon restricts snapshot operations to
-        // allowed datasets. Regular /tmp is on the host root filesystem.
+        // Native snapshot coverage needs a source on the allowlisted test
+        // filesystem. Reporting that capability without a root is a hard
+        // infrastructure failure, not a reason to silently lose a matrix cell.
         let (temp_dir, working_dir) = if mode == "snapshot" {
             if let Some(ref root) = caps.test_root {
                 let ws = root.join(format!("mock_agent_snapshot_{}", std::process::id()));
-                std::fs::create_dir_all(&ws)?;
+                std::fs::create_dir_all(&ws).with_context(|| {
+                    format!(
+                        "create snapshot matrix workspace {}; {}",
+                        ws.display(),
+                        rest_matrix_log_hint(&log_path)
+                    )
+                })?;
                 test_root_workspaces.push(ws.clone());
                 (None, ws)
             } else {
-                warn!(
-                    "Mode {}: Skipping - no test filesystem root configured",
-                    mode
-                );
+                diagnostics.push(format!(
+                    "mode={mode} status=failed error=no test filesystem root configured"
+                ));
+                write_rest_matrix_log(&log_path, &diagnostics)?;
+                failed += 1;
                 continue;
             }
+        } else if mode == "overlay" {
+            let Some(mount) = caps.agentfs_mount.as_deref() else {
+                diagnostics.push(format!(
+                    "mode={mode} status=failed error=AgentFS overlay mount disappeared after capability detection"
+                ));
+                write_rest_matrix_log(&log_path, &diagnostics)?;
+                failed += 1;
+                continue;
+            };
+            let td = tempfile::Builder::new()
+                .prefix("rest-overlay-source-")
+                .tempdir_in(mount)
+                .with_context(|| {
+                    format!(
+                        "create overlay matrix repository under {}; {}",
+                        mount.display(),
+                        rest_matrix_log_hint(&log_path)
+                    )
+                })?;
+            let wd = td.path().to_path_buf();
+            (Some(td), wd)
         } else {
             let td = TempDir::new()?;
             let wd = td.path().to_path_buf();
             (Some(td), wd)
         };
-        init_git_repo(&working_dir)?;
+        if mode == "overlay" {
+            std::fs::write(working_dir.join(".seed_file"), "seeded_content=test\n").with_context(
+                || {
+                    format!(
+                        "seed {mode} matrix source; {}",
+                        rest_matrix_log_hint(&log_path)
+                    )
+                },
+            )?;
+        } else {
+            init_git_repo(&working_dir).with_context(|| {
+                format!(
+                    "initialize {mode} matrix repository; {}",
+                    rest_matrix_log_hint(&log_path)
+                )
+            })?;
+        }
 
-        // Mock-agent can be specified directly as a command
         let agent_command = format!("mock-agent --scenario {}", scenario_path.display());
-
         let cleanup_verifier = CleanupVerifier::capture_before(Some(&working_dir), mode);
-
         let harness_result = RestTaskHarnessBuilder::new_real_agent(&agent_command)
             .working_dir(working_dir.clone())
             .timeout(Duration::from_secs(60))
@@ -2110,81 +2175,95 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
             .working_copy_mode(mode)
             .build()
             .await;
-        let _temp_dir = temp_dir; // keep alive until after build
+        let _temp_dir = temp_dir;
 
         let mut harness = match harness_result {
-            Ok(h) => h,
-            Err(e) => {
-                warn!("Mode {}: Failed to build harness - {}", mode, e);
+            Ok(harness) => harness,
+            Err(error) => {
+                diagnostics.push(format!("mode={mode} status=failed build_error={error:#}"));
+                write_rest_matrix_log(&log_path, &diagnostics)?;
                 failed += 1;
                 continue;
             }
         };
 
-        let events_result = harness.send_prompt("Create marker file").await;
-
-        match events_result {
+        let mut cell_failures = Vec::new();
+        match harness.send_prompt("Create marker file").await {
             Ok(events) => {
                 info!("Mode {}: Received {} events", mode, events.len());
+                if !has_completed_status(&events) {
+                    cell_failures.push(format!(
+                        "session did not reach Completed (events={})",
+                        events.len()
+                    ));
+                }
 
-                let session_completed = has_completed_status(&events);
-                info!("Mode {}: Session completed: {}", mode, session_completed);
-
-                // Verify isolation for non-in_place modes
                 if mode != "in_place" {
                     let verifier = FsVerifier::new(&working_dir, &working_dir, mode);
-                    if let Err(e) = verifier.verify_write_isolation(".fs_test_marker") {
-                        warn!("Mode {}: Isolation verification failed - {}", mode, e);
+                    if let Err(error) = verifier.verify_write_isolation(".fs_test_marker") {
+                        cell_failures.push(format!("isolation verification failed: {error:#}"));
                     }
                 }
-
-                // Cleanup
-                if let Err(e) = harness.cleanup().await {
-                    warn!("Mode {}: Cleanup failed - {}", mode, e);
-                }
-
-                if let Err(e) = cleanup_verifier.verify_and_assert() {
-                    warn!("Mode {}: Cleanup verification failed - {}", mode, e);
-                    failed += 1;
-                } else {
-                    info!("Mode {}: PASSED", mode);
-                    passed += 1;
-                }
             }
-            Err(e) => {
-                warn!("Mode {}: Failed to send prompt - {}", mode, e);
-                let _ = harness.cleanup().await;
+            Err(error) => {
+                cell_failures.push(format!("prompt execution failed: {error:#}"));
+            }
+        }
+
+        if let Err(error) = harness.cleanup().await {
+            cell_failures.push(format!("runtime cleanup failed: {error:#}"));
+        }
+        if let Err(error) = cleanup_verifier.verify_and_assert() {
+            cell_failures.push(format!("filesystem cleanup verification failed: {error:#}"));
+        }
+
+        if cell_failures.is_empty() {
+            diagnostics.push(format!("mode={mode} status=passed"));
+            info!("Mode {}: PASSED", mode);
+            passed += 1;
+        } else {
+            let detail = cell_failures.join("; ");
+            diagnostics.push(format!("mode={mode} status=failed error={detail}"));
+            warn!(
+                "Mode {}: FAILED - {}; {}",
+                mode,
+                detail,
+                rest_matrix_log_hint(&log_path)
+            );
+            failed += 1;
+        }
+        write_rest_matrix_log(&log_path, &diagnostics)?;
+    }
+
+    for workspace in &test_root_workspaces {
+        if workspace.exists() {
+            if let Err(error) = std::fs::remove_dir_all(workspace) {
+                diagnostics.push(format!(
+                    "workspace_cleanup={} status=failed error={error}",
+                    workspace.display()
+                ));
                 failed += 1;
             }
         }
     }
 
-    // Clean up workspaces created on the test filesystem
-    for workspace in &test_root_workspaces {
-        if workspace.exists() {
-            if let Err(e) = std::fs::remove_dir_all(workspace) {
-                warn!(
-                    "Failed to clean up test workspace {}: {}",
-                    workspace.display(),
-                    e
-                );
-            }
-        }
-    }
-
+    diagnostics.push(format!(
+        "summary attempted={attempted} passed={passed} failed={failed}"
+    ));
+    write_rest_matrix_log(&log_path, &diagnostics)?;
     info!(
         "Mock-agent matrix tests complete: {} passed, {} failed",
         passed, failed
     );
 
-    // At least one mode should pass
-    if passed == 0 {
-        anyhow::bail!("All mock-agent mode tests failed");
-    }
+    anyhow::ensure!(
+        passed == attempted && failed == 0,
+        "REST mock-agent matrix did not complete every attempted mode: attempted={attempted}, passed={passed}, failed={failed}; {}",
+        rest_matrix_log_hint(&log_path)
+    );
 
     Ok(())
 }
-
 /// Tests real agents via REST API with LLM API Proxy.
 ///
 /// This test validates that real agents can be driven through the REST API path

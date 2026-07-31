@@ -11,6 +11,9 @@ source "$SCRIPT_DIR/test-filesystems-config.sh"
 # FUSE/AgentFS mount section below is skipped instead of building a FUSE host
 # and failing at mount time (e.g. macOS without macFUSE).
 source "$SCRIPT_DIR/lib/detect-fuse.sh"
+# Defines and enforces the complete delegation required by the ZFS test
+# lifecycle for both newly created and pre-existing datasets.
+source "$SCRIPT_DIR/lib/zfs-test-delegation.sh"
 
 echo "Creating reusable test filesystems in $CACHE_DIR"
 echo "These filesystems will be shared across git worktrees and persist between test runs."
@@ -45,6 +48,8 @@ if command -v zfs >/dev/null 2>&1; then
 
     # Mountpoint for the test dataset.
     ZFS_NATIVE_MOUNT="/$AH_ZFS_NATIVE_PARENT/$ZFS_POOL"
+    MOUNTPOINT="$ZFS_NATIVE_MOUNT/test_dataset"
+    ZFS_DATASET_WAS_CREATED=0
 
     # Create parent dataset if needed.
     if ! zfs list "$ZFS_PARENT" >/dev/null 2>&1; then
@@ -58,8 +63,7 @@ if command -v zfs >/dev/null 2>&1; then
       sudo zfs create -o mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
       # Set a quota to prevent unbounded growth.
       sudo zfs set quota="$AH_TEST_FS_SIZE" "$ZFS_PARENT"
-      sudo zfs allow "$USER" snapshot,create,destroy,mount,mountpoint "$ZFS_DATASET"
-      sudo chown -R "$USER:$GID" "$ZFS_NATIVE_MOUNT/test_dataset"
+      ZFS_DATASET_WAS_CREATED=1
       echo "Native ZFS dataset created at $ZFS_NATIVE_MOUNT/test_dataset (quota: $AH_TEST_FS_SIZE)."
     else
       echo "Native ZFS dataset $ZFS_DATASET already exists."
@@ -71,12 +75,9 @@ if command -v zfs >/dev/null 2>&1; then
         sudo zfs set mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
         MOUNTPOINT="$ZFS_NATIVE_MOUNT/test_dataset"
       fi
-      # Ensure permissions.
-      if ! zfs allow "$ZFS_DATASET" 2>/dev/null | grep -q "user $USER"; then
-        sudo zfs allow "$USER" snapshot,create,destroy,mount,mountpoint "$ZFS_DATASET"
-        sudo chown -R "$USER:$GID" "$MOUNTPOINT"
-      fi
     fi
+    ah_ensure_zfs_test_dataset_access \
+      "$USER" "$GID" "$ZFS_DATASET" "$MOUNTPOINT" "$ZFS_DATASET_WAS_CREATED"
   else
     # ── File-backed pool mode ────────────────────────────────────────
     echo "Setting up ZFS test filesystem (file-backed pool)..."
@@ -95,14 +96,14 @@ if command -v zfs >/dev/null 2>&1; then
       echo "Creating ZFS pool (requires sudo)..."
       sudo zpool create "$ZFS_POOL" "$ZFS_FILE"
       sudo zfs create "$ZFS_POOL"/test_dataset
-      sudo zfs allow "$USER" snapshot,create,destroy,mount,mountpoint "$ZFS_POOL"/test_dataset
 
       if [[ "$(uname -s)" == "Darwin" ]]; then
         MOUNTPOINT="/Volumes/$ZFS_POOL/test_dataset"
-        sudo chown -R "$USER:$GID" "$MOUNTPOINT"
       else
-        sudo chown -R "$USER:$GID" "/$ZFS_POOL/test_dataset"
+        MOUNTPOINT="/$ZFS_POOL/test_dataset"
       fi
+      ah_ensure_zfs_test_dataset_access \
+        "$USER" "$GID" "$ZFS_POOL/test_dataset" "$MOUNTPOINT" 1
       echo "ZFS pool created and permissions delegated to $USER."
     else
       echo "ZFS pool $ZFS_POOL already exists."
@@ -110,24 +111,23 @@ if command -v zfs >/dev/null 2>&1; then
       if ! zfs list "$ZFS_POOL"/test_dataset >/dev/null 2>&1; then
         echo "Creating missing ZFS dataset..."
         sudo zfs create "$ZFS_POOL"/test_dataset
-        sudo zfs allow "$USER" snapshot,create,destroy,mount,mountpoint "$ZFS_POOL"/test_dataset
 
         if [[ "$(uname -s)" == "Darwin" ]]; then
           MOUNTPOINT="/Volumes/$ZFS_POOL/test_dataset"
-          sudo chown -R "$USER:$GID" "$MOUNTPOINT"
         else
-          sudo chown -R "$USER:$GID" "/$ZFS_POOL/test_dataset"
+          MOUNTPOINT="/$ZFS_POOL/test_dataset"
         fi
+        ah_ensure_zfs_test_dataset_access \
+          "$USER" "$GID" "$ZFS_POOL/test_dataset" "$MOUNTPOINT" 1
         echo "ZFS dataset created and permissions delegated to $USER."
-      elif ! zfs allow "$ZFS_POOL"/test_dataset 2>/dev/null | grep -q "user $USER mount"; then
-        echo "Updating ZFS permissions..."
-        sudo zfs allow "$USER" snapshot,create,destroy,mount,mountpoint "$ZFS_POOL"/test_dataset
+      else
         if [[ "$(uname -s)" == "Darwin" ]]; then
           MOUNTPOINT="/Volumes/$ZFS_POOL/test_dataset"
-          sudo chown -R "$USER:$GID" "$MOUNTPOINT"
         else
-          sudo chown -R "$USER:$GID" "/$ZFS_POOL/test_dataset"
+          MOUNTPOINT="/$ZFS_POOL/test_dataset"
         fi
+        ah_ensure_zfs_test_dataset_access \
+          "$USER" "$GID" "$ZFS_POOL/test_dataset" "$MOUNTPOINT" 0
       fi
     fi
   fi

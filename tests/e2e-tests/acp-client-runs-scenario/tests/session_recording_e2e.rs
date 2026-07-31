@@ -29,16 +29,19 @@
 //!   Verify .ahr files contain RecAgentEvent records for terminal replay.
 //! ```
 
-use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
+use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
+use ah_rest_api_contract::{FilterQuery, SessionEvent as ApiSessionEvent};
 use ah_rest_client::RestClient;
 use ah_rest_client::auth::AuthConfig;
 use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
-use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_rest_server::dependencies::{DefaultServerDependencies, TaskController};
+use ah_rest_server::models::SessionStore;
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
 
@@ -94,11 +97,47 @@ fn find_files_with_extensions(dir: &Path, extensions: &[&str]) -> Vec<PathBuf> {
 struct TestServerHandle {
     addr: SocketAddr,
     abort_handles: Vec<tokio::task::AbortHandle>,
+    task_controller: Option<Arc<dyn TaskController>>,
+    session_store: Arc<dyn SessionStore>,
 }
 
 impl TestServerHandle {
     fn url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    async fn shutdown(mut self) -> Result<()> {
+        let sessions = self
+            .session_store
+            .list_sessions(&FilterQuery::default())
+            .await
+            .context("list session-recording server tasks before shutdown")?;
+        if let Some(task_controller) = &self.task_controller {
+            for session in &sessions {
+                task_controller.stop_task(&session.id).await.with_context(|| {
+                    format!("stop owned session {} before shutdown", session.id)
+                })?;
+            }
+        }
+        tracing::info!(
+            session_count = sessions.len(),
+            "stopped owned session tasks before server shutdown"
+        );
+
+        for handle in &self.abort_handles {
+            handle.abort();
+        }
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while self.abort_handles.iter().any(|handle| !handle.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("timed out waiting for session-recording server tasks to stop")?;
+
+        self.abort_handles.clear();
+        Ok(())
     }
 }
 
@@ -132,6 +171,8 @@ async fn start_test_server(db_path: &Path) -> Result<TestServerHandle> {
         .context("Failed to create server dependencies")?;
 
     let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
+    let task_controller = state.task_controller.clone();
+    let session_store = state.session_store.clone();
 
     let server = Server::with_state(config, state).await.context("Failed to create server")?;
 
@@ -151,7 +192,81 @@ async fn start_test_server(db_path: &Path) -> Result<TestServerHandle> {
     Ok(TestServerHandle {
         addr,
         abort_handles: bg_abort_handles,
+        task_controller,
+        session_store,
     })
+}
+
+fn daemon_lifecycle_log_path(test_name: &str) -> Result<PathBuf> {
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/test-logs/session-recording-daemon-cleanup");
+    std::fs::create_dir_all(&directory).with_context(|| {
+        format!(
+            "create unique lifecycle log directory {}",
+            directory.display()
+        )
+    })?;
+    Ok(directory.join(format!(
+        "{test_name}-{}-{}.log",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    )))
+}
+
+fn daemon_lifecycle_log_hint(path: &Path) -> String {
+    let bytes = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("log={} ({bytes} bytes)", path.display())
+}
+
+fn install_test_daemon_scope(
+    root: &Path,
+    test_name: &str,
+) -> Result<(ScopedTestDaemonEnvironment, PathBuf)> {
+    let log_path = daemon_lifecycle_log_path(test_name)?;
+    std::fs::write(&log_path, format!("test={test_name}\nstatus=installing\n"))
+        .with_context(|| format!("create {}", daemon_lifecycle_log_hint(&log_path)))?;
+    let ah_binary = ah_core::agent_executor::ah_full_path()
+        .map(PathBuf::from)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| {
+            format!(
+                "resolve production ah binary; {}",
+                daemon_lifecycle_log_hint(&log_path)
+            )
+        })?;
+    let daemon_scope =
+        ScopedTestDaemonEnvironment::install(root, ah_binary).with_context(|| {
+            format!(
+                "install isolated daemon environment; {}",
+                daemon_lifecycle_log_hint(&log_path)
+            )
+        })?;
+    Ok((daemon_scope, log_path))
+}
+
+fn finish_test_daemon_scope(
+    daemon_scope: &mut ScopedTestDaemonEnvironment,
+    log_path: &Path,
+    test_name: &str,
+) -> Result<()> {
+    let terminated_pids = daemon_scope.cleanup().with_context(|| {
+        format!(
+            "terminate and reap session-recording daemon tree; {}",
+            daemon_lifecycle_log_hint(log_path)
+        )
+    })?;
+    std::fs::write(
+        log_path,
+        format!(
+            "test={test_name}\nterminated_daemon_processes={terminated_pids:?}\nstatus=clean\n"
+        ),
+    )
+    .with_context(|| format!("finalize {}", daemon_lifecycle_log_hint(log_path)))?;
+    tracing::info!(
+        "session-recording daemon cleanup verified; {}",
+        daemon_lifecycle_log_hint(log_path)
+    );
+    Ok(())
 }
 
 /// Create a task via the REST API using the given scenario file and return the
@@ -397,6 +512,8 @@ async fn session_recording_full_pipeline() -> Result<()> {
     // -----------------------------------------------------------------------
 
     let temp_dir = tempfile::tempdir().context("Failed to create temp dir")?;
+    let (mut daemon_scope, daemon_log_path) =
+        install_test_daemon_scope(temp_dir.path(), "session-recording-full-pipeline")?;
     let db_path = temp_dir.path().join("recording_test.sqlite");
     let working_dir = temp_dir.path().join("workspace");
     std::fs::create_dir_all(&working_dir)?;
@@ -473,9 +590,7 @@ async fn session_recording_full_pipeline() -> Result<()> {
     // -----------------------------------------------------------------------
 
     tracing::info!("Phase 2: shutting down server");
-    drop(server1);
-    // Brief pause so async cleanup can flush.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    server1.shutdown().await.context("shut down recording server")?;
 
     assert!(
         db_path.exists(),
@@ -603,8 +718,12 @@ async fn session_recording_full_pipeline() -> Result<()> {
         replayed_events.len()
     );
 
-    // Cleanup second server.
-    drop(server2);
+    server2.shutdown().await.context("shut down replay server")?;
+    finish_test_daemon_scope(
+        &mut daemon_scope,
+        &daemon_log_path,
+        "session-recording-full-pipeline",
+    )?;
 
     // -----------------------------------------------------------------------
     // Phase 4: AHR terminal replay (future)
@@ -663,6 +782,8 @@ async fn multi_session_recording_and_replay() -> Result<()> {
     // -----------------------------------------------------------------------
 
     let temp_dir = tempfile::tempdir().context("Failed to create temp dir")?;
+    let (mut daemon_scope, daemon_log_path) =
+        install_test_daemon_scope(temp_dir.path(), "multi-session-recording-and-replay")?;
     let db_path = temp_dir.path().join("multi_recording_test.sqlite");
     let working_dir = temp_dir.path().join("workspace");
     std::fs::create_dir_all(&working_dir)?;
@@ -726,9 +847,7 @@ async fn multi_session_recording_and_replay() -> Result<()> {
     // -----------------------------------------------------------------------
 
     tracing::info!("Phase 2: shutting down server");
-    drop(server1);
-    // Brief pause so async cleanup can flush.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    server1.shutdown().await.context("shut down multi-session recording server")?;
 
     assert!(
         db_path.exists(),
@@ -872,8 +991,12 @@ async fn multi_session_recording_and_replay() -> Result<()> {
         );
     }
 
-    // Cleanup.
-    drop(server2);
+    server2.shutdown().await.context("shut down multi-session replay server")?;
+    finish_test_daemon_scope(
+        &mut daemon_scope,
+        &daemon_log_path,
+        "multi-session-recording-and-replay",
+    )?;
 
     tracing::info!("Multi-session recording E2E pipeline: PASSED");
     Ok(())

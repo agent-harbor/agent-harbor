@@ -37,7 +37,7 @@ proc_source() {
       continue
     fi
     case "$comm" in
-    ah | llm-api-proxy | ah-fs-snapshot* | agentfs-daemon | wezterm-mux-ser) ;;
+    ah | llm-api-proxy | ah-fs-snapshot* | agentfs-daemon | node | wezterm-mux-ser) ;;
     *) continue ;;
     esac
 
@@ -74,7 +74,7 @@ ps_source() {
 }
 
 collect_test_pids() {
-  local pid ppid args
+  local pid ppid args socket_path socket_dir
   while read -r pid ppid args; do
     [[ -z "${pid:-}" ]] && continue
     [[ "$pid" == "$$" ]] && continue
@@ -110,6 +110,16 @@ collect_test_pids() {
       continue
     fi
 
+    # The unified recording/replay tests launch the TypeScript loop driver.
+    # If nextest is interrupted, Node can outlive the Rust test process and
+    # keep its REST task and workspace alive. Require both this worktree's
+    # built entry point and its hashed test temp root before claiming it.
+    if [[ "$args" == *"$repo_root/packages/loop-driver/dist/cli.js run "* &&
+      "$args" == *"/.aht-${repo_hash}/run-"* ]]; then
+      printf '%s\n' "$pid"
+      continue
+    fi
+
     if [[ "$args" == *"/.aht-${repo_hash}/run-"* &&
       "$args" == *"/external-installed-roots/"*"/bin/ah daemon serve --daemon-child --upgrade-from "* ]]; then
       printf '%s\n' "$pid"
@@ -117,7 +127,27 @@ collect_test_pids() {
     fi
 
     if [[ "$args" == "$repo_root"/target/*"/ah-fs-snapshots-daemon "* ]]; then
-      printf '%s\n' "$pid"
+      # A worktree's development daemon uses the same target binary as tests,
+      # so the executable path alone is not evidence of test ownership. Test
+      # daemons either log below target/test-logs, use the hashed test temp
+      # root, or carry the marker written by the overlay test auto-spawner.
+      if [[ "$args" == *" --log-dir $repo_root/target/test-logs/"* ||
+        "$args" == *" --log-dir target/test-logs/"* ||
+        "$args" == *"/.aht-${repo_hash}/run-"* ]]; then
+        printf '%s\n' "$pid"
+        continue
+      fi
+
+      socket_path=""
+      if [[ "$args" =~ (^|[[:space:]])--socket-path[[:space:]]+([^[:space:]]+) ]]; then
+        socket_path="${BASH_REMATCH[2]}"
+      fi
+      if [[ -n "$socket_path" ]]; then
+        socket_dir="$(dirname "$socket_path")"
+        if [[ -e "$socket_dir/.auto-spawned-by-test-harness" ]]; then
+          printf '%s\n' "$pid"
+        fi
+      fi
       continue
     fi
 

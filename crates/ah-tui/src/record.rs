@@ -508,15 +508,6 @@ fn agent_software_to_watcher_agent_type(
     })
 }
 
-/// Parse the recorder's `--env KEY=VALUE` overrides into pairs so the native
-/// session-file watch root can be resolved from the child agent's environment.
-fn parse_env_pairs(env_vars: &[String]) -> Vec<(String, String)> {
-    env_vars
-        .iter()
-        .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
-        .collect()
-}
-
 /// Lower one watcher-parsed [`SessionFileEvent`] into the durable contract
 /// [`SessionEvent`] the recorder persists as a `RecAgentEvent` payload, plus the
 /// fusion routing metadata (`event_kind_tag`, correlation `tool_use_id`, and
@@ -2097,26 +2088,67 @@ fn signal_recorded_child_process(agent_pid: Option<u32>, signal: u32) -> Result<
     let Some(pid) = agent_pid else {
         anyhow::bail!("recorded child pid is unavailable");
     };
-    let pid = pid as libc::pid_t;
-    let signal = signal as libc::c_int;
-
-    // The PTY child is normally the process group leader; signalling the group
-    // pauses or resumes agent subprocesses as well as the shell process. Fall
-    // back to the direct child PID for PTY backends that do not create a group.
-    if unsafe { libc::kill(-pid, signal) } == 0 {
-        return Ok(());
+    let signal = libc::c_int::try_from(signal).context("recorded child signal exceeds c_int")?;
+    let target = ah_recorder::signal_pty_process(pid, signal).with_context(|| {
+        format!("failed to signal validated recorded child target for pid {pid} with {signal}")
+    })?;
+    if matches!(target, ah_recorder::PtySignalTarget::Process(_)) {
+        warn!(
+            agent_pid = pid,
+            signal,
+            "PTY child did not own an isolated session/process group; signalled only the child PID"
+        );
     }
-    let group_error = std::io::Error::last_os_error();
+    Ok(())
+}
 
-    if unsafe { libc::kill(pid, signal) } == 0 {
-        return Ok(());
+fn deliver_recorded_child_signal(
+    _session: &mut RecordingSession,
+    agent_pid: Option<u32>,
+    signal: u32,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        signal_recorded_child_process(agent_pid, signal)
     }
+    #[cfg(not(unix))]
+    {
+        let _ = (agent_pid, signal);
+        _session.kill_child()
+    }
+}
 
-    Err(std::io::Error::last_os_error()).with_context(|| {
-        format!(
-            "failed to signal recorded child pid {pid} with {signal}; process group signal failed with {group_error}"
-        )
-    })
+const RECORDED_CHILD_TERMINATION_GRACE_PERIOD: Duration = Duration::from_secs(2);
+type RecordedChildTerminationDeadline = (tokio::time::Instant, u32);
+
+/// Deliver a graceful lifecycle signal and arm one bounded escalation window.
+/// Repeated signals do not move an existing deadline forward, so signal floods
+/// cannot keep an uncooperative child alive indefinitely.
+fn arm_recorded_child_termination(
+    session: &mut RecordingSession,
+    agent_pid: Option<u32>,
+    signal: u32,
+    deadline: &mut Option<RecordedChildTerminationDeadline>,
+) {
+    if let Err(error) = deliver_recorded_child_signal(session, agent_pid, signal) {
+        error!(signal, %error, "Failed to deliver graceful signal to recorded process tree");
+        if let Err(kill_error) = session.kill_child() {
+            error!(signal, error = %kill_error, "Fallback child termination failed");
+        }
+    }
+    deadline.get_or_insert((
+        tokio::time::Instant::now() + RECORDED_CHILD_TERMINATION_GRACE_PERIOD,
+        signal,
+    ));
+}
+
+fn force_recorded_child_termination(session: &mut RecordingSession, agent_pid: Option<u32>) {
+    if let Err(error) = deliver_recorded_child_signal(session, agent_pid, 9) {
+        error!(%error, "Failed to deliver SIGKILL to recorded process tree");
+        if let Err(kill_error) = session.kill_child() {
+            error!(error = %kill_error, "Fallback child kill failed");
+        }
+    }
 }
 
 /// Runtime mode for the recorder's rendering pipeline.
@@ -3677,9 +3709,38 @@ fn prepend_preload_path(var: &str, shim_path: &Path) -> String {
 
 /// Session socket for follower terminals (passthrough mode).
 /// Broadcasts PTY data/resizes and accepts injected input.
+#[derive(Clone)]
 struct SessionSocket {
     backlog: Arc<Mutex<SessionBacklog>>,
     tx: broadcast::Sender<Vec<u8>>,
+}
+
+impl SessionSocket {
+    /// Subscribe at the exact backlog/live boundary.
+    ///
+    /// [`broadcast`](Self::broadcast) holds the same lock while adding a frame
+    /// to the backlog and publishing it. A joining follower therefore sees each
+    /// frame in exactly one place: its snapshot or its live subscription.
+    fn subscribe_with_backlog(&self) -> (Vec<Vec<u8>>, broadcast::Receiver<Vec<u8>>) {
+        match self.backlog.lock() {
+            Ok(backlog) => (backlog.snapshot(), self.tx.subscribe()),
+            Err(_) => (Vec::new(), self.tx.subscribe()),
+        }
+    }
+
+    /// Add a frame to replay history and publish it as one atomic handoff.
+    fn broadcast(&self, frame: Vec<u8>) {
+        match self.backlog.lock() {
+            Ok(mut backlog) => {
+                backlog.push(frame.clone());
+                let _ = self.tx.send(frame);
+            }
+            Err(_) => {
+                // A poisoned replay cache must not take down live followers.
+                let _ = self.tx.send(frame);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -3716,12 +3777,33 @@ impl SessionBacklog {
     }
 }
 
+fn retryable_session_socket_accept_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::ConnectionAborted
+    ) {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 async fn setup_session_socket(
     path: &PathBuf,
     inject_tx: mpsc::UnboundedSender<Vec<u8>>,
+    signal_tx: mpsc::UnboundedSender<u32>,
     resize_tx: mpsc::UnboundedSender<(u16, u16)>,
     answer_tx: mpsc::UnboundedSender<Vec<u8>>,
-) -> Result<(SessionSocket, tokio::task::JoinHandle<()>)> {
+) -> Result<(SessionSocket, SessionSocketServer)> {
     if path.exists() {
         let _ = std::fs::remove_file(path);
     }
@@ -3733,46 +3815,71 @@ async fn setup_session_socket(
 
     let backlog = Arc::new(Mutex::new(SessionBacklog::default()));
     let (tx, _) = broadcast::channel::<Vec<u8>>(1024);
-    let backlog_clone = backlog.clone();
-    let tx_main = tx.clone();
+    let session_socket = SessionSocket { backlog, tx };
+    let session_socket_main = session_socket.clone();
     let path_clone = path.clone();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
 
     let handle = tokio::spawn(async move {
+        let mut clients = tokio::task::JoinSet::new();
         loop {
-            match listener.accept().await {
+            let accepted = tokio::select! {
+                _ = &mut shutdown_rx => break,
+                completed = clients.join_next(), if !clients.is_empty() => {
+                    if let Some(Err(error)) = completed {
+                        if !error.is_cancelled() {
+                            warn!(%error, "Session follower task failed");
+                        }
+                    }
+                    continue;
+                }
+                accepted = listener.accept() => accepted,
+            };
+            match accepted {
                 Ok(stream) => {
-                    let tx_clone = tx_main.clone();
-                    let backlog = backlog_clone.clone();
+                    let session_socket = session_socket_main.clone();
                     let inject_tx = inject_tx.clone();
+                    let signal_tx = signal_tx.clone();
                     let resize_tx = resize_tx.clone();
                     let answer_tx = answer_tx.clone();
-                    tokio::spawn(async move {
+                    clients.spawn(async move {
                         let (mut reader, mut writer) = tokio::io::split(stream);
 
-                        // Send backlog first
-                        let frames =
-                            backlog.lock().ok().map(|bg| bg.snapshot()).unwrap_or_default();
-                        for frame in frames {
-                            if writer.write_all(&frame).await.is_err() {
-                                return;
-                            }
-                        }
-
-                        // Subscribe for live frames
-                        let mut rx = tx_clone.subscribe();
-                        let writer_task = tokio::spawn(async move {
+                        // Snapshot and subscribe while holding the backlog lock:
+                        // every frame is then either in the snapshot or delivered
+                        // by the subscription, with no gap between the two.
+                        let (frames, mut rx) = session_socket.subscribe_with_backlog();
+                        let writer_loop = async move {
                             // Drop slow followers: if they miss frames (Lagged) or cannot
                             // write within the timeout, close the connection.
                             const SEND_TIMEOUT: Duration = Duration::from_millis(500);
+                            for frame in frames {
+                                match timeout(SEND_TIMEOUT, writer.write_all(&frame)).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(error)) => {
+                                        debug!(%error, "Follower closed during backlog replay");
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        debug!("Follower timed out during backlog replay");
+                                        return;
+                                    }
+                                }
+                            }
                             loop {
                                 match rx.recv().await {
                                     Ok(frame) => {
-                                        if timeout(SEND_TIMEOUT, writer.write_all(&frame))
-                                            .await
-                                            .is_err()
+                                        match timeout(SEND_TIMEOUT, writer.write_all(&frame)).await
                                         {
-                                            // Timed out
-                                            break;
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(error)) => {
+                                                debug!(%error, "Follower live write failed");
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                debug!("Follower timed out during live write");
+                                                break;
+                                            }
                                         }
                                         if let Err(e) = writer.flush().await {
                                             warn!("Follower write failed: {}", e);
@@ -3786,21 +3893,29 @@ async fn setup_session_socket(
                                     Err(_) => break,
                                 }
                             }
-                        });
+                        };
+                        tokio::pin!(writer_loop);
 
-                        // Read injected input / resize instructions
+                        // Read control messages immediately, concurrently with
+                        // backlog replay. Command-only clients do not consume PTY
+                        // output; their InjectInput/Signal/Answer frames must not
+                        // depend on the outbound socket buffer accepting backlog.
                         loop {
-                            match TaskManagerMessage::read_from(&mut reader).await {
+                            let message = tokio::select! {
+                                () = &mut writer_loop => break,
+                                message = TaskManagerMessage::read_from(&mut reader) => message,
+                            };
+                            match message {
                                 Ok(TaskManagerMessage::InjectInput(bytes)) => {
                                     let _ = inject_tx.send(bytes);
+                                }
+                                Ok(TaskManagerMessage::Signal(signal)) => {
+                                    let _ = signal_tx.send(signal);
                                 }
                                 Ok(TaskManagerMessage::PtyResize((c, r))) => {
                                     let frame = TaskManagerMessage::PtyResize((c, r))
                                         .to_length_prefixed_bytes();
-                                    if let Ok(mut bg) = backlog.lock() {
-                                        bg.push(frame.clone());
-                                    }
-                                    let _ = tx_clone.send(frame);
+                                    session_socket.broadcast(frame);
                                     let _ = resize_tx.send((c, r));
                                 }
                                 Ok(TaskManagerMessage::DeliverQuestionAnswer(bytes)) => {
@@ -3812,24 +3927,70 @@ async fn setup_session_socket(
                                 Ok(_) => {
                                     // Ignore other message types from follower
                                 }
-                                Err(_) => {
-                                    writer_task.abort();
-                                    break;
-                                }
+                                Err(_) => break,
                             }
                         }
                     });
                 }
-                Err(e) => {
-                    error!("Session socket accept error: {}", e);
+                Err(error) if retryable_session_socket_accept_error(&error) => {
+                    // Keep the bound pathname alive. In particular, unlinking on
+                    // EMFILE converts a recoverable resource-pressure event into
+                    // a permanent loss of the recorder control plane.
+                    warn!(%error, "Transient session socket accept error; retrying");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => {
+                    error!(%error, "Session socket accept error");
                     break;
                 }
             }
         }
+        clients.shutdown().await;
         let _ = std::fs::remove_file(path_clone);
     });
 
-    Ok((SessionSocket { backlog, tx }, handle))
+    Ok((
+        session_socket,
+        SessionSocketServer {
+            path: path.clone(),
+            shutdown_tx: Some(shutdown_tx),
+            handle: Some(handle),
+        },
+    ))
+}
+
+struct SessionSocketServer {
+    path: PathBuf,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SessionSocketServer {
+    async fn shutdown(&mut self) {
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            let _ = shutdown_tx.send(());
+        }
+        if let Some(mut handle) = self.handle.take() {
+            if timeout(Duration::from_secs(2), &mut handle).await.is_err() {
+                warn!(path = %self.path.display(), "Session socket shutdown timed out; aborting server");
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for SessionSocketServer {
+    fn drop(&mut self) {
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            let _ = shutdown_tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Execute the record command using the PassthroughRecorder API
@@ -3991,6 +4152,9 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     } else {
         Vec::new()
     };
+    let watcher_baseline = recorder_watcher_agent_type.as_ref().map(|agent_type| {
+        ah_agents::capture_native_session_watch_baseline(agent_type, &watcher_env)
+    });
     let passthrough_session_id = args.session_id.clone();
     let passthrough_no_monitoring = args.no_monitoring;
 
@@ -4077,16 +4241,21 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             }
         }
 
-        if let Some(agent_type) = recorder_watcher_agent_type {
+        if let (Some(agent_type), Some(watcher_baseline)) =
+            (recorder_watcher_agent_type, watcher_baseline)
+        {
             info!(
                 ?agent_type,
                 "FM1: native session-file watcher feeding passthrough recorder EventFusionBuffer"
             );
-            if let Some(mut session_file_event_rx) = ah_agents::spawn_recorder_session_watcher(
-                agent_type,
-                watcher_env,
-                session_watcher_stop.clone(),
-            ) {
+            if let Some(mut session_file_event_rx) =
+                ah_agents::spawn_recorder_session_watcher_from_baseline(
+                    agent_type,
+                    watcher_env,
+                    watcher_baseline,
+                    session_watcher_stop.clone(),
+                )
+            {
                 let feed_tx = recorder.session_event_feed_sender();
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
@@ -4926,12 +5095,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Optional session socket for follower terminals (passthrough mode)
     let mut session_socket_broadcast: Option<SessionSocket> = None;
-    let _session_socket_guard = if let Some(ref socket_path) = args.session_socket {
+    let mut session_socket_server = if let Some(ref socket_path) = args.session_socket {
         let path = PathBuf::from(socket_path);
         info!(path = %path.display(), "Starting session socket for followers");
-        let (sock, handle) = setup_session_socket(
+        let (sock, server) = setup_session_socket(
             &path,
             tm_inject_tx.clone(),
+            tm_signal_tx.clone(),
             session_resize_tx.clone(),
             tm_answer_tx.clone(),
         )
@@ -4942,7 +5112,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             "AH_CMDTRACE_SESSION_SOCKET",
             path.to_string_lossy().to_string(),
         );
-        Some(handle)
+        Some(server)
     } else {
         None
     };
@@ -5416,6 +5586,26 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }));
     }
 
+    // Snapshot native session history before the child can create or resume a
+    // session file. The watcher starts after PTY setup, but this baseline keeps
+    // it scoped to files changed by this recording instead of opening every
+    // historical file under the agent's home.
+    let recorder_watcher_agent_type = args
+        .agent_software
+        .as_deref()
+        .and_then(|value| value.parse::<AgentSoftware>().ok())
+        .and_then(agent_software_to_watcher_agent_type);
+    let session_watcher_active = !args.no_monitoring
+        && args.out_file.is_some()
+        && recorder_watcher_agent_type
+            .as_ref()
+            .map(ah_agents::agent_has_recorder_session_watcher)
+            .unwrap_or(false);
+    let session_watcher_env = pty_config.env_vars.clone();
+    let session_watcher_baseline = recorder_watcher_agent_type.as_ref().map(|agent_type| {
+        ah_agents::capture_native_session_watch_baseline(agent_type, &session_watcher_env)
+    });
+
     // Give IPC server time to start accepting connections and give the
     // expected-event listener a chance to subscribe before fast non-interactive
     // agents can complete their first LLM/tool round. Without this ordering,
@@ -5796,24 +5986,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // tool/thought/message RecAgentEvents (not just SESSION_INFO metadata). Only
     // when we are recording to a file, monitoring is enabled, and the agent has
     // a native session-file watcher we know how to parse.
-    let recorder_watcher_agent_type = args
-        .agent_software
-        .as_deref()
-        .and_then(|value| value.parse::<AgentSoftware>().ok())
-        .and_then(agent_software_to_watcher_agent_type);
-    let session_watcher_active = !args.no_monitoring
-        && args.out_file.is_some()
-        && recorder_watcher_agent_type
-            .as_ref()
-            .map(ah_agents::agent_has_recorder_session_watcher)
-            .unwrap_or(false);
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut session_file_event_rx: Option<
         tokio::sync::mpsc::Receiver<ah_agents::SessionFileEvent>,
     > = None;
     let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
     if session_watcher_active {
-        if let Some(agent_type) = recorder_watcher_agent_type {
+        if let (Some(agent_type), Some(session_watcher_baseline)) =
+            (recorder_watcher_agent_type, session_watcher_baseline)
+        {
             // The earlier `workspace_root` binding is moved into a monitoring
             // closure, so recompute the recording's workspace root here (same
             // derivation) for the fusion buffer's snapshot workspace filter.
@@ -5833,9 +6014,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 ?agent_type,
                 "FM1: native session-file watcher feeding recorder EventFusionBuffer"
             );
-            session_file_event_rx = ah_agents::spawn_recorder_session_watcher(
+            session_file_event_rx = ah_agents::spawn_recorder_session_watcher_from_baseline(
                 agent_type,
-                parse_env_pairs(&args.env_vars),
+                session_watcher_env,
+                session_watcher_baseline,
                 session_watcher_stop.clone(),
             );
         }
@@ -6075,15 +6257,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Set up signal handling for graceful shutdown.
     // Registering Tokio signal streams prevents the default disposition (process
-    // termination) for these signals.  SIGHUP is polled in the select! loop so
-    // that we can log the event before exiting — without a handler the kernel
-    // would kill the recorder silently, making post-mortem analysis very hard.
+    // termination) for these signals. Poll every registered stream so shutdown
+    // reaches the recorded PTY process group before the recorder exits; without
+    // that forwarding the wrapper can die while leaving its agent alive.
     // (See DS-160: tmux pane closure sends SIGHUP to the session leader.)
     #[cfg(unix)]
-    let _sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
+    let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
         .context("Failed to set up SIGINT handler")?;
     #[cfg(unix)]
-    let _sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
+    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
         .context("Failed to set up SIGTERM handler")?;
     #[cfg(unix)]
     let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
@@ -6092,6 +6274,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // so the select! branch compiles but never fires.
     #[cfg(windows)]
     let (_sighup_tx, mut sighup) = tokio::sync::mpsc::channel::<()>(1);
+    #[cfg(not(unix))]
+    let (_sigint_tx, mut sigint) = tokio::sync::mpsc::unbounded_channel::<()>();
+    #[cfg(not(unix))]
+    let (_sigterm_tx, mut sigterm) = tokio::sync::mpsc::unbounded_channel::<()>();
 
     debug!("Signal handling set up");
 
@@ -6106,6 +6292,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // and frame scrollback dump since the user wants to leave immediately.
     let mut esc_exit_requested = false;
     let mut last_pty_output_at: Option<std::time::Instant> = None;
+    let mut termination_deadline: Option<RecordedChildTerminationDeadline> = None;
 
     // In headless mode, strip mouse tracking and alternate screen escape
     // sequences from the stdout mirror so tmux handles mouse events via its
@@ -6176,14 +6363,50 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // Check for shutdown signal first
         if !running.load(Ordering::SeqCst) {
             info!("Received shutdown signal, terminating session");
-            if let Err(e) = session.kill_child() {
-                error!("Failed to kill child process: {}", e);
-            }
+            force_recorded_child_termination(&mut session, agent_pid);
             break;
         }
 
-        // Handle all events in unified tokio select (truly event-driven)
+        // Handle all events in unified tokio select (truly event-driven). The
+        // flush sleep follows the current block's first-record timestamp, so its
+        // latency is independent of recorder startup or earlier idle periods.
+        let recording_flush_deadline = session.recording_flush_deadline();
         tokio::select! {
+            _ = async {
+                match recording_flush_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                    None => future::pending::<()>().await,
+                }
+            } => {
+                if let Err(error) = session.flush_recording_if_due() {
+                    error!(%error, "Failed to flush due AHR recording block");
+                }
+            }
+            _ = sigterm.recv() => {
+                info!(agent_pid = ?agent_pid, "Received SIGTERM; terminating recorded process tree");
+                arm_recorded_child_termination(
+                    &mut session,
+                    agent_pid,
+                    15,
+                    &mut termination_deadline,
+                );
+            }
+            _ = sigint.recv() => {
+                debug!("Received SIGINT; forwarding Ctrl+C to recorded PTY");
+                let _ = session.write_input(&[0x03]);
+            }
+            _ = async {
+                if let Some((deadline, _)) = termination_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    future::pending::<()>().await;
+                }
+            } => {
+                let graceful_signal = termination_deadline.map(|(_, signal)| signal);
+                warn!(agent_pid = ?agent_pid, ?graceful_signal, "Recorded process tree ignored graceful signal; escalating to SIGKILL");
+                force_recorded_child_termination(&mut session, agent_pid);
+                termination_deadline = None;
+            }
             // Handle user input events when input reading is enabled.
             input_event = async {
                 if let Some(rx) = &mut input_rx {
@@ -6739,10 +6962,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             sig,
                             "Ignoring unsupported non-terminating lifecycle signal in recorder"
                         );
+                    } else if sig == 1 || sig == 15 {
+                        arm_recorded_child_termination(
+                            &mut session,
+                            agent_pid,
+                            sig,
+                            &mut termination_deadline,
+                        );
                     } else {
-                        // Other signals: best-effort hard terminate the child.
-                        if let Err(e) = session.kill_child() {
-                            error!("Failed to kill child process: {}", e);
+                        if let Err(error) =
+                            deliver_recorded_child_signal(&mut session, agent_pid, sig)
+                        {
+                            error!(sig, %error, "Failed to signal recorded process tree");
+                            if let Err(kill_error) = session.kill_child() {
+                                error!(error = %kill_error, "Fallback child kill failed");
+                            }
+                        }
+                        if sig == 9 {
+                            termination_deadline = None;
                         }
                     }
                 } else {
@@ -6884,10 +7121,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         if let Some(sock) = session_socket_broadcast.as_ref() {
                             let msg = TaskManagerMessage::PtyExit(exit_code);
                             let framed = msg.to_length_prefixed_bytes();
-                            if let Ok(mut bg) = sock.backlog.lock() {
-                                bg.push(framed.clone());
-                            }
-                            let _ = sock.tx.send(framed);
+                            sock.broadcast(framed);
                         }
 
                         // Send exit status event if SSE streaming is enabled
@@ -7331,18 +7565,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 PtyEvent::Data(data) => {
                                     let msg = TaskManagerMessage::PtyData(data.clone());
                                     let framed = msg.to_length_prefixed_bytes();
-                                    if let Ok(mut bg) = sock.backlog.lock() {
-                                        bg.push(framed.clone());
-                                    }
-                                    let _ = sock.tx.send(framed);
+                                    sock.broadcast(framed);
                                 }
                                 PtyEvent::Resize { cols, rows } => {
                                     let msg = TaskManagerMessage::PtyResize((*cols, *rows));
                                     let framed = msg.to_length_prefixed_bytes();
-                                    if let Ok(mut bg) = sock.backlog.lock() {
-                                        bg.push(framed.clone());
-                                    }
-                                    let _ = sock.tx.send(framed);
+                                    sock.broadcast(framed);
                                 }
                                 _ => {}
                             }
@@ -7411,10 +7639,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             if let Some(sock) = session_socket_broadcast.as_ref() {
                                 let msg = TaskManagerMessage::PtyExit(exit_code);
                                 let framed = msg.to_length_prefixed_bytes();
-                                if let Ok(mut bg) = sock.backlog.lock() {
-                                    bg.push(framed.clone());
-                                }
-                                let _ = sock.tx.send(framed);
+                                sock.broadcast(framed);
                             }
                         }
                         break;
@@ -7486,16 +7711,19 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             // SIGHUP — sent by the kernel when the controlling terminal (tmux pane)
             // is closed.  Without this handler the recorder would die silently,
             // making post-mortem analysis impossible.  Log the event, kill the
-            // child, and exit the main loop so cleanup code can run normally.
+            // child, then keep the recorder alive through the bounded grace
+            // window so an uncooperative process is escalated to SIGKILL.
             _ = sighup.recv() => {
                 error!(
                     session_id = args.session_id.as_deref().unwrap_or("unknown"),
                     "Received SIGHUP — tmux pane was likely closed or killed"
                 );
-                if let Err(e) = session.kill_child() {
-                    error!("Failed to kill child process after SIGHUP: {}", e);
-                }
-                break;
+                arm_recorded_child_termination(
+                    &mut session,
+                    agent_pid,
+                    1,
+                    &mut termination_deadline,
+                );
             }
         }
 
@@ -7692,6 +7920,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Shutdown IPC server
     info!("Shutting down IPC server");
     ipc_server.shutdown().await;
+    if let Some(mut server) = session_socket_server.take() {
+        server.shutdown().await;
+    }
 
     // Finalize recording
     info!("Finalizing recording");
@@ -7945,6 +8176,176 @@ mod recorded_process_exit_tests {
     #[test]
     fn esc_requested_exit_preserves_user_abort_behavior() {
         validate_recorded_process_exit(true, true, None).expect("user-requested exit succeeds");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod recorded_child_termination_tests {
+    use super::{
+        RECORDED_CHILD_TERMINATION_GRACE_PERIOD, arm_recorded_child_termination,
+        force_recorded_child_termination,
+    };
+    use ah_recorder::{PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession};
+    use std::io::Write as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::time::{Duration, timeout};
+
+    struct ProcessGroupGuard {
+        pid: u32,
+        armed: bool,
+    }
+
+    impl Drop for ProcessGroupGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = ah_recorder::signal_pty_process(self.pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    fn process_exists(pid: u32) -> bool {
+        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    fn create_log(test_name: &str) -> (std::fs::File, std::path::PathBuf) {
+        let directory = std::path::PathBuf::from("target/test-logs/ah-tui-record-lifecycle");
+        std::fs::create_dir_all(&directory).expect("create recorder lifecycle test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos();
+        let path = directory.join(format!(
+            "{test_name}-{}-{timestamp}.log",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&path).expect("create recorder lifecycle test log");
+        (file, path)
+    }
+
+    fn log_hint(path: &std::path::Path) -> String {
+        let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} ({size} bytes)", path.display())
+    }
+
+    /// Closing a tmux pane sends SIGHUP. A child that ignores it must keep the
+    /// recorder alive until the bounded deadline and then be force-killed.
+    #[tokio::test]
+    async fn sighup_ignoring_recorded_child_is_force_killed_after_grace_window() {
+        let (mut log, log_path) =
+            create_log("sighup-ignoring-recorded-child-is-force-killed-after-grace-window");
+        writeln!(
+            log,
+            "fixture=PTY child ignores HUP TERM INT and publishes READY"
+        )
+        .expect("write fixture log");
+
+        let script = "trap '' HUP TERM INT; printf 'READY\\n'; while :; do sleep 30; done";
+        let (mut recorder, rx) = PtyRecorder::spawn(
+            "sh",
+            &["-c".to_string(), script.to_string()],
+            PtyRecorderConfig::default(),
+        )
+        .unwrap_or_else(|error| {
+            panic!("spawn stubborn PTY child: {error}; {}", log_hint(&log_path))
+        });
+        let pid = recorder
+            .child_pid()
+            .unwrap_or_else(|| panic!("PTY child has no pid; {}", log_hint(&log_path)));
+        let mut guard = ProcessGroupGuard { pid, armed: true };
+        writeln!(log, "child_pid={pid}").expect("write child pid");
+
+        let pty_writer = recorder.take_writer();
+        let (capture, killer, _controller) = recorder.start_capture_and_get_killer();
+        let mut session = RecordingSession::new(pty_writer, capture, killer, rx, None, None);
+        let mut output = Vec::new();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                match session.next_event().await {
+                    Some(PtyEvent::Data(bytes)) => {
+                        output.extend_from_slice(&bytes);
+                        if output.windows(b"READY".len()).any(|window| window == b"READY") {
+                            break;
+                        }
+                    }
+                    Some(PtyEvent::Error(error)) => panic!(
+                        "PTY failed before readiness: {error}; {}",
+                        log_hint(&log_path)
+                    ),
+                    Some(PtyEvent::Exit { code }) => panic!(
+                        "PTY child exited before readiness with {code:?}; {}",
+                        log_hint(&log_path)
+                    ),
+                    Some(PtyEvent::Resize { .. }) => {}
+                    None => panic!(
+                        "PTY event stream closed before readiness; {}",
+                        log_hint(&log_path)
+                    ),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("PTY child did not become ready; {}", log_hint(&log_path)));
+
+        let mut deadline = None;
+        let armed_at = tokio::time::Instant::now();
+        arm_recorded_child_termination(&mut session, Some(pid), 1, &mut deadline);
+        let first_deadline = deadline.expect("SIGHUP must arm an escalation deadline");
+        assert_eq!(
+            first_deadline.1,
+            1,
+            "deadline lost its originating SIGHUP; {}",
+            log_hint(&log_path)
+        );
+        assert!(
+            first_deadline.0 >= armed_at + RECORDED_CHILD_TERMINATION_GRACE_PERIOD,
+            "SIGHUP grace window was shortened; {}",
+            log_hint(&log_path)
+        );
+        arm_recorded_child_termination(&mut session, Some(pid), 15, &mut deadline);
+        assert_eq!(
+            deadline,
+            Some(first_deadline),
+            "a repeated graceful signal moved the escalation deadline; {}",
+            log_hint(&log_path)
+        );
+        assert!(
+            process_exists(pid),
+            "fixture did not ignore graceful signals; {}",
+            log_hint(&log_path)
+        );
+
+        tokio::time::sleep_until(first_deadline.0).await;
+        force_recorded_child_termination(&mut session, Some(pid));
+        let exit_code = timeout(Duration::from_secs(3), async {
+            loop {
+                match session.next_event().await {
+                    Some(PtyEvent::Exit { code }) => break code,
+                    Some(PtyEvent::Error(error)) => panic!(
+                        "PTY failed during forced termination: {error}; {}",
+                        log_hint(&log_path)
+                    ),
+                    Some(PtyEvent::Data(_)) | Some(PtyEvent::Resize { .. }) => {}
+                    None => panic!(
+                        "PTY event stream closed without exit after SIGKILL; {}",
+                        log_hint(&log_path)
+                    ),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("PTY child survived SIGKILL; {}", log_hint(&log_path)));
+        assert!(
+            !process_exists(pid),
+            "recorded child remained after the exit event; {}",
+            log_hint(&log_path)
+        );
+        guard.armed = false;
+        session
+            .finalize()
+            .await
+            .unwrap_or_else(|error| panic!("finalize recording: {error}; {}", log_hint(&log_path)));
+        writeln!(log, "exit_code={exit_code:?}\nresult=ok").expect("write lifecycle result");
     }
 }
 
@@ -9228,22 +9629,217 @@ mod session_backlog_tests {
 
 #[cfg(test)]
 mod session_socket_tests {
-    use super::{TaskManagerMessage, ipc_connect, setup_session_socket};
+    use super::{
+        TaskManagerMessage, ipc_connect, retryable_session_socket_accept_error,
+        setup_session_socket,
+    };
     use tempfile::tempdir;
     use tokio::io::AsyncWriteExt;
     use tokio::time::{Duration, timeout};
 
+    fn write_socket_test_log(test_name: &str, contents: &str) -> std::path::PathBuf {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos();
+        let directory = std::path::PathBuf::from("target/test-logs/ah-tui-session-socket");
+        std::fs::create_dir_all(&directory).expect("create session-socket test log directory");
+        let path = directory.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+        std::fs::write(&path, contents).expect("write session-socket test log");
+        path
+    }
+
+    fn socket_log_hint(path: &std::path::Path) -> String {
+        let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} ({size} bytes)", path.display())
+    }
+
+    /// Descriptor pressure is recoverable once recorder-owned watchers release
+    /// their files. The bound control socket must remain live instead of being
+    /// unlinked on EMFILE/ENFILE; unrelated permanent accept errors still stop
+    /// the listener.
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_pressure_does_not_retire_session_socket_listener() {
+        let log_path = write_socket_test_log(
+            "descriptor-pressure-does-not-retire-session-socket-listener",
+            "errors=EMFILE,ENFILE\nexpected=retry-with-bound-socket-preserved\n",
+        );
+        for raw_error in [libc::EMFILE, libc::ENFILE] {
+            let error = std::io::Error::from_raw_os_error(raw_error);
+            assert!(
+                retryable_session_socket_accept_error(&error),
+                "descriptor pressure was classified as terminal: {error}; {}",
+                socket_log_hint(&log_path)
+            );
+        }
+        let permanent = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permanent listener fixture",
+        );
+        assert!(
+            !retryable_session_socket_accept_error(&permanent),
+            "permanent listener error was classified as retryable; {}",
+            socket_log_hint(&log_path)
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut log| std::io::Write::write_all(&mut log, b"result=ok\n"))
+            .expect("append descriptor-pressure test result");
+    }
+
+    /// A command-only client writes a control frame and closes without reading
+    /// PTY output. Its answer must be consumed even when backlog replay cannot
+    /// fit in the outbound socket buffer.
+    #[tokio::test]
+    async fn command_client_answer_is_not_blocked_by_unread_backlog() {
+        let log_path = write_socket_test_log(
+            "command-client-answer-is-not-blocked-by-unread-backlog",
+            "fixture=4 MiB unread PTY backlog\ncommand=DeliverQuestionAnswer(JWT)\n",
+        );
+        let dir = tempdir().expect("tmpdir");
+        let socket_path = dir.path().join("session.sock");
+        let (inject_tx, _inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (signal_tx, _signal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resize_tx, _resize_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (answer_tx, mut answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session_socket, mut server) =
+            setup_session_socket(&socket_path, inject_tx, signal_tx, resize_tx, answer_tx)
+                .await
+                .expect("session socket");
+
+        let large_frame =
+            TaskManagerMessage::PtyData(vec![7u8; 1024 * 1024]).to_length_prefixed_bytes();
+        {
+            let mut backlog = session_socket.backlog.lock().unwrap();
+            for _ in 0..4 {
+                backlog.push(large_frame.clone());
+            }
+        }
+
+        let mut command_client = ipc_connect(&socket_path).await.expect("connect command client");
+        TaskManagerMessage::DeliverQuestionAnswer(b"JWT".to_vec())
+            .write_to(&mut command_client)
+            .await
+            .expect("send answer without reading backlog");
+        command_client.shutdown().await.expect("close command client");
+
+        let answer = timeout(Duration::from_secs(1), answer_rx.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "answer blocked behind backlog; {}",
+                    socket_log_hint(&log_path)
+                )
+            })
+            .unwrap_or_else(|| panic!("answer channel closed; {}", socket_log_hint(&log_path)));
+        assert_eq!(
+            answer,
+            b"JWT",
+            "wrong answer payload; {}",
+            socket_log_hint(&log_path)
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut log| std::io::Write::write_all(&mut log, b"result=ok\n"))
+            .expect("append session-socket test result");
+        server.shutdown().await;
+        assert!(
+            !socket_path.exists(),
+            "session socket survived joined shutdown; {}",
+            socket_log_hint(&log_path)
+        );
+    }
+
+    /// A follower joining at the backlog/live boundary must observe each frame
+    /// exactly once. Publishing under a different critical section from the
+    /// backlog update can put the same frame in both delivery paths.
+    #[tokio::test]
+    async fn subscription_handoff_delivers_each_frame_exactly_once() {
+        let log_path = write_socket_test_log(
+            "subscription-handoff-delivers-each-frame-exactly-once",
+            "fixture=replay-before-subscribe-and-live-after-subscribe\n",
+        );
+        let dir = tempdir().expect("tmpdir");
+        let socket_path = dir.path().join("session.sock");
+        let (inject_tx, _inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (signal_tx, _signal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resize_tx, _resize_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (answer_tx, _answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session_socket, mut server) =
+            setup_session_socket(&socket_path, inject_tx, signal_tx, resize_tx, answer_tx)
+                .await
+                .expect("session socket");
+
+        let replay = TaskManagerMessage::PtyData(b"replay".to_vec()).to_length_prefixed_bytes();
+        session_socket.broadcast(replay.clone());
+        let (snapshot_after_publish, mut after_publish_rx) =
+            session_socket.subscribe_with_backlog();
+        assert_eq!(
+            snapshot_after_publish.iter().filter(|frame| **frame == replay).count(),
+            1,
+            "published frame missing or duplicated in snapshot; {}",
+            socket_log_hint(&log_path)
+        );
+        assert!(
+            matches!(
+                after_publish_rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "published frame was duplicated onto live subscription; {}",
+            socket_log_hint(&log_path)
+        );
+
+        let live = TaskManagerMessage::PtyData(b"live".to_vec()).to_length_prefixed_bytes();
+        let (snapshot_before_publish, mut before_publish_rx) =
+            session_socket.subscribe_with_backlog();
+        assert!(
+            !snapshot_before_publish.iter().any(|frame| frame == &live),
+            "future frame appeared in replay snapshot; {}",
+            socket_log_hint(&log_path)
+        );
+        session_socket.broadcast(live.clone());
+        assert_eq!(
+            before_publish_rx.recv().await.expect("live frame"),
+            live,
+            "live subscription received the wrong frame; {}",
+            socket_log_hint(&log_path)
+        );
+        assert!(
+            matches!(
+                before_publish_rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "live frame was delivered more than once; {}",
+            socket_log_hint(&log_path)
+        );
+
+        server.shutdown().await;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut log| std::io::Write::write_all(&mut log, b"result=ok\n"))
+            .expect("append exact-once handoff result");
+    }
+
     /// Verifies socket replays backlog to followers and forwards their input.
     #[tokio::test]
     async fn session_socket_replays_backlog_and_forwards_input() {
+        let log_path = write_socket_test_log(
+            "session-socket-replays-backlog-and-forwards-input",
+            "fixture=backlog plus two followers\n",
+        );
         let dir = tempdir().expect("tmpdir");
         let socket_path = dir.path().join("session.sock");
 
         let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (signal_tx, mut signal_rx) = tokio::sync::mpsc::unbounded_channel();
         let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel();
         let (answer_tx, _answer_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (session_socket, handle) =
-            setup_session_socket(&socket_path, inject_tx, resize_tx, answer_tx)
+        let (session_socket, mut server) =
+            setup_session_socket(&socket_path, inject_tx, signal_tx, resize_tx, answer_tx)
                 .await
                 .expect("session socket");
 
@@ -9268,11 +9864,7 @@ mod session_socket_tests {
         // Broadcast a live frame and ensure follower receives it.
         let live = TaskManagerMessage::PtyData(vec![9u8]);
         let live_frame = live.to_length_prefixed_bytes();
-        {
-            let mut bg = session_socket.backlog.lock().unwrap();
-            bg.push(live_frame.clone());
-        }
-        session_socket.tx.send(live_frame.clone()).expect("broadcast live");
+        session_socket.broadcast(live_frame.clone());
 
         let third = TaskManagerMessage::read_from(&mut follower).await.expect("live frame");
         assert_eq!(third, live);
@@ -9298,6 +9890,16 @@ mod session_socket_tests {
             .expect("inject payload");
         assert_eq!(forwarded, b"ping");
 
+        TaskManagerMessage::Signal(15)
+            .write_to(&mut follower)
+            .await
+            .expect("send signal");
+        let signal = timeout(Duration::from_secs(1), signal_rx.recv())
+            .await
+            .expect("signal forward timeout")
+            .expect("signal payload");
+        assert_eq!(signal, 15);
+
         // Resize from follower should be forwarded.
         TaskManagerMessage::PtyResize((200, 50))
             .write_to(&mut follower)
@@ -9311,20 +9913,35 @@ mod session_socket_tests {
 
         drop(follower);
         drop(follower2);
-        handle.abort();
+        server.shutdown().await;
+        assert!(
+            !socket_path.exists(),
+            "session socket survived joined shutdown; {}",
+            socket_log_hint(&log_path)
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut log| std::io::Write::write_all(&mut log, b"result=ok\n"))
+            .expect("append session-socket replay result");
     }
 
     /// Verifies slow followers are evicted while fast followers continue receiving.
     #[tokio::test]
     async fn slow_follower_gets_evicted_fast_follower_keeps_up() {
+        let log_path = write_socket_test_log(
+            "slow-follower-gets-evicted-fast-follower-keeps-up",
+            "fixture=200 large broadcast frames\n",
+        );
         let dir = tempdir().expect("tmpdir");
         let socket_path = dir.path().join("session.sock");
 
         let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (signal_tx, _signal_rx) = tokio::sync::mpsc::unbounded_channel();
         let (resize_tx, _resize_rx) = tokio::sync::mpsc::unbounded_channel();
         let (answer_tx, _answer_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (session_socket, handle) =
-            setup_session_socket(&socket_path, inject_tx, resize_tx, answer_tx)
+        let (session_socket, mut server) =
+            setup_session_socket(&socket_path, inject_tx, signal_tx, resize_tx, answer_tx)
                 .await
                 .expect("session socket");
 
@@ -9337,11 +9954,7 @@ mod session_socket_tests {
         let large_frame =
             TaskManagerMessage::PtyData(vec![9u8; 128 * 1024]).to_length_prefixed_bytes();
         for _ in 0..200 {
-            {
-                let mut bg = session_socket.backlog.lock().unwrap();
-                bg.push(large_frame.clone());
-            }
-            let _ = session_socket.tx.send(large_frame.clone());
+            session_socket.broadcast(large_frame.clone());
         }
 
         // Fast follower should still get the last frame (reader consumes).
@@ -9359,7 +9972,18 @@ mod session_socket_tests {
             .expect("inject payload");
         assert_eq!(forwarded, b"hi");
 
-        handle.abort();
+        drop(fast);
+        server.shutdown().await;
+        assert!(
+            !socket_path.exists(),
+            "session socket survived joined shutdown; {}",
+            socket_log_hint(&log_path)
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut log| std::io::Write::write_all(&mut log, b"result=ok\n"))
+            .expect("append slow-follower test result");
     }
 }
 

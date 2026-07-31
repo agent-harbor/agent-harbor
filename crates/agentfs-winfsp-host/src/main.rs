@@ -1604,7 +1604,7 @@ impl FileSystemContext for AgentFsWinFsp {
                         path: file_name.to_string_lossy(),
                         is_dir: true,
                         pending_delete: Mutex::new(false),
-                    passthrough: None,
+                        passthrough: None,
                     });
                 }
 
@@ -1951,10 +1951,8 @@ impl FileSystemContext for AgentFsWinFsp {
         if let Some(ref pt) = context.passthrough {
             self.deny_if_blacklisted_by_context_path(&context.path)?;
             use std::io::{Read, Seek, SeekFrom};
-            let mut slot = pt
-                .file
-                .lock()
-                .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+            let mut slot =
+                pt.file.lock().map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
             let file = slot.as_mut().ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
             file.seek(SeekFrom::Start(offset)).map_err(|e| Self::passthrough_io_error(&e))?;
             let mut total = 0usize;
@@ -2573,10 +2571,7 @@ fn describe_status(raw: u32) -> String {
     } else {
         raw
     };
-    let name = NT_STATUS_NAMES
-        .iter()
-        .find(|(code, _)| *code == nt)
-        .map(|(_, name)| *name);
+    let name = NT_STATUS_NAMES.iter().find(|(code, _)| *code == nt).map(|(_, name)| *name);
 
     let mut out = format!("NTSTATUS 0x{nt:08X}");
     if let Some(name) = name {
@@ -2871,8 +2866,9 @@ fn main() -> Result<()> {
             let data = std::fs::read_to_string(config_path).map_err(|err| {
                 anyhow::anyhow!("reading --config {}: {err}", config_path.display())
             })?;
-            serde_json::from_str::<agentfs_core::FsConfig>(&data)
-                .map_err(|err| anyhow::anyhow!("parsing --config {}: {err}", config_path.display()))?
+            serde_json::from_str::<agentfs_core::FsConfig>(&data).map_err(|err| {
+                anyhow::anyhow!("parsing --config {}: {err}", config_path.display())
+            })?
         } else {
             build_config_from_cli(&args)?
         };
@@ -3207,8 +3203,7 @@ mod passthrough_path_tests {
     #[test]
     fn drive_root_comes_from_the_branch_policy_not_the_hosts_own_workspace() {
         // The branch's workspace: a temp dir on C:, 6 components deep.
-        let branch_prefix =
-            prefix(&["Users", "zahary", "AppData", "Local", "Temp", ".tmpQ5cYD4"]);
+        let branch_prefix = prefix(&["Users", "zahary", "AppData", "Local", "Temp", ".tmpQ5cYD4"]);
         let branch_workspace = PathBuf::from(r"C:\Users\zahary\AppData\Local\Temp\.tmpQ5cYD4");
         // The host's own `--workspace-root`, which has nothing to do with
         // this branch.
@@ -3239,10 +3234,7 @@ mod passthrough_path_tests {
         let matching = PathBuf::from(r"F:\ws\b");
 
         assert_eq!(
-            drive_root_from_workspace_roots(
-                &[unrelated.clone(), matching.clone()],
-                &branch_prefix
-            ),
+            drive_root_from_workspace_roots(&[unrelated.clone(), matching.clone()], &branch_prefix),
             Some(PathBuf::from(r"F:\")),
             "the matching root must be selected even when it is not first"
         );
@@ -3268,9 +3260,11 @@ mod passthrough_path_tests {
             .expect("drive root must derive from lower_root + workspace prefix");
         assert_eq!(root, PathBuf::from(r"D:\"));
 
-        let host =
-            join_drive_relative(&root, Path::new("/blocksense-dev-deps/mingw-gcc/bin/gcc.exe"))
-                .expect("a non-workspace path on the redirected drive must reconstruct");
+        let host = join_drive_relative(
+            &root,
+            Path::new("/blocksense-dev-deps/mingw-gcc/bin/gcc.exe"),
+        )
+        .expect("a non-workspace path on the redirected drive must reconstruct");
         assert_eq!(
             host,
             PathBuf::from(r"D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe"),

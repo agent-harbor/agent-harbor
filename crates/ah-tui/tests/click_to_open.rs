@@ -14,6 +14,9 @@
 //!   disambiguation popup).
 
 use std::cell::RefCell;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -38,6 +41,44 @@ use ratatui::backend::TestBackend;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+const TEST_EDITOR_OPEN_COMMAND: &str = "printf CTO-DEFAULT-EDITOR";
+
+struct TestDiagnostics {
+    path: PathBuf,
+}
+
+impl TestDiagnostics {
+    fn new(test_name: &str) -> Self {
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-tui/click-to-open");
+        fs::create_dir_all(&log_dir).expect("create click-to-open test log directory");
+        let path = log_dir.join(format!(
+            "{test_name}-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&path, format!("test={test_name}\n"))
+            .expect("initialize unique click-to-open test log");
+        Self { path }
+    }
+
+    fn record(&self, message: impl std::fmt::Display) {
+        writeln!(
+            OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .expect("open click-to-open test log"),
+            "{message}"
+        )
+        .expect("append click-to-open test log");
+    }
+
+    fn hint(&self) -> String {
+        let size = fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} ({size} bytes)", self.path.display())
+    }
+}
 
 #[derive(Default)]
 struct RecordingSwitch;
@@ -112,12 +153,13 @@ fn make_native(width: u16, height: u16) -> SessionViewerViewModel {
 }
 
 /// Build a switchable session configured for click-to-open with `backend`,
-/// `placement`, and `split_mode`, its native terminal seeded with `content` and
-/// one terminal link `span`.
+/// `placement`, `split_mode`, and an instance-local editor command, its native
+/// terminal seeded with `content` and one terminal link `span`.
 fn make_cto_session(
     backend: &str,
     placement: EditorPlacement,
     split_mode: SplitMode,
+    editor_open_command: &str,
     content: &str,
     span: LinkSpan,
 ) -> SwitchableSession {
@@ -145,6 +187,7 @@ fn make_cto_session(
     session.set_editor_placement(placement);
     session.set_file_open_split_mode(split_mode);
     session.set_editor_program("nvim");
+    session.set_editor_open_command(editor_open_command);
     session.set_workspace_root(std::env::current_dir().unwrap());
     // Seed the native terminal, pin the view to the top, and load the span.
     session.feed_pty_bytes(content.as_bytes());
@@ -267,6 +310,7 @@ fn test_click_to_open_builds_editor_command_per_placement() {
 /// opens in-viewer. Drives the real `SwitchableSession` click path.
 #[test]
 fn test_click_to_open_uses_external_mux_when_present() {
+    let diagnostics = TestDiagnostics::new("external-mux-routing");
     let target = LinkTarget::new("src/foo.rs", true);
 
     // Under tmux: a click routes to the external multiplexer.
@@ -274,24 +318,38 @@ fn test_click_to_open_uses_external_mux_when_present() {
         "tmux",
         EditorPlacement::NewPane,
         SplitMode::Vertical,
+        "nvim {file}",
         "see src/foo.rs here",
         terminal_span(4, 14, vec![target.clone()]),
     );
     render(&mut session);
     let (col, row) = link_cell(&session);
     let mut switch = RecordingSwitch;
-    session.handle_mouse_click(col, row, &mut switch).unwrap();
+    session
+        .handle_mouse_click(col, row, &mut switch)
+        .unwrap_or_else(|error| panic!("external click failed: {error}; {}", diagnostics.hint()));
 
     match session.last_open() {
         Some(LastOpen::External {
             backend, command, ..
         }) => {
+            diagnostics.record(format!("external_backend={backend:?} command={command:?}"));
             assert_eq!(backend, "tmux");
-            assert_eq!(command, &vec!["nvim".to_string(), "src/foo.rs".to_string()]);
+            assert_eq!(
+                command,
+                &vec!["nvim".to_string(), "src/foo.rs".to_string()],
+                "the explicitly injected external editor command must be preserved; {}",
+                diagnostics.hint()
+            );
         }
-        other => panic!("expected External open, got {other:?}"),
+        other => panic!(
+            "expected External open, got {other:?}; {}",
+            diagnostics.hint()
+        ),
     }
-    let pending = session.take_pending_external_open().expect("pending external launch");
+    let pending = session
+        .take_pending_external_open()
+        .unwrap_or_else(|| panic!("missing pending external launch; {}", diagnostics.hint()));
     assert_eq!(pending.backend, "tmux");
     // No in-viewer view was hosted for the external-mux path.
     assert_eq!(session.compositor().hosted_len(), 0);
@@ -301,12 +359,16 @@ fn test_click_to_open_uses_external_mux_when_present() {
         "ah",
         EditorPlacement::NewPane,
         SplitMode::Vertical,
+        TEST_EDITOR_OPEN_COMMAND,
         "see src/foo.rs here",
         terminal_span(4, 14, vec![target]),
     );
     render(&mut ah_session);
     let (col, row) = link_cell(&ah_session);
-    ah_session.handle_mouse_click(col, row, &mut switch).unwrap();
+    ah_session
+        .handle_mouse_click(col, row, &mut switch)
+        .unwrap_or_else(|error| panic!("in-viewer click failed: {error}; {}", diagnostics.hint()));
+    diagnostics.record(format!("in_viewer_last_open={:?}", ah_session.last_open()));
     assert!(
         matches!(ah_session.last_open(), Some(LastOpen::InViewer { .. })),
         "built-in ah mux opens in-viewer"
@@ -332,6 +394,7 @@ fn test_click_to_open_in_viewer_respects_file_open_split_mode() {
             "ah",
             EditorPlacement::NewPane,
             mode,
+            TEST_EDITOR_OPEN_COMMAND,
             "see src/foo.rs here",
             terminal_span(4, 14, vec![target.clone()]),
         );
@@ -357,6 +420,7 @@ fn test_click_to_open_in_viewer_respects_file_open_split_mode() {
         "ah",
         EditorPlacement::NewPane,
         SplitMode::None,
+        TEST_EDITOR_OPEN_COMMAND,
         "see src/foo.rs here",
         terminal_span(4, 14, vec![target]),
     );
@@ -392,15 +456,15 @@ fn test_click_to_open_in_viewer_spawns_editor_command_in_pane_pty() {
     const MARKER: &str = "CTO-EDITOR-PTY-MARKER";
 
     let target = LinkTarget::new("src/foo.rs", true);
+    let editor_open_command = format!("printf {MARKER}");
     let mut session = make_cto_session(
         "ah",
         EditorPlacement::NewPane,
         SplitMode::None,
+        &editor_open_command,
         "see src/foo.rs here",
         terminal_span(4, 14, vec![target]),
     );
-    // Stand-in editor: print the marker into the pane's PTY.
-    session.set_editor_open_command(format!("printf {MARKER}"));
 
     render(&mut session);
     let (col, row) = link_cell(&session);
@@ -477,6 +541,7 @@ fn test_click_to_open_ambiguous_opens_disambiguation_popup() {
         "ah",
         EditorPlacement::NewPane,
         SplitMode::None,
+        TEST_EDITOR_OPEN_COMMAND,
         "open foo.rs now",
         terminal_span(5, 11, targets),
     );
@@ -517,4 +582,140 @@ fn test_click_to_open_ambiguous_opens_disambiguation_popup() {
         other => panic!("expected the selected file to open in-viewer, got {other:?}"),
     }
     assert_eq!(session.compositor().hosted_len(), 1);
+}
+
+/// Dropping a viewer owns the editor PTY all the way through descendants that
+/// create their own session (language servers commonly do this). The fixture
+/// ignores graceful signals so this also proves bounded force-kill escalation.
+#[cfg(unix)]
+#[test]
+fn test_click_to_open_drop_terminates_editor_and_detached_descendant() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    use sysinfo::{Pid as SysPid, ProcessStatus, System};
+
+    #[derive(Clone, Copy)]
+    struct Identity {
+        pid: i32,
+        start_time: u64,
+    }
+
+    fn capture_identity(pid: i32) -> Option<Identity> {
+        let system = System::new_all();
+        let process = system.process(SysPid::from_u32(pid.try_into().ok()?))?;
+        Some(Identity {
+            pid,
+            start_time: process.start_time(),
+        })
+    }
+
+    fn identity_alive(identity: Identity) -> bool {
+        let system = System::new_all();
+        system.process(SysPid::from_u32(identity.pid as u32)).is_some_and(|process| {
+            process.start_time() == identity.start_time && process.status() != ProcessStatus::Zombie
+        })
+    }
+
+    fn kill_identity(identity: Identity) {
+        if identity.pid > 1 && identity.pid != std::process::id() as i32 && identity_alive(identity)
+        {
+            unsafe {
+                libc::kill(identity.pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    let diagnostics = TestDiagnostics::new("editor-tree-cleanup");
+
+    let temp = tempfile::TempDir::new().expect("create editor fixture directory");
+    let root_pid_path = temp.path().join("editor.pid");
+    let descendant_pid_path = temp.path().join("language-server.pid");
+    let script_path = temp.path().join("editor-fixture.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         printf '%s\\n' \"$$\" > '{}'\n\
+         setsid sh -c 'trap \"\" TERM HUP INT; printf \"%s\\n\" \"$$\" > \"{}\"; while :; do sleep 30; done' &\n\
+         trap '' TERM HUP INT\n\
+         wait\n",
+        root_pid_path.display(),
+        descendant_pid_path.display()
+    );
+    fs::write(&script_path, script).expect("write editor fixture");
+    let mut permissions =
+        fs::metadata(&script_path).expect("editor fixture metadata").permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(&script_path, permissions).expect("make editor fixture executable");
+    let editor_open_command = script_path.display().to_string();
+
+    let target = LinkTarget::new("src/foo.rs", true);
+    let mut session = make_cto_session(
+        "ah",
+        EditorPlacement::NewPane,
+        SplitMode::None,
+        &editor_open_command,
+        "see src/foo.rs here",
+        terminal_span(4, 14, vec![target]),
+    );
+    render(&mut session);
+    let (col, row) = link_cell(&session);
+    let mut switch = RecordingSwitch;
+    session.handle_mouse_click(col, row, &mut switch).unwrap();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while (!root_pid_path.exists() || !descendant_pid_path.exists())
+        && Instant::now() < ready_deadline
+    {
+        session.pump_interactive_panes();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        root_pid_path.exists() && descendant_pid_path.exists(),
+        "editor fixture did not publish both process identities; {}",
+        diagnostics.hint()
+    );
+
+    let root_pid = fs::read_to_string(&root_pid_path)
+        .expect("read editor pid")
+        .trim()
+        .parse::<i32>()
+        .expect("parse editor pid");
+    let descendant_pid = fs::read_to_string(&descendant_pid_path)
+        .expect("read language-server pid")
+        .trim()
+        .parse::<i32>()
+        .expect("parse language-server pid");
+    diagnostics.record(format!(
+        "editor_pid={root_pid}\ndescendant_pid={descendant_pid}"
+    ));
+    let root_identity = capture_identity(root_pid).expect("capture editor process identity");
+    let descendant_identity =
+        capture_identity(descendant_pid).expect("capture language-server process identity");
+    assert!(
+        identity_alive(root_identity),
+        "editor fixture exited before teardown; {}",
+        diagnostics.hint()
+    );
+    assert!(
+        identity_alive(descendant_identity),
+        "detached descendant exited before teardown; {}",
+        diagnostics.hint()
+    );
+
+    drop(session);
+
+    let leaked = [root_identity, descendant_identity]
+        .into_iter()
+        .filter(|identity| identity_alive(*identity))
+        .collect::<Vec<_>>();
+    for identity in &leaked {
+        kill_identity(*identity);
+    }
+    let leaked_pids = leaked.iter().map(|identity| identity.pid).collect::<Vec<_>>();
+    diagnostics.record(format!("survivors_after_drop={leaked_pids:?}"));
+    assert!(
+        leaked.is_empty(),
+        "viewer drop leaked editor processes {leaked_pids:?}; {}",
+        diagnostics.hint()
+    );
 }

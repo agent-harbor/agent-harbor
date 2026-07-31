@@ -168,7 +168,12 @@ pub struct BootstrapPayload {
     pub schema_version: u32,
     /// Stable identifier of the VM being bootstrapped.
     pub vm_id: String,
-    /// Tenant the VM belongs to.
+    /// Organization the VM belongs to.
+    ///
+    /// Schema version 1 calls this field `tenant_id` on the wire. Keep that
+    /// stable for cached guest images while accepting the briefly shipped
+    /// `org_id` spelling from newer producers.
+    #[serde(rename = "tenant_id", alias = "org_id")]
     pub org_id: String,
     /// Project within the tenant.
     pub project_id: String,
@@ -581,6 +586,20 @@ pub fn estimate_rendered_size(
 mod tests {
     use super::*;
 
+    fn write_wire_test_log(name: &str, value: &serde_json::Value) -> std::path::PathBuf {
+        let directory = std::env::current_dir()
+            .expect("current directory")
+            .join("target/test-logs/ah-cloud-bootstrap");
+        std::fs::create_dir_all(&directory).expect("create bootstrap test log directory");
+        let path = directory.join(format!("{name}-{}.log", std::process::id()));
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(value).expect("serialize bootstrap test log"),
+        )
+        .expect("write bootstrap test log");
+        path
+    }
+
     /// Canonical sample payload used by tests across this crate and by
     /// the integration tests in `tests/renderer.rs`.
     pub fn sample_payload() -> BootstrapPayload {
@@ -612,6 +631,54 @@ mod tests {
         let back: BootstrapPayload = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(p, back);
         assert_eq!(back.schema_version, 1);
+    }
+
+    #[test]
+    fn payload_preserves_schema_v1_tenant_id_wire_key() {
+        #[derive(Deserialize)]
+        struct CachedGuestPayload {
+            tenant_id: String,
+        }
+
+        let value = serde_json::to_value(sample_payload()).expect("serialize payload");
+        let log_path = write_wire_test_log("payload-preserves-tenant-id-wire-key", &value);
+        assert_eq!(
+            value.get("tenant_id").and_then(serde_json::Value::as_str),
+            Some("acme"),
+            "schema-v1 producer must retain the tenant_id key; log={}",
+            log_path.display()
+        );
+        assert!(
+            value.get("org_id").is_none(),
+            "schema-v1 payload must not strand cached guests on an unversioned org_id rename; log={}",
+            log_path.display()
+        );
+
+        let cached_guest: CachedGuestPayload =
+            serde_json::from_value(value).unwrap_or_else(|err| {
+                panic!(
+                    "cached guest rejected payload: {err}; log={}",
+                    log_path.display()
+                )
+            });
+        assert_eq!(cached_guest.tenant_id, "acme");
+    }
+
+    #[test]
+    fn payload_accepts_transitional_org_id_wire_key() {
+        let mut value = serde_json::to_value(sample_payload()).expect("serialize payload");
+        let object = value.as_object_mut().expect("bootstrap payload object");
+        let org_id = object.remove("tenant_id").expect("canonical tenant_id");
+        object.insert("org_id".to_string(), org_id);
+        let log_path = write_wire_test_log("payload-accepts-transitional-org-id", &value);
+
+        let payload: BootstrapPayload = serde_json::from_value(value).unwrap_or_else(|err| {
+            panic!(
+                "new reader rejected transitional org_id payload: {err}; log={}",
+                log_path.display()
+            )
+        });
+        assert_eq!(payload.org_id, "acme");
     }
 
     #[test]

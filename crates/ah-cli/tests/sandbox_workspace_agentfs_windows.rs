@@ -1128,11 +1128,7 @@ fn windows_sandbox_agentfs_interpose_win32_dir_enumeration_is_not_truncated() {
         &control_path,
         "win32_dir_enumeration",
     );
-    let log = write_sandbox_capture_log(
-        "win32_dir_enumeration_is_not_truncated",
-        &stdout,
-        &stderr,
-    );
+    let log = write_sandbox_capture_log("win32_dir_enumeration_is_not_truncated", &stdout, &stderr);
     let ctx = format!(
         "full capture: {}\nshim hook traces: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         log.display(),
@@ -3880,7 +3876,8 @@ fn windows_sandbox_agentfs_interpose_concurrent_processes_all_succeed() {
         log_path.display(),
     );
     assert_eq!(
-        rc, 0,
+        rc,
+        0,
         "`ah agent sandbox --fs-snapshots agentfs-interpose` exited {rc} \
          running {chains} concurrent file-I/O chains.  Full capture: {} \
          ({log_size} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",

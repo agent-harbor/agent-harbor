@@ -2,10 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
+    fs::OpenOptions,
+    io::Write as _,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command as StdCommand, Output},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -17,9 +22,10 @@ use llm_api_proxy::mitm::{
 use tempfile::tempdir;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     process::Command,
     sync::mpsc,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use tokio_rustls::{
@@ -35,6 +41,7 @@ const RECORD_TIMEOUT: Duration = Duration::from_secs(120);
 const OBSERVE_TIMEOUT: Duration = Duration::from_secs(5);
 const ORIGIN_ACCEPT_TIMEOUT: Duration = Duration::from_millis(800);
 const LOOPBACK_UPSTREAM_HOST: &str = "127.0.0.1";
+static NEXT_TEST_LOG_ID: AtomicU64 = AtomicU64::new(0);
 
 fn isolated_agent_harbor_dirs(root: &Path) -> (PathBuf, PathBuf) {
     let fake_home = root.join(".test-home");
@@ -64,6 +71,49 @@ struct AhrCaptureCase {
 struct ObservedRequest {
     head: String,
     body: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum UpstreamEvent {
+    Request(ObservedRequest),
+    RejectedTls(String),
+}
+
+struct UpstreamHttpsFixture {
+    addr: SocketAddr,
+    events: mpsc::Receiver<UpstreamEvent>,
+    accept_task: JoinHandle<()>,
+}
+
+impl UpstreamHttpsFixture {
+    async fn receive_request(&mut self) -> Result<(ObservedRequest, Vec<String>), String> {
+        let mut rejected_tls = Vec::new();
+        let request = timeout(OBSERVE_TIMEOUT, async {
+            loop {
+                match self.events.recv().await {
+                    Some(UpstreamEvent::Request(request)) => return Some(request),
+                    Some(UpstreamEvent::RejectedTls(error)) => rejected_tls.push(error),
+                    None => return None,
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!("upstream HTTPS request timed out; rejected TLS connections: {rejected_tls:?}")
+        })?
+        .ok_or_else(|| {
+            format!(
+                "upstream HTTPS event channel closed; rejected TLS connections: {rejected_tls:?}"
+            )
+        })?;
+        Ok((request, rejected_tls))
+    }
+}
+
+impl Drop for UpstreamHttpsFixture {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
 }
 
 const TRANSPARENT_AHR_CASES: &[AhrCaptureCase] = &[
@@ -203,6 +253,78 @@ async fn transparent_request_capture_ahr_matrix_records_llm_requests() {
 }
 
 #[tokio::test]
+async fn upstream_https_fixture_survives_malformed_connection() {
+    let temp = tempdir().expect("tempdir");
+    let log_path = unique_test_log("upstream-https-malformed-connection");
+    let upstream_ca = generate_ca("agent-harbor-upstream-fixture-ca").expect("generate ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &[LOOPBACK_UPSTREAM_HOST.to_string()],
+    )
+    .expect("issue upstream leaf");
+    let ca_path = temp.path().join("upstream-ca.pem");
+    std::fs::write(&ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+    let mut upstream = start_upstream_https(upstream_ca, upstream_leaf, br#"{"ok":true}"#).await;
+
+    let mut malformed = TcpStream::connect(upstream.addr)
+        .await
+        .expect("connect malformed upstream client");
+    malformed
+        .write_all(b"GET /plaintext HTTP/1.1\r\nhost: fixture\r\n\r\n")
+        .await
+        .expect("write malformed TLS probe");
+    malformed.shutdown().await.expect("close malformed TLS probe");
+    let rejected = timeout(OBSERVE_TIMEOUT, upstream.events.recv())
+        .await
+        .expect("malformed TLS probe observation timed out")
+        .expect("upstream fixture event channel closed");
+    let UpstreamEvent::RejectedTls(rejection) = rejected else {
+        panic!(
+            "plaintext probe was not rejected as malformed TLS; log={}",
+            log_path.display()
+        );
+    };
+
+    let output = timeout(
+        RECORD_TIMEOUT,
+        Command::new(https_origin_client_path())
+            .arg(upstream.addr.to_string())
+            .arg(LOOPBACK_UPSTREAM_HOST)
+            .arg(&ca_path)
+            .arg("/valid-after-malformed")
+            .output(),
+    )
+    .await
+    .expect("valid HTTPS fixture client timed out")
+    .expect("run valid HTTPS fixture client");
+    write_command_log(&log_path, &output);
+    append_fixture_log(&log_path, &format!("rejected_tls={rejection}\n"));
+    assert!(
+        output.status.success(),
+        "valid HTTPS client failed after malformed probe; log={} size={} bytes",
+        log_path.display(),
+        file_size(&log_path)
+    );
+
+    let (request, later_rejections) = upstream
+        .receive_request()
+        .await
+        .unwrap_or_else(|error| panic!("{error}; log={}", log_path.display()));
+    assert!(
+        later_rejections.is_empty(),
+        "valid client produced additional TLS rejections: {later_rejections:?}; log={}",
+        log_path.display()
+    );
+    assert!(
+        request.head.starts_with("POST /valid-after-malformed HTTP/1.1"),
+        "fixture did not observe valid HTTPS request after malformed probe: {}; log={}",
+        request.head,
+        log_path.display()
+    );
+}
+
+#[tokio::test]
 async fn no_monitoring_ahr_records_degraded_capability_without_llm_events() {
     let temp = tempdir().expect("tempdir");
     let ah = ah_path();
@@ -273,7 +395,7 @@ async fn run_transparent_ahr_case(
     let out_dir = temp.path().join(format!("mitm-{}", case.agent));
     let ahr_path = temp.path().join(format!("{}.ahr", case.agent));
     let socket_path = temp.path().join(format!("{}.sock", case.agent));
-    let log_path = temp.path().join(format!("{}.log", case.agent));
+    let log_path = unique_test_log(&format!("transparent-capture-{}", case.agent));
 
     let upstream_ca =
         generate_ca(&format!("agent-harbor-{}-upstream-ca", case.agent)).expect("generate ca");
@@ -290,7 +412,7 @@ async fn run_transparent_ahr_case(
     let origin_addr = origin_listener.local_addr().expect("origin local addr");
     let origin_task = tokio::spawn(capture_origin_connect(origin_listener));
 
-    let (upstream_addr, mut upstream_rx) = start_upstream_https(
+    let mut upstream = start_upstream_https(
         upstream_ca,
         upstream_leaf,
         br#"{"ok":true,"source":"provider-upstream"}"#,
@@ -302,7 +424,7 @@ async fn run_transparent_ahr_case(
         "{}=https://{}:{},backend=http://127.0.0.1:{}",
         case.origin_host,
         LOOPBACK_UPSTREAM_HOST,
-        upstream_addr.port(),
+        upstream.addr.port(),
         backend_addr.port()
     );
 
@@ -363,15 +485,22 @@ async fn run_transparent_ahr_case(
         file_size(&log_path)
     );
 
-    let upstream = timeout(OBSERVE_TIMEOUT, upstream_rx.recv())
-        .await
-        .unwrap_or_else(|_| panic!("{} upstream pass-through timed out", case.agent))
-        .unwrap_or_else(|| panic!("{} upstream pass-through channel closed", case.agent));
+    let (upstream_request, rejected_tls) =
+        upstream.receive_request().await.unwrap_or_else(|error| {
+            panic!(
+                "{} upstream pass-through failed: {error}; log={}",
+                case.agent,
+                log_path.display()
+            )
+        });
+    for rejection in rejected_tls {
+        append_fixture_log(&log_path, &format!("rejected_tls={rejection}\n"));
+    }
     assert!(
-        upstream.head.starts_with("POST /agent-harbor/non-llm-probe HTTP/1.1"),
+        upstream_request.head.starts_with("POST /agent-harbor/non-llm-probe HTTP/1.1"),
         "{} non-LLM request was not forwarded to the provider-shaped upstream: {}",
         case.agent,
-        upstream.head
+        upstream_request.head
     );
 
     let backend = timeout(OBSERVE_TIMEOUT, backend_rx.recv())
@@ -462,7 +591,7 @@ async fn start_upstream_https(
     ca: GeneratedCa,
     leaf: GeneratedServerCertificate,
     response_body: &[u8],
-) -> (SocketAddr, mpsc::Receiver<ObservedRequest>) {
+) -> UpstreamHttpsFixture {
     let tls_config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .expect("upstream tls protocol versions")
@@ -479,22 +608,58 @@ async fn start_upstream_https(
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
     let addr = listener.local_addr().expect("upstream addr");
     let body = response_body.to_vec();
-    let (tx, rx) = mpsc::channel(1);
+    let (tx, events) = mpsc::channel(8);
 
-    tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept upstream");
-        let mut stream = acceptor.accept(stream).await.expect("upstream tls accept");
-        let (head, request_body) = read_http_request(&mut stream).await;
-        tx.send(ObservedRequest {
-            head,
-            body: request_body,
-        })
-        .await
-        .expect("send upstream request");
-        write_http_response(&mut stream, 200, b"OK", &body).await;
+    let accept_task = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, peer)) = accepted else {
+                        return;
+                    };
+                    let acceptor = acceptor.clone();
+                    let body = body.clone();
+                    let tx = tx.clone();
+                    connections.spawn(async move {
+                        let mut stream = match acceptor.accept(stream).await {
+                            Ok(stream) => stream,
+                            Err(error) => {
+                                let _ = tx
+                                    .send(UpstreamEvent::RejectedTls(format!(
+                                        "peer={peer} error={error}"
+                                    )))
+                                    .await;
+                                return;
+                            }
+                        };
+                        let (head, request_body) = read_http_request(&mut stream).await;
+                        if tx
+                            .send(UpstreamEvent::Request(ObservedRequest {
+                                head,
+                                body: request_body,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        write_http_response(&mut stream, 200, b"OK", &body).await;
+                    });
+                }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {
+                    // Completed handlers are reaped here; dropping this JoinSet
+                    // aborts any remaining connection when the fixture stops.
+                }
+            }
+        }
     });
 
-    (addr, rx)
+    UpstreamHttpsFixture {
+        addr,
+        events,
+        accept_task,
+    }
 }
 
 async fn capture_origin_connect(listener: TcpListener) -> Option<Vec<u8>> {
@@ -653,6 +818,26 @@ fn write_command_log(path: &Path, output: &Output) {
     log.extend_from_slice(&output.stderr);
     log.extend_from_slice(format!("\n--- status ---\n{}\n", output.status).as_bytes());
     std::fs::write(path, log).expect("write command log");
+}
+
+fn unique_test_log(test_name: &str) -> PathBuf {
+    let log_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/transparent-capture-ahr");
+    std::fs::create_dir_all(&log_dir).expect("create transparent capture test log directory");
+    let id = NEXT_TEST_LOG_ID.fetch_add(1, Ordering::Relaxed);
+    let path = log_dir.join(format!("{test_name}-{}-{id}.log", std::process::id()));
+    std::fs::write(&path, format!("test={test_name}\n"))
+        .expect("create unique transparent capture test log");
+    path
+}
+
+fn append_fixture_log(path: &Path, message: &str) {
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap_or_else(|error| panic!("open fixture log {}: {error}", path.display()));
+    file.write_all(message.as_bytes())
+        .unwrap_or_else(|error| panic!("append fixture log {}: {error}", path.display()));
 }
 
 fn file_size(path: &Path) -> u64 {

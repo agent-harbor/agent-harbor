@@ -71,6 +71,74 @@ use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tracing::{debug, trace};
 
+/// A validated signal destination for a PTY child.
+///
+/// PTY implementations normally make the child both a session leader and a
+/// process-group leader. Group signalling is useful because it reaches shells
+/// and their descendants, but `kill(-pid, signal)` is unsafe unless that
+/// ownership invariant has been checked: a child sharing the caller's process
+/// group would otherwise signal the test runner or application itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PtySignalTarget {
+    /// Signal the child-owned process group.
+    ProcessGroup(libc::pid_t),
+    /// Signal only the child process because group ownership was not proven.
+    Process(libc::pid_t),
+}
+
+/// Resolve a PTY child to a signal target without ever selecting the caller's
+/// process group or session.
+pub fn validated_pty_signal_target(child_pid: u32) -> io::Result<PtySignalTarget> {
+    let child_pid = libc::pid_t::try_from(child_pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "PTY child PID exceeds pid_t"))?;
+    let caller_pid = unsafe { libc::getpid() };
+    if child_pid <= 1 || child_pid == caller_pid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing unsafe PTY child PID {child_pid}"),
+        ));
+    }
+
+    let child_pgid = unsafe { libc::getpgid(child_pid) };
+    if child_pgid == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let child_sid = unsafe { libc::getsid(child_pid) };
+    if child_sid == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let caller_pgid = unsafe { libc::getpgrp() };
+    let caller_sid = unsafe { libc::getsid(0) };
+    if caller_sid == -1 {
+        return Err(io::Error::last_os_error());
+    }
+
+    if child_pgid == child_pid
+        && child_sid == child_pid
+        && child_pgid != caller_pgid
+        && child_sid != caller_sid
+    {
+        Ok(PtySignalTarget::ProcessGroup(child_pgid))
+    } else {
+        Ok(PtySignalTarget::Process(child_pid))
+    }
+}
+
+/// Signal a PTY child using a destination validated by
+/// [`validated_pty_signal_target`]. Returns the selected destination for
+/// diagnostics and tests.
+pub fn signal_pty_process(child_pid: u32, signal: libc::c_int) -> io::Result<PtySignalTarget> {
+    let target = validated_pty_signal_target(child_pid)?;
+    let raw_target = match target {
+        PtySignalTarget::ProcessGroup(pgid) => -pgid,
+        PtySignalTarget::Process(pid) => pid,
+    };
+    if unsafe { libc::kill(raw_target, signal) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(target)
+}
+
 /// A PTY pair consisting of master and slave file descriptors.
 ///
 /// The master side is typically kept by the controlling process (e.g., terminal

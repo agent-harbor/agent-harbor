@@ -2383,14 +2383,18 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
 222 1 /home/test/.agent-harbor/agents/codex/.aht-{hash}/run-456/.tmpB/external-installed-roots/2026.05.27-real-acp-n-plus-1/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.agent-harbor/agents/codex/.aht-{hash}/run-456/ah-home/server.pid
 333 1 /home/test/.aht-deadbeef/run-789/.tmpC/external-installed-roots/2026.05.27-real-acp-n/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.aht-deadbeef/run-789/ah-home/server.pid
 444 1 /home/test/.aht-{hash}/run-999/bin/ah daemon serve --daemon-child --upgrade-from /home/test/.aht-{hash}/run-999/ah-home/server.pid
-555 1 {}/target/debug/ah agent record --out-file /home/test/.aht-{hash}/run-123/.tmpD/native_tui_question.ahr --headless -- qwen --yolo
-666 1 {}/target/debug/ah agent record --out-file /home/test/.aht-deadbeef/run-123/.tmpE/native_tui_question.ahr --headless -- qwen --yolo
+555 1 {root}/target/debug/ah agent record --out-file /home/test/.aht-{hash}/run-123/.tmpD/native_tui_question.ahr --headless -- qwen --yolo
+666 1 {root}/target/debug/ah agent record --out-file /home/test/.aht-deadbeef/run-123/.tmpE/native_tui_question.ahr --headless -- qwen --yolo
 777 1 /home/test/other-worktree/target/debug/ah agent record --out-file /home/test/.aht-{hash}/run-123/.tmpF/native_tui_question.ahr --headless -- qwen --yolo
-888 1 {}/target/debug/ah agent record --out-file /home/test/manual-recording.ahr --headless -- qwen --yolo
+888 1 {root}/target/debug/ah agent record --out-file /home/test/manual-recording.ahr --headless -- qwen --yolo
+990 1 {root}/target/release/ah-fs-snapshots-daemon --socket-path /run/user/1000/agentfsd/agent-harbor-{hash}/ah-fs-snapshots-daemon --log-dir /run/user/1000/agentfsd/agent-harbor-{hash}/logs
+999 1 {root}/target/debug/ah-fs-snapshots-daemon --socket-path /tmp/test-daemon.sock --log-dir target/test-logs/ah-cli-task/daemon
+1010 1 /nix/store/node/bin/node {root}/packages/loop-driver/dist/cli.js run --workspace /home/test/.aht-{hash}/run-123/.tmpG/workspace
+1011 1 /nix/store/node/bin/node {root}/packages/loop-driver/dist/cli.js run --workspace /home/test/.aht-deadbeef/run-123/.tmpH/workspace
+1012 1 /nix/store/node/bin/node /home/test/other-worktree/packages/loop-driver/dist/cli.js run --workspace /home/test/.aht-{hash}/run-123/.tmpI/workspace
+1013 1 /nix/store/node/bin/node {root}/packages/loop-driver/dist/cli.js run --workspace /home/test/manual-workspace
 ",
-        root.display(),
-        root.display(),
-        root.display()
+        root = root.display()
     );
     fs::write(&fixture, process_list).expect("write fake ps fixture");
 
@@ -2401,26 +2405,46 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
         .env("AH_TEST_CLEANUP_DRY_RUN", "1")
         .output()
         .expect("run cleanup-test-processes dry run");
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-worktree-temp",
+        format!(
+            "fixture={}\nstatus={}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            fixture.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    );
     assert!(
         output.status.success(),
-        "cleanup-test-processes.sh failed: status={} stdout={} stderr={}",
+        "cleanup-test-processes.sh failed: status={} stdout={} stderr={}; {}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr),
+        test_log_context(&log)
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Cleaning stale Agent Harbor test processes during unit-test: 111 222 555"),
-        "dry run should select only worktree-owned temp processes; stderr={stderr}"
+        stderr.contains(
+            "Cleaning stale Agent Harbor test processes during unit-test: 111 222 555 999 1010"
+        ),
+        "dry run should select only worktree-owned temp processes; stderr={stderr}; {}",
+        test_log_context(&log)
     );
     assert!(
         !stderr.contains("333")
             && !stderr.contains("444")
             && !stderr.contains("666")
             && !stderr.contains("777")
-            && !stderr.contains("888"),
-        "dry run must ignore other hashes, other worktrees, and non-test processes; stderr={stderr}"
+            && !stderr.contains("888")
+            && !stderr.contains("990")
+            && !stderr.contains("1011")
+            && !stderr.contains("1012")
+            && !stderr.contains("1013"),
+        "dry run must ignore other hashes, other worktrees, and persistent development processes; stderr={stderr}; {}",
+        test_log_context(&log)
     );
 }
 
@@ -2752,6 +2776,36 @@ fn single_profile_global_timeout_covers_serial_package_validation() {
         timeout >= Duration::from_secs(30 * 60),
         "profile.single.global-timeout must leave enough room for serial \
          acp-client-runs-scenario package validation"
+    );
+}
+
+#[test]
+fn default_profile_does_not_cancel_tests_waiting_in_resource_groups() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let default_profile = config
+        .get("profile")
+        .and_then(toml::Value::as_table)
+        .and_then(|profiles| profiles.get("default"))
+        .and_then(toml::Value::as_table)
+        .expect("profile.default missing from nextest config");
+    let global_timeout = default_profile.get("global-timeout");
+    let slow_timeout = default_profile.get("slow-timeout");
+    let log = write_resource_config_log(
+        &root,
+        "default-profile-suite-timeout",
+        format!("global-timeout={global_timeout:?}\nslow-timeout={slow_timeout:?}\n"),
+    );
+
+    assert!(
+        slow_timeout.is_some(),
+        "profile.default must retain per-test slow-timeout containment; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        global_timeout.is_none(),
+        "profile.default must not impose a wall-clock deadline on tests queued behind serialized resource groups; {}",
+        test_log_context(&log)
     );
 }
 

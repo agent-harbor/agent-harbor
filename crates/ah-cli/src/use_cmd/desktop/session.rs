@@ -994,18 +994,19 @@ pub(crate) fn ensure_managed_sway_accepts_input(entity: &Entity) -> Result<()> {
     let Some(seats) = seats.as_array() else {
         anyhow::bail!("sway seat inspection did not return an array");
     };
-    let has_input_capable_seat = seats.iter().any(|seat| {
-        let capabilities = seat.get("capabilities").and_then(Value::as_u64).unwrap_or_default();
-        let devices =
-            seat.get("devices").and_then(Value::as_array).map(Vec::len).unwrap_or_default();
-        capabilities != 0 || devices != 0
-    });
-    if has_input_capable_seat {
+    // Headless Sway sessions intentionally have no physical input devices, so
+    // their seat reports zero capabilities even though swaymsg and wtype can
+    // inject virtual input. The managed pointer path targets seat0 explicitly;
+    // its presence is the useful preflight invariant.
+    let has_managed_seat = seats
+        .iter()
+        .any(|seat| seat.get("name").and_then(Value::as_str) == Some("seat0"));
+    if has_managed_seat {
         return Ok(());
     }
 
     anyhow::bail!(
-        "managed sway session {} has no input-capable seat; pointer and keyboard injection cannot be verified",
+        "managed sway session {} has no seat0; pointer and keyboard injection are unavailable",
         entity.id
     )
 }

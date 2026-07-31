@@ -7,8 +7,104 @@ use ah_tui::view::TuiDependencies;
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
+/// Install process-wide handling for infallible stdout writes to a closed pipe.
+///
+/// Rust ignores `SIGPIPE` during runtime initialization, so infallible output
+/// macros panic when stdout returns `EPIPE`. Restoring the default signal
+/// disposition for the whole process would also make recoverable closures of
+/// Agent Harbor's internal IPC pipes fatal. Keep Rust's disposition during
+/// normal operation, but convert the standard-library stdout panic into the
+/// conventional silent Unix termination at the CLI boundary.
+///
+/// Build the expected panic text from this target's `EPIPE` description instead
+/// of assuming libc uses an English error message. Exact matching also avoids
+/// converting unrelated application panics that merely mention a broken pipe.
+///
+/// POSIX `write()` semantics:
+/// <https://pubs.opengroup.org/onlinepubs/9799919799/functions/write.html>
+#[cfg(unix)]
+fn install_broken_stdout_pipe_handler() {
+    let broken_stdout_message = format!(
+        "failed printing to stdout: {}",
+        std::io::Error::from_raw_os_error(libc::EPIPE)
+    );
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let payload = panic_info.payload();
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied());
+        if message == Some(broken_stdout_message.as_str()) {
+            terminate_for_broken_stdout();
+        }
+        default_hook(panic_info);
+    }));
+}
+
+#[cfg(not(unix))]
+fn install_broken_stdout_pipe_handler() {}
+
+fn is_broken_pipe_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
+/// Terminate as if the failed stdout write had received the POSIX signal.
+#[cfg(unix)]
+fn terminate_for_broken_stdout() -> ! {
+    // SAFETY: termination has already been selected, so changing the process
+    // disposition cannot affect subsequent application work. `pthread_sigmask`
+    // and `raise` both target the current thread, guaranteeing delivery even if
+    // the parent process started `ah` with SIGPIPE blocked. Each failure falls
+    // back to the conventional shell status 141 without invoking Rust cleanup
+    // or panic machinery.
+    unsafe {
+        if libc::signal(libc::SIGPIPE, libc::SIG_DFL) == libc::SIG_ERR {
+            libc::_exit(128 + libc::SIGPIPE);
+        }
+
+        let mut signals = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigemptyset(signals.as_mut_ptr()) != 0 {
+            libc::_exit(128 + libc::SIGPIPE);
+        }
+        let mut signals = signals.assume_init();
+        if libc::sigaddset(&mut signals, libc::SIGPIPE) != 0
+            || libc::pthread_sigmask(
+                libc::SIG_UNBLOCK,
+                &signals,
+                std::ptr::null_mut::<libc::sigset_t>(),
+            ) != 0
+        {
+            libc::_exit(128 + libc::SIGPIPE);
+        }
+
+        if libc::raise(libc::SIGPIPE) != 0 {
+            libc::_exit(128 + libc::SIGPIPE);
+        }
+        libc::_exit(128 + libc::SIGPIPE);
+    }
+}
+
+/// Windows has no POSIX SIGPIPE status; a closed output consumer is success.
+#[cfg(not(unix))]
+fn terminate_for_broken_stdout() -> ! {
+    std::process::exit(0);
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    install_broken_stdout_pipe_handler();
+    match run().await {
+        Err(error) if is_broken_pipe_error(&error) => terminate_for_broken_stdout(),
+        result => result,
+    }
+}
+
+async fn run() -> Result<()> {
     // Install the default rustls CryptoProvider before any code path
     // tries to build a rustls ClientConfig / ServerConfig (M14 + LR4
     // both do, indirectly via the QUIC enrollment client). rustls 0.23+

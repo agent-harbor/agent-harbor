@@ -29,7 +29,7 @@ use ah_domain_types::starting_point::{
     BuildConfig, StartingPoint, StartingPointArtifact, StartingPointId, StartingPointKind,
     StorageBackend, StorageStats,
 };
-use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotRef};
+use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotOptions, SnapshotRef};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use wait_timeout::ChildExt;
@@ -648,7 +648,11 @@ impl StartingPointProvider for HostFsStartingPointProvider {
         // Snapshot the post-build workspace state.
         let snap = self
             .fs_provider
-            .snapshot_now(&workspace, Some(&format!("clean-build-{}", id.as_str())))
+            .snapshot_now_with_options(
+                &workspace,
+                Some(&format!("clean-build-{}", id.as_str())),
+                SnapshotOptions::all_files(),
+            )
             .map_err(|e| {
                 let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
                 anyhow::anyhow!("failed to snapshot clean build: {e}")

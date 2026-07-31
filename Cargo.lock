@@ -30,6 +30,7 @@ dependencies = [
  "ah-cli",
  "ah-config-types",
  "ah-core",
+ "ah-daemon",
  "ah-domain-types",
  "ah-egress-broker",
  "ah-extras",
@@ -40,6 +41,7 @@ dependencies = [
  "ah-local-db",
  "ah-manager-agent",
  "ah-mux-core",
+ "ah-proc-contain",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",
@@ -78,6 +80,7 @@ dependencies = [
  "shell-escape",
  "shell-words",
  "stuck-binaries",
+ "sysinfo",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -1650,6 +1653,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "sysinfo",
  "tempfile",
  "tokio",
  "tracing",
@@ -2366,12 +2370,15 @@ name = "ah-mux-ah"
 version = "0.4.0"
 dependencies = [
  "ah-mux-core",
+ "ah-proc-contain",
+ "ah-recorder",
  "crossterm 0.28.1",
  "insta",
  "libc",
  "nix 0.30.1",
  "ratatui 0.29.0",
  "serde",
+ "sysinfo",
  "thiserror 1.0.69",
  "tokio",
  "tokio-test",
@@ -3320,6 +3327,7 @@ dependencies = [
  "similar",
  "ssz_rs",
  "strsim",
+ "sysinfo",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -7219,7 +7227,6 @@ name = "detours-rs"
 version = "0.2.0"
 source = "git+https://github.com/blocksense-network/detours-rs.git?rev=d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014#d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014"
 dependencies = [
- "cc",
  "windows 0.48.0",
 ]
 

@@ -312,10 +312,10 @@ fn apply_managed_tree_write_limitations(
         entry.state = CapabilityState::Degraded;
         entry.reason_code = Some("input_not_available".to_string());
         entry.details = Some(format!(
-            "{details}; keyboard and pointer commands will fail until the desktop session has an input-capable seat"
+            "{details}; keyboard and pointer commands require the managed Sway seat0"
         ));
-        if !entry.requires.iter().any(|requirement| requirement == "input-capable-seat") {
-            entry.requires.push("input-capable-seat".to_string());
+        if !entry.requires.iter().any(|requirement| requirement == "managed-sway-seat0") {
+            entry.requires.push("managed-sway-seat0".to_string());
         }
     }
 }
@@ -651,12 +651,12 @@ mod tests {
 
     #[test]
     #[serial_test::serial(desktop_doctor_env)]
-    fn managed_desktop_session_without_input_seat_degrades_tree_write() {
+    fn managed_desktop_session_without_seat0_degrades_tree_write() {
         use std::os::unix::fs::PermissionsExt;
 
         let log = write_test_log(
-            "managed-desktop-session-no-input-seat",
-            "verifies ah desktop doctor does not report tree.write as fully available for managed sway sessions without input seats\n",
+            "managed-desktop-session-no-seat0",
+            "verifies ah desktop doctor does not report tree.write as fully available for managed sway sessions without seat0\n",
         );
         let temp = tempfile::tempdir().expect("temp registry dir");
         let runtime_dir = temp.path().join("runtime");
@@ -666,7 +666,7 @@ mod tests {
         let swaymsg = fake_bin.join("swaymsg");
         fs::write(
             &swaymsg,
-            "#!/bin/sh\nset -eu\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":0,\"devices\":[]}]\\n' ;;\nesac\n",
+            "#!/bin/sh\nset -eu\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"other-seat\",\"capabilities\":3,\"devices\":[{\"name\":\"keyboard\"}]}]\\n' ;;\nesac\n",
         )
         .expect("write fake swaymsg");
         let mut permissions = fs::metadata(&swaymsg).expect("fake swaymsg metadata").permissions();
@@ -720,18 +720,18 @@ mod tests {
         assert_eq!(
             entry.state,
             CapabilityState::Degraded,
-            "tree.write should be degraded when only managed sessions are reachable and sway reports no input seat; {}",
+            "tree.write should be degraded when only managed sessions are reachable and Sway has no seat0; {}",
             log_failure_hint(&log)
         );
         assert_eq!(entry.reason_code.as_deref(), Some("input_not_available"));
         assert!(
-            entry.requires.iter().any(|requirement| requirement == "input-capable-seat"),
-            "degraded tree.write entry should expose the missing input seat requirement: {entry:?}; {}",
+            entry.requires.iter().any(|requirement| requirement == "managed-sway-seat0"),
+            "degraded tree.write entry should expose the missing seat0 requirement: {entry:?}; {}",
             log_failure_hint(&log)
         );
         assert!(
-            entry.details.as_deref().unwrap_or_default().contains("no input-capable seat"),
-            "degraded tree.write details should explain the unavailable input seat: {entry:?}; {}",
+            entry.details.as_deref().unwrap_or_default().contains("no seat0"),
+            "degraded tree.write details should explain the unavailable managed seat: {entry:?}; {}",
             log_failure_hint(&log)
         );
     }

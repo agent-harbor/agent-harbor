@@ -41,6 +41,7 @@
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
 use acp_client_runs_scenario::version_matrix::agent_archive_dir_for;
 use ah_agents::session_watchers::{GrokSessionWatcher, SessionEntryType, SessionFileEvent};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
@@ -2179,6 +2180,12 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         return Ok(());
     }
     let temp_dir = tempfile::tempdir()?;
+    let ah_binary = ah_core::agent_executor::ah_full_path()
+        .map(PathBuf::from)
+        .map_err(anyhow::Error::msg)
+        .context("resolve the production ah binary for agreement daemon ownership")?;
+    let mut daemon_scope = ScopedTestDaemonEnvironment::install(temp_dir.path(), ah_binary)
+        .context("isolate auto-daemon state for session-file agreement test")?;
     let working_dir = temp_dir.path().join("workspace");
     std::fs::create_dir_all(&working_dir)?;
     init_git_repo(&working_dir, config.software)?;
@@ -3148,12 +3155,14 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     let server_cleanup = server.shutdown().await;
     let proxy_cleanup = proxy.kill().await;
     let orchestrator_cleanup = orchestrator.cleanup().await;
+    let daemon_cleanup = daemon_scope.cleanup();
 
     match test_outcome {
         Ok(Ok(())) => {
             server_cleanup.context("shut down agreement REST server")?;
             proxy_cleanup.context("shut down agreement proxy")?;
             orchestrator_cleanup.context("shut down agreement orchestrator")?;
+            daemon_cleanup.context("terminate agreement test auto-daemon tree")?;
             tracing::info!(
                 "[{}] Session file / AHR agreement test completed",
                 config.name,
@@ -3179,6 +3188,12 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                     config.name,
                 );
             }
+            if let Err(cleanup_error) = daemon_cleanup {
+                tracing::warn!(
+                    "[{}] daemon cleanup after error failed: {cleanup_error:#}",
+                    config.name,
+                );
+            }
             Err(error)
         }
         Err(panic_payload) => {
@@ -3200,19 +3215,47 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                     config.name,
                 );
             }
+            if let Err(cleanup_error) = daemon_cleanup {
+                tracing::warn!(
+                    "[{}] daemon cleanup after panic failed: {cleanup_error:#}",
+                    config.name,
+                );
+            }
             std::panic::resume_unwind(panic_payload)
         }
     }
 }
 
-fn write_test_log(name: &str, content: &str) {
+struct TestLogArtifact {
+    path: PathBuf,
+}
+
+impl Drop for TestLogArtifact {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            use std::io::Write as _;
+
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "test log available at {} ({} bytes)",
+                self.path.display(),
+                size
+            );
+        }
+    }
+}
+
+fn write_test_log(name: &str, content: &str) -> TestLogArtifact {
     let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("test-logs")
         .join("session_file_ahr_agreement");
     std::fs::create_dir_all(&log_dir).expect("create test log dir");
     let log_path = log_dir.join(format!("{}-{}.log", name, uuid::Uuid::new_v4()));
-    std::fs::write(log_path, content).expect("write test log");
+    std::fs::write(&log_path, content).expect("write test log");
+    TestLogArtifact { path: log_path }
 }
 
 #[test]
@@ -3237,7 +3280,7 @@ async fn agreement_server_shutdown_waits_for_aborted_background_tasks() {
         }
     }
 
-    write_test_log(
+    let _log = write_test_log(
         "agreement_server_shutdown_waits_for_aborted_background_tasks",
         "verifying agreement server shutdown waits for background task release\n",
     );
@@ -3277,7 +3320,7 @@ fn native_session_home_uses_isolated_ah_home_agent_dir() {
     let grok_home =
         agent_session_home(&fake_ah_home, AgentSoftware::Grok).expect("Grok is supported");
 
-    write_test_log(
+    let _log = write_test_log(
         "native_session_home_uses_isolated_ah_home_agent_dir",
         &format!(
             "AH_HOME={}\nClaude native home={}\nCodex native home={}\nOpenCode native home={}\nGrok native home={}",
@@ -3322,7 +3365,7 @@ fn codex_session_file_discovery_accepts_current_rollout_names() {
 
     let files = find_codex_session_files(&temp_dir.path().join(".codex").join("sessions"));
 
-    write_test_log(
+    let _log = write_test_log(
         "codex_session_file_discovery_accepts_current_rollout_names",
         &format!("files={files:?}"),
     );
@@ -3376,7 +3419,7 @@ fn codex_response_item_session_parsing_extracts_user_and_tool_events() {
     let tools = extract_session_file_tool_names(&events);
     let users = extract_session_file_user_messages(&events);
 
-    write_test_log(
+    let _log = write_test_log(
         "codex_response_item_session_parsing_extracts_user_and_tool_events",
         &format!("events={events:?}\ntools={tools:?}\nusers={users:?}"),
     );
@@ -3477,7 +3520,7 @@ fn codex_session_parsing_merges_parent_and_sub_agent_rollouts() {
     let tools = extract_session_file_tool_names(&events);
     let users = extract_session_file_user_messages(&events);
 
-    write_test_log(
+    let _log = write_test_log(
         "codex_session_parsing_merges_parent_and_sub_agent_rollouts",
         &format!("events={events:?}\ntools={tools:?}\nusers={users:?}"),
     );
@@ -3488,7 +3531,27 @@ fn codex_session_parsing_merges_parent_and_sub_agent_rollouts() {
 
 #[test]
 fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
+    fn tool_by_id<'a>(
+        scenario: &'a Scenario,
+        tool_call_id: &str,
+    ) -> (usize, &'a ah_scenario_format::ToolUseData) {
+        scenario
+            .timeline
+            .iter()
+            .enumerate()
+            .find_map(|(index, tagged)| {
+                let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
+                    return None;
+                };
+                (agent_tool_use.tool_call_id.as_deref() == Some(tool_call_id))
+                    .then_some((index, agent_tool_use))
+            })
+            .unwrap_or_else(|| panic!("{tool_call_id} tool use should exist"))
+    }
+
     let scenario_path = scenarios_dir().join("codex_all_events.yaml");
+    let scenario_source =
+        std::fs::read_to_string(&scenario_path).expect("read Codex all-events scenario");
     let scenario = Scenario::from_file(&scenario_path).expect("parse Codex all-events scenario");
 
     let codex_sub_agent_prompt_marker = scenario
@@ -3503,20 +3566,37 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         .and_then(|server| server.roles.as_ref())
         .and_then(|roles| roles.get("cleanup_agent"))
         .and_then(|role| role.prompt_contains.as_deref());
-    let sub_agent_tool_steps = scenario
-        .timeline
-        .iter()
-        .filter_map(|tagged| {
-            let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
-                return None;
-            };
-            let tool_call_id = agent_tool_use.tool_call_id.as_deref()?;
-            tool_call_id
-                .starts_with("codex-sub-")
-                .then_some((tagged.role.as_deref(), tool_call_id.to_string()))
-        })
-        .collect::<Vec<_>>();
-    let scripted_tool_steps = scenario
+    let codex_cleanup_agent_hold_until_interrupt = scenario
+        .server
+        .as_ref()
+        .and_then(|server| server.roles.as_ref())
+        .and_then(|roles| roles.get("cleanup_agent"))
+        .and_then(|role| role.hold_until_interrupt);
+    let codex_sub_agent_terminal_barrier = scenario
+        .server
+        .as_ref()
+        .and_then(|server| server.roles.as_ref())
+        .and_then(|roles| roles.get("sub_agent"))
+        .and_then(|role| role.parent_waits_for_terminal_after_tool.as_deref());
+    let codex_cleanup_agent_terminal_barrier = scenario
+        .server
+        .as_ref()
+        .and_then(|server| server.roles.as_ref())
+        .and_then(|roles| roles.get("cleanup_agent"))
+        .and_then(|role| role.parent_waits_for_terminal_after_tool.as_deref());
+    let codex_sub_agent_parent_role = scenario
+        .server
+        .as_ref()
+        .and_then(|server| server.roles.as_ref())
+        .and_then(|roles| roles.get("sub_agent"))
+        .and_then(|role| role.parent_role.as_deref());
+    let codex_cleanup_agent_parent_role = scenario
+        .server
+        .as_ref()
+        .and_then(|server| server.roles.as_ref())
+        .and_then(|roles| roles.get("cleanup_agent"))
+        .and_then(|role| role.parent_role.as_deref());
+    let all_tool_steps = scenario
         .timeline
         .iter()
         .enumerate()
@@ -3525,76 +3605,153 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
                 return None;
             };
             let tool_call_id = agent_tool_use.tool_call_id.as_deref()?;
-            matches!(
+            Some((
+                index,
+                tagged.role.as_deref(),
+                agent_tool_use.tool_name.as_str(),
                 tool_call_id,
+            ))
+        })
+        .collect::<Vec<_>>();
+    let exact_tool_membership = all_tool_steps
+        .iter()
+        .map(|(_, role, tool_name, tool_call_id)| (*tool_call_id, (*role, *tool_name)))
+        .collect::<BTreeMap<_, _>>();
+    let expected_tool_membership = BTreeMap::from([
+        ("codex-read-config", (Some("main_agent"), "readFile")),
+        ("codex-read-lib", (Some("main_agent"), "readFile")),
+        ("codex-write-validate", (Some("main_agent"), "writeFile")),
+        ("codex-write-lib", (Some("main_agent"), "writeFile")),
+        ("codex-run-clippy", (Some("main_agent"), "runCmd")),
+        ("codex-check-format", (Some("main_agent"), "runCmd")),
+        ("codex-task-tests", (Some("main_agent"), "task")),
+        (
+            "codex-parent-ready-after-spawn",
+            (Some("main_agent"), "runCmd"),
+        ),
+        ("codex-wait-tests", (Some("main_agent"), "wait_agent")),
+        ("codex-sub-read-validate", (Some("sub_agent"), "readFile")),
+        ("codex-sub-write-tests", (Some("sub_agent"), "writeFile")),
+        ("codex-sub-run-tests", (Some("sub_agent"), "runCmd")),
+        ("codex-task-cleanup", (Some("main_agent"), "task")),
+        ("codex-cleanup-arm", (Some("cleanup_agent"), "runCmd")),
+        (
+            "codex-interrupt-tests",
+            (Some("main_agent"), "interrupt_agent"),
+        ),
+    ]);
+    let main_tool_ids = all_tool_steps
+        .iter()
+        .filter(|(_, role, _, _)| *role == Some("main_agent"))
+        .map(|(_, _, _, tool_call_id)| *tool_call_id)
+        .collect::<Vec<_>>();
+    let cleanup_agent_tool_ids = all_tool_steps
+        .iter()
+        .filter(|(_, role, _, _)| *role == Some("cleanup_agent"))
+        .map(|(_, _, _, tool_call_id)| *tool_call_id)
+        .collect::<Vec<_>>();
+    let sub_agent_tool_ids = all_tool_steps
+        .iter()
+        .filter(|(_, role, _, _)| *role == Some("sub_agent"))
+        .map(|(_, _, _, tool_call_id)| *tool_call_id)
+        .collect::<Vec<_>>();
+    let scripted_tool_steps = all_tool_steps
+        .iter()
+        .filter(|(_, _, _, tool_call_id)| {
+            matches!(
+                *tool_call_id,
                 "codex-task-tests"
+                    | "codex-parent-ready-after-spawn"
                     | "codex-sub-read-validate"
                     | "codex-sub-write-tests"
                     | "codex-sub-run-tests"
                     | "codex-wait-tests"
-                    | "codex-await-tests-complete"
                     | "codex-task-cleanup"
+                    | "codex-cleanup-arm"
                     | "codex-interrupt-tests"
             )
-            .then_some((index, tagged.role.as_deref(), tool_call_id.to_string()))
         })
+        .map(|(index, role, _, tool_call_id)| (*index, *role, *tool_call_id))
         .collect::<Vec<_>>();
-    let wait_tool = scenario.timeline.iter().find_map(|tagged| {
-        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
-            return None;
-        };
-        (agent_tool_use.tool_call_id.as_deref() == Some("codex-wait-tests"))
-            .then_some(agent_tool_use)
-    });
-    let completion_tool = scenario.timeline.iter().find_map(|tagged| {
-        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
-            return None;
-        };
-        (agent_tool_use.tool_call_id.as_deref() == Some("codex-await-tests-complete"))
-            .then_some(agent_tool_use)
-    });
-    let sub_run_tool = scenario.timeline.iter().find_map(|tagged| {
-        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
-            return None;
-        };
-        (agent_tool_use.tool_call_id.as_deref() == Some("codex-sub-run-tests"))
-            .then_some(agent_tool_use)
-    });
-    let spawn_tool = scenario.timeline.iter().find_map(|tagged| {
-        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
-            return None;
-        };
-        (agent_tool_use.tool_call_id.as_deref() == Some("codex-task-tests"))
-            .then_some(agent_tool_use)
-    });
-    let cleanup_spawn_tool = scenario.timeline.iter().find_map(|tagged| {
-        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
-            return None;
-        };
-        (agent_tool_use.tool_call_id.as_deref() == Some("codex-task-cleanup"))
-            .then_some(agent_tool_use)
-    });
-    let interrupt_tool = scenario.timeline.iter().find_map(|tagged| {
-        let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event else {
-            return None;
-        };
-        (agent_tool_use.tool_call_id.as_deref() == Some("codex-interrupt-tests"))
-            .then_some(agent_tool_use)
-    });
 
-    write_test_log(
+    let (verification_index, verification_tool) = tool_by_id(&scenario, "codex-run-clippy");
+    let (spawn_index, spawn_tool) = tool_by_id(&scenario, "codex-task-tests");
+    let (parent_ready_index, parent_ready_tool) =
+        tool_by_id(&scenario, "codex-parent-ready-after-spawn");
+    let (wait_index, wait_tool) = tool_by_id(&scenario, "codex-wait-tests");
+    let (_, sub_run_tool) = tool_by_id(&scenario, "codex-sub-run-tests");
+    let (cleanup_spawn_index, cleanup_spawn_tool) = tool_by_id(&scenario, "codex-task-cleanup");
+    let (cleanup_arm_index, cleanup_arm_tool) = tool_by_id(&scenario, "codex-cleanup-arm");
+    let (interrupt_index, interrupt_tool) = tool_by_id(&scenario, "codex-interrupt-tests");
+    let cleanup_terminal_index = scenario
+        .timeline
+        .iter()
+        .enumerate()
+        .find_map(|(index, tagged)| {
+            (tagged.role.as_deref() == Some("cleanup_agent")
+                && matches!(&tagged.event, TimelineEvent::LlmResponse { .. }))
+            .then_some(index)
+        })
+        .expect("cleanup agent terminal response should exist");
+    let cleanup_complete_index = scenario
+        .timeline
+        .iter()
+        .enumerate()
+        .find_map(|(index, tagged)| {
+            (tagged.role.as_deref() == Some("cleanup_agent")
+                && matches!(&tagged.event, TimelineEvent::Complete { complete: true }))
+            .then_some(index)
+        })
+        .expect("cleanup agent completion should exist");
+    let verification_command = verification_tool
+        .args
+        .get("cmd")
+        .and_then(|value| value.as_str())
+        .expect("verification step requires a shell command");
+    let parent_ready_command = parent_ready_tool
+        .args
+        .get("cmd")
+        .and_then(|value| value.as_str())
+        .expect("parent-ready synchronization requires a shell command");
+    let sub_run_command = sub_run_tool
+        .args
+        .get("cmd")
+        .and_then(|value| value.as_str())
+        .expect("sub-agent test step requires a shell command");
+    let cleanup_arm_command = cleanup_arm_tool
+        .args
+        .get("cmd")
+        .and_then(|value| value.as_str())
+        .expect("cleanup arm requires a shell command");
+
+    let _log = write_test_log(
         "codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits",
         &format!(
             "codex_sub_agent_prompt_marker={codex_sub_agent_prompt_marker:?}\n\
              codex_cleanup_agent_prompt_marker={codex_cleanup_agent_prompt_marker:?}\n\
-             sub_agent_tool_steps={sub_agent_tool_steps:?}\n\
+             codex_cleanup_agent_hold_until_interrupt={codex_cleanup_agent_hold_until_interrupt:?}\n\
+             codex_sub_agent_terminal_barrier={codex_sub_agent_terminal_barrier:?}\n\
+             codex_cleanup_agent_terminal_barrier={codex_cleanup_agent_terminal_barrier:?}\n\
+             codex_sub_agent_parent_role={codex_sub_agent_parent_role:?}\n\
+             codex_cleanup_agent_parent_role={codex_cleanup_agent_parent_role:?}\n\
+             all_tool_steps={all_tool_steps:?}\n\
+             exact_tool_membership={exact_tool_membership:?}\n\
+             main_tool_ids={main_tool_ids:?}\n\
+             sub_agent_tool_ids={sub_agent_tool_ids:?}\n\
+             cleanup_agent_tool_ids={cleanup_agent_tool_ids:?}\n\
              scripted_tool_steps={scripted_tool_steps:?}\n\
              spawn_tool={spawn_tool:?}\n\
              cleanup_spawn_tool={cleanup_spawn_tool:?}\n\
+             cleanup_arm_tool={cleanup_arm_tool:?}\n\
              wait_tool={wait_tool:?}\n\
-             completion_tool={completion_tool:?}\n\
+             parent_ready_tool={parent_ready_tool:?}\n\
              sub_run_tool={sub_run_tool:?}\n\
-             interrupt_tool={interrupt_tool:?}"
+             interrupt_tool={interrupt_tool:?}\n\
+             verification_command={verification_command:?}\n\
+             parent_ready_command={parent_ready_command:?}\n\
+             sub_run_command={sub_run_command:?}\n\
+             cleanup_arm_command={cleanup_arm_command:?}\n\
+             scenario_source:\n{scenario_source}"
         ),
     );
 
@@ -3606,36 +3763,96 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
     assert_eq!(
         codex_cleanup_agent_prompt_marker,
         Some("You are a disposable sub-agent. Wait for cancellation."),
-        "Codex cancellation probes must route to a disposable child cursor"
+        "Codex cancellation probes must route by the delegated disposable-child prompt"
     );
     assert_eq!(
-        sub_agent_tool_steps,
+        codex_cleanup_agent_hold_until_interrupt,
+        Some(true),
+        "the disposable child must remain held until the parent serves interrupt_agent"
+    );
+    assert_eq!(
+        codex_sub_agent_terminal_barrier,
+        Some("codex-task-tests"),
+        "the worker terminal barrier must correlate the validation spawn result by stable ID"
+    );
+    assert_eq!(
+        codex_cleanup_agent_terminal_barrier,
+        Some("codex-task-cleanup"),
+        "the cleanup terminal barrier must correlate the disposable-child spawn result by stable ID"
+    );
+    assert_eq!(
+        codex_sub_agent_parent_role,
+        Some("main_agent"),
+        "the worker barrier must reject cumulative spawn history from sibling roles"
+    );
+    assert_eq!(
+        codex_cleanup_agent_parent_role,
+        Some("main_agent"),
+        "the cleanup barrier must be owned by the main-agent role"
+    );
+    assert_eq!(
+        all_tool_steps.len(),
+        15,
+        "Codex all-events must retain exactly 15 tool events"
+    );
+    assert_eq!(
+        exact_tool_membership.len(),
+        all_tool_steps.len(),
+        "every Codex tool event must have a unique stable id"
+    );
+    assert_eq!(
+        exact_tool_membership, expected_tool_membership,
+        "Codex all-events role/tool/id membership must remain exact"
+    );
+    assert_eq!(
+        main_tool_ids,
         vec![
-            (Some("sub_agent"), "codex-sub-read-validate".to_string()),
-            (Some("sub_agent"), "codex-sub-write-tests".to_string()),
-            (Some("sub_agent"), "codex-sub-run-tests".to_string()),
+            "codex-read-config",
+            "codex-read-lib",
+            "codex-write-validate",
+            "codex-write-lib",
+            "codex-run-clippy",
+            "codex-check-format",
+            "codex-task-tests",
+            "codex-parent-ready-after-spawn",
+            "codex-wait-tests",
+            "codex-task-cleanup",
+            "codex-interrupt-tests",
         ],
-        "Codex sub-agent tool calls must remain on the sub-agent cursor"
+        "parent tools must preserve spawn -> parent-ready -> wait ordering"
     );
-    let scripted_tool_roles = scripted_tool_steps
-        .iter()
-        .map(|(_, role, tool_call_id)| (*role, tool_call_id.as_str()))
-        .collect::<Vec<_>>();
     assert_eq!(
-        scripted_tool_roles,
+        sub_agent_tool_ids,
+        vec![
+            "codex-sub-read-validate",
+            "codex-sub-write-tests",
+            "codex-sub-run-tests",
+        ],
+        "worker tools must remain on the sub-agent cursor in read -> write -> final-test order"
+    );
+    assert_eq!(
+        cleanup_agent_tool_ids,
+        vec!["codex-cleanup-arm"],
+        "the disposable child must run exactly one successful arm tool before its held terminal response"
+    );
+    assert_eq!(
+        scripted_tool_steps
+            .iter()
+            .map(|(_, role, tool_call_id)| (*role, *tool_call_id))
+            .collect::<Vec<_>>(),
         vec![
             (Some("main_agent"), "codex-task-tests"),
+            (Some("main_agent"), "codex-parent-ready-after-spawn"),
             (Some("main_agent"), "codex-wait-tests"),
-            (Some("main_agent"), "codex-await-tests-complete"),
             (Some("sub_agent"), "codex-sub-read-validate"),
             (Some("sub_agent"), "codex-sub-write-tests"),
             (Some("sub_agent"), "codex-sub-run-tests"),
             (Some("main_agent"), "codex-task-cleanup"),
+            (Some("cleanup_agent"), "codex-cleanup-arm"),
             (Some("main_agent"), "codex-interrupt-tests"),
         ],
         "Parent Codex must synchronize with the worker, then interrupt only disposable live work"
     );
-    let spawn_tool = spawn_tool.expect("codex-task-tests tool use should exist");
     assert_eq!(spawn_tool.tool_name, "task");
     assert_eq!(
         spawn_tool.args.get("task_name").and_then(|value| value.as_str()),
@@ -3651,7 +3868,6 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         !spawn_tool.args.contains_key("fork_context"),
         "the removed boolean fork_context argument must not be scripted"
     );
-    let cleanup_spawn_tool = cleanup_spawn_tool.expect("codex-task-cleanup tool use should exist");
     assert_eq!(cleanup_spawn_tool.tool_name, "task");
     assert_eq!(
         cleanup_spawn_tool.args.get("task_name").and_then(|value| value.as_str()),
@@ -3663,7 +3879,26 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         Some("none"),
         "the disposable cancellation probe must not inherit worker context"
     );
-    let wait_tool = wait_tool.expect("codex-wait-tests tool use should exist");
+    assert!(
+        verification_index < spawn_index
+            && spawn_index < parent_ready_index
+            && parent_ready_index < wait_index,
+        "the parent checkpoint must be reset before spawn and published after the terminal-gated spawn result but before wait_agent"
+    );
+    assert!(
+        verification_command.contains("rm -f .codex-parent-ready-after-spawn"),
+        "the pre-spawn verification must clear stale parent-ready handshake state"
+    );
+    assert_eq!(parent_ready_tool.tool_name, "runCmd");
+    assert!(
+        parent_ready_command.contains("codex-task-tests worker terminal observed by parent")
+            && parent_ready_command.contains("> .codex-parent-ready-after-spawn"),
+        "the post-barrier parent command must publish explicit lifecycle evidence"
+    );
+    assert!(
+        !parent_ready_command.contains("sleep") && !parent_ready_command.contains("while"),
+        "parent readiness must be a causal marker publication, not a timing delay"
+    );
     assert_eq!(wait_tool.tool_name, "wait_agent");
     assert_eq!(
         wait_tool.args.len(),
@@ -3676,28 +3911,80 @@ fn codex_all_events_sub_agent_tools_use_sub_agent_cursor_and_parent_waits() {
         Some(30000),
         "wait_agent should allow the child session enough time to finish"
     );
-    let completion_command = completion_tool
-        .expect("codex-await-tests-complete tool use should exist")
-        .args
-        .get("cmd")
-        .and_then(|value| value.as_str())
-        .expect("completion synchronization requires a shell command");
     assert!(
-        completion_command.contains(".codex-validation-tests-complete")
-            && completion_command.contains("-lt 300"),
-        "parent synchronization must wait for the bounded worker completion marker"
+        wait_tool
+            .result
+            .as_ref()
+            .and_then(|value| value.as_str())
+            .is_some_and(|result| result.contains("${spawn_agent_id:codex-task-tests}")),
+        "wait_agent must consume the exact validation worker spawned by codex-task-tests"
     );
-    let sub_run_command = sub_run_tool
-        .expect("codex-sub-run-tests tool use should exist")
-        .args
-        .get("cmd")
-        .and_then(|value| value.as_str())
-        .expect("sub-agent test step requires a shell command");
     assert!(
-        sub_run_command.contains("touch .codex-validation-tests-complete"),
-        "the worker must publish its completion marker after its final tool step"
+        sub_run_command.contains("cat <<'EOF'")
+            && sub_run_command.contains("test result: ok. 3 passed; 0 failed; 0 ignored")
+            && !sub_run_command.contains(".codex-parent-ready-after-spawn")
+            && !sub_run_command.contains("sleep")
+            && !sub_run_command.contains("while")
+            && !sub_run_command.contains("timeout"),
+        "the worker final command must provide test evidence without timing or filesystem polling"
     );
-    let interrupt_tool = interrupt_tool.expect("codex-interrupt-tests tool use should exist");
+    assert!(
+        !scenario_source.contains("terminalResponseDelayMs")
+            && !scenario_source.contains("terminal_response_delay_ms")
+            && !scenario_source.contains("holdTerminalUntilWaitAgent")
+            && scenario_source.contains("parentWaitsForTerminalAfterTool: codex-task-tests")
+            && scenario_source.matches("parentRole: main_agent").count() == 2,
+        "worker synchronization must use the causal role-terminal barrier without delays"
+    );
+    assert!(
+        !scenario_source.contains(".codex-validation-tests-complete")
+            && !scenario_source.contains("codex-await-tests-complete"),
+        "the obsolete worker-completion marker and parent waiter must be removed"
+    );
+    assert!(
+        cleanup_spawn_index < cleanup_arm_index
+            && cleanup_arm_index < cleanup_terminal_index
+            && cleanup_terminal_index < cleanup_complete_index
+            && cleanup_complete_index < interrupt_index,
+        "the cleanup child must arm, return its ToolResult, and reach the held terminal response before the parent interrupt turn"
+    );
+    assert_eq!(cleanup_arm_tool.tool_name, "runCmd");
+    assert_eq!(cleanup_arm_tool.status.as_deref(), Some("ok"));
+    assert!(
+        cleanup_arm_tool
+            .result
+            .as_ref()
+            .and_then(|value| value.as_str())
+            .is_some_and(|result| {
+                result.contains("cleanup child armed")
+                    && result.contains("awaiting parent interrupt")
+            }),
+        "the cleanup arm must return useful successful output before the child terminal turn"
+    );
+    let cleanup_arm_execution = cleanup_arm_tool
+        .tool_execution
+        .as_ref()
+        .expect("cleanup arm requires explicit successful execution timing");
+    assert_eq!(cleanup_arm_execution.events.len(), 1);
+    assert_eq!(cleanup_arm_execution.events[0].kind, "completion");
+    assert_eq!(cleanup_arm_execution.events[0].exit_code, Some(0));
+    assert!(
+        cleanup_arm_execution.events[0].time_ms.is_some_and(|time_ms| time_ms <= 1000),
+        "cleanup arm must complete quickly without relying on cancellation timing"
+    );
+    assert!(
+        cleanup_arm_command.contains("cleanup child armed; awaiting parent interrupt")
+            && !cleanup_arm_command.contains("sleep")
+            && !cleanup_arm_command.contains("while")
+            && !cleanup_arm_command.contains("timeout")
+            && !cleanup_arm_command.contains("interrupt_agent")
+            && !cleanup_arm_command.contains(".codex-"),
+        "cleanup arm must use the released clients' supported shell tool without timing or recursive orchestration"
+    );
+    assert!(
+        !scenario_source.contains("codex-pre-handoff-checkpoint"),
+        "the cleanup arm replaces only the obsolete pre-handoff checkpoint"
+    );
     assert_eq!(interrupt_tool.tool_name, "interrupt_agent");
     assert_eq!(
         interrupt_tool.args.get("target"),
@@ -3741,7 +4028,7 @@ fn claude_all_events_sub_agent_tools_are_sequential_turns() {
         })
         .collect::<Vec<_>>();
 
-    write_test_log(
+    let _log = write_test_log(
         "claude_all_events_sub_agent_tools_are_sequential_turns",
         &format!("sub_agent_tool_steps={sub_agent_tool_steps:?}"),
     );
@@ -3782,7 +4069,7 @@ fn codex_agreement_workspace_matches_all_events_scenario() {
     let fmt_output =
         Command::new("cargo").args(["fmt", "--check"]).current_dir(&workspace).output();
 
-    write_test_log(
+    let _log = write_test_log(
         "codex_agreement_workspace_matches_all_events_scenario",
         &format!(
             "Cargo.toml=\n{cargo_toml}\n\nsrc/lib.rs=\n{lib_rs}\n\ncargo fmt --check={fmt_output:?}"
@@ -3830,7 +4117,7 @@ fn text_processor_agreement_workspace_is_cargo_standalone_when_nested() {
         .output()
         .expect("run cargo metadata");
 
-    write_test_log(
+    let _log = write_test_log(
         "text_processor_agreement_workspace_is_cargo_standalone_when_nested",
         &format!("Cargo.toml=\n{cargo_toml}\n\ncargo metadata={metadata_output:?}"),
     );
@@ -3876,7 +4163,7 @@ fn ahr_user_message_evidence_includes_spawn_agent_message() {
 
     let messages = extract_ahr_user_message_evidence(&events);
 
-    write_test_log(
+    let _log = write_test_log(
         "ahr_user_message_evidence_includes_spawn_agent_message",
         &format!("messages={messages:?}"),
     );
@@ -3906,7 +4193,7 @@ fn ahr_user_message_evidence_does_not_duplicate_spawn_message_captured_as_user_i
 
     let messages = extract_ahr_user_message_evidence(&events);
 
-    write_test_log(
+    let _log = write_test_log(
         "ahr_user_message_evidence_does_not_duplicate_spawn_message_captured_as_user_input",
         &format!("messages={messages:?}"),
     );
@@ -3967,7 +4254,7 @@ Note: Prefer using relative paths over absolute paths as tool call args when pos
     let ahr_agreement_messages =
         normalize_user_messages_for_ahr_agreement(AgentSoftware::Grok, ahr_raw_messages.clone());
 
-    write_test_log(
+    let _log = write_test_log(
         "grok_ahr_agreement_ignores_synthetic_user_info_preamble",
         &format!(
             "native_raw={raw_messages:?}\n\
@@ -3992,7 +4279,7 @@ fn codex_ahr_agreement_ignores_synthetic_turn_aborted_marker() {
     let agreement_messages =
         normalize_user_messages_for_ahr_agreement(AgentSoftware::Codex, raw_messages.clone());
 
-    write_test_log(
+    let _log = write_test_log(
         "codex_ahr_agreement_ignores_synthetic_turn_aborted_marker",
         &format!("raw={raw_messages:?}\nagreement={agreement_messages:?}"),
     );
@@ -4022,7 +4309,7 @@ fn codex_ahr_agreement_canonicalizes_async_subagent_notifications() {
     let ahr_agreement =
         normalize_user_messages_for_ahr_agreement(AgentSoftware::Codex, ahr_messages);
 
-    write_test_log(
+    let _log = write_test_log(
         "codex_ahr_agreement_canonicalizes_async_subagent_notifications",
         &format!("native={native_agreement:?}\nahr={ahr_agreement:?}"),
     );
@@ -4050,7 +4337,7 @@ fn codex_concurrent_tool_agreement_uses_exact_identity_multisets() {
     let mut missing_ahr = reordered_ahr.clone();
     missing_ahr.remove(0);
 
-    write_test_log(
+    let _log = write_test_log(
         "codex_concurrent_tool_agreement_uses_exact_identity_multisets",
         &format!("native={native:?}\nreordered_ahr={reordered_ahr:?}\nmissing_ahr={missing_ahr:?}"),
     );
@@ -4135,7 +4422,7 @@ fn claude_native_session_parsing_merges_parent_and_sub_agent_files_by_timestamp(
         parse_claude_session_files(&[parent, sub_agent]).expect("parse merged Claude files");
     let tools = extract_session_file_tool_names(&events);
 
-    write_test_log(
+    let _log = write_test_log(
         "claude_native_session_parsing_merges_parent_and_sub_agent_files_by_timestamp",
         &format!("tools={tools:?}"),
     );
@@ -4153,7 +4440,7 @@ fn opencode_all_events_expected_tool_sequence_has_nine_native_tools() {
     let native_names =
         expected.iter().map(|tool| tool.native_tool_name.as_str()).collect::<Vec<_>>();
 
-    write_test_log(
+    let _log = write_test_log(
         "opencode_all_events_expected_tool_sequence_has_nine_native_tools",
         &format!("expected={expected:?}\nnative_names={native_names:?}"),
     );
@@ -4188,7 +4475,7 @@ fn expected_tool_evidence_rejects_glob_read_subset_for_opencode_all_events() {
         );
     });
 
-    write_test_log(
+    let _log = write_test_log(
         "expected_tool_evidence_rejects_glob_read_subset_for_opencode_all_events",
         &format!(
             "expected={expected:?}\nobserved={observed:?}\nrejected={}",
@@ -4225,7 +4512,7 @@ fn expected_tool_evidence_rejects_extra_opencode_tool_events() {
         );
     });
 
-    write_test_log(
+    let _log = write_test_log(
         "expected_tool_evidence_rejects_extra_opencode_tool_events",
         &format!(
             "expected={expected:?}\nobserved={observed:?}\nrejected={}",
@@ -4270,7 +4557,7 @@ fn multi_role_agreement_scenarios_use_main_agent_api_key() {
         AgentType::Grok,
     ));
 
-    write_test_log(
+    let _log = write_test_log(
         "multi_role_agreement_scenarios_use_main_agent_api_key",
         &format!(
             "claude_key={claude_key}\ncodex_key={codex_key}\nopencode_key={opencode_key}\ngrok_key={grok_key}"

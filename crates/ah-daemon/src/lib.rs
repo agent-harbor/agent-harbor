@@ -17,6 +17,8 @@ pub mod port;
 pub mod recorder;
 pub mod rpc;
 pub mod spawn;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod uploader;
 pub mod vault_sync;
 
