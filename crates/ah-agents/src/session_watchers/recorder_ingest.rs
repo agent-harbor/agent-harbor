@@ -141,9 +141,8 @@ fn native_session_file_identity(path: &Path, _metadata: &Metadata) -> NativeSess
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `file` owns the handle and outlives the call, and `info` is a
     // live, correctly sized, properly aligned out-parameter.
-    let queried = unsafe {
-        GetFileInformationByHandle(HANDLE(file.as_raw_handle() as isize), &raw mut info)
-    };
+    let queried =
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle() as isize), &raw mut info) };
     if queried.is_err() {
         return NativeSessionFileIdentity::default();
     }
@@ -757,7 +756,8 @@ mod tests {
     /// degrading to a constant — which would disable rotation detection.
     #[test]
     fn native_file_identity_distinguishes_files_and_is_stable() -> Result<()> {
-        let log = RecorderIngestTestLog::new("native-file-identity-distinguishes-files-and-is-stable")?;
+        let log =
+            RecorderIngestTestLog::new("native-file-identity-distinguishes-files-and-is-stable")?;
         let temp = tempfile::TempDir::new().context("create identity fixture directory")?;
         let first_path = temp.path().join("rollout-first.jsonl");
         let second_path = temp.path().join("rollout-second.jsonl");
