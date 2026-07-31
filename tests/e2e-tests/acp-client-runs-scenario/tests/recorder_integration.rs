@@ -20,6 +20,10 @@ use acp_client_runs_scenario::prerequisites::verify_ah_agent_record_available;
 use acp_client_runs_scenario::recorder_handle::{
     RecorderBuilder, RecorderOptions, SnapshotResponse,
 };
+// Only the `#[cfg(unix)]` process-tree teardown tests below use `.with_context`
+// (they drive POSIX signals), so an ungated import is dead on Windows and trips
+// `-D unused-imports`.
+#[cfg(unix)]
 use anyhow::Context;
 use std::path::PathBuf;
 use tracing::warn;

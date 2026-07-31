@@ -61,44 +61,101 @@ struct NativeSessionFileState {
     identity: NativeSessionFileIdentity,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Filesystem-assigned identity of a session file, used *only* for equality:
+/// an inequality means the path now names a different byte stream (log
+/// rotation / atomic replace) rather than an appended-to one. `len` and
+/// `modified` are deliberately kept out of it — a rotation can reproduce both.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct NativeSessionFileIdentity {
     primary: u64,
     secondary: u64,
 }
 
 impl NativeSessionFileState {
-    fn from_metadata(metadata: &Metadata) -> Self {
+    /// The path is required in addition to the metadata because the Windows
+    /// identity can only be obtained from an open handle (see
+    /// [`native_session_file_identity`]).
+    fn from_path_and_metadata(path: &Path, metadata: &Metadata) -> Self {
         Self {
             len: metadata.len(),
             modified: metadata.modified().ok(),
-            identity: native_session_file_identity(metadata),
+            identity: native_session_file_identity(path, metadata),
         }
     }
 }
 
 #[cfg(unix)]
-fn native_session_file_identity(metadata: &Metadata) -> NativeSessionFileIdentity {
+fn native_session_file_identity(_path: &Path, metadata: &Metadata) -> NativeSessionFileIdentity {
     use std::os::unix::fs::MetadataExt as _;
 
+    // `(st_dev, st_ino)` is already carried by the `stat` we performed, so no
+    // extra syscall is needed here.
     NativeSessionFileIdentity {
         primary: metadata.dev(),
         secondary: metadata.ino(),
     }
 }
 
+/// Windows counterpart of `(st_dev, st_ino)`:
+/// `(dwVolumeSerialNumber, nFileIndexHigh:nFileIndexLow)` from
+/// [`GetFileInformationByHandle`].
+///
+/// # Why the raw Win32 call instead of `std::os::windows::fs::MetadataExt`
+///
+/// `MetadataExt::volume_serial_number()` and `MetadataExt::file_index()` expose
+/// exactly these fields, but both are nightly-only behind the
+/// `windows_by_handle` library feature (tracking issue
+/// <https://github.com/rust-lang/rust/issues/63010>, open since 2019 — they
+/// return `None` unless the `Metadata` came from an open handle, which
+/// `std::fs::metadata` does not guarantee). Using them makes the whole crate
+/// fail to compile on stable with `error[E0658]`. Do **not** "simplify" this
+/// back to `MetadataExt`; go through the documented Win32 API instead.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfileinformationbyhandle>
+///
+/// The handle is opened with zero desired access (metadata query only, so no
+/// read permission is required) and `FILE_FLAG_BACKUP_SEMANTICS`, which is what
+/// permits opening directories as well as regular files. `std`'s default share
+/// mode (read | write | delete) is kept so the observed agent can still rotate
+/// or delete the file while we look at it.
+///
+/// On any failure we fall back to a zeroed identity, which reproduces the
+/// previous `unwrap_or_default()` behaviour exactly.
 #[cfg(windows)]
-fn native_session_file_identity(metadata: &Metadata) -> NativeSessionFileIdentity {
-    use std::os::windows::fs::MetadataExt as _;
+fn native_session_file_identity(path: &Path, _metadata: &Metadata) -> NativeSessionFileIdentity {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+    };
+
+    let Ok(file) = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+    else {
+        return NativeSessionFileIdentity::default();
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` owns the handle and outlives the call, and `info` is a
+    // live, correctly sized, properly aligned out-parameter.
+    let queried = unsafe {
+        GetFileInformationByHandle(HANDLE(file.as_raw_handle() as isize), &raw mut info)
+    };
+    if queried.is_err() {
+        return NativeSessionFileIdentity::default();
+    }
 
     NativeSessionFileIdentity {
-        primary: u64::from(metadata.volume_serial_number().unwrap_or_default()),
-        secondary: metadata.file_index().unwrap_or_default(),
+        primary: u64::from(info.dwVolumeSerialNumber),
+        secondary: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn native_session_file_identity(metadata: &Metadata) -> NativeSessionFileIdentity {
+fn native_session_file_identity(_path: &Path, metadata: &Metadata) -> NativeSessionFileIdentity {
     let created = metadata
         .created()
         .ok()
@@ -286,9 +343,9 @@ pub fn capture_native_session_watch_baseline(
     let files = found
         .into_iter()
         .filter_map(|path| {
-            std::fs::metadata(&path)
-                .ok()
-                .map(|metadata| (path, NativeSessionFileState::from_metadata(&metadata)))
+            let metadata = std::fs::metadata(&path).ok()?;
+            let state = NativeSessionFileState::from_path_and_metadata(&path, &metadata);
+            Some((path, state))
         })
         .collect();
     NativeSessionWatchBaseline { files }
@@ -389,7 +446,7 @@ async fn run_watch_loop(
             let Ok(metadata) = std::fs::metadata(&session_file) else {
                 continue;
             };
-            let current = NativeSessionFileState::from_metadata(&metadata);
+            let current = NativeSessionFileState::from_path_and_metadata(&session_file, &metadata);
             let minimum_offset = match baseline.files.get(&session_file) {
                 None => 0,
                 Some(previous) if previous != &current => {
@@ -691,6 +748,60 @@ mod tests {
         Ok(())
     }
 
+    /// The filesystem identity is the only thing standing between "the agent
+    /// appended to its rollout" and "the rollout was rotated away and a new
+    /// file took its name". It must therefore be *discriminating* (two distinct
+    /// files never collide) and *stable* (the same file observed twice compares
+    /// equal). This pins both halves on every platform, and in particular
+    /// guards the Windows `GetFileInformationByHandle` path against silently
+    /// degrading to a constant — which would disable rotation detection.
+    #[test]
+    fn native_file_identity_distinguishes_files_and_is_stable() -> Result<()> {
+        let log = RecorderIngestTestLog::new("native-file-identity-distinguishes-files-and-is-stable")?;
+        let temp = tempfile::TempDir::new().context("create identity fixture directory")?;
+        let first_path = temp.path().join("rollout-first.jsonl");
+        let second_path = temp.path().join("rollout-second.jsonl");
+        // Byte-identical contents, written back to back: `len` and `modified`
+        // may well coincide, so only a real filesystem identity can tell these
+        // two files apart.
+        let contents = codex_user_message("identity fixture");
+        std::fs::write(&first_path, &contents).context("write first identity fixture")?;
+        std::fs::write(&second_path, &contents).context("write second identity fixture")?;
+
+        let identity = |path: &Path| -> Result<NativeSessionFileIdentity> {
+            let metadata =
+                std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+            Ok(NativeSessionFileState::from_path_and_metadata(path, &metadata).identity)
+        };
+
+        let first = identity(&first_path)?;
+        let first_again = identity(&first_path)?;
+        let second = identity(&second_path)?;
+        log.append(format!(
+            "first={first:?} first_again={first_again:?} second={second:?}"
+        ))?;
+
+        anyhow::ensure!(
+            first != NativeSessionFileIdentity::default(),
+            "native file identity is unavailable (zeroed) for {}: {first:?}; {}",
+            first_path.display(),
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            first == first_again,
+            "the same file yielded two identities: {first:?} vs {first_again:?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            first != second,
+            "two distinct files share a filesystem identity, so a rotated \
+             session file would be mistaken for an appended one: {first:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     /// Atomic replacement is a new byte stream even when the path and length
     /// resemble a baseline file. Its events must be forwarded from byte zero.
     #[test]
@@ -701,10 +812,12 @@ mod tests {
         let replacement_path = temp.path().join("replacement.jsonl");
         std::fs::write(&baseline_path, vec![b'a'; 4096]).context("write baseline rollout")?;
         std::fs::write(&replacement_path, vec![b'b'; 8192]).context("write replacement rollout")?;
-        let previous = NativeSessionFileState::from_metadata(
+        let previous = NativeSessionFileState::from_path_and_metadata(
+            &baseline_path,
             &std::fs::metadata(&baseline_path).context("baseline metadata")?,
         );
-        let replacement = NativeSessionFileState::from_metadata(
+        let replacement = NativeSessionFileState::from_path_and_metadata(
+            &replacement_path,
             &std::fs::metadata(&replacement_path).context("replacement metadata")?,
         );
         anyhow::ensure!(
