@@ -9,12 +9,7 @@ import { mkdtemp, mkdir, appendFile, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import {
-  execSync,
-  spawn,
-  type ChildProcess,
-  type ChildProcessWithoutNullStreams,
-} from 'child_process';
+import { execSync, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { createInterface } from 'readline';
 import { resolveElectronExecutable } from './helpers/electron-path';
 

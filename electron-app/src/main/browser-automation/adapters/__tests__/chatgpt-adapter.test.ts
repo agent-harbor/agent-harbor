@@ -1892,8 +1892,10 @@ test.describe('ChatGptAdapter - newChat', () => {
     const inputAfter = await page.$('[data-testid="prompt-textarea"]');
     expect(inputAfter).not.toBeNull();
     if (inputAfter) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const value = await inputAfter.evaluate((el: any) => el.textContent || el.value || '');
+      const value = await inputAfter.evaluate(el => {
+        const valueElement = el as HTMLElement & { value?: string };
+        return valueElement.textContent || valueElement.value || '';
+      });
       expect(value).toBe('');
     }
   });
@@ -2068,7 +2070,6 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
     await adapter.newChat(page.mainFrame());
 
     // Submit a prompt
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     for await (const _event of adapter.submitPrompt(page.mainFrame(), 'User test message')) {
       // Consume all events
     }
@@ -2090,7 +2091,6 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
     await adapter.newChat(page.mainFrame());
 
     // Submit a prompt
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     for await (const _event of adapter.submitPrompt(page.mainFrame(), 'Test prompt')) {
       // Consume all events
     }

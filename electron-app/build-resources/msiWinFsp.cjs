@@ -40,10 +40,11 @@
 //
 // The `.cjs` extension is required: electron-app/package.json declares
 // `type: module`, so a `.js` hook would be parsed as ESM and electron-builder
-// could not `require()` it (same reason customSign.cjs / afterPack.cjs are
+// could not load it (same reason customSign.cjs / afterPack.cjs are
 // `.cjs`).
 
-const fs = require('fs');
+// Electron Builder loads this hook as CommonJS; use the module-scoped loader explicitly.
+const fs = module.require('node:fs');
 
 // Sentinel comment used to (a) make the injection idempotent and (b) let the
 // packaging contract test assert the fragment is present.

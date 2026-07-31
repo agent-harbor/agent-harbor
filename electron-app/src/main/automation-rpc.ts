@@ -47,7 +47,6 @@ function loadDatabaseSyncCtor(): DatabaseSyncCtor | null {
   }
   try {
     const req = createRequire(import.meta.url);
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
     const mod = req('node:sqlite') as { DatabaseSync?: DatabaseSyncCtor };
     cachedDatabaseSyncCtor = mod.DatabaseSync ?? null;
   } catch {
@@ -4389,7 +4388,12 @@ function isValidChromiumCookieName(name: string): boolean {
   if (name === '' || Buffer.byteLength(name, 'utf8') > MAX_CHROMIUM_COOKIE_NAME_BYTES) {
     return false;
   }
-  return !/[\u0000-\u001f\u007f;=]/.test(name);
+  return !Array.from(name).some(character => {
+    const codePoint = character.codePointAt(0);
+    return (
+      codePoint === undefined || codePoint <= 0x1f || codePoint === 0x7f || ';='.includes(character)
+    );
+  });
 }
 
 function isValidChromiumCookieHost(hostKey: string): boolean {

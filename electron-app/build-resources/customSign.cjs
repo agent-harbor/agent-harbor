@@ -14,7 +14,7 @@
 //
 // The `.cjs` extension is required: electron-app/package.json declares
 // `type: module`, so a `.js` file would be parsed as ESM and the
-// `require(...)` calls below would fail to load.
+// `module.require(...)` calls below would fail to load.
 //
 // For local development, electron-builder uses WIN_CSC_LINK and
 // WIN_CSC_KEY_PASSWORD directly (no custom hook needed).
@@ -32,10 +32,11 @@
 //
 // See docs/contributors/how-to-set-up-production-code-signing.md
 
-const { execSync } = require('child_process');
-const path = require('path');
-const fs = require('fs');
-const os = require('os');
+// Electron Builder loads this hook as CommonJS; use the module-scoped loader explicitly.
+const { execSync } = module.require('node:child_process');
+const path = module.require('node:path');
+const fs = module.require('node:fs');
+const os = module.require('node:os');
 
 // Locate the Azure.CodeSigning.Dlib.dll
 function findDlib() {
