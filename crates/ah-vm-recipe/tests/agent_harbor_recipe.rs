@@ -4389,6 +4389,223 @@ fn production_nixos_guest_evaluates_active_fuse_allow_other() {
 }
 
 #[test]
+fn production_webui_csr_builds_offline_with_complete_yarn_cache() {
+    let repo = repo_root();
+    let derivation_output = Command::new("nix")
+        .args(["derivation", "show", ".#webui-csr", ".#webui-csr-deps"])
+        .current_dir(&repo)
+        .output()
+        .expect("evaluate the production WebUI CSR derivations");
+    let build_output = Command::new("nix")
+        .args(["build", "--no-link", ".#webui-csr", ".#webui-csr-deps"])
+        .current_dir(&repo)
+        .output()
+        .expect("build the production WebUI CSR and its Yarn cache");
+    let mut evidence = Vec::new();
+    for (label, output) in [
+        ("nix derivation show", &derivation_output),
+        ("nix build", &build_output),
+    ] {
+        evidence.extend_from_slice(
+            format!("{label}\nstatus: {}\n\nstdout:\n", output.status).as_bytes(),
+        );
+        evidence.extend_from_slice(&output.stdout);
+        evidence.extend_from_slice(b"\n\nstderr:\n");
+        evidence.extend_from_slice(&output.stderr);
+        evidence.extend_from_slice(b"\n\n");
+    }
+    let log = write_test_evidence_log(
+        "production_webui_csr_builds_offline_with_complete_yarn_cache",
+        &evidence,
+    );
+    assert!(
+        derivation_output.status.success(),
+        "production WebUI CSR derivations must evaluate; full output written to {}",
+        log.display()
+    );
+    assert!(
+        build_output.status.success(),
+        "production WebUI CSR must build from the pinned offline Yarn cache; full output written to {}",
+        log.display()
+    );
+
+    let derivations: serde_json::Value = serde_json::from_slice(&derivation_output.stdout)
+        .unwrap_or_else(|error| {
+            panic!(
+                "nix derivation show did not return JSON ({error}); see {}",
+                log.display()
+            )
+        });
+    let derivations = derivations.as_object().unwrap_or_else(|| {
+        panic!(
+            "nix derivation show must return a JSON object; see {}",
+            log.display()
+        )
+    });
+    let find_derivation_env = |name: &str| {
+        derivations
+            .values()
+            .find_map(|derivation| {
+                let env = derivation.get("env")?.as_object()?;
+                (env.get("name")?.as_str()? == name).then_some(env)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "nix derivation show omitted {name}; full output written to {}",
+                    log.display()
+                )
+            })
+    };
+    let csr_env = find_derivation_env("ah-webui-csr");
+    let deps_env = find_derivation_env("ah-webui-csr-deps");
+    let build_phase = csr_env
+        .get("buildPhase")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("CSR derivation omitted buildPhase; see {}", log.display()));
+    let offline_export =
+        build_phase.find("export YARN_ENABLE_NETWORK=false").unwrap_or_else(|| {
+            panic!(
+                "the evaluated production CSR build phase must disable Yarn network access; see {}",
+                log.display()
+            )
+        });
+    let yarn_install = build_phase.find("yarn install --immutable").unwrap_or_else(|| {
+        panic!(
+            "the evaluated production CSR build phase must install immutable dependencies; see {}",
+            log.display()
+        )
+    });
+    assert!(
+        offline_export < yarn_install,
+        "the production CSR build must disable Yarn network access before installation; see {}",
+        log.display()
+    );
+    assert!(
+        !csr_env.contains_key("outputHash"),
+        "the CSR bundle must remain a normal sandboxed derivation, not a network-capable fixed-output derivation; see {}",
+        log.display()
+    );
+    assert_eq!(
+        deps_env.get("outputHashMode").and_then(serde_json::Value::as_str),
+        Some("recursive"),
+        "the Yarn cache must use a recursive fixed-output hash; see {}",
+        log.display()
+    );
+    let csr_path = PathBuf::from(
+        csr_env.get("out").and_then(serde_json::Value::as_str).unwrap_or_else(|| {
+            panic!(
+                "CSR derivation omitted its output path; see {}",
+                log.display()
+            )
+        }),
+    );
+    let deps_path = PathBuf::from(
+        deps_env.get("out").and_then(serde_json::Value::as_str).unwrap_or_else(|| {
+            panic!(
+                "CSR dependency derivation omitted its output path; see {}",
+                log.display()
+            )
+        }),
+    );
+
+    let index_path = csr_path.join("index.html");
+    let index = fs::read_to_string(&index_path).unwrap_or_else(|error| {
+        panic!(
+            "production CSR output is missing readable {}: {error}; see {}",
+            index_path.display(),
+            log.display()
+        )
+    });
+    let entrypoint = index
+        .split("src=\"")
+        .skip(1)
+        .filter_map(|tail| tail.split_once('"').map(|(src, _)| src))
+        .find(|src| src.starts_with("/assets/") && src.ends_with(".js"))
+        .unwrap_or_else(|| {
+            panic!(
+                "production CSR index must reference a generated JavaScript entrypoint; see {}",
+                log.display()
+            )
+        });
+    let entrypoint_path = csr_path.join(entrypoint.trim_start_matches('/'));
+    let entrypoint_size = fs::metadata(&entrypoint_path)
+        .unwrap_or_else(|error| {
+            panic!(
+                "production CSR entrypoint {} is missing: {error}; see {}",
+                entrypoint_path.display(),
+                log.display()
+            )
+        })
+        .len();
+    assert!(
+        entrypoint_size > 0,
+        "production CSR JavaScript entrypoint must not be empty; see {}",
+        log.display()
+    );
+    fn output_tree_stats(path: &Path) -> std::io::Result<(usize, u64)> {
+        let mut files = 0;
+        let mut bytes = 0;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                let (child_files, child_bytes) = output_tree_stats(&entry.path())?;
+                files += child_files;
+                bytes += child_bytes;
+            } else if metadata.is_file() {
+                files += 1;
+                bytes += metadata.len();
+            }
+        }
+        Ok((files, bytes))
+    }
+    let (bundle_files, bundle_bytes) = output_tree_stats(&csr_path).unwrap_or_else(|error| {
+        panic!(
+            "failed to inspect production CSR output {}: {error}; see {}",
+            csr_path.display(),
+            log.display()
+        )
+    });
+    assert!(
+        bundle_files >= 10 && bundle_bytes >= 1024 * 1024,
+        "production CSR bundle must be nontrivial, found {bundle_files} files totaling {bundle_bytes} bytes; see {}",
+        log.display()
+    );
+
+    let yaml_archives: Vec<PathBuf> = fs::read_dir(&deps_path)
+        .unwrap_or_else(|error| {
+            panic!(
+                "failed to inspect production Yarn cache {}: {error}; see {}",
+                deps_path.display(),
+                log.display()
+            )
+        })
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with("yaml-npm-2.9.0-") && name.ends_with(".zip")
+            })
+        })
+        .collect();
+    assert_eq!(
+        yaml_archives.len(),
+        1,
+        "production Yarn cache must contain exactly one yaml@2.9.0 archive, found {yaml_archives:?}; see {}",
+        log.display()
+    );
+    let yaml_size = fs::metadata(&yaml_archives[0])
+        .unwrap_or_else(|error| panic!("failed to stat {}: {error}", yaml_archives[0].display()))
+        .len();
+    assert!(
+        yaml_size >= 1024,
+        "yaml@2.9.0 cache archive must not be empty; see {}",
+        log.display()
+    );
+}
+
+#[test]
 fn nixos_aarch64_base_embeds_aarch64_remote_session_daemon() {
     let repo = repo_root();
     let output = Command::new("nix")
