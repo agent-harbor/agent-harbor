@@ -386,7 +386,10 @@ pub fn attempt_linux_retarget(plan: &LinuxRetargetPlan) -> RetargetAttempt {
 #[allow(clippy::type_complexity)]
 static WINDOWS_RETARGET_HANDLES: std::sync::OnceLock<
     std::sync::Mutex<
-        std::collections::HashMap<String, ah_sandbox_windows::device_map_per_process::DeviceMapHandles>,
+        std::collections::HashMap<
+            String,
+            ah_sandbox_windows::device_map_per_process::DeviceMapHandles,
+        >,
     >,
 > = std::sync::OnceLock::new();
 
@@ -408,8 +411,7 @@ pub fn attempt_windows_retarget(plan: &WindowsRetargetPlan) -> RetargetAttempt {
                 // Insert first, then drop the superseded guard: the new
                 // symlink has already replaced the old name, so the old
                 // guard's close is a pure resource release.
-                let previous = map.insert(key, handles);
-                drop(previous);
+                let _previous = map.insert(key, handles);
             }
             RetargetAttempt::Retargeted(report.message)
         }

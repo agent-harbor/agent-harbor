@@ -9,14 +9,16 @@
 //! git worktrees for efficient workspace management.
 
 use ah_fs_snapshots_traits::{
-    FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotProviderKind,
-    SnapshotRef, WorkingCopyMode,
+    FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotFileScope,
+    SnapshotOptions, SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use tracing::debug;
+
+const MAX_SNAPSHOT_STAGING_ATTEMPTS: usize = 3;
 
 /// Git-based snapshot provider implementation.
 pub struct GitProvider {
@@ -41,6 +43,145 @@ pub struct GitProvider {
 struct ReadonlyMount {
     path: PathBuf,
     shadow_repo: PathBuf,
+}
+
+#[derive(Debug)]
+struct GitStagingFailure {
+    step: GitStagingStep,
+    kind: GitStagingFailureKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GitStagingStep {
+    CreateIndex,
+    ReadTree,
+    Add,
+    WriteTree,
+}
+
+impl GitStagingStep {
+    fn failure_context(self) -> &'static str {
+        match self {
+            Self::CreateIndex => "Failed to create temp index directory",
+            Self::ReadTree => "Failed to initialize index",
+            Self::Add => "Failed to stage changes for snapshot",
+            Self::WriteTree => "Failed to write tree from index",
+        }
+    }
+}
+
+#[derive(Debug)]
+enum GitStagingFailureKind {
+    Io(std::io::Error),
+    Command { status: ExitStatus, stderr: Vec<u8> },
+}
+
+impl GitStagingFailure {
+    fn io(step: GitStagingStep, error: std::io::Error) -> Self {
+        Self {
+            step,
+            kind: GitStagingFailureKind::Io(error),
+        }
+    }
+
+    fn command(step: GitStagingStep, output: Output) -> Self {
+        Self {
+            step,
+            kind: GitStagingFailureKind::Command {
+                status: output.status,
+                stderr: output.stderr,
+            },
+        }
+    }
+
+    fn is_transient_concurrent_file_failure(&self) -> bool {
+        let GitStagingFailureKind::Command { status, stderr } = &self.kind else {
+            return false;
+        };
+
+        git_status_is_sigbus(status)
+            || (self.step == GitStagingStep::Add && git_stderr_is_transient_file_race(stderr))
+    }
+
+    fn into_provider_error(self) -> ah_fs_snapshots_traits::Error {
+        ah_fs_snapshots_traits::Error::provider(self.to_string())
+    }
+}
+
+impl std::fmt::Display for GitStagingFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let context = self.step.failure_context();
+        match &self.kind {
+            GitStagingFailureKind::Io(error) => write!(formatter, "{context}: {error}"),
+            GitStagingFailureKind::Command { status, stderr } => {
+                let stderr = String::from_utf8_lossy(stderr);
+                let stderr = stderr.trim();
+                if stderr.is_empty() {
+                    write!(formatter, "{context}: git exited with {status}")
+                } else {
+                    write!(formatter, "{context}: {stderr} (git exited with {status})")
+                }
+            }
+        }
+    }
+}
+
+fn git_status_is_sigbus(status: &ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+
+        status.signal() == Some(libc::SIGBUS)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
+fn git_stderr_is_transient_file_race(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        let Some(diagnostic) =
+            line.strip_prefix("error: ").or_else(|| line.strip_prefix("fatal: "))
+        else {
+            return false;
+        };
+
+        diagnostic.starts_with("short read while indexing ")
+            || diagnostic.starts_with("unable to write repeatedly vanishing file ")
+            || (diagnostic.ends_with(": no such file or directory")
+                && (diagnostic.starts_with("open(\"")
+                    || diagnostic.starts_with("readlink(\"")
+                    || diagnostic.starts_with("unable to stat '")))
+    })
+}
+
+fn retry_snapshot_staging<F>(mut stage_once: F) -> std::result::Result<String, GitStagingFailure>
+where
+    F: FnMut() -> std::result::Result<String, GitStagingFailure>,
+{
+    for attempt in 1..=MAX_SNAPSHOT_STAGING_ATTEMPTS {
+        match stage_once() {
+            Ok(tree_hash) => return Ok(tree_hash),
+            Err(error)
+                if attempt < MAX_SNAPSHOT_STAGING_ATTEMPTS
+                    && error.is_transient_concurrent_file_failure() =>
+            {
+                debug!(
+                    attempt,
+                    max_attempts = MAX_SNAPSHOT_STAGING_ATTEMPTS,
+                    error = %error,
+                    "Retrying Git snapshot staging after a concurrent file failure"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    unreachable!("the bounded Git snapshot staging loop always returns")
 }
 
 /// Resolve the user cache directory, giving env-var overrides priority over
@@ -495,13 +636,8 @@ impl GitProvider {
         worktree_repo: &Path,
         shadow_repo: &Path,
         label: Option<&str>,
+        options: SnapshotOptions,
     ) -> Result<String> {
-        // Create a temporary index for staging changes
-        let temp_index = tempfile::NamedTempFile::new().map_err(|e| {
-            ah_fs_snapshots_traits::Error::provider(format!("Failed to create temp index: {}", e))
-        })?;
-        let temp_index_path = temp_index.path();
-
         // Get the current HEAD commit from worktree repo
         let head_commit = Self::git_command()
             .args(["rev-parse", "HEAD"])
@@ -521,53 +657,14 @@ impl GitProvider {
 
         let head_commit = String::from_utf8_lossy(&head_commit.stdout).trim().to_string();
 
-        // Initialize the temporary index with the current HEAD tree
-        let read_tree_output = Self::git_command()
-            .args(["read-tree", &head_commit])
-            .current_dir(worktree_repo)
-            .env("GIT_INDEX_FILE", temp_index_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| {
-                ah_fs_snapshots_traits::Error::provider(format!(
-                    "Failed to initialize index: {}",
-                    e
-                ))
-            })?;
-
-        if !read_tree_output.status.success() {
-            let stderr = String::from_utf8_lossy(&read_tree_output.stderr);
-            return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                "Failed to initialize index: {}",
-                stderr
-            )));
-        }
-
-        // Stage all changes using git add
-        let mut add_args = vec!["add", "--all"];
-        if self.include_untracked {
-            add_args.push("--no-ignore-removal");
-        }
-
-        let output = Self::git_command()
-            .args(&add_args)
-            .current_dir(worktree_repo)
-            .env("GIT_INDEX_FILE", temp_index_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| {
-                ah_fs_snapshots_traits::Error::provider(format!("Failed to stage changes: {}", e))
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                "Failed to stage changes for snapshot: {}",
-                stderr
-            )));
-        }
+        // A concurrently rewritten worktree can make Git's file reads fail or,
+        // on mmap-based reads, terminate with SIGBUS. Each retry starts from a
+        // separate index; if the worktree remains unstable, the final failure
+        // is returned to the caller.
+        let tree_hash = retry_snapshot_staging(|| {
+            self.stage_snapshot_tree_once(worktree_repo, shadow_repo, &head_commit, options)
+        })
+        .map_err(GitStagingFailure::into_provider_error)?;
 
         // Create commit message
         let commit_message = match label {
@@ -577,28 +674,6 @@ impl GitProvider {
 
         // Create commit using git commit-tree
         let mut commit_tree_args = vec!["commit-tree", "-m", &commit_message, "-p", &head_commit];
-
-        // Read the tree from the temporary index
-        let tree_output = Self::git_command()
-            .args(["write-tree"])
-            .current_dir(worktree_repo)
-            .env("GIT_INDEX_FILE", temp_index_path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| {
-                ah_fs_snapshots_traits::Error::provider(format!("Failed to write tree: {}", e))
-            })?;
-
-        if !tree_output.status.success() {
-            let stderr = String::from_utf8_lossy(&tree_output.stderr);
-            return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                "Failed to write tree from index: {}",
-                stderr
-            )));
-        }
-
-        let tree_hash = String::from_utf8_lossy(&tree_output.stdout).trim().to_string();
         commit_tree_args.push(&tree_hash);
 
         // `git commit-tree` requires author/committer identity even though these commits are
@@ -630,6 +705,72 @@ impl GitProvider {
         }
 
         Ok(String::from_utf8_lossy(&commit_output.stdout).trim().to_string())
+    }
+
+    fn stage_snapshot_tree_once(
+        &self,
+        worktree_repo: &Path,
+        shadow_repo: &Path,
+        head_commit: &str,
+        options: SnapshotOptions,
+    ) -> std::result::Result<String, GitStagingFailure> {
+        // Git updates an index by renaming `<index>.lock` over the index path.
+        // Use a non-existent path instead of an open NamedTempFile so Windows
+        // permits Git to replace the destination.
+        let temp_index_dir = tempfile::tempdir()
+            .map_err(|error| GitStagingFailure::io(GitStagingStep::CreateIndex, error))?;
+        let temp_index_path = temp_index_dir.path().join("index");
+
+        let mut read_tree = Self::git_command();
+        read_tree
+            .args(["read-tree", head_commit])
+            .current_dir(worktree_repo)
+            .env("GIT_INDEX_FILE", &temp_index_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        Self::run_snapshot_staging_command(GitStagingStep::ReadTree, &mut read_tree)?;
+
+        let add_args: &[&str] = match options.file_scope {
+            SnapshotFileScope::All => &["add", "--all", "--force"],
+            SnapshotFileScope::ProviderDefault if self.include_untracked => &["add", "--all"],
+            SnapshotFileScope::ProviderDefault => &["add", "--update"],
+        };
+        let mut add = Self::git_command();
+        add.args(add_args)
+            .current_dir(worktree_repo)
+            .env("GIT_INDEX_FILE", &temp_index_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        Self::run_snapshot_staging_command(GitStagingStep::Add, &mut add)?;
+
+        // Running from the bare shadow repository gives write-tree only the
+        // staged index and object database. In particular, it has no live
+        // worktree in which to revalidate racily clean entries.
+        let mut write_tree = Self::git_command();
+        write_tree
+            .arg("write-tree")
+            .current_dir(shadow_repo)
+            .env("GIT_INDEX_FILE", &temp_index_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output =
+            Self::run_snapshot_staging_command(GitStagingStep::WriteTree, &mut write_tree)?;
+
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    fn run_snapshot_staging_command(
+        step: GitStagingStep,
+        command: &mut Command,
+    ) -> std::result::Result<Output, GitStagingFailure> {
+        // Retry classification below matches Git's stable C-locale diagnostics.
+        command.env("LC_ALL", "C");
+        let output = command.output().map_err(|error| GitStagingFailure::io(step, error))?;
+        if output.status.success() {
+            Ok(output)
+        } else {
+            Err(GitStagingFailure::command(step, output))
+        }
     }
 
     fn reset_snapshot_worktree_to_parent(
@@ -686,89 +827,114 @@ impl GitProvider {
         Ok(())
     }
 
-    fn cleanup_readonly_mounts(&self) -> Result<()> {
-        let mut mounts = self.readonly_mounts.lock().unwrap();
-        if mounts.is_empty() {
-            return Ok(());
+    fn release_readonly_mount_path(&self, mount_path: &Path) -> Result<()> {
+        let mount = {
+            let mut mounts = self.readonly_mounts.lock().unwrap();
+            let Some(index) = mounts.iter().position(|mount| mount.path == mount_path) else {
+                return Ok(());
+            };
+            mounts.remove(index)
+        };
+
+        let mut failures = Vec::new();
+        let debug_enabled = std::env::var("FS_SNAPSHOTS_HARNESS_DEBUG").is_ok();
+        if debug_enabled {
+            debug!(
+                "GitProvider: cleaning readonly worktree {} (shadow repo {})",
+                mount.path.display(),
+                mount.shadow_repo.display()
+            );
         }
 
-        let mut retained = Vec::new();
-        let mut failures = Vec::new();
+        let removal_status = Self::git_command()
+            .args(["worktree", "remove", "--force"])
+            .arg(&mount.path)
+            .current_dir(&mount.shadow_repo)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
 
-        for mount in mounts.drain(..) {
-            let debug = std::env::var("FS_SNAPSHOTS_HARNESS_DEBUG").is_ok();
-            if debug {
-                debug!(
-                    "GitProvider: cleaning readonly worktree {} (shadow repo {})",
+        if debug_enabled {
+            match &removal_status {
+                Ok(status) => debug!(
+                    "GitProvider: git worktree remove status for {}: {}",
                     mount.path.display(),
-                    mount.shadow_repo.display()
+                    status
+                ),
+                Err(err) => debug!(
+                    "GitProvider: git worktree remove spawn failed for {}: {}",
+                    mount.path.display(),
+                    err
+                ),
+            }
+        }
+
+        if mount.path.exists() {
+            if debug_enabled {
+                debug!(
+                    "GitProvider: readonly worktree still exists after git remove: {}",
+                    mount.path.display()
                 );
             }
-
-            let removal_status = Self::git_command()
-                .args(["worktree", "remove", "--force"])
-                .arg(&mount.path)
-                .current_dir(&mount.shadow_repo)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-
-            if debug {
-                match &removal_status {
-                    Ok(status) => debug!(
-                        "GitProvider: git worktree remove status for {}: {}",
-                        mount.path.display(),
-                        status
-                    ),
-                    Err(err) => debug!(
-                        "GitProvider: git worktree remove spawn failed for {}: {}",
-                        mount.path.display(),
-                        err
-                    ),
-                }
-            }
-
-            if mount.path.exists() {
-                if debug {
-                    debug!(
-                        "GitProvider: readonly worktree still exists after git remove: {}",
-                        mount.path.display()
-                    );
-                }
-                if let Err(err) = std::fs::remove_dir_all(&mount.path) {
-                    failures.push(format!(
-                        "{} (fs remove failed: {})",
-                        mount.path.display(),
-                        err
-                    ));
-                } else if debug {
-                    debug!(
-                        "GitProvider: fs::remove_dir_all succeeded for {}",
-                        mount.path.display()
-                    );
-                }
-            }
-
-            if mount.path.exists() {
-                let detail = match removal_status {
-                    Ok(status) => format!("git worktree remove exit status {}", status),
-                    Err(err) => format!("git worktree remove failed to start: {}", err),
-                };
+            if let Err(err) = std::fs::remove_dir_all(&mount.path) {
                 failures.push(format!(
-                    "{} (still exists after cleanup; {})",
+                    "{} (fs remove failed: {})",
                     mount.path.display(),
-                    detail
+                    err
                 ));
-                retained.push(mount);
-            } else if debug {
+            } else if debug_enabled {
                 debug!(
-                    "GitProvider: readonly worktree removed successfully: {}",
+                    "GitProvider: fs::remove_dir_all succeeded for {}",
                     mount.path.display()
                 );
             }
         }
 
-        *mounts = retained;
+        if mount.path.exists() {
+            let detail = match removal_status {
+                Ok(status) => format!("git worktree remove exit status {}", status),
+                Err(err) => format!("git worktree remove failed to start: {}", err),
+            };
+            failures.push(format!(
+                "{} (still exists after cleanup; {})",
+                mount.path.display(),
+                detail
+            ));
+        } else if debug_enabled {
+            debug!(
+                "GitProvider: readonly worktree removed successfully: {}",
+                mount.path.display()
+            );
+        }
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            if mount.path.exists() {
+                self.readonly_mounts.lock().unwrap().push(mount);
+            }
+            Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to cleanup readonly worktree: {}",
+                failures.join("; ")
+            )))
+        }
+    }
+
+    fn cleanup_readonly_mounts(&self) -> Result<()> {
+        let mount_paths = self
+            .readonly_mounts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|mount| mount.path.clone())
+            .collect::<Vec<_>>();
+        let mut failures = Vec::new();
+
+        for mount_path in mount_paths {
+            if let Err(err) = self.release_readonly_mount_path(&mount_path) {
+                failures.push(err.to_string());
+            }
+        }
 
         if failures.is_empty() {
             Ok(())
@@ -977,8 +1143,18 @@ impl FsSnapshotProvider for GitProvider {
     }
 
     fn snapshot_now(&self, ws: &PreparedWorkspace, label: Option<&str>) -> Result<SnapshotRef> {
+        self.snapshot_now_with_options(ws, label, SnapshotOptions::default())
+    }
+
+    fn snapshot_now_with_options(
+        &self,
+        ws: &PreparedWorkspace,
+        label: Option<&str>,
+        options: SnapshotOptions,
+    ) -> Result<SnapshotRef> {
         let shadow_repo = self.ensure_shadow_repo(&ws.exec_path)?;
-        let commit_hash = self.create_snapshot_commit(&ws.exec_path, &shadow_repo, label)?;
+        let commit_hash =
+            self.create_snapshot_commit(&ws.exec_path, &shadow_repo, label, options)?;
 
         let mut meta = HashMap::new();
         meta.insert(
@@ -1060,6 +1236,10 @@ impl FsSnapshotProvider for GitProvider {
         });
 
         Ok(worktree_path)
+    }
+
+    fn release_readonly_mount(&self, _snap: &SnapshotRef, mount_path: &Path) -> Result<()> {
+        self.release_readonly_mount_path(mount_path)
     }
 
     fn branch_from_snapshot(
@@ -1258,6 +1438,462 @@ impl FsSnapshotProvider for GitProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{OsStr, OsString};
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    static GIT_TEST_LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    struct GitTestLog {
+        path: PathBuf,
+        file: File,
+    }
+
+    impl GitTestLog {
+        fn new(test_name: &str) -> Self {
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before UNIX_EPOCH")
+                .as_nanos();
+            let sequence = GIT_TEST_LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-fs-snapshots");
+            std::fs::create_dir_all(&log_dir).expect("create Git snapshot test log directory");
+            let path = log_dir.join(format!(
+                "{test_name}-{}-{timestamp}-{sequence}.log",
+                std::process::id()
+            ));
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .expect("create unique Git snapshot test log");
+            writeln!(file, "test={test_name}").expect("initialize Git snapshot test log");
+
+            Self { path, file }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn record(&mut self, details: impl AsRef<str>) {
+            writeln!(self.file, "{}", details.as_ref()).expect("append Git snapshot test log");
+            self.file.flush().expect("flush Git snapshot test log");
+        }
+
+        fn run_git<I, S>(&mut self, cwd: &Path, args: I) -> Output
+        where
+            I: IntoIterator<Item = S>,
+            S: AsRef<OsStr>,
+        {
+            let args: Vec<OsString> =
+                args.into_iter().map(|arg| arg.as_ref().to_os_string()).collect();
+            let output = GitProvider::git_command()
+                .args(&args)
+                .current_dir(cwd)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "failed to run git command in {}: {error}; full log: {}",
+                        cwd.display(),
+                        self.path.display()
+                    )
+                });
+            self.record(format!(
+                "cwd={}\nargs={args:?}\nstatus={}\nstdout:\n{}\nstderr:\n{}",
+                cwd.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+            output
+        }
+
+        fn git_success<I, S>(&mut self, cwd: &Path, args: I) -> Output
+        where
+            I: IntoIterator<Item = S>,
+            S: AsRef<OsStr>,
+        {
+            let output = self.run_git(cwd, args);
+            assert!(
+                output.status.success(),
+                "git command failed; full log: {}",
+                self.path.display()
+            );
+            output
+        }
+    }
+
+    impl Drop for GitTestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = self.file.flush();
+                let size =
+                    std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Git snapshot test failure log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    fn initialize_test_repo(root: &Path, log: &mut GitTestLog) -> PathBuf {
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).expect("create test repository directory");
+        log.git_success(&repo, ["init", "--quiet"]);
+        log.git_success(&repo, ["config", "user.name", "Snapshot Test"]);
+        log.git_success(&repo, ["config", "user.email", "snapshot-test@example.com"]);
+        repo
+    }
+
+    fn write_test_file(log: &mut GitTestLog, path: &Path, contents: &str) {
+        std::fs::write(path, contents).expect("write Git snapshot test file");
+        log.record(format!("write {}:\n{contents}", path.display()));
+    }
+
+    fn shell_quote(path: &Path) -> String {
+        format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
+    }
+
+    fn create_test_snapshot(
+        log: &mut GitTestLog,
+        provider: &GitProvider,
+        repo: &Path,
+    ) -> (PathBuf, String) {
+        create_test_snapshot_with_options(log, provider, repo, SnapshotOptions::default())
+    }
+
+    fn create_test_snapshot_with_options(
+        log: &mut GitTestLog,
+        provider: &GitProvider,
+        repo: &Path,
+        options: SnapshotOptions,
+    ) -> (PathBuf, String) {
+        let shadow_repo = provider.ensure_shadow_repo(repo).unwrap_or_else(|error| {
+            panic!(
+                "failed to initialize shadow repository: {error}; full log: {}",
+                log.path().display()
+            )
+        });
+        log.record(format!("shadow_repo={}", shadow_repo.display()));
+        let result =
+            provider.create_snapshot_commit(repo, &shadow_repo, Some("regression"), options);
+        log.record(format!("create_snapshot_commit={result:?}"));
+        let commit = result.unwrap_or_else(|error| {
+            panic!(
+                "failed to create Git snapshot: {error}; full log: {}",
+                log.path().display()
+            )
+        });
+        (shadow_repo, commit)
+    }
+
+    #[test]
+    fn snapshot_staging_retry_is_bounded_and_returns_the_final_error() {
+        let mut log = GitTestLog::new("git-staging-retry-bounded");
+        let failed_status =
+            log.run_git(Path::new(env!("CARGO_MANIFEST_DIR")), ["--invalid-option"]);
+        assert!(!failed_status.status.success());
+        let failed_status = failed_status.status;
+
+        let mut attempts = 0;
+        let final_error = retry_snapshot_staging(|| {
+            attempts += 1;
+            Err(GitStagingFailure {
+                step: GitStagingStep::Add,
+                kind: GitStagingFailureKind::Command {
+                    status: failed_status,
+                    stderr: format!(
+                        "fatal: short read while indexing request.json, attempt {attempts}"
+                    )
+                    .into_bytes(),
+                },
+            })
+        })
+        .expect_err("short reads must exhaust the bounded retry loop");
+        log.record(format!("attempts={attempts}\nfinal_error={final_error}"));
+
+        assert_eq!(attempts, MAX_SNAPSHOT_STAGING_ATTEMPTS);
+        assert!(
+            final_error.to_string().contains("attempt 3"),
+            "the final attempt's error must be returned; full log: {}",
+            log.path().display()
+        );
+        assert!(!final_error.to_string().contains("attempt 2"));
+
+        let mut non_transient_attempts = 0;
+        let non_transient = retry_snapshot_staging(|| {
+            non_transient_attempts += 1;
+            Err(GitStagingFailure {
+                step: GitStagingStep::Add,
+                kind: GitStagingFailureKind::Command {
+                    status: failed_status,
+                    stderr: b"fatal: tracked.txt: clean filter 'broken' failed".to_vec(),
+                },
+            })
+        })
+        .expect_err("non-transient errors must be returned immediately");
+        log.record(format!(
+            "non_transient_attempts={non_transient_attempts}\nnon_transient={non_transient}"
+        ));
+        assert_eq!(non_transient_attempts, 1);
+
+        let mut wrong_step_attempts = 0;
+        let wrong_step = retry_snapshot_staging(|| {
+            wrong_step_attempts += 1;
+            Err(GitStagingFailure {
+                step: GitStagingStep::WriteTree,
+                kind: GitStagingFailureKind::Command {
+                    status: failed_status,
+                    stderr: b"fatal: short read while indexing request.json".to_vec(),
+                },
+            })
+        })
+        .expect_err("worktree-race diagnostics outside git add must not be retried");
+        log.record(format!(
+            "wrong_step_attempts={wrong_step_attempts}\nwrong_step={wrong_step}"
+        ));
+        assert_eq!(wrong_step_attempts, 1);
+
+        assert!(git_stderr_is_transient_file_race(
+            b"error: open(\"request.json\"): No such file or directory"
+        ));
+        assert!(git_stderr_is_transient_file_race(
+            b"error: unable to write repeatedly vanishing file objects/ab/cdef"
+        ));
+        assert!(!git_stderr_is_transient_file_race(
+            b"fatal: No such file or directory"
+        ));
+        assert!(!git_stderr_is_transient_file_race(
+            b"fatal: read error while indexing request.json: Input/output error"
+        ));
+        assert!(!git_stderr_is_transient_file_race(
+            b"fatal: short read (expected 128 bytes, read 64)"
+        ));
+        assert!(!git_stderr_is_transient_file_race(
+            b"clean filter reported short read while indexing request.json"
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+
+            let sigbus = ExitStatus::from_raw(libc::SIGBUS);
+            assert!(
+                git_status_is_sigbus(&sigbus),
+                "SIGBUS must be retryable; full log: {}",
+                log.path().display()
+            );
+        }
+    }
+
+    /// An untracked path with a required, failing clean filter must not be
+    /// opened when snapshots are configured to capture tracked files only.
+    #[test]
+    fn snapshot_excludes_untracked_filter_while_capturing_changes_and_deletions() {
+        let mut log = GitTestLog::new("git-snapshot-excludes-untracked-filter");
+        let temp = tempfile::tempdir().expect("create Git snapshot regression tempdir");
+        let repo = initialize_test_repo(temp.path(), &mut log);
+        let tracked = repo.join("tracked.txt");
+        let deleted = repo.join("deleted.txt");
+        let untracked = repo.join("untracked.txt");
+        let filter_marker = temp.path().join("untracked-filter-read");
+
+        write_test_file(&mut log, &tracked, "tracked before\n");
+        write_test_file(&mut log, &deleted, "delete me\n");
+        log.git_success(&repo, ["add", "--all"]);
+        log.git_success(&repo, ["commit", "--quiet", "-m", "initial"]);
+
+        let filter_command = format!("printf read > {}; exit 97", shell_quote(&filter_marker));
+        log.git_success(
+            &repo,
+            [
+                "config",
+                "filter.fail-untracked.clean",
+                filter_command.as_str(),
+            ],
+        );
+        log.git_success(&repo, ["config", "filter.fail-untracked.required", "true"]);
+        write_test_file(
+            &mut log,
+            &repo.join(".git/info/attributes"),
+            "untracked.txt filter=fail-untracked\n",
+        );
+
+        write_test_file(&mut log, &tracked, "tracked after\n");
+        std::fs::remove_file(&deleted).expect("delete tracked test file");
+        log.record(format!("remove {}", deleted.display()));
+        write_test_file(&mut log, &untracked, "must stay untracked\n");
+
+        let provider = GitProvider::with_config(
+            temp.path().join("shadows"),
+            temp.path().join("worktrees"),
+            false,
+        );
+        let (shadow_repo, snapshot) = create_test_snapshot(&mut log, &provider, &repo);
+
+        assert!(
+            !filter_marker.exists(),
+            "the untracked clean filter was invoked; full log: {}",
+            log.path().display()
+        );
+        let entries = log.git_success(
+            &shadow_repo,
+            ["ls-tree", "-r", "--name-only", snapshot.as_str()],
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&entries.stdout),
+            "tracked.txt\n",
+            "snapshot must include the tracked modification and deletion only; full log: {}",
+            log.path().display()
+        );
+        let tracked_spec = format!("{snapshot}:tracked.txt");
+        let contents = log.git_success(&shadow_repo, ["show", tracked_spec.as_str()]);
+        assert_eq!(
+            String::from_utf8_lossy(&contents.stdout),
+            "tracked after\n",
+            "snapshot contains the wrong tracked content; full log: {}",
+            log.path().display()
+        );
+    }
+
+    /// Full-file snapshots must override a provider's tracked-only default and
+    /// retain ignored build output without changing ordinary snapshot policy.
+    #[test]
+    fn snapshot_all_files_scope_captures_ignored_build_output() {
+        let mut log = GitTestLog::new("git-snapshot-all-files-ignored-output");
+        let temp = tempfile::tempdir().expect("create Git snapshot regression tempdir");
+        let repo = initialize_test_repo(temp.path(), &mut log);
+        let ignore_file = repo.join(".gitignore");
+        let artifact = repo.join("build").join("flag.txt");
+
+        write_test_file(&mut log, &ignore_file, "build/\n");
+        log.git_success(&repo, ["add", ".gitignore"]);
+        log.git_success(&repo, ["commit", "--quiet", "-m", "ignore build output"]);
+        std::fs::create_dir_all(artifact.parent().expect("artifact parent"))
+            .expect("create ignored build directory");
+        write_test_file(&mut log, &artifact, "built\n");
+
+        let provider = GitProvider::with_config(
+            temp.path().join("shadows"),
+            temp.path().join("worktrees"),
+            false,
+        );
+        let (shadow_repo, default_snapshot) = create_test_snapshot(&mut log, &provider, &repo);
+        let default_entries = log.git_success(
+            &shadow_repo,
+            ["ls-tree", "-r", "--name-only", default_snapshot.as_str()],
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&default_entries.stdout),
+            ".gitignore\n",
+            "provider-default snapshots must remain tracked-only; full log: {}",
+            log.path().display()
+        );
+
+        let (_, full_snapshot) = create_test_snapshot_with_options(
+            &mut log,
+            &provider,
+            &repo,
+            SnapshotOptions::all_files(),
+        );
+        let full_entries = log.git_success(
+            &shadow_repo,
+            ["ls-tree", "-r", "--name-only", full_snapshot.as_str()],
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&full_entries.stdout),
+            ".gitignore\nbuild/flag.txt\n",
+            "full-file snapshot omitted ignored build output; full log: {}",
+            log.path().display()
+        );
+        let artifact_spec = format!("{full_snapshot}:build/flag.txt");
+        let artifact_contents = log.git_success(&shadow_repo, ["show", artifact_spec.as_str()]);
+        assert_eq!(
+            String::from_utf8_lossy(&artifact_contents.stdout),
+            "built\n"
+        );
+    }
+
+    /// A bare-repository write-tree must materialize the staged index without
+    /// asking the live worktree to clean a racily clean entry a second time.
+    #[test]
+    fn snapshot_write_tree_does_not_reopen_staged_tracked_file() {
+        let mut log = GitTestLog::new("git-snapshot-write-tree-no-reopen");
+        let temp = tempfile::tempdir().expect("create Git snapshot regression tempdir");
+        let repo = initialize_test_repo(temp.path(), &mut log);
+        let tracked = repo.join("tracked.txt");
+        let filter_marker = temp.path().join("tracked-filter-invoked");
+
+        write_test_file(&mut log, &tracked, "tracked before\n");
+        log.git_success(&repo, ["add", "--all"]);
+        log.git_success(&repo, ["commit", "--quiet", "-m", "initial"]);
+
+        let marker = shell_quote(&filter_marker);
+        let filter_command = format!(
+            "if test -e {marker}; then printf second-invocation >&2; exit 91; fi; \
+             printf invoked > {marker}; cat"
+        );
+        log.git_success(
+            &repo,
+            ["config", "filter.once.clean", filter_command.as_str()],
+        );
+        log.git_success(&repo, ["config", "filter.once.required", "true"]);
+        write_test_file(
+            &mut log,
+            &repo.join(".git/info/attributes"),
+            "tracked.txt filter=once\n",
+        );
+
+        write_test_file(&mut log, &tracked, "tracked after\n");
+        let future_mtime = SystemTime::now() + Duration::from_secs(60 * 60);
+        File::open(&tracked)
+            .expect("open tracked file for timestamp update")
+            .set_times(std::fs::FileTimes::new().set_modified(future_mtime))
+            .expect("set future tracked-file mtime");
+        log.record(format!(
+            "set {} mtime to {future_mtime:?} to force a racily clean index entry",
+            tracked.display()
+        ));
+
+        let provider = GitProvider::with_config(
+            temp.path().join("shadows"),
+            temp.path().join("worktrees"),
+            false,
+        );
+        let (shadow_repo, snapshot) = create_test_snapshot(&mut log, &provider, &repo);
+
+        let filter_invocations = std::fs::read_to_string(&filter_marker)
+            .expect("the staging clean filter must run exactly once");
+        log.record(format!("filter_marker={filter_invocations:?}"));
+        assert_eq!(
+            filter_invocations,
+            "invoked",
+            "write-tree re-ran the clean filter; full log: {}",
+            log.path().display()
+        );
+        let entries = log.git_success(
+            &shadow_repo,
+            ["ls-tree", "-r", "--name-only", snapshot.as_str()],
+        );
+        assert_eq!(String::from_utf8_lossy(&entries.stdout), "tracked.txt\n");
+        let tracked_spec = format!("{snapshot}:tracked.txt");
+        let contents = log.git_success(&shadow_repo, ["show", tracked_spec.as_str()]);
+        assert_eq!(
+            String::from_utf8_lossy(&contents.stdout),
+            "tracked after\n",
+            "snapshot contains the wrong staged content; full log: {}",
+            log.path().display()
+        );
+    }
 
     /// Verifies that GitProvider is created with correct kind.
     #[test]

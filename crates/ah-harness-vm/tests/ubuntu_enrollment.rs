@@ -158,8 +158,8 @@ async fn test_ubuntu_enrollment() {
     info!("VM instance created successfully");
 
     // Step 2: Start the VM.
-    eprintln!("[test_ubuntu_enrollment] Starting VM (QEMU will daemonize)...");
-    info!("Starting VM (QEMU will daemonize)");
+    eprintln!("[test_ubuntu_enrollment] Starting foreground QEMU VM...");
+    info!("Starting foreground QEMU VM");
     vm.start().await.expect("Failed to start VM");
     eprintln!("[test_ubuntu_enrollment] VM started, waiting for SSH...");
     info!("VM started successfully");

@@ -1236,9 +1236,14 @@ impl AgentExecutor {
             let mut guard = TreeKillGuard { pid, armed: true };
 
             let wait_result = child.wait().await;
-            guard.disarm();
+            // Descendants can outlive the direct launcher while retaining its
+            // output pipes and workspace as their current directory. Keep the
+            // process-group guard armed until output drain finishes so
+            // cancellation cannot strand those descendants during workspace
+            // teardown.
             let stdout_tail = collect_output_tail(stdout_tail, "stdout").await;
             let stderr_tail = collect_output_tail(stderr_tail, "stderr").await;
+            guard.disarm();
 
             match wait_result {
                 Ok(status) => {
@@ -2164,6 +2169,135 @@ mod tests {
         assert!(
             killed,
             "aborting the agent executor handle must kill the launched process group"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborting_output_drain_after_launcher_exit_kills_grandchildren() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = ENV_LOCK.lock().await;
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-core-agent-executor");
+        std::fs::create_dir_all(&log_dir).expect("create agent executor test log directory");
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "aborting_output_drain_after_launcher_exit_kills_grandchildren-{}-{timestamp}.log",
+            std::process::id()
+        ));
+        std::fs::write(
+            &log_path,
+            "starting launcher-exit process-tree cancellation regression\n",
+        )
+        .expect("create test log");
+
+        let ah_path = temp.path().join("ah");
+        let parent_pid_file = temp.path().join("launcher.pid");
+        let child_pid_file = temp.path().join("grandchild.pid");
+        std::fs::write(
+            &ah_path,
+            b"#!/bin/sh\n\
+              echo $$ > \"$AH_TEST_PARENT_PID_FILE\"\n\
+              (while :; do sleep 1; done) &\n\
+              echo $! > \"$AH_TEST_CHILD_PID_FILE\"\n\
+              exit 0\n",
+        )
+        .expect("write fake ah");
+        let mut perms = std::fs::metadata(&ah_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ah_path, perms).expect("chmod fake ah");
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let handle = executor
+            .spawn_agent_process_with_env(
+                "sess-output-drain-grandchild-kill",
+                "codex",
+                "gpt-5.5",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                Some(temp.path()),
+                None,
+                None,
+                None,
+                vec![
+                    (
+                        "AH_TEST_PARENT_PID_FILE".to_string(),
+                        parent_pid_file.to_string_lossy().to_string(),
+                    ),
+                    (
+                        "AH_TEST_CHILD_PID_FILE".to_string(),
+                        child_pid_file.to_string_lossy().to_string(),
+                    ),
+                ],
+                Vec::new(),
+                true,
+            )
+            .await
+            .expect("spawn fake agent process");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !parent_pid_file.exists() || !child_pid_file.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake agent did not report its process ids; log={}",
+                log_path.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let parent_pid: i32 = std::fs::read_to_string(&parent_pid_file)
+            .expect("read launcher pid")
+            .trim()
+            .parse()
+            .expect("parse launcher pid");
+        let child_pid: i32 = std::fs::read_to_string(&child_pid_file)
+            .expect("read grandchild pid")
+            .trim()
+            .parse()
+            .expect("parse grandchild pid");
+
+        assert!(
+            wait_until_process_exits(parent_pid, std::time::Duration::from_secs(2)).await,
+            "fake launcher should exit before cancellation; log={}",
+            log_path.display()
+        );
+        assert!(
+            !handle.is_finished(),
+            "grandchild should keep the inherited output pipe open; log={}",
+            log_path.display()
+        );
+
+        handle.abort();
+        let _ = handle.await;
+
+        let killed = wait_until_process_exits(child_pid, std::time::Duration::from_secs(2)).await;
+        if !killed {
+            // SAFETY: this is test cleanup for the dedicated process group whose
+            // leader PID was written by the fake launcher.
+            unsafe {
+                libc::kill(-parent_pid, libc::SIGKILL);
+            }
+        }
+        std::fs::write(
+            &log_path,
+            format!(
+                "launcher_pid={parent_pid}\ngrandchild_pid={child_pid}\n\
+                 launcher_exited=true\ngrandchild_killed={killed}\n"
+            ),
+        )
+        .expect("finalize test log");
+        assert!(
+            killed,
+            "aborting output drain must kill the launched process group; log={}",
+            log_path.display()
         );
     }
 

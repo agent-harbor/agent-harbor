@@ -6,14 +6,15 @@
 //! Responsibilities:
 //! - Select the appropriate snapshot provider for a workspace
 //! - Build a `PreparedWorkspace`
-//! - Call `snapshot_now`
+//! - Call `snapshot_now_with_options`
 //! - Optionally notify the recorder via IPC (same behavior as `ah agent fs snapshot`)
 //!
 //! This keeps snapshot orchestration in a small, reusable crate rather than
 //! duplicating it in higher layers.
 
 use ah_fs_snapshots::{
-    PreparedWorkspace, SnapshotProviderKind, SnapshotRef, WorkingCopyMode, provider_for_kind,
+    PreparedWorkspace, SnapshotOptions, SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
+    provider_for_kind,
 };
 
 /// Well-known path for sandbox context, written by the sandbox executor into
@@ -53,6 +54,12 @@ pub struct SnapshotRequest {
     pub working_copy: WorkingCopyMode,
     /// Optional user-visible label.
     pub label: Option<String>,
+    /// Per-operation file-selection controls.
+    ///
+    /// The provider default remains appropriate for ordinary source-state
+    /// snapshots. Lifecycle owners that require a complete mutable workspace,
+    /// including untracked and ignored files, must opt in explicitly.
+    pub options: SnapshotOptions,
     /// Optional cleanup token for provider teardown.
     pub cleanup_token: Option<String>,
     /// Optional recorder IPC socket to notify after snapshot creation.
@@ -67,6 +74,7 @@ impl SnapshotRequest {
             provider: SnapshotProviderKind::Auto,
             working_copy: WorkingCopyMode::InPlace,
             label: None,
+            options: SnapshotOptions::default(),
             cleanup_token: None,
             recorder_socket: std::env::var_os("AH_RECORDER_IPC_SOCKET").map(PathBuf::from),
         }
@@ -140,6 +148,7 @@ pub fn read_sandbox_context() -> Option<SandboxContext> {
 pub async fn take_snapshot(req: SnapshotRequest) -> Result<SnapshotResult> {
     let workspace_path = req.workspace_path.clone();
     let label = req.label.clone();
+    let options = req.options;
     let provider_kind = req.provider.clone();
     let cleanup_token = req
         .cleanup_token
@@ -173,8 +182,8 @@ pub async fn take_snapshot(req: SnapshotRequest) -> Result<SnapshotResult> {
                 cleanup_token: cleanup_token_for_blocking,
             };
             let snap = provider
-                .snapshot_now(&prepared, label_for_blocking.as_deref())
-                .context("snapshot_now")?;
+                .snapshot_now_with_options(&prepared, label_for_blocking.as_deref(), options)
+                .context("snapshot_now_with_options")?;
             // Usage probe runs in the same blocking thread so we don't
             // double-await. Failures here are non-fatal — fall back to
             // an empty usage report.
@@ -203,4 +212,67 @@ pub async fn take_snapshot(req: SnapshotRequest) -> Result<SnapshotResult> {
     }
 
     Ok(SnapshotResult { snapshot, usage })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        io::Write,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    static SNAPSHOT_SERVICE_TEST_LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn write_test_log(test_name: &str, body: &str) -> PathBuf {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_nanos();
+        let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-snapshot-service");
+        fs::create_dir_all(&log_dir).expect("create snapshot-service test log directory");
+        let sequence = SNAPSHOT_SERVICE_TEST_LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let log_path = log_dir.join(format!(
+            "{test_name}-{}-{timestamp}-{sequence}.log",
+            std::process::id(),
+        ));
+        let mut log = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&log_path)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "create unique snapshot-service test log {}: {err}",
+                    log_path.display()
+                )
+            });
+        log.write_all(body.as_bytes()).unwrap_or_else(|err| {
+            panic!(
+                "initialize snapshot-service test log {}: {err}",
+                log_path.display()
+            )
+        });
+        log_path
+    }
+
+    /// Source-state callers must opt in before ignored or untracked files can
+    /// become snapshot content.
+    #[test]
+    fn workspace_request_uses_provider_default_file_scope() {
+        let request = SnapshotRequest::from_workspace("/workspace");
+        let log_path = write_test_log(
+            "workspace-request-provider-default-file-scope",
+            &format!("request={request:#?}\n"),
+        );
+
+        assert_eq!(
+            request.options,
+            SnapshotOptions::default(),
+            "SnapshotRequest::from_workspace changed its file-selection policy; full log: {}",
+            log_path.display()
+        );
+    }
 }

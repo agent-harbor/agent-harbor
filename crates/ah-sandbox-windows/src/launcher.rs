@@ -97,8 +97,7 @@ pub struct SandboxSession {
     /// map into a no-op and let the sandboxed process fall through to
     /// the real host drive.  See
     /// [`crate::device_map_per_process::DeviceMapHandles`].
-    device_map_handles:
-        std::sync::Mutex<Vec<crate::device_map_per_process::DeviceMapHandles>>,
+    device_map_handles: std::sync::Mutex<Vec<crate::device_map_per_process::DeviceMapHandles>>,
 }
 
 impl SandboxSession {

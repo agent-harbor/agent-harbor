@@ -77,6 +77,26 @@ const NATIVE_SESSION_WATCHER_JOIN_TIMEOUT: Duration = Duration::from_secs(25);
 const NATIVE_SESSION_ROOT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const NATIVE_SESSION_WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+async fn abort_and_join_agent_process_task(
+    session_id: &str,
+    handle: tokio::task::JoinHandle<AgentProcessOutcome>,
+) {
+    handle.abort();
+    match handle.await {
+        Ok(outcome) => {
+            debug!(
+                %session_id,
+                success = outcome.success,
+                "agent process task completed before cancellation"
+            );
+        }
+        Err(error) if error.is_cancelled() => {}
+        Err(error) => {
+            warn!(%session_id, %error, "agent process task join failed during cancellation");
+        }
+    }
+}
+
 #[cfg(unix)]
 fn rest_child_socket_dir(session_id: &str) -> PathBuf {
     let short_session_id = session_id
@@ -558,6 +578,24 @@ fn parse_working_copy_mode(mode_str: &str) -> WorkingCopyMode {
             );
             WorkingCopyMode::Isolated
         }
+    }
+}
+
+/// Translate the REST API compatibility names to the canonical CLI values.
+///
+/// The task CLI historically serializes WorkingCopyMode::Isolated as
+/// 'snapshot' on the REST boundary. The branch CLI has never accepted that
+/// compatibility spelling, so it must be normalized before subprocess launch.
+pub(crate) fn cli_working_copy_mode(mode: &str) -> &str {
+    match mode {
+        "snapshot" | "isolated" | "auto" | "Isolated" => "isolated",
+        "in_place" | "in-place" | "inplace" | "InPlace" => "in-place",
+        "git_worktree" | "git-worktree" | "worktree" | "Worktree" => "worktree",
+        "overlay" | "overlay_fskit" | "overlay-fskit" | "overlay_interpose"
+        | "overlay-interpose" | "cow_overlay" | "cow-overlay" | "cowoverlay" | "CowOverlay" => {
+            "cow-overlay"
+        }
+        other => other,
     }
 }
 
@@ -4020,21 +4058,16 @@ impl TaskExecutor {
         );
 
         // Map working copy mode names from API format to CLI format.
-        // The CLI spec (CLI.md) documents these working copy modes:
-        //   auto, cow-overlay, worktree, in-place
+        // The CLI documents these canonical working copy modes:
+        //   isolated, cow-overlay, worktree, in-place
         //
         // The REST API may use slightly different names (snake_case vs kebab-case):
         //   "git_worktree" → CLI "worktree"
+        //   "snapshot"     → CLI "isolated"
         //   "overlay"      → CLI "cow-overlay"
-        //   "cow-overlay"  → CLI "cow-overlay" (pass through)
         //
         // Unknown values are passed through to the CLI which will validate them.
-        let cli_mode = match working_copy_mode.as_str() {
-            "git_worktree" => "worktree",
-            "overlay" | "overlay_fskit" | "overlay-fskit" | "overlay_interpose"
-            | "overlay-interpose" | "cow_overlay" => "cow-overlay",
-            other => other, // Pass through: in_place, cow-overlay, auto, etc.
-        };
+        let cli_mode = cli_working_copy_mode(&working_copy_mode);
 
         // Select the appropriate filesystem snapshot provider for the working copy mode.
         // Without an explicit provider, auto-detection picks the highest-scoring provider
@@ -4458,8 +4491,9 @@ impl TaskExecutor {
                 .await?;
         }
 
-        if let Some(handle) = self.running_tasks.write().await.remove(session_id) {
-            handle.abort();
+        let running_task = self.running_tasks.write().await.remove(session_id);
+        if let Some(handle) = running_task {
+            abort_and_join_agent_process_task(session_id, handle).await;
         }
         self.await_session_file_watcher(session_id).await;
 
@@ -4517,8 +4551,9 @@ impl TaskExecutor {
             self.send_runtime_signal(session_id, libc::SIGTERM as u32).await?
         };
 
-        if let Some(handle) = self.running_tasks.write().await.remove(session_id) {
-            handle.abort();
+        let running_task = self.running_tasks.write().await.remove(session_id);
+        if let Some(handle) = running_task {
+            abort_and_join_agent_process_task(session_id, handle).await;
         }
         self.await_session_file_watcher(session_id).await;
 
@@ -7696,6 +7731,90 @@ mod tests {
             api_key: "test-key".to_string(),
             model: model.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn rest_working_copy_names_map_to_canonical_branch_cli_values() {
+        let log_path =
+            m64_log_path("rest-working-copy-cli-mapping").expect("create unique mapping log path");
+        let cases = [
+            ("snapshot", "isolated"),
+            ("isolated", "isolated"),
+            ("auto", "isolated"),
+            ("in_place", "in-place"),
+            ("git_worktree", "worktree"),
+            ("overlay", "cow-overlay"),
+            ("overlay_fskit", "cow-overlay"),
+            ("overlay_interpose", "cow-overlay"),
+            ("cow_overlay", "cow-overlay"),
+        ];
+        let detail = cases
+            .iter()
+            .map(|(rest, cli)| format!("{rest} -> {cli}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&log_path, format!("{detail}\nunknown -> unknown\n"))
+            .expect("write REST working-copy mapping log");
+        let log_size =
+            std::fs::metadata(&log_path).expect("stat REST working-copy mapping log").len();
+        let log_hint = format!("log={} ({} bytes)", log_path.display(), log_size);
+
+        assert!(log_size > 0, "mapping log must be nonempty; {log_hint}");
+        for (rest, expected_cli) in cases {
+            assert_eq!(
+                cli_working_copy_mode(rest),
+                expected_cli,
+                "REST mode {rest} must map to a valid canonical CLI value; {log_hint}"
+            );
+        }
+        assert_eq!(
+            cli_working_copy_mode("future-mode"),
+            "future-mode",
+            "unknown values must remain available for CLI validation; {log_hint}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_process_cancellation_joins_before_returning() {
+        struct DropProbe(Option<oneshot::Sender<()>>);
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let log_path = m64_log_path("agent-process-cancellation-join")
+            .expect("create unique cancellation log path");
+        std::fs::write(&log_path, "status=starting\n").expect("write initial cancellation log");
+        let log_hint = format!(
+            "log={} ({} bytes)",
+            log_path.display(),
+            std::fs::metadata(&log_path).expect("stat initial cancellation log").len()
+        );
+
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (dropped_tx, mut dropped_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let drop_probe = DropProbe(Some(dropped_tx));
+            ready_tx.send(()).expect("cancellation task ready receiver");
+            std::future::pending::<()>().await;
+            drop(drop_probe);
+            AgentProcessOutcome::success(None)
+        });
+        ready_rx.await.unwrap_or_else(|error| {
+            panic!("cancellation task did not become ready: {error}; {log_hint}")
+        });
+
+        abort_and_join_agent_process_task("cancellation-join-regression", handle).await;
+        assert!(
+            dropped_rx.try_recv().is_ok(),
+            "agent task Drop guard must run before cancellation returns; {log_hint}"
+        );
+        std::fs::write(&log_path, "status=drop-observed-before-return\n")
+            .expect("finalize cancellation log");
     }
 
     #[test]

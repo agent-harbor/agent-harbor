@@ -911,6 +911,25 @@ impl RecordingSession {
         }
     }
 
+    /// Flush an idle pending AHR block when its configured age budget expires.
+    /// Recording event loops call this from a timer because no subsequent PTY
+    /// event may arrive to trigger [`AhrWriter::append_record`]'s time check.
+    pub fn flush_recording_if_due(&self) -> Result<bool> {
+        if let Some(writer) = &self.writer {
+            writer.lock().unwrap().flush_if_due()
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Deadline of the current pending AHR block, if recording is enabled and
+    /// the writer has buffered records.
+    pub fn recording_flush_deadline(&self) -> Option<std::time::Instant> {
+        self.writer
+            .as_ref()
+            .and_then(|writer| writer.lock().unwrap().pending_flush_deadline())
+    }
+
     /// Process PTY events and write to .ahr file
     ///
     /// This should be called in a loop until it returns None (child exited).

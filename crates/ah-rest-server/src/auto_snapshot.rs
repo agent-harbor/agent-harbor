@@ -8,7 +8,7 @@
 //! the `ah agent fs snapshot` CLI (`ah-snapshot-service::take_snapshot`) so the
 //! logic lives in a lower-layer crate and can be shared by other entrypoints.
 
-use ah_fs_snapshots::{SnapshotProviderKind, SnapshotRef, provider_for_kind};
+use ah_fs_snapshots::{SnapshotOptions, SnapshotProviderKind, SnapshotRef, provider_for_kind};
 use ah_rest_api_contract::{Session, SessionDiffEvent, SessionEvent, SessionToolStatus};
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
 use anyhow::Result;
@@ -143,6 +143,10 @@ pub async fn create_snapshot(
     let mut request = SnapshotRequest::from_workspace(&session.workspace.mount_path);
     request.label = Some(label.clone());
     request.provider = parse_snapshot_provider(&session.workspace.snapshot_provider);
+    // Automatic snapshots are rollback points for a mutable session workspace,
+    // not source-only checkpoints. New and ignored files must be retained so a
+    // later diff or restore observes exactly what the agent observed.
+    request.options = SnapshotOptions::all_files();
 
     if matches!(request.provider, SnapshotProviderKind::Disable) {
         debug!(
@@ -323,6 +327,14 @@ async fn build_diff_plan(
             Ok(mount) => {
                 let candidate = mount.join(&rel_path);
                 old_text = read_file_lossy(&candidate);
+                if let Err(err) = provider.release_readonly_mount(previous_snapshot, &mount) {
+                    warn!(
+                        error = %err,
+                        snapshot_id = %previous_snapshot.id,
+                        mount_path = %mount.display(),
+                        "Failed to release previous snapshot mount after diff inspection"
+                    );
+                }
             }
             Err(err) => {
                 debug!(error = %err, snapshot_id = %previous_snapshot.id, "Failed to mount previous snapshot for diff");
@@ -486,8 +498,15 @@ mod tests {
     use ah_repo::test_helpers::create_git_repo;
     use ah_rest_api_contract::{Session, SessionEvent};
     use serde_json::json;
-    use std::fs;
+    use std::{
+        fs,
+        io::Write,
+        process::{Command, Output},
+        sync::atomic::{AtomicU64, Ordering},
+    };
     use tokio::time::{Duration, timeout};
+
+    static AUTO_SNAPSHOT_TEST_LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     fn write_test_log(test_name: &str, body: &str) -> PathBuf {
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -499,12 +518,256 @@ mod tests {
         let log_dir =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-rest-server");
         fs::create_dir_all(&log_dir).expect("create auto-snapshot test log directory");
+        let sequence = AUTO_SNAPSHOT_TEST_LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let log_path = log_dir.join(format!(
-            "{test_name}-{}-{timestamp}.log",
-            std::process::id()
+            "{test_name}-{}-{timestamp}-{sequence}.log",
+            std::process::id(),
         ));
-        fs::write(&log_path, body).expect("write auto-snapshot test log");
+        let mut log = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&log_path)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "create unique auto-snapshot test log {}: {err}",
+                    log_path.display()
+                )
+            });
+        log.write_all(body.as_bytes()).unwrap_or_else(|err| {
+            panic!(
+                "initialize auto-snapshot test log {}: {err}",
+                log_path.display()
+            )
+        });
         log_path
+    }
+
+    fn append_test_log(log_path: &Path, body: &str) {
+        let mut log = fs::OpenOptions::new().append(true).open(log_path).unwrap_or_else(|err| {
+            panic!("open auto-snapshot test log {}: {err}", log_path.display())
+        });
+        writeln!(log, "{body}").unwrap_or_else(|err| {
+            panic!(
+                "append auto-snapshot test log {}: {err}",
+                log_path.display()
+            )
+        });
+    }
+
+    fn run_git(repo: &Path, args: &[&str], log_path: &Path) -> Output {
+        let output = Command::new("git")
+            .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap_or_else(|err| {
+                panic!(
+                    "failed to execute git {args:?}: {err}; full log: {}",
+                    log_path.display()
+                )
+            });
+        append_test_log(
+            log_path,
+            &format!(
+                "git_args={args:?}\ngit_status={}\ngit_stdout={}\ngit_stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        assert!(
+            output.status.success(),
+            "git {args:?} failed; full log: {}",
+            log_path.display()
+        );
+        output
+    }
+
+    fn test_session(session_id: &str, workspace: &Path, log_path: &Path) -> Session {
+        serde_json::from_value(json!({
+            "id": session_id,
+            "task": { "prompt": "demo" },
+            "agent": {
+                "agent": { "software": "Claude", "version": "latest" },
+                "model": "sonnet"
+            },
+            "runtime": { "type": "local" },
+            "workspace": { "snapshotProvider": "git", "mountPath": workspace },
+            "vcs": { "repoUrl": null, "branch": null, "commit": null },
+            "status": "running",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "links": {
+                "self": format!("/sessions/{session_id}"),
+                "events": format!("/sessions/{session_id}/events"),
+                "logs": format!("/sessions/{session_id}/logs")
+            }
+        }))
+        .unwrap_or_else(|err| {
+            panic!(
+                "deserialize test session: {err}; full log: {}",
+                log_path.display()
+            )
+        })
+    }
+
+    struct TestSessionStateGuard {
+        session_id: String,
+    }
+
+    impl TestSessionStateGuard {
+        fn new(session_id: &str, log_path: &Path) -> Self {
+            assert!(
+                !snapshot_state()
+                    .lock()
+                    .expect("snapshot state poisoned")
+                    .contains_key(session_id),
+                "test session state was not isolated; full log: {}",
+                log_path.display()
+            );
+            Self {
+                session_id: session_id.to_string(),
+            }
+        }
+    }
+
+    impl Drop for TestSessionStateGuard {
+        fn drop(&mut self) {
+            let mut state =
+                snapshot_state().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.remove(&self.session_id);
+        }
+    }
+
+    fn snapshot_contents(
+        workspace: &Path,
+        snapshot: &SnapshotRef,
+        relative_path: &Path,
+        log_path: &Path,
+    ) -> (Option<Vec<u8>>, PathBuf) {
+        let provider =
+            provider_for_kind(workspace, snapshot.provider.clone()).unwrap_or_else(|err| {
+                panic!(
+                    "select provider for snapshot {}: {err}; full log: {}",
+                    snapshot.id,
+                    log_path.display()
+                )
+            });
+        let mount = provider.mount_readonly(snapshot).unwrap_or_else(|err| {
+            panic!(
+                "mount snapshot {}: {err}; full log: {}",
+                snapshot.id,
+                log_path.display()
+            )
+        });
+        let worktree_dir = mount.parent().map(Path::to_path_buf).unwrap_or_else(|| {
+            panic!(
+                "snapshot mount {} has no parent; full log: {}",
+                mount.display(),
+                log_path.display()
+            )
+        });
+        let candidate = mount.join(relative_path);
+        let contents = fs::read(&candidate);
+        let cleanup = provider.release_readonly_mount(snapshot, &mount);
+        append_test_log(
+            log_path,
+            &format!(
+                "snapshot_id={}\nsnapshot_path={}\nsnapshot_contents={contents:?}\nmount_cleanup={cleanup:?}",
+                snapshot.id,
+                candidate.display()
+            ),
+        );
+        cleanup.unwrap_or_else(|err| {
+            panic!(
+                "clean read-only snapshot mount {}: {err}; full log: {}",
+                mount.display(),
+                log_path.display()
+            )
+        });
+        assert!(
+            !mount.exists(),
+            "read-only snapshot mount was leaked at {}; full log: {}",
+            mount.display(),
+            log_path.display()
+        );
+        let contents = match contents {
+            Ok(contents) => Some(contents),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => panic!(
+                "read snapshot path {}: {err}; full log: {}",
+                candidate.display(),
+                log_path.display()
+            ),
+        };
+        (contents, worktree_dir)
+    }
+
+    fn assert_no_test_readonly_mounts(worktree_dir: &Path, log_path: &Path) {
+        let prefix = format!("ah_{}_", std::process::id());
+        let entries = match fs::read_dir(worktree_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => panic!(
+                "read Git worktree directory {}: {err}; full log: {}",
+                worktree_dir.display(),
+                log_path.display()
+            ),
+        };
+        let mut leaked = Vec::new();
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|err| {
+                panic!(
+                    "read Git worktree entry in {}: {err}; full log: {}",
+                    worktree_dir.display(),
+                    log_path.display()
+                )
+            });
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&prefix) && name.ends_with("_readonly") {
+                leaked.push(entry.path());
+            }
+        }
+        append_test_log(log_path, &format!("leaked_readonly_mounts={leaked:?}"));
+        assert!(
+            leaked.is_empty(),
+            "automatic diff inspection leaked read-only Git worktrees: {leaked:?}; full log: {}",
+            log_path.display()
+        );
+    }
+
+    async fn cleanup_test_session(session_id: &str, workspace: &Path, log_path: &Path) {
+        let cleanup = cleanup_session_snapshots(session_id, workspace).await;
+        append_test_log(log_path, &format!("session_cleanup={cleanup:?}"));
+        assert_eq!(
+            cleanup.unwrap_or_else(|err| {
+                panic!(
+                    "clean test session snapshots: {err:#}; full log: {}",
+                    log_path.display()
+                )
+            }),
+            0,
+            "Git snapshots should not report provider-level deletions; full log: {}",
+            log_path.display()
+        );
+        assert!(
+            last_snapshot(session_id).is_none(),
+            "test session retained its last snapshot after cleanup; full log: {}",
+            log_path.display()
+        );
+    }
+
+    fn expect_diff(event: Option<SessionEvent>, log_path: &Path) -> SessionDiffEvent {
+        match event {
+            Some(SessionEvent::Diff(diff)) => diff,
+            Some(other) => panic!(
+                "expected diff event, got {other:?}; full log: {}",
+                log_path.display()
+            ),
+            None => panic!("diff event missing; full log: {}", log_path.display()),
+        }
     }
 
     #[tokio::test]
@@ -579,75 +842,257 @@ mod tests {
         );
     }
 
-    /// Verifies diff events are emitted after a second file edit in the workspace.
+    /// Verifies a newly-created file survives the first automatic snapshot and
+    /// becomes the old side of the next edit's diff.
     ///
     /// The test explicitly requests `snapshotProvider: "git"`, which
     /// `take_snapshot` honours via its short-circuit for `Git` (it skips
     /// capability detection and uses `GitProvider` directly) — so the test
     /// works regardless of whether AgentFS is also available on the host.
     #[tokio::test]
-    async fn diff_emitted_after_second_file_edit() {
-        let repo = create_git_repo(None).await.expect("git repo");
+    async fn automatic_snapshot_diff_captures_new_untracked_file() {
+        let session_id = format!(
+            "auto-snapshot-untracked-{}",
+            ah_fs_snapshots::generate_unique_id()
+        );
+        let log_path = write_test_log(
+            "automatic-snapshot-diff-captures-new-untracked-file",
+            &format!("session_id={session_id}\n"),
+        );
+        let _state_guard = TestSessionStateGuard::new(&session_id, &log_path);
+        let repo = create_git_repo(None).await.unwrap_or_else(|err| {
+            panic!(
+                "create Git repository: {err:#}; full log: {}",
+                log_path.display()
+            )
+        });
+        append_test_log(&log_path, &format!("workspace={}", repo.path.display()));
         let file_path = repo.path.join("foo.txt");
-        fs::write(&file_path, "first line").unwrap();
-
-        let session: Session = serde_json::from_value(json!({
-            "id": "s1",
-            "task": { "prompt": "demo" },
-            "agent": {
-                "agent": { "software": "Claude", "version": "latest" },
-                "model": "sonnet"
-            },
-            "runtime": { "type": "local" },
-            "workspace": { "snapshotProvider": "git", "mountPath": repo.path.to_string_lossy() },
-            "vcs": { "repoUrl": null, "branch": null, "commit": null },
-            "status": "running",
-            "createdAt": "2026-01-01T00:00:00Z",
-            "updatedAt": "2026-01-01T00:00:00Z",
-            "links": { "self": "/sessions/s1", "events": "/sessions/s1/events", "logs": "/sessions/s1/logs" }
-        }))
-        .expect("session json");
+        fs::write(&file_path, "first line").unwrap_or_else(|err| {
+            panic!(
+                "write first untracked file version: {err}; full log: {}",
+                log_path.display()
+            )
+        });
+        let session = test_session(&session_id, &repo.path, &log_path);
 
         let ts = 1;
         let first_edit = SessionEvent::file_edit("foo.txt".into(), 1, 0, None, ts);
         let initial_result = create_snapshot(&session, &first_edit).await;
-        let initial_debug = format!("{initial_result:#?}");
-        let initial = initial_result.expect("snapshot").is_none();
-        assert!(initial, "first snapshot should not emit diff");
+        append_test_log(&log_path, &format!("initial_result={initial_result:#?}"));
+        assert!(
+            initial_result
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "initial snapshot failed: {err:#}; full log: {}",
+                        log_path.display()
+                    )
+                })
+                .is_none(),
+            "first snapshot should not emit diff; full log: {}",
+            log_path.display()
+        );
 
-        fs::write(&file_path, "second line\nmore").unwrap();
+        let first_snapshot = last_snapshot(&session.id).unwrap_or_else(|| {
+            panic!(
+                "initial automatic snapshot missing; full log: {}",
+                log_path.display()
+            )
+        });
+        let (first_contents, worktree_dir) =
+            snapshot_contents(&repo.path, &first_snapshot, Path::new("foo.txt"), &log_path);
+        assert_eq!(
+            first_contents.as_deref(),
+            Some(b"first line".as_slice()),
+            "automatic snapshot omitted the new untracked file; full log: {}",
+            log_path.display()
+        );
+
+        fs::write(&file_path, "second line\nmore").unwrap_or_else(|err| {
+            panic!(
+                "write second untracked file version: {err}; full log: {}",
+                log_path.display()
+            )
+        });
         let second_edit = SessionEvent::file_edit("foo.txt".into(), 1, 1, None, ts + 1);
         let second_result = create_snapshot(&session, &second_edit).await;
-        let log_path = write_test_log(
-            "diff-emitted-after-second-file-edit",
-            &format!(
-                "workspace={}\ninitial_result={initial_debug}\nprevious_snapshot={:#?}\nsecond_result={second_result:#?}\n",
-                repo.path.display(),
-                last_snapshot(&session.id)
-            ),
-        );
-        let diff_event = second_result
-            .unwrap_or_else(|err| {
+        append_test_log(&log_path, &format!("second_result={second_result:#?}"));
+        let diff = expect_diff(
+            second_result.unwrap_or_else(|err| {
                 panic!("snapshot failed: {err:#}; full log: {}", log_path.display())
-            })
-            .unwrap_or_else(|| panic!("diff event missing; full log: {}", log_path.display()));
-
-        let diff = match diff_event {
-            SessionEvent::Diff(d) => d,
-            _ => panic!("expected diff variant"),
-        };
+            }),
+            &log_path,
+        );
 
         assert_eq!(
-            String::from_utf8_lossy(&diff.old_text.clone().expect("old text")),
+            String::from_utf8_lossy(diff.old_text.as_deref().unwrap_or_else(|| {
+                panic!("old text missing; full log: {}", log_path.display())
+            })),
             "first line",
             "full log: {}",
             log_path.display()
         );
-        assert!(
-            String::from_utf8_lossy(&diff.new_text.clone().expect("new text")).contains("second"),
+        assert_eq!(
+            String::from_utf8_lossy(diff.new_text.as_deref().unwrap_or_else(|| {
+                panic!("new text missing; full log: {}", log_path.display())
+            })),
+            "second line\nmore",
             "full log: {}",
             log_path.display()
         );
         assert!(!diff.truncated, "full log: {}", log_path.display());
+        assert_no_test_readonly_mounts(&worktree_dir, &log_path);
+        cleanup_test_session(&session.id, &repo.path, &log_path).await;
+    }
+
+    /// Ordinary source-state requests stay tracked-only, while automatic
+    /// snapshots override that policy and retain ignored mutable state.
+    #[tokio::test]
+    async fn automatic_snapshot_diff_captures_ignored_file_without_changing_default_scope() {
+        let session_id = format!(
+            "auto-snapshot-ignored-{}",
+            ah_fs_snapshots::generate_unique_id()
+        );
+        let log_path = write_test_log(
+            "automatic-snapshot-diff-captures-ignored-file",
+            &format!("session_id={session_id}\n"),
+        );
+        let _state_guard = TestSessionStateGuard::new(&session_id, &log_path);
+        let repo = create_git_repo(None).await.unwrap_or_else(|err| {
+            panic!(
+                "create Git repository: {err:#}; full log: {}",
+                log_path.display()
+            )
+        });
+        append_test_log(&log_path, &format!("workspace={}", repo.path.display()));
+
+        fs::write(repo.path.join(".gitignore"), "ignored/\n").unwrap_or_else(|err| {
+            panic!(
+                "write ignore rules: {err}; full log: {}",
+                log_path.display()
+            )
+        });
+        run_git(&repo.path, &["add", ".gitignore"], &log_path);
+        run_git(
+            &repo.path,
+            &["commit", "--quiet", "-m", "ignore mutable test state"],
+            &log_path,
+        );
+
+        let ignored_path = Path::new("ignored/state.txt");
+        let ignored_file = repo.path.join(ignored_path);
+        fs::create_dir_all(ignored_file.parent().expect("ignored file parent")).unwrap_or_else(
+            |err| {
+                panic!(
+                    "create ignored directory: {err}; full log: {}",
+                    log_path.display()
+                )
+            },
+        );
+        fs::write(&ignored_file, "ignored before").unwrap_or_else(|err| {
+            panic!(
+                "write ignored file: {err}; full log: {}",
+                log_path.display()
+            )
+        });
+        run_git(
+            &repo.path,
+            &["check-ignore", "--quiet", "ignored/state.txt"],
+            &log_path,
+        );
+
+        let mut ordinary_request = SnapshotRequest::from_workspace(&repo.path);
+        ordinary_request.provider = SnapshotProviderKind::Git;
+        ordinary_request.recorder_socket = None;
+        assert_eq!(
+            ordinary_request.options,
+            SnapshotOptions::default(),
+            "ordinary requests must retain provider-default scope; full log: {}",
+            log_path.display()
+        );
+        let ordinary_snapshot = take_snapshot(ordinary_request)
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "ordinary snapshot failed: {err:#}; full log: {}",
+                    log_path.display()
+                )
+            })
+            .snapshot;
+        let (ordinary_contents, _) =
+            snapshot_contents(&repo.path, &ordinary_snapshot, ignored_path, &log_path);
+        assert_eq!(
+            ordinary_contents,
+            None,
+            "provider-default snapshot unexpectedly captured ignored state; full log: {}",
+            log_path.display()
+        );
+
+        let session = test_session(&session_id, &repo.path, &log_path);
+        let first_edit =
+            SessionEvent::file_edit(ignored_path.to_string_lossy().into_owned(), 1, 0, None, 1);
+        let first_result = create_snapshot(&session, &first_edit).await;
+        append_test_log(&log_path, &format!("first_result={first_result:#?}"));
+        assert!(
+            first_result
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "initial automatic snapshot failed: {err:#}; full log: {}",
+                        log_path.display()
+                    )
+                })
+                .is_none(),
+            "first automatic snapshot should not emit a diff; full log: {}",
+            log_path.display()
+        );
+        let first_snapshot = last_snapshot(&session.id).unwrap_or_else(|| {
+            panic!(
+                "initial automatic snapshot missing; full log: {}",
+                log_path.display()
+            )
+        });
+        let (first_contents, worktree_dir) =
+            snapshot_contents(&repo.path, &first_snapshot, ignored_path, &log_path);
+        assert_eq!(
+            first_contents.as_deref(),
+            Some(b"ignored before".as_slice()),
+            "automatic snapshot omitted ignored state; full log: {}",
+            log_path.display()
+        );
+
+        fs::write(&ignored_file, "ignored after").unwrap_or_else(|err| {
+            panic!(
+                "update ignored file: {err}; full log: {}",
+                log_path.display()
+            )
+        });
+        let second_edit =
+            SessionEvent::file_edit(ignored_path.to_string_lossy().into_owned(), 1, 1, None, 2);
+        let second_result = create_snapshot(&session, &second_edit).await;
+        append_test_log(&log_path, &format!("second_result={second_result:#?}"));
+        let diff = expect_diff(
+            second_result.unwrap_or_else(|err| {
+                panic!(
+                    "second automatic snapshot failed: {err:#}; full log: {}",
+                    log_path.display()
+                )
+            }),
+            &log_path,
+        );
+        assert_eq!(
+            diff.old_text.as_deref(),
+            Some(b"ignored before".as_slice()),
+            "ignored state was missing from the previous automatic snapshot; full log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            diff.new_text.as_deref(),
+            Some(b"ignored after".as_slice()),
+            "ignored state diff has the wrong new content; full log: {}",
+            log_path.display()
+        );
+        assert!(!diff.truncated, "full log: {}", log_path.display());
+        assert_no_test_readonly_mounts(&worktree_dir, &log_path);
+        cleanup_test_session(&session.id, &repo.path, &log_path).await;
     }
 }

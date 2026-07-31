@@ -83,15 +83,9 @@ async fn provision_workspace(
         return Ok(None);
     }
 
-    // Map working copy mode names from test format to CLI format
-    // Test uses: "git_worktree", "in_place"
-    // CLI expects: "worktree", "in-place"
-    let cli_mode = match working_copy_mode {
-        "git_worktree" => "worktree",
-        "overlay" => "cow-overlay", // AgentFS FUSE branch directory model
-        "snapshot" => "auto",       // Let CLI auto-detect for snapshot mode
-        other => other,             // Pass through any other values
-    };
+    // Use the same compatibility mapping as the production executor. In
+    // particular, REST's legacy snapshot value means CLI isolated.
+    let cli_mode = crate::executor::cli_working_copy_mode(working_copy_mode);
 
     // Select the appropriate filesystem snapshot provider for the working copy mode.
     // Without an explicit provider, auto-detection picks the highest-scoring provider

@@ -32,6 +32,9 @@ name = "assertions"
 path = "tests/assertions.rs"
 harness = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ah-proc-contain = { workspace = true }
+
 [[test]]
 name = "api_styles"
 path = "tests/api_styles.rs"
@@ -391,8 +394,10 @@ futures = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # CI skip tracking (for tracked test skips)
+ah-daemon = { workspace = true, features = ["test-support"] }
 ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }
+sysinfo = { workspace = true }
 
 # EG2b: the real sandbox-egress + broker/grant vertical for the domain-request
 # e2e (Linux only; used only by egress_request_domain_e2e).

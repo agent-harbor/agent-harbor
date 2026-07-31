@@ -2562,14 +2562,26 @@ fn format_session_detail(session: &Session) -> String {
     // "Session Object Structure" section of `specs/Public/REST-Service/API.md`,
     // which lists them alongside `id`/`status`/`prompt`. Unlike `started_at`,
     // they are always present, so they render unconditionally.
-    out.push_str(&format!("Created:   {}\n", session.created_at.to_rfc3339()));
+    out.push_str(&format!(
+        "Created:   {}\n",
+        session.created_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+    ));
     if let Some(started) = session.started_at {
-        out.push_str(&format!("Started:   {}\n", started.to_rfc3339()));
+        out.push_str(&format!(
+            "Started:   {}\n",
+            started.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+        ));
     }
     if let Some(ended) = session.ended_at {
-        out.push_str(&format!("Ended:     {}\n", ended.to_rfc3339()));
+        out.push_str(&format!(
+            "Ended:     {}\n",
+            ended.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+        ));
     }
-    out.push_str(&format!("Updated:   {}\n", session.updated_at.to_rfc3339()));
+    out.push_str(&format!(
+        "Updated:   {}\n",
+        session.updated_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+    ));
     if !session.parent_session_ids.is_empty() {
         out.push_str(&format!(
             "Parents:   {}\n",

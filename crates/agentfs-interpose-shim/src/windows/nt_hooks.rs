@@ -2006,8 +2006,10 @@ unsafe fn fill_buffer_and_retain_surplus(
             Ok(bytes_written)
         }
         Err(status) => {
-            super::handle_map::get()
-                .set_pending_dir_entries(fd_id, entries.iter().map(PendingDirEntry::from).collect());
+            super::handle_map::get().set_pending_dir_entries(
+                fd_id,
+                entries.iter().map(PendingDirEntry::from).collect(),
+            );
             Err(status)
         }
     }
@@ -3122,7 +3124,8 @@ mod tests {
         }
         .expect("write should succeed");
         assert_eq!(
-            count, 1,
+            count,
+            1,
             "ReturnSingleEntry consumes exactly one entry; the caller must be told so it \
              can buffer the other {} for the next call",
             entries.len() - 1
@@ -3453,10 +3456,8 @@ mod tests {
         );
 
         let names = ["a.txt", "b.txt", "sub", "z.txt"];
-        let mut pending: Vec<DirEntryView> = names
-            .iter()
-            .map(|n| fake_entry(n, *n == "sub"))
-            .collect();
+        let mut pending: Vec<DirEntryView> =
+            names.iter().map(|n| fake_entry(n, *n == "sub")).collect();
         let mut seen: Vec<String> = Vec::new();
         for _ in 0..names.len() {
             // A generous buffer — the only thing limiting the fill is
@@ -3519,7 +3520,10 @@ mod tests {
             fd_id,
         );
 
-        let entries = vec![fake_entry("a-long-enough-name.txt", false), fake_entry("b.txt", false)];
+        let entries = vec![
+            fake_entry("a-long-enough-name.txt", false),
+            fake_entry("b.txt", false),
+        ];
         // FILE_DIRECTORY_INFORMATION's FileName starts at byte 64, so a
         // 32-byte buffer cannot hold any entry at all.
         let mut tiny = vec![0u8; 32];

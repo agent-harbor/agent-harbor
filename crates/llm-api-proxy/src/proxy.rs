@@ -2137,28 +2137,30 @@ impl LlmApiProxy {
             message: "Scenario playback not enabled".to_string(),
         })?;
 
-        // A disposable cleanup child must be held before its first response so
-        // it remains live for the parent's interrupt. Await without the player
-        // write lock so the parent can serve the interrupt concurrently.
-        let pre_response_hold = {
+        // A scenario role can bind its terminal response to a stable parent
+        // tool-result ID. Await that causal boundary outside the player lock so
+        // the child can advance its independent cursor regardless of which
+        // request reaches the proxy first.
+        let parent_gate = {
             let player = player.read().await;
-            player.request_pre_response_hold_handle(request)
+            player.parent_wait_for_child_terminal_handle(request)
         };
-        if let Some(hold) = pre_response_hold {
-            hold.hold_until_released(crate::scenario::CHILD_RESPONSE_HOLD_TIMEOUT).await;
+        if let Some(gate) = parent_gate {
+            gate.wait_for_terminal_ready(crate::scenario::CHILD_RESPONSE_HOLD_TIMEOUT)
+                .await?;
         }
 
-        // A normal worker must be allowed to initialize and execute tools.
-        // Scenarios may add a bounded settling delay only to its terminal
-        // response so concurrent parent/child event delivery is deterministic.
-        let (response, terminal_delay) = {
+        // Assemble the response before deciding whether it is the disposable
+        // child's terminal turn. Await its hold only after dropping the player
+        // write lock so the parent can serve the interrupt concurrently.
+        let (response, terminal_hold) = {
             let mut player = player.write().await;
             let response = player.play_request(request).await?;
-            let delay = player.request_terminal_response_delay(request, &response);
-            (response, delay)
+            let hold = player.request_post_response_hold_handle(request, &response);
+            (response, hold)
         };
-        if let Some(delay) = terminal_delay {
-            tokio::time::sleep(delay).await;
+        if let Some(hold) = terminal_hold {
+            hold.hold_until_released(crate::scenario::CHILD_RESPONSE_HOLD_TIMEOUT).await?;
         }
         Ok(response)
     }

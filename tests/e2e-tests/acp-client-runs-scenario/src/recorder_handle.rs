@@ -59,13 +59,246 @@
 
 use ah_core::task_manager_wire::TaskManagerMessage;
 use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use sysinfo::{Pid as SysPid, ProcessStatus, System};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
+
+fn recorder_output_log_paths() -> Result<(PathBuf, PathBuf)> {
+    let directory =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/recorder-output");
+    std::fs::create_dir_all(&directory).with_context(|| {
+        format!(
+            "create recorder output log directory {}",
+            directory.display()
+        )
+    })?;
+    let id = uuid::Uuid::new_v4();
+    let stderr_path = directory.join(format!("ah-agent-record-{id}.stderr.log"));
+    let stdout_path = directory.join(format!("ah-agent-record-{id}.stdout.log"));
+    std::fs::write(&stderr_path, b"stream=stderr\n")
+        .with_context(|| format!("initialize recorder stderr log {}", stderr_path.display()))?;
+    std::fs::write(&stdout_path, b"stream=stdout\n")
+        .with_context(|| format!("initialize recorder stdout log {}", stdout_path.display()))?;
+    Ok((stderr_path, stdout_path))
+}
+
+fn output_log_hint(path: &Path) -> String {
+    let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("log={} ({size} bytes)", path.display())
+}
+
+fn spawn_output_capture<R>(
+    mut reader: R,
+    path: PathBuf,
+    stream_name: &'static str,
+) -> tokio::task::JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut log = match tokio::fs::OpenOptions::new().append(true).open(&path).await {
+            Ok(log) => log,
+            Err(error) => {
+                warn!(%error, stream_name, path = %path.display(), "Failed to open recorder output log");
+                return;
+            }
+        };
+        let mut buffer = [0_u8; 8192];
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(bytes_read) => {
+                    if let Err(error) = log.write_all(&buffer[..bytes_read]).await {
+                        warn!(%error, stream_name, path = %path.display(), "Failed to persist recorder output");
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let diagnostic =
+                        format!("\n[capture-error stream={stream_name} error={error}]\n");
+                    let _ = log.write_all(diagnostic.as_bytes()).await;
+                    warn!(%error, stream_name, path = %path.display(), "Failed to read recorder output");
+                    break;
+                }
+            }
+        }
+        let _ = log.flush().await;
+    })
+}
+
+async fn join_output_capture(
+    mut task: tokio::task::JoinHandle<()>,
+    path: &Path,
+    stream_name: &str,
+) -> Result<()> {
+    match timeout(Duration::from_secs(1), &mut task).await {
+        Ok(result) => result.with_context(|| {
+            format!(
+                "join recorder {stream_name} capture; {}",
+                output_log_hint(path)
+            )
+        }),
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            bail!(
+                "recorder {stream_name} capture did not stop after EOF; {}",
+                output_log_hint(path)
+            )
+        }
+    }
+}
+
+/// A PID plus its kernel start time. Tracking both prevents teardown from
+/// signalling an unrelated process if a descendant exits and its PID is reused.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct ProcessIdentity {
+    pid: u32,
+    start_time: u64,
+    depth: usize,
+    #[cfg(target_os = "linux")]
+    pidfd: Result<
+        std::sync::Arc<ah_proc_contain::linux::pidfd::PidFd>,
+        ah_proc_contain::linux::pidfd::PidFdError,
+    >,
+}
+
+#[cfg(unix)]
+fn process_identity(pid: u32, start_time: u64, depth: usize) -> ProcessIdentity {
+    ProcessIdentity {
+        pid,
+        start_time,
+        depth,
+        #[cfg(target_os = "linux")]
+        pidfd: ah_proc_contain::linux::pidfd::PidFd::open(pid).map(std::sync::Arc::new),
+    }
+}
+
+#[cfg(unix)]
+fn snapshot_process_tree(root_pid: u32) -> Vec<ProcessIdentity> {
+    use std::collections::HashMap;
+
+    let system = System::new_all();
+    let root = SysPid::from_u32(root_pid);
+    let Some(root_process) = system.process(root) else {
+        return Vec::new();
+    };
+    let mut depths = HashMap::from([(root, 0usize)]);
+    loop {
+        let mut added = false;
+        for (pid, process) in system.processes() {
+            if depths.contains_key(pid) {
+                continue;
+            }
+            let Some(parent_depth) = process.parent().and_then(|parent| depths.get(&parent)) else {
+                continue;
+            };
+            depths.insert(*pid, parent_depth + 1);
+            added = true;
+        }
+        if !added {
+            break;
+        }
+    }
+    let mut identities = depths
+        .into_iter()
+        .filter_map(|(pid, depth)| {
+            system
+                .process(pid)
+                .map(|process| process_identity(pid.as_u32(), process.start_time(), depth))
+        })
+        .collect::<Vec<_>>();
+    identities.sort_by_key(|identity| std::cmp::Reverse(identity.depth));
+    if !identities.iter().any(|identity| identity.pid == root_pid) {
+        identities.push(process_identity(root_pid, root_process.start_time(), 0));
+    }
+    identities
+}
+
+#[cfg(unix)]
+fn surviving_processes(identities: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
+    let system = System::new_all();
+    identities
+        .iter()
+        .filter(|identity| {
+            system.process(SysPid::from_u32(identity.pid)).is_some_and(|process| {
+                process.start_time() == identity.start_time
+                    && process.status() != ProcessStatus::Zombie
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+#[cfg(unix)]
+fn process_identity_is_current(identity: &ProcessIdentity) -> bool {
+    let caller_pid = std::process::id();
+    if identity.pid <= 1 || identity.pid == caller_pid {
+        return false;
+    }
+    let system = System::new_all();
+    system.process(SysPid::from_u32(identity.pid)).is_some_and(|process| {
+        process.start_time() == identity.start_time && process.status() != ProcessStatus::Zombie
+    })
+}
+
+#[cfg(unix)]
+fn signal_process_identity(identity: &ProcessIdentity, signal: libc::c_int) -> bool {
+    if !process_identity_is_current(identity) {
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    match &identity.pidfd {
+        Ok(pidfd) => return pidfd.send_signal(signal).is_ok(),
+        Err(ah_proc_contain::linux::pidfd::PidFdError::NotSupported) => {}
+        Err(_) => return false,
+    }
+
+    let Ok(pid) = libc::pid_t::try_from(identity.pid) else {
+        return false;
+    };
+    // Non-Linux Unix has no portable stable process descriptor. Identity was
+    // refreshed immediately above and only the positive PID is addressed.
+    unsafe { libc::kill(pid, signal) == 0 }
+}
+
+#[cfg(unix)]
+fn signal_processes(identities: &[ProcessIdentity], signal: libc::c_int) {
+    for identity in identities {
+        if !signal_process_identity(identity, signal) {
+            debug!(
+                pid = identity.pid,
+                signal, "Tracked process was not signalled"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_processes_to_exit(
+    identities: &[ProcessIdentity],
+    wait_for: Duration,
+) -> Vec<ProcessIdentity> {
+    let deadline = tokio::time::Instant::now() + wait_for;
+    let mut poll = tokio::time::interval(Duration::from_millis(10));
+    loop {
+        let survivors = surviving_processes(identities);
+        if survivors.is_empty() || tokio::time::Instant::now() >= deadline {
+            return survivors;
+        }
+        poll.tick().await;
+    }
+}
 
 /// Configuration options for the recorder.
 #[derive(Debug, Clone, Default)]
@@ -172,11 +405,21 @@ pub struct RecorderHandle {
     /// Path to .ahr output file (if recording).
     ahr_file: Option<PathBuf>,
 
+    /// Unique, persistent stderr artifact for this recorder process.
+    stderr_log_path: PathBuf,
+
+    /// Unique, persistent stdout artifact for this recorder process.
+    stdout_log_path: PathBuf,
+
     /// Process stdin for direct input (fallback if IPC not available).
     stdin: Option<tokio::process::ChildStdin>,
 
     /// Process stderr reader for log capture.
     stderr_task: Option<tokio::task::JoinHandle<()>>,
+
+    /// Process stdout reader for log capture. Draining stdout also prevents a
+    /// headless recorder from blocking on a full pipe during teardown.
+    stdout_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 // Manual Debug implementation because Child, ChildStdin, and JoinHandle don't implement Debug
@@ -187,6 +430,8 @@ impl std::fmt::Debug for RecorderHandle {
             .field("owns_session_socket", &self.owns_session_socket)
             .field("task_manager_socket", &self.task_manager_socket)
             .field("ahr_file", &self.ahr_file)
+            .field("stderr_log_path", &self.stderr_log_path)
+            .field("stdout_log_path", &self.stdout_log_path)
             .field("pid", &self.process.id())
             .finish()
     }
@@ -217,6 +462,8 @@ impl RecorderHandle {
         options: RecorderOptions,
     ) -> Result<Self> {
         info!("Spawning ah agent record for command: {}", agent_cmd);
+
+        let (stderr_log_path, stdout_log_path) = recorder_output_log_paths()?;
 
         // Determine session socket path (passed as `--session-socket`).
         let (session_socket, owns_session_socket) = if let Some(ref path) = options.session_socket {
@@ -282,7 +529,12 @@ impl RecorderHandle {
 
         // Add environment variables
         for (key, value) in &options.env_vars {
+            // `cmd.env` gives the recorder process the same effective values;
+            // `--env` is the production contract that applies them to the PTY
+            // child and lets recorder-owned session monitoring resolve the
+            // child's isolated HOME/config roots without consulting host state.
             cmd.env(key, value);
+            cmd.arg("--env").arg(format!("{key}={value}"));
         }
 
         // Add the agent command after --
@@ -294,13 +546,20 @@ impl RecorderHandle {
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
 
         debug!(
             "Spawning recorder with session socket: {}",
             session_socket.display()
         );
 
-        let mut process = cmd.spawn().context("Failed to spawn ah agent record")?;
+        let mut process = cmd.spawn().with_context(|| {
+            format!(
+                "Failed to spawn ah agent record; {}; {}",
+                output_log_hint(&stderr_log_path),
+                output_log_hint(&stdout_log_path)
+            )
+        })?;
         let pid = process.id();
 
         info!(
@@ -312,19 +571,37 @@ impl RecorderHandle {
         // Capture stdin
         let stdin = process.stdin.take();
 
-        // Capture stderr for logging
-        let stderr = process.stderr.take().map(|stderr| {
-            let reader = BufReader::new(stderr);
-            tokio::spawn(async move {
-                let mut lines = reader.lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    debug!("ah agent record stderr: {}", line);
-                }
-            })
-        });
+        // Drain both pipes continuously. Besides retaining exact diagnostics,
+        // this prevents a verbose recorder from blocking when a pipe fills.
+        let stderr_task = process
+            .stderr
+            .take()
+            .map(|stderr| spawn_output_capture(stderr, stderr_log_path.clone(), "stderr"));
+        let stdout_task = process
+            .stdout
+            .take()
+            .map(|stdout| spawn_output_capture(stdout, stdout_log_path.clone(), "stdout"));
 
         // Wait for the session socket to be ready
-        Self::wait_for_session_socket(&session_socket, Duration::from_secs(10)).await?;
+        if let Err(error) =
+            Self::wait_for_session_socket(&session_socket, Duration::from_secs(10)).await
+        {
+            let _ = process.start_kill();
+            let _ = process.wait().await;
+            if let Some(task) = stderr_task {
+                let _ = join_output_capture(task, &stderr_log_path, "stderr").await;
+            }
+            if let Some(task) = stdout_task {
+                let _ = join_output_capture(task, &stdout_log_path, "stdout").await;
+            }
+            return Err(error).with_context(|| {
+                format!(
+                    "recorder failed before its control socket became ready; {}; {}",
+                    output_log_hint(&stderr_log_path),
+                    output_log_hint(&stdout_log_path)
+                )
+            });
+        }
 
         Ok(Self {
             process,
@@ -332,8 +609,11 @@ impl RecorderHandle {
             owns_session_socket,
             task_manager_socket: options.task_manager_socket,
             ahr_file: options.out_file,
+            stderr_log_path,
+            stdout_log_path,
             stdin,
-            stderr_task: stderr,
+            stderr_task,
+            stdout_task,
         })
     }
 
@@ -381,6 +661,20 @@ impl RecorderHandle {
         self.ahr_file.as_deref()
     }
 
+    /// Failure diagnostic for the recorder's complete stderr stream.
+    pub fn stderr_log_hint(&self) -> String {
+        output_log_hint(&self.stderr_log_path)
+    }
+
+    /// Failure diagnostic for both recorder output streams.
+    pub fn output_log_hint(&self) -> String {
+        format!(
+            "stderr {}; stdout {}",
+            output_log_hint(&self.stderr_log_path),
+            output_log_hint(&self.stdout_log_path)
+        )
+    }
+
     /// Get the process ID.
     pub fn pid(&self) -> Option<u32> {
         self.process.id()
@@ -408,17 +702,26 @@ impl RecorderHandle {
     pub async fn inject_input(&mut self, input: &str) -> Result<()> {
         debug!("Injecting input via session socket: {:?}", input);
 
-        let mut socket = ah_ipc::connect(&self.session_socket)
-            .await
-            .context("Failed to connect to session socket")?;
+        let mut socket = ah_ipc::connect(&self.session_socket).await.with_context(|| {
+            format!(
+                "Failed to connect to session socket; {}",
+                self.output_log_hint()
+            )
+        })?;
 
         // Current protocol: length-prefixed SSZ TaskManagerMessage. The recorder
         // reads these frames from the session socket (record.rs
         // `setup_session_socket`) and forwards InjectInput bytes to the PTY.
         let frame =
             TaskManagerMessage::InjectInput(input.as_bytes().to_vec()).to_length_prefixed_bytes();
-        socket.write_all(&frame).await.context("write InjectInput frame")?;
-        socket.flush().await?;
+        socket
+            .write_all(&frame)
+            .await
+            .with_context(|| format!("write InjectInput frame; {}", self.output_log_hint()))?;
+        socket
+            .flush()
+            .await
+            .with_context(|| format!("flush InjectInput frame; {}", self.output_log_hint()))?;
 
         Ok(())
     }
@@ -437,14 +740,60 @@ impl RecorderHandle {
             "Delivering human question answer via session socket: {:?}",
             answer
         );
-        let mut socket = ah_ipc::connect(&self.session_socket)
-            .await
-            .context("Failed to connect to session socket")?;
+        let mut socket = ah_ipc::connect(&self.session_socket).await.with_context(|| {
+            format!(
+                "Failed to connect to session socket; {}",
+                self.output_log_hint()
+            )
+        })?;
         let frame = TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec())
             .to_length_prefixed_bytes();
-        socket.write_all(&frame).await.context("write DeliverQuestionAnswer frame")?;
-        socket.flush().await?;
+        socket.write_all(&frame).await.with_context(|| {
+            format!(
+                "write DeliverQuestionAnswer frame; {}",
+                self.output_log_hint()
+            )
+        })?;
+        socket.flush().await.with_context(|| {
+            format!(
+                "flush DeliverQuestionAnswer frame; {}",
+                self.output_log_hint()
+            )
+        })?;
         Ok(())
+    }
+
+    async fn signal_recorded_process_tree(&self, signal: u32) -> Result<()> {
+        let mut socket = ah_ipc::connect(&self.session_socket).await.with_context(|| {
+            format!(
+                "connect to recorder session socket {} for signal {signal}; {}",
+                self.session_socket.display(),
+                self.output_log_hint()
+            )
+        })?;
+        TaskManagerMessage::Signal(signal)
+            .write_to(&mut socket)
+            .await
+            .with_context(|| {
+                format!(
+                    "send signal {signal} to recorded process tree; {}",
+                    self.output_log_hint()
+                )
+            })?;
+        socket.flush().await.with_context(|| {
+            format!(
+                "flush recorded process tree signal; {}",
+                self.output_log_hint()
+            )
+        })?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn signal_recorded_process_tree_sync(&self, signal: u32) -> std::io::Result<()> {
+        let mut socket = std::os::unix::net::UnixStream::connect(&self.session_socket)?;
+        socket.write_all(&TaskManagerMessage::Signal(signal).to_length_prefixed_bytes())?;
+        socket.flush()
     }
 
     /// Send input directly via stdin (fallback if the session socket is unavailable).
@@ -483,37 +832,144 @@ impl RecorderHandle {
 
     /// Kill the recorder process.
     ///
-    /// Sends SIGTERM and waits for graceful shutdown.
+    /// Sends SIGTERM to the recorded PTY process group, escalates to SIGKILL
+    /// after a bounded grace period, and reaps the recorder process.
     pub async fn kill(&mut self) -> Result<()> {
-        info!(pid = self.pid(), "Killing ah agent record process");
+        let recorder_pid = self.pid();
+        #[cfg(unix)]
+        let mut tracked_processes = recorder_pid.map(snapshot_process_tree).unwrap_or_default();
+        info!(pid = recorder_pid, "Stopping ah agent record process tree");
+        self.stdin.take();
 
-        // Send SIGTERM
-        self.process.kill().await.context("Failed to kill recorder")?;
+        if let Some(status) = self.process.try_wait().context("poll recorder before shutdown")? {
+            info!(pid = recorder_pid, %status, "ah agent record had already exited");
+        } else {
+            let graceful_signal = self.signal_recorded_process_tree(15).await;
+            if let Err(error) = &graceful_signal {
+                warn!(pid = recorder_pid, %error, "Failed to request graceful child shutdown");
+            }
 
-        // Wait for exit with timeout
-        match timeout(Duration::from_secs(5), self.process.wait()).await {
-            Ok(Ok(status)) => {
-                info!(
-                    pid = self.pid(),
-                    status = %status,
-                    "ah agent record exited"
-                );
-            }
-            Ok(Err(e)) => {
-                warn!(
-                    pid = self.pid(),
-                    error = %e,
-                    "Error waiting for recorder to exit"
-                );
-            }
-            Err(_) => {
-                warn!(pid = self.pid(), "Recorder did not exit within timeout");
+            // The recorded command can exit between the initial process poll
+            // and socket delivery. The recorder then removes its socket while
+            // completing post-exit AHR work. Refresh the ownership snapshot at
+            // that boundary. If no descendant remains, terminate and reap only
+            // the recorder wrapper; a missing dead socket is not a cleanup
+            // failure. If descendants remain, signal their validated identities
+            // directly so a dead control plane cannot leak them.
+            #[cfg(unix)]
+            let recorder_reaped_after_dead_socket = if graceful_signal.is_err() {
+                if let Some(pid) = recorder_pid {
+                    for identity in snapshot_process_tree(pid) {
+                        if !tracked_processes.iter().any(|tracked| {
+                            tracked.pid == identity.pid && tracked.start_time == identity.start_time
+                        }) {
+                            tracked_processes.push(identity);
+                        }
+                    }
+                }
+                let descendants = surviving_processes(&tracked_processes)
+                    .into_iter()
+                    .filter(|identity| Some(identity.pid) != recorder_pid)
+                    .collect::<Vec<_>>();
+                if descendants.is_empty() {
+                    info!(
+                        pid = recorder_pid,
+                        "Recorder socket is gone and its tracked child tree is empty; reaping wrapper"
+                    );
+                    self.process
+                        .start_kill()
+                        .context("terminate recorder after recorded process exited")?;
+                    self.process
+                        .wait()
+                        .await
+                        .context("reap recorder after recorded process exited")?;
+                    true
+                } else {
+                    signal_processes(&descendants, libc::SIGTERM);
+                    false
+                }
+            } else {
+                false
+            };
+
+            #[cfg(not(unix))]
+            let recorder_reaped_after_dead_socket = false;
+
+            if !recorder_reaped_after_dead_socket {
+                match timeout(Duration::from_secs(4), self.process.wait()).await {
+                    Ok(status) => {
+                        let status =
+                            status.context("wait for recorder after graceful child shutdown")?;
+                        info!(pid = recorder_pid, %status, "ah agent record exited gracefully");
+                    }
+                    Err(_) => {
+                        warn!(
+                            pid = recorder_pid,
+                            "Recorder grace period expired; escalating child tree"
+                        );
+                        let force_signal = self.signal_recorded_process_tree(9).await;
+                        if let Err(error) = &force_signal {
+                            warn!(pid = recorder_pid, %error, "Failed to request forced child shutdown");
+                        }
+
+                        #[cfg(unix)]
+                        if force_signal.is_err() {
+                            signal_processes(&tracked_processes, libc::SIGKILL);
+                        }
+
+                        let force_wait = if force_signal.is_err() {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_secs(3)
+                        };
+                        match timeout(force_wait, self.process.wait()).await {
+                            Ok(status) => {
+                                let status = status
+                                    .context("wait for recorder after forced child shutdown")?;
+                                info!(pid = recorder_pid, %status, "ah agent record exited after escalation");
+                            }
+                            Err(_) => {
+                                self.process
+                                    .start_kill()
+                                    .context("force kill unresponsive recorder process")?;
+                                self.process.wait().await.context("reap force-killed recorder")?;
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // Wait for stderr task
+        #[cfg(unix)]
+        {
+            let mut survivors =
+                wait_for_processes_to_exit(&tracked_processes, Duration::from_millis(100)).await;
+            if !survivors.is_empty() {
+                signal_processes(&survivors, libc::SIGKILL);
+                survivors = wait_for_processes_to_exit(&survivors, Duration::from_secs(1)).await;
+            }
+            if !survivors.is_empty() {
+                let pids = survivors.iter().map(|identity| identity.pid).collect::<Vec<_>>();
+                bail!(
+                    "recorder process {recorder_pid:?} was reaped but tracked descendants survived TERM/KILL escalation: {pids:?}; {}",
+                    self.output_log_hint()
+                );
+            }
+        }
+
+        let mut capture_errors = Vec::new();
         if let Some(task) = self.stderr_task.take() {
-            let _ = timeout(Duration::from_secs(1), task).await;
+            if let Err(error) = join_output_capture(task, &self.stderr_log_path, "stderr").await {
+                capture_errors.push(error.to_string());
+            }
+        }
+        if let Some(task) = self.stdout_task.take() {
+            if let Err(error) = join_output_capture(task, &self.stdout_log_path, "stdout").await {
+                capture_errors.push(error.to_string());
+            }
+        }
+        if !capture_errors.is_empty() {
+            bail!("recorder output capture cleanup failed: {capture_errors:?}");
         }
 
         Ok(())
@@ -522,10 +978,30 @@ impl RecorderHandle {
 
 impl Drop for RecorderHandle {
     fn drop(&mut self) {
-        // Try to kill the process synchronously
+        // Cancellation/panic fallback: ask the live recorder to kill its PTY
+        // process group before touching the recorder itself. Normal callers use
+        // `kill().await`, which also waits and reaps both ownership layers.
         if let Some(pid) = self.process.id() {
-            debug!(pid, "Dropping RecorderHandle, killing process");
+            debug!(
+                pid,
+                "Dropping RecorderHandle, terminating recorded process tree"
+            );
+            #[cfg(unix)]
+            {
+                let tracked_processes = snapshot_process_tree(pid);
+                let _ = self.signal_recorded_process_tree_sync(9);
+                signal_processes(&tracked_processes, libc::SIGKILL);
+                let _ = self.process.start_kill();
+            }
+            #[cfg(not(unix))]
             let _ = self.process.start_kill();
+        }
+
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.stdout_task.take() {
+            task.abort();
         }
 
         // Clean up the session socket if we own it
@@ -665,6 +1141,186 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("agent_cmd"));
+    }
+
+    /// A recorder whose recorded command already exited can outlive its session
+    /// socket while flushing final artifacts. Teardown must reap that wrapper and
+    /// prove its captured tree empty without treating the dead socket as a leak.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_kill_accepts_dead_socket_after_recorded_tree_exits() -> Result<()> {
+        use std::fs::{self, OpenOptions};
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let log_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/recorder-lifecycle");
+        fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "dead-socket-empty-tree-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&log_path, "starting dead-socket empty-tree regression\n")?;
+        let log_hint = || {
+            let size = fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({size} bytes)", log_path.display())
+        };
+
+        let temp = tempfile::TempDir::new()?;
+        let dead_socket = temp.path().join("already-removed.sock");
+        let child = Command::new("sleep")
+            .arg("300")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("spawn recorder-wrapper fixture; {}", log_hint()))?;
+        let pid = child.id().context("fixture process has no PID")?;
+        let test_pgid = unsafe { libc::getpgrp() };
+        let child_pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+        anyhow::ensure!(
+            child_pgid == test_pgid,
+            "fixture must share the test process group to prove no group signal is used; {}",
+            log_hint()
+        );
+
+        let mut recorder = RecorderHandle {
+            process: child,
+            session_socket: dead_socket,
+            owns_session_socket: false,
+            task_manager_socket: None,
+            ahr_file: None,
+            stderr_log_path: log_path.clone(),
+            stdout_log_path: log_path.clone(),
+            stdin: None,
+            stderr_task: None,
+            stdout_task: None,
+        };
+        recorder
+            .kill()
+            .await
+            .with_context(|| format!("reap dead-socket recorder fixture; {}", log_hint()))?;
+        let process_alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+        writeln!(
+            OpenOptions::new().append(true).open(&log_path)?,
+            "fixture_pid={pid}\ntest_pgid={test_pgid}\nchild_pgid={child_pgid}\nprocess_alive={process_alive}"
+        )?;
+        anyhow::ensure!(
+            !process_alive,
+            "dead-socket recorder fixture remained alive; {}",
+            log_hint()
+        );
+        anyhow::ensure!(
+            !recorder.is_running(),
+            "dead-socket recorder fixture was not reaped; {}",
+            log_hint()
+        );
+        Ok(())
+    }
+
+    /// Stale identities and the caller PID must be rejected before any direct
+    /// cleanup signal is issued.
+    #[cfg(unix)]
+    #[test]
+    fn test_signal_process_identity_rejects_stale_and_caller_pids() -> Result<()> {
+        use std::fs::OpenOptions;
+        use std::process::{Command as StdCommand, Stdio};
+
+        let (log_path, _) = recorder_output_log_paths()?;
+        let hint = || output_log_hint(&log_path);
+        let caller_pid = std::process::id();
+        let system = System::new_all();
+        let caller = system
+            .process(SysPid::from_u32(caller_pid))
+            .with_context(|| format!("capture caller identity; {}", hint()))?;
+        let caller_identity = process_identity(caller_pid, caller.start_time(), 0);
+        let caller_accepted = signal_process_identity(&caller_identity, libc::SIGTERM);
+
+        let mut child = StdCommand::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("spawn stale-PID fixture; {}", hint()))?;
+        let child_pid = child.id();
+        let mut stale_identity = match snapshot_process_tree(child_pid)
+            .into_iter()
+            .find(|identity| identity.pid == child_pid)
+        {
+            Some(identity) => identity,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("capture stale-PID fixture identity; {}", hint());
+            }
+        };
+        stale_identity.start_time = stale_identity.start_time.saturating_add(1);
+        let stale_accepted = signal_process_identity(&stale_identity, libc::SIGKILL);
+        let child_state = child.try_wait();
+        let _ = child.kill();
+        let _ = child.wait();
+        let child_survived = child_state
+            .with_context(|| format!("query stale-PID fixture; {}", hint()))?
+            .is_none();
+
+        writeln!(
+            OpenOptions::new().append(true).open(&log_path)?,
+            "caller_accepted={caller_accepted}\nstale_accepted={stale_accepted}\nchild_survived={child_survived}"
+        )?;
+        anyhow::ensure!(!caller_accepted, "caller PID was signalable; {}", hint());
+        anyhow::ensure!(!stale_accepted, "stale PID was signalable; {}", hint());
+        anyhow::ensure!(
+            child_survived,
+            "stale identity killed the owned fixture; {}",
+            hint()
+        );
+        Ok(())
+    }
+
+    /// Recorder diagnostics must retain the exact byte stream, including output
+    /// that is not valid UTF-8, in a unique nonempty artifact.
+    #[tokio::test]
+    async fn test_output_capture_persists_exact_stream_bytes() -> Result<()> {
+        let (stderr_path, stdout_path) = recorder_output_log_paths()?;
+        let initial = std::fs::read(&stderr_path)?;
+        let payload = b"real recorder failure: accept4: EMFILE\n\xff\0tail\n";
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let capture = spawn_output_capture(reader, stderr_path.clone(), "stderr");
+
+        writer.write_all(payload).await.with_context(|| {
+            format!(
+                "write recorder output fixture; {}",
+                output_log_hint(&stderr_path)
+            )
+        })?;
+        drop(writer);
+        capture.await.with_context(|| {
+            format!(
+                "join recorder output capture; {}",
+                output_log_hint(&stderr_path)
+            )
+        })?;
+
+        let captured = std::fs::read(&stderr_path).with_context(|| {
+            format!(
+                "read recorder output capture; {}",
+                output_log_hint(&stderr_path)
+            )
+        })?;
+        anyhow::ensure!(
+            captured == [initial, payload.to_vec()].concat(),
+            "recorder output capture changed bytes; {}",
+            output_log_hint(&stderr_path)
+        );
+        anyhow::ensure!(
+            stderr_path != stdout_path,
+            "recorder output streams reused one artifact: stderr={} stdout={}",
+            stderr_path.display(),
+            stdout_path.display()
+        );
+        Ok(())
     }
 
     /// Tests SnapshotResponse default values.

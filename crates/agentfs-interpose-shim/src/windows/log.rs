@@ -306,8 +306,9 @@ fn process_image_name() -> String {
     let mut buf = [0u16; 512];
     // SAFETY: `hModule = NULL` asks for the current process image; the
     // buffer length is passed in elements as the API requires.
-    let len =
-        unsafe { raw::GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
+    let len = unsafe {
+        raw::GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32)
+    };
     if len == 0 {
         return "unknown".to_string();
     }

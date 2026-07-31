@@ -738,8 +738,7 @@ mod native {
         drive: &str,
     ) -> Result<String, DeviceMapError> {
         let mut dir_name = WideString::new(directory)?;
-        let mut dir_attrs =
-            object_attributes(ptr::null_mut(), &mut dir_name, OBJ_CASE_INSENSITIVE);
+        let mut dir_attrs = object_attributes(ptr::null_mut(), &mut dir_name, OBJ_CASE_INSENSITIVE);
         let mut dir_handle = ptr::null_mut();
         nt_result(
             unsafe {
@@ -757,9 +756,7 @@ mod native {
         let mut attrs = object_attributes(dir.raw(), &mut name, OBJ_CASE_INSENSITIVE);
         let mut link_handle = ptr::null_mut();
         nt_result(
-            unsafe {
-                NtOpenSymbolicLinkObject(&mut link_handle, SYMBOLIC_LINK_QUERY, &mut attrs)
-            },
+            unsafe { NtOpenSymbolicLinkObject(&mut link_handle, SYMBOLIC_LINK_QUERY, &mut attrs) },
             "NtOpenSymbolicLinkObject",
         )?;
         let link = Handle(link_handle);

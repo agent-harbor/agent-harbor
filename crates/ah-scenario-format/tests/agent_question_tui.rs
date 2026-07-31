@@ -16,7 +16,8 @@
 //! @tag agent-question
 //! @spec specs/Public/Agent-Question-Automation.md
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
@@ -46,6 +47,25 @@ fn golden_parser(name: &str) -> Parser {
         .collect::<Vec<u8>>();
     parser.process(&crlf);
     parser
+}
+
+fn write_unique_test_log(name: &str, body: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/agent_question_tui");
+    std::fs::create_dir_all(&dir).expect("create agent-question TUI log directory");
+    let mut log = tempfile::Builder::new()
+        .prefix(&format!("{name}-"))
+        .suffix(".log")
+        .tempfile_in(&dir)
+        .expect("create unique agent-question TUI log");
+    log.write_all(body.as_bytes()).expect("write agent-question TUI log");
+    log.flush().expect("flush agent-question TUI log");
+    let (_, path) = log.keep().expect("persist agent-question TUI log");
+    path
+}
+
+fn log_hint(path: &Path) -> String {
+    let size = std::fs::metadata(path).expect("read agent-question TUI log metadata").len();
+    format!("log={} ({size} bytes)", path.display())
 }
 
 /// Parse the single-question `agentQuestion` in an inline scenario body.
@@ -83,6 +103,131 @@ fn test_tui_question_recognizer_detects_and_drives() {
     amp_approval_required_dialog();
     cursor_run_command_approval();
     goose_tool_confirmation_dialog();
+}
+
+/// Claude Code 2.1.220 retains the submitted composer above a numbered
+/// AskUserQuestion surface. Detection must skip that earlier `❯` and preserve
+/// the actual option indices despite the description rows.
+#[test]
+fn claude_2_1_220_numbered_question_below_composer_is_detected_and_driven() {
+    let frame = "\
+❯ Add authentication to the API — pick the approach you think is best and ask me if unsure
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☐ Auth
+
+Which authentication method should I implement?
+
+❯ 1. JWT (Recommended)
+     Stateless bearer tokens
+  2. Sessions
+     Server-side session store
+  3. Type something.
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel
+";
+    let log_path = write_unique_test_log("claude_2_1_220_numbered_question_below_composer", frame);
+    let parser = render_sized(frame, 120, 40);
+    let recognized = recognize(QuestionAgent::Claude, parser.screen()).unwrap_or_else(|| {
+        panic!(
+            "Claude 2.1.220 question was not recognized; {}",
+            log_hint(&log_path)
+        )
+    });
+    assert_eq!(
+        recognized.prompt,
+        "Which authentication method should I implement?",
+        "{}",
+        log_hint(&log_path)
+    );
+    let RecognizedKind::Choice {
+        options,
+        multi_select,
+    } = &recognized.kind
+    else {
+        panic!("expected choice; {}", log_hint(&log_path));
+    };
+    assert!(!multi_select, "{}", log_hint(&log_path));
+    assert_eq!(
+        options.iter().map(|option| option.label.as_str()).collect::<Vec<_>>(),
+        ["JWT (Recommended)", "Sessions", "Type something."],
+        "description rows or post-question actions became options; {}",
+        log_hint(&log_path)
+    );
+    assert_eq!(
+        recognized.focused_index(),
+        Some(0),
+        "{}",
+        log_hint(&log_path)
+    );
+
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which authentication method should I implement?"
+          kind: single_choice
+          options:
+            - label: "JWT (Recommended)"
+            - label: "Sessions"
+          expectedAnswer:
+            optionLabels: ["JWT (Recommended)"]"#,
+    );
+    assert_eq!(
+        drive(&recognized, &question.questions[0]),
+        [Keystroke::Enter],
+        "{}",
+        log_hint(&log_path)
+    );
+}
+
+/// Prompt punctuation and the initially focused option are presentation
+/// details, not requirements of Claude's AskUserQuestion contract.
+#[test]
+fn claude_numbered_imperative_prompt_with_second_option_focused_is_detected() {
+    let frame = "\
+────────────────────────────────────────────────────────────────────────
+ ☐ Deployment
+
+Choose the deployment target
+
+  1. Staging
+     Shared validation environment
+❯ 2. Production
+     Customer environment
+  3. Type something.
+────────────────────────────────────────────────────────────────────────
+Enter to select · ↑/↓ to navigate · Esc to cancel
+";
+    let log_path = write_unique_test_log("claude-numbered-imperative-prompt-second-focused", frame);
+    let parser = render_sized(frame, 100, 30);
+    let recognized = recognize(QuestionAgent::Claude, parser.screen()).unwrap_or_else(|| {
+        panic!(
+            "imperative Claude prompt was not recognized; {}",
+            log_hint(&log_path)
+        )
+    });
+    assert_eq!(
+        recognized.prompt,
+        "Choose the deployment target",
+        "{}",
+        log_hint(&log_path)
+    );
+    assert_eq!(
+        recognized.focused_index(),
+        Some(1),
+        "{}",
+        log_hint(&log_path)
+    );
+    let RecognizedKind::Choice { options, .. } = recognized.kind else {
+        panic!("expected choice; {}", log_hint(&log_path));
+    };
+    assert_eq!(
+        options.iter().map(|option| option.label.as_str()).collect::<Vec<_>>(),
+        ["Staging", "Production", "Type something."],
+        "{}",
+        log_hint(&log_path)
+    );
 }
 
 /// RA-Goose: goose-cli's genuine tool-approval consent surface is a cliclack

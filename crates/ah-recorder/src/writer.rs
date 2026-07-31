@@ -6,11 +6,11 @@
 // Accumulates records in memory and flushes them as compressed blocks
 // when size or time thresholds are exceeded.
 
-use crate::format::{AhrBlockHeader, Record};
+use crate::format::{AhrBlockHeader, BLOCK_HEADER_SIZE, Record};
 use anyhow::{Context, Result};
 use brotli::enc::BrotliEncoderParams;
-use std::fs::File;
-use std::io::{Seek, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, trace};
@@ -104,11 +104,20 @@ impl AhrWriter {
                 })?;
             }
         }
-        let file = std::fs::OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
-            .append(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
             .open(path.as_ref())
             .context("Failed to open .ahr file for append")?;
+        let global_byte_off = recover_append_tail(&mut file).with_context(|| {
+            format!(
+                "Failed to recover AHR append tail: {}",
+                path.as_ref().display()
+            )
+        })?;
+        file.seek(SeekFrom::End(0)).context("Failed to seek to AHR append position")?;
         debug!(
             path = ?path.as_ref(),
             brotli_quality = config.brotli_quality,
@@ -121,9 +130,9 @@ impl AhrWriter {
             current_records: Vec::new(),
             current_size: 0,
             current_start_ts: None,
-            current_start_byte_off: 0,
+            current_start_byte_off: global_byte_off,
             block_start_time: Instant::now(),
-            global_byte_off: 0,
+            global_byte_off,
             finalized: false,
         })
     }
@@ -171,6 +180,14 @@ impl AhrWriter {
     pub fn append_record(&mut self, record: Record) -> Result<()> {
         if self.finalized {
             anyhow::bail!("Cannot append to finalized writer");
+        }
+
+        // A block's time budget starts with its first record, not when the
+        // writer was constructed or the previous block was flushed. Otherwise
+        // a writer that sits idle before receiving data immediately flushes a
+        // one-record block and defeats normal batching.
+        if self.current_records.is_empty() {
+            self.block_start_time = Instant::now();
         }
 
         // Update global byte offset for DATA records
@@ -269,6 +286,44 @@ impl AhrWriter {
         self.flush_block(false)
     }
 
+    /// Flush a pending block once its configured time budget has elapsed.
+    ///
+    /// [`append_record`](Self::append_record) performs the same check while data
+    /// is flowing, but an agent can paint one final small frame and then wait for
+    /// input indefinitely. Event loops must call this method from a timer so live
+    /// AHR readers and crash recovery observe that idle tail within
+    /// [`WriterConfig::max_block_time`].
+    pub fn flush_if_due(&mut self) -> Result<bool> {
+        self.flush_if_due_at(Instant::now())
+    }
+
+    /// Return the deadline of the current pending block.
+    ///
+    /// Recorder event loops should sleep until this deadline rather than use a
+    /// periodic interval anchored when the recorder was constructed. A periodic
+    /// interval can check just before a newly-started block becomes due and then
+    /// leave that block buffered for almost two full time budgets.
+    pub fn pending_flush_deadline(&self) -> Option<Instant> {
+        (!self.current_records.is_empty())
+            .then(|| self.block_start_time.checked_add(self.config.max_block_time))
+            .flatten()
+    }
+
+    fn flush_if_due_at(&mut self, now: Instant) -> Result<bool> {
+        if self.current_records.is_empty()
+            || now.saturating_duration_since(self.block_start_time) < self.config.max_block_time
+        {
+            return Ok(false);
+        }
+        self.flush_block(false)?;
+        Ok(true)
+    }
+
+    /// Return the configured maximum age of a pending block.
+    pub fn max_block_time(&self) -> Duration {
+        self.config.max_block_time
+    }
+
     /// Flush the current block to disk
     ///
     /// If `is_final` is true, marks the block as the last in the stream.
@@ -354,6 +409,96 @@ impl AhrWriter {
     }
 }
 
+/// Validate the existing stream before appending and discard only a crash
+/// incomplete final block. A complete block is never silently skipped: bad
+/// magic, invalid lengths, decompression errors, and malformed records remain
+/// hard errors so genuine corruption cannot be hidden as a retryable tail.
+fn recover_append_tail(file: &mut File) -> Result<u64> {
+    let file_len = file.metadata().context("Failed to stat AHR file")?.len();
+    let mut position = 0u64;
+    let mut global_byte_off = 0u64;
+
+    while position < file_len {
+        let remaining = file_len - position;
+        if remaining < BLOCK_HEADER_SIZE as u64 {
+            file.set_len(position)
+                .context("Failed to truncate incomplete AHR block header")?;
+            break;
+        }
+
+        file.seek(SeekFrom::Start(position))
+            .context("Failed to seek to AHR block header")?;
+        let header = AhrBlockHeader::read_from(&mut *file)
+            .with_context(|| format!("Failed to read AHR block header at offset {position}"))?;
+        if header.header_len as usize != BLOCK_HEADER_SIZE {
+            anyhow::bail!(
+                "Invalid AHR block header length {} at offset {position}",
+                header.header_len
+            );
+        }
+
+        // Follow the field decoder's actual cursor rather than recomputing the
+        // payload position from `header_len`. Version 1 records the aligned C
+        // structure size (48 bytes) in that field, while its established
+        // field-by-field wire encoding occupies 44 bytes. Normal readers have
+        // always consumed the payload from the decoder cursor.
+        let payload_start =
+            file.stream_position().context("Failed to query AHR block payload position")?;
+        let payload_end = payload_start
+            .checked_add(u64::from(header.compressed_len))
+            .context("AHR compressed block length overflow")?;
+        if payload_end > file_len {
+            file.set_len(position)
+                .context("Failed to truncate incomplete AHR block payload")?;
+            break;
+        }
+
+        file.seek(SeekFrom::Start(payload_start))
+            .context("Failed to seek to AHR block payload")?;
+        let mut compressed = vec![0u8; header.compressed_len as usize];
+        file.read_exact(&mut compressed).context("Failed to read AHR block payload")?;
+        let mut decompressed = Vec::with_capacity(header.uncompressed_len as usize);
+        let mut decoder = brotli::Decompressor::new(&compressed[..], 4096);
+        decoder
+            .read_to_end(&mut decompressed)
+            .with_context(|| format!("Failed to decompress AHR block at offset {position}"))?;
+        if decompressed.len() != header.uncompressed_len as usize {
+            anyhow::bail!(
+                "AHR block at offset {position} has {} decompressed bytes, expected {}",
+                decompressed.len(),
+                header.uncompressed_len
+            );
+        }
+
+        let mut records = Cursor::new(&decompressed);
+        let mut record_count = 0u32;
+        while (records.position() as usize) < decompressed.len() {
+            let start = records.position() as usize;
+            let (record, consumed) = Record::parse_from_bytes(&decompressed[start..])
+                .with_context(|| format!("Failed to parse AHR record at offset {position}"))?;
+            if consumed == 0 {
+                anyhow::bail!("AHR record parser consumed zero bytes at offset {position}");
+            }
+            if let Record::Data(data) = record {
+                global_byte_off = global_byte_off
+                    .checked_add(data.bytes.len() as u64)
+                    .context("AHR PTY byte offset overflow")?;
+            }
+            records.set_position((start + consumed) as u64);
+            record_count = record_count.checked_add(1).context("AHR record count overflow")?;
+        }
+        if record_count != header.record_count {
+            anyhow::bail!(
+                "AHR block at offset {position} contains {record_count} records, expected {}",
+                header.record_count
+            );
+        }
+        position = payload_end;
+    }
+
+    Ok(global_byte_off)
+}
+
 impl Drop for AhrWriter {
     #[allow(clippy::disallowed_methods)]
     fn drop(&mut self) {
@@ -381,7 +526,20 @@ pub fn now_ns() -> u64 {
 mod tests {
     use super::*;
     use crate::format::{RecData, RecResize};
+    use crate::reader::AhrReader;
     use tempfile::NamedTempFile;
+
+    fn unique_test_log(test_name: &str) -> Result<(std::fs::File, std::path::PathBuf)> {
+        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/ahr-writer");
+        std::fs::create_dir_all(&directory)?;
+        let temporary = tempfile::Builder::new()
+            .prefix(&format!("{test_name}-"))
+            .suffix(".log")
+            .tempfile_in(directory)?;
+        let (file, path) = temporary.keep()?;
+        Ok((file, path))
+    }
 
     /// Verifies AhrWriter creates files and writes records successfully.
     #[test]
@@ -458,6 +616,269 @@ mod tests {
 
         writer.finalize()?;
 
+        Ok(())
+    }
+
+    /// A small idle tail must become readable without finalizing the recording
+    /// or waiting for another PTY event to trigger append-time flushing.
+    #[test]
+    fn idle_pending_block_flushes_when_time_budget_expires() -> Result<()> {
+        let (mut log, log_path) =
+            unique_test_log("idle-pending-block-flushes-when-time-budget-expires")?;
+        writeln!(
+            log,
+            "test=idle_pending_block_flushes_when_time_budget_expires"
+        )?;
+        let log_hint = || {
+            let size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({size} bytes)", log_path.display())
+        };
+
+        let output = NamedTempFile::new()?;
+        let path = output.path().to_path_buf();
+        let budget = Duration::from_millis(250);
+        let mut writer = AhrWriter::create(
+            &path,
+            WriterConfig::default()
+                .with_max_block_size(1024 * 1024)
+                .with_max_block_time(budget),
+        )?;
+        writer.append_record(Record::Data(RecData::new(
+            now_ns(),
+            0,
+            b"idle final frame".to_vec(),
+        )))?;
+        anyhow::ensure!(
+            std::fs::metadata(&path)?.len() == 0,
+            "fixture block flushed before its budget elapsed; {}",
+            log_hint()
+        );
+
+        let due_at = writer.block_start_time + budget;
+        anyhow::ensure!(
+            writer.flush_if_due_at(due_at)?,
+            "due idle block was not flushed; {}",
+            log_hint()
+        );
+        let events = AhrReader::new(&path)?.read_all_events()?;
+        writeln!(
+            log,
+            "ahr={} bytes={} events={}",
+            path.display(),
+            std::fs::metadata(&path)?.len(),
+            events.len()
+        )?;
+        anyhow::ensure!(
+            events.len() == 1,
+            "live reader did not observe the due idle block: {events:?}; {}",
+            log_hint()
+        );
+        writeln!(log, "result=ok")?;
+        Ok(())
+    }
+
+    /// Writer idle time before the first record is not part of that record's
+    /// block age. The first append must remain buffered until its own budget
+    /// expires.
+    #[test]
+    fn first_record_after_writer_idle_gets_full_block_budget() -> Result<()> {
+        let (mut log, log_path) =
+            unique_test_log("first-record-after-writer-idle-gets-full-block-budget")?;
+        writeln!(
+            log,
+            "test=first_record_after_writer_idle_gets_full_block_budget"
+        )?;
+        let log_hint = || {
+            let size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({size} bytes)", log_path.display())
+        };
+
+        let output = NamedTempFile::new()?;
+        let path = output.path().to_path_buf();
+        let budget = Duration::from_millis(250);
+        let mut writer = AhrWriter::create(
+            &path,
+            WriterConfig::default()
+                .with_max_block_size(1024 * 1024)
+                .with_max_block_time(budget),
+        )?;
+        writer.block_start_time = Instant::now() - budget;
+        writer.append_record(Record::Data(RecData::new(
+            now_ns(),
+            0,
+            b"first frame after idle".to_vec(),
+        )))?;
+
+        anyhow::ensure!(
+            writer.pending_uncompressed_size() > 0,
+            "first record was flushed using writer idle time; {}",
+            log_hint()
+        );
+        anyhow::ensure!(
+            std::fs::metadata(&path)?.len() == 0,
+            "first record reached disk before its block budget elapsed; {}",
+            log_hint()
+        );
+        writer.finalize()?;
+        writeln!(log, "result=ok")?;
+        Ok(())
+    }
+
+    /// A block that starts just after a recorder-wide periodic tick must expose
+    /// its own deadline instead of waiting for the following periodic tick.
+    #[test]
+    fn pending_block_deadline_is_anchored_to_first_record() -> Result<()> {
+        let (mut log, log_path) =
+            unique_test_log("pending-block-deadline-is-anchored-to-first-record")?;
+        writeln!(
+            log,
+            "test=pending_block_deadline_is_anchored_to_first_record"
+        )?;
+        let log_hint = || {
+            let size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({size} bytes)", log_path.display())
+        };
+
+        let output = NamedTempFile::new()?;
+        let budget = Duration::from_millis(250);
+        let mut writer = AhrWriter::create(
+            output.path(),
+            WriterConfig::default()
+                .with_max_block_size(1024 * 1024)
+                .with_max_block_time(budget),
+        )?;
+        writer.append_record(Record::Data(RecData::new(
+            now_ns(),
+            0,
+            b"frame after periodic tick".to_vec(),
+        )))?;
+
+        let periodic_anchor = Instant::now();
+        let previous_periodic_tick = periodic_anchor + budget;
+        let block_started = previous_periodic_tick + Duration::from_millis(1);
+        writer.block_start_time = block_started;
+        let deadline = writer.pending_flush_deadline().ok_or_else(|| {
+            anyhow::anyhow!("pending block has no flush deadline; {}", log_hint())
+        })?;
+        let next_periodic_tick = periodic_anchor + budget * 2;
+        let following_periodic_tick = periodic_anchor + budget * 3;
+        writeln!(
+            log,
+            "block_after_previous_tick={} deadline_after_next_tick={} deadline_before_following_tick={}",
+            block_started > previous_periodic_tick,
+            deadline > next_periodic_tick,
+            deadline < following_periodic_tick
+        )?;
+
+        anyhow::ensure!(
+            block_started > previous_periodic_tick && block_started < next_periodic_tick,
+            "fixture block did not start between periodic ticks; {}",
+            log_hint()
+        );
+        anyhow::ensure!(
+            deadline == block_started + budget,
+            "deadline was not anchored to the first record; {}",
+            log_hint()
+        );
+        anyhow::ensure!(
+            deadline > next_periodic_tick && deadline < following_periodic_tick,
+            "fixture must cover the interval phase race; {}",
+            log_hint()
+        );
+        writeln!(log, "result=ok")?;
+        Ok(())
+    }
+
+    /// A crash after the header write must be recoverable without poisoning
+    /// the next block or resetting its PTY-byte offset domain.
+    #[test]
+    fn append_recovers_incomplete_tail_and_preserves_offsets() -> Result<()> {
+        let (mut log, log_path) =
+            unique_test_log("append-recovers-incomplete-tail-and-preserves-offsets")?;
+        writeln!(
+            log,
+            "test=append_recovers_incomplete_tail_and_preserves_offsets"
+        )?;
+        let log_hint = || {
+            let size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+            format!("log={} ({size} bytes)", log_path.display())
+        };
+
+        let temp = NamedTempFile::new()?;
+        let path = temp.path().to_path_buf();
+        let mut writer = AhrWriter::create(&path, WriterConfig::default())?;
+        writer.append_record(Record::Data(RecData::new(
+            now_ns(),
+            0,
+            b"before crash".to_vec(),
+        )))?;
+        writer.flush_current_block()?;
+        drop(writer);
+        let complete_len = std::fs::metadata(&path)?.len();
+
+        {
+            let mut file = OpenOptions::new().append(true).open(&path)?;
+            file.write_all(&[0x41, 0x48, 0x52])?;
+        }
+        anyhow::ensure!(
+            std::fs::metadata(&path)?.len() == complete_len + 3,
+            "fixture did not append its partial header; {}",
+            log_hint()
+        );
+
+        let mut resumed = AhrWriter::open_append(&path, WriterConfig::default())?;
+        writeln!(
+            log,
+            "complete_len={complete_len} recovered_len={} recovered_offset={}",
+            std::fs::metadata(&path)?.len(),
+            resumed.global_byte_off()
+        )?;
+        anyhow::ensure!(
+            std::fs::metadata(&path)?.len() == complete_len,
+            "recovery did not truncate exactly the incomplete tail; {}",
+            log_hint()
+        );
+        anyhow::ensure!(
+            resumed.global_byte_off() == b"before crash".len() as u64,
+            "recovery reset the PTY byte offset to {}; {}",
+            resumed.global_byte_off(),
+            log_hint()
+        );
+        resumed.append_record(Record::Data(RecData::new(
+            now_ns(),
+            resumed.global_byte_off(),
+            b"after recovery".to_vec(),
+        )))?;
+        resumed.finalize()?;
+
+        let mut reader = AhrReader::new(&path)?;
+        let records = reader.read_all_records()?;
+        let data = records
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Data(data) => Some(data),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            data.len() == 2,
+            "recovery replayed {data:?}; {}",
+            log_hint()
+        );
+        anyhow::ensure!(
+            data[0].start_byte_off == 0 && data[0].bytes == b"before crash",
+            "first recovered DATA record changed: {:?}; {}",
+            data[0],
+            log_hint()
+        );
+        anyhow::ensure!(
+            data[1].start_byte_off == b"before crash".len() as u64
+                && data[1].bytes == b"after recovery",
+            "appended DATA record did not continue the stream: {:?}; {}",
+            data[1],
+            log_hint()
+        );
+        writeln!(log, "result=ok")?;
         Ok(())
     }
 }

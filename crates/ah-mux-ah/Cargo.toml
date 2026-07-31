@@ -17,9 +17,11 @@ testing = []
 
 [dependencies]
 ah-mux-core = { workspace = true }
+ah-recorder = { workspace = true }
 crossterm = { workspace = true }
 ratatui = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+sysinfo = { workspace = true }
 thiserror = "1.0"
 tokio = { workspace = true, features = [
   "process",
@@ -35,6 +37,9 @@ vt100 = { workspace = true }
 [dev-dependencies]
 insta = { version = "1.40", features = ["json"] }
 tokio-test = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ah-proc-contain = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

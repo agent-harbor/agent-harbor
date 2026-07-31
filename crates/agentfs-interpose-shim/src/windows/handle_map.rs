@@ -1172,12 +1172,7 @@ mod tests {
         let dir = fake_handle(0x2000);
         let other = fake_handle(0x2001);
         map.register(dir, OsString::from("C:/ws/bin"), HandleKind::Directory, 7);
-        map.register(
-            other,
-            OsString::from("C:/ws/lib"),
-            HandleKind::Directory,
-            8,
-        );
+        map.register(other, OsString::from("C:/ws/lib"), HandleKind::Directory, 8);
 
         assert!(
             map.take_pending_dir_entries(7).is_empty(),

@@ -867,7 +867,10 @@ impl TestFilesystemCapabilities {
         {
             first_authorized_daemon_socket(
                 Self::privileged_agentfs_socket_candidates(),
-                Self::agentfs_socket_responds,
+                |path| {
+                    Self::agentfs_socket_responds(path)
+                        && Self::socket_path_looks_privileged(std::path::Path::new(path))
+                },
                 |path| {
                     DaemonClient::with_socket_path(path)
                         .validate_zfs_owned_protocol(dataset)
@@ -1533,6 +1536,41 @@ mod tests {
             selected.as_deref(),
             Some("/run/allowed.sock"),
             "a privileged-looking but unauthorized socket must not satisfy ZFS readiness; log: {}",
+            log_path.display()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn zfs_daemon_selection_requires_privileged_process() -> anyhow::Result<()> {
+        let log_dir = PathBuf::from("target")
+            .join("test-logs")
+            .join("acp-client-runs-scenario")
+            .join("filesystem-detection");
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "zfs-daemon-selection-requires-privileged-process-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+
+        let selected = first_authorized_daemon_socket(
+            vec![
+                "/run/user-daemon.sock".to_string(),
+                "/run/root-daemon.sock".to_string(),
+            ],
+            |path| path == "/run/root-daemon.sock",
+            |_| true,
+        );
+        std::fs::write(
+            &log_path,
+            format!("authorized candidates: user, root\nselected: {selected:?}\n"),
+        )?;
+
+        assert_eq!(
+            selected.as_deref(),
+            Some("/run/root-daemon.sock"),
+            "an authorized but unprivileged daemon must not satisfy ZFS readiness; log: {}",
             log_path.display()
         );
 

@@ -30,6 +30,7 @@
 //! ```
 
 use crate::mock_multiplexer::MockMultiplexer;
+use crate::test_daemon::TestDaemonEnvironment;
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use crate::workspace_binaries;
 use agent_client_protocol::StopReason;
@@ -217,6 +218,22 @@ pub struct LocalTaskHarness {
     /// Saved value of `AH_TASK_MANAGER_DIRECT_SOCKET` before the harness
     /// forced the launcher into direct-socket forwarding mode.
     original_ah_direct_socket: Option<Option<OsString>>,
+
+    /// Saved daemon-path variables. The harness replaces these with paths in
+    /// its own workspace so an auto-daemonized recorder is never shared with
+    /// another test and can be conclusively shut down.
+    original_daemon_pid_file: Option<Option<OsString>>,
+    original_daemon_control_socket: Option<Option<OsString>>,
+    original_daemon_db_path: Option<Option<OsString>>,
+    original_socket_dir: Option<Option<OsString>>,
+
+    /// Identity boundary for the auto-daemonized process owned by this test.
+    test_daemon: Option<TestDaemonEnvironment>,
+
+    /// Recorder/launcher/agent process IDs terminated by the most recent
+    /// explicit cleanup. Retaining them lets tests prove cleanup was
+    /// non-vacuous without assuming an out-of-process daemon is required.
+    terminated_owned_process_ids: Vec<u32>,
 }
 
 impl LocalTaskHarness {
@@ -255,6 +272,12 @@ impl LocalTaskHarness {
             original_ah_home: None,
             original_ah_bin: None,
             original_ah_direct_socket: None,
+            original_daemon_pid_file: None,
+            original_daemon_control_socket: None,
+            original_daemon_db_path: None,
+            original_socket_dir: None,
+            test_daemon: None,
+            terminated_owned_process_ids: Vec::new(),
         }
     }
 
@@ -310,6 +333,21 @@ impl LocalTaskHarness {
             "AH_TASK_MANAGER_DIRECT_SOCKET",
         );
 
+        let daemon_dir = self.working_dir.join(".test-daemon");
+        let daemon_socket_dir = daemon_dir.join("sockets");
+        std::fs::create_dir_all(&daemon_socket_dir)
+            .context("create isolated test daemon socket directory")?;
+        let daemon_pid_file = daemon_dir.join("server.pid");
+        let daemon_control_socket = daemon_dir.join("control.sock");
+        let daemon_db_path = daemon_dir.join("daemon.sqlite");
+        Self::remember_env_slot(&mut self.original_daemon_pid_file, "AH_DAEMON_PID_FILE");
+        Self::remember_env_slot(
+            &mut self.original_daemon_control_socket,
+            "AH_DAEMON_CONTROL_SOCK",
+        );
+        Self::remember_env_slot(&mut self.original_daemon_db_path, "AH_DAEMON_DB_PATH");
+        Self::remember_env_slot(&mut self.original_socket_dir, "AH_SOCKET_DIR");
+
         std::env::set_var("_AH_TEST_HOME", &fake_home);
         std::env::set_var("AH_HOME", &ah_state);
         // Force the launcher's task-event forwarder into direct-socket mode
@@ -318,6 +356,10 @@ impl LocalTaskHarness {
         // (non-existent) daemon. See `spawn_task_event_forwarder` in
         // `ah-tui::acp_client` for the runtime branch.
         std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
+        std::env::set_var("AH_DAEMON_PID_FILE", &daemon_pid_file);
+        std::env::set_var("AH_DAEMON_CONTROL_SOCK", &daemon_control_socket);
+        std::env::set_var("AH_DAEMON_DB_PATH", &daemon_db_path);
+        std::env::set_var("AH_SOCKET_DIR", &daemon_socket_dir);
 
         info!(
             fake_home = %fake_home.display(),
@@ -332,6 +374,11 @@ impl LocalTaskHarness {
 
         Self::remember_env_slot(&mut self.original_ah_bin, "AH_BIN");
         std::env::set_var("AH_BIN", &ah_bin);
+        self.test_daemon = Some(TestDaemonEnvironment::new(
+            daemon_pid_file,
+            daemon_control_socket,
+            ah_bin.clone(),
+        ));
 
         info!(
             ah_bin = %ah_bin.display(),
@@ -782,6 +829,60 @@ impl LocalTaskHarness {
             TestEvent::Status { state, .. } if !state.is_terminal()
         )
     }
+
+    /// Return recorder/launcher/agent process IDs terminated by the latest
+    /// explicit cleanup.
+    pub fn terminated_owned_process_ids(&self) -> &[u32] {
+        &self.terminated_owned_process_ids
+    }
+
+    fn restore_environment(&mut self) {
+        Self::restore_env_slot(&mut self.original_test_home, "_AH_TEST_HOME");
+        Self::restore_env_slot(&mut self.original_ah_home, "AH_HOME");
+        Self::restore_env_slot(&mut self.original_ah_bin, "AH_BIN");
+        Self::restore_env_slot(
+            &mut self.original_ah_direct_socket,
+            "AH_TASK_MANAGER_DIRECT_SOCKET",
+        );
+        Self::restore_env_slot(&mut self.original_daemon_pid_file, "AH_DAEMON_PID_FILE");
+        Self::restore_env_slot(
+            &mut self.original_daemon_control_socket,
+            "AH_DAEMON_CONTROL_SOCK",
+        );
+        Self::restore_env_slot(&mut self.original_daemon_db_path, "AH_DAEMON_DB_PATH");
+        Self::restore_env_slot(&mut self.original_socket_dir, "AH_SOCKET_DIR");
+    }
+
+    fn teardown_owned_resources(&mut self) -> Result<Vec<u32>> {
+        self.event_rx = None;
+        self.task_manager = None;
+        self.session_id = None;
+
+        let process_result =
+            self.multiplexer.as_ref().map(MockMultiplexer::kill_all_processes).transpose();
+        self.multiplexer = None;
+
+        let daemon_result =
+            self.test_daemon.as_ref().map(TestDaemonEnvironment::terminate).transpose();
+        self.test_daemon = None;
+        self.restore_environment();
+        match (process_result, daemon_result) {
+            (Ok(processes), Ok(_)) => Ok(processes.unwrap_or_default()),
+            (Err(process_error), Ok(_)) => Err(process_error),
+            (Ok(_), Err(daemon_error)) => Err(daemon_error),
+            (Err(process_error), Err(daemon_error)) => Err(anyhow::anyhow!(
+                "owned process cleanup failed: {process_error:#}; incidental daemon cleanup failed: {daemon_error:#}"
+            )),
+        }
+    }
+}
+
+impl Drop for LocalTaskHarness {
+    fn drop(&mut self) {
+        if let Err(error) = self.teardown_owned_resources() {
+            warn!(%error, "failed to tear down LocalTaskHarness resources during drop");
+        }
+    }
 }
 
 #[async_trait(?Send)]
@@ -853,30 +954,7 @@ impl TestHarness for LocalTaskHarness {
 
     async fn cleanup(&mut self) -> Result<()> {
         info!("LocalTaskHarness: cleanup");
-
-        // Drop the task manager to trigger cleanup. Drop the receiver
-        // first so we don't hold a reference into the broadcast channel
-        // after its sender goes away.
-        self.event_rx = None;
-        self.task_manager = None;
-        // Dropping the multiplexer kills the spawned agent process via its
-        // Drop impl. Do this after task_manager so the manager has a chance
-        // to flush any final events through its socket.
-        self.multiplexer = None;
-        self.session_id = None;
-
-        // Restore env vars that were overridden in `ensure_task_launched()` so
-        // subsequent tests in the same process start from a clean state. Slots
-        // remain `None` when cleanup is called before launch, making cleanup
-        // idempotent without clobbering the caller's environment.
-        Self::restore_env_slot(&mut self.original_test_home, "_AH_TEST_HOME");
-        Self::restore_env_slot(&mut self.original_ah_home, "AH_HOME");
-        Self::restore_env_slot(&mut self.original_ah_bin, "AH_BIN");
-        Self::restore_env_slot(
-            &mut self.original_ah_direct_socket,
-            "AH_TASK_MANAGER_DIRECT_SOCKET",
-        );
-
+        self.terminated_owned_process_ids = self.teardown_owned_resources()?;
         Ok(())
     }
 }

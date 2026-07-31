@@ -587,14 +587,18 @@ mod tests {
     /// completion (wrong byte count, stale buffer) is detected as a
     /// content mismatch and not just a length mismatch.
     fn frame_payload(seq: usize) -> Vec<u8> {
-        (0..CONCURRENT_FRAME_BYTES).map(|i| (seq.wrapping_mul(31).wrapping_add(i)) as u8).collect()
+        (0..CONCURRENT_FRAME_BYTES)
+            .map(|i| (seq.wrapping_mul(31).wrapping_add(i)) as u8)
+            .collect()
     }
 
     fn write_frame(stream: &mut SyncNamedPipeStream, seq: usize) -> Result<(), String> {
         let payload = frame_payload(seq);
         let len = (payload.len() as u32).to_le_bytes();
         stream.write_all(&len).map_err(|e| format!("write frame {seq} length: {e}"))?;
-        stream.write_all(&payload).map_err(|e| format!("write frame {seq} payload: {e}"))?;
+        stream
+            .write_all(&payload)
+            .map_err(|e| format!("write frame {seq} payload: {e}"))?;
         stream.flush().map_err(|e| format!("flush frame {seq}: {e}"))
     }
 

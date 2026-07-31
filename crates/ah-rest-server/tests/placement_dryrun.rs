@@ -16,7 +16,6 @@
 //! `placement_no_matching_executor`).
 
 use std::collections::BTreeMap;
-use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +29,7 @@ use ah_rest_server::{
 use reqwest::Client;
 use serde_json::json;
 use serial_test::serial;
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 /// Spawn a fresh test server with a populated `executor_features`
@@ -41,9 +41,8 @@ where
     F: FnOnce(Arc<ah_local_db::Database>) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind to ephemeral port");
     let addr = listener.local_addr().expect("port");
-    drop(listener);
 
     let config = ServerConfig {
         bind_addr: addr,
@@ -61,10 +60,14 @@ where
     populate(Arc::clone(&state.db)).await;
 
     let server = Server::with_state(config, state).await.expect("server");
+    let bound = server
+        .bind_with_listener(listener)
+        .await
+        .expect("attach pre-bound test listener");
     let bind = format!("http://{}", addr);
 
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        bound.serve().await.expect("server run");
     });
 
     wait_for_health(&bind).await;

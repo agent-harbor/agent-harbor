@@ -43,6 +43,7 @@ use acp_client_runs_scenario::config_gen::{
 };
 use acp_client_runs_scenario::native_tui_harness::write_claude_onboarding_skip;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
 use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock, ClaudeSessionEntry};
 use ah_agents::gemini_session::GeminiSessionWriter;
 use ah_agents::goose::GooseSessionWriter;
@@ -134,6 +135,11 @@ fn resume_test_log_path(name: &str) -> PathBuf {
 fn write_resume_test_log(name: &str, content: &str) {
     let log_path = resume_test_log_path(name);
     std::fs::write(log_path, content).expect("write resume test log");
+}
+
+fn resume_test_log_hint(path: &Path) -> String {
+    let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("log={} ({} bytes)", path.display(), size)
 }
 
 async fn wait_for_child_output(
@@ -586,6 +592,30 @@ async fn record_ahr_session(
         find_mock_agent_binary().ok_or_else(|| anyhow::anyhow!("mock-agent binary not found"))?;
 
     let temp_dir = tempfile::tempdir()?;
+    let cleanup_log_path = resume_test_log_path("record-ahr-daemon-cleanup");
+    std::fs::write(
+        &cleanup_log_path,
+        format!("scenario={scenario_file}\nstatus=installing daemon scope\n"),
+    )
+    .with_context(|| format!("create {}", resume_test_log_hint(&cleanup_log_path)))?;
+
+    let ah_binary = std::env::var_os("CARGO_BIN_EXE_ah")
+        .or_else(|| std::env::var_os("AH_BIN"))
+        .map(PathBuf::from)
+        .or_else(|| which::which("ah").ok())
+        .with_context(|| {
+            format!(
+                "resolve ah binary; {}",
+                resume_test_log_hint(&cleanup_log_path)
+            )
+        })?;
+    let mut daemon_scope = ScopedTestDaemonEnvironment::install(temp_dir.path(), ah_binary)
+        .with_context(|| {
+            format!(
+                "isolate AHR capture daemon; {}",
+                resume_test_log_hint(&cleanup_log_path)
+            )
+        })?;
     let workspace_dir = temp_dir.path().join("workspace");
     std::fs::create_dir_all(&workspace_dir)?;
     init_git_repo(&workspace_dir)?;
@@ -705,7 +735,28 @@ async fn record_ahr_session(
             .await
             .context("cancel incomplete AHR capture before retry")?;
     }
-    server.shutdown().await?;
+    server.shutdown().await.with_context(|| {
+        format!(
+            "shut down AHR capture server; {}",
+            resume_test_log_hint(&cleanup_log_path)
+        )
+    })?;
+    let terminated_daemon_pids = daemon_scope.cleanup().with_context(|| {
+        format!(
+            "terminate AHR capture daemon tree; {}",
+            resume_test_log_hint(&cleanup_log_path)
+        )
+    })?;
+    let cleanup_detail = format!(
+        "scenario={scenario_file}\nterminated_daemon_processes={terminated_daemon_pids:?}\nstatus=clean\n"
+    );
+    std::fs::write(&cleanup_log_path, cleanup_detail)
+        .with_context(|| format!("finalize {}", resume_test_log_hint(&cleanup_log_path)))?;
+    anyhow::ensure!(
+        std::fs::metadata(&cleanup_log_path)?.len() > 0,
+        "AHR capture lifecycle log must be nonempty; {}",
+        resume_test_log_hint(&cleanup_log_path)
+    );
 
     Ok((ahr_events, temp_dir))
 }

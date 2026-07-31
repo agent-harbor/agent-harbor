@@ -139,6 +139,22 @@ fn tool_parts(messages: &[ParsedMessage]) -> Vec<serde_json::Value> {
 // Test Timeline Builders
 // ============================================================================
 
+/// The worktree path as opencode itself persists it.
+///
+/// opencode stores and internally compares a session's worktree with
+/// POSIX-style forward slashes on EVERY platform — verified against a real
+/// 1.17.x `opencode.db`, whose `session.directory` and `project.worktree` are
+/// `C:/Users/…`. `OpenCodeSessionWriter` normalizes `\` → `/` for exactly
+/// that reason (see `insert_session`): writing Windows backslashes makes a real
+/// opencode binary fail to match the resumed session to the current worktree,
+/// so it stalls at `init` and `--resume` reconstructs no history.
+///
+/// Asserting the normalized form keeps these tests pinned to opencode's real
+/// on-disk contract rather than to Rust's platform-native `Path` rendering.
+fn expected_session_directory(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 /// Create a comprehensive test timeline with multiple event types.
 fn create_comprehensive_opencode_timeline(workspace_path: &Path) -> ObservedEventTimeline {
     let metadata = SessionMetadata::new(
@@ -308,7 +324,7 @@ fn e2e_opencode_session_root_structure() {
 
     let (session_id, directory, messages) = read_session(&content.bytes);
     assert_eq!(session_id, "opencode-e2e-test-session-001");
-    assert_eq!(directory, temp.path().to_string_lossy());
+    assert_eq!(directory, expected_session_directory(temp.path()));
     assert!(!messages.is_empty(), "session should have messages");
 }
 
@@ -494,7 +510,7 @@ fn e2e_opencode_metadata_structure() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("generate");
     let (_, directory, _) = read_session(&content.bytes);
-    assert_eq!(directory, temp.path().to_string_lossy());
+    assert_eq!(directory, expected_session_directory(temp.path()));
 }
 
 /// Storage pattern points at the opencode data dir that holds `opencode.db`.

@@ -1988,6 +1988,10 @@ test-fs-snapshots-unit:
 test-zfs-cleanup-scope:
     scripts/tests/test-zfs-cleanup-scope.sh
 
+# Verify complete and inherited ZFS test delegation without mutating host ZFS.
+test-zfs-test-delegation:
+    @scripts/tests/test-zfs-test-delegation.sh
+
 # Run all spec linting/validation in one go
 lint-specs:
     scripts/lint-specs.sh

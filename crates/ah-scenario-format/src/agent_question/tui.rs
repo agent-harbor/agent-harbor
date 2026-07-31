@@ -505,72 +505,125 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
     let multi_select =
         lines.iter().any(|l| l.contains("Space to select") || l.contains("multiple"));
 
-    // The option block is the contiguous run of indented / cursor-marked lines
-    // that contains the `❯` cursor. Locate the cursor row, then extend up and
-    // down over sibling option rows (lines that start with the cursor or with an
-    // option indent) — this tolerates the surrounding chrome/blank rows.
-    let cursor_row = lines.iter().position(|l| l.trim_start().starts_with('❯'))?;
-    let is_option_row = |l: &str| {
-        let stripped = l.trim_start();
-        stripped.starts_with('❯')
-            || (l.starts_with("  ")
-                && !stripped.is_empty()
-                && !stripped.ends_with('?')
-                && !is_chrome(stripped))
-    };
+    // Claude 2.1.220 leaves the submitted composer (`❯ <user prompt>`) above its
+    // numbered AskUserQuestion picker. Evaluate every cursor row from the bottom
+    // up instead of accepting the first `❯`; a composer candidate fails the
+    // genuine-question invariants and scanning continues to the active picker.
+    let cursor_rows = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(row, line)| line.trim_start().starts_with('❯').then_some(row))
+        .collect::<Vec<_>>();
 
-    let mut start = cursor_row;
-    while start > 0 && is_option_row(&lines[start - 1]) {
-        start -= 1;
-    }
-    let mut end = cursor_row;
-    while end + 1 < lines.len() && is_option_row(&lines[end + 1]) {
-        end += 1;
-    }
+    for cursor_row in cursor_rows.into_iter().rev() {
+        // Current Claude renders `❯ 1. Label` plus indented description rows.
+        // Parse only numbered rows so descriptions do not become phantom
+        // options and corrupt the arrow-count used by the answer driver.
+        if parse_numbered_option(lines[cursor_row].trim_start(), '❯').is_some() {
+            let start = lines[..cursor_row]
+                .iter()
+                .rposition(|line| {
+                    let trimmed = line.trim();
+                    is_chrome(trimmed) || is_horizontal_rule(trimmed)
+                })
+                .map_or(0, |row| row + 1);
+            let end = lines
+                .iter()
+                .enumerate()
+                .skip(cursor_row + 1)
+                .find_map(|(row, line)| {
+                    let trimmed = line.trim();
+                    (is_chrome(trimmed) || is_horizontal_rule(trimmed)).then_some(row)
+                })
+                .unwrap_or(lines.len());
+            let options = lines[start..end]
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, line)| {
+                    parse_numbered_option(line.trim_start(), '❯').map(|(focused, label)| {
+                        RecognizedOption {
+                            row: start + offset,
+                            label,
+                            focused,
+                            selected: focused,
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            let first_option_row = options.first().map(|option| option.row);
+            let prompt =
+                first_option_row.and_then(|row| nearest_question_prompt(&lines[start..row]));
+            if options.len() < 2 || !options.iter().any(|option| option.focused) {
+                continue;
+            }
+            let Some(prompt) = prompt else {
+                continue;
+            };
+            return Some(RecognizedQuestion {
+                agent: QuestionAgent::Claude,
+                prompt,
+                kind: RecognizedKind::Choice {
+                    options,
+                    multi_select,
+                },
+            });
+        }
 
-    let mut options = Vec::new();
-    for (row, line) in lines.iter().enumerate().take(end + 1).skip(start) {
-        let (focused, rest) = strip_cursor(line.trim_start(), '❯');
-        let label = rest.trim().to_string();
-        if label.is_empty() {
+        // Older Claude layouts use an unnumbered contiguous run of indented /
+        // cursor-marked option rows. Extend around this candidate while
+        // tolerating surrounding chrome and blank rows.
+        let is_option_row = |l: &str| {
+            let stripped = l.trim_start();
+            stripped.starts_with('❯')
+                || (l.starts_with("  ")
+                    && !stripped.is_empty()
+                    && !stripped.ends_with('?')
+                    && !is_chrome(stripped))
+        };
+
+        let mut start = cursor_row;
+        while start > 0 && is_option_row(&lines[start - 1]) {
+            start -= 1;
+        }
+        let mut end = cursor_row;
+        while end + 1 < lines.len() && is_option_row(&lines[end + 1]) {
+            end += 1;
+        }
+
+        let mut options = Vec::new();
+        for (row, line) in lines.iter().enumerate().take(end + 1).skip(start) {
+            let (focused, rest) = strip_cursor(line.trim_start(), '❯');
+            let label = rest.trim().to_string();
+            if label.is_empty() {
+                continue;
+            }
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: focused,
+            });
+        }
+        // A genuine Claude `AskUserQuestion` always presents at least two
+        // options (the scripted choices plus the client's auto-added "Other").
+        // This rejects a composer as a one-option question.
+        if options.len() < 2 {
             continue;
         }
-        options.push(RecognizedOption {
-            row,
-            label,
-            focused,
-            selected: focused,
+
+        let prompt = nearest_question_prompt(&lines[..start]).unwrap_or_default();
+
+        return Some(RecognizedQuestion {
+            agent: QuestionAgent::Claude,
+            prompt,
+            kind: RecognizedKind::Choice {
+                options,
+                multi_select,
+            },
         });
     }
-    // A genuine Claude `AskUserQuestion` always presents at least two options
-    // (the scripted choices plus the client's auto-added "Other"). Requiring ≥2
-    // options rejects Claude's COMPOSER — a single `❯ <text>` input line with no
-    // question above it — which otherwise false-matches as a 1-option "question"
-    // (empty prompt, the echoed user text as the sole option). Without this the
-    // recorder pipe could inject an answer into the composer, and the post-hoc
-    // recognizer would report a bogus `rendered=true` for a run where no real
-    // question was ever asked.
-    if options.len() < 2 {
-        return None;
-    }
 
-    // The prompt is the last question-marked line above the option block.
-    let prompt = lines[..start]
-        .iter()
-        .rev()
-        .map(|l| l.trim())
-        .find(|l| l.ends_with('?'))
-        .unwrap_or("")
-        .to_string();
-
-    Some(RecognizedQuestion {
-        agent: QuestionAgent::Claude,
-        prompt,
-        kind: RecognizedKind::Choice {
-            options,
-            multi_select,
-        },
-    })
+    None
 }
 
 /// Gemini CLI `ask_user`: a prompt line and a `●`/`○` (selected/unselected)
@@ -1289,4 +1342,25 @@ fn is_chrome(line: &str) -> bool {
         || l.contains("space to select")
         || l.contains("to submit")
         || l.contains("use arrow")
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.chars().count() >= 4
+        && trimmed.chars().all(|c| matches!(c, '-' | '─' | '━' | '═' | '┄' | '┅'))
+}
+
+fn nearest_question_prompt(lines: &[String]) -> Option<String> {
+    lines
+        .iter()
+        .rev()
+        .map(|line| line.trim())
+        .find(|line| {
+            !line.is_empty()
+                && !is_chrome(line)
+                && !is_horizontal_rule(line)
+                && !line.starts_with('☐')
+                && !line.starts_with('☑')
+        })
+        .map(str::to_string)
 }

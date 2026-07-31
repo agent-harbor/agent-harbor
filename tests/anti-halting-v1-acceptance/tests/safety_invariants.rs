@@ -29,8 +29,8 @@ use anti_halting_v1_acceptance::{
     criteria::{AcceptanceCriterion, AcceptanceResult},
 };
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 use tracing::info;
 
@@ -359,12 +359,18 @@ fn test_concurrent_evidence_and_mitigation() {
 
     let mitigation_completed = Arc::new(AtomicBool::new(false));
     let evidence_completed = Arc::new(AtomicBool::new(false));
+    let evidence_started = Arc::new(Barrier::new(2));
+    let release_evidence = Arc::new(Barrier::new(2));
 
-    // Simulate evidence collection in background
+    // Hold evidence collection at a deterministic boundary. This proves the
+    // mitigation path can finish while evidence is still blocked without
+    // relying on wall-clock timing under a loaded test runner.
     let evidence_flag = evidence_completed.clone();
+    let evidence_started_worker = evidence_started.clone();
+    let release_evidence_worker = release_evidence.clone();
     let evidence_handle = std::thread::spawn(move || {
-        // Simulate slow evidence collection
-        std::thread::sleep(Duration::from_millis(100));
+        evidence_started_worker.wait();
+        release_evidence_worker.wait();
 
         // Create evidence
         let classification = ah_hang_diag::Classification::unknown();
@@ -373,31 +379,26 @@ fn test_concurrent_evidence_and_mitigation() {
         evidence_flag.store(true, Ordering::SeqCst);
     });
 
-    // Simulate mitigation in main thread (should not wait for evidence)
-    let mitigation_start = Instant::now();
+    evidence_started.wait();
 
-    // Mitigation should proceed immediately, not wait for evidence
-    // In real implementation, this would kill the process
-    std::thread::sleep(Duration::from_millis(10));
+    // In the real implementation this would terminate the process group. The
+    // evidence worker remains blocked until the assertions below complete.
     mitigation_completed.store(true, Ordering::SeqCst);
 
-    let mitigation_duration = mitigation_start.elapsed();
-
-    // Mitigation should complete quickly (< 50ms)
-    assert!(
-        mitigation_duration < Duration::from_millis(50),
-        "Mitigation took too long: {:?}",
-        mitigation_duration
-    );
-
-    // Mitigation should complete before evidence
     assert!(
         mitigation_completed.load(Ordering::SeqCst),
         "Mitigation should complete first"
     );
+    assert!(
+        !evidence_completed.load(Ordering::SeqCst),
+        "Evidence must remain blocked while mitigation completes"
+    );
 
-    // Wait for evidence thread to finish
-    let _ = evidence_handle.join();
+    release_evidence.wait();
+    assert!(
+        evidence_handle.join().is_ok(),
+        "Evidence worker should not panic"
+    );
 
     // Evidence should eventually complete
     assert!(

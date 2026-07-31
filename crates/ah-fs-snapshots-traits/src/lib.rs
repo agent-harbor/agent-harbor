@@ -64,6 +64,45 @@ pub struct SnapshotRef {
     pub meta: HashMap<String, String>,
 }
 
+/// Which workspace files a snapshot operation must capture.
+///
+/// Most snapshot providers capture the complete filesystem state and therefore
+/// do not need to distinguish these scopes. Git-backed snapshots do: their
+/// normal policy may omit untracked files, while a clean-build starting point
+/// must preserve every output produced from its pristine source checkout,
+/// including files ignored by the repository.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SnapshotFileScope {
+    /// Use the provider's configured file-selection policy.
+    #[default]
+    ProviderDefault,
+    /// Capture tracked, untracked, and VCS-ignored workspace files.
+    ///
+    /// This scope intentionally overrides VCS ignore rules. Callers must use
+    /// it only for an isolated, sanitized workspace: ignored credentials or
+    /// other secrets created inside that workspace are snapshot content too.
+    /// It does not authorize following links or importing content from outside
+    /// [`PreparedWorkspace::exec_path`]; provider-managed VCS metadata keeps
+    /// the same treatment it has under [`SnapshotFileScope::ProviderDefault`].
+    All,
+}
+
+/// Per-operation controls for creating a filesystem snapshot.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SnapshotOptions {
+    /// Files that must be represented in the resulting snapshot.
+    pub file_scope: SnapshotFileScope,
+}
+
+impl SnapshotOptions {
+    /// Request a complete snapshot of the prepared workspace.
+    pub const fn all_files() -> Self {
+        Self {
+            file_scope: SnapshotFileScope::All,
+        }
+    }
+}
+
 /// Information about a snapshot.
 #[derive(Clone, Debug)]
 pub struct SnapshotInfo {
@@ -376,8 +415,34 @@ pub trait FsSnapshotProvider: Send + Sync {
     /// Snapshot current workspace state; label is optional UI hint.
     fn snapshot_now(&self, ws: &PreparedWorkspace, label: Option<&str>) -> Result<SnapshotRef>;
 
+    /// Snapshot current workspace state with per-operation file selection.
+    ///
+    /// Providers that always capture the complete filesystem can use this
+    /// default implementation. Providers with selective snapshots should
+    /// override it and honor [`SnapshotOptions::file_scope`].
+    fn snapshot_now_with_options(
+        &self,
+        ws: &PreparedWorkspace,
+        label: Option<&str>,
+        options: SnapshotOptions,
+    ) -> Result<SnapshotRef> {
+        let _ = options;
+        self.snapshot_now(ws, label)
+    }
+
     /// Read-only inspection mount for a snapshot (optional).
     fn mount_readonly(&self, snap: &SnapshotRef) -> Result<PathBuf>;
+
+    /// Release a read-only inspection mount after the caller finishes reading.
+    ///
+    /// Providers that return an already-persistent snapshot path may keep the
+    /// default no-op. Providers that materialize a temporary mount or worktree
+    /// must override this method and reclaim the exact path. Implementations
+    /// must be idempotent so cleanup remains safe after partial failures.
+    fn release_readonly_mount(&self, snap: &SnapshotRef, mount_path: &Path) -> Result<()> {
+        let _ = (snap, mount_path);
+        Ok(())
+    }
 
     /// Create a new writable workspace (branch) from a snapshot.
     fn branch_from_snapshot(

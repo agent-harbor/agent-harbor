@@ -51,7 +51,6 @@ use acp_client_runs_scenario::test_filesystem_detection::{
 use acp_client_runs_scenario::test_harness::{TestEvent, TestState};
 use ah_scenario_format::Scenario;
 use anyhow::Result;
-use ci_skip_tracker::skip_in_ci;
 use serial_test::serial;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -1278,9 +1277,6 @@ async fn test_overlay_isolation_via_rest_api() {
 #[serial]
 async fn test_zfs_btrfs_cow_overlay_isolation_via_rest_api() {
     init_tracing();
-    // Skip in CI - requires ZFS/Btrfs test filesystem and daemon which are not set up in CI
-    skip_in_ci!("ZFS/Btrfs test filesystem and daemon not available in CI");
-
     let caps = TestFilesystemCapabilities::detect();
     caps.log_capabilities();
 

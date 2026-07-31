@@ -98,6 +98,18 @@ async fn wait_for_health(base_url: &str) {
     }
 }
 
+fn write_test_log(test_name: &str, contents: &str) -> std::path::PathBuf {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock should be after epoch")
+        .as_nanos();
+    let dir = std::path::PathBuf::from("target/test-logs/session-sharing-viewer-m4");
+    std::fs::create_dir_all(&dir).expect("create test log dir");
+    let path = dir.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+    std::fs::write(&path, contents).expect("write test log");
+    path
+}
+
 fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String, TenantKey) {
     let session_id = Uuid::new_v4().to_string();
     let tenant_key = TenantKey::new(DEFAULT_TENANT_ID.to_string(), None);
@@ -192,7 +204,15 @@ async fn collect_sse_events(
     max_events: usize,
     timeout_duration: Duration,
 ) -> Vec<ParsedSseEvent> {
-    let response = client.get(sse_url).send().await.expect("SSE connection");
+    collect_sse_events_from_request(client.get(sse_url), max_events, timeout_duration).await
+}
+
+async fn collect_sse_events_from_request(
+    request: reqwest::RequestBuilder,
+    max_events: usize,
+    timeout_duration: Duration,
+) -> Vec<ParsedSseEvent> {
+    let response = request.send().await.expect("SSE connection");
     assert!(
         response.status().is_success(),
         "SSE connection should succeed"
@@ -350,6 +370,67 @@ async fn e2e_viewer_resumes_from_durable_cursor() {
         !messages.iter().any(|m| m.contains("evt.a") || m.contains("evt.b")),
         "resume must not re-replay events before the cursor; got {:?}",
         messages
+    );
+
+    handle.abort();
+}
+
+/// The public durable-stream contract accepts both the canonical `from` query
+/// and browser/EventSource reconnects through `Last-Event-ID`. Query state is
+/// explicit and therefore takes precedence over a stale reconnect header.
+#[tokio::test]
+#[serial(m9_sse)]
+async fn e2e_viewer_resumes_from_public_cursor_contract() {
+    let (base_url, handle, _socket_dir, mock_control) = spawn_mock_server_with_control().await;
+    let client = Client::new();
+    let (session_id, tenant_key) = create_mock_session(&mock_control, "public cursor contract");
+
+    let base_ts = Utc::now().timestamp_millis() as u64;
+    if let Some(mut tenant) = mock_control.get_tenant_mut(&tenant_key) {
+        for (i, message) in ["evt.a", "evt.b", "evt.c", "evt.d"].iter().enumerate() {
+            tenant.push_event(&session_id, log_event(message, base_ts + i as u64));
+        }
+    }
+
+    let endpoint = format!("{}/api/v1/sessions/{}/events", base_url, session_id);
+    let from_events = collect_sse_events_from_request(
+        client.get(format!("{endpoint}?after=0&from=2")).header("Last-Event-ID", "1"),
+        2,
+        Duration::from_secs(3),
+    )
+    .await;
+    let header_events = collect_sse_events_from_request(
+        client.get(&endpoint).header("Last-Event-ID", "2"),
+        2,
+        Duration::from_secs(3),
+    )
+    .await;
+    let messages = |events: &[ParsedSseEvent]| {
+        events
+            .iter()
+            .filter_map(|event| event.message().map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    let from_messages = messages(&from_events);
+    let header_messages = messages(&header_events);
+    let log = write_test_log(
+        "e2e_viewer_resumes_from_public_cursor_contract",
+        &format!(
+            "from query messages: {from_messages:?}\nLast-Event-ID messages: {header_messages:?}\n"
+        ),
+    );
+
+    assert_eq!(
+        from_messages,
+        ["evt.c", "evt.d"],
+        "from must override both legacy after and Last-Event-ID; log={}",
+        log.display()
+    );
+    assert_eq!(
+        header_messages,
+        ["evt.c", "evt.d"],
+        "Last-Event-ID must resume after the acknowledged event; log={}",
+        log.display()
     );
 
     handle.abort();
