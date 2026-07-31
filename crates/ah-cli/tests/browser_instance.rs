@@ -1061,6 +1061,107 @@ fn e2e_browser_dom_silent_electron_returns_timeout_envelope() {
 }
 
 #[test]
+#[cfg(unix)]
+fn e2e_browser_dom_missing_text_preserves_typed_timeout_error() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let env = TestEnv::new("e2e_browser_dom_missing_text_preserves_typed_timeout_error");
+    env.create_profile("default", &["https://example.test".to_string()]);
+    let fake_electron = env._tmp.path().join("typed-wait-electron");
+    fs::write(
+        &fake_electron,
+        r#"#!/bin/sh
+printf '%s\n' '{"jsonrpc":"2.0","method":"ready"}'
+
+IFS= read -r open_request || exit 10
+case "$open_request" in
+  *'"method":"sessionOpen"'*) ;;
+  *) exit 11 ;;
+esac
+case "$open_request" in
+  *'"timeout":5000'*) ;;
+  *) exit 12 ;;
+esac
+open_id="$(printf '%s\n' "$open_request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')"
+test -n "$open_id" || exit 13
+printf '{"jsonrpc":"2.0","id":%s,"result":"missing-text-instance"}\n' "$open_id"
+
+IFS= read -r eval_request || exit 14
+case "$eval_request" in
+  *'"method":"sessionEvalScript"'*) ;;
+  *) exit 15 ;;
+esac
+case "$eval_request" in
+  *'browser.waitForText'*'Missing Tasks Target'*) ;;
+  *) exit 16 ;;
+esac
+case "$eval_request" in
+  *'"timeoutMs":5000'*) ;;
+  *) exit 17 ;;
+esac
+eval_id="$(printf '%s\n' "$eval_request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')"
+test -n "$eval_id" || exit 18
+
+# Return just beyond the script deadline. The CLI's transport must remain open
+# during its existing grace period to receive Electron's typed wait error.
+sleep 5.25
+printf '{"jsonrpc":"2.0","id":%s,"result":{"result":null,"artifacts":[],"events":[],"error":{"code":"SELECTOR_NOT_FOUND","message":"text not found before timeout: Missing Tasks Target"}}}\n' "$eval_id"
+IFS= read -r _shutdown_request || true
+"#,
+    )
+    .expect("write typed wait Electron fixture");
+    let mut perms = fs::metadata(&fake_electron).expect("fake metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_electron, perms).expect("chmod fake electron");
+
+    let args = [
+        "browser",
+        "dom",
+        "--profile",
+        "default",
+        "--url",
+        "data:text/html,<main>Available text</main>",
+        "--wait-for",
+        "text=Missing Tasks Target",
+        "--timeout",
+        "5",
+        "--json",
+    ];
+    let started = Instant::now();
+    let mut command = env.command();
+    command
+        .env_remove("AH_BROWSER_SCRIPT_BACKEND")
+        .env("AH_ELECTRON_PATH", &fake_electron)
+        // The RPC fixture does not use the display server.
+        .env("WAYLAND_DISPLAY", "ah-test-wayland")
+        .args(args);
+    let output = command.output().expect("run browser dom with missing text");
+    let elapsed = started.elapsed();
+    env.log_output("missing-text-timeout", &args, &output);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a timed-out selector wait should use the typed script-error exit; log={} elapsed={elapsed:?}",
+        env.log_path.display()
+    );
+    assert!(
+        elapsed >= Duration::from_secs(5) && elapsed < Duration::from_secs(10),
+        "browser command should finish at its timeout plus bounded transport grace; log={} elapsed={elapsed:?}",
+        env.log_path.display()
+    );
+    let envelope = env.parse_json_stdout(&output);
+    assert_eq!(envelope["status"], "error");
+    assert_eq!(envelope["exit_code"], 1);
+    assert_eq!(envelope["error"]["code"], "SELECTOR_NOT_FOUND");
+    assert_eq!(
+        envelope["error"]["message"],
+        "text not found before timeout: Missing Tasks Target"
+    );
+}
+
+#[test]
 fn e2e_browser_eval_returns_serialised_value() {
     let env = TestEnv::new("e2e_browser_eval_returns_serialised_value");
     env.create_profile("default", &["https://example.test".to_string()]);
