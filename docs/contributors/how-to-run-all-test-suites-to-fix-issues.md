@@ -290,9 +290,22 @@ explicitly when you want full local coverage.
 #### Storybook smoke tests — `just webui-test-storybook`
 
 `@storybook/test-runner` turns **every story into a test case**, renders it in
-headless Chromium, and fails on any uncaught render error or browser console
-error (see `webui/app/.storybook/test-runner.ts`; a story opts out with the
-`skip-console-errors` tag). The `just` target boots its own Storybook on port
+headless Chromium, and fails on two things: an uncaught render error, and any
+`console.error()` the story emits. The console check is `postVisit` in
+`webui/app/.storybook/test-runner.ts`, reading a collector installed by
+`.storybook/preview.tsx`; `preVisit` resets it per story so one story's error
+cannot fail the next. A story opts out with the `skip-console-errors` tag —
+use that only when the error is genuinely the point of the story, not to
+silence a real one.
+
+Because the check is real, **a story that renders a component which fetches on
+mount must stub the request**. Without a stub it hits the Storybook origin, 404s,
+and any `console.error` on that path fails the story. Follow the decorator
+pattern in `Navbar.stories.tsx` or `stories/auth/VerifyEmailPage.stories.tsx`:
+swap `globalThis.fetch` for one that answers the specific endpoint from a
+fixture, delegate everything else to the original, and restore it on cleanup.
+This also makes the story document the populated state rather than a
+permanent spinner. The `just` target boots its own Storybook on port
 6099, waits for readiness, runs the suite, and kills the server on exit. Pass
 `--junit` for JUnit XML.
 

@@ -31,12 +31,30 @@ const config: TestRunnerConfig = {
   },
 
   /**
+   * Pre-visit hook that runs before each story renders.
+   *
+   * Resets the collector installed by `.storybook/preview.tsx`. The preview
+   * iframe is reused across stories in a worker, so without this an error
+   * emitted by one story would fail every story that follows it.
+   */
+  async preVisit(page) {
+    await page.evaluate(() => {
+      (window as any).__STORYBOOK_CONSOLE_ERRORS__ = [];
+    });
+  },
+
+  /**
    * Post-visit hook that runs after each story renders.
    *
    * Collects console.error() messages emitted during rendering and fails
    * the test if any are found. This catches runtime errors that don't throw
-   * (e.g., React/SolidJS warnings promoted to errors, failed fetch calls,
-   * missing context providers).
+   * (e.g., SolidJS warnings promoted to errors, rejected fetches surfaced by
+   * a component, missing context providers).
+   *
+   * The collector itself lives in `.storybook/preview.tsx` — it has to be
+   * installed inside the preview iframe, and the test-runner does not provide
+   * one. Before that was wired up this hook read an undefined global, so it
+   * always saw zero errors and never failed anything.
    */
   async postVisit(page, context) {
     // Collect console errors from the story iframe
@@ -48,9 +66,17 @@ const config: TestRunnerConfig = {
     }
 
     const logs = await page.evaluate(() => {
-      // Access the iframe's collected console errors
-      // The test-runner injects a __STORYBOOK_CONSOLE_ERRORS__ collector
-      return (window as any).__STORYBOOK_CONSOLE_ERRORS__ || [];
+      const collected = (window as any).__STORYBOOK_CONSOLE_ERRORS__;
+      if (!Array.isArray(collected)) {
+        // The collector is a hard requirement: silently treating a missing
+        // one as "no errors" is exactly how this check sat dead.
+        throw new Error(
+          'Storybook console-error collector missing. Expected ' +
+            '`window.__STORYBOOK_CONSOLE_ERRORS__` to be installed by ' +
+            '.storybook/preview.tsx.',
+        );
+      }
+      return collected;
     });
 
     if (logs.length > 0) {
