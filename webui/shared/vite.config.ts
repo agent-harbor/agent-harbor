@@ -8,6 +8,7 @@ import { relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import solid from 'vite-plugin-solid';
+import solidSvg from 'vite-plugin-solid-svg';
 
 const packageRoot = fileURLToPath(new URL('.', import.meta.url));
 const sourceRoot = resolve(packageRoot, 'src');
@@ -44,7 +45,16 @@ function collectSourceEntries(directory: string): Record<string, string> {
 export default defineConfig({
   // The browser bundle is hydrated by SolidStart from the SSR bundle's HTML,
   // so it must be compiled with Solid's hydratable DOM output.
-  plugins: [solid({ ssr: true })],
+  //
+  // `solidSvg` must be present for `components/common/Icon/iconsSources.ts`,
+  // which globs the icon set with `query: '?component-solid'`. Without the
+  // plugin Vite does not recognise that query and falls back to plain asset
+  // handling, so each icon module exports a `data:image/svg+xml,…` STRING
+  // instead of a component. `<Dynamic component={...}>` then hands that string
+  // to `document.createElement`, which throws "is not a valid name". The plugin
+  // reuses the resolved `solid` plugin's transform, so it inherits the
+  // `ssr: true` setting above for the server build.
+  plugins: [solid({ ssr: true }), solidSvg({ defaultAsComponent: false })],
   build: {
     emptyOutDir: true,
     outDir: `dist/${buildTarget}`,
