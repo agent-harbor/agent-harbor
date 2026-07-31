@@ -1,4 +1,4 @@
-2893
+2897
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -605,6 +605,7 @@ TOCTOU
 TOIP
 TOTP
 TPOFF
+TPWI
 TRACEEXEC
 TRACEME
 TRUNC
@@ -1029,6 +1030,7 @@ cpuid
 cpus
 cputune
 creat
+createdb
 createfile
 createrepo
 creds
@@ -2009,6 +2011,7 @@ pgcrypto
 pgdata
 pgrep
 pgroup
+pgsql
 pgtk
 pgvector
 phdr
@@ -2324,6 +2327,7 @@ screencopy
 screenrc
 screenrec
 screenshooter
+scriptability
 scriptable
 scrollback
 scrollbars
