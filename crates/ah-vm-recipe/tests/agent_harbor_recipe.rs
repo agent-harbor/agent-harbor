@@ -56,6 +56,57 @@ fn repo_root() -> PathBuf {
     p
 }
 
+fn active_fuse_allow_other_directives(text: &str) -> usize {
+    text.lines()
+        .filter(|line| {
+            let directive = line.split_once('#').map_or(*line, |(before, _)| before);
+            directive.trim() == "user_allow_other"
+        })
+        .count()
+}
+
+fn docker_run_block_containing(dockerfile: &str, needle: &str, source: &Path) -> String {
+    let lines: Vec<&str> = dockerfile.lines().collect();
+    let needle_index = lines
+        .iter()
+        .position(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("expected {needle:?} in {}", source.display()));
+    let start = (0..=needle_index)
+        .rev()
+        .find(|index| lines[*index].trim_start().starts_with("RUN "))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected a Docker RUN instruction before {needle:?} in {}",
+                source.display()
+            )
+        });
+    let mut end = start;
+    while lines[end].trim_end().ends_with('\\') {
+        end += 1;
+        assert!(
+            end < lines.len(),
+            "unterminated Docker RUN instruction in {}",
+            source.display()
+        );
+    }
+    assert!(
+        end >= needle_index,
+        "{needle:?} must be part of one Docker RUN instruction in {}",
+        source.display()
+    );
+
+    let block = lines[start..=end].join("\n");
+    block
+        .strip_prefix("RUN ")
+        .unwrap_or_else(|| {
+            panic!(
+                "RUN instruction in {} has unexpected indentation",
+                source.display()
+            )
+        })
+        .to_owned()
+}
+
 struct AhTestGuestResourceProfile {
     cpus: u32,
     memory_mb: u32,
@@ -4190,6 +4241,151 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
              /var/lib/ah/bootstrap.json before the registry is seeded"
         );
     }
+}
+
+#[test]
+fn production_devcontainer_and_ubuntu_images_normalize_fuse_allow_other() {
+    let repo = repo_root();
+    let sc28_path = repo.join("nix/sc28-devcontainer-images.nix");
+    let sc28 = fs::read_to_string(&sc28_path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", sc28_path.display()));
+    let fuse_heredoc = sc28
+        .split_once("cat >$out/etc/fuse.conf <<'FUSE_CONF'\n")
+        .and_then(|(_, rest)| rest.split_once("\n        FUSE_CONF"))
+        .map(|(body, _)| body)
+        .unwrap_or_else(|| {
+            panic!(
+                "{} must materialize /etc/fuse.conf in its immutable runtime files",
+                sc28_path.display()
+            )
+        });
+    assert_eq!(
+        active_fuse_allow_other_directives(fuse_heredoc),
+        1,
+        "the pure-Nix devcontainer rootfs must contain exactly one active user_allow_other directive"
+    );
+    assert!(
+        sc28.contains("chmod 0444 $out/etc/fuse.conf")
+            && sc28.contains("runtimeFiles")
+            && sc28.contains("contents = lib.unique ("),
+        "the pure-Nix devcontainer must install the immutable fuse.conf through runtimeFiles"
+    );
+
+    for (label, relative_path) in [
+        (
+            "nix_on_ubuntu_devcontainer",
+            "packaging/devcontainers/nix-on-ubuntu-base/Dockerfile",
+        ),
+        (
+            "ubuntu_devcontainer",
+            "packaging/devcontainers/ubuntu-base/Dockerfile",
+        ),
+        (
+            "ubuntu_vm_cloud_image",
+            "packaging/sc27-base-images/ubuntu/Dockerfile",
+        ),
+    ] {
+        let source = repo.join(relative_path);
+        let dockerfile = fs::read_to_string(&source)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", source.display()));
+        let run_block = docker_run_block_containing(&dockerfile, "touch /etc/fuse.conf", &source);
+        assert!(
+            run_block.contains("printf '%s\\n' user_allow_other >>/etc/fuse.conf")
+                && run_block.contains("'/^[[:space:]]*user_allow_other[[:space:]]*$/d'")
+                && run_block.contains("'/^[[:space:]]*user_allow_other[[:space:]]*#/d'"),
+            "{relative_path} must remove active duplicates and append one canonical directive"
+        );
+
+        let temp = tempfile::tempdir().expect("create fuse.conf test directory");
+        let fuse_conf = temp.path().join("fuse.conf");
+        let first_result = temp.path().join("fuse.conf.first");
+        fs::write(
+            &fuse_conf,
+            "# distro default\n  # user_allow_other\nuser_allow_other\n  user_allow_other # duplicate\nmount_max = 42\n",
+        )
+        .expect("write representative distro fuse.conf");
+
+        let testable_block = run_block.replace("/etc/fuse.conf", "\"${AH_TEST_FUSE_CONF}\"");
+        let script = format!(
+            "set -euo pipefail\n{testable_block}\ncp -- \"$AH_TEST_FUSE_CONF\" \"$AH_TEST_FIRST_RESULT\"\n{testable_block}\ncmp -- \"$AH_TEST_FIRST_RESULT\" \"$AH_TEST_FUSE_CONF\"\ncat -- \"$AH_TEST_FUSE_CONF\"\n"
+        );
+        let output = Command::new("bash")
+            .args(["-c", &script])
+            .env("AH_TEST_FUSE_CONF", &fuse_conf)
+            .env("AH_TEST_FIRST_RESULT", &first_result)
+            .output()
+            .unwrap_or_else(|error| panic!("failed to execute {relative_path} RUN block: {error}"));
+        let log = write_test_log(&format!("{label}_fuse_allow_other"), &output);
+        assert!(
+            output.status.success(),
+            "{relative_path} FUSE normalization must be portable and byte-idempotent; full output written to {}",
+            log.display()
+        );
+
+        let normalized = fs::read_to_string(&fuse_conf).expect("read normalized fuse.conf");
+        assert_eq!(
+            active_fuse_allow_other_directives(&normalized),
+            1,
+            "{relative_path} must leave exactly one active user_allow_other directive; see {}",
+            log.display()
+        );
+        assert!(
+            normalized.contains("  # user_allow_other")
+                && normalized.contains("mount_max = 42")
+                && normalized.ends_with("user_allow_other\n"),
+            "{relative_path} must preserve unrelated/commented policy and append the canonical directive; see {}",
+            log.display()
+        );
+    }
+}
+
+#[test]
+fn production_nixos_guest_evaluates_active_fuse_allow_other() {
+    let repo = repo_root();
+    let output = Command::new("nix")
+        .arg("eval")
+        .arg("--json")
+        .arg("--apply")
+        .arg(
+            r#"cfg: {
+  enabled = cfg.programs.fuse.userAllowOther;
+  fuseConf = cfg.environment.etc."fuse.conf".text;
+}"#,
+        )
+        .arg(".#nixosConfigurations.ah-linux-nixos-base-qemu-x86_64-linux.config")
+        .current_dir(&repo)
+        .output()
+        .expect("evaluate production QEMU NixOS FUSE configuration");
+    let log = write_test_log(
+        "production_nixos_guest_evaluates_active_fuse_allow_other",
+        &output,
+    );
+    assert!(
+        output.status.success(),
+        "production QEMU NixOS FUSE configuration failed to evaluate; full output written to {}",
+        log.display()
+    );
+
+    let evaluated: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "NixOS FUSE evaluation did not return JSON ({error}); see {}",
+                log.display()
+            )
+        });
+    assert_eq!(
+        evaluated["enabled"],
+        true,
+        "the production NixOS image must enable programs.fuse.userAllowOther; see {}",
+        log.display()
+    );
+    let fuse_conf = evaluated["fuseConf"].as_str().expect("evaluated fuse.conf is a string");
+    assert_eq!(
+        active_fuse_allow_other_directives(fuse_conf),
+        1,
+        "the generated production /etc/fuse.conf must contain exactly one active user_allow_other directive; got {fuse_conf:?}; see {}",
+        log.display()
+    );
 }
 
 #[test]

@@ -101,6 +101,11 @@
       runtimeFiles = pkgs.runCommand "ah-devcontainer-runtime-files" { } ''
         mkdir -p $out/etc/pam.d $out/etc/sudoers.d $out/usr/bin
         ln -s /bin/env $out/usr/bin/env
+        cat >$out/etc/fuse.conf <<'FUSE_CONF'
+        # Required for AgentFS mounts created with the allow_other option.
+        user_allow_other
+        FUSE_CONF
+        chmod 0444 $out/etc/fuse.conf
         cat >$out/etc/sudoers <<'SUDOERS'
         Defaults env_keep += "NIX_CONFIG NIX_SSL_CERT_FILE SSL_CERT_FILE PATH"
         root ALL=(ALL:ALL) ALL
