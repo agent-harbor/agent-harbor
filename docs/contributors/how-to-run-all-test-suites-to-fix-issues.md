@@ -278,8 +278,65 @@ just webui-test-scenario   # webui/app YAML-driven scenario tests (required)
 just webui-test-e2e        # Playwright E2E (webui/e2e-tests/start-servers.sh)
 just webui-test-a11y       # axe-core WCAG AA
 just webui-test-perf       # Core Web Vitals
-just webui-test-all        # everything above
+just webui-test-storybook  # @storybook/test-runner smoke tests, every story
+just webui-test-all        # unit + scenario + E2E only — see below
 ```
+
+`webui-test-all` is **not** "everything above": it depends on
+`webui-test-unit`, `webui-test-scenario`, and `webui-test-e2e`, and does not
+pull in a11y, perf, or Storybook. Run those three explicitly when you want
+full local coverage.
+
+#### Storybook smoke tests — `just webui-test-storybook`
+
+`@storybook/test-runner` turns **every story into a test case**, renders it in
+headless Chromium, and fails on any uncaught render error or browser console
+error (see `webui/app/.storybook/test-runner.ts`; a story opts out with the
+`skip-console-errors` tag). The `just` target boots its own Storybook on port
+6099, waits for readiness, runs the suite, and kills the server on exit. Pass
+`--junit` for JUnit XML.
+
+This is the **only suite that exercises `webui/shared/dist`**, and that makes
+it worth running by hand even though nothing gates on it. Every other WebUI
+config — `webui/app/app.config.ts`, `webui/app/vitest.config.ts`,
+`webui/app/.storybook/main.ts` — aliases `@agent-harbor/webui-shared` to
+`webui/shared/src`, so unit, scenario, and E2E tests compile the shared package
+from source and are blind by construction to defects in its published build
+output. A concrete instance: `webui/shared/vite.config.ts` once lacked
+`vite-plugin-solid-svg`, so the `?component-solid` glob query in
+`Icon/iconsSources.ts` went unrecognized and every icon in `dist` was emitted as
+a `data:image/svg+xml,…` string rather than a component. Rendering one through
+`<Dynamic component={...}>` calls `document.createElement` with that string,
+which throws `The tag name provided (...) is not a valid name`. With the bug
+present the story suite reports **100 failed tests across 11 suites**; unit,
+scenario, and the app build all stay green.
+
+> ⚠️ **Not wired into CI.** No workflow runs `webui-test-storybook`.
+> `webui-tests.yml` runs unit, scenario, and the builds; `deploy-sites.yml`
+> only runs `build:storybook` and publishes the static site. A static build
+> succeeds on a broken component, because a data-URI string is a valid module
+> export and the failure is a runtime render error — so this class of bug ships
+> green and is first seen by whoever opens the deployed page. Run this suite
+> locally whenever you touch `webui/shared`, its Vite config, the icon set, or
+> `.storybook/main.ts`.
+
+Two known sources of noise, so you don't mistake either for a regression
+(per [Working a Failure to Root Cause](#working-a-failure-to-root-cause),
+step 3):
+
+- **Re-running against a hand-started Storybook after a dependency change.**
+  Vite logs `Re-optimizing dependencies because lockfile has changed` and
+  invalidates in-flight module requests, producing a scatter of
+  `Failed to fetch dynamically imported module` failures across unrelated
+  stories. Let the server settle and re-run, or use the `just` target, which
+  starts cold and waits for readiness.
+- **`Pages/Settings › VoiceSettings` is flaky.** The story calls the real
+  `/api/v1/user/preferences` and `/api/v1/voice/tts/backends`, which 404
+  against the Storybook origin with no API server running; whether the test
+  catches the resulting console error is a race with the runner's collection
+  window. Fixing it means mocking the client or tagging the story
+  `skip-console-errors` — and that should be settled before this suite is
+  added to CI or to `webui-test-all`, or it will be intermittently red.
 
 E2E/perf drive a real Chromium via Playwright and a Rust mock server
 (`cargo build -p ah-rest-server --bin mock_server`). In headless Nix
@@ -557,6 +614,10 @@ and nobody else can fetch it. Check out the intended (published) revision in
   `ah-rest-server::platform_submodule_api_surface_stays_in_sync` passes.
 - `just webui-test-unit`, `just webui-test-scenario`, and the E2E suite pass
   for product reasons (not via `continue-on-error`).
+- `just webui-test-storybook` passes when the change touches `webui/shared`,
+  the icon set, or any Vite/Storybook config — it is the only suite that
+  renders the shared package's published `dist` output, and nothing in CI
+  covers it.
 - `just electron-test-all` passes.
 - `just bench-nim` builds and runs its workload to completion.
 - Every fix has a root-cause explanation, and no assertion was weakened or
