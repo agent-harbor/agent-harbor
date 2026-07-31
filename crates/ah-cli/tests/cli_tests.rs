@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ah_cli::{AgentCommands, Cli, Commands, Parser, agent::fs::AgentFsCommands, vm::VmCommands};
+use ah_domain_types::starting_point::{StartingPointId, StartingPointMode};
 use clap::CommandFactory;
 
 #[test]
@@ -208,6 +209,201 @@ fn test_cli_parsing_direct_launcher_prompt_file() {
         Some(Commands::Codex(ref args))
             if args.prompt_file.as_deref() == Some(std::path::Path::new("/tmp/review.prompt.md"))
     ));
+}
+
+/// Starting-point selectors form an open value domain: named modes are useful
+/// completion candidates, but an artifact ID must parse on every launch path.
+#[test]
+fn test_cli_parsing_starting_point_modes_and_artifact_ids() {
+    let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("target/test-logs/ah-cli-starting-point-parser");
+    std::fs::create_dir_all(&log_dir).expect("create starting-point parser test log directory");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time before epoch")
+        .as_nanos();
+    let log_path = log_dir.join(format!("parse-{}-{nanos}.log", std::process::id()));
+    let mut evidence = String::new();
+
+    let cases = [
+        ("auto", StartingPointMode::Auto),
+        ("clean", StartingPointMode::Clean),
+        ("dirty", StartingPointMode::Dirty),
+        (
+            "sp-artifact-sha256-0123456789abcdef",
+            StartingPointMode::Specific(StartingPointId::new(
+                "sp-artifact-sha256-0123456789abcdef",
+            )),
+        ),
+    ];
+
+    for (raw, expected) in cases {
+        let review = Cli::try_parse_from(["ah", "review", "codebase", "--starting-point", raw])
+            .unwrap_or_else(|error| {
+                evidence.push_str(&format!("review value={raw} error={error}\n"));
+                std::fs::write(&log_path, &evidence).expect("write parser failure log");
+                panic!(
+                    "review starting-point parsing failed; log={} ({} bytes)",
+                    log_path.display(),
+                    evidence.len()
+                );
+            });
+        let Some(Commands::Review(review_args)) = review.command else {
+            std::fs::write(&log_path, &evidence).expect("write parser failure log");
+            panic!(
+                "expected review command; log={} ({} bytes)",
+                log_path.display(),
+                evidence.len()
+            );
+        };
+        let ah_cli::review::ReviewCommand::Codebase(review_args) = review_args.command else {
+            std::fs::write(&log_path, &evidence).expect("write parser failure log");
+            panic!(
+                "expected codebase review command; log={} ({} bytes)",
+                log_path.display(),
+                evidence.len()
+            );
+        };
+        evidence.push_str(&format!(
+            "surface=review value={raw} parsed={:?}\n",
+            review_args.common.starting_point
+        ));
+        std::fs::write(&log_path, &evidence).expect("write parser evidence log");
+        assert_eq!(
+            review_args.common.starting_point.as_ref(),
+            Some(&expected),
+            "review parsed the wrong starting point; log={} ({} bytes)",
+            log_path.display(),
+            evidence.len()
+        );
+
+        let direct =
+            Cli::try_parse_from(["ah", "codex", "--starting-point", raw]).unwrap_or_else(|error| {
+                evidence.push_str(&format!("direct value={raw} error={error}\n"));
+                std::fs::write(&log_path, &evidence).expect("write parser failure log");
+                panic!(
+                    "direct-launch starting-point parsing failed; log={} ({} bytes)",
+                    log_path.display(),
+                    evidence.len()
+                );
+            });
+        let Some(Commands::Codex(direct_args)) = direct.command else {
+            std::fs::write(&log_path, &evidence).expect("write parser failure log");
+            panic!(
+                "expected direct Codex command; log={} ({} bytes)",
+                log_path.display(),
+                evidence.len()
+            );
+        };
+        evidence.push_str(&format!(
+            "surface=direct-codex value={raw} parsed={:?}\n",
+            direct_args.common.starting_point
+        ));
+        std::fs::write(&log_path, &evidence).expect("write parser evidence log");
+        assert_eq!(
+            direct_args.common.starting_point.as_ref(),
+            Some(&expected),
+            "direct launcher parsed the wrong starting point; log={} ({} bytes)",
+            log_path.display(),
+            evidence.len()
+        );
+    }
+
+    let mut command = Cli::command();
+    for surface in ["review", "codex"] {
+        let subcommand = if surface == "review" {
+            command
+                .find_subcommand_mut("review")
+                .unwrap_or_else(|| {
+                    std::fs::write(&log_path, &evidence).expect("write parser failure log");
+                    panic!(
+                        "review subcommand missing; log={} ({} bytes)",
+                        log_path.display(),
+                        evidence.len()
+                    )
+                })
+                .find_subcommand_mut("codebase")
+                .unwrap_or_else(|| {
+                    std::fs::write(&log_path, &evidence).expect("write parser failure log");
+                    panic!(
+                        "review codebase subcommand missing; log={} ({} bytes)",
+                        log_path.display(),
+                        evidence.len()
+                    )
+                })
+        } else {
+            command.find_subcommand_mut("codex").unwrap_or_else(|| {
+                std::fs::write(&log_path, &evidence).expect("write parser failure log");
+                panic!(
+                    "codex subcommand missing; log={} ({} bytes)",
+                    log_path.display(),
+                    evidence.len()
+                )
+            })
+        };
+        let starting_point = subcommand
+            .get_arguments()
+            .find(|arg| arg.get_id() == "starting_point")
+            .unwrap_or_else(|| {
+                std::fs::write(&log_path, &evidence).expect("write parser failure log");
+                panic!(
+                    "starting-point argument missing from {surface}; log={} ({} bytes)",
+                    log_path.display(),
+                    evidence.len()
+                )
+            });
+        let possible_values = starting_point
+            .get_value_parser()
+            .possible_values()
+            .unwrap_or_else(|| {
+                std::fs::write(&log_path, &evidence).expect("write parser failure log");
+                panic!(
+                    "named starting-point completion candidates missing from {surface}; log={} ({} bytes)",
+                    log_path.display(),
+                    evidence.len()
+                )
+            })
+            .map(|value| value.get_name().to_owned())
+            .collect::<Vec<_>>();
+        evidence.push_str(&format!(
+            "surface={surface} completion_values={possible_values:?}\n"
+        ));
+        std::fs::write(&log_path, &evidence).expect("write parser evidence log");
+        assert_eq!(
+            possible_values,
+            ["auto", "clean", "dirty"],
+            "named completion values changed; log={} ({} bytes)",
+            log_path.display(),
+            evidence.len()
+        );
+        assert_eq!(
+            starting_point
+                .get_value_names()
+                .and_then(|names| names.first())
+                .map(|name| name.as_str()),
+            Some("MODE|ID"),
+            "help must continue advertising the open MODE|ID domain; log={} ({} bytes)",
+            log_path.display(),
+            evidence.len()
+        );
+
+        let help = subcommand.render_long_help().to_string();
+        evidence.push_str(&format!("surface={surface} help={help:?}\n"));
+        std::fs::write(&log_path, &evidence).expect("write parser evidence log");
+        assert!(
+            help.contains("--starting-point <MODE|ID>"),
+            "rendered help lost the open MODE|ID value name; log={} ({} bytes)",
+            log_path.display(),
+            evidence.len()
+        );
+        assert!(
+            help.contains("[possible values: auto, clean, dirty]"),
+            "rendered help lost the named starting-point candidates; log={} ({} bytes)",
+            log_path.display(),
+            evidence.len()
+        );
+    }
 }
 
 /// Tests the split review interface accepts codebase security reviews.
