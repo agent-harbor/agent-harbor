@@ -42,11 +42,16 @@
 //!
 //! See <https://lima-vm.io/docs/> for full documentation.
 
+use std::fs::File;
+#[cfg(test)]
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
+use crate::orchestrator::{durable_rename, open_alias_lock_file};
 use crate::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
     VmState,
@@ -350,63 +355,11 @@ impl VmOrchestrator for LimaOrchestrator {
     }
 
     fn import_image(&self, source: &Path, alias: &str) -> Result<String, VmError> {
-        // Mirror `QemuKvmOrchestrator::import_image`: copy (or `qemu-img
-        // convert`) the source disk into AH's Lima image store under
-        // `<images_dir>/<alias>.qcow2`, so a later `create_vm` can synthesize a
-        // Lima YAML that boots it. The disk is written to a `.importing`
-        // sidecar first and atomically renamed into place so a partial copy is
-        // never observed as a resolvable alias.
-        let source_image = resolve_lima_import_source(source)?;
-        let images_dir = lima_images_dir();
-        std::fs::create_dir_all(&images_dir).map_err(VmError::Io)?;
-        let dest = images_dir.join(lima_image_alias_file_name(alias)?);
-        if dest.exists() {
-            return Err(VmError::AlreadyExists(alias.to_owned()));
-        }
-        let mut tmp = dest.clone();
-        let dest_file_name = dest
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| VmError::OperationFailed("invalid Lima image alias path".to_owned()))?;
-        tmp.set_file_name(format!("{dest_file_name}.importing"));
-        if tmp.exists() {
-            std::fs::remove_file(&tmp).map_err(VmError::Io)?;
-        }
+        import_lima_image_atomically(source, alias, false)
+    }
 
-        match source_image.extension().and_then(|ext| ext.to_str()) {
-            Some("qcow2" | "qcow") => {
-                std::fs::copy(&source_image, &tmp).map(|_| ()).map_err(VmError::Io)?;
-            }
-            Some("raw" | "img") => {
-                let output = Command::new("qemu-img")
-                    .args([
-                        "convert",
-                        "-O",
-                        "qcow2",
-                        &source_image.to_string_lossy(),
-                        &tmp.to_string_lossy(),
-                    ])
-                    .output()
-                    .map_err(VmError::Io)?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(VmError::OperationFailed(format!(
-                        "qemu-img convert failed: {}",
-                        stderr.trim()
-                    )));
-                }
-            }
-            other => {
-                return Err(VmError::OperationFailed(format!(
-                    "unsupported Lima image import format for {}: {:?}",
-                    source_image.display(),
-                    other
-                )));
-            }
-        }
-
-        std::fs::rename(&tmp, &dest).map_err(VmError::Io)?;
-        Ok(alias.to_owned())
+    fn import_image_replacing(&self, source: &Path, alias: &str) -> Result<String, VmError> {
+        import_lima_image_atomically(source, alias, true)
     }
 
     fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
@@ -896,6 +849,116 @@ fn lima_image_alias_file_name(alias: &str) -> Result<String, VmError> {
     }
 }
 
+/// Locked staging transaction for one Lima image alias. The fixed
+/// `.importing` path is safe because every writer holds the alias lock; it also
+/// lets a later import clean residue left by a terminated process.
+struct LimaImageAliasUpdate {
+    _lock: File,
+    tmp: PathBuf,
+    dest: PathBuf,
+}
+
+impl LimaImageAliasUpdate {
+    fn acquire(dest: &Path) -> Result<Self, VmError> {
+        let file_name = dest
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| VmError::OperationFailed("invalid Lima image alias path".to_owned()))?;
+        let lock_path = dest.with_file_name(format!("{file_name}.lock"));
+        let lock = open_alias_lock_file(&lock_path)?;
+        lock.lock_exclusive().map_err(VmError::Io)?;
+
+        let tmp = dest.with_file_name(format!("{file_name}.importing"));
+        match std::fs::symlink_metadata(&tmp) {
+            Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
+                std::fs::remove_file(&tmp).map_err(VmError::Io)?;
+            }
+            Ok(_) => {
+                return Err(VmError::OperationFailed(format!(
+                    "Lima image staging path is not a file: {}",
+                    tmp.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(VmError::Io(error)),
+        }
+        Ok(Self {
+            _lock: lock,
+            tmp,
+            dest: dest.to_path_buf(),
+        })
+    }
+
+    fn tmp_path(&self) -> &Path {
+        &self.tmp
+    }
+
+    fn commit(self) -> Result<(), VmError> {
+        durable_rename(&self.tmp, &self.dest)
+    }
+}
+
+impl Drop for LimaImageAliasUpdate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
+fn import_lima_image_atomically(
+    source: &Path,
+    alias: &str,
+    replace_existing: bool,
+) -> Result<String, VmError> {
+    let source_image = resolve_lima_import_source(source)?;
+    let images_dir = lima_images_dir();
+    std::fs::create_dir_all(&images_dir).map_err(VmError::Io)?;
+    let dest = images_dir.join(lima_image_alias_file_name(alias)?);
+    let update = LimaImageAliasUpdate::acquire(&dest)?;
+    if !replace_existing && dest.exists() {
+        return Err(VmError::AlreadyExists(alias.to_owned()));
+    }
+
+    match source_image.extension().and_then(|ext| ext.to_str()) {
+        Some("qcow2" | "qcow") => {
+            std::fs::copy(&source_image, update.tmp_path())
+                .map(|_| ())
+                .map_err(VmError::Io)?;
+        }
+        Some("raw" | "img") => {
+            let output = Command::new("qemu-img")
+                .args([
+                    "convert",
+                    "-O",
+                    "qcow2",
+                    &source_image.to_string_lossy(),
+                    &update.tmp_path().to_string_lossy(),
+                ])
+                .output()
+                .map_err(VmError::Io)?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(VmError::OperationFailed(format!(
+                    "qemu-img convert failed: {}",
+                    stderr.trim()
+                )));
+            }
+        }
+        other => {
+            return Err(VmError::OperationFailed(format!(
+                "unsupported Lima image import format for {}: {:?}",
+                source_image.display(),
+                other
+            )));
+        }
+    }
+
+    File::open(update.tmp_path())
+        .and_then(|file| file.sync_all())
+        .map_err(VmError::Io)?;
+    update.commit()?;
+    Ok(alias.to_owned())
+}
+
 /// Resolve an import source (a disk image file, or a directory containing one —
 /// e.g. a `nix build` result dir) to the concrete disk image path.
 /// Mirrors `qemu_kvm::resolve_import_source`.
@@ -1130,6 +1193,59 @@ fn build_shell_command(cmd: &[&str], opts: &ExecOptions) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::io::Write as _;
+
+    use serial_test::serial;
+
+    fn lima_test_log_path(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-logs/ah-vm-lima");
+        std::fs::create_dir_all(&dir).expect("create Lima test log directory");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
+        let mut log = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create unique Lima test log");
+        writeln!(log, "test started").expect("initialize Lima test log");
+        path
+    }
+
+    fn append_lima_test_log(path: &Path, body: impl AsRef<str>) {
+        let mut log = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open Lima test log for append");
+        writeln!(log, "{}", body.as_ref()).expect("append Lima test log");
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        old: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     /// Verify that [`parse_lima_status`] correctly maps all known Lima status
     /// strings and handles unknown values.
@@ -1353,10 +1469,12 @@ mod tests {
     /// `import_image` stores the qcow2 under the alias, and `resolve_image_path`
     /// / `list_images` then find it. Mirrors the QEMU import/resolve test.
     #[test]
+    #[serial(lima_image_import_env)]
     fn test_lima_import_and_resolve_image() {
+        let log_path = lima_test_log_path("lima-import-resolve-replace");
         let root = unique_tmp_dir("import");
         let images_dir = root.join("images");
-        std::env::set_var("AH_LIMA_IMAGES_DIR", &images_dir);
+        let _images_guard = EnvVarGuard::set("AH_LIMA_IMAGES_DIR", &images_dir);
 
         let orch = LimaOrchestrator {
             limactl_path: "/nonexistent/limactl".to_string(),
@@ -1390,7 +1508,318 @@ mod tests {
             Err(VmError::AlreadyExists(_))
         ));
 
-        std::env::remove_var("AH_LIMA_IMAGES_DIR");
+        let replacement = root.join("fixture-replacement.qcow2");
+        std::fs::write(&replacement, b"replacement qcow2 fixture").unwrap();
+        orch.import_image_replacing(&replacement, "ah-linux-nixos-base")
+            .expect("replace existing Lima alias");
+        assert_eq!(
+            std::fs::read(&resolved).expect("read replaced image"),
+            b"replacement qcow2 fixture",
+            "replacement must atomically publish the new bytes"
+        );
+        append_lima_test_log(
+            &log_path,
+            format!("resolved={}\nimages={images:?}", resolved.display()),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(lima_image_import_env)]
+    fn lima_failed_import_replace_preserves_old_bytes_and_cleans_staging() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let log_path = lima_test_log_path("lima-import-failed-replace-preserves-old");
+        let root = unique_tmp_dir("failed-replace");
+        let images_dir = root.join("images");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create fake qemu-img bin dir");
+        let _images_guard = EnvVarGuard::set("AH_LIMA_IMAGES_DIR", &images_dir);
+        let fake_qemu_img = bin_dir.join("qemu-img");
+        std::fs::write(
+            &fake_qemu_img,
+            r#"#!/bin/sh
+set -eu
+dest=""
+for arg in "$@"; do dest="$arg"; done
+printf 'partial replacement bytes' > "$dest"
+printf 'attempted=%s\n' "$dest" >> "$AH_FAKE_LIMA_QEMU_IMG_LOG"
+echo 'synthetic Lima conversion failure' >&2
+exit 19
+"#,
+        )
+        .expect("write fake qemu-img");
+        let mut permissions =
+            std::fs::metadata(&fake_qemu_img).expect("fake qemu-img metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_qemu_img, permissions).expect("chmod fake qemu-img");
+        let mut path_entries = vec![bin_dir];
+        if let Some(original_path) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&original_path));
+        }
+        let _path_guard = EnvVarGuard::set(
+            "PATH",
+            std::env::join_paths(path_entries).expect("join PATH entries"),
+        );
+        let _log_guard = EnvVarGuard::set("AH_FAKE_LIMA_QEMU_IMG_LOG", &log_path);
+
+        let old_source = root.join("old.qcow2");
+        let failing_source = root.join("replacement.raw");
+        std::fs::write(&old_source, b"old Lima image survives failure").expect("write old image");
+        std::fs::write(&failing_source, b"raw replacement").expect("write raw image");
+        let orch = LimaOrchestrator {
+            limactl_path: "/nonexistent/limactl".to_string(),
+        };
+        orch.import_image(&old_source, "ah-base").expect("seed old alias");
+        let dest = images_dir.join("ah-base.qcow2");
+        let old_bytes = std::fs::read(&dest).expect("read old alias");
+
+        let error = orch
+            .import_image_replacing(&failing_source, "ah-base")
+            .expect_err("failed conversion must abort replacement");
+        append_lima_test_log(&log_path, format!("error={error}"));
+        assert!(
+            error.to_string().contains("synthetic Lima conversion failure"),
+            "unexpected error: {error}; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            std::fs::read(&dest).expect("read alias after failure"),
+            old_bytes
+        );
+        assert!(
+            !images_dir.join("ah-base.qcow2.importing").exists(),
+            "failed replacement must clean staging residue; log={}",
+            log_path.display()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[serial(lima_image_import_env)]
+    fn lima_import_replace_waits_for_alias_lock_and_cleans_stale_staging() {
+        let log_path = lima_test_log_path("lima-import-replace-alias-lock");
+        let root = unique_tmp_dir("replace-lock");
+        let images_dir = root.join("images");
+        let _images_guard = EnvVarGuard::set("AH_LIMA_IMAGES_DIR", &images_dir);
+        let old_source = root.join("old.qcow2");
+        let new_source = root.join("new.qcow2");
+        std::fs::write(&old_source, b"old Lima image").expect("write old source");
+        std::fs::write(&new_source, b"new Lima image").expect("write new source");
+        let orch = std::sync::Arc::new(LimaOrchestrator {
+            limactl_path: "/nonexistent/limactl".to_string(),
+        });
+        orch.import_image(&old_source, "ah-base").expect("seed old alias");
+        let dest = images_dir.join("ah-base.qcow2");
+        let stale_staging = images_dir.join("ah-base.qcow2.importing");
+        std::fs::write(&stale_staging, b"stale partial bytes").expect("seed stale staging");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(images_dir.join("ah-base.qcow2.lock"))
+            .expect("open Lima alias lock");
+        lock.lock_exclusive().expect("hold Lima alias lock");
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_orch = std::sync::Arc::clone(&orch);
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).expect("signal worker start");
+            let result = worker_orch.import_image_replacing(&new_source, "ah-base");
+            done_tx.send(result).expect("send replacement result");
+        });
+        started_rx.recv().expect("worker started");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "replacement must wait while the alias lock is held"
+        );
+        assert_eq!(
+            std::fs::read(&dest).expect("read old alias"),
+            b"old Lima image"
+        );
+        assert_eq!(
+            std::fs::read(&stale_staging).expect("read staging while lock held"),
+            b"stale partial bytes",
+            "a waiting writer must not touch staging before acquiring the lock"
+        );
+        drop(lock);
+
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("replacement completed after unlock")
+            .expect("replacement succeeded after unlock");
+        worker.join().expect("replacement worker did not panic");
+        append_lima_test_log(&log_path, "replacement completed after alias unlock");
+        assert_eq!(
+            std::fs::read(&dest).expect("read new alias"),
+            b"new Lima image"
+        );
+        assert!(
+            !stale_staging.exists(),
+            "stale staging must be removed under the lock"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(lima_image_import_env)]
+    fn lima_import_rejects_symlink_alias_lock_without_path_escape() {
+        use std::os::unix::fs::symlink;
+
+        let log_path = lima_test_log_path("lima-import-symlink-alias-lock");
+        let root = unique_tmp_dir("symlink-lock");
+        let images_dir = root.join("images");
+        let source = root.join("source.qcow2");
+        let outside_lock = root.join("outside.lock");
+        std::fs::create_dir_all(&images_dir).expect("create Lima image store");
+        std::fs::write(&source, b"safe imported image").expect("write source image");
+        std::fs::write(&outside_lock, b"outside lock remains unchanged")
+            .expect("write outside lock");
+        let _images_guard = EnvVarGuard::set("AH_LIMA_IMAGES_DIR", &images_dir);
+        let lock_path = images_dir.join("ah-base.qcow2.lock");
+        symlink(&outside_lock, &lock_path).expect("create alias lock symlink");
+        let orch = LimaOrchestrator {
+            limactl_path: "/nonexistent/limactl".to_string(),
+        };
+
+        let error = orch
+            .import_image(&source, "ah-base")
+            .expect_err("symbolic-link lock must be rejected");
+        let message = error.to_string();
+        let outside_bytes = std::fs::read(&outside_lock).expect("read outside lock");
+        let destination = images_dir.join("ah-base.qcow2");
+        append_lima_test_log(
+            &log_path,
+            format!(
+                "error={message}\noutside_bytes={outside_bytes:?}\ndestination_exists={}",
+                destination.exists()
+            ),
+        );
+
+        assert!(
+            message.contains("lock path must not be a symbolic link"),
+            "unexpected lock rejection: {message}; log={}",
+            log_path.display()
+        );
+        assert_eq!(outside_bytes, b"outside lock remains unchanged");
+        assert!(
+            !destination.exists(),
+            "a rejected lock path must not publish an alias; log={}",
+            log_path.display()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[serial(lima_image_import_env)]
+    fn lima_import_replace_never_exposes_partial_bytes_to_readers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let log_path = lima_test_log_path("lima-import-replace-reader-atomicity");
+        let root = unique_tmp_dir("replace-reader");
+        let images_dir = root.join("images");
+        let _images_guard = EnvVarGuard::set("AH_LIMA_IMAGES_DIR", &images_dir);
+        let old_bytes = vec![0x35; 1024 * 1024];
+        let new_bytes = vec![0xca; 1024 * 1024];
+        let old_source = root.join("old.qcow2");
+        let new_source = root.join("new.qcow2");
+        std::fs::write(&old_source, &old_bytes).expect("write old source");
+        std::fs::write(&new_source, &new_bytes).expect("write new source");
+        let orch = std::sync::Arc::new(LimaOrchestrator {
+            limactl_path: "/nonexistent/limactl".to_string(),
+        });
+        orch.import_image(&old_source, "ah-base").expect("seed old alias");
+        let dest = images_dir.join("ah-base.qcow2");
+
+        let running = std::sync::Arc::new(AtomicBool::new(true));
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let reader_running = std::sync::Arc::clone(&running);
+        let reader_reads = std::sync::Arc::clone(&reads);
+        let reader_old = old_bytes.clone();
+        let reader_new = new_bytes.clone();
+        let reader = std::thread::spawn(move || {
+            while reader_running.load(Ordering::Acquire) {
+                let observed =
+                    std::fs::read(&dest).expect("read Lima image alias during replacement");
+                assert!(
+                    observed == reader_old || observed == reader_new,
+                    "reader observed a partial or mixed Lima image: {} bytes",
+                    observed.len()
+                );
+                reader_reads.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        for iteration in 0..8 {
+            let source = if iteration % 2 == 0 {
+                &new_source
+            } else {
+                &old_source
+            };
+            orch.import_image_replacing(source, "ah-base")
+                .expect("replace Lima image while reader is active");
+        }
+        running.store(false, Ordering::Release);
+        reader.join().expect("Lima reader thread did not panic");
+        let observed_reads = reads.load(Ordering::Relaxed);
+        append_lima_test_log(&log_path, format!("complete_reads={observed_reads}"));
+        assert!(
+            observed_reads > 0,
+            "reader must inspect the Lima alias while replacements run; log={}",
+            log_path.display()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(lima_image_import_env)]
+    fn lima_import_removes_dangling_staging_symlink_without_path_escape() {
+        use std::os::unix::fs::symlink;
+
+        let log_path = lima_test_log_path("lima-import-dangling-staging-symlink");
+        let root = unique_tmp_dir("staging-symlink");
+        let images_dir = root.join("images");
+        let outside_target = root.join("outside-store.qcow2");
+        let source = root.join("source.qcow2");
+        std::fs::create_dir_all(&images_dir).expect("create Lima image store");
+        std::fs::write(&source, b"safe imported image").expect("write source image");
+        let _images_guard = EnvVarGuard::set("AH_LIMA_IMAGES_DIR", &images_dir);
+        let staging = images_dir.join("ah-base.qcow2.importing");
+        symlink(&outside_target, &staging).expect("create dangling staging symlink");
+        let orch = LimaOrchestrator {
+            limactl_path: "/nonexistent/limactl".to_string(),
+        };
+
+        orch.import_image(&source, "ah-base")
+            .expect("import must safely replace stale staging symlink");
+        append_lima_test_log(
+            &log_path,
+            format!(
+                "staging_exists={}\noutside_exists={}",
+                staging.exists(),
+                outside_target.exists()
+            ),
+        );
+        assert!(
+            !outside_target.exists(),
+            "import must not follow a staging symlink outside the image store; log={}",
+            log_path.display()
+        );
+        assert!(
+            std::fs::symlink_metadata(&staging).is_err(),
+            "staging symlink must be removed; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            std::fs::read(images_dir.join("ah-base.qcow2")).expect("read imported alias"),
+            b"safe imported image"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

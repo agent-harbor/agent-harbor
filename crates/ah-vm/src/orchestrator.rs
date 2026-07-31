@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,6 +26,94 @@ use serde::{Deserialize, Serialize};
 /// handle returned by [`VmOrchestrator::create_vm`] and passed to subsequent
 /// operations.
 pub type VmId = String;
+
+/// Open a regular alias lock file without following a symbolic link.
+///
+/// Image stores are writable by the invoking user, so stale or malicious
+/// symbolic links must not redirect lock acquisition outside the store. The
+/// post-open metadata check also rejects non-regular filesystem objects.
+pub(crate) fn open_alias_lock_file(path: &Path) -> Result<fs::File, VmError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(VmError::OperationFailed(format!(
+                "image alias lock path must not be a symbolic link: {}",
+                path.display()
+            )));
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(VmError::OperationFailed(format!(
+                "image alias lock path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(VmError::Io(error)),
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = options.open(path).map_err(VmError::Io)?;
+    if !file.metadata().map_err(VmError::Io)?.file_type().is_file() {
+        return Err(VmError::OperationFailed(format!(
+            "image alias lock path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Rename a staged artifact into place and durably commit the directory entry.
+///
+/// Opening the parent before the rename keeps failures such as an inaccessible
+/// image-store directory on the pre-commit side of the transaction. On Unix,
+/// syncing only the staged file is insufficient: the rename itself can be lost
+/// after a successful return unless the containing directory is also synced.
+/// A directory-sync failure is reported separately because the complete new
+/// artifact is already visible by then and cannot truthfully be rolled back.
+pub(crate) fn durable_rename(staged: &Path, destination: &Path) -> Result<(), VmError> {
+    let parent = destination.parent().ok_or_else(|| {
+        VmError::OperationFailed(format!(
+            "image alias has no parent directory: {}",
+            destination.display()
+        ))
+    })?;
+
+    #[cfg(unix)]
+    let parent_dir = std::fs::File::open(parent).map_err(VmError::Io)?;
+
+    #[cfg(unix)]
+    return durable_rename_with_parent_sync(staged, destination, || parent_dir.sync_all());
+
+    #[cfg(not(unix))]
+    durable_rename_with_parent_sync(staged, destination, || Ok(()))
+}
+
+fn durable_rename_with_parent_sync<F>(
+    staged: &Path,
+    destination: &Path,
+    sync_parent: F,
+) -> Result<(), VmError>
+where
+    F: FnOnce() -> io::Result<()>,
+{
+    fs::rename(staged, destination).map_err(VmError::Io)?;
+    sync_parent().map_err(|source| {
+        VmError::publication_durability_unknown(destination.to_path_buf(), source)
+    })
+}
 
 /// Marker file proving that a host directory was created solely as a
 /// temporary VM mount context and may be removed with its owning VM.
@@ -437,10 +527,50 @@ pub struct ExecResult {
 // Errors
 // ---------------------------------------------------------------------------
 
+/// Details for an image alias that was published before its directory-sync
+/// durability check failed.
+#[derive(Debug)]
+pub struct PublishedDurabilityUnknown {
+    destination: PathBuf,
+    source: io::Error,
+}
+
+impl PublishedDurabilityUnknown {
+    /// Alias path at which the complete new image is already visible.
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+
+    /// Failure returned while syncing the containing directory.
+    pub fn source_error(&self) -> &io::Error {
+        &self.source
+    }
+}
+
+impl fmt::Display for PublishedDurabilityUnknown {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "complete image alias at '{}' is already atomically published, but crash durability \
+             is indeterminate: {}",
+            self.destination.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for PublishedDurabilityUnknown {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// Error type for VM orchestration operations.
 ///
 /// Each variant represents a distinct failure mode that callers can match on
-/// for error handling.
+/// for error handling. Post-publication durability failures retain the
+/// [`VmError::Io`] variant for compatibility and can be distinguished with
+/// [`VmError::as_publication_durability_unknown`].
 #[derive(thiserror::Error, Debug)]
 pub enum VmError {
     /// The orchestrator or a specific feature is not available on this system.
@@ -485,6 +615,29 @@ pub enum VmError {
     /// A catch-all for errors that don't fit other variants.
     #[error("other: {0}")]
     Other(String),
+}
+
+impl VmError {
+    /// Build an I/O error that distinguishes a directory-sync failure after
+    /// an atomic image publication from failures that occurred before it.
+    pub fn publication_durability_unknown(destination: PathBuf, source: io::Error) -> Self {
+        Self::Io(io::Error::new(
+            source.kind(),
+            PublishedDurabilityUnknown {
+                destination,
+                source,
+            },
+        ))
+    }
+
+    /// Return typed post-publication details when this error reports that a
+    /// complete alias is visible but its crash durability is indeterminate.
+    pub fn as_publication_durability_unknown(&self) -> Option<&PublishedDurabilityUnknown> {
+        match self {
+            Self::Io(error) => error.get_ref()?.downcast_ref(),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -554,6 +707,23 @@ pub trait VmOrchestrator: Send + Sync {
     /// their `image`. The default returns [`VmError::NotAvailable`] because
     /// not every backend exposes a sideload/import primitive.
     fn import_image(&self, source: &Path, alias: &str) -> Result<String, VmError> {
+        let _ = (source, alias);
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    /// Atomically import an image, replacing `alias` when it already exists.
+    ///
+    /// Implementations must stage the complete artifact outside the visible
+    /// alias and publish it with one atomic alias update. Failures before that
+    /// update must leave the previous alias unchanged and usable. A failure to
+    /// sync the parent directory after publication must instead return
+    /// an error classified by
+    /// [`VmError::as_publication_durability_unknown`]: the complete new alias
+    /// is already visible, but its persistence across a host crash is
+    /// indeterminate. Backends that cannot provide these guarantees must
+    /// retain this default instead of implementing replacement as delete
+    /// followed by import.
+    fn import_image_replacing(&self, source: &Path, alias: &str) -> Result<String, VmError> {
         let _ = (source, alias);
         Err(VmError::NotAvailable(self.id()))
     }
@@ -1134,6 +1304,64 @@ mod tests {
         let json = serde_json::to_string(&VmState::Paused).expect("VmState should serialize");
         let deser: VmState = serde_json::from_str(&json).expect("VmState should deserialize");
         assert_eq!(deser, VmState::Paused);
+    }
+
+    #[test]
+    fn durable_rename_reports_post_publication_sync_failure_truthfully() {
+        let log_path = orchestrator_test_log_path(
+            "durable-rename-reports-post-publication-sync-failure-truthfully",
+        );
+        let temp = tempfile::tempdir().expect("create durable rename test directory");
+        let staged = temp.path().join("ah-base.qcow2.importing");
+        let destination = temp.path().join("ah-base.qcow2");
+        fs::write(&staged, b"complete new image").expect("write staged image");
+        fs::write(&destination, b"old image").expect("write old alias");
+
+        let error = durable_rename_with_parent_sync(&staged, &destination, || {
+            Err(io::Error::other("synthetic parent directory sync failure"))
+        })
+        .expect_err("post-publication sync failure must be reported");
+        let destination_bytes = fs::read(&destination).expect("read published destination");
+        let staged_exists = staged.exists();
+        let message = error.to_string();
+        fs::write(
+            &log_path,
+            format!(
+                "error={message}\ndestination_bytes={destination_bytes:?}\nstaged_exists={staged_exists}\n"
+            ),
+        )
+        .expect("write durable rename test log");
+
+        let detail = error
+            .as_publication_durability_unknown()
+            .expect("error must retain typed post-publication details");
+        assert_eq!(detail.destination(), destination);
+        assert!(
+            detail
+                .source_error()
+                .to_string()
+                .contains("synthetic parent directory sync failure"),
+            "wrong durability source: {}; log={}",
+            detail.source_error(),
+            log_path.display()
+        );
+        assert!(
+            message.contains("already atomically published")
+                && message.contains("crash durability is indeterminate"),
+            "error must describe the observable post-publication state: {message}; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            destination_bytes,
+            b"complete new image",
+            "the complete staged image must already be visible; log={}",
+            log_path.display()
+        );
+        assert!(
+            !staged_exists,
+            "rename must consume the staging path before directory sync; log={}",
+            log_path.display()
+        );
     }
 
     #[test]

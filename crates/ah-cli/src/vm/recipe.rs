@@ -150,6 +150,14 @@ pub struct VmImportArgs {
     /// Optional: choose the backend whose store the import lands in.
     #[arg(long)]
     pub backend: Option<String>,
+
+    /// Atomically replace the named image if it already exists.
+    ///
+    /// Without this destructive opt-in, imports refuse to overwrite an
+    /// existing alias. Only backends with atomic replacement support accept
+    /// this option.
+    #[arg(long)]
+    pub replace: bool,
 }
 
 /// Arguments for `ah vm gc`.
@@ -2652,6 +2660,15 @@ pub fn run_vm_import<O: VmOrchestrator + ?Sized>(
     orch: Arc<O>,
     args: &VmImportArgs,
 ) -> Result<String> {
+    run_vm_import_with_format(orch, args, false)
+}
+
+/// Implementation of `ah vm import` with explicit output formatting.
+pub fn run_vm_import_with_format<O: VmOrchestrator + ?Sized>(
+    orch: Arc<O>,
+    args: &VmImportArgs,
+    json: bool,
+) -> Result<String> {
     use std::process::Command;
 
     if !args.path.exists() {
@@ -2665,6 +2682,15 @@ pub fn run_vm_import<O: VmOrchestrator + ?Sized>(
     // so the CLI stays decoupled from backend-specific image stores.
     match orch.id() {
         "tart" | "tart-macos" | "tart-linux-arm" => {
+            if args.replace {
+                bail!(
+                    "ah vm import: backend '{}' cannot atomically replace an existing image; \
+                     import under a unique name without `--replace`, then run \
+                     `ah vm promote <unique-name> --to {}`",
+                    orch.id(),
+                    args.as_name
+                );
+            }
             let status = Command::new("tart")
                 .arg("import")
                 .arg(&args.path)
@@ -2679,18 +2705,29 @@ pub fn run_vm_import<O: VmOrchestrator + ?Sized>(
                     status
                 );
             }
-            Ok(format!(
-                "Imported {} as '{}' (backend: tart)\n",
-                args.path.display(),
-                args.as_name
-            ))
+            format_vm_import_output(&args.path, &args.as_name, orch.id(), false, json)
         }
-        other => match orch.import_image(&args.path, &args.as_name) {
-            Ok(alias) => Ok(format!(
-                "Imported {} as '{}' (backend: {other})\n",
-                args.path.display(),
-                alias
-            )),
+        other => match if args.replace {
+            orch.import_image_replacing(&args.path, &args.as_name)
+        } else {
+            orch.import_image(&args.path, &args.as_name)
+        } {
+            Ok(alias) => format_vm_import_output(&args.path, &alias, other, args.replace, json),
+            Err(error) if error.as_publication_durability_unknown().is_some() => bail!(
+                "ah vm import: backend '{other}' atomically published a complete image as alias \
+                 '{}', but crash durability is indeterminate; do not assume the previous alias \
+                 remains or retry blindly: {error}",
+                args.as_name
+            ),
+            Err(ah_vm::VmError::AlreadyExists(_)) => bail!(
+                "ah vm import: image alias '{}' already exists in backend '{other}'; \
+                 rerun with `--replace` to replace it atomically",
+                args.as_name
+            ),
+            Err(ah_vm::VmError::NotAvailable(_)) if args.replace => bail!(
+                "ah vm import: backend '{other}' does not support atomic image replacement; \
+                 import the artifact under a unique name without `--replace`"
+            ),
             Err(ah_vm::VmError::NotAvailable(_)) => bail!(
                 "ah vm import: backend '{other}' has no documented import primitive; \
                  load the artifact via the backend's native tool and then run \
@@ -2703,6 +2740,38 @@ pub fn run_vm_import<O: VmOrchestrator + ?Sized>(
             )),
         },
     }
+}
+
+fn format_vm_import_output(
+    source: &Path,
+    alias: &str,
+    backend: &str,
+    replace: bool,
+    json: bool,
+) -> Result<String> {
+    if json {
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "action": "vm_import",
+                "alias": alias,
+                "backend": backend,
+                "replace": replace,
+                "source": source,
+            }))?
+        ));
+    }
+
+    let replacement_note = if replace {
+        ", existing alias replaced atomically if present"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "Imported {} as '{}' (backend: {backend}{replacement_note})\n",
+        source.display(),
+        alias
+    ))
 }
 
 /// Implementation of `ah vm starting-point` (SC11 Layer-4).
@@ -9715,19 +9784,27 @@ mod tests { fn actual_test() {} }
     #[test]
     fn run_vm_import_rejects_missing_artifact() {
         use ah_vm::mock::MockVmOrchestrator;
+        let log_path = write_m66_log("vm-import-missing-source", "test started\n");
         let mock = Arc::new(MockVmOrchestrator::new());
         let args = VmImportArgs {
             path: PathBuf::from("/nonexistent/does-not-exist.tart"),
             as_name: "ignored".to_string(),
             backend: None,
+            replace: false,
         };
         let err = run_vm_import(mock, &args).expect_err("should bail");
-        assert!(err.to_string().contains("does not exist"), "got: {err}");
+        append_m66_log(&log_path, format!("error={err}"));
+        assert!(
+            err.to_string().contains("does not exist"),
+            "got: {err}; {}",
+            m66_log_context(&log_path)
+        );
     }
 
     #[test]
     fn run_vm_import_uses_backend_import_hook() {
         use ah_vm::mock::MockVmOrchestrator;
+        let log_path = write_m66_log("vm-import-create-only-dispatch", "test started\n");
         let temp = tempfile::tempdir().expect("temp import artifact");
         let artifact = temp.path().join("base.qcow2");
         std::fs::write(&artifact, b"fake qcow2").expect("write import artifact");
@@ -9736,9 +9813,11 @@ mod tests { fn actual_test() {} }
             path: artifact.clone(),
             as_name: "ah-linux-nixos-base".to_string(),
             backend: None,
+            replace: false,
         };
 
         let out = run_vm_import(mock.clone(), &args).expect("import via mock backend");
+        append_m66_log(&log_path, format!("output={out:?}"));
 
         assert!(
             out.contains("Imported") && out.contains("ah-linux-nixos-base"),
@@ -9756,6 +9835,200 @@ mod tests { fn actual_test() {} }
             "unexpected import hook args: {:?}",
             calls[0].args
         );
+        assert!(
+            mock.calls_for("import_image_replacing").is_empty(),
+            "create-only dispatch must never opt into replacement; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[test]
+    fn vm_import_clap_defaults_to_refusal_and_parses_replace() {
+        use clap::{CommandFactory as _, Parser as _};
+
+        #[derive(clap::Parser)]
+        struct ImportParser {
+            #[command(flatten)]
+            args: VmImportArgs,
+        }
+
+        let log_path = write_m66_log("vm-import-clap-replace", "test started\n");
+        let create_only =
+            ImportParser::try_parse_from(["import-test", "/tmp/base.qcow2", "--as", "ah-base"])
+                .expect("create-only import should parse");
+        assert!(!create_only.args.replace, "replacement must be opt-in");
+
+        let replacing = ImportParser::try_parse_from([
+            "import-test",
+            "/tmp/base.qcow2",
+            "--as",
+            "ah-base",
+            "--replace",
+        ])
+        .expect("replacement import should parse");
+        assert!(replacing.args.replace, "--replace must enable replacement");
+
+        let mut help = Vec::new();
+        ImportParser::command().write_long_help(&mut help).expect("render import help");
+        let help = String::from_utf8(help).expect("help is UTF-8");
+        append_m66_log(&log_path, &help);
+        assert!(
+            help.contains("--replace")
+                && help.contains("destructive opt-in")
+                && help.contains("atomic replacement"),
+            "replace help must state risk and guarantee; {}",
+            m66_log_context(&log_path)
+        );
+    }
+
+    #[test]
+    fn run_vm_import_refuses_existing_alias_without_replace() {
+        use ah_vm::mock::MockVmOrchestrator;
+        let log_path = write_m66_log("vm-import-default-refusal", "test started\n");
+        let temp = tempfile::tempdir().expect("temp import artifact");
+        let artifact = temp.path().join("base.qcow2");
+        std::fs::write(&artifact, b"new image").expect("write import artifact");
+        let mock = Arc::new(MockVmOrchestrator::new().with_image("ah-base"));
+        let args = VmImportArgs {
+            path: artifact,
+            as_name: "ah-base".to_string(),
+            backend: None,
+            replace: false,
+        };
+
+        let error = run_vm_import(mock.clone(), &args).expect_err("existing alias must be refused");
+        append_m66_log(&log_path, format!("error={error}"));
+        assert!(
+            error.to_string().contains("already exists") && error.to_string().contains("--replace"),
+            "refusal must explain the explicit override: {error}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            mock.list_images().expect("list mock images"),
+            vec!["ah-base"],
+            "refusal must not duplicate or mutate the alias"
+        );
+        assert_eq!(mock.calls_for("import_image").len(), 1);
+        assert!(mock.calls_for("import_image_replacing").is_empty());
+    }
+
+    #[test]
+    fn run_vm_import_replace_dispatches_and_formats_json_and_human_output() {
+        use ah_vm::mock::MockVmOrchestrator;
+        let log_path = write_m66_log("vm-import-replace-dispatch", "test started\n");
+        let temp = tempfile::tempdir().expect("temp import artifact");
+        let artifact = temp.path().join("base.qcow2");
+        std::fs::write(&artifact, b"new image").expect("write import artifact");
+        let mock = Arc::new(MockVmOrchestrator::new().with_image("ah-base"));
+        let args = VmImportArgs {
+            path: artifact.clone(),
+            as_name: "ah-base".to_string(),
+            backend: Some("mock".to_string()),
+            replace: true,
+        };
+
+        let json_output = run_vm_import_with_format(mock.clone(), &args, true)
+            .expect("replacement JSON dispatch");
+        let value: serde_json::Value =
+            serde_json::from_str(&json_output).expect("valid JSON import output");
+        assert_eq!(value["action"], "vm_import");
+        assert_eq!(value["alias"], "ah-base");
+        assert_eq!(value["backend"], "mock");
+        assert_eq!(value["replace"], true);
+        assert_eq!(value["source"], artifact.to_string_lossy().as_ref());
+
+        let human_output = run_vm_import(mock.clone(), &args).expect("replacement human dispatch");
+        append_m66_log(
+            &log_path,
+            format!("json={json_output}\nhuman={human_output:?}"),
+        );
+        assert!(
+            human_output.contains("existing alias replaced atomically if present"),
+            "human output must disclose replacement policy; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            mock.list_images().expect("list mock images"),
+            vec!["ah-base"],
+            "replacement must preserve one canonical alias"
+        );
+        assert!(mock.calls_for("import_image").is_empty());
+        assert_eq!(mock.calls_for("import_image_replacing").len(), 2);
+    }
+
+    #[test]
+    fn run_vm_import_replace_reports_precise_unsupported_guidance() {
+        use ah_vm::mock::MockVmOrchestrator;
+        let log_path = write_m66_log("vm-import-replace-unsupported", "test started\n");
+        let temp = tempfile::tempdir().expect("temp import artifact");
+        let artifact = temp.path().join("base.qcow2");
+        std::fs::write(&artifact, b"new image").expect("write import artifact");
+        let mock = Arc::new(MockVmOrchestrator::new().with_import_replacement_supported(false));
+        let args = VmImportArgs {
+            path: artifact,
+            as_name: "ah-base".to_string(),
+            backend: Some("mock".to_string()),
+            replace: true,
+        };
+
+        let error = run_vm_import(mock.clone(), &args)
+            .expect_err("backend without atomic replacement must refuse --replace");
+        append_m66_log(&log_path, format!("error={error}"));
+        let message = error.to_string();
+        assert!(
+            message.contains("does not support atomic image replacement")
+                && message.contains("unique name"),
+            "unsupported replacement must give a safe alternative: {message}; {}",
+            m66_log_context(&log_path)
+        );
+        assert!(
+            !message.contains("ah vm promote"),
+            "generic backends must not advertise an unconfirmed promote path: {message}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(mock.calls_for("import_image_replacing").len(), 1);
+        assert!(mock.list_images().expect("list mock images").is_empty());
+    }
+
+    #[test]
+    fn run_vm_import_replace_reports_post_publication_durability_failure() {
+        use ah_vm::mock::MockVmOrchestrator;
+
+        let log_path = write_m66_log("vm-import-replace-durability-unknown", "test started\n");
+        let temp = tempfile::tempdir().expect("temp import artifact");
+        let artifact = temp.path().join("base.qcow2");
+        std::fs::write(&artifact, b"complete new image").expect("write import artifact");
+        let mock = Arc::new(
+            MockVmOrchestrator::new()
+                .with_image("ah-base")
+                .with_import_replacement_durability_failure(true),
+        );
+        let args = VmImportArgs {
+            path: artifact,
+            as_name: "ah-base".to_string(),
+            backend: Some("mock".to_string()),
+            replace: true,
+        };
+
+        let error = run_vm_import_with_format(mock.clone(), &args, true)
+            .expect_err("directory-sync failure must not be reported as successful JSON");
+        let message = error.to_string();
+        append_m66_log(&log_path, format!("error={message}"));
+        assert!(
+            message.contains("atomically published a complete image")
+                && message.contains("crash durability is indeterminate")
+                && message.contains("do not assume the previous alias remains")
+                && message.contains("retry blindly"),
+            "post-publication error must state the observable alias and recovery contract: \
+             {message}; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            mock.list_images().expect("list mock images"),
+            vec!["ah-base"],
+            "the mock must model that publication occurred before durability failed"
+        );
+        assert_eq!(mock.calls_for("import_image_replacing").len(), 1);
     }
 
     // -----------------------------------------------------------------

@@ -525,7 +525,7 @@ impl VmArgs {
             }
             VmCommands::Import(args) => {
                 let primary = pick_primary_for_recipe(&orchestrators, args.backend.as_deref())?;
-                let output = recipe::run_vm_import(primary, &args)?;
+                let output = recipe::run_vm_import_with_format(primary, &args, self.json)?;
                 print!("{output}");
             }
             VmCommands::Gc(args) => {

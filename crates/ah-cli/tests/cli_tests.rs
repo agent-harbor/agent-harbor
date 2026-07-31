@@ -1,8 +1,67 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ah_cli::{AgentCommands, Cli, Commands, Parser, agent::fs::AgentFsCommands};
+use ah_cli::{AgentCommands, Cli, Commands, Parser, agent::fs::AgentFsCommands, vm::VmCommands};
 use clap::CommandFactory;
+
+#[test]
+fn test_cli_parsing_vm_import_replace_is_explicit_and_json_is_global() {
+    let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("target/test-logs/ah-cli-vm-import");
+    std::fs::create_dir_all(&log_dir).expect("create VM import CLI test log directory");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time before epoch")
+        .as_nanos();
+    let log_path = log_dir.join(format!("parse-{}-{nanos}.log", std::process::id()));
+
+    let create_only =
+        Cli::try_parse_from(["ah", "vm", "import", "/tmp/base.qcow2", "--as", "ah-base"])
+            .expect("create-only VM import parses");
+    let Some(Commands::Vm(create_only_vm)) = create_only.command else {
+        panic!("expected VM command; log={}", log_path.display());
+    };
+    let VmCommands::Import(create_only_args) = create_only_vm.command else {
+        panic!("expected VM import command; log={}", log_path.display());
+    };
+    assert!(!create_only_args.replace, "replacement must default off");
+    assert!(!create_only_vm.json, "JSON must default off");
+
+    let replacing = Cli::try_parse_from([
+        "ah",
+        "vm",
+        "import",
+        "/tmp/base.qcow2",
+        "--as",
+        "ah-base",
+        "--replace",
+        "--json",
+    ])
+    .expect("replacement VM import parses");
+    let Some(Commands::Vm(replacing_vm)) = replacing.command else {
+        panic!("expected VM command; log={}", log_path.display());
+    };
+    let VmCommands::Import(replacing_args) = replacing_vm.command else {
+        panic!("expected VM import command; log={}", log_path.display());
+    };
+    std::fs::write(
+        &log_path,
+        format!(
+            "create_only_replace={}\nreplace={}\njson={}\n",
+            create_only_args.replace, replacing_args.replace, replacing_vm.json
+        ),
+    )
+    .expect("write VM import CLI test log");
+    assert!(
+        replacing_args.replace,
+        "--replace must opt into replacement"
+    );
+    assert!(
+        replacing_vm.json,
+        "--json must reach the VM command dispatcher"
+    );
+}
 
 /// Tests CLI parses `agent fs init-session` with all options.
 #[test]

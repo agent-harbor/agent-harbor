@@ -140,6 +140,11 @@ pub struct MockVmOrchestrator {
     start_error: Arc<Mutex<Option<String>>>,
     /// Optional diagnostic files copied by [`VmOrchestrator::collect_diagnostics`].
     diagnostic_files: Arc<Mutex<MockDiagnosticFiles>>,
+    /// Whether atomic import replacement is available for this mock backend.
+    import_replacement_supported: bool,
+    /// Whether replacement publishes successfully but directory durability
+    /// reporting fails after publication.
+    import_replacement_durability_failure: bool,
     /// Monotonic counter for generating unique VM IDs.
     next_id: AtomicU64,
     /// Monotonic counter for generating unique snapshot IDs.
@@ -163,6 +168,8 @@ impl MockVmOrchestrator {
             exec_responses: Arc::new(Mutex::new(Vec::new())),
             start_error: Arc::new(Mutex::new(None)),
             diagnostic_files: Arc::new(Mutex::new(Vec::new())),
+            import_replacement_supported: true,
+            import_replacement_durability_failure: false,
             next_id: AtomicU64::new(1),
             next_snapshot_id: AtomicU64::new(1),
             ssh_base_port: 2200,
@@ -267,6 +274,18 @@ impl MockVmOrchestrator {
         self
     }
 
+    /// Configure whether the mock supports atomic image replacement.
+    pub fn with_import_replacement_supported(mut self, supported: bool) -> Self {
+        self.import_replacement_supported = supported;
+        self
+    }
+
+    /// Inject a failure after an atomic image replacement is published.
+    pub fn with_import_replacement_durability_failure(mut self, enabled: bool) -> Self {
+        self.import_replacement_durability_failure = enabled;
+        self
+    }
+
     /// Get a clone of all recorded method calls, in chronological order.
     pub fn calls(&self) -> Vec<MethodCall> {
         self.calls.lock().expect("lock poisoned").clone()
@@ -312,6 +331,20 @@ impl MockVmOrchestrator {
             method: method.to_owned(),
             args,
         });
+    }
+
+    fn record_import_metadata(&self, alias: &str) {
+        self.image_created_at
+            .lock()
+            .expect("lock poisoned")
+            .insert(alias.to_owned(), chrono::Utc::now());
+        self.image_sizes.lock().expect("lock poisoned").insert(
+            alias.to_owned(),
+            VmImageSize {
+                actual_bytes: Some(1024),
+                logical_bytes: Some(1024),
+            },
+        );
     }
 
     /// Generate the next unique VM ID (e.g., `"mock-vm-1"`, `"mock-vm-2"`).
@@ -396,18 +429,43 @@ impl VmOrchestrator for MockVmOrchestrator {
                 format!("alias={alias}"),
             ],
         );
-        self.images.lock().expect("lock poisoned").push(alias.to_owned());
-        self.image_created_at
-            .lock()
-            .expect("lock poisoned")
-            .insert(alias.to_owned(), chrono::Utc::now());
-        self.image_sizes.lock().expect("lock poisoned").insert(
-            alias.to_owned(),
-            VmImageSize {
-                actual_bytes: Some(1024),
-                logical_bytes: Some(1024),
-            },
+        let mut images = self.images.lock().expect("lock poisoned");
+        if images.iter().any(|image| image == alias) {
+            return Err(VmError::AlreadyExists(alias.to_owned()));
+        }
+        images.push(alias.to_owned());
+        drop(images);
+        self.record_import_metadata(alias);
+        Ok(alias.to_owned())
+    }
+
+    fn import_image_replacing(
+        &self,
+        source: &std::path::Path,
+        alias: &str,
+    ) -> Result<String, VmError> {
+        self.record(
+            "import_image_replacing",
+            vec![
+                format!("source={}", source.display()),
+                format!("alias={alias}"),
+            ],
         );
+        if !self.import_replacement_supported {
+            return Err(VmError::NotAvailable(self.id()));
+        }
+        let mut images = self.images.lock().expect("lock poisoned");
+        if !images.iter().any(|image| image == alias) {
+            images.push(alias.to_owned());
+        }
+        drop(images);
+        self.record_import_metadata(alias);
+        if self.import_replacement_durability_failure {
+            return Err(VmError::publication_durability_unknown(
+                PathBuf::from(format!("mock-images/{alias}")),
+                std::io::Error::other("synthetic parent directory sync failure"),
+            ));
+        }
         Ok(alias.to_owned())
     }
 
