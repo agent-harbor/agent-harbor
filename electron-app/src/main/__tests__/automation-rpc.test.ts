@@ -200,11 +200,11 @@ interface AutomationRpcModule {
     minWrittenAtMs: number,
     fsOps: {
       closeSync: typeof fs.closeSync;
-      existsSync: typeof fs.existsSync;
-      fstatSync: typeof fs.fstatSync;
-      lstatSync: typeof fs.lstatSync;
-      openSync: typeof fs.openSync;
-      readFileSync: typeof fs.readFileSync;
+      existsSync: (path: string) => boolean;
+      fstatSync: (fd: number) => fs.Stats;
+      lstatSync: (path: string) => fs.Stats;
+      openSync: (path: string, flags: number) => number;
+      readFileSync: (fd: number, encoding: 'utf8') => string;
     },
   ) => number | null;
   resolveManagedAutomationUserDataDir: (profilePath: string) => string;

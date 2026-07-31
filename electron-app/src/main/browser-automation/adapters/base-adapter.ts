@@ -894,7 +894,7 @@ export abstract class ChatServiceAdapter
     // Wait for at least one chat item to attach (bounded) before listing.
     try {
       const chatItem = this.chatItemSelector() as SelectorBuilder;
-      await chatItem.waitOn(frame, { state: 'attached', timeout: 15000 });
+      await chatItem.waitOn(frame, { timeout: 15000 });
     } catch {
       // No chat items appeared within the deadline — treat as no history.
       return undefined;

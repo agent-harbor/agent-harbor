@@ -67,6 +67,7 @@ import {
   readFileSync,
   realpathSync,
   statSync,
+  type Stats,
 } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import vm from 'node:vm';
@@ -3857,12 +3858,12 @@ export function readFreshDevToolsActivePort(
 }
 
 type DevToolsActivePortFs = {
-  closeSync: typeof closeSync;
-  existsSync: typeof existsSync;
-  fstatSync: typeof fstatSync;
-  lstatSync: typeof lstatSync;
-  openSync: typeof openSync;
-  readFileSync: typeof readFileSync;
+  closeSync: (fd: number) => void;
+  existsSync: (path: string) => boolean;
+  fstatSync: (fd: number) => Stats;
+  lstatSync: (path: string) => Stats;
+  openSync: (path: string, flags: number) => number;
+  readFileSync: (fd: number, encoding: 'utf8') => string;
 };
 
 export function readFreshDevToolsActivePortWithFs(
