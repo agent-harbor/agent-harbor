@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start with M1 (measurement harness) — every later milestone is scored against it, and without a number "thin" stays an opinion. M2 (WinFSP) is the largest single win and is independent of M3 (FUSE), so the Windows and Linux agents can run in parallel from the moment M1 lands. M5 and M4 are DONE; read M5's notes first — the four defects it found are the concrete argument for M2 and M3, and its two process lessons (SwiftPM shipping stale Rust, deploys destroying the shared mount) will bite anyone iterating on an adapter. M7 (unreclaimed content) is cross-platform and independent.
+  :next_steps: Start with M1 (measurement harness) — every later milestone is scored against it, and without a number "thin" stays an opinion. M2 (WinFSP) is the largest single win and is independent of M3 (FUSE), so the Windows and Linux agents can run in parallel from the moment M1 lands. M5 and M4 are DONE; read M5's notes first — the four defects it found are the concrete argument for M2 and M3, and its two process lessons (SwiftPM shipping stale Rust, deploys destroying the shared mount) will bite anyone iterating on an adapter. M7 (branch-granularity reclamation) is cross-platform and independent.
   :last_updated: 2026-07-31
-  :current_milestone: M0, M4 and M5 are DONE. The FSKit overlay corpus went 15/21 -> 21/21 across four independent defects (InMemory marker; af_resolve_id's missing mount-root arm; identity changing across copy-up, which made FSKit stop dispatching removeItem; readdir_plus_raw ignoring the lower layer). The overlay matrix now runs on every transport the host can mount — widening it is what found all four. M1, M2, M3, M6 open; M7 (unreclaimed content in InMemoryBackend) newly filed.
+  :current_milestone: M0, M4 and M5 are DONE. The FSKit overlay corpus went 15/21 -> 21/21 across four independent defects (InMemory marker; af_resolve_id's missing mount-root arm; identity changing across copy-up, which made FSKit stop dispatching removeItem; readdir_plus_raw ignoring the lower layer). The overlay matrix now runs on every transport the host can mount — widening it is what found all four. M1, M2, M3, M6 open; M7 (branch-granularity reclamation) newly filed.
   :executive_summary: The design says the platform adapters (FUSE, WinFsp, FSKit) are thin layers that delegate semantics to the shared `FsCore`. An audit on 2026-07-30 found they are not, that the drift is unmeasured, and that the drift is exactly where recent defects came from. FSKit carried ~2.7k lines of Swift plus a ~4.7k-line FFI translation layer no other adapter traverses, and five sites where a core failure was discarded or logged-and-ignored — one of which aliased every overlay pass-through file onto a single kernel vnode, and could hand back a file handle belonging to a different file. WinFsp is the least thin of the three: its own 172-line fork of the path classifier, ~240 lines of adapter-side policy, TWO divergent error tables, and 20 `std::fs` call sites doing host I/O that never reaches the core. FUSE is the thinnest but carries an unproven identity-collision risk from two coexisting inode schemes. Crucially the *contract* is right — one synchronization authority in the core, adapters delegate — and this initiative is about restoring adherence to it, not revisiting it.
   :END:
 
@@ -361,51 +361,68 @@
     because `codesign -d --entitlements -` emits a blob that
     `codesign` then accepts "blindly".
 
-** M7: Reclaim deleted content in InMemoryBackend (CROSS-PLATFORM)
+** M7: Reclaim storage at BRANCH granularity, not per file (CROSS-PLATFORM)
   :PROPERTIES:
   :status: planned
   :depends_on: M0
   :END:
 
-   Found while fixing the FSKit capacity defect (see M0). Independent of
-   it, and it outlives that fix: with the ceiling now correct at 20 GiB
-   rather than 64 MiB the symptom takes far longer to appear, but a
-   long-lived mount still ends up returning ENOSPC no matter how much
-   has been deleted.
+   CORRECTION 2026-07-31. This milestone was first filed as "wire up
+   `decrement_refcount` so unlink frees content". That was wrong, and wrong in
+   a way worth recording, because it fought the design instead of implementing
+   it.
 
-   `InMemoryBackend::used_bytes` only ever grows. `decrement_refcount`
-   is the function that would shrink it and it has ZERO call sites —
-   nothing releases content when a file is unlinked or a node dropped.
+   AgentFS's storage layer is deliberately log-structured and GC-free, modelled
+   on NILFS2 with the cleaner removed — see
+   [[file:AgentFS-Backing-Storage-Lifecycle.md][AgentFS-Backing-Storage-Lifecycle.md]] §2, which states the
+   simplification explicitly ("per-task bump areas are discarded as a whole,
+   eliminating the need for garbage collection") and tables it against NILFS2:
+   the DAT, the segment usage file and the segment cleaner are all OMITTED, and
+   the payoff is one fewer indirection per read than NILFS2 achieves.
 
-   The blocker is that refcounts do not track every reference, so
-   calling the existing function would be silent DATA LOSS rather than
-   a fix:
+   So content NOT being freed on unlink is CORRECT. Snapshots and branches are
+   supposed to retain history; a bump allocator is only sound because nothing
+   is ever freed individually. Per-file refcounted release would reintroduce
+   exactly the per-block liveness tracking the design deletes — and, as noted
+   below, could not be made safe anyway without first teaching refcounts about
+   branch sharing.
 
-   - `allocate` and `clone_cow` increment — the only two callers of
-     `increment_refcount`.
-   - `FsCore::clone_node_cow_recursive`, which is how branch and
-     snapshot creation duplicate a file, builds a fresh
-     `StreamState::shared(stream.content_id, ..)` per stream and never
-     tells the backend. Two branches then share one `ContentId` at
-     refcount 1, so deleting the file in either frees content the other
-     is still reading.
+   The REAL gap is that the design's own reclamation path is not implemented:
 
-   Both halves must land together — either alone makes things worse:
+   - The spec's answer to "no GC" is bulk discard at branch granularity —
+     "when a branch is discarded or merged, its associated resources are
+     simply deleted or returned to the pool" (§1, Target Architecture).
+   - But per-branch backing storage does not exist yet. The spec says so
+     itself: "BackstoreMode is a global per-FsCore setting. All branches share
+     the same backing store. This must change."
+   - And `FsCore::branch_delete` reclaims nothing, with a TODO saying as much:
+     "Actually reclaim storage by walking the branch's nodes and freeing
+     storage that isn't shared with other branches/snapshots. For now, we just
+     return 0 bytes reclaimed."
+
+   Net effect today: there is no reclamation at ANY granularity for the
+   InMemory backstore, so a long-lived mount's `used_bytes` only grows. The
+   fix is to implement bulk discard, not per-file frees.
 
 *** Deliverables
-    - [ ] `StorageBackend::retain(ContentId)` / `release(ContentId)`, defaulting to no-ops so capacity-unaware backends are unaffected
-    - [ ] Call `retain` on EVERY path that duplicates a `ContentId` into a new `StreamState`. `clone_node_cow_recursive` is the known one; audit for others before relying on it — a missed path is the corrupting direction, not the leaking one
-    - [ ] Call `release` where content ownership ends: `unlink` once `remaining_links == 0 && !has_open_handles`, last-close of a handle to a deleted file, and the losing clone in `ensure_stream_cow`'s race check (vfs.rs, where the leak is already acknowledged in a comment)
-    - [ ] Drop the `#[allow(dead_code)]` on `decrement_refcount`
+    - [ ] Per-branch backing storage, so a branch's bytes can be discarded as a unit (spec §1 "Target Architecture"). This is the prerequisite for everything else here
+    - [ ] `FsCore::branch_delete` actually reclaims, and returns a truthful `bytes_reclaimed` instead of a hardcoded 0
+    - [ ] Decide and DOCUMENT the intended failure mode when a branch's budget is exhausted. Today it is ENOSPC from `InMemoryBackend::reserve_growth`; the spec describes spilling to disk (`memory_budget_bytes` + spillover), which is not implemented — `bytes_spilled` is still a hardcoded 0
+    - [ ] Delete `InMemoryBackend::decrement_refcount` outright, or give it a comment saying it is NOT the reclamation path. Leaving it as `#[allow(dead_code)]` labelled "Called by future drop logic ... suppress until integrated" implies a per-file plan that contradicts the design, and is what led to this milestone being mis-filed in the first place
+    - [ ] If refcounts are kept for COW sharing, make them cover branch/snapshot sharing: `clone_node_cow_recursive` creates a second reference to a `ContentId` via `StreamState::shared` without telling the backend, so two branches share one at refcount 1. Any future release path built on today's counts would free content another branch is still reading
 
 *** Verification
-    - test_name: TBD — space reclaimed by delete allows a same-size rewrite
-      file: crates/agentfs-core/src/storage.rs
-      description: Writing N bytes, deleting the file, and writing N bytes again must succeed against a backend whose capacity is only slightly above N — today the second write fails with NoSpace.
-      status: pending
-    - test_name: TBD — content shared by two branches survives deletion in one
+    - test_name: TBD
       file: crates/agentfs-core/src/vfs.rs
-      description: Content shared by two branches must survive deletion in one of them; read the file back through the other branch and compare bytes. This is the regression that makes the naive fix dangerous.
+      description: Deleting a branch must return a non-zero, accurate bytes_reclaimed, and the backend's usage_bytes must drop by that amount.
+      status: pending
+    - test_name: TBD
+      file: crates/agentfs-core/src/vfs.rs
+      description: Content shared by two branches must survive deletion of either branch; read it back through the survivor and compare bytes.
+      status: pending
+    - test_name: TBD
+      file: crates/agentfs-core/src/storage.rs
+      description: Unlinking a file must NOT reduce usage_bytes — pins the log-structured contract so a future "optimization" cannot quietly reintroduce per-file frees.
       status: pending
 
 ** M6: Make skips visible

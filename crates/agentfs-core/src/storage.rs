@@ -239,31 +239,37 @@ impl InMemoryBackend {
         *refcounts.entry(id).or_insert(0) += 1;
     }
 
-    /// Drop one reference, freeing the content (and its bytes, for quota
-    /// purposes) when the last one goes.
+    /// Drop one reference, freeing the content when the last one goes.
     ///
-    /// UNCALLED, AND UNSAFE TO CALL AS THINGS STAND. Wiring this into `unlink`
-    /// would be silent data loss, because the refcounts it consults do not
-    /// track every reference:
+    /// UNCALLED — and this is NOT the reclamation path. Do not wire it into
+    /// `unlink` to "fix" growing memory use.
     ///
-    ///   * `allocate` and `clone_cow` increment (the only two call sites of
-    ///     `increment_refcount`), but
-    ///   * `FsCore::clone_node_cow_recursive` — how branch and snapshot
+    /// AgentFS's storage layer is deliberately log-structured and GC-free,
+    /// modelled on NILFS2 with the segment cleaner, the DAT and the segment
+    /// usage file all removed (see specs/Public/AgentFS/
+    /// AgentFS-Backing-Storage-Lifecycle.md §2). Content surviving an unlink is
+    /// the intended behaviour: snapshots and branches retain history, and a
+    /// bump allocator is only sound because individual objects are never
+    /// freed. Reclamation happens in BULK, when a whole branch is discarded —
+    /// which is also why omitting per-block liveness tracking buys AgentFS one
+    /// fewer indirection per read than NILFS2 needs.
+    ///
+    /// Two independent reasons this function is not that mechanism:
+    ///
+    ///   * Per-file frees would reintroduce exactly the per-block liveness
+    ///     tracking the design deletes.
+    ///   * It would be unsound today regardless. `allocate` and `clone_cow` are
+    ///     the only callers of `increment_refcount`, while
+    ///     `FsCore::clone_node_cow_recursive` — how branch and snapshot
     ///     creation duplicate a file — builds a fresh
-    ///     `StreamState::shared(stream.content_id, ..)` for every stream
-    ///     WITHOUT telling the backend. Two branches then reference one
-    ///     `ContentId` at refcount 1.
+    ///     `StreamState::shared(content_id, ..)` without telling the backend.
+    ///     Two branches then share one `ContentId` at refcount 1, so deleting
+    ///     in either would free content the other is still reading.
     ///
-    /// Deleting the file in either branch would take that count to 0 and free
-    /// content the other branch is still reading. A leak is the safe failure
-    /// here and the deliberate choice; freeing early is not.
-    ///
-    /// The consequence is that `used_bytes` only ever grows, so a long-lived
-    /// mount eventually returns ENOSPC no matter how much has been deleted.
-    /// Fixing it means making refcounts cover branch/snapshot sharing FIRST
-    /// (a `retain` on every path that duplicates a `ContentId`), and only then
-    /// releasing on unlink. Both halves have to land together — either one
-    /// alone makes things worse.
+    /// The real gap is that bulk discard is not implemented either:
+    /// `FsCore::branch_delete` reclaims nothing (it has its own TODO), and
+    /// per-branch backing storage does not exist yet. Tracked as M7 in
+    /// specs/Public/AgentFS/Adapter-Thinning.milestones.org.
     #[allow(dead_code)]
     fn decrement_refcount(&self, id: ContentId) {
         let mut refcounts = self.refcounts.lock().unwrap();
