@@ -190,7 +190,8 @@ impl AgentSoftware {
             AgentSoftware::CursorCli => &[], // Placeholder
             AgentSoftware::Cursor => &[], // Placeholder
             AgentSoftware::Amp => &[],   // Amp uses --execute for non-interactive mode
-            AgentSoftware::AntiGravity => &["acp"], // AntiGravity ACP mode
+            // agy has no ACP mode; see supports_acp().
+            AgentSoftware::AntiGravity => &[],
             AgentSoftware::Antigravity => &[],
             AgentSoftware::Acp => &["stdio"],   // Generic ACP mode
             AgentSoftware::CloudCodex => &[],   // Cloud adapters launch directly in ACP mode
@@ -233,7 +234,6 @@ impl AgentSoftware {
                 | AgentSoftware::Opencode
                 | AgentSoftware::Goose
                 | AgentSoftware::Grok
-                | AgentSoftware::AntiGravity
                 | AgentSoftware::CloudCodex
                 | AgentSoftware::CloudCopilot
                 | AgentSoftware::CloudCursor
@@ -320,9 +320,12 @@ impl AgentSoftware {
             | AgentSoftware::Opencode
             | AgentSoftware::Qwen
             | AgentSoftware::CursorCli
+            | AgentSoftware::Cursor
             | AgentSoftware::Goose
             | AgentSoftware::Grok
             | AgentSoftware::Amp
+            | AgentSoftware::AntiGravity
+            | AgentSoftware::Antigravity
             | AgentSoftware::Acp
             | AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot

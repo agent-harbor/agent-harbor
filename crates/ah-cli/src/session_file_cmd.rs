@@ -1619,7 +1619,7 @@ mod tests {
         let temp = TempDir::new().expect("temp dir");
         let input = temp
             .path()
-            .join(".antigravity/sessions/-tmp-session-file-cli-test/transcript.jsonl");
+            .join(".gemini/antigravity-cli/brain/conv-0001/.system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(input.parent().unwrap()).expect("input parent");
 
         let writer = AntiGravitySessionWriter::new();
@@ -1661,7 +1661,9 @@ mod tests {
         let temp = TempDir::new().expect("temp dir");
         let claude = temp.path().join(".claude/projects/proj/session.jsonl");
         let codex = temp.path().join(".codex/sessions/2026/06/17/session.rollout.jsonl");
-        let antigravity = temp.path().join(".antigravity/sessions/proj/transcript.jsonl");
+        let antigravity = temp
+            .path()
+            .join(".gemini/antigravity-cli/brain/conv-0001/.system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(claude.parent().unwrap()).expect("claude parent");
         std::fs::create_dir_all(codex.parent().unwrap()).expect("codex parent");
         std::fs::create_dir_all(antigravity.parent().unwrap()).expect("antigravity parent");

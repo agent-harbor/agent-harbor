@@ -2144,7 +2144,9 @@ impl AgentStartArgs {
                 "GROK_API_BASE_URL",
                 "GROK_MODELS_BASE_URL",
             ],
-            AgentSoftware::AntiGravity => &["AGY_API_KEY", "ANTIGRAVITY_API_KEY"],
+            // agy has no API-key env surface; credentials are the stored OAuth
+            // token, reached by relocating GEMINI_DIR.
+            AgentSoftware::AntiGravity => &[],
             AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
             AgentSoftware::CursorCli | AgentSoftware::Cursor => {
                 &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"]
@@ -2162,7 +2164,7 @@ impl AgentStartArgs {
             AgentSoftware::Gemini => Some("GEMINI_API_KEY"),
             AgentSoftware::Goose => Some("OPENAI_API_KEY"),
             AgentSoftware::Grok => Some("XAI_API_KEY"),
-            AgentSoftware::AntiGravity => Some("AGY_API_KEY"),
+            AgentSoftware::AntiGravity => None,
             AgentSoftware::Copilot => Some("GITHUB_TOKEN"),
             AgentSoftware::CursorCli | AgentSoftware::Cursor => Some("CURSOR_API_KEY"),
             _ => None,
@@ -2637,7 +2639,9 @@ impl AgentStartArgs {
                 "GROK_API_BASE_URL",
                 "GROK_MODELS_BASE_URL",
             ],
-            AgentSoftware::AntiGravity => &["AGY_API_KEY", "ANTIGRAVITY_API_KEY"],
+            // agy has no API-key env surface; credentials are the stored OAuth
+            // token, reached by relocating GEMINI_DIR.
+            AgentSoftware::AntiGravity => &[],
             AgentSoftware::Copilot => &["GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
             AgentSoftware::CursorCli => &["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
             _ => &[],
@@ -7156,7 +7160,15 @@ impl AgentStartArgs {
                 PathBuf::from(".qwen/projects"),
                 PathBuf::from(".qwen/tmp"),
             ],
-            AgentSoftware::AntiGravity => vec![PathBuf::from(".antigravity/sessions")],
+            AgentSoftware::AntiGravity => vec![
+                // agy persists conversations three ways under its shared Gemini
+                // home: the SQLite trajectory stores, the transcript mirrors,
+                // and the cross-conversation prompt history. Prune all three so
+                // supervised sessions do not leak across runs.
+                PathBuf::from(".gemini/antigravity-cli/conversations"),
+                PathBuf::from(".gemini/antigravity-cli/brain"),
+                PathBuf::from(".gemini/antigravity-cli/history.jsonl"),
+            ],
             _ => Vec::new(),
         }
     }

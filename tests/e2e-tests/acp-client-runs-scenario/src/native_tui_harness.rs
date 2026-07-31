@@ -1842,21 +1842,18 @@ impl NativeTuiHarness {
                 );
             }
             AgentType::AntiGravity => {
-                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
-                let agy_home = self.working_dir.join(".antigravity");
-                fs::create_dir_all(&agy_home)
-                    .context("Failed to create ANTIGRAVITY_HOME directory")?;
-                let config_file_path = agy_home.join("config.toml");
-                fs::write(
-                    &config_file_path,
-                    "[ui]\npermission_mode = \"always-approve\"\n",
-                )
-                .context("Failed to write config.toml")?;
-                cmd.env("AGY_API_BASE_URL", &base_url);
-                cmd.env("AGY_API_KEY", "test-session");
-                cmd.env("ANTIGRAVITY_HOME", &agy_home);
-                cmd.env("HOME", &self.working_dir);
-                cmd.env("USERPROFILE", &self.working_dir);
+                // `agy` exposes no base-URL or API-key override: the binary
+                // contains no AGY_API_BASE_URL / AGY_API_KEY (its only AGY_*
+                // name is AGY_BUSINESS_PAYGO_TIER), and no --api-base-url flag.
+                // Like Cursor above, it can therefore only reach the mock
+                // provider through the recorder two-hop's transparent
+                // request-capture connect-redirect, not through the bare
+                // structured builder.
+                anyhow::bail!(
+                    "AntiGravity native TUI must be launched via the recorder two-hop \
+                     (build_agent_command_string), not the bare structured builder: \
+                     agy has no endpoint-override environment or flag"
+                );
             }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
@@ -2464,16 +2461,24 @@ impl NativeTuiHarness {
                 ))
             }
             AgentType::AntiGravity => {
-                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
-                let agy_home = self.working_dir.join(".antigravity");
+                // Mirrors the Cursor arm: agy has no endpoint override, so the
+                // mock provider is reached through `ah agent start`'s
+                // transparent request-capture connect-redirect. GEMINI_DIR (the
+                // only relocation knob agy honours) points its state at the
+                // per-test working dir so runs stay isolated.
+                let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
+                    .context("resolve workspace ah binary for agy native-TUI launch")?;
+                let esc = |s: String| shell_escape::escape(s.into()).into_owned();
+
                 let home_str = self.working_dir.to_string_lossy().to_string();
+                let gemini_dir = self.working_dir.join(".gemini");
                 Ok(format!(
-                    "AGY_API_BASE_URL={} ANTIGRAVITY_HOME={} HOME={} USERPROFILE={} {}",
-                    shell_escape::escape(base_url.into()),
-                    shell_escape::escape(agy_home.to_string_lossy().into_owned().into()),
-                    shell_escape::escape(home_str.clone().into()),
-                    shell_escape::escape(home_str.into()),
-                    self.agent_type.binary_name()
+                    "GEMINI_DIR={} HOME={} USERPROFILE={} {} agent start --agent agy \
+                     --working-copy in-place --home-isolation isolated",
+                    esc(gemini_dir.to_string_lossy().into_owned()),
+                    esc(home_str.clone()),
+                    esc(home_str),
+                    esc(ah_bin.to_string_lossy().into_owned()),
                 ))
             }
             AgentType::MockAgent => {

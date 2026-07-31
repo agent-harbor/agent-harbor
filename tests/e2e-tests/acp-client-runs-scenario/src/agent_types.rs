@@ -445,7 +445,9 @@ impl AgentType {
             // subcommand is used.
             AgentType::Cursor => vec![],
             AgentType::MockAgent => vec![], // mock-agent runs in ACP mode by default, needs --scenario
-            AgentType::AntiGravity => vec!["acp"],
+            // AntiGravity is driven only through its NATIVE TUI / headless
+            // --print path; `agy` exposes no ACP subcommand at all.
+            AgentType::AntiGravity => vec![],
         }
     }
 

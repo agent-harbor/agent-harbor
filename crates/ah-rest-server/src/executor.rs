@@ -5339,7 +5339,9 @@ impl TaskExecutor {
                     ah_agents::session_watchers::GrokSessionWatcher::new(session_file.clone()),
                 ),
                 AgentSoftware::AntiGravity => Box::new(
-                    ah_agents::session_watchers::AntiGravitySessionWatcher::new(session_file),
+                    ah_agents::session_watchers::AntiGravitySessionWatcher::new(
+                        session_file.clone(),
+                    ),
                 ),
                 _ => return,
             };
@@ -6569,7 +6571,11 @@ fn native_session_watch_root(
             // Grok writes chat histories under .grok/sessions/<encoded-cwd>/<uuid>/.
             Some(native_home.join(".grok").join("sessions"))
         }
-        AgentSoftware::AntiGravity => Some(native_home.join(".antigravity").join("sessions")),
+        AgentSoftware::AntiGravity => {
+            // agy writes transcripts under its brain dir, one directory per
+            // conversation id: brain/<id>/.system_generated/logs/transcript.jsonl.
+            Some(native_home.join(".gemini").join("antigravity-cli").join("brain"))
+        }
         _ => None,
     }
 }

@@ -554,8 +554,13 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Qwen;
     }
 
-    // AntiGravity: ~/.antigravity/sessions/<session-id>/transcript.jsonl
-    if path_str.contains(".antigravity/sessions/") && path_str.ends_with("transcript.jsonl") {
+    // AntiGravity CLI: the transcript mirror lives under the CLI's brain dir,
+    // ~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl.
+    // Match on the `antigravity-cli/brain/` segment rather than the whole path
+    // so relocated GEMINI homes and test fixtures still resolve. (`agy` stores
+    // nothing under ~/.antigravity — see
+    // specs/Research/AntiGravity-Session-File-Format.md.)
+    if path_str.contains("antigravity-cli/brain/") && path_str.ends_with("transcript.jsonl") {
         return AgentType::AntiGravity;
     }
 

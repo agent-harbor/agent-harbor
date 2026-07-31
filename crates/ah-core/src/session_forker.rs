@@ -991,11 +991,21 @@ impl SessionForker {
                     .join("chats")
                     .join(format!("{session_id}.jsonl"))
             }
-            AgentType::AntiGravity => base
-                .join(".antigravity")
-                .join("sessions")
-                .join("forked")
-                .join("transcript.jsonl"),
+            AgentType::AntiGravity => {
+                // agy resumes by conversation id (`--conversation <ID>`) and
+                // reads the transcript from
+                // brain/<id>/.system_generated/logs/transcript.jsonl, so a fork
+                // must materialize at that exact shape to be resumable.
+                let conversation_id =
+                    fork_session_id.unwrap_or(session_metadata.session_id.as_str());
+                base.join(".gemini")
+                    .join("antigravity-cli")
+                    .join("brain")
+                    .join(conversation_id)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl")
+            }
             AgentType::MockAgent => {
                 // Mock agent for testing
                 base.join(".mock-agent").join("sessions").join("forked.jsonl")

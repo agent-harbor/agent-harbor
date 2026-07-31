@@ -147,7 +147,6 @@ async fn matrix_simple_text() -> Result<()> {
         AgentType::ClaudeCode,
         AgentType::Goose,
         AgentType::Grok,
-        AgentType::AntiGravity,
         AgentType::MockAgent,
     ];
 
@@ -258,7 +257,6 @@ mod tests {
             AgentType::ClaudeCode,
             AgentType::Goose,
             AgentType::Grok,
-            AgentType::AntiGravity,
             AgentType::MockAgent,
         ];
 
@@ -268,7 +266,6 @@ mod tests {
         assert!(all_agents.contains(&AgentType::ClaudeCode));
         assert!(all_agents.contains(&AgentType::Goose));
         assert!(all_agents.contains(&AgentType::Grok));
-        assert!(all_agents.contains(&AgentType::AntiGravity));
         assert!(all_agents.contains(&AgentType::MockAgent));
         assert_eq!(all_agents.len(), 7, "Should define 7 agent types");
 

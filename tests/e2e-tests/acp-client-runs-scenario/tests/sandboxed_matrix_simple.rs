@@ -266,6 +266,7 @@ async fn test_antigravity_simple_rest_api_matrix_cell() {
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
         execution_modes: vec![ExecutionMode::RestApi],
+        snapshot_preference: Vec::new(),
         log_dir: Some(repo_root().join("target/m13-antigravity-matrix-logs/simple")),
     };
 

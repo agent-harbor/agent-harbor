@@ -447,6 +447,7 @@ async fn test_antigravity_sandbox_profile_matrix_cell() {
         sandbox_profiles: vec![SandboxProfile::NetworkIsolated],
         timeout: Duration::from_secs(180),
         execution_modes: vec![ExecutionMode::RestApi],
+        snapshot_preference: Vec::new(),
         log_dir: Some(repo_root().join("target/m13-antigravity-matrix-logs/sandbox-properties")),
     };
 

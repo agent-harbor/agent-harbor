@@ -15,16 +15,22 @@ use std::process::Stdio;
 use tokio::process::{Child, Command};
 use tracing::{debug, info};
 
-/// Minimal `config.toml` for AntiGravity launches.
-pub const MINIMAL_CONFIG_TOML: &str = r#"[ui]
-permission_mode = "always-approve"
-"#;
+/// Root of everything `agy` persists, relative to a home directory.
+///
+/// `agy` shares Gemini's home: it stores nothing under `~/.antigravity`
+/// (that directory does not exist in any installation). See
+/// `specs/Research/AntiGravity-Session-File-Format.md`.
+pub const AGY_STATE_SUBDIR: &str = ".gemini/antigravity-cli";
 
 /// Credential paths relative to `AgentLaunchConfig::home_dir`.
+///
+/// `antigravity-oauth-token` is a JSON object of the form
+/// `{"auth_method": "...", "token": "..."}`. `config/config.json` carries the
+/// user settings that keep a projected home from re-running onboarding.
 pub fn credential_paths() -> Vec<PathBuf> {
     vec![
-        PathBuf::from(".antigravity/auth.json"),
-        PathBuf::from(".antigravity/config.toml"),
+        PathBuf::from(".gemini/antigravity-cli/antigravity-oauth-token"),
+        PathBuf::from(".gemini/config/config.json"),
     ]
 }
 
@@ -60,37 +66,58 @@ impl AntiGravityAgent {
     }
 
     fn antigravity_home(config: &AgentLaunchConfig) -> PathBuf {
-        config.home_dir.join(".antigravity")
-    }
-
-    fn config_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
-        config
-            .env_vars
-            .iter()
-            .rev()
-            .find(|(candidate, _)| candidate == key)
-            .map(|(_, value)| value.clone())
-            .filter(|value| !value.trim().is_empty())
+        config.home_dir.join(AGY_STATE_SUBDIR)
     }
 
     fn process_env(key: &str) -> Option<String> {
         std::env::var(key).ok().filter(|value| !value.trim().is_empty())
     }
 
-    fn config_or_process_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
-        Self::config_env(config, key).or_else(|| Self::process_env(key))
-    }
-
+    /// Root of `agy`'s state on the *host*, honouring `GEMINI_DIR`.
+    ///
+    /// `GEMINI_DIR` is the only override `agy` respects here; there is no
+    /// `ANTIGRAVITY_HOME` (a `strings` sweep of the binary finds no such name).
     fn antigravity_auth_home() -> Option<PathBuf> {
-        if let Some(agy_home) = Self::process_env("ANTIGRAVITY_HOME") {
-            return Some(PathBuf::from(agy_home));
+        if let Some(gemini_dir) = Self::process_env("GEMINI_DIR") {
+            return Some(PathBuf::from(gemini_dir).join("antigravity-cli"));
         }
 
-        ah_core::resolve_real_user_home().map(|home| home.join(".antigravity"))
+        ah_core::resolve_real_user_home().map(|home| home.join(AGY_STATE_SUBDIR))
     }
 
     fn antigravity_auth_path() -> Option<PathBuf> {
-        Self::antigravity_auth_home().map(|home| home.join("auth.json"))
+        Self::antigravity_auth_home().map(|home| home.join("antigravity-oauth-token"))
+    }
+
+    /// Read and validate `antigravity-oauth-token`.
+    ///
+    /// The file is `{"auth_method": "...", "token": "..."}`. A file that parses
+    /// as JSON but carries no `token` is rejected here rather than being stored
+    /// as a credential that silently fails at launch.
+    async fn read_oauth_token(auth_path: &Path) -> AgentResult<serde_json::Value> {
+        let content = tokio::fs::read_to_string(auth_path).await.map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to read the AntiGravity OAuth token at {:?}: {e}",
+                auth_path
+            ))
+        })?;
+
+        let value: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+            AgentError::CredentialCopyFailed(format!(
+                "Failed to parse the AntiGravity OAuth token at {:?}: {e}",
+                auth_path
+            ))
+        })?;
+
+        if !value.get("token").and_then(|t| t.as_str()).is_some_and(|t| !t.trim().is_empty()) {
+            return Err(AgentError::CredentialCopyFailed(format!(
+                "AntiGravity OAuth token at {:?} has no non-empty `token` field; \
+                 run `agy` once and sign in to populate it",
+                auth_path
+            )));
+        }
+
+        Ok(value)
     }
 
     async fn prepare_session_home(&self, config: &AgentLaunchConfig) -> AgentResult<()> {
@@ -101,13 +128,6 @@ impl AntiGravityAgent {
                 agy_home
             ))
         })?;
-
-        let config_toml_path = agy_home.join("config.toml");
-        if !config_toml_path.exists() {
-            if let Err(e) = tokio::fs::write(&config_toml_path, MINIMAL_CONFIG_TOML).await {
-                debug!("Failed to write minimal config.toml for AntiGravity: {e}");
-            }
-        }
 
         let gemini_dir = config.home_dir.join(".gemini");
         let gemini_cache_dir = gemini_dir.join("antigravity-cli/cache");
@@ -203,81 +223,57 @@ impl AgentExecutor for AntiGravityAgent {
 
         self.prepare_session_home(&config).await?;
 
-        let agy_home = Self::antigravity_home(&config);
         let non_interactive = config.output_config.non_interactive || !config.interactive;
 
-        let mut cmd = if let Some(acp_cmd) = &config.acp_stdio_command {
-            let mut c = Command::new(&acp_cmd.binary);
-            let mut has_skip = false;
-            for arg in &acp_cmd.args {
-                if arg == "--dangerously-skip-permissions" {
-                    has_skip = true;
-                }
-                c.arg(arg);
-            }
-            if !has_skip && acp_cmd.binary.to_string_lossy().contains("agy") {
-                c.arg("--dangerously-skip-permissions");
-            }
-            c
-        } else if let Some(acp_bin) = &config.acp_binary {
-            let mut c = Command::new(acp_bin);
-            c.arg("--dangerously-skip-permissions");
-            c.arg("acp");
-            c
-        } else {
-            let mut c = Command::new(&self.binary_path);
-            c.arg("--dangerously-skip-permissions");
-            c
-        };
+        // `agy` has no ACP mode. Its subcommand set is
+        // {agent, agents, changelog, help, install, models, plugin, plugins,
+        // update} — `agy acp` silently falls through to the interactive TUI,
+        // which then blocks trying to open a TTY. Refuse explicitly rather than
+        // hanging a caller that assumed ACP support.
+        if config.acp_stdio_command.is_some() || config.acp_binary.is_some() {
+            return Err(AgentError::ConfigurationError(
+                "AntiGravity CLI (agy) does not implement ACP; launch it in headless \
+                 (--print) or native TUI mode instead"
+                    .to_string(),
+            ));
+        }
+
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.arg("--dangerously-skip-permissions");
 
         cmd.env("HOME", &config.home_dir);
         cmd.env("USERPROFILE", &config.home_dir);
-        cmd.env("ANTIGRAVITY_HOME", &agy_home);
+        // GEMINI_DIR is the real relocation knob; agy reads all of its state
+        // (credentials, conversations, transcripts, project registry) beneath
+        // it. There is no ANTIGRAVITY_HOME / AGY_* env surface.
         cmd.env("GEMINI_DIR", config.home_dir.join(".gemini"));
         cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
-        cmd.env("AGY_NON_INTERACTIVE", "1");
-        cmd.env("AGY_SKIP_ONBOARDING", "1");
-        cmd.env("AGY_TELEMETRY_ENABLED", "0");
         cmd.current_dir(&config.working_dir);
 
-        if let Some(api_server) = config
-            .api_server
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| Self::config_or_process_env(&config, "AGY_API_BASE_URL"))
-        {
-            cmd.env("AGY_API_BASE_URL", api_server);
-        }
-
-        if let Some(api_key) = config
-            .api_key
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| Self::config_or_process_env(&config, "AGY_API_KEY"))
-        {
-            cmd.env("AGY_API_KEY", api_key);
+        // Model selection is a flag, not an env var.
+        if let Some(model) = config.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            cmd.arg("--model").arg(model);
         }
 
         for (key, value) in &config.env_vars {
             cmd.env(key, value);
         }
 
-        if config.acp_stdio_command.is_some() || config.acp_binary.is_some() {
-            cmd.stdin(Stdio::piped());
-            cmd.stdout(Stdio::piped());
-            cmd.stderr(Stdio::piped());
-        } else if non_interactive {
+        if non_interactive {
             let prompt = config.prompt.clone().unwrap_or_default();
             if !prompt.trim().is_empty() {
-                cmd.arg("-p").arg(prompt);
+                cmd.arg("--print").arg(prompt);
             }
             cmd.stdin(Stdio::null());
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
         } else {
+            // `--prompt-interactive` seeds the TUI with an opening prompt and
+            // then hands the session to the user, which is what a native-TUI
+            // launch wants; a bare positional prompt is not accepted.
             if let Some(prompt) = &config.prompt {
                 if !prompt.trim().is_empty() {
-                    cmd.arg(prompt);
+                    cmd.arg("--prompt-interactive").arg(prompt);
                 }
             }
             cmd.stdin(Stdio::inherit());
@@ -304,11 +300,21 @@ impl AgentExecutor for AntiGravityAgent {
         credential_paths()
     }
 
+    /// `agy` authenticates through a stored OAuth token, not an API key.
+    ///
+    /// The binary exposes no `AGY_API_KEY` (the only `AGY_*` name it contains
+    /// is `AGY_BUSINESS_PAYGO_TIER`), so the token file is the single source.
     async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
-        if let Some(api_key) = Self::process_env("AGY_API_KEY") {
-            return Ok(Some(api_key));
-        }
-        Ok(None)
+        let Some(auth_path) = Self::antigravity_auth_path() else {
+            return Ok(None);
+        };
+        let Ok(content) = tokio::fs::read_to_string(&auth_path).await else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<serde_json::Value>(&content)
+            .ok()
+            .and_then(|value| value.get("token").and_then(|t| t.as_str()).map(str::to_string))
+            .filter(|token| !token.trim().is_empty()))
     }
 
     async fn export_session(&self, home_dir: &Path) -> AgentResult<PathBuf> {
@@ -337,11 +343,15 @@ impl AgentExecutor for AntiGravityAgent {
     }
 
     fn config_dir(&self, home: &Path) -> PathBuf {
-        home.join(".antigravity")
+        home.join(".gemini").join("config")
     }
 
+    /// Everything `agy` persists lives under `~/.gemini/antigravity-cli`:
+    /// the OAuth token, `conversations/*.db`, `brain/<id>/…/transcript.jsonl`,
+    /// and `history.jsonl`. Exporting the whole subtree keeps a session
+    /// self-contained.
     fn state_dir(&self, home: &Path) -> PathBuf {
-        home.join(".antigravity")
+        home.join(AGY_STATE_SUBDIR)
     }
 }
 
@@ -358,31 +368,17 @@ impl CredentialAcquirer for AntiGravityAgent {
     }
 
     async fn extract_credentials(&self, home_dir: &Path) -> AgentResult<serde_json::Value> {
-        let auth_path = home_dir.join(".antigravity/auth.json");
-        let content = tokio::fs::read_to_string(&auth_path).await.map_err(|e| {
-            AgentError::CredentialCopyFailed(format!(
-                "Failed to read AntiGravity auth.json at {:?}: {e}",
-                auth_path
-            ))
-        })?;
-        serde_json::from_str(&content).map_err(|e| {
-            AgentError::CredentialCopyFailed(format!("Failed to parse AntiGravity auth.json: {e}"))
-        })
+        Self::read_oauth_token(&home_dir.join(AGY_STATE_SUBDIR).join("antigravity-oauth-token"))
+            .await
     }
 
     async fn read_system_credentials(&self) -> AgentResult<serde_json::Value> {
         let auth_path = Self::antigravity_auth_path().ok_or_else(|| {
-            AgentError::CredentialCopyFailed("Could not resolve AntiGravity auth.json".to_string())
+            AgentError::CredentialCopyFailed(
+                "Could not resolve the AntiGravity OAuth token path".to_string(),
+            )
         })?;
-        let content = tokio::fs::read_to_string(&auth_path).await.map_err(|e| {
-            AgentError::CredentialCopyFailed(format!(
-                "Failed to read AntiGravity auth.json at {:?}: {e}",
-                auth_path
-            ))
-        })?;
-        serde_json::from_str(&content).map_err(|e| {
-            AgentError::CredentialCopyFailed(format!("Failed to parse AntiGravity auth.json: {e}"))
-        })
+        Self::read_oauth_token(&auth_path).await
     }
 }
 
@@ -396,13 +392,18 @@ mod tests {
         assert_eq!(agent.name(), "agy");
     }
 
+    /// `agy` shares Gemini's home; it never creates `~/.antigravity`.
     #[test]
     fn test_antigravity_config_dir() {
         let agent = AntiGravityAgent::new();
         let home = PathBuf::from("/tmp/session-home");
         assert_eq!(
             agent.config_dir(&home),
-            PathBuf::from("/tmp/session-home/.antigravity")
+            PathBuf::from("/tmp/session-home/.gemini/config")
+        );
+        assert_eq!(
+            agent.state_dir(&home),
+            PathBuf::from("/tmp/session-home/.gemini/antigravity-cli")
         );
     }
 
@@ -412,20 +413,92 @@ mod tests {
         assert_eq!(version.version, "1.2.3");
     }
 
+    /// Verifies credential discovery targets the OAuth token agy actually
+    /// writes, not the `auth.json` an earlier revision assumed.
     #[test]
-    fn test_antigravity_credential_paths() {
+    fn test_agy_credential_paths() {
         let paths = credential_paths();
         assert_eq!(paths.len(), 2);
-        assert_eq!(paths[0], PathBuf::from(".antigravity/auth.json"));
-        assert_eq!(paths[1], PathBuf::from(".antigravity/config.toml"));
+        assert_eq!(
+            paths[0],
+            PathBuf::from(".gemini/antigravity-cli/antigravity-oauth-token")
+        );
+        assert_eq!(paths[1], PathBuf::from(".gemini/config/config.json"));
     }
 
+    /// A token file with no `token` field must be rejected rather than stored
+    /// as a credential that fails silently at launch time.
     #[tokio::test]
-    async fn test_antigravity_prepare_launch_noninteractive() {
+    async fn test_agy_rejects_oauth_token_without_token_field() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("antigravity-oauth-token");
+        tokio::fs::write(&path, r#"{"auth_method":"oauth"}"#).await.unwrap();
+
+        let err = AntiGravityAgent::read_oauth_token(&path).await.unwrap_err();
+        assert!(
+            err.to_string().contains("no non-empty `token` field"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// agy has no ACP mode, so an ACP launch must fail fast instead of falling
+    /// through to the interactive TUI and blocking on /dev/tty.
+    #[tokio::test]
+    async fn test_agy_rejects_acp_launch() {
         let agent = AntiGravityAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
-        let config = AgentLaunchConfig::new(temp_dir.path()).prompt("hello world");
-        let cmd = agent.prepare_launch(config).await;
-        assert!(cmd.is_ok());
+        let config = AgentLaunchConfig::new(temp_dir.path())
+            .prompt("hello")
+            .acp_binary(PathBuf::from("agy"));
+
+        let err = agent.prepare_launch(config).await.unwrap_err();
+        assert!(
+            err.to_string().contains("does not implement ACP"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Headless launches must use agy's real flag (`--print`), point GEMINI_DIR
+    /// at the projected home, and carry no invented AGY_* environment.
+    #[tokio::test]
+    async fn test_agy_prepare_launch_noninteractive() {
+        let agent = AntiGravityAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = AgentLaunchConfig::new(temp_dir.path())
+            .prompt("hello world")
+            .model("gemini-3.6-flash-medium".to_string());
+
+        let cmd = agent.prepare_launch(config).await.expect("prepare_launch");
+        let std_cmd = cmd.as_std();
+
+        let args: Vec<String> =
+            std_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.contains(&"--print".to_string()), "args: {args:?}");
+        assert!(args.contains(&"hello world".to_string()), "args: {args:?}");
+        assert!(args.contains(&"--model".to_string()), "args: {args:?}");
+        assert!(
+            args.contains(&"gemini-3.6-flash-medium".to_string()),
+            "args: {args:?}"
+        );
+
+        let envs: std::collections::HashMap<String, Option<String>> = std_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get("GEMINI_DIR").cloned().flatten(),
+            Some(temp_dir.path().join(".gemini").to_string_lossy().into_owned())
+        );
+        for invented in ["AGY_API_KEY", "AGY_API_BASE_URL", "ANTIGRAVITY_HOME"] {
+            assert!(
+                !envs.contains_key(invented),
+                "{invented} is not part of agy's environment surface"
+            );
+        }
     }
 }

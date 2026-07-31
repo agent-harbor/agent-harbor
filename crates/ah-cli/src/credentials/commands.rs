@@ -1813,7 +1813,8 @@ async fn import_account(
             let creds = agent.read_system_credentials().await.map_err(|e| {
                 anyhow::anyhow!(
                     "Failed to read AntiGravity credentials from system: {}\n\
-                     Hint: Ensure ~/.antigravity/auth.json exists or AGY_API_KEY is set.",
+                     Hint: run `agy` once and sign in to populate \
+                     ~/.gemini/antigravity-cli/antigravity-oauth-token.",
                     e
                 )
             })?;

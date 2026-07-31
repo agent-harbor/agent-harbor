@@ -33,7 +33,7 @@ pub async fn check_agy_health() -> Option<AgentHealthStatus> {
 
     if !authenticated && available {
         status = status.with_note(
-            "Try setting AGY_API_KEY, running `agy login`, or seeding ANTIGRAVITY_HOME/auth.json",
+            "Run `agy` once and sign in to populate ~/.gemini/antigravity-cli/antigravity-oauth-token",
         );
     }
 
@@ -49,28 +49,12 @@ pub async fn check_agy_health() -> Option<AgentHealthStatus> {
 async fn detect_agy_auth(
     agy_agent: &ah_agents::antigravity::AntiGravityAgent,
 ) -> (bool, Option<String>, Option<String>) {
-    if non_empty_env("AGY_API_KEY").is_some() {
-        return (
-            true,
-            Some("API Key".to_string()),
-            Some("AGY_API_KEY".to_string()),
-        );
-    }
-
-    if let Some(auth_path) = agy_auth_path() {
-        if auth_path.is_file() {
-            return (
-                true,
-                Some("AntiGravity auth.json".to_string()),
-                Some(auth_path.display().to_string()),
-            );
-        }
-    }
-
+    // agy authenticates via a stored OAuth token only; it has no API-key env
+    // surface (the binary contains no AGY_API_KEY).
     match agy_agent.get_user_api_key().await {
         Ok(Some(_)) => (
             true,
-            Some("AntiGravity auth.json".to_string()),
+            Some("AntiGravity OAuth token".to_string()),
             agy_auth_path().map(|path| path.display().to_string()),
         ),
         Ok(None) => (
@@ -93,11 +77,15 @@ fn non_empty_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|value| !value.trim().is_empty())
 }
 
+/// Resolve agy's OAuth token, honouring the `GEMINI_DIR` relocation knob.
+///
+/// agy stores nothing under `~/.antigravity`; see
+/// `specs/Research/AntiGravity-Session-File-Format.md`.
 fn agy_auth_path() -> Option<PathBuf> {
-    non_empty_env("ANTIGRAVITY_HOME")
+    non_empty_env("GEMINI_DIR")
         .map(PathBuf::from)
-        .or_else(|| ah_core::resolve_real_user_home().map(|home| home.join(".antigravity")))
-        .map(|home| home.join("auth.json"))
+        .or_else(|| ah_core::resolve_real_user_home().map(|home| home.join(".gemini")))
+        .map(|gemini_dir| gemini_dir.join("antigravity-cli").join("antigravity-oauth-token"))
 }
 
 fn agy_package_available_in_devshell() -> bool {
@@ -151,10 +139,13 @@ mod tests {
     }
 
     #[test]
-    fn agy_auth_path_prefers_antigravity_home() {
+    fn agy_auth_path_prefers_gemini_dir() {
         let home = tempfile::tempdir().expect("tempdir");
-        let _guard = EnvGuard::set("ANTIGRAVITY_HOME", home.path());
+        let _guard = EnvGuard::set("GEMINI_DIR", home.path());
 
-        assert_eq!(agy_auth_path(), Some(home.path().join("auth.json")));
+        assert_eq!(
+            agy_auth_path(),
+            Some(home.path().join("antigravity-cli").join("antigravity-oauth-token"))
+        );
     }
 }

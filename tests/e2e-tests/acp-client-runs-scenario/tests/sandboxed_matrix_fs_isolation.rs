@@ -822,6 +822,7 @@ async fn test_antigravity_write_isolation_via_rest_api() {
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(180),
         execution_modes: vec![ExecutionMode::RestApi],
+        snapshot_preference: Vec::new(),
         log_dir: Some(repo_root().join("target/m13-antigravity-matrix-logs/fs-isolation")),
     };
 

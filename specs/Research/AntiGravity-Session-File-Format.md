@@ -1,0 +1,247 @@
+# AntiGravity CLI (`agy`) Session File Format
+
+Status: RESEARCH — derived empirically from `agy` 1.1.5 on macOS by decoding a
+real installation (44,481 transcript entries across 30 conversations, plus the
+SQLite trajectory stores). Nothing here is taken from vendor documentation;
+`agy` publishes none. Re-run the extraction in
+`PoC/antigravity-spike/` after every `agy` version bump.
+
+> [!IMPORTANT]
+> An earlier revision of the AntiGravity integration assumed sessions lived at
+> `~/.antigravity/sessions/<session-id>/transcript.jsonl`. **That directory does
+> not exist in any `agy` installation.** `agy` keeps *all* of its state under
+> `~/.gemini/`. The corrected locations are below.
+
+## On-disk layout
+
+`agy` stores nothing under `~/.antigravity`. Everything lives beneath
+`~/.gemini`:
+
+| Path | Role |
+|------|------|
+| `~/.gemini/antigravity-cli/antigravity-oauth-token` | Credentials (see below) |
+| `~/.gemini/antigravity-cli/history.jsonl` | Cross-conversation prompt history |
+| `~/.gemini/antigravity-cli/conversations/<conversation-id>.db` | SQLite trajectory store (authoritative) |
+| `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` | Plain-text transcript mirror (what AH parses) |
+| `~/.gemini/antigravity-cli/cache/onboarding.json` | Onboarding completion flags |
+| `~/.gemini/config/config.json` | User settings (`{"userSettings": {...}}`) |
+| `~/.gemini/config/mcp_config.json` | MCP server registrations |
+| `~/.gemini/config/projects/<project-uuid>.json`, `~/.gemini/projects.json` | Project registry (shared with the Antigravity GUI) |
+
+`<conversation-id>` is a v4 UUID. It is *not* derived from the working
+directory — unlike Claude Code or Grok, `agy` does not encode the cwd into the
+session path. The cwd association is recorded inside the trajectory instead
+(`history.jsonl` carries a `workspace` field per prompt).
+
+## Two representations of the same session
+
+`agy` persists each conversation twice.
+
+### 1. `conversations/<id>.db` — SQLite + protobuf (authoritative)
+
+```sql
+CREATE TABLE trajectory_meta (trajectory_id text, cascade_id text,
+                              trajectory_type integer, source integer,
+                              PRIMARY KEY (trajectory_id));
+CREATE TABLE steps (idx integer, step_type integer NOT NULL DEFAULT 0,
+                    status integer NOT NULL DEFAULT 0,
+                    has_subtrajectory numeric NOT NULL DEFAULT false,
+                    metadata blob, error_details blob, permissions blob,
+                    task_details blob, render_info blob,
+                    step_payload blob, step_format integer NOT NULL DEFAULT 0,
+                    PRIMARY KEY (idx));
+CREATE TABLE gen_metadata (idx integer, data blob, size integer, PRIMARY KEY (idx));
+CREATE TABLE executor_metadata (idx integer, data blob, PRIMARY KEY (idx));
+CREATE TABLE parent_references (idx integer, data blob, PRIMARY KEY (idx));
+CREATE TABLE trajectory_metadata_blob (id text DEFAULT "main", data blob, PRIMARY KEY (id));
+CREATE TABLE battle_mode_infos (idx integer, data blob, PRIMARY KEY (idx));
+```
+
+Every `blob` column is an **unversioned, undocumented protobuf message** with no
+accompanying `.proto` descriptor. Decoding it structurally (wire format only),
+`step_payload` is:
+
+```
+Step {
+  1: varint  step_type          // mirrors the steps.step_type column
+  4: varint  status             // mirrors the steps.status column
+  5: message StepMetadata       // byte-identical to the steps.metadata column
+  30: message TaskDetails       // present only on task-bearing steps
+}
+
+StepMetadata {
+  1:  message Timestamp { 1: seconds, 2: nanos }   // created_at
+  3:  varint  status
+  8:  message Timestamp                            // completed_at
+  9:  message GenerationInfo { 1,2,3,6,10: varint; 8: {1:key,2:value}; 11: string request_id }
+  12: string  step_uuid
+  20: message TrajectoryRef { 1: trajectory_id, 2: varint, 3: varint, 4: cascade_id }
+  26: message StatusHistory { repeated 1: { 1: status, 2: Timestamp } }
+  28: message { 2: GenerationInfo }
+  32: message Timestamp
+}
+
+TaskDetails {
+  4:  string title             // conversation title
+  9:  varint
+  12: varint
+  15: string transcript_uri    // file:// URI of the transcript.jsonl mirror
+  19: string user_request      // the originating prompt
+}
+```
+
+Field 15 of `TaskDetails` is how the mirror below was located: `agy` itself
+records the transcript path in the trajectory.
+
+**Agent Harbor does not parse this store.** The schema carries no version tag,
+so any `agy` release may silently renumber fields; and writing valid protobuf
+steps (needed for session forking) would require reproducing `GenerationInfo`
+and `StatusHistory` invariants we cannot verify. The mirror below is a
+supported, stable-enough surface and is what the watcher and writer target.
+
+### 2. `brain/<id>/.system_generated/logs/transcript.jsonl` (what AH parses)
+
+One JSON object per line, appended in step order. Full key set observed across
+44,481 entries:
+
+| Key | Presence | Type | Notes |
+|-----|----------|------|-------|
+| `step_index` | always | integer | Monotonic per conversation; **the only correlation handle** |
+| `source` | always | string | `SYSTEM` \| `MODEL` \| `USER_EXPLICIT` |
+| `type` | always | string | See the type table below |
+| `status` | always | string | `DONE` \| `RUNNING` |
+| `created_at` | always | string | RFC 3339, UTC (`2026-07-21T03:53:31Z`) |
+| `content` | 39,768 / 44,481 | string | Free text; shape varies by `type` |
+| `tool_calls` | 7,909 | array | Only on `PLANNER_RESPONSE` |
+| `thinking` | 1,001 | string | Only on `PLANNER_RESPONSE` |
+| `truncated_fields` | 1,903 | array | Names of fields elided for length |
+| `error` | 35 | string | Only on `ERROR_MESSAGE` |
+
+#### `type` values (observed frequency)
+
+| `type` | Count | `source` | Meaning |
+|--------|-------|----------|---------|
+| `SYSTEM_MESSAGE` | 27,367 | SYSTEM | Injected context / prompt scaffolding |
+| `PLANNER_RESPONSE` | 8,908 | MODEL | Assistant turn; carries `content`, `thinking`, `tool_calls` |
+| `VIEW_FILE` | 2,479 | MODEL | Tool result — file read |
+| `RUN_COMMAND` | 2,108 | MODEL | Tool result — shell |
+| `GREP_SEARCH` | 1,517 | MODEL | Tool result — grep |
+| `GENERIC` | 1,000 | MODEL | Tool result — unclassified |
+| `CODE_ACTION` | 480 | MODEL | Tool result — edit applied |
+| `LIST_DIRECTORY` | 190 | MODEL | Tool result — directory listing |
+| `USER_INPUT` | 122 | USER_EXPLICIT | User turn |
+| `CHECKPOINT` | 116 | SYSTEM | Context-truncation summary |
+| `CONVERSATION_HISTORY` | 86 | SYSTEM | Prior-conversation digest |
+| `ERROR_MESSAGE` | 36 | SYSTEM | Tool/model error, with `error` |
+| `FIND` | 35 | MODEL | Tool result — find-by-name |
+| `INVOKE_SUBAGENT` | 28 | MODEL | Sub-agent dispatch |
+| `SEARCH_WEB` | 7 | MODEL | Tool result — web search |
+| `ASK_QUESTION` | 1 | MODEL | Agent question to the user |
+| `READ_URL_CONTENT` | 1 | MODEL | Tool result — URL fetch |
+
+#### `tool_calls` shape
+
+```json
+{"name": "grep_search",
+ "args": {"Query": "\"state_vm.nim\"", "CaseInsensitive": "true",
+          "IsRegex": "false", "MatchPerLine": "false",
+          "SearchPath": "\"/abs/path\"",
+          "toolAction": "\"Finding state_vm.nim\"",
+          "toolSummary": "\"Find state_vm.nim\""}}
+```
+
+Two properties matter for the adapter:
+
+- **`args` values are JSON-encoded strings**, i.e. double-encoded. `"IsRegex"`
+  is the four characters `f a l s e`, and `"Query"` includes its own quotes.
+  Consumers must `serde_json::from_str` each value before use.
+- **There is no tool-call id.** Neither the call nor the matching result entry
+  carries one, and 8 of 7,909 entries emit multiple calls in a single
+  `PLANNER_RESPONSE`. Correlation is therefore **positional**: a
+  `PLANNER_RESPONSE` at `step_index` N is followed by its result entries in
+  call order. `EventFusionBuffer` correlation for `agy` uses a synthesized
+  `agy:<conversation-id>:<step_index>:<call-ordinal>` key, not a native id.
+
+Observed tool names: `view_file` (2,516), `run_command` (2,112),
+`grep_search` (1,532), `manage_task` (469), `schedule` (453),
+`replace_file_content` (371), `list_dir` (198), `write_to_file` (63),
+`multi_replace_file_content` (56), `find_by_name` (36), `manage_subagents` (34),
+`send_message` (29), `invoke_subagent` (28), `list_permissions` (10),
+`define_subagent` (9), `search_web` (7), `ask_question` (1),
+`read_url_content` (1).
+
+#### `USER_INPUT` content envelope
+
+User turns are wrapped, not raw:
+
+```
+<USER_REQUEST>
+…the actual prompt…
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-07-17T14:59:54+03:00
+…
+</ADDITIONAL_METADATA>
+```
+
+The watcher extracts the `<USER_REQUEST>` body and discards the metadata block,
+so a forked/replayed session does not accumulate stale clocks.
+
+#### `RUN_COMMAND` content envelope
+
+```
+Created At: 2026-07-17T14:59:59+03:00
+Completed At: 2026-07-17T14:59:59+03:00
+
+				The command completed successfully.
+				Stdout:
+				<stdout>
+				Stderr:
+				<stderr>
+```
+
+Leading tabs are literal. `Completed At:` is the terminal-state marker — it is
+absent (or `unspecified`) while `status` is `RUNNING`.
+
+## Credentials
+
+`~/.gemini/antigravity-cli/antigravity-oauth-token` is a JSON object with
+exactly two keys:
+
+```json
+{"auth_method": "...", "token": "..."}
+```
+
+There is no `auth.json`, and the binary exposes no `AGY_API_KEY` /
+`AGY_API_BASE_URL` env override — a `strings` sweep of `agy` 1.1.5 finds only
+`AGY_BUSINESS_PAYGO_TIER` among `AGY_*` names.
+
+## CLI surface relevant to session handling
+
+`agy --help` (1.1.5) offers no `acp` subcommand; the subcommand set is
+`agent, agents, changelog, help, install, models, plugin, plugins, update`.
+Session-relevant flags:
+
+| Flag | Effect |
+|------|--------|
+| `-p`, `--print`, `--prompt` | Run one prompt non-interactively and print the response |
+| `--print-timeout` | Timeout for print mode (default `5m0s`) |
+| `-c`, `--continue` | Continue the most recent conversation |
+| `--conversation <ID>` | Resume a conversation by id |
+| `--project <ID>`, `--new-project` | Bind the session to a project |
+| `--model <ID>` | Model for the session (`agy models` lists the catalog) |
+| `--dangerously-skip-permissions` | Auto-approve tool permission prompts |
+| `--add-dir` | Add a directory to the workspace (repeatable) |
+
+## Open questions
+
+- The protobuf field numbering above is derived from wire-format inspection of
+  one `agy` version. It is sufficient to *locate* the transcript mirror but is
+  not a stable parsing contract; treat any direct `.db` consumption as
+  unsupported until Google publishes a descriptor.
+- `has_subtrajectory` / `parent_references` model sub-agent trajectories. The
+  transcript mirror flattens them into `INVOKE_SUBAGENT` entries, so AH sees the
+  dispatch but not the sub-agent's own steps.
+- `truncated_fields` marks elided content. A forked session replayed from a
+  truncated transcript is lossy; the writer records this in the fork metadata
+  rather than pretending fidelity.
