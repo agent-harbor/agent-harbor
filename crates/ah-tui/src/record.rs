@@ -9629,10 +9629,12 @@ mod session_backlog_tests {
 
 #[cfg(test)]
 mod session_socket_tests {
-    use super::{
-        TaskManagerMessage, ipc_connect, retryable_session_socket_accept_error,
-        setup_session_socket,
-    };
+    use super::{TaskManagerMessage, ipc_connect, setup_session_socket};
+    // Only `descriptor_pressure_does_not_retire_session_socket_listener` uses
+    // this, and that test is Unix-only (it builds `EMFILE`/`ENFILE` errnos), so
+    // an ungated import is dead on Windows and trips `-D unused-imports`.
+    #[cfg(unix)]
+    use super::retryable_session_socket_accept_error;
     use tempfile::tempdir;
     use tokio::io::AsyncWriteExt;
     use tokio::time::{Duration, timeout};

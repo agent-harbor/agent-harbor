@@ -37,10 +37,11 @@
 // See: docs/contributors/how-to-set-up-code-signing-for-fskit-development.md
 // See: docs/contributors/how-to-set-up-production-code-signing.md
 
-const { execFileSync } = require('child_process');
-const path = require('path');
-const fs = require('fs');
-const os = require('os');
+// Electron Builder loads this hook as CommonJS; use the module-scoped loader explicitly.
+const { execFileSync } = module.require('node:child_process');
+const path = module.require('node:path');
+const fs = module.require('node:fs');
+const os = module.require('node:os');
 
 exports.default = async function afterPack(context) {
   if (context.electronPlatformName !== 'darwin') return;

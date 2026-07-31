@@ -306,6 +306,11 @@ in
     package = pkgs.agentfs-daemon;
   };
 
+  # AgentFS mounts use `allow_other` so the enrollment daemon and the
+  # unprivileged agent can share a branch.  fuse(8) rejects that mount option
+  # unless the guest explicitly enables it in /etc/fuse.conf.
+  programs.fuse.userAllowOther = true;
+
   systemd.services.ah-enrollment-daemon.environment.AGENTFS_INTERPOSE_SOCKET =
     config.services.agentfs-daemon.socketPath;
 

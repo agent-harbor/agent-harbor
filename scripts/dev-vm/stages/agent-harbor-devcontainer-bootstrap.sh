@@ -215,10 +215,10 @@ fi
 # 6. Verification probe.
 echo ">>> [SC28 bootstrap] verification" >&2
 if [[ "$NIX_REQUIRED" == "1" ]]; then
-  # nix-develop must produce a usable bash that can run `true`.
-  ah_project_run_nix_develop true >/dev/null
-  echo "    nix develop: usable" >&2
-  ah_project_verify_cached_devshell_agent_clis
+  # The development environment must provide a usable command surface.
+  ah_project_run_devshell_command true >/dev/null
+  echo "    development environment: usable" >&2
+  ah_project_verify_devshell_agent_clis
 fi
 if [[ -f package.json && -f yarn.lock ]]; then
   if [[ ! -f node_modules/.yarn-state.yml ]]; then

@@ -483,26 +483,35 @@ EOF
   ah_project_install_cached_devshell_tool_shims "$wrapper_path" "$shell_name"
 }
 
-ah_project_verify_cached_devshell_agent_clis() {
-  if ! command -v ah-agent-devshell-exec >/dev/null 2>&1; then
-    return 0
+ah_project_verify_devshell_agent_clis() {
+  local cached_devshell=0
+  local command_surface="development shell"
+  if command -v ah-agent-devshell-exec >/dev/null 2>&1; then
+    cached_devshell=1
+    command_surface="cached agent devshell"
   fi
 
-  ah_project_log "verifying cached agent devshell command surface"
+  ah_project_log "verifying $command_surface command surface"
   local required_commands
   required_commands="$(ah_project_cached_devshell_required_commands | tr "\n" " ")"
-  AH_PROJECT_CACHED_DEVSHELL_REQUIRED_COMMANDS="$required_commands" ah_project_run_devshell_command bash -c '
+  AH_PROJECT_DEVSHELL_COMMAND_SURFACE="$command_surface" \
+    AH_PROJECT_CACHED_DEVSHELL_REQUIRED_COMMANDS="$required_commands" \
+    ah_project_run_devshell_command bash -c '
     set -euo pipefail
     missing=0
     for cmd in $AH_PROJECT_CACHED_DEVSHELL_REQUIRED_COMMANDS; do
       [[ -n "$cmd" ]] || continue
       if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo "FAIL: cached agent devshell cannot resolve $cmd" >&2
+        echo "FAIL: $AH_PROJECT_DEVSHELL_COMMAND_SURFACE cannot resolve $cmd" >&2
         missing=1
       fi
     done
     exit "$missing"
   ' || return
+
+  if [[ "$cached_devshell" != "1" ]]; then
+    return 0
+  fi
 
   ah_project_log "verifying cached agent devshell shims on Codex sanitized PATH"
   local sanitized_path bash_bin
@@ -524,6 +533,14 @@ ah_project_verify_cached_devshell_agent_clis() {
       done
       exit "$missing"
     '
+}
+
+ah_project_verify_cached_devshell_agent_clis() {
+  if ! command -v ah-agent-devshell-exec >/dev/null 2>&1; then
+    return 0
+  fi
+
+  ah_project_verify_devshell_agent_clis
 }
 
 ah_project_source_nix_profiles() {

@@ -242,6 +242,10 @@ ensure_synced() {
   if [[ -n "${DIY_ERGO_VERSION:-}" ]]; then
     ergo_exe="$install_root/ergo/$DIY_ERGO_VERSION/ergo.exe"
   fi
+  local initdb_exe=""
+  if [[ -n "${DIY_POSTGRESQL_VERSION:-}" ]]; then
+    initdb_exe="$install_root/postgresql/$DIY_POSTGRESQL_VERSION/pgsql/bin/initdb.exe"
+  fi
   local dendrite_exe=""
   local generate_keys_exe=""
   local generate_config_exe=""
@@ -260,7 +264,7 @@ ensure_synced() {
   local neovim_matches=($neovim_glob)
   local wt_matches=($wt_glob)
   shopt -u globstar nullglob
-  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 || ! -f "$tmux_exe" || ! -f "$wix_candle_exe" || ! -f "$wix_light_exe" || (-n "$piper_exe" && (! -f "$piper_exe" || ! -f "$piper_marker")) || (-n "$mailpit_exe" && ! -f "$mailpit_exe") || (-n "$ergo_exe" && ! -f "$ergo_exe") || (-n "$dendrite_exe" && (! -f "$dendrite_exe" || ! -f "$generate_keys_exe" || ! -f "$generate_config_exe")) ]]; then
+  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 || ! -f "$tmux_exe" || ! -f "$wix_candle_exe" || ! -f "$wix_light_exe" || (-n "$piper_exe" && (! -f "$piper_exe" || ! -f "$piper_marker")) || (-n "$mailpit_exe" && ! -f "$mailpit_exe") || (-n "$ergo_exe" && ! -f "$ergo_exe") || (-n "$initdb_exe" && ! -f "$initdb_exe") || (-n "$dendrite_exe" && (! -f "$dendrite_exe" || ! -f "$generate_keys_exe" || ! -f "$generate_config_exe")) ]]; then
     run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
   fi
 }
@@ -406,6 +410,23 @@ activate_env() {
       return 1
     fi
   fi
+  # PostgreSQL: the multi-tenant dev mode needs `psql`, and the PostgreSQL
+  # cases in `crates/ah-local-db/tests/tenant_to_org_migration.rs` stand up an
+  # ephemeral cluster by shelling out to `initdb`, `pg_ctl` and `createdb`.
+  # The EnterpriseDB binary zip keeps its own `pgsql/` prefix, so `bin` is a
+  # sibling of `share` - which is exactly what the server expects when it
+  # resolves its share tree relative to the executable.
+  # Mirrors `nix/devshell.nix` `pkgs.postgresql_16`.
+  local postgresql_bin=""
+  if [[ -n "${DIY_POSTGRESQL_VERSION:-}" ]]; then
+    postgresql_bin="$install_root/postgresql/$DIY_POSTGRESQL_VERSION/pgsql/bin"
+    for exe in initdb.exe pg_ctl.exe psql.exe createdb.exe; do
+      if [[ ! -f "$postgresql_bin/$exe" ]]; then
+        echo "PostgreSQL $DIY_POSTGRESQL_VERSION missing $exe at $postgresql_bin/$exe" >&2
+        return 1
+      fi
+    done
+  fi
   local dendrite_bin=""
   if [[ -n "${DIY_DENDRITE_VERSION:-}" ]]; then
     dendrite_bin="$install_root/dendrite/$DIY_DENDRITE_VERSION"
@@ -484,6 +505,9 @@ activate_env() {
   fi
   if [[ -n "$ergo_bin" ]]; then
     path_entries+=("$ergo_bin")
+  fi
+  if [[ -n "$postgresql_bin" ]]; then
+    path_entries+=("$postgresql_bin")
   fi
   if [[ -n "$dendrite_bin" ]]; then
     path_entries+=("$dendrite_bin")

@@ -4898,15 +4898,37 @@ mod change_point_resolution_tests {
             log.hint()
         );
 
-        // Exercise the exact helper used by the resume matrix: 0.144.1 is a
-        // redundant pruned archive and resolves to change-point 0.144.0.
+        // Exercise the exact helper used by the resume matrix on a codex
+        // version that has NO archive of its own: 0.142.0 sits between the
+        // change points 0.140.0 and 0.144.0, so it must resolve DOWN to
+        // 0.140.0 — the newest captured schema at or below it.
+        //
+        // This used to probe 0.144.1, which was then an uncaptured version
+        // resolving to 0.144.0. It has since been captured in its own right
+        // (its `tools.json` genuinely differs from 0.144.0's — same four
+        // tools, different schemas), so it is a change point now and resolves
+        // to itself. Probing it would no longer test resolution at all, hence
+        // the move to a version that really is uncaptured.
+        let dir = require_agent_archive_dir("codex", "0.142.0")
+            .unwrap_or_else(|error| panic!("{error:#}; {}", log.hint()));
+        log.record(format_args!("codex 0.142.0 -> {}", dir.display()));
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            "0.140.0",
+            "{}",
+            log.hint()
+        );
+
+        // ...and the newly captured 0.144.1 resolves to ITSELF, which is what
+        // makes the assertion above a real resolution test rather than an
+        // accident of the corpus.
         let dir = require_agent_archive_dir("codex", "0.144.1")
             .unwrap_or_else(|error| panic!("{error:#}; {}", log.hint()));
         log.record(format_args!("codex 0.144.1 -> {}", dir.display()));
         assert_eq!(
             dir.file_name().unwrap().to_string_lossy(),
-            "0.144.0",
-            "{}",
+            "0.144.1",
+            "0.144.1 has its own captured archive and must resolve to itself; {}",
             log.hint()
         );
 

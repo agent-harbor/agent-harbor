@@ -56,6 +56,57 @@ fn repo_root() -> PathBuf {
     p
 }
 
+fn active_fuse_allow_other_directives(text: &str) -> usize {
+    text.lines()
+        .filter(|line| {
+            let directive = line.split_once('#').map_or(*line, |(before, _)| before);
+            directive.trim() == "user_allow_other"
+        })
+        .count()
+}
+
+fn docker_run_block_containing(dockerfile: &str, needle: &str, source: &Path) -> String {
+    let lines: Vec<&str> = dockerfile.lines().collect();
+    let needle_index = lines
+        .iter()
+        .position(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("expected {needle:?} in {}", source.display()));
+    let start = (0..=needle_index)
+        .rev()
+        .find(|index| lines[*index].trim_start().starts_with("RUN "))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected a Docker RUN instruction before {needle:?} in {}",
+                source.display()
+            )
+        });
+    let mut end = start;
+    while lines[end].trim_end().ends_with('\\') {
+        end += 1;
+        assert!(
+            end < lines.len(),
+            "unterminated Docker RUN instruction in {}",
+            source.display()
+        );
+    }
+    assert!(
+        end >= needle_index,
+        "{needle:?} must be part of one Docker RUN instruction in {}",
+        source.display()
+    );
+
+    let block = lines[start..=end].join("\n");
+    block
+        .strip_prefix("RUN ")
+        .unwrap_or_else(|| {
+            panic!(
+                "RUN instruction in {} has unexpected indentation",
+                source.display()
+            )
+        })
+        .to_owned()
+}
+
 struct AhTestGuestResourceProfile {
     cpus: u32,
     memory_mb: u32,
@@ -105,15 +156,19 @@ fn parse_nix_let_u32(text: &str, binding: &str, source: &Path) -> u32 {
 
 fn write_fake_executable(dir: &Path, name: &str) {
     let path = dir.join(name);
-    fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap_or_else(|error| {
+    write_executable_script(&path, "#!/bin/sh\nexit 0\n");
+}
+
+fn write_executable_script(path: &Path, contents: &str) {
+    fs::write(path, contents).unwrap_or_else(|error| {
         panic!(
-            "failed to write fake executable {}: {error}",
+            "failed to write executable fixture {}: {error}",
             path.display()
         )
     });
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap_or_else(|error| {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap_or_else(|error| {
         panic!(
-            "failed to chmod fake executable {}: {error}",
+            "failed to chmod executable fixture {}: {error}",
             path.display()
         )
     });
@@ -1000,8 +1055,9 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
         "starting-point stage must honor the configured Nix devshell warmed by the Layer-3 recipe"
     );
     assert!(
-        common.contains("ah_project_verify_cached_devshell_agent_clis")
-            && common.contains("cached agent devshell cannot resolve $cmd")
+        common.contains("ah_project_verify_devshell_agent_clis")
+            && common.contains("ah_project_verify_cached_devshell_agent_clis")
+            && common.contains("$AH_PROJECT_DEVSHELL_COMMAND_SURFACE cannot resolve $cmd")
             && common.contains("ah_project_install_cached_devshell_tool_shims")
             && common.contains("$HOME/.local/state/nix/profile/bin")
             && common.contains("cached agent devshell sanitized PATH cannot resolve $cmd")
@@ -1009,7 +1065,7 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
             && common.contains("cargo-sort")
             && common.contains("markdownlint-cli2")
             && common.contains("taplo"),
-        "shared project helper must fail image materialization when the cached agent devshell or Codex's sanitized tool PATH cannot resolve reviewer agent CLIs, test-runner tools, fast search tools, and review-time hook tools"
+        "shared project helper must fail image materialization when the active development shell or Codex's sanitized tool PATH cannot resolve reviewer agent CLIs, test-runner tools, fast search tools, and review-time hook tools"
     );
     let devshell = std::fs::read_to_string(repo.join("nix").join("devshell.nix"))
         .expect("read nix/devshell.nix");
@@ -1492,6 +1548,238 @@ ah_project_run_devshell_command true
         log.contains("args=true"),
         "helper should preserve command arguments for the cached wrapper; log={log:?}"
     );
+}
+
+#[test]
+fn agent_harbor_bootstrap_final_verification_prefers_cached_devshell_with_direct_fallback() {
+    let repo = repo_root();
+    let stages = repo.join("scripts").join("dev-vm").join("stages");
+    let common_script = stages.join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let project_dir = temp.path().join("project");
+    let devshell_bin_dir = temp.path().join("devshell-bin");
+    fs::create_dir_all(&project_dir).expect("create project fixture dir");
+    fs::create_dir_all(&devshell_bin_dir).expect("create devshell fixture bin dir");
+    write_fake_required_review_devshell_tools_except(&devshell_bin_dir, None);
+    write_fake_executable(&devshell_bin_dir, "true");
+
+    let host_path = std::env::var_os("PATH").unwrap_or_default();
+    let host_path_without_cached_wrapper = std::env::split_paths(&host_path)
+        .filter(|dir| !dir.join("ah-agent-devshell-exec").is_file())
+        .collect::<Vec<_>>();
+    let host_path_without_cached_wrapper =
+        std::env::join_paths(host_path_without_cached_wrapper).expect("join fixture PATH");
+
+    let cached_wrapper = r#"#!/usr/bin/env bash
+set -euo pipefail
+{
+  printf 'cached|shell=%s|args=' "${AH_AGENT_NIX_DEVSHELL:-}"
+  printf '%q ' "$@"
+  printf '\n'
+  printf 'cached|required=%s\n' "${AH_PROJECT_CACHED_DEVSHELL_REQUIRED_COMMANDS:-}"
+} >>"${AH_TEST_BOOTSTRAP_INVOCATION_LOG:?}"
+
+bash_path="${BASH:-}"
+if [[ "$bash_path" != /* ]]; then
+  bash_path="$(command -v bash)"
+fi
+if [[ "${1:-}" == "bash" ]]; then
+  shift
+  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}" exec "$bash_path" "$@"
+fi
+PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}" exec "$@"
+"#;
+    let fake_nix = r#"#!/usr/bin/env bash
+set -euo pipefail
+{
+  printf 'nix|args='
+  printf '%q ' "$@"
+  printf '\n'
+  printf 'nix|required=%s\n' "${AH_PROJECT_CACHED_DEVSHELL_REQUIRED_COMMANDS:-}"
+} >>"${AH_TEST_BOOTSTRAP_INVOCATION_LOG:?}"
+
+if [[ "${AH_TEST_EXPECT_NO_NIX:-0}" == "1" ]]; then
+  echo "FAIL: final verification called nix despite a cached devshell wrapper" >&2
+  exit 86
+fi
+
+found_command=0
+while [[ "$#" -gt 0 ]]; do
+  if [[ "$1" == "--command" ]]; then
+    shift
+    found_command=1
+    break
+  fi
+  shift
+done
+if [[ "$found_command" != "1" || "$#" -eq 0 ]]; then
+  echo "FAIL: fake nix expected a develop --command invocation" >&2
+  exit 64
+fi
+
+bash_path="${BASH:-}"
+if [[ "$bash_path" != /* ]]; then
+  bash_path="$(command -v bash)"
+fi
+if [[ "${1:-}" == "bash" ]]; then
+  shift
+  PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}" exec "$bash_path" "$@"
+fi
+PATH="${AH_TEST_FAKE_DEVSHELL_PATH:?}" exec "$@"
+"#;
+
+    let bootstrap_cases = [
+        (
+            "linux_vm",
+            stages.join("agent-harbor-linux-vm-bootstrap.sh"),
+            "echo \">>> [Linux VM bootstrap] verification\" >&2",
+        ),
+        (
+            "devcontainer",
+            stages.join("agent-harbor-devcontainer-bootstrap.sh"),
+            "echo \">>> [SC28 bootstrap] verification\" >&2",
+        ),
+    ];
+    let mut results = Vec::new();
+    let mut evidence = String::new();
+
+    for (substrate, script_path, verification_marker) in bootstrap_cases {
+        let script = fs::read_to_string(&script_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", script_path.display()));
+        let marker_offset = script.find(verification_marker).unwrap_or_else(|| {
+            panic!(
+                "{} must contain final verification marker {verification_marker:?}",
+                script_path.display()
+            )
+        });
+        let verification_block = &script[marker_offset..];
+        let block_path = temp.path().join(format!("{substrate}-final-verification.sh"));
+        fs::write(&block_path, verification_block)
+            .unwrap_or_else(|error| panic!("write {}: {error}", block_path.display()));
+        evidence.push_str(&format!(
+            "=== {substrate} inspected final verification block ===\n{verification_block}\n"
+        ));
+
+        for cached in [true, false] {
+            let mode = if cached { "cached" } else { "direct-fallback" };
+            let bin_dir = temp.path().join(format!("{substrate}-{mode}-bin"));
+            fs::create_dir_all(&bin_dir).expect("create bootstrap fixture bin dir");
+            write_executable_script(&bin_dir.join("nix"), fake_nix);
+            if cached {
+                write_executable_script(&bin_dir.join("ah-agent-devshell-exec"), cached_wrapper);
+            }
+
+            let invocation_log = temp.path().join(format!("{substrate}-{mode}-invocations.log"));
+            let path = std::env::join_paths(
+                std::iter::once(bin_dir.clone())
+                    .chain(std::env::split_paths(&host_path_without_cached_wrapper)),
+            )
+            .expect("construct bootstrap fixture PATH");
+            let output = Command::new("bash")
+                .arg("-c")
+                .arg(
+                    r#"
+set -euo pipefail
+source "$1"
+BASE_FLAVOR=nixos
+NIX_REQUIRED=1
+source "$2"
+"#,
+                )
+                .arg("--")
+                .arg(&common_script)
+                .arg(&block_path)
+                .current_dir(&project_dir)
+                .env("PATH", path)
+                .env("AH_NIX_DEVSHELL", "ci")
+                .env("AH_PROJECT_NIX_USE_SUDO", "0")
+                .env("AH_PROJECT_NIX_RETRY_ATTEMPTS", "1")
+                .env("AH_PROJECT_CODEX_SANITIZED_PATH", &devshell_bin_dir)
+                .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
+                .env("AH_TEST_BOOTSTRAP_INVOCATION_LOG", &invocation_log)
+                .env("AH_TEST_EXPECT_NO_NIX", if cached { "1" } else { "0" })
+                .output()
+                .unwrap_or_else(|error| {
+                    panic!("run {substrate} final verification in {mode} mode: {error}")
+                });
+            let invocations = fs::read_to_string(&invocation_log).unwrap_or_default();
+            evidence.push_str(&format!(
+                "=== {substrate} {mode} execution ===\nstatus: {}\nstdout:\n{}\nstderr:\n{}\ninvocations:\n{}\n",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                invocations
+            ));
+            results.push((substrate, mode, cached, output, invocations));
+        }
+    }
+
+    let evidence_log = write_test_evidence_log(
+        "agent_harbor_bootstrap_final_verification_prefers_cached_devshell_with_direct_fallback",
+        evidence.as_bytes(),
+    );
+    let expected_commands = REQUIRED_REVIEW_DEVSHELL_TOOLS.to_vec();
+
+    for (substrate, mode, cached, output, invocations) in results {
+        assert!(
+            output.status.success(),
+            "{substrate} final verification failed in {mode} mode; full evidence written to {}",
+            evidence_log.display()
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("development environment: usable"),
+            "{substrate} {mode} verification did not complete the true probe; full evidence written to {}",
+            evidence_log.display()
+        );
+
+        let invocation_kind = if cached { "cached" } else { "nix" };
+        let command_invocations = invocations
+            .lines()
+            .filter(|line| {
+                if cached {
+                    line.starts_with("cached|shell=") && line.contains("|args=")
+                } else {
+                    line.starts_with("nix|args=")
+                }
+            })
+            .count();
+        assert_eq!(
+            command_invocations,
+            2,
+            "{substrate} {mode} must run true and required-tool verification through {invocation_kind}; full evidence written to {}",
+            evidence_log.display()
+        );
+        let verified_command_sets = invocations
+            .lines()
+            .filter_map(|line| line.strip_prefix(&format!("{invocation_kind}|required=")))
+            .map(|commands| commands.split_whitespace().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert!(
+            verified_command_sets.iter().any(|commands| commands == &expected_commands),
+            "{substrate} {mode} did not inspect the complete required tool set; full evidence written to {}",
+            evidence_log.display()
+        );
+
+        if cached {
+            assert!(
+                !invocations.lines().any(|line| line.starts_with("nix|")),
+                "{substrate} final verification must not call nix when the cached wrapper exists; full evidence written to {}",
+                evidence_log.display()
+            );
+            assert!(
+                stderr.contains("verifying cached agent devshell shims on Codex sanitized PATH"),
+                "{substrate} cached verification must retain sanitized-path shim checks; full evidence written to {}",
+                evidence_log.display()
+            );
+        } else {
+            assert!(
+                stderr.contains("verifying development shell command surface"),
+                "{substrate} fallback must explicitly verify the direct development shell; full evidence written to {}",
+                evidence_log.display()
+            );
+        }
+    }
 }
 
 #[test]
@@ -3956,6 +4244,368 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
 }
 
 #[test]
+fn production_devcontainer_and_ubuntu_images_normalize_fuse_allow_other() {
+    let repo = repo_root();
+    let sc28_path = repo.join("nix/sc28-devcontainer-images.nix");
+    let sc28 = fs::read_to_string(&sc28_path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", sc28_path.display()));
+    let fuse_heredoc = sc28
+        .split_once("cat >$out/etc/fuse.conf <<'FUSE_CONF'\n")
+        .and_then(|(_, rest)| rest.split_once("\n        FUSE_CONF"))
+        .map(|(body, _)| body)
+        .unwrap_or_else(|| {
+            panic!(
+                "{} must materialize /etc/fuse.conf in its immutable runtime files",
+                sc28_path.display()
+            )
+        });
+    assert_eq!(
+        active_fuse_allow_other_directives(fuse_heredoc),
+        1,
+        "the pure-Nix devcontainer rootfs must contain exactly one active user_allow_other directive"
+    );
+    assert!(
+        sc28.contains("chmod 0444 $out/etc/fuse.conf")
+            && sc28.contains("runtimeFiles")
+            && sc28.contains("contents = lib.unique ("),
+        "the pure-Nix devcontainer must install the immutable fuse.conf through runtimeFiles"
+    );
+
+    for (label, relative_path) in [
+        (
+            "nix_on_ubuntu_devcontainer",
+            "packaging/devcontainers/nix-on-ubuntu-base/Dockerfile",
+        ),
+        (
+            "ubuntu_devcontainer",
+            "packaging/devcontainers/ubuntu-base/Dockerfile",
+        ),
+        (
+            "ubuntu_vm_cloud_image",
+            "packaging/sc27-base-images/ubuntu/Dockerfile",
+        ),
+    ] {
+        let source = repo.join(relative_path);
+        let dockerfile = fs::read_to_string(&source)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", source.display()));
+        let run_block = docker_run_block_containing(&dockerfile, "touch /etc/fuse.conf", &source);
+        assert!(
+            run_block.contains("printf '%s\\n' user_allow_other >>/etc/fuse.conf")
+                && run_block.contains("'/^[[:space:]]*user_allow_other[[:space:]]*$/d'")
+                && run_block.contains("'/^[[:space:]]*user_allow_other[[:space:]]*#/d'"),
+            "{relative_path} must remove active duplicates and append one canonical directive"
+        );
+
+        let temp = tempfile::tempdir().expect("create fuse.conf test directory");
+        let fuse_conf = temp.path().join("fuse.conf");
+        let first_result = temp.path().join("fuse.conf.first");
+        fs::write(
+            &fuse_conf,
+            "# distro default\n  # user_allow_other\nuser_allow_other\n  user_allow_other # duplicate\nmount_max = 42\n",
+        )
+        .expect("write representative distro fuse.conf");
+
+        let testable_block = run_block.replace("/etc/fuse.conf", "\"${AH_TEST_FUSE_CONF}\"");
+        let script = format!(
+            "set -euo pipefail\n{testable_block}\ncp -- \"$AH_TEST_FUSE_CONF\" \"$AH_TEST_FIRST_RESULT\"\n{testable_block}\ncmp -- \"$AH_TEST_FIRST_RESULT\" \"$AH_TEST_FUSE_CONF\"\ncat -- \"$AH_TEST_FUSE_CONF\"\n"
+        );
+        let output = Command::new("bash")
+            .args(["-c", &script])
+            .env("AH_TEST_FUSE_CONF", &fuse_conf)
+            .env("AH_TEST_FIRST_RESULT", &first_result)
+            .output()
+            .unwrap_or_else(|error| panic!("failed to execute {relative_path} RUN block: {error}"));
+        let log = write_test_log(&format!("{label}_fuse_allow_other"), &output);
+        assert!(
+            output.status.success(),
+            "{relative_path} FUSE normalization must be portable and byte-idempotent; full output written to {}",
+            log.display()
+        );
+
+        let normalized = fs::read_to_string(&fuse_conf).expect("read normalized fuse.conf");
+        assert_eq!(
+            active_fuse_allow_other_directives(&normalized),
+            1,
+            "{relative_path} must leave exactly one active user_allow_other directive; see {}",
+            log.display()
+        );
+        assert!(
+            normalized.contains("  # user_allow_other")
+                && normalized.contains("mount_max = 42")
+                && normalized.ends_with("user_allow_other\n"),
+            "{relative_path} must preserve unrelated/commented policy and append the canonical directive; see {}",
+            log.display()
+        );
+    }
+}
+
+#[test]
+fn production_nixos_guest_evaluates_active_fuse_allow_other() {
+    let repo = repo_root();
+    let output = Command::new("nix")
+        .arg("eval")
+        .arg("--json")
+        .arg("--apply")
+        .arg(
+            r#"cfg: {
+  enabled = cfg.programs.fuse.userAllowOther;
+  fuseConf = cfg.environment.etc."fuse.conf".text;
+}"#,
+        )
+        .arg(".#nixosConfigurations.ah-linux-nixos-base-qemu-x86_64-linux.config")
+        .current_dir(&repo)
+        .output()
+        .expect("evaluate production QEMU NixOS FUSE configuration");
+    let log = write_test_log(
+        "production_nixos_guest_evaluates_active_fuse_allow_other",
+        &output,
+    );
+    assert!(
+        output.status.success(),
+        "production QEMU NixOS FUSE configuration failed to evaluate; full output written to {}",
+        log.display()
+    );
+
+    let evaluated: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "NixOS FUSE evaluation did not return JSON ({error}); see {}",
+                log.display()
+            )
+        });
+    assert_eq!(
+        evaluated["enabled"],
+        true,
+        "the production NixOS image must enable programs.fuse.userAllowOther; see {}",
+        log.display()
+    );
+    let fuse_conf = evaluated["fuseConf"].as_str().expect("evaluated fuse.conf is a string");
+    assert_eq!(
+        active_fuse_allow_other_directives(fuse_conf),
+        1,
+        "the generated production /etc/fuse.conf must contain exactly one active user_allow_other directive; got {fuse_conf:?}; see {}",
+        log.display()
+    );
+}
+
+#[test]
+fn production_webui_csr_builds_offline_with_complete_yarn_cache() {
+    let repo = repo_root();
+    let derivation_output = Command::new("nix")
+        .args(["derivation", "show", ".#webui-csr", ".#webui-csr-deps"])
+        .current_dir(&repo)
+        .output()
+        .expect("evaluate the production WebUI CSR derivations");
+    let build_output = Command::new("nix")
+        .args(["build", "--no-link", ".#webui-csr", ".#webui-csr-deps"])
+        .current_dir(&repo)
+        .output()
+        .expect("build the production WebUI CSR and its Yarn cache");
+    let mut evidence = Vec::new();
+    for (label, output) in [
+        ("nix derivation show", &derivation_output),
+        ("nix build", &build_output),
+    ] {
+        evidence.extend_from_slice(
+            format!("{label}\nstatus: {}\n\nstdout:\n", output.status).as_bytes(),
+        );
+        evidence.extend_from_slice(&output.stdout);
+        evidence.extend_from_slice(b"\n\nstderr:\n");
+        evidence.extend_from_slice(&output.stderr);
+        evidence.extend_from_slice(b"\n\n");
+    }
+    let log = write_test_evidence_log(
+        "production_webui_csr_builds_offline_with_complete_yarn_cache",
+        &evidence,
+    );
+    assert!(
+        derivation_output.status.success(),
+        "production WebUI CSR derivations must evaluate; full output written to {}",
+        log.display()
+    );
+    assert!(
+        build_output.status.success(),
+        "production WebUI CSR must build from the pinned offline Yarn cache; full output written to {}",
+        log.display()
+    );
+
+    let derivations: serde_json::Value = serde_json::from_slice(&derivation_output.stdout)
+        .unwrap_or_else(|error| {
+            panic!(
+                "nix derivation show did not return JSON ({error}); see {}",
+                log.display()
+            )
+        });
+    let derivations = derivations.as_object().unwrap_or_else(|| {
+        panic!(
+            "nix derivation show must return a JSON object; see {}",
+            log.display()
+        )
+    });
+    let find_derivation_env = |name: &str| {
+        derivations
+            .values()
+            .find_map(|derivation| {
+                let env = derivation.get("env")?.as_object()?;
+                (env.get("name")?.as_str()? == name).then_some(env)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "nix derivation show omitted {name}; full output written to {}",
+                    log.display()
+                )
+            })
+    };
+    let csr_env = find_derivation_env("ah-webui-csr");
+    let deps_env = find_derivation_env("ah-webui-csr-deps");
+    let build_phase = csr_env
+        .get("buildPhase")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("CSR derivation omitted buildPhase; see {}", log.display()));
+    let offline_export =
+        build_phase.find("export YARN_ENABLE_NETWORK=false").unwrap_or_else(|| {
+            panic!(
+                "the evaluated production CSR build phase must disable Yarn network access; see {}",
+                log.display()
+            )
+        });
+    let yarn_install = build_phase.find("yarn install --immutable").unwrap_or_else(|| {
+        panic!(
+            "the evaluated production CSR build phase must install immutable dependencies; see {}",
+            log.display()
+        )
+    });
+    assert!(
+        offline_export < yarn_install,
+        "the production CSR build must disable Yarn network access before installation; see {}",
+        log.display()
+    );
+    assert!(
+        !csr_env.contains_key("outputHash"),
+        "the CSR bundle must remain a normal sandboxed derivation, not a network-capable fixed-output derivation; see {}",
+        log.display()
+    );
+    assert_eq!(
+        deps_env.get("outputHashMode").and_then(serde_json::Value::as_str),
+        Some("recursive"),
+        "the Yarn cache must use a recursive fixed-output hash; see {}",
+        log.display()
+    );
+    let csr_path = PathBuf::from(
+        csr_env.get("out").and_then(serde_json::Value::as_str).unwrap_or_else(|| {
+            panic!(
+                "CSR derivation omitted its output path; see {}",
+                log.display()
+            )
+        }),
+    );
+    let deps_path = PathBuf::from(
+        deps_env.get("out").and_then(serde_json::Value::as_str).unwrap_or_else(|| {
+            panic!(
+                "CSR dependency derivation omitted its output path; see {}",
+                log.display()
+            )
+        }),
+    );
+
+    let index_path = csr_path.join("index.html");
+    let index = fs::read_to_string(&index_path).unwrap_or_else(|error| {
+        panic!(
+            "production CSR output is missing readable {}: {error}; see {}",
+            index_path.display(),
+            log.display()
+        )
+    });
+    let entrypoint = index
+        .split("src=\"")
+        .skip(1)
+        .filter_map(|tail| tail.split_once('"').map(|(src, _)| src))
+        .find(|src| src.starts_with("/assets/") && src.ends_with(".js"))
+        .unwrap_or_else(|| {
+            panic!(
+                "production CSR index must reference a generated JavaScript entrypoint; see {}",
+                log.display()
+            )
+        });
+    let entrypoint_path = csr_path.join(entrypoint.trim_start_matches('/'));
+    let entrypoint_size = fs::metadata(&entrypoint_path)
+        .unwrap_or_else(|error| {
+            panic!(
+                "production CSR entrypoint {} is missing: {error}; see {}",
+                entrypoint_path.display(),
+                log.display()
+            )
+        })
+        .len();
+    assert!(
+        entrypoint_size > 0,
+        "production CSR JavaScript entrypoint must not be empty; see {}",
+        log.display()
+    );
+    fn output_tree_stats(path: &Path) -> std::io::Result<(usize, u64)> {
+        let mut files = 0;
+        let mut bytes = 0;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                let (child_files, child_bytes) = output_tree_stats(&entry.path())?;
+                files += child_files;
+                bytes += child_bytes;
+            } else if metadata.is_file() {
+                files += 1;
+                bytes += metadata.len();
+            }
+        }
+        Ok((files, bytes))
+    }
+    let (bundle_files, bundle_bytes) = output_tree_stats(&csr_path).unwrap_or_else(|error| {
+        panic!(
+            "failed to inspect production CSR output {}: {error}; see {}",
+            csr_path.display(),
+            log.display()
+        )
+    });
+    assert!(
+        bundle_files >= 10 && bundle_bytes >= 1024 * 1024,
+        "production CSR bundle must be nontrivial, found {bundle_files} files totaling {bundle_bytes} bytes; see {}",
+        log.display()
+    );
+
+    let yaml_archives: Vec<PathBuf> = fs::read_dir(&deps_path)
+        .unwrap_or_else(|error| {
+            panic!(
+                "failed to inspect production Yarn cache {}: {error}; see {}",
+                deps_path.display(),
+                log.display()
+            )
+        })
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with("yaml-npm-2.9.0-") && name.ends_with(".zip")
+            })
+        })
+        .collect();
+    assert_eq!(
+        yaml_archives.len(),
+        1,
+        "production Yarn cache must contain exactly one yaml@2.9.0 archive, found {yaml_archives:?}; see {}",
+        log.display()
+    );
+    let yaml_size = fs::metadata(&yaml_archives[0])
+        .unwrap_or_else(|error| panic!("failed to stat {}: {error}", yaml_archives[0].display()))
+        .len();
+    assert!(
+        yaml_size >= 1024,
+        "yaml@2.9.0 cache archive must not be empty; see {}",
+        log.display()
+    );
+}
+
+#[test]
 fn nixos_aarch64_base_embeds_aarch64_remote_session_daemon() {
     let repo = repo_root();
     let output = Command::new("nix")
@@ -4575,6 +5225,15 @@ fn create_git_bundle_for_test(repo: &Path, bundle: &Path, commit: &str) {
 }
 
 fn write_test_log(label: &str, output: &std::process::Output) -> PathBuf {
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("status: {}\n\nstdout:\n", output.status).as_bytes());
+    body.extend_from_slice(&output.stdout);
+    body.extend_from_slice(b"\n\nstderr:\n");
+    body.extend_from_slice(&output.stderr);
+    write_test_evidence_log(label, &body)
+}
+
+fn write_test_evidence_log(label: &str, body: &[u8]) -> PathBuf {
     let safe_label = label.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4583,11 +5242,6 @@ fn write_test_log(label: &str, output: &std::process::Output) -> PathBuf {
     let log_dir = repo_root().join("target").join("test-logs");
     fs::create_dir_all(&log_dir).expect("create test log dir");
     let log_path = log_dir.join(format!("{safe_label}-{}-{now}.log", std::process::id()));
-    let mut body = Vec::new();
-    body.extend_from_slice(format!("status: {}\n\nstdout:\n", output.status).as_bytes());
-    body.extend_from_slice(&output.stdout);
-    body.extend_from_slice(b"\n\nstderr:\n");
-    body.extend_from_slice(&output.stderr);
     fs::write(&log_path, body).expect("write test log");
     log_path
 }

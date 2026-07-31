@@ -44,6 +44,16 @@ RUN apt-get update \
         sudo \
     && rm -rf /var/lib/apt/lists/*
 
+# AgentFS mounts use `allow_other`. Normalize the policy rather than editing a
+# distro-specific commented default so rebuilding this layer stays idempotent.
+RUN set -eux; \
+    touch /etc/fuse.conf; \
+    sed -i \
+        -e '/^[[:space:]]*user_allow_other[[:space:]]*$/d' \
+        -e '/^[[:space:]]*user_allow_other[[:space:]]*#/d' \
+        /etc/fuse.conf; \
+    printf '%s\n' user_allow_other >>/etc/fuse.conf
+
 # These default to the public endpoints. Override with --build-arg
 # for offline / test builds. The install.sh entry point switches to
 # the native package manager path when --native is given and forwards

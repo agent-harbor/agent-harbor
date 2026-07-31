@@ -163,6 +163,42 @@ def extract_timings(
     return result
 
 
+def extract_prepopulate_ms(stdout: str) -> float:
+    """Total milliseconds a script spent PRE-POPULATING its build cache.
+
+    The `warm-overlay` cache mode (see `--cache-modes`) requires a host-side
+    cache to exist before the measured work starts. Filling it is setup, not
+    the thing under test, so `lib-ah-snapshot.sh`'s
+    `ah_prepopulate_begin`/`ah_prepopulate_end` bracket it and emit:
+
+        AH_BENCH_PREPOPULATE_END elapsed=12.345 elapsed_ms=12345
+
+    The harness subtracts this from the measured `command` time, so a
+    `cold` cell and a `warm-overlay` cell remain directly comparable: both
+    report only the build itself. Multiple brackets accumulate. Returns 0.0
+    when the script emitted none (every pre-existing script, and every
+    `cold` cell).
+    """
+    import re
+
+    total = 0.0
+    marker = re.compile(
+        r'^AH_BENCH_PREPOPULATE_END\s+elapsed=(\S+)(?:\s+elapsed_ms=(\d+))?'
+    )
+    for line in stdout.splitlines():
+        m = marker.match(line)
+        if not m:
+            continue
+        if m.group(2) is not None:
+            total += float(m.group(2))
+        else:
+            try:
+                total += float(m.group(1)) * 1000.0
+            except ValueError:
+                pass
+    return total
+
+
 def extract_script_phases(
     stdout: str,
 ) -> tuple[dict[str, float], dict[str, int], dict[str, dict[str, object]]]:

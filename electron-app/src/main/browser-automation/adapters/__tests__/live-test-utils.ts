@@ -197,7 +197,7 @@ function getChromiumPath(): string {
 
   try {
     return execSync('which chromium', { encoding: 'utf-8' }).trim();
-  } catch (error) {
+  } catch {
     // Try 'chromium-browser' as fallback (common on Debian/Ubuntu)
     try {
       return execSync('which chromium-browser', { encoding: 'utf-8' }).trim();

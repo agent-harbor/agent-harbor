@@ -87,6 +87,58 @@ print(total)
 ' 2>/dev/null || true
 }
 
+# ── Unmeasured cache pre-population ──────────────────────────────────────
+#
+# `--cache-modes warm-overlay` needs a host-side build cache to exist BEFORE
+# the measured work starts, so the sandbox can be handed it as `--overlay
+# <dir>` (the "Overlay-backed cache" class in
+# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §5.2: reads fall
+# through to the host cache, writes copy up into the session upper and are
+# discarded at teardown).
+#
+# Filling that cache is SETUP, not the thing under test. Bracket it with these
+# helpers and the harness subtracts the elapsed time from the measured
+# `command`, so a `cold` cell and a `warm-overlay` cell stay directly
+# comparable — both report only the build itself, and the warm cell's win
+# shows up as a smaller build time rather than being cancelled out by the cost
+# of creating the cache.
+#
+# Deliberately NOT a phase: phases are the measurement, and nesting setup
+# inside one would corrupt exactly the number this exists to protect.
+#
+#   ah_prepopulate_begin
+#   ... work that fills "$AH_BENCH_CACHE_DIR" ...
+#   ah_prepopulate_end
+_ah_bench_prepopulate_start_ns=""
+
+ah_prepopulate_begin() {
+  if [ -n "$_ah_bench_prepopulate_start_ns" ]; then
+    printf '
+=== prepopulate: already active — ignoring nested begin ===
+' >&2
+    return 0
+  fi
+  _ah_bench_prepopulate_start_ns=$(_ah_bench_now_ns)
+  printf '
+=== prepopulate: begin (NOT measured) ===
+' >&2
+}
+
+ah_prepopulate_end() {
+  if [ -z "$_ah_bench_prepopulate_start_ns" ]; then
+    return 0
+  fi
+  local now elapsed_ms elapsed_s
+  now=$(_ah_bench_now_ns)
+  elapsed_ms=$(((now - _ah_bench_prepopulate_start_ns) / 1000000))
+  elapsed_s=$(python3 -c "print(f'{${elapsed_ms}/1000:.3f}')" 2>/dev/null || echo "$elapsed_ms")
+  _ah_bench_prepopulate_start_ns=""
+  printf 'AH_BENCH_PREPOPULATE_END elapsed=%s elapsed_ms=%s
+' "$elapsed_s" "$elapsed_ms"
+  printf '=== prepopulate: end (%s s, excluded from measurement) ===
+' "$elapsed_s" >&2
+}
+
 # ah_phase_begin <name>
 # Records the start time of a phase and emits the AH_BENCH_PHASE_START marker.
 #

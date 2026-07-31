@@ -90,3 +90,37 @@ while IFS= read -r line; do
     exit 1
   fi
 done <"$python_tools_lock"
+
+# PostgreSQL must be the same MAJOR version on both provisioning paths, so the
+# migration tests in `crates/ah-local-db/tests/tenant_to_org_migration.rs`
+# exercise the same server whether they run in the Nix dev shell (Linux/macOS)
+# or the Windows DIY toolchain. The Windows pin is EnterpriseDB's asset id
+# ("<postgres-version>-<edb-build>", e.g. 16.14-1); Nix pins the nixpkgs
+# attribute `pkgs.postgresql_<major>`.
+devshell_nix="$repo_root/nix/devshell.nix"
+if [[ ! -f "$devshell_nix" ]]; then
+  echo "Missing Nix devshell at $devshell_nix" >&2
+  exit 1
+fi
+
+postgresql_version="$(get_env_value DIY_POSTGRESQL_VERSION)"
+postgresql_sha="$(get_env_value POSTGRESQL_SHA256_WINDOWS_X64)"
+if [[ ! "$postgresql_version" =~ ^([0-9]+)\.[0-9]+-[0-9]+$ ]]; then
+  echo "DIY_POSTGRESQL_VERSION must look like <major>.<minor>-<edb-build>, got: $postgresql_version" >&2
+  exit 1
+fi
+postgresql_major="${BASH_REMATCH[1]}"
+if [[ ! "$postgresql_sha" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "POSTGRESQL_SHA256_WINDOWS_X64 must be a lowercase 64-char SHA256, got: $postgresql_sha" >&2
+  exit 1
+fi
+
+nix_postgresql_major="$(rg -o -N 'pkgs\.postgresql_([0-9]+)' -r '$1' "$devshell_nix" | head -n1 || true)"
+if [[ -z "$nix_postgresql_major" ]]; then
+  echo "Could not find pkgs.postgresql_<major> in $devshell_nix" >&2
+  exit 1
+fi
+if [[ "$postgresql_major" != "$nix_postgresql_major" ]]; then
+  echo "PostgreSQL major version mismatch: windows-diy=$postgresql_major (DIY_POSTGRESQL_VERSION=$postgresql_version) nix=$nix_postgresql_major" >&2
+  exit 1
+fi

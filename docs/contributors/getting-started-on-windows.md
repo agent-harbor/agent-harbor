@@ -120,6 +120,22 @@ source ./scripts/windows-devenv/env.sh
   prepends it to `PATH` (`CC`/`CXX` default to `clang-cl`).
 - DIY installs the WinFsp driver (required for AgentFS filesystem
   hosting). The MSI installation triggers a UAC elevation prompt.
+- DIY installs the test-fixture services that the Nix dev-shell provides,
+  so the same integration tests run on Windows:
+  - `mailpit` (Email-Channel fixtures) and `ergo` (IRC-Channel fixtures)
+  - `dendrite` / `generate-keys` / `generate-config` (Matrix-Channel
+    fixtures, built from source with the pinned Go toolchain)
+  - PostgreSQL server + client tools — `initdb`, `pg_ctl`, `psql`,
+    `createdb` and friends are put on `PATH` from
+    `$WINDOWS_DIY_INSTALL_ROOT\postgresql\<version>\pgsql\bin`. This is the
+    official PostgreSQL community Windows x64 binary zip from EnterpriseDB
+    (the headless counterpart of the interactive installer), pinned by
+    `DIY_POSTGRESQL_VERSION` and verified by SHA256. It backs the
+    multi-tenant development mode and the PostgreSQL cases in
+    `crates/ah-local-db/tests/tenant_to_org_migration.rs`, which stand up
+    their own ephemeral cluster. The major version is kept in lockstep with
+    `pkgs.postgresql_16` in `nix/devshell.nix`; the pre-commit hook
+    `verify-windows-toolchain-locks` fails if the two ever drift.
 - DIY bundles the AI coding-agent CLIs that the Nix dev-shell provides via
   `aiCodingAgents` so the same e2e tests run on Windows:
   - `opencode` / `opencode-local` (sst/opencode)

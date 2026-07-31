@@ -143,4 +143,12 @@ security-framework = "2.9"
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.52", features = ["Win32_Security_Credentials"] }
+windows = { version = "0.52", features = [
+  "Win32_Security_Credentials",
+  # `GetFileInformationByHandle` + `BY_HANDLE_FILE_INFORMATION` (which lives
+  # behind `Win32_Foundation`): the stable way to read a file's volume serial
+  # number and file index. See the `windows_by_handle` note in
+  # `src/session_watchers/recorder_ingest.rs`.
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+] }

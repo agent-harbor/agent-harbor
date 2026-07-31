@@ -68,9 +68,60 @@ if [ -n "${USERPROFILE-}" ]; then
   fi
   export USERPROFILE
 fi
-rm -rf "$repo_root/.bench-cache"
-nimcache_dir="$repo_root/.bench-cache/nimcache"
-mkdir -p "$nimcache_dir"
+# ── Build-cache mode (see `--cache-modes` in bench/ah_bench.py) ──────────
+#
+#   cold          (default, historical behaviour) The nimcache lives inside the
+#                 workspace and is wiped first, so every run is a from-scratch
+#                 build. Keeping it on the logical workspace path also means
+#                 bootstrapped artifacts record stable source identities rather
+#                 than ephemeral AgentFS backstore paths.
+#
+#   warm-overlay  The harness created a HOST-side cache directory and handed it
+#                 to the sandbox as `--overlay "$AH_BENCH_CACHE_DIR"`, so the
+#                 same path reads through to the host copy while writes copy up
+#                 into the session upper and are discarded at teardown. We point
+#                 the nimcache there and pre-populate it ONCE, bracketed by
+#                 ah_prepopulate_begin/end so the fill cost is excluded from the
+#                 measurement. Subsequent runs reuse it, which is precisely the
+#                 warm-build path the Overlay-backed cache class exists to serve.
+ah_bench_cache_mode="${AH_BENCH_CACHE_MODE:-cold}"
+case "$ah_bench_cache_mode" in
+warm-overlay)
+  if [ -z "${AH_BENCH_CACHE_DIR:-}" ]; then
+    echo "FATAL: AH_BENCH_CACHE_MODE=warm-overlay but AH_BENCH_CACHE_DIR is unset" >&2
+    exit 2
+  fi
+  nimcache_dir="$AH_BENCH_CACHE_DIR/nimcache"
+  mkdir -p "$nimcache_dir"
+  # Pre-populate only when the cache is empty; a populated overlay is the
+  # whole point of re-running this mode.
+  if [ -z "$(ls -A "$nimcache_dir" 2>/dev/null)" ]; then
+    ah_prepopulate_begin
+    # Compile a trivial program with the SAME flags the measured phases use,
+    # so the cache lands the shared runtime objects the real build will hit.
+    prepop_dir="$(mktemp -d)"
+    printf 'echo "cache warm"\n' >"$prepop_dir/ah_bench_prepopulate.nim"
+    if [ -x "$repo_root/bin/nim" ] || [ -x "$repo_root/bin/nim.exe" ]; then
+      prepop_nim="$repo_root/bin/nim"
+      [ -x "$prepop_nim" ] || prepop_nim="$repo_root/bin/nim.exe"
+      "$prepop_nim" c --hints:off --skipUserCfg --skipParentCfg \
+        --lib:"$repo_root/lib" --nimcache:"$nimcache_dir" \
+        "$prepop_dir/ah_bench_prepopulate.nim" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$prepop_dir"
+    ah_prepopulate_end
+  fi
+  ;;
+cold)
+  rm -rf "$repo_root/.bench-cache"
+  nimcache_dir="$repo_root/.bench-cache/nimcache"
+  mkdir -p "$nimcache_dir"
+  ;;
+*)
+  echo "FATAL: unknown AH_BENCH_CACHE_MODE='$ah_bench_cache_mode' (expected cold|warm-overlay)" >&2
+  exit 2
+  ;;
+esac
 
 # The nix dev shell exports BASH_ENV to the repository's nix override shim.
 # Compiler wrappers may spawn bash while this benchmark runs inside an AgentFS

@@ -47,7 +47,6 @@ function loadDatabaseSyncCtor(): DatabaseSyncCtor | null {
   }
   try {
     const req = createRequire(import.meta.url);
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
     const mod = req('node:sqlite') as { DatabaseSync?: DatabaseSyncCtor };
     cachedDatabaseSyncCtor = mod.DatabaseSync ?? null;
   } catch {
@@ -67,6 +66,7 @@ import {
   readFileSync,
   realpathSync,
   statSync,
+  type Stats,
 } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import vm from 'node:vm';
@@ -207,6 +207,11 @@ const DEFAULT_BROWSER_VIEWPORT_HEIGHT = 900;
 const MAX_BROWSER_VIEWPORT_DIMENSION = 8192;
 const MAX_AUTOMATION_SESSION_TIMEOUT_MS = 300_000;
 const MAX_SCRIPT_TIMEOUT_MS = 300_000;
+// Browser operations use the caller's exact script deadline. Give their typed
+// timeout errors a short window to settle before the temporary window closes
+// or the generic script watchdog fires. The RPC client has a larger transport
+// grace around this worker call.
+const SCRIPT_COMPLETION_GRACE_MS = 250;
 const MAX_SCRIPT_MEMORY_CAP_BYTES = 512 * 1024 * 1024;
 const MAX_LOGIN_TIMEOUT_SECS = 3600;
 const MAX_VERIFY_LOGIN_TIMEOUT_SECS = 300;
@@ -1641,7 +1646,7 @@ export class AutomationRpcServer {
           this.closeBrowserInstanceById(instanceId).catch((error: unknown) => {
             console.error(`[AutomationRpcServer] Error closing timed-out browser instance:`, error);
           });
-        }, timeout);
+        }, timeout + SCRIPT_COMPLETION_GRACE_MS);
       }
       return instance;
     } catch (error) {
@@ -1720,6 +1725,7 @@ export class AutomationRpcServer {
     let artifactBytes = 0;
     const timeoutMs = request.options?.timeoutMs ?? 60000;
     const memoryBaselineBytes = process.memoryUsage().rss;
+    let scriptWatchdog: ReturnType<typeof setTimeout> | undefined;
     const pushEvent = (event: Omit<BrowserRunEvent, 'ts_ms'>): void => {
       events.push({ ...event, ts_ms: Date.now() - startedAt });
     };
@@ -1747,11 +1753,13 @@ export class AutomationRpcServer {
       enforceMemoryGrowthCap(memoryBaselineBytes, request.options?.memoryCapBytes);
       await this.installBrowserPageEventBridge(instance);
       instance.runEventSink = pushEvent;
+      const scriptDeadlineMs = Date.now() + timeoutMs;
       const browser = this.createBrowserGlobal(
         instance,
         request.profile,
         recordArtifact,
         request.options?.includeBody === true,
+        scriptDeadlineMs,
       );
       const runConsole = createRunConsole(pushEvent);
       const context = vm.createContext({
@@ -1770,7 +1778,10 @@ export class AutomationRpcServer {
           timeout: Math.min(timeoutMs, 5000),
         }) as Promise<unknown>,
         new Promise<never>((_, reject) => {
-          setTimeout(() => reject(browserError('TIMEOUT', 'browser script timed out')), timeoutMs);
+          scriptWatchdog = setTimeout(
+            () => reject(browserError('TIMEOUT', 'browser script timed out')),
+            timeoutMs + SCRIPT_COMPLETION_GRACE_MS,
+          );
         }),
       ]);
       enforceMemoryGrowthCap(memoryBaselineBytes, request.options?.memoryCapBytes);
@@ -1784,6 +1795,9 @@ export class AutomationRpcServer {
         error: mapped,
       };
     } finally {
+      if (scriptWatchdog !== undefined) {
+        clearTimeout(scriptWatchdog);
+      }
       if (instance.runEventSink === pushEvent) {
         instance.runEventSink = undefined;
       }
@@ -1929,8 +1943,13 @@ export class AutomationRpcServer {
     profile: { name?: string; root?: string },
     recordArtifact: (name: string, body: Buffer, mimeType?: string) => { path: string },
     includeBody: boolean,
+    scriptDeadlineMs: number,
   ): Record<string, unknown> {
     const webContents = instance.window.webContents;
+    const operationDeadline = (timeoutMs: number | undefined): number =>
+      Math.min(Date.now() + (timeoutMs ?? 60000), scriptDeadlineMs);
+    const operationTimeout = (timeoutMs: number | undefined): number =>
+      Math.max(1, operationDeadline(timeoutMs) - Date.now());
     const runInPage = async <T>(script: string): Promise<T> => {
       try {
         return (await webContents.executeJavaScript(script, true)) as T;
@@ -1949,7 +1968,7 @@ export class AutomationRpcServer {
           await this.loadBrowserWindowUrl(
             instance,
             approvedUrl,
-            opts?.timeout ?? 60000,
+            operationTimeout(opts?.timeout),
             'navigation timed out',
           );
           await this.installBrowserPageEventBridge(instance);
@@ -2082,7 +2101,7 @@ export class AutomationRpcServer {
         if (!ok) throw browserError('SELECTOR_NOT_FOUND', `selector not found: ${selector}`);
       },
       waitFor: async (selector: string, opts?: { timeout?: number; state?: string }) => {
-        const deadline = Date.now() + (opts?.timeout ?? 60000);
+        const deadline = operationDeadline(opts?.timeout);
         const state = opts?.state ?? 'attached';
         while (Date.now() < deadline) {
           const ok = await runInPage<boolean>(
@@ -2104,7 +2123,7 @@ export class AutomationRpcServer {
       },
       waitForText: async (text: string, opts?: { timeout?: number }) => {
         const needle = String(text ?? '');
-        const deadline = Date.now() + (opts?.timeout ?? 60000);
+        const deadline = operationDeadline(opts?.timeout);
         while (Date.now() < deadline) {
           const ok = await runInPage<boolean>(
             `(() => {
@@ -3838,12 +3857,12 @@ export function readFreshDevToolsActivePort(
 }
 
 type DevToolsActivePortFs = {
-  closeSync: typeof closeSync;
-  existsSync: typeof existsSync;
-  fstatSync: typeof fstatSync;
-  lstatSync: typeof lstatSync;
-  openSync: typeof openSync;
-  readFileSync: typeof readFileSync;
+  closeSync: (fd: number) => void;
+  existsSync: (path: string) => boolean;
+  fstatSync: (fd: number) => Stats;
+  lstatSync: (path: string) => Stats;
+  openSync: (path: string, flags: number) => number;
+  readFileSync: (fd: number, encoding: 'utf8') => string;
 };
 
 export function readFreshDevToolsActivePortWithFs(
@@ -4369,7 +4388,12 @@ function isValidChromiumCookieName(name: string): boolean {
   if (name === '' || Buffer.byteLength(name, 'utf8') > MAX_CHROMIUM_COOKIE_NAME_BYTES) {
     return false;
   }
-  return !/[\u0000-\u001f\u007f;=]/.test(name);
+  return !Array.from(name).some(character => {
+    const codePoint = character.codePointAt(0);
+    return (
+      codePoint === undefined || codePoint <= 0x1f || codePoint === 0x7f || ';='.includes(character)
+    );
+  });
 }
 
 function isValidChromiumCookieHost(hostKey: string): boolean {

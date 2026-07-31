@@ -57,7 +57,7 @@ export function getTestMode(): TestMode {
  *   test('my test', async ({ electronApp, page, mode }) => { ... });
  */
 export const test = base.extend<ElectronFixture>({
-  mode: async ({}, use) => {
+  mode: async ({ browserName: _browserName }, use) => {
     await use(getTestMode());
   },
 

@@ -20,7 +20,7 @@ import { ELECTRON_TEST_TIMEOUT_MS } from './helpers/electron-lifecycle';
 test.setTimeout(ELECTRON_TEST_TIMEOUT_MS);
 
 test.describe('WebUI Loading', () => {
-  test('should launch Electron window', async ({ electronApp, page, mode }) => {
+  test('should launch Electron window', async ({ page, mode }) => {
     console.log(`[test] Running in ${mode} mode`);
 
     expect(page).toBeTruthy();
