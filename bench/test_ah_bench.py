@@ -18,6 +18,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ah_bench  # noqa: E402
+import analyze  # noqa: E402
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -274,6 +275,162 @@ class CellNamePlatformGateTests(LoggedBenchTestCase):
         self.assertNotIn("agentfs-winfsp-in-memory", gates)
 
 
+class CacheModeTests(LoggedBenchTestCase):
+    """The `--cache-modes` axis must actually reach the sandbox and the script.
+
+    Two guarantees are pinned here, because both are invisible in the report
+    if they silently break:
+
+    * `warm-overlay` must pass the host cache to `ah agent sandbox` as
+      `--overlay <dir>` — the Overlay-backed cache class in
+      specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §5.2 ("Read
+      existing host data at same path; writes copy-up into session upper;
+      discarded at teardown"). Passing it any other way (e.g. `--mount-rw`)
+      would let a sandboxed build mutate the operator's real cache.
+    * `cold` must pass NO overlay at all, so the cell genuinely measures a
+      from-scratch build rather than quietly inheriting a warm cache.
+
+    A third guarantee — that pre-population time is excluded from the measured
+    `command` — is covered by `PrepopulateAccountingTests` below.
+    """
+
+    @staticmethod
+    def _capture_sandbox_argv_and_env(
+        extra_env: dict[str, str],
+    ) -> dict[str, object]:
+        captured: dict[str, object] = {}
+
+        def fake_run(cmd, **kwargs):  # noqa: ANN001, ANN003
+            argv = list(cmd)
+            captured["argv"] = argv
+            captured["env"] = dict(kwargs["env"])
+            # Record overlay existence HERE — at launch — because that is the
+            # moment the guarantee has to hold, and because the enclosing
+            # TemporaryDirectory is gone by the time the caller asserts.
+            captured["overlay_exists"] = (
+                Path(argv[argv.index("--overlay") + 1]).is_dir()
+                if "--overlay" in argv
+                else False
+            )
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        config = ah_bench.BenchConfig(
+            name="sandbox-agentfs-interpose",
+            description="AH sandbox, fs-snapshots=agentfs-interpose",
+            fs_snapshots="agentfs-interpose",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo_dir = tmp_path / "repo"
+            repo_dir.mkdir()
+            script = tmp_path / "bench.sh"
+            script.write_text("true\n", encoding="utf-8")
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(ah_bench.subprocess, "run", fake_run))
+                stack.enter_context(
+                    patch.object(ah_bench, "check_workspace_clean", return_value=None)
+                )
+                stack.enter_context(
+                    patch.object(ah_bench, "_find_daemon_socket", return_value=None)
+                )
+                ah_bench.run_custom_script(
+                    script_path=script,
+                    repo_dir=repo_dir,
+                    config=config,
+                    ah_binary=tmp_path / "ah",
+                    work_dir=tmp_path / "work",
+                    extra_env=extra_env,
+                )
+        return captured  # type: ignore[return-value]
+
+    def test_warm_overlay_cell_passes_the_cache_as_an_overlay(self) -> None:
+        cap = self._capture_sandbox_argv_and_env({"AH_BENCH_CACHE_MODE": "warm-overlay"})
+        argv, env = cap["argv"], cap["env"]
+        self.assertIn(
+            "--overlay",
+            argv,
+            "a warm-overlay cell must hand the host cache to the sandbox as "
+            "--overlay, or the build cannot read through to it. "
+            f"argv={argv} {self.failure_hint()}",
+        )
+        overlay_dir = argv[argv.index("--overlay") + 1]
+        self.assertEqual(
+            env.get("AH_BENCH_CACHE_DIR"),
+            overlay_dir,
+            "the script must be told the SAME path that was overlaid — the "
+            "overlay class is defined by reading host data 'at same path'. "
+            f"{self.failure_hint()}",
+        )
+        self.assertTrue(
+            cap["overlay_exists"],
+            "the overlay directory must exist AT LAUNCH; `--overlay` on a "
+            f"missing path cannot mount. {self.failure_hint()}",
+        )
+
+    def test_cold_cell_passes_no_overlay(self) -> None:
+        cap = self._capture_sandbox_argv_and_env({"AH_BENCH_CACHE_MODE": "cold"})
+        argv, env = cap["argv"], cap["env"]
+        self.assertNotIn(
+            "--overlay",
+            argv,
+            "a cold cell must NOT receive an overlay, otherwise it measures a "
+            f"warm build while reporting itself as cold. argv={argv} "
+            f"{self.failure_hint()}",
+        )
+        self.assertIsNone(
+            env.get("AH_BENCH_CACHE_DIR"),
+            f"a cold cell must not advertise a cache directory. {self.failure_hint()}",
+        )
+
+    def test_default_is_cold(self) -> None:
+        argv = self._capture_sandbox_argv_and_env({})["argv"]
+        self.assertNotIn(
+            "--overlay",
+            argv,
+            "omitting AH_BENCH_CACHE_MODE must behave exactly like the "
+            f"historical cold run. {self.failure_hint()}",
+        )
+
+
+class PrepopulateAccountingTests(LoggedBenchTestCase):
+    """Cache pre-population must not be counted as measured build time.
+
+    Without this, a `warm-overlay` cell would pay for filling the cache inside
+    the very number it is meant to improve, so a warm build could look SLOWER
+    than a cold one and the comparison would be meaningless.
+    """
+
+    def test_prepopulate_marker_is_parsed(self) -> None:
+        out = (
+            "AH_BENCH_PHASE_END=koch-boot elapsed=1.000 elapsed_ms=1000\n"
+            "AH_BENCH_PREPOPULATE_END elapsed=12.345 elapsed_ms=12345\n"
+        )
+        self.assertEqual(
+            analyze.extract_prepopulate_ms(out),
+            12345.0,
+            f"the prepopulate marker must be parsed. {self.failure_hint()}",
+        )
+
+    def test_multiple_prepopulate_brackets_accumulate(self) -> None:
+        out = (
+            "AH_BENCH_PREPOPULATE_END elapsed=1.000 elapsed_ms=1000\n"
+            "AH_BENCH_PREPOPULATE_END elapsed=2.000 elapsed_ms=2000\n"
+        )
+        self.assertEqual(
+            analyze.extract_prepopulate_ms(out),
+            3000.0,
+            f"every bracket must be counted. {self.failure_hint()}",
+        )
+
+    def test_absent_marker_is_zero(self) -> None:
+        self.assertEqual(
+            analyze.extract_prepopulate_ms("AH_BENCH_PHASE_END=x elapsed=1 elapsed_ms=1000\n"),
+            0.0,
+            "scripts that never pre-populate (every cold cell, and every "
+            f"pre-existing script) must be unaffected. {self.failure_hint()}",
+        )
+
+
 class ScriptedCellBackstoreTests(LoggedBenchTestCase):
     """`--run-script` cells must honour their declared backstore.
 
@@ -294,7 +451,7 @@ class ScriptedCellBackstoreTests(LoggedBenchTestCase):
     @staticmethod
     def _capture_sandbox_env(config: ah_bench.BenchConfig) -> dict[str, str]:
         """Run `run_custom_script`'s sandbox arm with `subprocess.run` stubbed
-        out, returning the environment it would have handed the child."""
+out, returning the environment it would have handed the child."""
         captured: dict[str, dict[str, str]] = {}
 
         def fake_run(cmd, **kwargs):  # noqa: ANN001, ANN003

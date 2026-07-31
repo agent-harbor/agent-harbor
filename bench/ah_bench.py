@@ -49,7 +49,12 @@ from typing import Any, BinaryIO
 BENCH_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH_DIR))
 
-from analyze import extract_phases_from_log, extract_script_phases, extract_timings  # noqa: E402
+from analyze import (  # noqa: E402
+    extract_phases_from_log,
+    extract_prepopulate_ms,
+    extract_script_phases,
+    extract_timings,
+)
 
 REPO_ROOT = BENCH_DIR.parent
 
@@ -1112,6 +1117,18 @@ def run_vanilla(
             remove_vanilla_worktree(repo_dir, wt_path)
 
 
+def _bench_cache_dir(work_dir: Path, project_name: str) -> Path:
+    """Host-side build cache handed to `warm-overlay` cells via `--overlay`.
+
+    Kept OUTSIDE the workspace on purpose: a cache inside the measured
+    checkout would be counted by the per-phase `du` disk figures and would
+    trip the harness's workspace-integrity check. It is also stable across
+    runs of the same project so a pre-populated cache can actually be reused —
+    that reuse is what `warm-overlay` exists to measure.
+    """
+    return work_dir / "bench-cache" / project_name
+
+
 def apply_agentfs_backstore_env(config: BenchConfig, env: dict[str, str]) -> None:
     """Translate ``BenchConfig.agentfs_backstore`` into the host env vars.
 
@@ -1371,6 +1388,14 @@ def run_custom_script(
             # script phases into the command bar and shows them as extra columns.
             merged_phases: dict[str, float] = {"command": round(wall_ns / 1e6, 2)}
             merged_phases.update(script_phases)
+            # Cache pre-population is setup, not the thing under test — keep
+            # `command` comparable between `cold` and `warm-overlay` cells.
+            _prepop_ms = extract_prepopulate_ms(stdout_text)
+            if _prepop_ms > 0.0:
+                merged_phases["prepopulate"] = round(_prepop_ms, 2)
+                merged_phases["command"] = round(
+                    max(0.0, merged_phases["command"] - _prepop_ms), 2
+                )
             # Positive integrity check for in-place: a successful build
             # should leave *some* mark on the workspace (build artifacts,
             # fetched submodules, generated state). The check runs against
@@ -1431,6 +1456,12 @@ def run_custom_script(
             # JSON has both views (orchestration cost AND build phases).
             script_phases, script_phase_disk, script_snap_usage = extract_script_phases(stdout_text)
             phases.update(script_phases)
+            # Cache pre-population is setup, not the thing under test — keep
+            # `command` comparable between `cold` and `warm-overlay` cells.
+            _prepop_ms = extract_prepopulate_ms(stdout_text)
+            if _prepop_ms > 0.0:
+                phases["prepopulate"] = round(_prepop_ms, 2)
+                phases["command"] = round(max(0.0, phases["command"] - _prepop_ms), 2)
 
             disk_usage = measure_dir_size(wt_path)
 
@@ -1467,12 +1498,34 @@ def run_custom_script(
     # the build scripts halt at the first git/curl/pip step and the cell's
     # numbers stop being a meaningful FS-overhead measurement.
     cmd += ["--allow-network", "yes"]
+
+    # `warm-overlay` cells hand the pre-populated host cache to the sandbox as
+    # an Overlay-backed cache: reads fall through to the real directory, writes
+    # copy up into the session upper and are discarded at teardown
+    # (specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §5.2). That is
+    # what lets a benchmark measure a WARM build without the sandboxed run ever
+    # mutating the operator's cache — the reason this is `--overlay` and not
+    # `--mount-rw`.
+    #
+    # The directory is created here (empty is fine — the script fills it during
+    # its unmeasured pre-population step) because `--overlay` needs a path that
+    # exists at sandbox-launch time.
+    cache_mode = extra_env.get("AH_BENCH_CACHE_MODE", "cold")
+    if cache_mode == "warm-overlay":
+        cache_dir = _bench_cache_dir(work_dir, project_name=repo_dir.name)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cmd += ["--overlay", str(cache_dir)]
+
     cmd += ["--"]
     cmd += ["bash", str(script_abs)]
 
     env = os.environ.copy()
     env["RUST_LOG"] = "warn,ah::sandbox::phases=info,ah::agent::phases=info"
     env.update(extra_env)
+    if cache_mode == "warm-overlay":
+        # Same path inside and outside the sandbox — that identity is the whole
+        # point of the overlay class ("read existing host data at same path").
+        env["AH_BENCH_CACHE_DIR"] = str(cache_dir)
     if "AH_FS_SNAPSHOTS_DAEMON_SOCKET" not in env:
         socket = _find_daemon_socket(ah_binary)
         if socket:
@@ -1503,6 +1556,12 @@ def run_custom_script(
         phases = extract_phases_from_log(stderr_text)
         script_phases, script_phase_disk, script_snap_usage = extract_script_phases(stdout_text)
         phases.update(script_phases)
+        # Cache pre-population is setup, not the thing under test — keep
+        # `command` comparable between `cold` and `warm-overlay` cells.
+        _prepop_ms = extract_prepopulate_ms(stdout_text)
+        if _prepop_ms > 0.0 and "command" in phases:
+            phases["prepopulate"] = round(_prepop_ms, 2)
+            phases["command"] = round(max(0.0, phases["command"] - _prepop_ms), 2)
         disk_usage = _parse_du_marker(stdout_text)
 
         # Show captured output when --show-output.
@@ -4021,6 +4080,24 @@ def main() -> None:
         help="Show stdout/stderr from executed scripts (for --run-script).",
     )
     parser.add_argument(
+        "--cache-modes", default="cold",
+        help=(
+            "Comma-separated build-cache axis for --run-script. Each mode "
+            "produces a separate cell and sets AH_BENCH_CACHE_MODE in the "
+            "child env. Values: 'cold' (cache guaranteed empty — every run "
+            "builds from scratch; the historical behaviour) and "
+            "'warm-overlay' (the script pre-populates a host-side cache, and "
+            "the sandbox receives it as '--overlay <dir>' so reads fall "
+            "through to it while writes copy up into the session upper and "
+            "are discarded at teardown, per the Overlay-backed cache class in "
+            "specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §5.2). "
+            "Pre-population time is EXCLUDED from the measurement — the "
+            "script brackets it with ah_prepopulate_begin/ah_prepopulate_end "
+            "and the harness subtracts it. Example: '--cache-modes "
+            "cold,warm-overlay' measures both cache states head-to-head."
+        ),
+    )
+    parser.add_argument(
         "--snapshot-modes", default="none",
         help=(
             "Comma-separated snapshot-mode axis for --run-script. Each mode "
@@ -4292,9 +4369,48 @@ def main() -> None:
         if not snapshot_modes:
             snapshot_modes = [("none", {"AH_BENCH_TAKE_SNAPSHOTS": "0"})]
 
+        # Build-cache axis.  Same shape as the snapshot axis: the harness only
+        # sets env vars, and the benchmark script decides what to do with them.
+        #
+        #   cold          The cache is guaranteed EMPTY.  The script points its
+        #                 compiler cache at a per-run directory inside the
+        #                 workspace, so every run measures a from-scratch build.
+        #                 This is the historical behaviour.
+        #
+        #   warm-overlay  The script PRE-POPULATES a host-side cache directory
+        #                 before any measured phase, and the sandbox receives it
+        #                 as `--overlay <dir>`.  Per
+        #                 specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md
+        #                 §5.2 the "Overlay-backed cache" class reads existing
+        #                 host data at the same path while writes copy up into
+        #                 the session upper and are discarded at teardown — so a
+        #                 warm cache accelerates the build without the sandbox
+        #                 ever polluting the operator's real cache.
+        #
+        # Pre-population is deliberately NOT part of the measurement: the script
+        # wraps it in `ah_prepopulate_begin`/`ah_prepopulate_end`, which emit
+        # AH_BENCH_PREPOPULATE_* markers that the harness subtracts from the
+        # measured command time (see `_strip_prepopulate_ms`).
+        cache_mode_names = [c.strip() for c in args.cache_modes.split(",") if c.strip()]
+        cache_modes: list[tuple[str, dict[str, str]]] = []
+        for name in cache_mode_names:
+            if name == "cold":
+                cache_modes.append(("cold", {"AH_BENCH_CACHE_MODE": "cold"}))
+            elif name == "warm-overlay":
+                cache_modes.append(("warm-overlay", {"AH_BENCH_CACHE_MODE": "warm-overlay"}))
+            else:
+                print(
+                    f"Error: unknown cache mode '{name}' (expected 'cold' or 'warm-overlay')",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+        if not cache_modes:
+            cache_modes = [("cold", {"AH_BENCH_CACHE_MODE": "cold"})]
+
         print(f"Custom script: {script_path}")
         print(f"Warmup matrix: {[w.name for w in warmup_variants]}")
         print(f"Snapshot modes: {[m[0] for m in snapshot_modes]}")
+        print(f"Cache modes: {[m[0] for m in cache_modes]}")
         print(f"Config matrix: {[c.name for c in script_configs]}")
         print()
 
@@ -4348,9 +4464,17 @@ def main() -> None:
                 # merged into the child env so the same script binary
                 # exercises both arms without script-side branching beyond
                 # AH_BENCH_TAKE_SNAPSHOTS.
-                for snap_name, snap_env in snapshot_modes:
-                    if len(snapshot_modes) > 1:
-                        print(f"  -- Snapshot mode: {snap_name} --")
+                # Snapshot axis x cache axis. Iterating the precomputed
+                # cross-product keeps this a single loop, so the per-cell body
+                # below is shared by both axes.
+                mode_matrix = [
+                    (sn, se, cn, ce)
+                    for sn, se in snapshot_modes
+                    for cn, ce in cache_modes
+                ]
+                for snap_name, snap_env, cache_name, cache_env in mode_matrix:
+                    if len(snapshot_modes) > 1 or len(cache_modes) > 1:
+                        print(f"  -- Snapshot mode: {snap_name} | Cache mode: {cache_name} --")
                     for config in script_configs:
                         if not _is_config_available(
                             config,
@@ -4382,10 +4506,14 @@ def main() -> None:
 
                         result = run_custom_script(
                             script_path, repo_dir, config, ah_binary,
-                            work_dir, args.show_output, extra_env=snap_env,
+                            work_dir, args.show_output,
+                            extra_env={**snap_env, **cache_env},
                             snapshot_mode=snap_name,
                         )
-                        key = f"{project_name}/{warmup.name}/{snap_name}/{config.name}"
+                        key = (
+                            f"{project_name}/{warmup.name}/{snap_name}/"
+                            f"{cache_name}/{config.name}"
+                        )
                         all_script_results[key] = result
 
                         status = "OK" if result.exit_code == 0 else f"exit={result.exit_code}"
@@ -4405,6 +4533,8 @@ def main() -> None:
                             result.phases, result.phase_snap_usage,
                         )
                         snap_tag = f" snap={snap_name}" if len(snapshot_modes) > 1 else ""
+                        if len(cache_modes) > 1:
+                            snap_tag = f"{snap_tag} cache={cache_name}"
                         print(
                             f"    {config.name:<28}{snap_tag:<14} "
                             f"{result.wall_clock_ms:>8.0f}ms ({status})  "
