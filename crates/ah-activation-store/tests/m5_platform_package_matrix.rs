@@ -137,6 +137,34 @@ fn e2e_native_linux_nfpm_package_contract_stages_versioned_payloads() {
 }
 
 #[test]
+fn e2e_native_linux_nfpm_desktop_runtime_declares_dbus_send() {
+    let log = TestLog::new("e2e_native_linux_nfpm_desktop_runtime_declares_dbus_send");
+    let path = "packaging/nfpm/agent-harbor.yaml";
+
+    assert!(
+        nfpm_dependencies(path, None, &log)
+            .iter()
+            .any(|dependency| dependency == "dbus"),
+        "Debian/Alpine package metadata must install the dbus package that provides dbus-send; {}",
+        log.failure_hint()
+    );
+    assert!(
+        nfpm_dependencies(path, Some("rpm"), &log)
+            .iter()
+            .any(|dependency| dependency == "dbus-tools"),
+        "RPM package metadata must install dbus-tools, which provides dbus-send; {}",
+        log.failure_hint()
+    );
+    assert!(
+        nfpm_dependencies(path, Some("archlinux"), &log)
+            .iter()
+            .any(|dependency| dependency == "dbus"),
+        "Arch package metadata must install dbus, which provides dbus-send; {}",
+        log.failure_hint()
+    );
+}
+
+#[test]
 fn e2e_macos_app_upgrade_activates_side_by_side_payload() {
     let mut log = TestLog::new("e2e_macos_app_upgrade_activates_side_by_side_payload");
     let temp = TempDir::new().expect("tempdir");
@@ -1033,6 +1061,43 @@ fn nfpm_entries(path: &str, log: &TestLog) -> Vec<PackageEntry> {
         entries.push(PackageEntry { src, dst });
     }
     entries
+}
+
+fn nfpm_dependencies(path: &str, package_type: Option<&str>, log: &TestLog) -> Vec<String> {
+    let yaml = parse_yaml(path, log);
+    let top = yaml
+        .as_mapping()
+        .unwrap_or_else(|| panic!("{path} is not a YAML mapping; {}", log.failure_hint()));
+    let dependencies = if let Some(package_type) = package_type {
+        let overrides = get_key(top, "overrides", path, log)
+            .as_mapping()
+            .unwrap_or_else(|| panic!("{path} overrides is not a map; {}", log.failure_hint()));
+        let package_override =
+            get_key(overrides, package_type, path, log).as_mapping().unwrap_or_else(|| {
+                panic!(
+                    "{path} override {package_type} is not a map; {}",
+                    log.failure_hint()
+                )
+            });
+        get_key(package_override, "depends", path, log)
+    } else {
+        get_key(top, "depends", path, log)
+    };
+
+    dependencies
+        .as_sequence()
+        .unwrap_or_else(|| panic!("{path} dependencies are not a list; {}", log.failure_hint()))
+        .iter()
+        .map(|dependency| {
+            dependency.as_str().unwrap_or_else(|| {
+                panic!(
+                    "{path} dependency is not a string: {dependency:?}; {}",
+                    log.failure_hint()
+                )
+            })
+        })
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 fn platform_entries(yaml: &Value, platform: &str, key: &str, log: &TestLog) -> Vec<ResourceEntry> {

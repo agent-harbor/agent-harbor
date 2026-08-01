@@ -204,6 +204,7 @@
             pkgs.cage # Fallback wlroots compositor for desktop sessions
             pkgs.wayland-utils # wayland-info for diagnostics
             pkgs.wtype # Wayland virtual keyboard input for managed sway sessions
+            pkgs.dbus # dbus-send for managed AT-SPI bus discovery during desktop launch
             atSpi2Core # AT-SPI2 accessibility bus (Linux)
             pkgs.at-spi2-atk # ATK bridge for AT-SPI2 (Linux)
             pkgs.grim # Wayland-native screenshots for ah desktop screenshot/ocr

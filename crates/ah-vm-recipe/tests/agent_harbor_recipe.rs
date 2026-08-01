@@ -4014,10 +4014,11 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         .expect("read computer-use package set");
     assert!(
         computer_use_nix.contains("computerUseRuntimes = pkgs.lib.unique (")
-            && computer_use_nix.contains("pkgs.at-spi2-atk"),
+            && computer_use_nix.contains("pkgs.at-spi2-atk")
+            && computer_use_nix.contains("pkgs.dbus # dbus-send for managed AT-SPI bus discovery"),
         "computer-use runtimes must deduplicate explicit roots because nixpkgs \
-         can alias at-spi2-atk to at-spi2-core, and duplicate roots break \
-         dockerTools includeNixDB gcroot generation"
+         can alias at-spi2-atk to at-spi2-core, and must expose dbus-send to \
+         every shared production runtime that ships ah desktop"
     );
 
     for dockerfile in [

@@ -8,6 +8,11 @@
 use anyhow::{Context, Result};
 use clap::Args;
 
+#[cfg(target_os = "linux")]
+const CHROMIUM_ACCESSIBILITY_FLAG: &str = "--force-renderer-accessibility";
+#[cfg(target_os = "linux")]
+const CHROMIUM_ACCESSIBILITY_ENV: &str = "ACCESSIBILITY_ENABLED";
+
 // ---------------------------------------------------------------------------
 // CLI args
 // ---------------------------------------------------------------------------
@@ -313,12 +318,20 @@ fn spawn_app_for_target(
         }
     }
 
+    let launch_args = desktop_launch_args(command, args);
     let mut cmd = std::process::Command::new(command);
-    cmd.args(args);
+    cmd.args(launch_args.as_ref());
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
     apply_target_environment(target, &mut cmd)?;
+    if is_chromium_or_electron_executable(command) {
+        // Chromium's renderer switch exposes its internal accessibility tree,
+        // while the Linux platform bridge additionally requires this
+        // environment opt-in before it registers on AT-SPI.
+        // https://chromium.googlesource.com/chromium/src/+/HEAD/ui/accessibility/platform/atk_util_auralinux.cc
+        cmd.env(CHROMIUM_ACCESSIBILITY_ENV, "1");
+    }
     configure_detached_app_process(&mut cmd);
 
     let child = cmd.spawn().with_context(|| format!("Failed to launch '{command}'"))?;
@@ -428,31 +441,112 @@ fn sway_exec_command_line(
         "NO_AT_BRIDGE".to_string(),
         "-u".to_string(),
         "GTK_A11Y".to_string(),
+        "-u".to_string(),
+        "DBUS_SESSION_BUS_ADDRESS".to_string(),
+        "-u".to_string(),
+        "AT_SPI_BUS_ADDRESS".to_string(),
     ];
 
-    if let Some(metadata) = super::session::load_metadata(&target.entity.id)? {
-        let display_handle = metadata.display_handle.trim();
-        if !display_handle.is_empty()
-            && display_handle != "unknown-display"
-            && !display_handle.starts_with(':')
-        {
-            words.push(format!("WAYLAND_DISPLAY={display_handle}"));
-            words.push("XDG_SESSION_TYPE=wayland".to_string());
-        }
+    let metadata = super::session::load_metadata(&target.entity.id)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "desktop session {} has no managed environment metadata; refusing to launch through sway",
+            target.entity.id
+        )
+    })?;
+    let display_handle = metadata.display_handle.trim();
+    if !display_handle.is_empty()
+        && display_handle != "unknown-display"
+        && !display_handle.starts_with(':')
+    {
+        words.push(format!("WAYLAND_DISPLAY={display_handle}"));
+        words.push("XDG_SESSION_TYPE=wayland".to_string());
+    }
 
-        let accessibility_handle = metadata.accessibility_handle.trim();
-        if !accessibility_handle.is_empty() && accessibility_handle != "unknown-dbus" {
-            words.push(format!("DBUS_SESSION_BUS_ADDRESS={accessibility_handle}"));
-        }
+    let accessibility_handle = managed_dbus_address(&metadata.accessibility_handle)?;
+    words.push(format!("DBUS_SESSION_BUS_ADDRESS={accessibility_handle}"));
+    let at_spi_bus_address = query_at_spi_bus_address(accessibility_handle).with_context(|| {
+        format!(
+            "discover AT-SPI bus address for desktop session {}",
+            target.entity.id
+        )
+    })?;
+    words.push(format!("AT_SPI_BUS_ADDRESS={at_spi_bus_address}"));
+    if is_chromium_or_electron_executable(command) {
+        words.push(format!("{CHROMIUM_ACCESSIBILITY_ENV}=1"));
     }
 
     if let Some(launch_wrapper) = launch_wrapper {
         words.push(launch_wrapper.display().to_string());
     }
 
+    let launch_args = desktop_launch_args(command, args);
     words.push(command.to_string());
-    words.extend(args.iter().cloned());
+    words.extend(launch_args.iter().cloned());
     Ok(shell_words::join(words.iter().map(String::as_str)))
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_launch_args<'a>(command: &str, args: &'a [String]) -> std::borrow::Cow<'a, [String]> {
+    if !is_chromium_or_electron_executable(command)
+        || args.iter().any(|arg| {
+            arg == CHROMIUM_ACCESSIBILITY_FLAG
+                || arg
+                    .strip_prefix(CHROMIUM_ACCESSIBILITY_FLAG)
+                    .is_some_and(|suffix| suffix.starts_with('='))
+        })
+    {
+        return std::borrow::Cow::Borrowed(args);
+    }
+
+    // Chromium disables its renderer accessibility bridge unless accessibility
+    // is requested by the user or command line. The managed desktop session is
+    // itself that request: without this switch Chromium/Electron connects to
+    // the private D-Bus but never publishes renderer nodes on its AT-SPI bus.
+    let mut launch_args = Vec::with_capacity(args.len() + 1);
+    launch_args.push(CHROMIUM_ACCESSIBILITY_FLAG.to_string());
+    launch_args.extend_from_slice(args);
+    std::borrow::Cow::Owned(launch_args)
+}
+
+#[cfg(target_os = "linux")]
+fn is_chromium_or_electron_executable(command: &str) -> bool {
+    let Some(file_name) = std::path::Path::new(command).file_name().and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    let executable = file_name.strip_suffix(".exe").unwrap_or(file_name).to_ascii_lowercase();
+
+    if matches!(
+        executable.as_str(),
+        "chromium"
+            | "chromium-browser"
+            | "chrome"
+            | "chrome-wrapper"
+            | "google-chrome"
+            | "google-chrome-stable"
+            | "google-chrome-beta"
+            | "google-chrome-unstable"
+            | "brave"
+            | "brave-browser"
+            | "microsoft-edge"
+            | "microsoft-edge-stable"
+            | "microsoft-edge-beta"
+            | "microsoft-edge-dev"
+            | "vivaldi"
+            | "vivaldi-stable"
+            | "electron"
+            | "agent-harbor"
+    ) {
+        return true;
+    }
+
+    // Arch and other distributions install parallel Electron majors as
+    // `electronNN` or `electron-NN`. Keep this deliberately narrower than a
+    // generic `electron*` prefix so unrelated tools are not given browser flags.
+    executable
+        .strip_prefix("electron")
+        .and_then(|suffix| suffix.strip_prefix('-').or(Some(suffix)))
+        .is_some_and(|major| !major.is_empty() && major.chars().all(|ch| ch.is_ascii_digit()))
 }
 
 #[cfg(target_os = "linux")]
@@ -508,9 +602,27 @@ fn apply_target_environment(
         return Ok(());
     }
 
-    let Some(metadata) = super::session::load_metadata(&target.entity.id)? else {
-        return Ok(());
-    };
+    // The caller may be attached to a different desktop. Build the managed
+    // environment from persisted metadata rather than inheriting host display
+    // or accessibility buses when metadata is absent or invalid.
+    for key in [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_SESSION_TYPE",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "AT_SPI_BUS_ADDRESS",
+        "NO_AT_BRIDGE",
+        "GTK_A11Y",
+    ] {
+        cmd.env_remove(key);
+    }
+
+    let metadata = super::session::load_metadata(&target.entity.id)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "desktop session {} has no managed environment metadata; refusing to launch directly",
+            target.entity.id
+        )
+    })?;
 
     let display_handle = metadata.display_handle.trim();
     if !display_handle.is_empty() && display_handle != "unknown-display" {
@@ -523,14 +635,149 @@ fn apply_target_environment(
         }
     }
 
-    let accessibility_handle = metadata.accessibility_handle.trim();
-    if !accessibility_handle.is_empty() && accessibility_handle != "unknown-dbus" {
-        cmd.env("DBUS_SESSION_BUS_ADDRESS", accessibility_handle);
-    }
-    cmd.env_remove("NO_AT_BRIDGE");
-    cmd.env_remove("GTK_A11Y");
+    let accessibility_handle = managed_dbus_address(&metadata.accessibility_handle)?;
+    cmd.env("DBUS_SESSION_BUS_ADDRESS", accessibility_handle);
+    let at_spi_bus_address = query_at_spi_bus_address(accessibility_handle).with_context(|| {
+        format!(
+            "discover AT-SPI bus address for desktop session {}",
+            target.entity.id
+        )
+    })?;
+    cmd.env("AT_SPI_BUS_ADDRESS", at_spi_bus_address);
 
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn managed_dbus_address(value: &str) -> Result<&str> {
+    let address = value.trim();
+    if address.is_empty() || address == "unknown-dbus" {
+        anyhow::bail!("managed desktop session has no private D-Bus address");
+    }
+    validate_private_unix_bus_address(address, "managed desktop D-Bus")?;
+    Ok(address)
+}
+
+#[cfg(target_os = "linux")]
+fn query_at_spi_bus_address(dbus_session_bus_address: &str) -> Result<String> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    use wait_timeout::ChildExt;
+
+    const DBUS_REPLY_TIMEOUT_MILLIS: &str = "750";
+    const PROCESS_TIMEOUT: Duration = Duration::from_secs(1);
+    const TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
+    const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+    // selenium-webdriver-at-spi-run starts org.a11y.Bus on the managed session
+    // bus and obtains this address before starting WebDriver. Query that same
+    // bus explicitly so neither D-Bus nor AT-SPI discovery can use the caller's
+    // desktop session.
+    let deadline = Instant::now() + TOTAL_TIMEOUT;
+    loop {
+        let mut child = std::process::Command::new("dbus-send")
+            .arg(format!("--bus={dbus_session_bus_address}"))
+            .arg("--print-reply=literal")
+            .arg(format!("--reply-timeout={DBUS_REPLY_TIMEOUT_MILLIS}"))
+            .arg("--dest=org.a11y.Bus")
+            .arg("/org/a11y/bus")
+            .arg("org.a11y.Bus.GetAddress")
+            .env("DBUS_SESSION_BUS_ADDRESS", dbus_session_bus_address)
+            .env_remove("AT_SPI_BUS_ADDRESS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("run dbus-send for org.a11y.Bus.GetAddress")?;
+
+        let timed_out = child
+            .wait_timeout(PROCESS_TIMEOUT)
+            .context("wait for org.a11y.Bus.GetAddress")?
+            .is_none();
+        if timed_out {
+            match child.kill() {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(error) => {
+                    return Err(error).context("terminate timed-out org.a11y.Bus.GetAddress query");
+                }
+            }
+        }
+
+        let output = child.wait_with_output().context("collect org.a11y.Bus.GetAddress output")?;
+        if !timed_out && output.status.success() {
+            return parse_at_spi_bus_address(&output.stdout);
+        }
+
+        let failure = if timed_out {
+            format!(
+                "query process exceeded {}ms{}",
+                PROCESS_TIMEOUT.as_millis(),
+                format_dbus_send_stderr(&output.stderr)
+            )
+        } else {
+            format!(
+                "dbus-send exited with {}{}",
+                output.status,
+                format_dbus_send_stderr(&output.stderr)
+            )
+        };
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "org.a11y.Bus.GetAddress remained unavailable on the managed desktop D-Bus session for {}s: {failure}",
+                TOTAL_TIMEOUT.as_secs()
+            );
+        }
+        std::thread::sleep(RETRY_DELAY.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_at_spi_bus_address(stdout: &[u8]) -> Result<String> {
+    let output =
+        std::str::from_utf8(stdout).context("org.a11y.Bus.GetAddress returned non-UTF-8 output")?;
+    // dbus-send --print-reply=literal prefixes scalar values with spaces.
+    let address = output.trim();
+    if address.is_empty() {
+        anyhow::bail!("org.a11y.Bus.GetAddress returned an empty address");
+    }
+    if address.contains('\r') || address.contains('\n') {
+        anyhow::bail!("org.a11y.Bus.GetAddress returned more than one line");
+    }
+    validate_private_unix_bus_address(address, "AT-SPI")?;
+    Ok(address.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_private_unix_bus_address(address: &str, label: &str) -> Result<()> {
+    // Managed desktop buses are local Unix sockets. Reject alternate D-Bus
+    // transports and address lists so compromised metadata or service output
+    // cannot redirect desktop applications to a host or network bus.
+    // https://dbus.freedesktop.org/doc/dbus-specification.html#addresses
+    let endpoint = address
+        .strip_prefix("unix:path=")
+        .or_else(|| address.strip_prefix("unix:abstract="))
+        .and_then(|properties| properties.split(',').next())
+        .filter(|endpoint| !endpoint.is_empty());
+    if endpoint.is_none()
+        || address.contains(';')
+        || address.chars().any(char::is_whitespace)
+        || address.chars().any(char::is_control)
+    {
+        anyhow::bail!("{label} bus returned an invalid private Unix D-Bus address");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn format_dbus_send_stderr(stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        String::new()
+    } else {
+        format!(": {stderr}")
+    }
 }
 
 #[cfg(target_os = "linux")]

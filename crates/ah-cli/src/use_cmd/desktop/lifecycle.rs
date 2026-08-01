@@ -161,6 +161,12 @@ impl DesktopSessionLifecycle {
             self.session_id.clone(),
         ));
         if let Some(substrate) = self.substrate.as_ref() {
+            if let Some(ref runtime_dir) = substrate.xdg_runtime_dir {
+                pairs.push((
+                    "XDG_RUNTIME_DIR".to_string(),
+                    runtime_dir.to_string_lossy().into_owned(),
+                ));
+            }
             if let Some(ref display) = substrate.wayland_display {
                 pairs.push(("WAYLAND_DISPLAY".to_string(), display.clone()));
                 pairs.push(("XDG_SESSION_TYPE".to_string(), "wayland".to_string()));
