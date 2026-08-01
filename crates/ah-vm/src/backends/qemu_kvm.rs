@@ -3407,8 +3407,16 @@ mod tests {
     // `append_qemu_test_log` helpers below also need `writeln!` — so
     // re-import `Write` explicitly here.
     use std::io::Write;
+    // `Arc`/`Barrier` are used by the cross-platform
+    // `qemu_import_replace_waits_for_the_alias_lock` (plain files plus
+    // `std::thread`, no unix-only syscalls), so they must NOT be `#[cfg(unix)]`
+    // — gating them broke the Windows build with E0433 while the test itself
+    // ran everywhere. Contrast the sibling
+    // `qemu_import_rejects_symlink_alias_lock_without_path_escape`, which is
+    // correctly unix-only because it calls `std::os::unix::fs::symlink`.
+    use std::sync::Arc;
     #[cfg(unix)]
-    use std::sync::{Arc, Barrier};
+    use std::sync::Barrier;
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;

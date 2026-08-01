@@ -7227,6 +7227,7 @@ name = "detours-rs"
 version = "0.2.0"
 source = "git+https://github.com/blocksense-network/detours-rs.git?rev=d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014#d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014"
 dependencies = [
+ "cc",
  "windows 0.48.0",
 ]
 

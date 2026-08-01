@@ -413,15 +413,15 @@
     - [ ] If refcounts are kept for COW sharing, make them cover branch/snapshot sharing: `clone_node_cow_recursive` creates a second reference to a `ContentId` via `StreamState::shared` without telling the backend, so two branches share one at refcount 1. Any future release path built on today's counts would free content another branch is still reading
 
 *** Verification
-    - test_name: TBD
+    - test_name: TBD — branch_delete reclaims and reports accurate bytes_reclaimed
       file: crates/agentfs-core/src/vfs.rs
       description: Deleting a branch must return a non-zero, accurate bytes_reclaimed, and the backend's usage_bytes must drop by that amount.
       status: pending
-    - test_name: TBD
+    - test_name: TBD — content shared by two branches survives deletion of either
       file: crates/agentfs-core/src/vfs.rs
       description: Content shared by two branches must survive deletion of either branch; read it back through the survivor and compare bytes.
       status: pending
-    - test_name: TBD
+    - test_name: TBD — unlinking must not reduce usage_bytes (log-structured contract)
       file: crates/agentfs-core/src/storage.rs
       description: Unlinking a file must NOT reduce usage_bytes — pins the log-structured contract so a future "optimization" cannot quietly reintroduce per-file frees.
       status: pending

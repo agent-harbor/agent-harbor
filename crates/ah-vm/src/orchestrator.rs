@@ -84,7 +84,13 @@ pub(crate) fn open_alias_lock_file(path: &Path) -> Result<fs::File, VmError> {
 /// A directory-sync failure is reported separately because the complete new
 /// artifact is already visible by then and cannot truthfully be rolled back.
 pub(crate) fn durable_rename(staged: &Path, destination: &Path) -> Result<(), VmError> {
-    let parent = destination.parent().ok_or_else(|| {
+    // Validated on EVERY platform: a destination with no parent directory is a
+    // caller error regardless of whether we go on to sync that directory. Only
+    // the sync itself is unix-only, so bind the result with a leading
+    // underscore rather than gating the check — gating it would silently drop
+    // the validation on Windows, and `#[allow(unused)]` would hide a future
+    // regression here.
+    let _parent = destination.parent().ok_or_else(|| {
         VmError::OperationFailed(format!(
             "image alias has no parent directory: {}",
             destination.display()
@@ -92,7 +98,7 @@ pub(crate) fn durable_rename(staged: &Path, destination: &Path) -> Result<(), Vm
     })?;
 
     #[cfg(unix)]
-    let parent_dir = std::fs::File::open(parent).map_err(VmError::Io)?;
+    let parent_dir = std::fs::File::open(_parent).map_err(VmError::Io)?;
 
     #[cfg(unix)]
     return durable_rename_with_parent_sync(staged, destination, || parent_dir.sync_all());
