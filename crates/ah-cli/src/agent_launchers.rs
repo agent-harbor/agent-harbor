@@ -1571,12 +1571,22 @@ define_agent_launcher!(GooseArgs, AgentSoftware::Goose, "Launch Goose agent");
 
 define_agent_launcher!(AmpArgs, AgentSoftware::Amp, "Launch Sourcegraph Amp agent");
 
-define_agent_launcher!(CursorArgs, AgentSoftware::Cursor, "Launch Cursor GUI agent");
+// `ah cursor` stays bound to the Cursor CLI: `AgentSoftware::CursorCli`
+// stringifies to `cursor-cli`, which the REST task executor emits as the
+// direct-launcher subcommand. Repointing `ah cursor` at the GUI would break
+// REST-spawned launches and silently change what an existing invocation runs.
+define_agent_launcher!(CursorArgs, AgentSoftware::CursorCli, "Launch Cursor CLI agent");
+
+define_agent_launcher!(
+    CursorGuiArgs,
+    AgentSoftware::Cursor,
+    "Launch the Cursor GUI on the branch workspace"
+);
 
 define_agent_launcher!(
     CursorAgentArgs,
     AgentSoftware::CursorCli,
-    "Launch Cursor headless CLI agent"
+    "Launch Cursor headless CLI agent (alias of `ah cursor`)"
 );
 
 define_agent_launcher!(
@@ -1588,6 +1598,12 @@ define_agent_launcher!(
 define_agent_launcher!(QwenArgs, AgentSoftware::Qwen, "Launch Qwen Code agent");
 
 define_agent_launcher!(GrokArgs, AgentSoftware::Grok, "Launch Grok Build agent");
+
+define_agent_launcher!(
+    AntigravityGuiArgs,
+    AgentSoftware::Antigravity,
+    "Launch the Antigravity GUI on the branch workspace"
+);
 
 define_agent_launcher!(
     AntiGravityArgs,

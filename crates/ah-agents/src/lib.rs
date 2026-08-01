@@ -210,6 +210,8 @@ pub mod grok;
 
 pub mod antigravity;
 pub mod antigravity_gui;
+pub mod cursor_deeplink;
+pub mod gui_launcher;
 
 // Common types module
 pub mod common;

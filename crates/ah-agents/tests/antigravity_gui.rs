@@ -1,66 +1,43 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ah_agents::antigravity_gui::AntigravityGuiAgent;
-use ah_agents::{AgentExecutor, AgentLaunchConfig};
+//! Contract tests for the Antigravity GUI launcher (AG3/AG4).
+//!
+//! These run against a **fake `agentapi`** that records the arguments and
+//! environment it was invoked with, so the whole surface — `new-conversation`,
+//! `send-message`, `get-conversation-metadata`, and their error shapes — is
+//! exercised with no Antigravity installation present. That is the AG4
+//! requirement: this suite is the CI baseline.
+
+use ah_agents::antigravity_gui::{AntigravityGuiAgent, DiscoveryResult, conversation_is_complete};
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
-/// Helper to write the mock agentapi CLI script.
-fn write_mock_agentapi(dir: &Path) -> PathBuf {
-    let path = dir.join("mock_agentapi.py");
-    let state_file = dir.join("state.json");
+/// Write a fake `agentapi` that echoes a canned response and logs its
+/// invocation, so tests can assert on what the launcher actually sent.
+fn write_fake_agentapi(dir: &Path, response: &str) -> PathBuf {
+    let path = dir.join("agentapi");
+    let log = dir.join("invocations.log");
 
-    let content = format!(
-        r#"#!/usr/bin/env python3
-import sys
-import json
-import os
-
-state_file = "{}"
-
-def main():
-    args = sys.argv[1:]
-    if len(args) == 0:
-        sys.exit(0)
-        
-    cmd = args[0]
-    if cmd == "agentapi" and len(args) > 1:
-        args = args[1:]
-        cmd = args[0]
-        
-    if cmd == "new-conversation":
-        print("new-conversation created: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-        sys.exit(0)
-    elif cmd == "send-message":
-        sys.exit(0)
-    elif cmd == "get-conversation-metadata":
-        try:
-            with open(state_file, "r") as f:
-                state = json.load(f)
-        except Exception:
-            state = {{"polls": 0}}
-            
-        state["polls"] += 1
-        with open(state_file, "w") as f:
-            json.dump(state, f)
-            
-        if state["polls"] >= 3:
-            print("Completed At: 2026-07-18T10:00:00Z")
-        else:
-            print("Completed At: unspecified")
-        sys.exit(0)
-    else:
-        sys.exit(0)
-
-if __name__ == "__main__":
-    main()
+    // Named `agentapi` (not `agy`), so the launcher passes the command through
+    // directly rather than prefixing the `agentapi` subcommand.
+    let script = format!(
+        r#"#!/bin/sh
+{{
+  echo "ARGS: $@"
+  echo "LS_ADDRESS: $ANTIGRAVITY_LS_ADDRESS"
+  echo "CSRF: $ANTIGRAVITY_CSRF_TOKEN"
+  echo "PROJECT: $ANTIGRAVITY_PROJECT_ID"
+}} >> "{log}"
+cat <<'RESPONSE_EOF'
+{response}
+RESPONSE_EOF
 "#,
-        state_file.to_string_lossy()
+        log = log.display(),
+        response = response
     );
 
-    std::fs::write(&path, content).unwrap();
-
+    std::fs::write(&path, script).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -68,43 +45,164 @@ if __name__ == "__main__":
         perms.set_mode(0o755);
         std::fs::set_permissions(&path, perms).unwrap();
     }
-
     path
 }
 
+fn read_log(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("invocations.log")).unwrap_or_default()
+}
+
+fn fixture_discovery() -> DiscoveryResult {
+    DiscoveryResult {
+        ls_http_addr: "127.0.0.1:9090".to_string(),
+        csrf_token: "fixture-csrf-token".to_string(),
+        app_version: "2.3.0".to_string(),
+        pid: 4242,
+    }
+}
+
+/// AG3: `ah antigravity "do X"` must issue `new-conversation` with the exact
+/// prompt, the mapped model, and the resolved per-branch project id, and must
+/// store the returned conversation id.
+#[tokio::test]
+async fn verify_prompt_handover_creates_conversation() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let fake = write_fake_agentapi(
+        tmp.path(),
+        r#"{"conversationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}"#,
+    );
+    // SAFETY: single-threaded test setup before any launcher call.
+    unsafe { std::env::set_var("AH_AGENTAPI_PATH", &fake) };
+
+    let agent = AntigravityGuiAgent::new(&home);
+    let conversation = agent
+        .new_conversation(
+            &fixture_discovery(),
+            "project-uuid-1234",
+            "do X",
+            Some("pro"),
+        )
+        .await
+        .expect("new-conversation should succeed against the fake agentapi");
+
+    assert_eq!(conversation, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+
+    let log = read_log(tmp.path());
+    assert!(log.contains("new-conversation"), "log: {log}");
+    assert!(log.contains("do X"), "the exact prompt must be sent; log: {log}");
+    assert!(
+        log.contains("--model=pro"),
+        "the mapped model must be sent; log: {log}"
+    );
+    // The handshake must be applied on every call — agentapi refuses without it.
+    assert!(log.contains("LS_ADDRESS: 127.0.0.1:9090"), "log: {log}");
+    assert!(log.contains("CSRF: fixture-csrf-token"), "log: {log}");
+    // Project scoping is the window-isolation guarantee: the conversation is
+    // created inside the dedicated per-branch project, never a pre-existing one.
+    assert!(log.contains("PROJECT: project-uuid-1234"), "log: {log}");
+
+    unsafe { std::env::remove_var("AH_AGENTAPI_PATH") };
+}
+
+/// AG3: follow-ups route through `send-message` with the recorded recipient,
+/// and metadata responses map onto conversation lifecycle states.
+#[tokio::test]
+async fn verify_followup_and_status_roundtrip() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let fake = write_fake_agentapi(tmp.path(), "Completed At: unspecified");
+    unsafe { std::env::set_var("AH_AGENTAPI_PATH", &fake) };
+
+    let agent = AntigravityGuiAgent::new(&home);
+    let discovery = fixture_discovery();
+
+    agent
+        .send_message(&discovery, "project-uuid-1234", "conv-9999", "and then?")
+        .await
+        .expect("send-message should succeed");
+
+    let log = read_log(tmp.path());
+    assert!(log.contains("send-message conv-9999 and then?"), "log: {log}");
+
+    // A conversation still running reports an unset completion time.
+    let metadata = agent
+        .conversation_metadata(&discovery, "project-uuid-1234", "conv-9999")
+        .await
+        .expect("get-conversation-metadata should succeed");
+    assert!(!conversation_is_complete(&metadata));
+
+    unsafe { std::env::remove_var("AH_AGENTAPI_PATH") };
+}
+
+/// Terminal-state detection must distinguish "field present but unset" from a
+/// real completion timestamp — the field exists throughout the conversation.
+#[test]
+fn detects_conversation_terminal_state() {
+    assert!(!conversation_is_complete("Completed At: unspecified"));
+    assert!(!conversation_is_complete("Completed At: 0001-01-01T00:00:00Z"));
+    assert!(!conversation_is_complete("Completed At:"));
+    assert!(conversation_is_complete("Completed At: 2026-07-18T10:00:00Z"));
+
+    // The JSON shape is handled too.
+    assert!(!conversation_is_complete(r#"{"completedAt": "unspecified"}"#));
+    assert!(conversation_is_complete(
+        r#"{"completedAt": "2026-07-18T10:00:00Z"}"#
+    ));
+}
+
+/// AG4: the full contract surface must pass with no Antigravity installed —
+/// including agentapi's error shape, which arrives on stdout with a ZERO exit
+/// status and would otherwise be mistaken for success.
 #[tokio::test]
 async fn verify_contract_suite_against_fake_agentapi() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
-    let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&workspace).unwrap();
 
-    let mock_api = write_mock_agentapi(tmp.path());
-
-    // 1. Setup mock environment
-    std::env::set_var("AH_TEST_ANTIGRAVITY_MOCK", "1");
-    std::env::set_var("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:9090");
-    std::env::set_var("AH_AGENTAPI_PATH", &mock_api);
+    let fake = write_fake_agentapi(tmp.path(), r#"{"error": "ANTIGRAVITY_LS_ADDRESS is not set"}"#);
+    unsafe { std::env::set_var("AH_AGENTAPI_PATH", &fake) };
 
     let agent = AntigravityGuiAgent::new(&home);
-    assert_eq!(agent.name(), "antigravity");
+    let error = agent
+        .new_conversation(&fixture_discovery(), "project-uuid-1234", "hello", None)
+        .await
+        .expect_err("a structured agentapi error must not be reported as success");
 
-    // 2. Prepare launch
-    let config = AgentLaunchConfig::new(&home)
-        .working_dir(&workspace)
-        .interactive(false)
-        .prompt("Test prompt");
+    assert!(
+        error.to_string().contains("ANTIGRAVITY_LS_ADDRESS is not set"),
+        "the underlying error must be surfaced verbatim, got: {error}"
+    );
 
-    let mut cmd = agent.prepare_launch(config).await.unwrap();
+    unsafe { std::env::remove_var("AH_AGENTAPI_PATH") };
+}
 
-    // 3. Spawn and execute mock shim
-    let mut child: tokio::process::Child = cmd.spawn().expect("failed to spawn shim");
-    let status = child.wait().await.expect("shim execution failed");
-    assert!(status.success(), "Shim must exit with status 0");
+/// A response carrying no conversation id must fail rather than inventing one.
+/// The previous implementation fabricated a random UUID on this path, which
+/// produced a session record pointing at a conversation that never existed.
+#[tokio::test]
+async fn rejects_new_conversation_without_an_id() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
 
-    // Cleanup env
-    std::env::remove_var("AH_TEST_ANTIGRAVITY_MOCK");
-    std::env::remove_var("ANTIGRAVITY_LS_ADDRESS");
-    std::env::remove_var("AH_AGENTAPI_PATH");
+    let fake = write_fake_agentapi(tmp.path(), "created, but no id here");
+    unsafe { std::env::set_var("AH_AGENTAPI_PATH", &fake) };
+
+    let agent = AntigravityGuiAgent::new(&home);
+    let error = agent
+        .new_conversation(&fixture_discovery(), "project-uuid-1234", "hello", None)
+        .await
+        .expect_err("a response with no conversation id must be an error");
+
+    assert!(
+        error.to_string().contains("did not return a conversation id"),
+        "got: {error}"
+    );
+
+    unsafe { std::env::remove_var("AH_AGENTAPI_PATH") };
 }

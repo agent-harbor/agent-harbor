@@ -218,20 +218,64 @@ There is no `auth.json`, and the binary exposes no `AGY_API_KEY` /
 
 ## CLI surface relevant to session handling
 
-`agy --help` (1.1.5) offers no `acp` subcommand; the subcommand set is
-`agent, agents, changelog, help, install, models, plugin, plugins, update`.
+`agy --help` (1.1.5) offers no `acp` subcommand — `acp` does not appear
+anywhere in its help output. The advertised subcommand set is
+`agent, agents, changelog, help, install, models, plugin, plugins, update`,
+plus one **undocumented** subcommand, `agentapi` (below).
+
 Session-relevant flags:
 
 | Flag | Effect |
 |------|--------|
 | `-p`, `--print`, `--prompt` | Run one prompt non-interactively and print the response |
+| `--output-format` | Output format for print mode: `text` (default), `json`, `stream-json` |
 | `--print-timeout` | Timeout for print mode (default `5m0s`) |
+| `-i`, `--prompt-interactive` | Seed the TUI with an opening prompt and continue interactively |
 | `-c`, `--continue` | Continue the most recent conversation |
 | `--conversation <ID>` | Resume a conversation by id |
 | `--project <ID>`, `--new-project` | Bind the session to a project |
 | `--model <ID>` | Model for the session (`agy models` lists the catalog) |
+| `--effort` | Reasoning effort (`low|medium|high`) |
 | `--dangerously-skip-permissions` | Auto-approve tool permission prompts |
 | `--add-dir` | Add a directory to the workspace (repeatable) |
+| `--sandbox` | Run with terminal restrictions |
+
+There is **no** `--non-interactive` flag (the headless switch is `--print`) and
+no endpoint override of any kind: no `--api-base-url`, and the binary carries
+no `AGY_API_BASE_URL`.
+
+## The undocumented `agentapi` subcommand
+
+`agy agentapi` is absent from the subcommand listing but present in the binary,
+and it is how the Antigravity **GUI** is driven programmatically:
+
+```
+Usage: agentapi <command> [args]
+
+Available Commands:
+  get-conversation-metadata <conversation_id>
+  new-conversation [--model=<flash_lite|flash|pro>] [--title=<title>] [--profile=<profile>] <prompt>
+  send-message [--title=<title>] <recipient_id> <content>
+```
+
+It talks to the GUI's local `language_server` over HTTP and requires the
+handshake environment to be present; without it every call fails structurally:
+
+```console
+$ agy agentapi get-conversation-metadata 00000000-0000-0000-0000-000000000000
+{
+  "error": "ANTIGRAVITY_LS_ADDRESS is not set"
+}
+```
+
+The handshake variables are `ANTIGRAVITY_LS_ADDRESS` (the language server's
+HTTP address), `ANTIGRAVITY_CSRF_TOKEN`, and `ANTIGRAVITY_PROJECT_ID`. Note the
+model vocabulary here (`flash_lite|flash|pro`) is the GUI's, and is disjoint
+from the CLI's `agy models` catalog — the two surfaces do not share a model
+namespace.
+
+Because this interface is undocumented and unversioned, every touchpoint is
+confined to one module and gated on a tested-version allowlist.
 
 ## Open questions
 

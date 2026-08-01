@@ -406,6 +406,16 @@ pub enum Commands {
     /// Launch Cursor headless CLI agent
     #[command(name = "cursor-agent")]
     CursorAgent(agent_launchers::CursorAgentArgs),
+    /// Launch the Cursor GUI on the branch workspace
+    ///
+    /// GUI-class: the session binds to a NEW window verified through the
+    /// accessibility tree, and the prompt is submitted by desktop automation
+    /// because Cursor's deeplink deliberately only pre-fills.
+    #[command(name = "cursor-gui")]
+    CursorGui(agent_launchers::CursorGuiArgs),
+    /// Launch the Antigravity GUI on the branch workspace
+    #[command(name = "antigravity")]
+    AntigravityGui(agent_launchers::AntigravityGuiArgs),
     /// Launch OpenCode agent
     #[command(name = "opencode")]
     OpencodeAgent(agent_launchers::OpencodeArgs),
@@ -648,6 +658,8 @@ impl Cli {
             Some(Commands::AmpAgent(_)) => {}
             Some(Commands::Cursor(_)) => {}
             Some(Commands::CursorAgent(_)) => {}
+            Some(Commands::CursorGui(_)) => {}
+            Some(Commands::AntigravityGui(_)) => {}
             Some(Commands::OpencodeAgent(_)) => {}
             Some(Commands::QwenAgent(_)) => {}
             Some(Commands::AgyAgent(_)) => {}

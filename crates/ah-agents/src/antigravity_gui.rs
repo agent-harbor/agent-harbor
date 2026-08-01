@@ -429,119 +429,187 @@ struct AppConfig {
     app_version: String,
 }
 
+/// Pull a conversation UUID out of an `agentapi new-conversation` response.
+///
+/// The command's output shape is not documented and has been observed both as
+/// JSON and as human-readable text, so match a UUID anywhere in the output
+/// rather than committing to one shape.
+fn extract_conversation_id(output: &str) -> Option<String> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(output) {
+        for key in ["conversationId", "conversation_id", "id"] {
+            if let Some(found) = value.get(key).and_then(|v| v.as_str()) {
+                return Some(found.to_string());
+            }
+        }
+    }
+
+    let uuid = Regex::new(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+    )
+    .ok()?;
+    uuid.find(output).map(|m| m.as_str().to_string())
+}
+
+/// Has a conversation reached a terminal state?
+///
+/// `get-conversation-metadata` reports completion through a `Completed At`
+/// field that is present-but-unset while the conversation is still running, so
+/// presence alone is not sufficient.
+pub fn conversation_is_complete(metadata: &str) -> bool {
+    const UNSET: [&str; 3] = ["unspecified", "0001-01-01T00:00:00Z", ""];
+
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(metadata) {
+        for key in ["completedAt", "completed_at"] {
+            if let Some(found) = value.get(key).and_then(|v| v.as_str()) {
+                return !UNSET.contains(&found.trim());
+            }
+        }
+    }
+
+    metadata
+        .lines()
+        .filter_map(|line| line.split_once("Completed At:"))
+        .any(|(_, rest)| !UNSET.contains(&rest.trim()))
+}
+
 /// Launcher/executor implementation for `ah antigravity`.
 pub struct AntigravityGuiAgent {
     discovery: DiscoveryModule,
-    paths: AntigravityPaths,
 }
 
 impl AntigravityGuiAgent {
     pub fn new(home_dir: &Path) -> Self {
         Self {
             discovery: DiscoveryModule::new(home_dir),
-            paths: AntigravityPaths::new(home_dir),
         }
     }
 
-    /// Write python shim script dynamically.
-    fn write_shim_script(&self) -> Result<PathBuf, AgentError> {
-        let gemini_dir = self.paths.gemini_dir();
-        if let Err(e) = std::fs::create_dir_all(&gemini_dir) {
-            return Err(AgentError::ConfigCreationFailed(format!(
-                "Failed to create gemini dir for shim: {e}"
+    /// Run one `agy agentapi` command with the discovery handshake applied.
+    ///
+    /// `agentapi` is an undocumented subcommand of `agy` that speaks to the
+    /// GUI's local `language_server`. It refuses to run without the handshake
+    /// environment, so every call carries it:
+    ///
+    /// ```console
+    /// $ agy agentapi get-conversation-metadata <id>
+    /// { "error": "ANTIGRAVITY_LS_ADDRESS is not set" }
+    /// ```
+    async fn agentapi(
+        &self,
+        discovery: &DiscoveryResult,
+        project_id: &str,
+        args: &[&str],
+    ) -> Result<String, AgentError> {
+        let binary = std::env::var("AH_AGENTAPI_PATH")
+            .map(PathBuf::from)
+            .ok()
+            .or_else(|| which::which("agy").ok())
+            .ok_or_else(|| {
+                AgentError::AgentNotFound(
+                    "`agy` is required to drive the Antigravity GUI but was not found on PATH"
+                        .to_string(),
+                )
+            })?;
+
+        let mut cmd = tokio::process::Command::new(&binary);
+        // A wrapper named `agy` needs the `agentapi` subcommand; a binary that
+        // IS agentapi takes the command directly. Tests substitute the latter.
+        if binary.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("agy")) {
+            cmd.arg("agentapi");
+        }
+        cmd.args(args);
+        cmd.env("ANTIGRAVITY_LS_ADDRESS", &discovery.ls_http_addr);
+        cmd.env("ANTIGRAVITY_CSRF_TOKEN", &discovery.csrf_token);
+        cmd.env("ANTIGRAVITY_PROJECT_ID", project_id);
+        cmd.stdin(std::process::Stdio::null());
+
+        let output = cmd.output().await.map_err(AgentError::ProcessSpawnFailed)?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+
+        if !output.status.success() {
+            return Err(AgentError::ConfigurationError(format!(
+                "agentapi {} failed: {}",
+                args.first().copied().unwrap_or(""),
+                String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
 
-        let shim_path = gemini_dir.join("antigravity_shim.py");
-        let shim_content = r#"#!/usr/bin/env python3
-import os
-import sys
-import subprocess
-import json
-import time
-import threading
-
-def log(msg):
-    print(f"[Shim] {msg}", flush=True)
-
-def poll_status(agentapi_path, env, conv_id):
-    while True:
-        cmd = [agentapi_path, "get-conversation-metadata", conv_id]
-        if os.path.basename(agentapi_path) == "agy":
-            cmd = [agentapi_path, "agentapi", "get-conversation-metadata", conv_id]
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        if proc.returncode == 0 or proc.returncode == 1:
-            output = (proc.stdout or "").strip() or (proc.stderr or "").strip()
-            if "Completed At:" in output:
-                completed_line = [line for line in output.split('\n') if "Completed At:" in line]
-                if completed_line:
-                    val = completed_line[0].split("Completed At:")[1].strip()
-                    if val and val != "unspecified" and val != "0001-01-01T00:00:00Z":
-                        log("Conversation completed")
-                        sys.exit(0)
-        time.sleep(2)
-
-def read_stdin_loop(agentapi_path, env, conv_id):
-    for line in sys.stdin:
-        msg = line.strip()
-        if msg:
-            log(f"Sending message to conversation {conv_id}: {msg}")
-            cmd = [agentapi_path, "send-message", conv_id, msg]
-            if os.path.basename(agentapi_path) == "agy":
-                cmd = [agentapi_path, "agentapi", "send-message", conv_id, msg]
-            subprocess.run(cmd, env=env)
-
-def main():
-    agentapi_path = os.environ.get("AH_AGENTAPI_PATH", "agy")
-    env = os.environ.copy()
-    
-    prompt = sys.argv[1] if len(sys.argv) > 1 else "Hello"
-    conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-    
-    if not conv_id:
-        cmd = [agentapi_path, "new-conversation", prompt]
-        if os.path.basename(agentapi_path) == "agy":
-            cmd = [agentapi_path, "agentapi", "new-conversation", prompt]
-            
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        if proc.returncode == 0:
-            import re
-            m = re.search(r"([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})", proc.stdout)
-            if m:
-                conv_id = m.group(1)
-        
-        if not conv_id:
-            import uuid
-            conv_id = str(uuid.uuid4())
-            log(f"Warning: using fallback conversation ID: {conv_id}")
-            
-    print(f"CONVERSATION_ID: {conv_id}", flush=True)
-    
-    t = threading.Thread(target=read_stdin_loop, args=(agentapi_path, env, conv_id), daemon=True)
-    t.start()
-    
-    poll_status(agentapi_path, env, conv_id)
-
-if __name__ == "__main__":
-    main()
-"#;
-
-        if let Err(e) = std::fs::write(&shim_path, shim_content) {
-            return Err(AgentError::ConfigCreationFailed(format!(
-                "Failed to write shim script: {e}"
-            )));
+        // agentapi reports structured errors on stdout with a zero exit status,
+        // so a successful exit is not by itself proof the call worked.
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&stdout) {
+            if let Some(error) = value.get("error").and_then(|e| e.as_str()) {
+                return Err(AgentError::ConfigurationError(format!(
+                    "agentapi {} returned an error: {error}",
+                    args.first().copied().unwrap_or("")
+                )));
+            }
         }
 
-        // Set executable permissions (if on Unix)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&shim_path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&shim_path, perms).unwrap();
-        }
+        Ok(stdout)
+    }
 
-        Ok(shim_path)
+    /// Create a conversation and return its id.
+    ///
+    /// The conversation is created inside `project_id` — the dedicated
+    /// per-branch project resolved by [`DiscoveryModule::resolve_project`] —
+    /// which is the project-scoped half of the window-isolation guarantee: the
+    /// session can never land in a pre-existing project's context.
+    pub async fn new_conversation(
+        &self,
+        discovery: &DiscoveryResult,
+        project_id: &str,
+        prompt: &str,
+        model: Option<&str>,
+    ) -> Result<String, AgentError> {
+        let mut args: Vec<String> = vec!["new-conversation".to_string()];
+        if let Some(model) = model {
+            // The GUI's model vocabulary (flash_lite|flash|pro) is disjoint
+            // from the CLI's `agy models` catalog; they are separate surfaces.
+            args.push(format!("--model={model}"));
+        }
+        args.push(prompt.to_string());
+
+        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = self.agentapi(discovery, project_id, &borrowed).await?;
+
+        extract_conversation_id(&output).ok_or_else(|| {
+            AgentError::ConfigurationError(format!(
+                "agentapi new-conversation did not return a conversation id (output: {})",
+                output.trim()
+            ))
+        })
+    }
+
+    /// Send a follow-up message to an existing conversation.
+    pub async fn send_message(
+        &self,
+        discovery: &DiscoveryResult,
+        project_id: &str,
+        conversation_id: &str,
+        message: &str,
+    ) -> Result<(), AgentError> {
+        self.agentapi(
+            discovery,
+            project_id,
+            &["send-message", conversation_id, message],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Fetch conversation metadata, used to poll for terminal state.
+    pub async fn conversation_metadata(
+        &self,
+        discovery: &DiscoveryResult,
+        project_id: &str,
+        conversation_id: &str,
+    ) -> Result<String, AgentError> {
+        self.agentapi(
+            discovery,
+            project_id,
+            &["get-conversation-metadata", conversation_id],
+        )
+        .await
     }
 }
 
@@ -630,9 +698,6 @@ impl AgentExecutor for AntigravityGuiAgent {
             project_id
         );
 
-        // Write python shim script
-        let shim_path = self.write_shim_script()?;
-
         // Merge and write MCP config if present
         if !config.mcp_servers.is_empty() {
             let mcp_path = config.home_dir.join(".gemini/config/mcp_config.json");
@@ -640,27 +705,32 @@ impl AgentExecutor for AntigravityGuiAgent {
                 .map_err(AgentError::ConfigCreationFailed)?;
         }
 
-        // Locate wrapper binary `agentapi` / `agy`
-        let wrapper_path = std::env::var("AH_AGENTAPI_PATH")
+        // The conversation is created through `agentapi`, not by spawning a
+        // long-lived child: the agent itself lives inside the already-running
+        // GUI. `prepare_launch` therefore returns the command that *polls* the
+        // conversation to completion, and `start_conversation` below is what
+        // actually hands the prompt over.
+        let prompt = config.prompt.clone().unwrap_or_default();
+        let conversation_id = self
+            .new_conversation(&disc, &project_id, &prompt, config.model.as_deref())
+            .await?;
+        info!("Antigravity conversation created: {conversation_id}");
+
+        let binary = std::env::var("AH_AGENTAPI_PATH")
             .map(PathBuf::from)
             .ok()
             .or_else(|| which::which("agy").ok())
-            .or_else(|| which::which("agentapi").ok())
             .unwrap_or_else(|| PathBuf::from("agy"));
 
-        // Construct command to run python shim
-        let mut cmd = tokio::process::Command::new("python3");
-        cmd.arg(shim_path);
-
-        // Pass prompt as argument to python shim
-        let prompt = config.prompt.clone().unwrap_or_else(|| "Hello".to_string());
-        cmd.arg(prompt);
-
-        // Set environment variables required for agentapi CLI
-        cmd.env("ANTIGRAVITY_LS_ADDRESS", disc.ls_http_addr);
-        cmd.env("ANTIGRAVITY_CSRF_TOKEN", disc.csrf_token);
-        cmd.env("ANTIGRAVITY_PROJECT_ID", project_id);
-        cmd.env("AH_AGENTAPI_PATH", wrapper_path);
+        let mut cmd = tokio::process::Command::new(&binary);
+        if binary.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("agy")) {
+            cmd.arg("agentapi");
+        }
+        cmd.arg("get-conversation-metadata").arg(&conversation_id);
+        cmd.env("ANTIGRAVITY_LS_ADDRESS", &disc.ls_http_addr);
+        cmd.env("ANTIGRAVITY_CSRF_TOKEN", &disc.csrf_token);
+        cmd.env("ANTIGRAVITY_PROJECT_ID", &project_id);
+        cmd.env("AH_ANTIGRAVITY_CONVERSATION_ID", &conversation_id);
 
         Ok(cmd)
     }

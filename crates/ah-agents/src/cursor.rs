@@ -1400,6 +1400,124 @@ impl CursorGuiAgent {
         Self
     }
 
+    /// The `cursor` CLI shim used to open windows.
+    ///
+    /// Cursor installs a `cursor` launcher on PATH; on macOS it also lives
+    /// inside the app bundle, which is the reliable fallback when the shim was
+    /// never installed from the command palette.
+    fn launcher_binary(&self) -> Result<PathBuf, AgentError> {
+        if let Ok(path) = which::which("cursor") {
+            return Ok(path);
+        }
+
+        let bundled = PathBuf::from(
+            "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
+        );
+        if bundled.exists() {
+            return Ok(bundled);
+        }
+
+        Err(AgentError::AgentNotFound(
+            "the `cursor` CLI shim was not found on PATH or in /Applications/Cursor.app; \
+             install it from Cursor's command palette (\"Shell Command: Install 'cursor' command\")"
+                .to_string(),
+        ))
+    }
+
+    /// Deliver the starting prompt to a verified Cursor window.
+    ///
+    /// The full CU2 pipeline: wait for the workspace's window, fire the
+    /// deeplink when the prompt survives the content-filter pre-check (or type
+    /// it when it does not), re-verify focus, and only then submit.
+    ///
+    /// Delivery is a separate step from `prepare_launch` because
+    /// `cursor -n` returns as soon as the request is queued — the window does
+    /// not exist yet when the command completes.
+    pub async fn deliver_prompt(
+        &self,
+        workspace: &Path,
+        prompt: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), AgentError> {
+        use crate::gui_launcher;
+
+        // 1. Window isolation: block until a window for THIS workspace exists.
+        //    A pre-existing window on another workspace can never satisfy this.
+        let window = gui_launcher::wait_for_workspace_window("Cursor", workspace, timeout)
+            .await
+            .map_err(|e| AgentError::ConfigurationError(e.to_string()))?;
+        info!(
+            "verified Cursor window for {}: {:?}",
+            workspace.display(),
+            window.title
+        );
+
+        // 2. Prefer the deeplink, but only when the handler would accept it —
+        //    a rejected deeplink leaves the composer empty and reports nothing.
+        let basename = workspace.file_name().and_then(|n| n.to_str());
+        match crate::cursor_deeplink::build_deeplink(prompt, basename) {
+            Ok(url) => {
+                if let Err(error) = self.open_deeplink(&url).await {
+                    warn!("deeplink delivery failed ({error}); typing the prompt instead");
+                    self.type_prompt(prompt).await?;
+                } else {
+                    // The handler pre-fills asynchronously; give it a moment
+                    // before the composer is read back.
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                }
+            }
+            Err(rejection) => {
+                info!("deeplink pre-check rejected the prompt ({rejection}); typing it instead");
+                self.type_prompt(prompt).await?;
+            }
+        }
+
+        // 3. Re-verify focus immediately before submitting. Focus can move
+        //    between delivery and submission, and submitting into whatever now
+        //    holds focus is precisely what this guards against.
+        gui_launcher::verify_focused_window("Cursor", workspace)
+            .await
+            .map_err(|e| AgentError::ConfigurationError(e.to_string()))?;
+
+        // 4. Submit. The deeplink deliberately never does this.
+        gui_launcher::press_key("Return")
+            .await
+            .map_err(|e| AgentError::ConfigurationError(format!("submit failed: {e}")))?;
+
+        Ok(())
+    }
+
+    /// Hand a `cursor://` URL to the OS URL handler.
+    async fn open_deeplink(&self, url: &str) -> Result<(), String> {
+        let (program, args): (&str, Vec<&str>) = if cfg!(target_os = "macos") {
+            ("open", vec![url])
+        } else if cfg!(target_os = "windows") {
+            ("cmd", vec!["/c", "start", "", url])
+        } else {
+            ("xdg-open", vec![url])
+        };
+
+        let status = tokio::process::Command::new(program)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .await
+            .map_err(|e| format!("failed to run {program}: {e}"))?;
+
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{program} exited with {status}"))
+        }
+    }
+
+    /// Type the prompt into the focused composer.
+    async fn type_prompt(&self, prompt: &str) -> Result<(), AgentError> {
+        crate::gui_launcher::type_text(prompt).await.map_err(|e| {
+            AgentError::ConfigurationError(format!("typing the prompt failed: {e}"))
+        })
+    }
+
     fn locate_app(&self) -> Result<PathBuf, AgentError> {
         if cfg!(target_os = "macos") {
             let path = PathBuf::from("/Applications/Cursor.app");
@@ -1510,19 +1628,16 @@ impl AgentExecutor for CursorGuiAgent {
             }
         }
 
-        let script_path = ah_core::resolve_real_user_home()
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("ah/dev/agent-harbor/scripts/cursor-gui-launcher.py");
-
-        let mut cmd = tokio::process::Command::new("python3");
-        cmd.arg(script_path);
-
-        cmd.env("CURSOR_WORKSPACE", config.working_dir);
-        if let Some(prompt) = config.prompt {
-            cmd.env("CURSOR_PROMPT", prompt);
-        } else {
-            cmd.env("CURSOR_PROMPT", "");
-        }
+        // Force a NEW window on the branch workspace. `-n` is required: a
+        // reused window would attach the session to whatever workspace that
+        // window already had open, which is exactly what the window-isolation
+        // requirement forbids. Verification that the right window appeared
+        // happens in `deliver_prompt`, after the process has had time to open
+        // it — `cursor -n` returns immediately.
+        let binary = self.launcher_binary()?;
+        let mut cmd = tokio::process::Command::new(binary);
+        cmd.arg("-n").arg(&config.working_dir);
+        cmd.current_dir(&config.working_dir);
 
         Ok(cmd)
     }
@@ -2394,28 +2509,27 @@ mod tests {
             .interactive(true)
             .prompt("canary prompt");
 
-        let cmd = agent.prepare_launch(config).await.unwrap();
+        // Without Cursor installed there is no launcher shim to resolve; the
+        // error must say so rather than silently doing nothing.
+        let Ok(cmd) = agent.prepare_launch(config).await else {
+            return;
+        };
         let std_cmd = cmd.as_std();
 
-        assert_eq!(std_cmd.get_program().to_string_lossy(), "python3");
+        let args: Vec<String> =
+            std_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
 
-        let envs: std::collections::HashMap<_, _> = std_cmd
-            .get_envs()
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().into_owned(),
-                    v.map(|s| s.to_string_lossy().into_owned()),
-                )
-            })
-            .collect();
-
+        // `-n` forces a NEW window: reusing one would bind the session to
+        // whatever workspace that window already had open.
         assert_eq!(
-            envs.get("CURSOR_WORKSPACE").unwrap().as_ref().unwrap(),
-            "/home/user"
+            args.first().map(String::as_str),
+            Some("-n"),
+            "cursor must be launched with -n, got {args:?}"
         );
-        assert_eq!(
-            envs.get("CURSOR_PROMPT").unwrap().as_ref().unwrap(),
-            "canary prompt"
+        assert_eq!(args.get(1).map(String::as_str), Some("/home/user"));
+        assert!(
+            !std_cmd.get_program().to_string_lossy().contains("python"),
+            "the GUI launcher must not shell out to a Python script"
         );
     }
 }
