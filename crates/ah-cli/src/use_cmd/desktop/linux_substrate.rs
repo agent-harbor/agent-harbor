@@ -93,6 +93,55 @@ impl LinuxSubstrate {
         Ok(substrate)
     }
 
+    /// Attach to the desktop session that is already running.
+    ///
+    /// The counterpart to [`Self::bootstrap`]: instead of starting a nested
+    /// compositor and a private AT-SPI bus, adopt the operator's own
+    /// `WAYLAND_DISPLAY`/`DISPLAY` and session bus. Automation then drives the
+    /// desktop the operator can see — which is the point, and the risk.
+    ///
+    /// Fails when no session is reachable rather than silently falling back to
+    /// an isolated one, because a caller that asked for the local desktop and
+    /// silently got a headless nested session would "succeed" while automating
+    /// a screen nobody is looking at.
+    pub fn attach_local() -> Result<Self> {
+        let wayland_display = std::env::var("WAYLAND_DISPLAY").ok().filter(|v| !v.is_empty());
+        let x11_display = std::env::var("DISPLAY").ok().filter(|v| !v.is_empty());
+
+        if wayland_display.is_none() && x11_display.is_none() {
+            anyhow::bail!(
+                "local desktop mode needs a running desktop session, but neither \
+                 WAYLAND_DISPLAY nor DISPLAY is set.\n\
+                 Run this from inside your graphical session, or drop \
+                 AH_DESKTOP_SESSION_BACKEND=local to bootstrap an isolated \
+                 nested session instead."
+            );
+        }
+
+        let dbus_session_bus_address =
+            std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().filter(|v| !v.is_empty());
+        if dbus_session_bus_address.is_none() {
+            debug!(
+                "local desktop mode: DBUS_SESSION_BUS_ADDRESS is unset; AT-SPI queries \
+                 may fail without a session bus"
+            );
+        }
+
+        debug!(
+            "attaching to the local desktop session (wayland={:?}, x11={:?})",
+            wayland_display, x11_display
+        );
+
+        Ok(Self {
+            // Nothing was spawned, so nothing is torn down on drop: the
+            // operator's compositor and bus outlive this process.
+            compositor: None,
+            wayland_display,
+            dbus_daemon: None,
+            dbus_session_bus_address,
+        })
+    }
+
     /// Apply the substrate's environment to a child [`Command`].
     pub fn apply_env(&self, cmd: &mut Command) {
         remove_host_accessibility_env(cmd);

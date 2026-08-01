@@ -597,12 +597,13 @@ impl InternalSessionHostArgs {
             // Local mode deliberately skips the nested compositor and private
             // bus: the point is to attach to the desktop the operator is
             // already looking at, using their WAYLAND_DISPLAY/DISPLAY and
-            // session AT-SPI bus inherited from the environment.
+            // session AT-SPI bus.
             eprintln!(
                 "warning: desktop session {} attaches to your LOCAL desktop; \
                  automation will move the real cursor and type into the focused window",
                 self.id
             );
+            substrate = Some(super::linux_substrate::LinuxSubstrate::attach_local()?);
         }
         #[cfg(not(target_os = "linux"))]
         if backend == DesktopSessionBackend::Real {
@@ -615,7 +616,13 @@ impl InternalSessionHostArgs {
 
         let self_ref = self_process_ref()?;
         #[cfg(target_os = "linux")]
-        let mut webdriver = if backend == DesktopSessionBackend::Real {
+        // Local mode needs the AT-SPI WebDriver just as much as an isolated
+        // session does: on Linux it is how the accessibility tree is read. The
+        // only difference is which display and bus it binds to.
+        let mut webdriver = if matches!(
+            backend,
+            DesktopSessionBackend::Real | DesktopSessionBackend::Local
+        ) {
             let artifacts_dir = desktop_session_artifacts_dir(&self.id);
             std::fs::create_dir_all(&artifacts_dir).with_context(|| {
                 format!("create desktop artifacts dir {}", artifacts_dir.display())
@@ -636,7 +643,12 @@ impl InternalSessionHostArgs {
             let metadata = DesktopSession {
                 session_id: self.id.clone(),
                 host_id: gethostname::gethostname().to_string_lossy().to_string(),
-                execution_mode: ExecutionMode::IsolatedExecutorSession,
+                execution_mode: if backend.is_local() {
+                    // Local sessions run against the operator's own desktop.
+                    ExecutionMode::CurrentUser
+                } else {
+                    ExecutionMode::IsolatedExecutorSession
+                },
                 owner_account: std::env::var("USER").unwrap_or_else(|_| "agent".to_string()),
                 display_handle: desktop_display_handle(substrate.as_ref()),
                 accessibility_handle: desktop_accessibility_handle(substrate.as_ref()),

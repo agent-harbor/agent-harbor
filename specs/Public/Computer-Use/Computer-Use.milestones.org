@@ -179,13 +179,27 @@
 
 ** M0.d: macOS managed-image viability and doctor
    :PROPERTIES:
-   :status: planned
+   :status: in-progress
    :depends_on: M0.a2 M0.c
    :END:
 
 *** Deliverables
     - [ ] Define the macOS managed executor image with the session-creation method selected by M0.c, a dedicated `agent-harbor` account, and pre-granted permissions for the signed Agent Harbor bundle identity.
-    - [ ] Implement `ah desktop doctor --json` on macOS with the provisional capability schema.
+    - [X] Implement `ah desktop doctor --json` on macOS with the provisional capability schema.
+
+*** Status
+
+    The `current_user` half of macOS support is implemented and verified on an
+    unmanaged workstation (macOS 25.5, Apple Silicon): `doctor` reports the
+    real capability set keyed by `{host: macos, executionMode: local, feature}`,
+    and every AX-backed feature degrades in step with the Accessibility grant.
+    `doctor --request-permissions` raises the system Accessibility prompt; the
+    default reports the missing grant rather than blocking on a modal, so the
+    probe stays usable in CI.
+
+    The `isolated_executor_session` half — the managed image with a dedicated
+    `agent-harbor` account and pre-granted permissions — remains open and still
+    depends on the M0.c session-creation verdict.
 
 *** Verification
     - test_name: e2e_macos_managed_substrate_reports_pregranted_permissions
