@@ -13,6 +13,8 @@
 #   4. The unit is configured to run as `ah-enroll:ah-enroll` and the
 #      three Unix groups (`ah-enroll`, `ah-enroll-admin`,
 #      `ah-enroll-client`) are declared even though `enable = false`.
+#   5. Default, VM-specific, and non-/var/lib stateDir values produce matching
+#      StateDirectory/ReadWritePaths boundaries without exposing their parent.
 #
 # Run with:
 #
@@ -79,7 +81,46 @@ let
     ];
   };
 
+  # VM images deliberately use /var/lib/ah/enrollment-daemon rather than the
+  # general host default. Evaluate that production override independently so
+  # StateDirectory and ReadWritePaths cannot silently diverge.
+  vmEvalConfig = import (pkgsPath + "/nixos/lib/eval-config.nix") {
+    system = builtins.currentSystem;
+    modules = [
+      ../nix/nixos-modules/ah-enrollment-daemon.nix
+      (
+        { ... }:
+        {
+          system.stateVersion = "24.11";
+          services.agent-harbor.enrollment-daemon = {
+            package = stubAh;
+            stateDir = "/var/lib/ah/enrollment-daemon";
+          };
+        }
+      )
+    ];
+  };
+
+  customEvalConfig = import (pkgsPath + "/nixos/lib/eval-config.nix") {
+    system = builtins.currentSystem;
+    modules = [
+      ../nix/nixos-modules/ah-enrollment-daemon.nix
+      (
+        { ... }:
+        {
+          system.stateVersion = "24.11";
+          services.agent-harbor.enrollment-daemon = {
+            package = stubAh;
+            stateDir = "/srv/agent-harbor/enrollment-daemon";
+          };
+        }
+      )
+    ];
+  };
+
   unit = evalConfig.config.systemd.services.ah-enrollment-daemon;
+  vmUnit = vmEvalConfig.config.systemd.services.ah-enrollment-daemon;
+  customUnit = customEvalConfig.config.systemd.services.ah-enrollment-daemon;
   users = evalConfig.config.users.users;
   groups = evalConfig.config.users.groups;
 
@@ -144,13 +185,34 @@ let
 
   assertHardening =
     if
-      unit.serviceConfig.NoNewPrivileges == true
+      unit.serviceConfig.NoNewPrivileges == false
       && unit.serviceConfig.ProtectSystem == "strict"
-      && unit.serviceConfig.ProtectHome == true
+      && unit.serviceConfig.ProtectHome == "tmpfs"
     then
       true
     else
       throw "M12 assertion failed: systemd hardening directives (NoNewPrivileges/ProtectSystem/ProtectHome) are not at their expected values";
+
+  assertStateDirectoryMatchesWritableBoundary =
+    let
+      defaultRw = unit.serviceConfig.ReadWritePaths;
+      vmRw = vmUnit.serviceConfig.ReadWritePaths;
+      customRw = customUnit.serviceConfig.ReadWritePaths;
+    in
+    if
+      unit.serviceConfig.StateDirectory == "agent-harbor/enrollment-daemon"
+      && builtins.elem "/var/lib/agent-harbor/enrollment-daemon" defaultRw
+      && !(builtins.elem "/var/lib/agent-harbor" defaultRw)
+      && vmUnit.serviceConfig.StateDirectory == "ah/enrollment-daemon"
+      && builtins.elem "/var/lib/ah/enrollment-daemon" vmRw
+      && !(builtins.elem "/var/lib/ah" vmRw)
+      && (customUnit.serviceConfig.StateDirectory or null) == null
+      && builtins.elem "/srv/agent-harbor/enrollment-daemon" customRw
+      && !(builtins.elem "/srv/agent-harbor" customRw)
+    then
+      true
+    else
+      throw "M12 assertion failed: StateDirectory must resolve to the configured stateDir and ReadWritePaths must not expose its parent";
 
   assertGroupsDeclared =
     let
@@ -179,6 +241,7 @@ let
     assertRestart
     assertRuntimeDirectory
     assertHardening
+    assertStateDirectoryMatchesWritableBoundary
     assertGroupsDeclared
     assertServiceUserDeclared
   ];

@@ -89,6 +89,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
+use crate::orchestrator::{durable_rename, open_alias_lock_file};
 use crate::{
     ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE, VmCreateOptions, VmError,
     VmId, VmImageSize, VmImageStoreReconcileFailure, VmImageStoreReconcileOptions,
@@ -399,6 +400,62 @@ impl QemuKvmOrchestrator {
     fn image_alias_path(&self, alias: &str) -> Result<PathBuf, VmError> {
         let file_name = image_alias_file_name(alias)?;
         Ok(self.images_dir().join(file_name))
+    }
+
+    /// Import through the alias transaction used by finalization and tagging.
+    /// The destination is checked only after acquiring its lock, so concurrent
+    /// create-only imports cannot both pass the existence check.
+    fn import_image_atomically(
+        &self,
+        source: &Path,
+        alias: &str,
+        replace_existing: bool,
+    ) -> Result<String, VmError> {
+        let source_image = resolve_import_source(source)?;
+        fs::create_dir_all(self.images_dir()).map_err(VmError::Io)?;
+        let dest = self.image_alias_path(alias)?;
+        let update = QemuImageAliasUpdate::acquire(&dest, "import")?;
+        if !replace_existing && dest.exists() {
+            return Err(VmError::AlreadyExists(alias.to_owned()));
+        }
+
+        match source_image.extension().and_then(|ext| ext.to_str()) {
+            Some("qcow2" | "qcow") => {
+                fs::copy(&source_image, update.tmp_path()).map(|_| ()).map_err(VmError::Io)?
+            }
+            Some("raw" | "img") => {
+                let output = host_tool_command("qemu-img")
+                    .args([
+                        "convert",
+                        "-O",
+                        "qcow2",
+                        &source_image.to_string_lossy(),
+                        &update.tmp_path().to_string_lossy(),
+                    ])
+                    .output()
+                    .map_err(VmError::Io)?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    return Err(VmError::OperationFailed(format!(
+                        "qemu-img convert failed: {}",
+                        stderr.trim()
+                    )));
+                }
+            }
+            other => {
+                return Err(VmError::OperationFailed(format!(
+                    "unsupported QEMU image import format for {}: {:?}",
+                    source_image.display(),
+                    other
+                )));
+            }
+        }
+
+        File::open(update.tmp_path())
+            .and_then(|file| file.sync_all())
+            .map_err(VmError::Io)?;
+        update.commit()?;
+        Ok(alias.to_owned())
     }
 
     /// Resolve a path-or-alias image reference to an existing disk image.
@@ -1154,48 +1211,11 @@ impl VmOrchestrator for QemuKvmOrchestrator {
     }
 
     fn import_image(&self, source: &Path, alias: &str) -> Result<String, VmError> {
-        let source_image = resolve_import_source(source)?;
-        fs::create_dir_all(self.images_dir()).map_err(VmError::Io)?;
-        let dest = self.image_alias_path(alias)?;
-        let update = QemuImageAliasUpdate::acquire(&dest, "import")?;
-        if dest.exists() {
-            return Err(VmError::AlreadyExists(alias.to_owned()));
-        }
+        self.import_image_atomically(source, alias, false)
+    }
 
-        match source_image.extension().and_then(|ext| ext.to_str()) {
-            Some("qcow2" | "qcow") => {
-                fs::copy(&source_image, update.tmp_path()).map(|_| ()).map_err(VmError::Io)?
-            }
-            Some("raw" | "img") => {
-                let output = host_tool_command("qemu-img")
-                    .args([
-                        "convert",
-                        "-O",
-                        "qcow2",
-                        &source_image.to_string_lossy(),
-                        &update.tmp_path().to_string_lossy(),
-                    ])
-                    .output()
-                    .map_err(VmError::Io)?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(VmError::OperationFailed(format!(
-                        "qemu-img convert failed: {}",
-                        stderr.trim()
-                    )));
-                }
-            }
-            other => {
-                return Err(VmError::OperationFailed(format!(
-                    "unsupported QEMU image import format for {}: {:?}",
-                    source_image.display(),
-                    other
-                )));
-            }
-        }
-
-        update.commit()?;
-        Ok(alias.to_owned())
+    fn import_image_replacing(&self, source: &Path, alias: &str) -> Result<String, VmError> {
+        self.import_image_atomically(source, alias, true)
     }
 
     fn delete_image(&self, image: &str) -> Result<(), VmError> {
@@ -3006,18 +3026,22 @@ struct QemuImageAliasUpdate {
 impl QemuImageAliasUpdate {
     fn acquire(dest: &Path, purpose: &str) -> Result<Self, VmError> {
         let lock_path = qemu_image_alias_lock_path(dest);
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(VmError::Io)?;
+        let lock = open_alias_lock_file(&lock_path)?;
         lock.lock_exclusive().map_err(VmError::Io)?;
 
         let tmp = qemu_image_alias_temp_path(dest, purpose);
-        if tmp.exists() {
-            fs::remove_file(&tmp).map_err(VmError::Io)?;
+        match fs::symlink_metadata(&tmp) {
+            Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
+                fs::remove_file(&tmp).map_err(VmError::Io)?;
+            }
+            Ok(_) => {
+                return Err(VmError::OperationFailed(format!(
+                    "QEMU image staging path is not a file: {}",
+                    tmp.display()
+                )));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(VmError::Io(error)),
         }
 
         Ok(Self {
@@ -3032,7 +3056,7 @@ impl QemuImageAliasUpdate {
     }
 
     fn commit(self) -> Result<(), VmError> {
-        fs::rename(&self.tmp, &self.dest).map_err(VmError::Io)
+        durable_rename(&self.tmp, &self.dest)
     }
 }
 
@@ -4539,6 +4563,7 @@ exit 0
 
     #[test]
     fn test_qemu_image_import_registers_alias_for_recipe_lookup() {
+        let log_path = qemu_test_log_path("qemu-image-import-registers-alias");
         let temp = tempfile::tempdir().expect("temp qemu image store");
         let source = temp.path().join("source.qcow2");
         fs::write(&source, b"fake qcow2 fixture").expect("write source image");
@@ -4565,6 +4590,299 @@ exit 0
                 "sha256:{}",
                 sha256_file(&source).expect("fixture digest should compute")
             )
+        );
+        append_qemu_test_log(&log_path, format!("resolved={}", resolved.display()));
+    }
+
+    #[test]
+    fn qemu_import_replace_is_atomic_and_default_import_still_refuses() {
+        let log_path = qemu_test_log_path("qemu-import-atomic-replace");
+        let temp = tempfile::tempdir().expect("temp qemu image store");
+        let old_source = temp.path().join("old.qcow2");
+        let new_source = temp.path().join("new.qcow2");
+        fs::write(&old_source, b"old canonical image bytes").expect("write old source");
+        fs::write(&new_source, b"new canonical image bytes").expect("write new source");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+
+        orch.import_image(&old_source, "ah-base").expect("seed old alias");
+        let old_digest = orch.image_digest("ah-base").expect("digest old alias");
+        let refusal = orch
+            .import_image(&new_source, "ah-base")
+            .expect_err("create-only import must refuse existing alias");
+        assert!(matches!(refusal, VmError::AlreadyExists(ref alias) if alias == "ah-base"));
+        assert_eq!(
+            orch.image_digest("ah-base").expect("digest alias after refusal"),
+            old_digest,
+            "default refusal must preserve the existing image"
+        );
+
+        let alias = orch
+            .import_image_replacing(&new_source, "ah-base")
+            .expect("atomically replace alias");
+        let resolved = orch.resolve_image_path(&alias).expect("resolve replaced alias");
+        let new_digest = orch.image_digest(&alias).expect("digest replaced alias");
+        append_qemu_test_log(
+            &log_path,
+            format!("old_digest={old_digest}\nnew_digest={new_digest}"),
+        );
+        assert_eq!(
+            fs::read(&resolved).expect("read replaced alias"),
+            b"new canonical image bytes"
+        );
+        assert_ne!(
+            new_digest, old_digest,
+            "replacement must publish the new artifact"
+        );
+        assert!(
+            fs::read_dir(orch.images_dir())
+                .expect("read image store")
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().contains(".tmp-import-")),
+            "successful replacement must not leave staging residue; log={}",
+            log_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(qemu_img_path)]
+    fn qemu_failed_import_replace_preserves_old_digest_and_cleans_temp() {
+        let log_path = qemu_test_log_path("qemu-import-failed-replace-preserves-old");
+        let temp = tempfile::tempdir().expect("temp qemu image store");
+        let store = temp.path().join("store");
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("create fake qemu-img bin dir");
+        let fake_qemu_img = bin_dir.join("qemu-img");
+        fs::write(
+            &fake_qemu_img,
+            r#"#!/bin/sh
+set -eu
+dest=""
+for arg in "$@"; do dest="$arg"; done
+printf 'partial replacement bytes' > "$dest"
+printf 'attempted=%s\n' "$dest" >> "$AH_FAKE_QEMU_IMG_LOG"
+echo 'synthetic conversion failure' >&2
+exit 17
+"#,
+        )
+        .expect("write fake qemu-img");
+        let mut permissions =
+            fs::metadata(&fake_qemu_img).expect("fake qemu-img metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&fake_qemu_img, permissions).expect("chmod fake qemu-img");
+
+        let mut path_entries = vec![bin_dir];
+        if let Some(original_path) = env::var_os("PATH") {
+            path_entries.extend(env::split_paths(&original_path));
+        }
+        let joined_path = env::join_paths(path_entries).expect("join PATH entries");
+        let _path_guard = EnvVarGuard::set("PATH", joined_path);
+        let _log_guard = EnvVarGuard::set("AH_FAKE_QEMU_IMG_LOG", &log_path);
+
+        let old_source = temp.path().join("old.qcow2");
+        let failing_source = temp.path().join("replacement.raw");
+        fs::write(&old_source, b"old image survives failure").expect("write old image");
+        fs::write(&failing_source, b"raw input").expect("write raw replacement");
+        let orch = QemuKvmOrchestrator {
+            base_dir: store,
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        orch.import_image(&old_source, "ah-base").expect("seed old alias");
+        let old_path = orch.resolve_image_path("ah-base").expect("resolve old alias");
+        let old_bytes = fs::read(&old_path).expect("read old bytes");
+        let old_digest = orch.image_digest("ah-base").expect("digest old alias");
+
+        let error = orch
+            .import_image_replacing(&failing_source, "ah-base")
+            .expect_err("converter failure must abort replacement");
+        append_qemu_test_log(&log_path, format!("error={error}"));
+        assert!(
+            error.to_string().contains("synthetic conversion failure"),
+            "unexpected replacement error: {error}; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            fs::read(&old_path).expect("read alias after failure"),
+            old_bytes
+        );
+        assert_eq!(
+            orch.image_digest("ah-base").expect("digest alias after failure"),
+            old_digest,
+            "failed replacement must preserve the old digest"
+        );
+        assert!(
+            fs::read_dir(orch.images_dir())
+                .expect("read image store")
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().contains(".tmp-import-")),
+            "failed replacement must remove partial staging files; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn qemu_import_replace_waits_for_the_alias_lock() {
+        let log_path = qemu_test_log_path("qemu-import-replace-alias-lock");
+        let temp = tempfile::tempdir().expect("temp qemu image store");
+        let old_source = temp.path().join("old.qcow2");
+        let new_source = temp.path().join("new.qcow2");
+        fs::write(&old_source, b"old image").expect("write old source");
+        fs::write(&new_source, b"new image").expect("write new source");
+        let orch = Arc::new(QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        });
+        orch.import_image(&old_source, "ah-base").expect("seed old alias");
+        let dest = orch.image_alias_path("ah-base").expect("alias path");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(qemu_image_alias_lock_path(&dest))
+            .expect("open alias lock");
+        lock.lock_exclusive().expect("hold alias lock");
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_orch = Arc::clone(&orch);
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).expect("signal worker start");
+            let result = worker_orch.import_image_replacing(&new_source, "ah-base");
+            done_tx.send(result).expect("send replacement result");
+        });
+        started_rx.recv().expect("worker started");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "replacement must wait while another writer owns the alias lock"
+        );
+        assert_eq!(
+            fs::read(&dest).expect("read alias while writer waits"),
+            b"old image"
+        );
+        drop(lock);
+
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("replacement completed after unlock")
+            .expect("replacement succeeded after unlock");
+        worker.join().expect("replacement worker did not panic");
+        append_qemu_test_log(&log_path, "replacement completed after alias unlock");
+        assert_eq!(
+            fs::read(&dest).expect("read alias after replacement"),
+            b"new image"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qemu_import_rejects_symlink_alias_lock_without_path_escape() {
+        use std::os::unix::fs::symlink;
+
+        let log_path = qemu_test_log_path("qemu-import-symlink-alias-lock");
+        let temp = tempfile::tempdir().expect("temp qemu image store");
+        let source = temp.path().join("source.qcow2");
+        let outside_lock = temp.path().join("outside.lock");
+        fs::write(&source, b"safe imported image").expect("write source image");
+        fs::write(&outside_lock, b"outside lock remains unchanged").expect("write outside lock");
+        let orch = QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        };
+        fs::create_dir_all(orch.images_dir()).expect("create QEMU image store");
+        let destination = orch.image_alias_path("ah-base").expect("alias path");
+        let lock_path = qemu_image_alias_lock_path(&destination);
+        symlink(&outside_lock, &lock_path).expect("create alias lock symlink");
+
+        let error = orch
+            .import_image(&source, "ah-base")
+            .expect_err("symbolic-link lock must be rejected");
+        let message = error.to_string();
+        let outside_bytes = fs::read(&outside_lock).expect("read outside lock");
+        append_qemu_test_log(
+            &log_path,
+            format!(
+                "error={message}\noutside_bytes={outside_bytes:?}\ndestination_exists={}",
+                destination.exists()
+            ),
+        );
+
+        assert!(
+            message.contains("lock path must not be a symbolic link"),
+            "unexpected lock rejection: {message}; log={}",
+            log_path.display()
+        );
+        assert_eq!(outside_bytes, b"outside lock remains unchanged");
+        assert!(
+            !destination.exists(),
+            "a rejected lock path must not publish an alias; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn qemu_import_replace_never_exposes_partial_bytes_to_readers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let log_path = qemu_test_log_path("qemu-import-replace-reader-atomicity");
+        let temp = tempfile::tempdir().expect("temp qemu image store");
+        let old_bytes = vec![0x35; 1024 * 1024];
+        let new_bytes = vec![0xca; 1024 * 1024];
+        let old_source = temp.path().join("old.qcow2");
+        let new_source = temp.path().join("new.qcow2");
+        fs::write(&old_source, &old_bytes).expect("write old source");
+        fs::write(&new_source, &new_bytes).expect("write new source");
+        let orch = Arc::new(QemuKvmOrchestrator {
+            base_dir: temp.path().join("store"),
+            qemu_binary: "qemu-system-x86_64".to_owned(),
+            host_arch: "x86_64".to_owned(),
+        });
+        orch.import_image(&old_source, "ah-base").expect("seed old alias");
+        let dest = orch.image_alias_path("ah-base").expect("alias path");
+
+        let running = Arc::new(AtomicBool::new(true));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader_running = Arc::clone(&running);
+        let reader_reads = Arc::clone(&reads);
+        let reader_old = old_bytes.clone();
+        let reader_new = new_bytes.clone();
+        let reader = std::thread::spawn(move || {
+            while reader_running.load(Ordering::Acquire) {
+                let observed = fs::read(&dest).expect("read image alias during replacement");
+                assert!(
+                    observed == reader_old || observed == reader_new,
+                    "reader observed a partial or mixed image: {} bytes",
+                    observed.len()
+                );
+                reader_reads.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        for iteration in 0..8 {
+            let source = if iteration % 2 == 0 {
+                &new_source
+            } else {
+                &old_source
+            };
+            orch.import_image_replacing(source, "ah-base")
+                .expect("replace image while reader is active");
+        }
+        running.store(false, Ordering::Release);
+        reader.join().expect("reader thread did not panic");
+        let observed_reads = reads.load(Ordering::Relaxed);
+        append_qemu_test_log(&log_path, format!("complete_reads={observed_reads}"));
+        assert!(
+            observed_reads > 0,
+            "reader must inspect the alias while replacements run; log={}",
+            log_path.display()
         );
     }
 

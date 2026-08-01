@@ -187,7 +187,6 @@ interface AutomationRpcTestState {
 
 declare global {
   // Test-time shared state used by the bundled Electron/Playwright mocks.
-  // eslint-disable-next-line no-var
   var __automationRpcTestState: AutomationRpcTestState | undefined;
 }
 

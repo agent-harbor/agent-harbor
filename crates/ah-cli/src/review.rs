@@ -8472,6 +8472,105 @@ mod tests {
     }
 
     #[test]
+    fn codebase_prompt_uses_project_configured_partial_overlay_with_fallback() {
+        use clap::Parser as _;
+
+        let mut args = common_args();
+        args.security = true;
+
+        let log = write_test_log(
+            "project-configured-partial-ah-lib-overlay",
+            "starting project-configured partial ah-lib overlay regression\n",
+        );
+        let failure_hint = || log_failure_hint(&log);
+        let repo = tempfile::tempdir()
+            .unwrap_or_else(|err| panic!("create temp repo: {err}; {}", failure_hint()));
+        let overlay = repo.path().join("configured-ah-lib-overlay");
+        std::fs::create_dir_all(overlay.join("review-agents")).unwrap_or_else(|err| {
+            panic!(
+                "create configured review agent overlay: {err}; {}",
+                failure_hint()
+            )
+        });
+        std::fs::write(
+            overlay.join("review-agents/Security-Reviewer.md"),
+            "# PROJECT-CONFIGURED SECURITY REVIEWER OVERRIDE",
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "write configured reviewer override: {err}; {}",
+                failure_hint()
+            )
+        });
+
+        let conventional_overlay = repo.path().join(".ah/ah-lib-overlay/review-agents");
+        std::fs::create_dir_all(&conventional_overlay).unwrap_or_else(|err| {
+            panic!(
+                "create conventional review agent overlay: {err}; {}",
+                failure_hint()
+            )
+        });
+        std::fs::write(
+            conventional_overlay.join("Security-Reviewer.md"),
+            "# REPO-LOCAL SECURITY REVIEWER DECOY",
+        )
+        .unwrap_or_else(|err| panic!("write repo-local reviewer decoy: {err}; {}", failure_hint()));
+
+        let cli = crate::Cli::try_parse_from(["ah"])
+            .unwrap_or_else(|err| panic!("parse CLI: {err}; {}", failure_hint()));
+        let config = crate::config::AhLibConfig {
+            path: None,
+            overlay_path: Some(overlay.to_string_lossy().into_owned()),
+        };
+        let configured_ah_lib = cli.ah_lib_with_config(Some(&config));
+        let ah_lib = review_ah_lib_for_repo(&configured_ah_lib, repo.path());
+        let subject = ReviewSubject {
+            kind: ReviewSubjectKind::Codebase,
+            summary: "Codebase review over services/api\nTracked files: 1".to_string(),
+            file_list: vec!["services/api/src/lib.rs".to_string()],
+            diff: None,
+        };
+        let run_dir = tempfile::tempdir()
+            .unwrap_or_else(|err| panic!("create temp run dir: {err}; {}", failure_hint()));
+        let paths = vec![PathBuf::from("services/api")];
+
+        let prompts = build_prompt_package(
+            &ah_lib,
+            &subject,
+            &args,
+            &paths,
+            run_dir.path(),
+            &resolve_reviewers(&args),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "project-configured partial overlay must build a prompt: {err:#}; {}",
+                failure_hint()
+            )
+        });
+        let prompt = &prompts[0].body;
+        std::fs::write(&log, prompt).unwrap_or_else(|err| {
+            panic!("capture generated review prompt: {err}; {}", failure_hint())
+        });
+
+        assert!(
+            prompt.contains("# PROJECT-CONFIGURED SECURITY REVIEWER OVERRIDE"),
+            "configured overlay must override the reviewer asset; {}",
+            failure_hint()
+        );
+        assert!(
+            !prompt.contains("# REPO-LOCAL SECURITY REVIEWER DECOY"),
+            "configured overlay must take precedence over the conventional repo overlay; {}",
+            failure_hint()
+        );
+        assert!(
+            prompt.contains("Defensive security work only"),
+            "missing shared harness must fall back to the built-in library; {}",
+            failure_hint()
+        );
+    }
+
+    #[test]
     fn codebase_prompt_uses_repo_local_ah_lib_overlay_by_convention() {
         let mut args = common_args();
         args.security = true;

@@ -748,6 +748,8 @@ export abstract class ChatServiceAdapter
     _query: string,
     _options?: DeepResearchOptions,
   ): AsyncGenerator<ChatStreamEvent, void, unknown> {
+    // Preserve deferred async-generator error semantics without emitting an event.
+    yield* [];
     if (!this.supports('deep_research' as ChatFeature)) {
       throw ChatError.featureNotSupported('deep_research' as ChatFeature);
     }

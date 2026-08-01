@@ -26,8 +26,8 @@
 //!    success.
 //! 4. Re-validates the returned payload: `schema_version` matches and
 //!    `vm_id` is non-empty. The caller is then expected to write the
-//!    payload to `/var/lib/ah/bootstrap.json` as if it had arrived
-//!    in-band.
+//!    payload to the service-owned canonical bootstrap path as if it had
+//!    arrived in-band.
 //!
 //! Errors are flat and intentionally human-readable — the in-guest
 //! systemd unit captures `Display` for the journal.

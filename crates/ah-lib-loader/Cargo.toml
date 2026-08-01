@@ -11,7 +11,9 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-rust-embed = { workspace = true }
+# Debug `ah` binaries are also portable build artifacts, so their fallback
+# assets must not depend on the compile-time source tree remaining available.
+rust-embed = { workspace = true, features = ["debug-embed"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

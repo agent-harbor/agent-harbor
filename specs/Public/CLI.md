@@ -6155,15 +6155,27 @@ OPTIONS
                           Required.
   --backend <NAME>        Choose which backend's store receives the
                           import.
+  --replace               Atomically replace NAME if it already exists.
+                          This is an explicit destructive opt-in and is
+                          rejected by backends without safe replacement.
 
 BEHAVIOR (SC22 C1c)
   Validates that PATH exists, then dispatches by backend id:
     Tart: shells out to `tart import <path> <name>` (Tart's own
           loader; handles the bundle format natively).
-    Other backends: bails with a clear "no documented import
-          primitive" message. Add backend-specific support by
-          extending the match in `crates/ah-cli/src/vm/recipe.rs::
-          run_vm_import`.
+    QEMU and Lima: stage the complete disk beside the destination while
+          holding the alias lock, sync the staged file, atomically rename
+          it into place, then sync the image-store directory so the alias
+          update is durable across a host crash.
+          Existing aliases are refused unless `--replace` is present;
+          failures before the atomic rename preserve the old alias. If the
+          rename succeeds but syncing the directory fails, the command exits
+          non-zero and reports that the complete new alias is already visible
+          while crash durability is indeterminate. Callers must inspect the
+          alias before retrying and must not assume the old image remains.
+    Other backends: bail with a clear unsupported-operation message.
+          Tart imports remain create-only; use a unique import name and
+          `ah vm promote` when replacement is required.
 ```
 
 #### ah vm starting-point (SC11)

@@ -13,13 +13,13 @@ use clap::Args;
 // CLI args
 // ---------------------------------------------------------------------------
 
-/// Invoke an accessibility action on an element (click, activate, set_value, etc.)
+/// Invoke an accessibility action on an element (click, activate, set_value, clear, etc.)
 #[derive(Args, Clone, Debug)]
 pub struct DoActionArgs {
     /// Element path (e.g., "/app/frame[0]/push button[0]")
     pub path: String,
 
-    /// Action to invoke (click, activate, set_value, select, expand, scroll)
+    /// Action to invoke (click, activate, set_value, clear, select, expand, scroll)
     pub action: String,
 
     /// Optional value for actions that need one (e.g., set_value)
@@ -145,8 +145,9 @@ pub struct KeyArgs {
 ///
 /// The AT-SPI driver uses tag names that match the role names from the XML
 /// source. Path segments with indices like `push button[0]` become
-/// `push button[1]` in XPath (1-based indexing). Segments without indices
-/// select the first match.
+/// `push button[1]` in XPath (1-based indexing). Segments without indices stay
+/// unindexed: parsed tree paths omit ancestor indices, so adding `[1]` would
+/// change which element the path names.
 pub(crate) fn path_to_xpath(path: &str) -> String {
     let trimmed = path.trim_start_matches('/');
     if trimmed.is_empty() {
@@ -156,11 +157,60 @@ pub(crate) fn path_to_xpath(path: &str) -> String {
     let mut xpath = String::new();
     for segment in split_path_segments(trimmed) {
         let (role, idx) = parse_segment(&segment);
-        // XPath uses 1-based indexing
-        let xpath_idx = idx + 1;
-        xpath.push_str(&format!("/{}[{}]", role, xpath_idx));
+        xpath.push('/');
+        xpath.push_str(&xpath_name_test(role));
+        if let Some(idx) = idx {
+            // parse_segment only returns representable zero-based indices.
+            xpath.push_str(&format!("[{}]", idx + 1));
+        }
     }
     xpath
+}
+
+/// Return an XPath node test for an AT-SPI source element name.
+///
+/// Tree-generated paths normally contain XML names such as `document_web`.
+/// Using `name()` for any other input keeps legacy role-like paths usable
+/// without allowing brackets, quotes, or operators to become XPath syntax.
+fn xpath_name_test(name: &str) -> String {
+    if is_unprefixed_xpath_name(name) {
+        name.to_string()
+    } else {
+        format!("*[name()={}]", xpath_string_literal(name))
+    }
+}
+
+/// Recognize a conservative subset of XML NCNames that are also safe as an
+/// unprefixed XPath node test. In particular, a colon would be interpreted as
+/// a namespace prefix by XPath and can fail when the driver has no binding.
+fn is_unprefixed_xpath_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+/// Quote an arbitrary string as an XPath 1.0 literal.
+fn xpath_string_literal(value: &str) -> String {
+    if !value.contains('\'') {
+        return format!("'{value}'");
+    }
+    if !value.contains('"') {
+        return format!("\"{value}\"");
+    }
+
+    let mut parts = Vec::new();
+    for (index, part) in value.split('\'').enumerate() {
+        if index > 0 {
+            parts.push("\"'\"".to_string());
+        }
+        if !part.is_empty() {
+            parts.push(format!("'{part}'"));
+        }
+    }
+    format!("concat({})", parts.join(","))
 }
 
 /// Split a path string into segments, respecting that role names can contain
@@ -208,22 +258,28 @@ fn is_role_continuation(_next: &str, _current: &str) -> bool {
     false
 }
 
-/// Parse a path segment into (role, 0-based index).
+/// Parse a path segment into (role, optional 0-based index).
 ///
 /// Examples:
-///   "push button[0]" -> ("push button", 0)
-///   "frame"          -> ("frame", 0)
-///   "text[2]"        -> ("text", 2)
-fn parse_segment(segment: &str) -> (&str, usize) {
+///   "push button[0]" -> ("push button", Some(0))
+///   "frame"          -> ("frame", None)
+///   "text[2]"        -> ("text", Some(2))
+///
+/// A malformed or unrepresentable suffix is part of the element name. It is
+/// subsequently quoted by `xpath_name_test` rather than interpreted as XPath.
+fn parse_segment(segment: &str) -> (&str, Option<usize>) {
     if let Some(bracket_start) = segment.rfind('[') {
         if segment.ends_with(']') {
             let role = &segment[..bracket_start];
             let idx_str = &segment[bracket_start + 1..segment.len() - 1];
-            let idx = idx_str.parse::<usize>().unwrap_or(0);
-            return (role, idx);
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if idx.checked_add(1).is_some() {
+                    return (role, Some(idx));
+                }
+            }
         }
     }
-    (segment, 0)
+    (segment, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -468,6 +524,14 @@ impl DoActionArgs {
                         .ok_or_else(|| anyhow::anyhow!("set_value action requires --value"))?;
                     client.send_keys_to_element(&webdriver_session_id, &element_id, value).await?;
                 }
+                "clear" => {
+                    clear_element_via_webdriver(
+                        target.endpoint(),
+                        &webdriver_session_id,
+                        &element_id,
+                    )
+                    .await?;
+                }
                 action => {
                     // Try a generic click for activate, select, etc.
                     // Many AT-SPI actions map to click in WebDriver.
@@ -532,6 +596,33 @@ impl DoActionArgs {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn clear_element_via_webdriver(
+    endpoint: &str,
+    session_id: &str,
+    element_id: &str,
+) -> Result<()> {
+    let url = format!(
+        "{}/session/{}/element/{}/clear",
+        endpoint.trim_end_matches('/'),
+        session_id,
+        element_id
+    );
+    let response = reqwest::Client::new()
+        .post(url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .context("clearing element")?;
+    let status = response.status();
+    if !status.is_success() {
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        let message = body["value"]["message"].as_str().unwrap_or("clear failed");
+        anyhow::bail!("Clear element failed (HTTP {status}): {message}");
+    }
+    Ok(())
 }
 
 impl FocusArgs {
@@ -1008,51 +1099,191 @@ fn wtype_key_name(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static PATH_LOG_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn path_test_log(test_name: &str, diagnostics: &str) -> PathBuf {
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-logs")
+            .join("desktop-actions");
+        fs::create_dir_all(&log_dir).expect("create desktop action test log directory");
+        let ordinal = PATH_LOG_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let log_path = log_dir.join(format!("{test_name}-{}-{ordinal}.log", std::process::id()));
+        fs::write(&log_path, diagnostics).expect("write desktop action test log");
+        log_path
+    }
+
+    fn log_context(log_path: &std::path::Path) -> String {
+        format!(
+            "log={} size={} bytes",
+            log_path.display(),
+            fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0)
+        )
+    }
+
+    fn assert_xpath_cases(test_name: &str, cases: &[(&str, &str)]) {
+        let actual: Vec<(&str, String)> =
+            cases.iter().map(|(path, _)| (*path, path_to_xpath(path))).collect();
+        let diagnostics = actual
+            .iter()
+            .zip(cases)
+            .map(|((path, actual), (_, expected))| {
+                format!("path={path:?}\nexpected={expected:?}\nactual={actual:?}\n")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let log_path = path_test_log(test_name, &diagnostics);
+
+        for ((path, actual), (_, expected)) in actual.iter().zip(cases) {
+            assert_eq!(
+                actual,
+                expected,
+                "path {path:?} converted incorrectly; {}",
+                log_context(&log_path)
+            );
+        }
+    }
 
     // ---- path_to_xpath ----
 
     #[test]
-    fn test_path_to_xpath_simple() {
-        assert_eq!(
-            path_to_xpath("/application/frame[0]/push button[0]"),
-            "/application[1]/frame[1]/push button[1]"
+    fn test_path_to_xpath_preserves_omitted_ancestor_indices() {
+        assert_xpath_cases(
+            "test_path_to_xpath_preserves_omitted_ancestor_indices",
+            &[
+                ("/application/frame", "/application/frame"),
+                (
+                    "/desktop_frame/application/frame[0]/entry[12]",
+                    "/desktop_frame/application/frame[1]/entry[13]",
+                ),
+                ("/app/frame[2]/text[1]", "/app/frame[3]/text[2]"),
+            ],
         );
     }
 
     #[test]
-    fn test_path_to_xpath_no_index() {
-        assert_eq!(
-            path_to_xpath("/application/frame"),
-            "/application[1]/frame[1]"
+    fn test_path_to_xpath_handles_xml_and_quoted_names_without_xpath_injection() {
+        assert_xpath_cases(
+            "test_path_to_xpath_handles_xml_and_quoted_names_without_xpath_injection",
+            &[
+                (
+                    "/document_web/menu-item[0]/entry[12]",
+                    "/document_web/menu-item[1]/entry[13]",
+                ),
+                (
+                    "/application/push button[0]",
+                    "/application/*[name()='push button'][1]",
+                ),
+                (
+                    "/application/namespace:entry[0]",
+                    "/application/*[name()='namespace:entry'][1]",
+                ),
+                (
+                    "/entry[0 or @name='Admin']",
+                    "/*[name()=\"entry[0 or @name='Admin']\"]",
+                ),
+            ],
         );
     }
 
     #[test]
-    fn test_path_to_xpath_with_indices() {
-        assert_eq!(
-            path_to_xpath("/app/frame[2]/text[1]"),
-            "/app[1]/frame[3]/text[2]"
+    fn test_xpath_string_literal_quotes_single_and_double_quotes() {
+        let value = "say'\"hello";
+        let actual = xpath_string_literal(value);
+        let expected = r#"concat('say',"'",'"hello')"#;
+        let log_path = path_test_log(
+            "test_xpath_string_literal_quotes_single_and_double_quotes",
+            &format!("value={value:?}\nexpected={expected:?}\nactual={actual:?}\n"),
         );
+        assert_eq!(actual, expected, "{}", log_context(&log_path));
     }
 
     #[test]
     fn test_path_to_xpath_empty() {
-        assert_eq!(path_to_xpath("/"), "//*");
-        assert_eq!(path_to_xpath(""), "//*");
+        assert_xpath_cases("test_path_to_xpath_empty", &[("/", "//*"), ("", "//*")]);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_parsed_nested_tree_path_round_trips_to_xpath() {
+        let source = r#"<desktop_frame name="main">
+            <application name="Chromium">
+                <frame name="Agent Harbor">
+                    <panel name="Task form">
+                        <entry name="Title"/>
+                        <entry name="Task description"/>
+                    </panel>
+                </frame>
+            </application>
+        </desktop_frame>"#;
+        let tree =
+            super::super::tree::parse_atspi_source(source, 10).expect("parse nested AT-SPI source");
+        let entry = &tree.children[0].children[0].children[0].children[1];
+        let xpath = path_to_xpath(&entry.path);
+        let expected_path = "/desktop_frame/application/frame/panel/entry[1]";
+        let expected_xpath = "/desktop_frame/application/frame/panel/entry[2]";
+        let diagnostics = format!(
+            "source:\n{source}\n\nparsed_tree:\n{}\n\nentry_path={}\nxpath={}\n",
+            serde_json::to_string_pretty(&tree).expect("serialize parsed tree"),
+            entry.path,
+            xpath
+        );
+        let log_path = path_test_log(
+            "test_parsed_nested_tree_path_round_trips_to_xpath",
+            &diagnostics,
+        );
+
+        assert_eq!(
+            entry.path,
+            expected_path,
+            "parser path contract changed; {}",
+            log_context(&log_path)
+        );
+        assert_eq!(
+            xpath,
+            expected_xpath,
+            "parsed path did not round-trip to the equivalent XPath; {}",
+            log_context(&log_path)
+        );
     }
 
     // ---- parse_segment ----
 
     #[test]
     fn test_parse_segment_with_index() {
-        assert_eq!(parse_segment("push button[0]"), ("push button", 0));
-        assert_eq!(parse_segment("text[3]"), ("text", 3));
+        let actual = [parse_segment("push button[0]"), parse_segment("text[37]")];
+        let expected = [("push button", Some(0)), ("text", Some(37))];
+        let log_path = path_test_log(
+            "test_parse_segment_with_index",
+            &format!("expected={expected:?}\nactual={actual:?}\n"),
+        );
+        assert_eq!(actual, expected, "{}", log_context(&log_path));
     }
 
     #[test]
-    fn test_parse_segment_without_index() {
-        assert_eq!(parse_segment("frame"), ("frame", 0));
-        assert_eq!(parse_segment("application"), ("application", 0));
+    fn test_parse_segment_distinguishes_omitted_and_malformed_indices() {
+        let overflow = format!("entry[{}]", usize::MAX);
+        let actual = [
+            parse_segment("frame"),
+            parse_segment("entry[]"),
+            parse_segment("entry[not-a-number]"),
+            parse_segment(&overflow),
+        ];
+        let expected = [
+            ("frame", None),
+            ("entry[]", None),
+            ("entry[not-a-number]", None),
+            (overflow.as_str(), None),
+        ];
+        let log_path = path_test_log(
+            "test_parse_segment_distinguishes_omitted_and_malformed_indices",
+            &format!("expected={expected:?}\nactual={actual:?}\n"),
+        );
+        assert_eq!(actual, expected, "{}", log_context(&log_path));
     }
 
     // ---- parse_key_name ----

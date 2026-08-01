@@ -23,7 +23,12 @@ export default defineConfig(
     '.prettierrc.cjs',
     'vendor',
     '.obsidian',
-    'electron-app',
+    'electron-app/node_modules/**',
+    'electron-app/dist/**',
+    'electron-app/dist-electron/**',
+    'electron-app/release/**',
+    'electron-app/resources/webui-static/**',
+    'electron-app/test-results/**',
     'fixtures',
   ]),
   {
@@ -82,6 +87,21 @@ export default defineConfig(
       },
     },
   },
+  {
+    files: ['electron-app/**/*.{js,mjs,cjs,ts,mts,cts,jsx,tsx}'],
+    languageOptions: {
+      parserOptions: {
+        projectService: false,
+        project: ['./electron-app/tsconfig.eslint.json'],
+        tsconfigRootDir: fileURLToPath(new URL('.', import.meta.url)),
+      },
+    },
+    rules: {
+      // Keep at least one type-information-dependent rule active so a broken
+      // Electron TypeScript project cannot silently degrade lint to syntax only.
+      '@typescript-eslint/no-for-in-array': 'error',
+    },
+  },
   js.configs.recommended,
   tseslint.configs.strict,
   importConfigs.recommended,
@@ -113,6 +133,7 @@ export default defineConfig(
           project: [
             'docs/*/tsconfig*.json',
             'webui/**/tsconfig*.json',
+            'electron-app/tsconfig*.json',
             'apps/**/tsconfig*.json',
             'packages/**/tsconfig*.json',
             'js-libs/**/tsconfig*.json',

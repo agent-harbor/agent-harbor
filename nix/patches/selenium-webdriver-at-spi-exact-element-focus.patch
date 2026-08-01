@@ -1,0 +1,175 @@
+diff --git a/selenium-webdriver-at-spi.py b/selenium-webdriver-at-spi.py
+index e8558ac..ab6a2d3 100755
+--- a/selenium-webdriver-at-spi.py
++++ b/selenium-webdriver-at-spi.py
+@@ -596,0 +597,37 @@ def session_element_elements(session_id, element_id):
++
++def focus_element_for_synthetic_input(element):
++    """Focus the retained AT-SPI object before generating global keyboard input."""
++    component_failure = "Component.grabFocus was unavailable"
++    try:
++        component = element.queryComponent()
++        if component.grabFocus():
++            print("synthetic input focus: exact retained AT-SPI element via Component.grabFocus")
++            time.sleep(EVENTLOOP_TIME)  # give the focus time to apply
++            return element
++        component_failure = "Component.grabFocus refused focus"
++    except (NotImplementedError, gi.repository.GLib.GError) as error:
++        if str(error):
++            component_failure = f"Component.grabFocus failed: {error}"
++
++    action_failure = "SetFocus action was unavailable"
++    try:
++        action = element.queryAction()
++        for i in range(0, action.nActions):
++            if action.getName(i) != 'SetFocus':
++                continue
++            if action.doAction(i):
++                print("synthetic input focus: exact retained AT-SPI element via SetFocus")
++                time.sleep(EVENTLOOP_TIME)  # give the focus time to apply
++                return element
++            action_failure = "SetFocus action refused focus"
++            break
++    except (NotImplementedError, gi.repository.GLib.GError) as error:
++        if str(error):
++            action_failure = f"SetFocus action failed: {error}"
++
++    raise RuntimeError(
++        f"element refused focus before synthetic keyboard input "
++        f"({component_failure}; {action_failure})"
++    )
++
++
+@@ -618,12 +653,3 @@ def session_element_value(session_id, element_id):
+-        action = element.queryAction()
+-        processed = False
+-        for i in range(0, action.nActions):
+-            if action.getName(i) == 'SetFocus':
+-                processed = True
+-                action.doAction(i)
+-                time.sleep(EVENTLOOP_TIME) # give the focus time to apply
+-                generate_keyboard_event_text(text)
+-                break
+-        if not processed:
+-            raise RuntimeError("element's actions list didn't contain SetFocus. The element may be malformed")
+-        return json.dumps({'value': None}), 404, {'content-type': 'application/json'}
++        focused_element = focus_element_for_synthetic_input(element)
++        generate_keyboard_event_text(text, focused_element)
++        return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
+@@ -676,17 +702,7 @@ def session_element_clear(session_id, element_id):
+-        action = element.queryAction()
+-        processed = False
+-        for i in range(0, action.nActions):
+-            if action.getName(i) == 'SetFocus':
+-                processed = True
+-                action.doAction(i)
+-                time.sleep(EVENTLOOP_TIME) # give the focus time to apply
+-
+-                pseudo_text = ''
+-                pseudo_text += '\ue010' # end
+-                for _ in range(characterCount):
+-                    pseudo_text += '\ue003'  # backspace
+-                generate_keyboard_event_text(pseudo_text)
+-                break
+-        if not processed:
+-            raise RuntimeError("element's actions list didn't contain SetFocus. The element may be malformed")
+-        return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
++        focused_element = focus_element_for_synthetic_input(element)
++        pseudo_text = ''
++        pseudo_text += '\ue010' # end
++        for _ in range(characterCount):
++            pseudo_text += '\ue003'  # backspace
++        generate_keyboard_event_text(pseudo_text, focused_element)
++        return json.dumps({'value': None}), 200, {'content-type': 'application/json'}
+@@ -982,15 +1000,90 @@ def calculate_matched_rect(matched_points: list[tuple[int, int]]) -> dict[str, i
+-def generate_keyboard_event_text(text):
++WTYPE_SPECIAL_KEYS = {
++    "\uE00C": "Escape",
++    "\ue03d": "Meta_L",
++    "\ue006": "Return",
++    "\ue007": "KP_Enter",
++    "\ue003": "BackSpace",
++    "\ue010": "End",
++    "\ue012": "Left",
++    "\ue014": "Right",
++    "\ue013": "Up",
++    "\ue015": "Down",
++    "\ue004": "Tab",
++}
++WTYPE_MAX_EVENTS = 8192
++WTYPE_TIMEOUT_SECONDS = 5
++WTYPE_STARTUP_DELAY_MILLISECONDS = 100
++
++
++def wtype_keyboard_event_runs(text):
++    """Split text and Selenium special keys without reordering either kind."""
++    if len(text) > WTYPE_MAX_EVENTS:
++        raise RuntimeError(
++            f"refusing to synthesize more than {WTYPE_MAX_EVENTS} keyboard events"
++        )
++
++    runs = []
++    current_kind = None
++    current_values = []
++    for ch in text:
++        key = WTYPE_SPECIAL_KEYS.get(ch)
++        if key is not None:
++            kind = "keys"
++            value = key
++        else:
++            if 0xE000 <= ord(ch) <= 0xF8FF:
++                raise RuntimeError(f"unsupported Selenium private-use key U+{ord(ch):04X}")
++            kind = "text"
++            value = ch
++        if current_kind is not None and kind != current_kind:
++            runs.append((current_kind, current_values))
++            current_values = []
++        current_kind = kind
++        current_values.append(value)
++    if current_kind is not None:
++        runs.append((current_kind, current_values))
++    return runs
++
++
++def generate_wtype_keyboard_events(text):
++    """Inject bounded, ordered input into the managed Wayland compositor."""
++    runs = wtype_keyboard_event_runs(text)
++    print(f"synthetic input backend: wtype ({len(text)} events, {len(runs)} ordered runs)")
++    for kind, values in runs:
++        if kind == "text":
++            # The initial sleep lets the compositor register wtype's virtual
++            # keyboard without sacrificing the first user-input event. `--`
++            # preserves whitespace and text beginning with a dash.
++            argv = ["wtype", "-s", str(WTYPE_STARTUP_DELAY_MILLISECONDS), "--", "".join(values)]
++        else:
++            argv = ["wtype", "-s", str(WTYPE_STARTUP_DELAY_MILLISECONDS)]
++            for key in values:
++                argv.extend(["-k", key])
++        subprocess.run(
++            argv,
++            check=True,
++            timeout=WTYPE_TIMEOUT_SECONDS,
++        )
++
++
++def generate_keyboard_event_text(text, focused_element=None):
+     # using a nested kwin. need to synthesize keys into wayland (not supported in atspi right now)
+     if 'KWIN_PID' in os.environ:
+         with tempfile.NamedTemporaryFile() as fp:
+             actions = []
+             for ch in text:
+                 actions.append({'type': 'keyDown', 'value': ch})
+                 actions.append({'type': 'keyUp', 'value': ch})
+             fp.write(json.dumps({'actions': [{'type': 'key', 'id': 'key', 'actions': actions}]}).encode())
+             fp.flush()
+             subprocess.run(["selenium-webdriver-at-spi-inputsynth", fp.name])
++    elif 'WAYLAND_DISPLAY' in os.environ:
++        if focused_element is None:
++            raise RuntimeError(
++                "managed Wayland keyboard input requires an exactly focused element"
++            )
++        generate_wtype_keyboard_events(text)
+     else:
+         for ch in text:
+             pyatspi.Registry.generateKeyboardEvent(char_to_keyval(ch), None, pyatspi.KEY_SYM)
+             time.sleep(EVENTLOOP_TIME)

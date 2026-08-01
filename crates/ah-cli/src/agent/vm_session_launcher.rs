@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex};
 
 use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
-    render_cloud_init_yaml,
+    GUEST_BOOTSTRAP_JSON_PATH, render_cloud_init_yaml,
 };
 use ah_rest_server::vm_session_launcher::{VmLaunchSpec, VmSessionLauncher};
 use ah_vm::VmCreateOptions;
@@ -410,9 +410,9 @@ fn render_cloud_init_yaml_for_vm_session(
     let bootstrap_json = serde_json::to_string(payload).map_err(|error| error.to_string())?;
     let dropin = systemd_runtime_env_dropin(runtime_env)?;
     let mut write_files = vec![cloud_init_write_file(
-        "/var/lib/ah/bootstrap.json",
+        GUEST_BOOTSTRAP_JSON_PATH,
         "0600",
-        "ah-enroll:ah-enroll",
+        "root:root",
         &bootstrap_json,
     )];
     write_files.push(cloud_init_write_file(
@@ -971,10 +971,36 @@ mod tests {
 
         let user_data = render_cloud_init_yaml_for_vm_session(&payload, &spec.runtime_env)
             .expect("runtime env cloud-init renders");
+        let cloud_config: serde_yaml::Value =
+            serde_yaml::from_str(user_data.strip_prefix("#cloud-config\n").unwrap_or(&user_data))
+                .expect("rendered cloud-init parses");
+        let bootstrap_file = cloud_config
+            .get("write_files")
+            .and_then(serde_yaml::Value::as_sequence)
+            .and_then(|files| {
+                files.iter().find(|file| {
+                    file.get("path").and_then(serde_yaml::Value::as_str)
+                        == Some(GUEST_BOOTSTRAP_JSON_PATH)
+                })
+            })
+            .expect("canonical transient bootstrap write_files entry");
+        assert_eq!(
+            bootstrap_file.get("permissions").and_then(serde_yaml::Value::as_str),
+            Some("0600")
+        );
+        assert_eq!(
+            bootstrap_file.get("owner").and_then(serde_yaml::Value::as_str),
+            Some("root:root"),
+            "the root oneshot must not trust a handoff writable by ah-enroll"
+        );
 
         assert!(
             user_data.contains(ENROLLMENT_RUNTIME_ENV_DROPIN_PATH),
             "cloud-init must install an enrollment-daemon runtime systemd drop-in: {user_data}"
+        );
+        assert!(
+            user_data.contains(GUEST_BOOTSTRAP_JSON_PATH),
+            "cloud-init must preserve the canonical transient bootstrap handoff path: {user_data}"
         );
         assert!(
             !user_data.contains(

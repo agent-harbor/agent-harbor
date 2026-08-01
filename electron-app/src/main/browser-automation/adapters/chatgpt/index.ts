@@ -1069,20 +1069,24 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     // The evaluate function runs in browser context where DOM types are available
     const inputValue = await inputElement.evaluate(
       /* istanbul ignore next */
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (el: any) => ('value' in el ? el.value : (el.textContent ?? '')),
+      el => {
+        const valueElement = el as HTMLElement & { value?: string };
+        return typeof valueElement.value === 'string'
+          ? valueElement.value
+          : (valueElement.textContent ?? '');
+      },
     );
 
     // If there's content in the input, clear it for a fresh start
     if (inputValue.trim()) {
       await inputElement.evaluate(
         /* istanbul ignore next */
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (el: any) => {
-          if ('value' in el) {
-            el.value = '';
+        el => {
+          const valueElement = el as HTMLElement & { value?: string };
+          if (typeof valueElement.value === 'string') {
+            valueElement.value = '';
           } else {
-            el.textContent = '';
+            valueElement.textContent = '';
           }
         },
       );

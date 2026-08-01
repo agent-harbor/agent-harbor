@@ -93,10 +93,6 @@ export class WizardStateManager {
     return this._store;
   }
 
-  constructor() {
-    // Store is now created lazily on first access
-  }
-
   /**
    * Initialize wizard state from system status
    */

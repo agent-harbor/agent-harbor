@@ -13,7 +13,8 @@
   the long-lived process is the enrollment-daemon launched by
   ah-enrollment-daemon.plist (M9's macOS lifecycle work).
 
-  BI3 leak-guard: after the binary writes /var/lib/ah/bootstrap.json
+  BI3 leak-guard: after the binary writes the service-owned redemption copy
+  at /var/lib/ah/enrollment-daemon/bootstrap.json
   it invokes `diskutil unmount` on the parent of the carrier file
   ("/Volumes/My Shared Files/ah-bootstrap"). That prevents any
   subsequent process — including ones that share the operator's UID
@@ -44,9 +45,8 @@
     <key>KeepAlive</key>
     <false/>
 
-    <!-- Run as root so it can chown /var/lib/ah/bootstrap.json to
-         the ah-enroll user and write /var/lib/ah/enrollment-daemon/
-         enrollments.toml. -->
+    <!-- Run as root so it can stage the carrier for ah-enroll and write
+         /var/lib/ah/enrollment-daemon/enrollments.toml. -->
     <key>UserName</key>
     <string>root</string>
 

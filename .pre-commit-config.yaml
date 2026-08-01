@@ -153,8 +153,8 @@ repos:
         # previous `xargs -s 6000`).
         entry: python3 scripts/hooks/run-eslint.py
         language: system
-        files: \.[jt]s(x?)$
-        exclude: (\.obsidian|\.yarn|electron-app|^third_party/|^fixtures/)
+        files: (\.[jt]sx?$|^electron-app/.*\.[cm]?[jt]sx?$)
+        exclude: (\.obsidian|\.yarn|^third_party/|^fixtures/)
         types: [file]
         require_serial: true
 

@@ -13,8 +13,13 @@
  * - Manual trigger from Help menu
  */
 
-import { test, expect, _electron as electron } from '@playwright/test';
-import { ElectronApplication, Page } from '@playwright/test';
+import {
+  test,
+  expect,
+  _electron as electron,
+  type ElectronApplication,
+  type Page,
+} from '@playwright/test';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';

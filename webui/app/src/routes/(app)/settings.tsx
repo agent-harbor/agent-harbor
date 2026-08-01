@@ -286,13 +286,29 @@ function VoiceSettings() {
   });
   const [userPreferences] = createResource(() => apiClient.getUserPreferences());
   const [ttsBackends] = createResource(() => apiClient.getVoiceTtsBackends());
+
+  // A Solid resource accessor RETHROWS the fetcher's error every time it is
+  // read once the fetch has rejected — see `read()` in solid-js:
+  //   if (err !== undefined && !pr) throw err;
+  // (https://github.com/solidjs/solid/blob/main/packages/solid/src/reactive/signal.ts)
+  //
+  // So `resource() ?? fallback` and `!resource() && !resource.error` never
+  // reach their fallback: the read throws first and, with no ErrorBoundary
+  // around this page, takes the whole render down. That made every degraded
+  // path below unreachable, so the Settings page crashed outright whenever
+  // /api/v1 was unreachable instead of showing its "could not be loaded"
+  // state. The `.error` and `.loading` properties are plain signal reads and
+  // never throw, so consult them BEFORE touching the value.
+  const settledUserPreferences = () => (userPreferences.error ? undefined : userPreferences());
+  const settledTtsBackends = () => (ttsBackends.error ? undefined : ttsBackends());
+
   let activeCaptureController: VoiceCaptureController | null = null;
   const assistantAudioPlayback = createAssistantAudioPlayback();
   let nextVoiceChunkSequence = 0;
   let chunkUploadQueue: Promise<VoiceCallChunkResponse | undefined> = Promise.resolve(undefined);
   const ttsEngines = createMemo(() =>
     mapTtsBackendsToVoiceEngines(
-      ttsBackends() ??
+      settledTtsBackends() ??
         fallbackTtsBackends(
           ttsBackends.error
             ? 'Configured voice engines could not be loaded'
@@ -329,7 +345,7 @@ function VoiceSettings() {
     };
   };
   const hasSavedTtsPreferences = () => {
-    const voicePreferences = userPreferences()?.voice_preferences;
+    const voicePreferences = settledUserPreferences()?.voice_preferences;
     return (
       voicePreferences?.tts_engine_id !== undefined || voicePreferences?.tts_voice_id !== undefined
     );
@@ -667,7 +683,7 @@ function VoiceSettings() {
     if (preferencesApplied()) {
       return;
     }
-    const preferences = userPreferences();
+    const preferences = settledUserPreferences();
     if (!preferences) {
       return;
     }
@@ -705,7 +721,7 @@ function VoiceSettings() {
     if (ttsPreferencesApplied()) {
       return;
     }
-    const preferences = userPreferences();
+    const preferences = settledUserPreferences();
     if (!preferences) {
       return;
     }
@@ -714,7 +730,7 @@ function VoiceSettings() {
       setTtsPreferencesApplied(true);
       return;
     }
-    const response = ttsBackends();
+    const response = settledTtsBackends();
     if (!response && !ttsBackends.error) {
       return;
     }
@@ -734,11 +750,11 @@ function VoiceSettings() {
   });
 
   createEffect(() => {
-    const response = ttsBackends();
+    const response = settledTtsBackends();
     if (!response) {
       return;
     }
-    if (!userPreferences() && !userPreferences.error) {
+    if (!settledUserPreferences() && !userPreferences.error) {
       return;
     }
     if (hasSavedTtsPreferences()) {

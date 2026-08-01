@@ -14,16 +14,17 @@
 //! Tests:
 //! - `bootstrap_reads_each_carrier` — drives the three carrier shapes
 //!   (cloud-init NoCloud user-data, fw_cfg sysfs, virtio-fs share) and
-//!   asserts the canonical payload + enrollments.toml entry land on
+//!   asserts the staged payload + enrollments.toml entry land on
 //!   disk with the right permissions and that the carrier source is
 //!   scrubbed.
 //! - `bootstrap_idempotent_on_second_boot` — second invocation against
-//!   a pre-existing `/var/lib/ah/bootstrap.json` makes no changes and
+//!   a pre-existing service-owned redemption copy makes no changes and
 //!   prints `"already provisioned"`.
-//! - `bootstrap_seeds_registry_from_existing_canonical_payload` —
-//!   cloud-init `write_files` may create `/var/lib/ah/bootstrap.json`
-//!   before the oneshot runs; bootstrap must still seed
-//!   `enrollments.toml`.
+//! - `bootstrap_recovers_after_staging_before_registry_seed_or_transient_scrub`
+//!   — a crash after staging but before registry seeding/scrub must be repaired
+//!   on the next oneshot run.
+//! - `bootstrap_recovery_does_not_trust_service_owned_creator_key` — a later
+//!   privileged run must not install a key controlled only by `ah-enroll`.
 //! - `bootstrap_skips_stale_cloud_init_instances` — starting-point
 //!   images may preserve old cloud-init instance directories that are
 //!   not AH bootstrap carriers; bootstrap must ignore them and consume
@@ -31,6 +32,8 @@
 //! - `bootstrap_refuses_unknown_schema_version` — carrier holds
 //!   `schema_version: 2`; bootstrap exits non-zero with
 //!   `"unknown bootstrap schema version"` on stderr and writes nothing.
+//! - `bootstrap_refuses_fresh_carrier_without_project` — mutable
+//!   post-enrollment state may omit a project, but a fresh carrier may not.
 //! - `bootstrap_detects_second_stage_descriptor_in_carrier` — BI5
 //!   wiring: drops a `SecondStageDescriptor` into the carrier, sets
 //!   `AH_BOOTSTRAP_SKIP_SECOND_STAGE_FETCH=1` to short-circuit the
@@ -117,7 +120,8 @@ fn run_bootstrap_with_extra_args(
         .env_remove("AH_BOOTSTRAP_CARRIER_TART")
         .env_remove("AH_BOOTSTRAP_CARRIER_NOCLOUD_ISO")
         .env_remove("AH_BOOTSTRAP_CARRIER_WINDOWS")
-        .env_remove("AH_BOOTSTRAP_CLOUD_INIT_ROOT");
+        .env_remove("AH_BOOTSTRAP_CLOUD_INIT_ROOT")
+        .env_remove("AH_BOOTSTRAP_TRANSIENT_JSON_PATH");
     // Re-apply any env vars the caller passed explicitly.
     for (k, v) in envs {
         cmd.env(k, v);
@@ -131,7 +135,26 @@ fn mode_bits(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-fn assert_one_enrollment_entry(enrollments_toml: &Path, expected_host: &str) {
+fn write_output_log(label: &str, out: &std::process::Output) -> PathBuf {
+    let log_dir = PathBuf::from("target/test-logs/ah-cli");
+    std::fs::create_dir_all(&log_dir).expect("create test log directory");
+    let log_path = log_dir.join(format!("{label}-{}.log", uuid::Uuid::new_v4().simple()));
+    std::fs::write(
+        &log_path,
+        format!(
+            "status={:?}\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+    .expect("write test output log");
+    log_path
+}
+
+fn assert_one_enrollment_entry(enrollments_toml: &Path, expected_server_url: &str) -> PathBuf {
+    use sha2::{Digest as _, Sha256};
+
     let toml_text = std::fs::read_to_string(enrollments_toml).expect("read enrollments.toml");
     let parsed: toml::Value = toml::from_str(&toml_text).expect("parse enrollments.toml");
     let entries = parsed
@@ -140,15 +163,27 @@ fn assert_one_enrollment_entry(enrollments_toml: &Path, expected_host: &str) {
         .expect("enrollments.toml has [[enrollment]] array");
     assert_eq!(entries.len(), 1, "expected exactly one enrollment entry");
     let entry = &entries[0];
+    let normalized_url = url::Url::parse(expected_server_url).expect("valid expected server URL");
+    let expected_name = format!(
+        "bootstrap-{}",
+        hex::encode(Sha256::digest(normalized_url.as_str().as_bytes()))
+    );
     assert_eq!(
         entry.get("name").and_then(|v| v.as_str()),
-        Some(expected_host),
-        "enrollment name should default to the server URL's host"
+        Some(expected_name.as_str()),
+        "enrollment name should hash the complete normalized server URL"
     );
-    assert!(
-        entry.get("bootstrap-source").is_some(),
-        "enrollment entry must carry a `bootstrap-source` pointer for the daemon"
+    assert_eq!(
+        entry.get("remote-server").and_then(|v| v.as_str()),
+        Some(expected_server_url),
+        "registry entry must retain the complete server URL"
     );
+    PathBuf::from(
+        entry
+            .get("bootstrap-source")
+            .and_then(|value| value.as_str())
+            .expect("enrollment entry must carry a `bootstrap-source` pointer for the daemon"),
+    )
 }
 
 #[test]
@@ -189,7 +224,7 @@ fn bootstrap_reads_each_carrier() {
             serde_json::from_slice(&std::fs::read(&bootstrap_json).unwrap()).unwrap();
         assert_eq!(written.vm_id, "ah-vm-bi2-test");
 
-        assert_one_enrollment_entry(&enrollments_toml, "ap-ci.example.com");
+        assert_one_enrollment_entry(&enrollments_toml, "https://ap-ci.example.com:4433");
 
         // Carrier source must be scrubbed (BI2 in-image step; BI3 owns
         // the full IMDS-leak guard).
@@ -236,7 +271,7 @@ fn bootstrap_reads_each_carrier() {
         assert!(bootstrap_json.exists());
         #[cfg(unix)]
         assert_eq!(mode_bits(&bootstrap_json), 0o600);
-        assert_one_enrollment_entry(&enrollments_toml, "ap-fwcfg.example.com");
+        assert_one_enrollment_entry(&enrollments_toml, "https://ap-fwcfg.example.com:4433");
         // sysfs-backed pseudo-files are not deleted in BI2; the test
         // file (which is a regular file standing in for the sysfs
         // node) therefore stays put — verify this matches the
@@ -282,7 +317,7 @@ fn bootstrap_reads_each_carrier() {
         assert!(bootstrap_json.exists());
         #[cfg(unix)]
         assert_eq!(mode_bits(&bootstrap_json), 0o600);
-        assert_one_enrollment_entry(&enrollments_toml, "ap-tart.example.com");
+        assert_one_enrollment_entry(&enrollments_toml, "https://ap-tart.example.com:4433");
         assert!(
             !carrier_path.exists(),
             "tart virtio-fs file should be removed after pickup"
@@ -369,6 +404,40 @@ fn bootstrap_idempotent_on_second_boot() {
     assert!(
         carrier_path.exists(),
         "second-boot must not touch the carrier"
+    );
+}
+
+#[test]
+fn bootstrap_recovery_does_not_trust_service_owned_creator_key() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let bootstrap_json = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let payload = sample_payload("https://untrusted-staged-state.example.com:4433");
+    std::fs::write(
+        &bootstrap_json,
+        payload.to_json_bytes().expect("serialize staged payload"),
+    )
+    .expect("write service-owned staged payload");
+
+    let out = run_bootstrap(&bootstrap_json, &enrollments_toml, &home, &[]);
+    let log_path = write_output_log("bootstrap-does-not-trust-staged-creator", &out);
+    assert!(
+        out.status.success(),
+        "staged-state registry recovery failed; full output: {}",
+        log_path.display()
+    );
+    assert_one_enrollment_entry(
+        &enrollments_toml,
+        "https://untrusted-staged-state.example.com:4433",
+    );
+    assert!(
+        !home.join(".ssh/authorized_keys").exists(),
+        "service-owned mutable state must not authorize a later root key installation"
     );
 }
 
@@ -480,7 +549,9 @@ fn bootstrap_allow_missing_carrier_still_rejects_invalid_carrier() {
 }
 
 #[test]
-fn bootstrap_seeds_registry_from_existing_canonical_payload() {
+fn bootstrap_recovers_after_staging_before_registry_seed_or_transient_scrub() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let dir = tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
@@ -495,12 +566,30 @@ fn bootstrap_seeds_registry_from_existing_canonical_payload() {
         payload.to_json_bytes().expect("serialize payload"),
     )
     .expect("write canonical payload");
+    std::fs::set_permissions(&bootstrap_json, std::fs::Permissions::from_mode(0o644))
+        .expect("make interrupted stage overly broad");
 
-    let out = run_bootstrap(&bootstrap_json, &enrollments_toml, &home, &[]);
+    let transient_bootstrap = dir.path().join("transient-bootstrap.json");
+    std::fs::write(
+        &transient_bootstrap,
+        payload.to_json_bytes().expect("serialize transient payload"),
+    )
+    .expect("write transient payload left by interrupted staging");
+
+    let out = run_bootstrap(
+        &bootstrap_json,
+        &enrollments_toml,
+        &home,
+        &[(
+            "AH_BOOTSTRAP_TRANSIENT_JSON_PATH",
+            transient_bootstrap.as_path(),
+        )],
+    );
+    let log_path = write_output_log("bootstrap-recovers-partial-stage", &out);
     assert!(
         out.status.success(),
-        "direct canonical run failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
+        "partial-stage recovery failed; full output: {}",
+        log_path.display()
     );
     let combined = format!(
         "{}{}",
@@ -511,7 +600,533 @@ fn bootstrap_seeds_registry_from_existing_canonical_payload() {
         combined.contains("already provisioned"),
         "direct canonical run should keep the idempotency marker; got {combined}"
     );
-    assert_one_enrollment_entry(&enrollments_toml, "ap-direct-cloudinit.example.com");
+    assert_one_enrollment_entry(
+        &enrollments_toml,
+        "https://ap-direct-cloudinit.example.com:4433",
+    );
+    assert!(
+        !transient_bootstrap.exists(),
+        "partial-stage recovery must scrub the matching transient handoff"
+    );
+    assert_eq!(
+        mode_bits(&bootstrap_json),
+        0o600,
+        "recovery must repair staged credential permissions before daemon startup"
+    );
+    let authorized_keys = std::fs::read_to_string(home.join(".ssh/authorized_keys"))
+        .expect("partial-stage recovery installs creator key");
+    assert_eq!(
+        authorized_keys.lines().count(),
+        1,
+        "recovery must install the creator key exactly once"
+    );
+}
+
+#[test]
+fn bootstrap_scrubs_matching_handoff_after_authoritative_state_rewrite() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let staged_bootstrap = state.join("bootstrap.json");
+    let transient_bootstrap = dir.path().join("transient-bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let transient_payload = sample_payload("https://post-redemption.example.com:4433");
+    let mut staged_value =
+        serde_json::to_value(&transient_payload).expect("serialize staged payload");
+    let staged_root = staged_value.as_object_mut().expect("payload object");
+    staged_root.insert(
+        "org_id".to_string(),
+        serde_json::Value::String("authoritative-tenant".to_string()),
+    );
+    staged_root.insert(
+        "project_id".to_string(),
+        serde_json::Value::String(String::new()),
+    );
+    staged_root
+        .get_mut("enrollment")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("enrollment object")
+        .remove("token");
+    std::fs::write(
+        &staged_bootstrap,
+        serde_json::to_vec(&staged_value).expect("encode legacy staged payload"),
+    )
+    .expect("write legacy staged payload");
+    std::fs::write(
+        &transient_bootstrap,
+        transient_payload.to_json_bytes().expect("serialize transient payload"),
+    )
+    .expect("write transient payload");
+
+    let out = run_bootstrap(
+        &staged_bootstrap,
+        &enrollments_toml,
+        &home,
+        &[(
+            "AH_BOOTSTRAP_TRANSIENT_JSON_PATH",
+            transient_bootstrap.as_path(),
+        )],
+    );
+    let log_path = write_output_log("bootstrap-scrubs-after-authoritative-rewrite", &out);
+    assert!(
+        out.status.success(),
+        "stale-image recovery failed; full output: {}",
+        log_path.display()
+    );
+    assert!(
+        !transient_bootstrap.exists(),
+        "a handoff bound by VM id, endpoint, creator, and token JTI must be scrubbed after redemption"
+    );
+}
+
+#[test]
+fn bootstrap_rejects_conflicting_transient_and_staged_credentials() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let staged_bootstrap = state.join("bootstrap.json");
+    let transient_bootstrap = dir.path().join("transient-bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let staged_payload = sample_payload("https://staged.example.com:4433");
+    let transient_payload = sample_payload("https://new-launch.example.com:4433");
+    std::fs::write(
+        &staged_bootstrap,
+        staged_payload.to_json_bytes().expect("serialize staged payload"),
+    )
+    .expect("write staged payload");
+    let transient_bytes = transient_payload.to_json_bytes().expect("serialize transient payload");
+    std::fs::write(&transient_bootstrap, &transient_bytes).expect("write transient payload");
+
+    let out = run_bootstrap(
+        &staged_bootstrap,
+        &enrollments_toml,
+        &home,
+        &[(
+            "AH_BOOTSTRAP_TRANSIENT_JSON_PATH",
+            transient_bootstrap.as_path(),
+        )],
+    );
+    let log_path = write_output_log("bootstrap-rejects-conflicting-transient", &out);
+    assert!(
+        !out.status.success(),
+        "conflicting credentials must fail closed; full output: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        std::fs::read(&transient_bootstrap).expect("conflicting transient remains"),
+        transient_bytes,
+        "a new-launch credential must never be silently discarded"
+    );
+}
+
+#[test]
+fn bootstrap_stages_transient_handoff_into_service_owned_state_directory() {
+    let dir = tempdir().unwrap();
+    let handoff_parent = dir.path().join("transient-var-lib-ah");
+    let state = dir.path().join("var-lib-ah").join("enrollment-daemon");
+    std::fs::create_dir_all(&handoff_parent).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+
+    let transient_bootstrap = handoff_parent.join("bootstrap.json");
+    let staged_bootstrap = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let cloud_init_root = dir.path().join("cloud-instances");
+    let cloud_init_instance = cloud_init_root.join("current-instance");
+    let cloud_init_user_data = cloud_init_instance.join("user-data.txt");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&cloud_init_instance).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let payload = sample_payload("https://ap-transient-handoff.example.com:4433");
+    std::fs::write(
+        &transient_bootstrap,
+        payload.to_json_bytes().expect("serialize transient payload"),
+    )
+    .expect("write transient bootstrap payload");
+    std::fs::write(
+        &cloud_init_user_data,
+        render_cloud_init_yaml(&payload).expect("render duplicate cloud-init carrier"),
+    )
+    .expect("write duplicate cloud-init carrier");
+
+    let out = run_bootstrap(
+        &staged_bootstrap,
+        &enrollments_toml,
+        &home,
+        &[
+            (
+                "AH_BOOTSTRAP_TRANSIENT_JSON_PATH",
+                transient_bootstrap.as_path(),
+            ),
+            ("AH_BOOTSTRAP_CLOUD_INIT_ROOT", cloud_init_root.as_path()),
+        ],
+    );
+    let log_path = write_output_log("bootstrap-stages-transient-handoff", &out);
+
+    assert!(
+        out.status.success(),
+        "transient handoff staging failed; full output: {}",
+        log_path.display()
+    );
+    assert!(
+        !transient_bootstrap.exists(),
+        "transient bootstrap handoff must be scrubbed after staging"
+    );
+    assert!(
+        cloud_init_user_data.exists(),
+        "the canonical transient handoff must take precedence over retained cloud-init metadata"
+    );
+    assert!(
+        staged_bootstrap.is_file(),
+        "redemption copy must be persisted in the service-owned state directory"
+    );
+    assert_eq!(mode_bits(&staged_bootstrap), 0o600);
+    assert_eq!(
+        assert_one_enrollment_entry(
+            &enrollments_toml,
+            "https://ap-transient-handoff.example.com:4433",
+        ),
+        staged_bootstrap,
+        "the daemon must never retain the read-only transient handoff as bootstrap_source"
+    );
+}
+
+#[test]
+fn bootstrap_does_not_follow_precreated_legacy_temp_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let staged_bootstrap = state.join("bootstrap.json");
+    let legacy_tmp = state.join("bootstrap.json.tmp");
+    let sentinel = dir.path().join("sentinel");
+    let enrollments_toml = state.join("enrollments.toml");
+    let carrier = dir.path().join("carrier.json");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    std::fs::write(&sentinel, b"must-not-change").expect("write sentinel");
+    symlink(&sentinel, &legacy_tmp).expect("create legacy temp symlink");
+    let payload = sample_payload("https://safe-temp.example.com:4433");
+    std::fs::write(
+        &carrier,
+        payload.to_json_bytes().expect("serialize carrier"),
+    )
+    .expect("write carrier");
+
+    let out = run_bootstrap(
+        &staged_bootstrap,
+        &enrollments_toml,
+        &home,
+        &[("AH_BOOTSTRAP_CARRIER_TART", carrier.as_path())],
+    );
+    let log_path = write_output_log("bootstrap-secure-temp", &out);
+    assert!(
+        out.status.success(),
+        "secure staging failed; full output: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read sentinel"),
+        b"must-not-change",
+        "the privileged writer must not follow a precreated temp symlink"
+    );
+    assert!(staged_bootstrap.is_file());
+    assert!(legacy_tmp.is_symlink());
+    let unexpected_temps: Vec<_> = std::fs::read_dir(&state)
+        .expect("read state directory")
+        .map(|entry| entry.expect("read state entry").file_name())
+        .filter(|name| {
+            let name = name.to_string_lossy();
+            name.starts_with(".bootstrap.json.") && name.ends_with(".tmp")
+        })
+        .collect();
+    assert!(
+        unexpected_temps.is_empty(),
+        "successful staging must not leave random temp files: {unexpected_temps:?}"
+    );
+}
+
+#[test]
+fn bootstrap_does_not_follow_precreated_registry_temp_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let staged_bootstrap = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let legacy_registry_tmp = state.join("enrollments.toml.tmp");
+    let sentinel = dir.path().join("registry-temp-sentinel");
+    let carrier = dir.path().join("carrier.json");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    std::fs::write(&sentinel, b"must-not-change").expect("write sentinel");
+    symlink(&sentinel, &legacy_registry_tmp).expect("create legacy registry temp symlink");
+    std::fs::write(
+        &carrier,
+        sample_payload("https://safe-registry-temp.example.com:4433")
+            .to_json_bytes()
+            .expect("serialize carrier"),
+    )
+    .expect("write carrier");
+
+    let out = run_bootstrap(
+        &staged_bootstrap,
+        &enrollments_toml,
+        &home,
+        &[("AH_BOOTSTRAP_CARRIER_TART", carrier.as_path())],
+    );
+    let log_path = write_output_log("bootstrap-secure-registry-temp", &out);
+    assert!(
+        out.status.success(),
+        "secure registry staging failed; full output: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read sentinel"),
+        b"must-not-change",
+        "the privileged registry writer must not follow the legacy fixed temp symlink"
+    );
+    assert!(legacy_registry_tmp.is_symlink());
+    assert!(enrollments_toml.is_file());
+    let unexpected_temps: Vec<_> = std::fs::read_dir(&state)
+        .expect("read state directory")
+        .map(|entry| entry.expect("read state entry").file_name())
+        .filter(|name| {
+            let name = name.to_string_lossy();
+            name.starts_with(".enrollments.toml.") && name.ends_with(".tmp")
+        })
+        .collect();
+    assert!(
+        unexpected_temps.is_empty(),
+        "successful registry staging must not leave random temp files: {unexpected_temps:?}"
+    );
+}
+
+#[test]
+fn bootstrap_rejects_symlinked_enrollment_registry() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let staged_bootstrap = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let carrier = dir.path().join("carrier.json");
+    std::fs::write(
+        &carrier,
+        sample_payload("https://registry-symlink.example.com:4433")
+            .to_json_bytes()
+            .expect("serialize carrier"),
+    )
+    .expect("write carrier");
+
+    let first = run_bootstrap(
+        &staged_bootstrap,
+        &enrollments_toml,
+        &home,
+        &[("AH_BOOTSTRAP_CARRIER_TART", carrier.as_path())],
+    );
+    let first_log = write_output_log("bootstrap-create-registry-before-symlink", &first);
+    assert!(
+        first.status.success(),
+        "initial registry creation failed; full output: {}",
+        first_log.display()
+    );
+    let sentinel = dir.path().join("registry-sentinel.toml");
+    std::fs::rename(&enrollments_toml, &sentinel).expect("move registry to sentinel");
+    let sentinel_bytes = std::fs::read(&sentinel).expect("read registry sentinel");
+    symlink(&sentinel, &enrollments_toml).expect("symlink enrollment registry");
+
+    let second = run_bootstrap(&staged_bootstrap, &enrollments_toml, &home, &[]);
+    let second_log = write_output_log("bootstrap-rejects-registry-symlink", &second);
+    assert!(
+        !second.status.success(),
+        "recovery must reject a symlinked enrollment registry; full output: {}",
+        second_log.display()
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read registry sentinel after rejection"),
+        sentinel_bytes,
+        "recovery must not modify a symlinked registry target"
+    );
+    assert!(enrollments_toml.is_symlink());
+}
+
+#[test]
+fn bootstrap_rejects_symlinked_staged_payload() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let staged_bootstrap = state.join("bootstrap.json");
+    let sentinel = dir.path().join("sentinel-bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let sentinel_bytes = sample_payload("https://symlink-target.example.com:4433")
+        .to_json_bytes()
+        .expect("serialize sentinel payload");
+    std::fs::write(&sentinel, &sentinel_bytes).expect("write sentinel payload");
+    symlink(&sentinel, &staged_bootstrap).expect("symlink staged payload");
+
+    let out = run_bootstrap(&staged_bootstrap, &enrollments_toml, &home, &[]);
+    let log_path = write_output_log("bootstrap-rejects-symlinked-stage", &out);
+    assert!(
+        !out.status.success(),
+        "a privileged recovery must reject a symlinked staged payload; full output: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read sentinel"),
+        sentinel_bytes,
+        "recovery must not chmod, chown, or rewrite a symlink target"
+    );
+    assert!(!enrollments_toml.exists());
+}
+
+#[test]
+fn bootstrap_rejects_hardlinked_staged_payload() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let staged_bootstrap = state.join("bootstrap.json");
+    let sentinel = dir.path().join("sentinel-bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let sentinel_bytes = sample_payload("https://hardlink-target.example.com:4433")
+        .to_json_bytes()
+        .expect("serialize sentinel payload");
+    std::fs::write(&sentinel, &sentinel_bytes).expect("write sentinel payload");
+    std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o644))
+        .expect("set sentinel mode");
+    std::fs::hard_link(&sentinel, &staged_bootstrap).expect("hard-link staged payload");
+
+    let out = run_bootstrap(&staged_bootstrap, &enrollments_toml, &home, &[]);
+    let log_path = write_output_log("bootstrap-rejects-hardlinked-stage", &out);
+    assert!(
+        !out.status.success(),
+        "a privileged recovery must reject a hard-linked staged payload; full output: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read sentinel"),
+        sentinel_bytes,
+        "recovery must not rewrite a hard-link target"
+    );
+    assert_eq!(
+        mode_bits(&sentinel),
+        0o644,
+        "recovery must reject the alias before changing inode permissions"
+    );
+    assert!(!enrollments_toml.exists());
+}
+
+#[test]
+fn bootstrap_does_not_follow_authorized_keys_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    let home = dir.path().join("home");
+    let ssh_dir = home.join(".ssh");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    let staged_bootstrap = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let carrier = dir.path().join("carrier.json");
+    let sentinel = dir.path().join("sentinel");
+    std::fs::write(&sentinel, b"must-not-change\n").expect("write sentinel");
+    symlink(&sentinel, ssh_dir.join("authorized_keys")).expect("symlink authorized_keys");
+    std::fs::write(
+        &carrier,
+        sample_payload("https://authorized-keys-symlink.example.com:4433")
+            .to_json_bytes()
+            .expect("serialize carrier"),
+    )
+    .expect("write carrier");
+
+    let out = run_bootstrap(
+        &staged_bootstrap,
+        &enrollments_toml,
+        &home,
+        &[("AH_BOOTSTRAP_CARRIER_TART", carrier.as_path())],
+    );
+    let log_path = write_output_log("bootstrap-rejects-authorized-keys-symlink", &out);
+    assert!(
+        out.status.success(),
+        "break-glass key failure is diagnostic, not enrollment-fatal; full output: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).expect("read sentinel"),
+        b"must-not-change\n",
+        "the privileged bootstrap writer must not follow an authorized_keys symlink"
+    );
+    assert!(enrollments_toml.is_file());
+}
+
+#[test]
+fn bootstrap_does_not_follow_ssh_directory_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    let home = dir.path().join("home");
+    let redirected_ssh = dir.path().join("redirected-ssh");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&redirected_ssh).unwrap();
+    let redirected_auth = redirected_ssh.join("authorized_keys");
+    std::fs::write(&redirected_auth, b"must-not-change\n").expect("write redirected sentinel");
+    symlink(&redirected_ssh, home.join(".ssh")).expect("symlink .ssh directory");
+
+    let staged_bootstrap = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let carrier = dir.path().join("carrier.json");
+    std::fs::write(
+        &carrier,
+        sample_payload("https://ssh-directory-symlink.example.com:4433")
+            .to_json_bytes()
+            .expect("serialize carrier"),
+    )
+    .expect("write carrier");
+
+    let out = run_bootstrap(
+        &staged_bootstrap,
+        &enrollments_toml,
+        &home,
+        &[("AH_BOOTSTRAP_CARRIER_TART", carrier.as_path())],
+    );
+    let log_path = write_output_log("bootstrap-rejects-ssh-directory-symlink", &out);
+    assert!(
+        out.status.success(),
+        "break-glass key failure is diagnostic, not enrollment-fatal; full output: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        std::fs::read(&redirected_auth).expect("read redirected sentinel"),
+        b"must-not-change\n",
+        "the privileged bootstrap writer must pin the real .ssh directory"
+    );
+    assert!(enrollments_toml.is_file());
 }
 
 #[test]
@@ -554,7 +1169,10 @@ fn bootstrap_skips_stale_cloud_init_instances() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(bootstrap_json.exists(), "bootstrap.json not written");
-    assert_one_enrollment_entry(&enrollments_toml, "ap-current-cloudinit.example.com");
+    assert_one_enrollment_entry(
+        &enrollments_toml,
+        "https://ap-current-cloudinit.example.com:4433",
+    );
     assert!(
         stale.exists(),
         "stale non-bootstrap user-data should not be scrubbed"
@@ -590,7 +1208,7 @@ fn bootstrap_refuses_unknown_schema_version() {
     });
     // Wrap in the same cloud-config shape BI1's renderer produces.
     let yaml = format!(
-        "#cloud-config\nwrite_files:\n- path: /var/lib/ah/bootstrap.json\n  permissions: '0600'\n  owner: ah-enroll:ah-enroll\n  content: |\n    {}\n",
+        "#cloud-config\nwrite_files:\n- path: /var/lib/ah/bootstrap.json\n  permissions: '0600'\n  owner: root:root\n  content: |\n    {}\n",
         bad_payload
     );
     std::fs::write(&carrier_path, yaml).expect("write carrier");
@@ -630,6 +1248,59 @@ fn bootstrap_refuses_unknown_schema_version() {
     );
     let auth = home.join(".ssh").join("authorized_keys");
     assert!(!auth.exists(), "authorized_keys must not be written");
+}
+
+#[test]
+fn bootstrap_refuses_fresh_carrier_without_project() {
+    let dir = tempdir().unwrap();
+    let carrier_path = dir.path().join("bootstrap.json");
+    let mut carrier =
+        serde_json::to_value(sample_payload("https://ap-missing-project.example.com"))
+            .expect("serialize payload");
+    carrier.as_object_mut().expect("payload object").remove("project_id");
+    std::fs::write(
+        &carrier_path,
+        serde_json::to_vec(&carrier).expect("encode carrier"),
+    )
+    .expect("write carrier");
+
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let bootstrap_json = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let out = run_bootstrap(
+        &bootstrap_json,
+        &enrollments_toml,
+        &home,
+        &[("AH_BOOTSTRAP_CARRIER_TART", carrier_path.as_path())],
+    );
+    let log_path = write_output_log("bootstrap-rejects-fresh-missing-project", &out);
+    assert!(
+        !out.status.success(),
+        "fresh carrier without project_id must fail; full output: {}",
+        log_path.display()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("fresh bootstrap carrier project_id must be non-empty"),
+        "failure must identify the invalid fresh-carrier field; full output: {}",
+        log_path.display()
+    );
+    assert!(
+        carrier_path.exists(),
+        "rejected carrier must not be scrubbed"
+    );
+    assert!(
+        !bootstrap_json.exists(),
+        "rejected carrier must not be staged"
+    );
+    assert!(
+        !enrollments_toml.exists(),
+        "rejected carrier must not seed enrollment state"
+    );
 }
 
 #[test]

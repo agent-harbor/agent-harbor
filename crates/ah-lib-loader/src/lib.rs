@@ -287,6 +287,24 @@ impl Default for AhLib {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos();
+        let dir = PathBuf::from("../../target/test-logs/ah-lib-loader");
+        std::fs::create_dir_all(&dir).expect("create test log directory");
+        let path = dir.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+        std::fs::write(&path, contents).expect("write test log");
+        path
+    }
+
+    fn log_failure_hint(path: &Path) -> String {
+        let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("test log: {} ({size} bytes)", path.display())
+    }
 
     #[test]
     fn test_embedded_loads_review_agent() {
@@ -351,6 +369,76 @@ mod tests {
         let ah_lib = AhLib::new(None, Some(overlay.to_path_buf()));
         let content = ah_lib.skill("Desktop-Automation").unwrap();
         assert_eq!(content, "# Custom overlay skill");
+    }
+
+    #[test]
+    fn partial_project_overlay_overrides_and_uses_portable_embedded_fallback() {
+        let log = write_test_log(
+            "partial-project-overlay-portable-fallback",
+            "starting partial project overlay portability regression\n",
+        );
+        let failure_hint = || log_failure_hint(&log);
+        let repo = tempfile::tempdir()
+            .unwrap_or_else(|err| panic!("create temporary project: {err}; {}", failure_hint()));
+        let overlay = repo.path().join(".ah/ah-lib-overlay");
+        std::fs::create_dir_all(overlay.join("review-agents")).unwrap_or_else(|err| {
+            panic!(
+                "create project overlay directory: {err}; {}",
+                failure_hint()
+            )
+        });
+        std::fs::write(
+            overlay.join("review-agents/Security-Reviewer.md"),
+            "# Project-configured security reviewer override",
+        )
+        .unwrap_or_else(|err| panic!("write project overlay asset: {err}; {}", failure_hint()));
+
+        let ah_lib = AhLib::new(None, Some(overlay));
+        let overridden = ah_lib.review_agent("Security-Reviewer");
+        let fallback = ah_lib.review_harness();
+        // rust-embed documents Borrowed data as compiled into the binary and
+        // Owned data as a debug-time filesystem read from the build tree.
+        // https://docs.rs/rust-embed/latest/rust_embed/trait.RustEmbed.html
+        let fallback_storage =
+            EmbeddedAhLib::get("review-agents/Shared-Review-Harness.md").map(|asset| {
+                match asset.data {
+                    std::borrow::Cow::Borrowed(_) => "compiled into binary",
+                    std::borrow::Cow::Owned(_) => "compile-time source filesystem",
+                }
+            });
+        std::fs::write(
+            &log,
+            format!(
+                "override={overridden:?}\nfallback={fallback:?}\nfallback_storage={fallback_storage:?}\n"
+            ),
+        )
+        .unwrap_or_else(|err| panic!("capture loader results: {err}; {}", failure_hint()));
+
+        assert_eq!(
+            overridden.unwrap_or_else(|err| {
+                panic!("project override should load: {err}; {}", failure_hint())
+            }),
+            "# Project-configured security reviewer override",
+            "overlay asset must take precedence; {}",
+            failure_hint()
+        );
+        let fallback = fallback.unwrap_or_else(|err| {
+            panic!(
+                "missing overlay asset should fall back: {err}; {}",
+                failure_hint()
+            )
+        });
+        assert!(
+            fallback.contains("Defensive security work only"),
+            "shared harness must fall back to the built-in library; {}",
+            failure_hint()
+        );
+        assert_eq!(
+            fallback_storage,
+            Some("compiled into binary"),
+            "built-in fallback must survive relocation away from the compile-time source tree; {}",
+            failure_hint()
+        );
     }
 
     #[test]

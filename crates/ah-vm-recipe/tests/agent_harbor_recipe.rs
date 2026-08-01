@@ -56,6 +56,57 @@ fn repo_root() -> PathBuf {
     p
 }
 
+fn active_fuse_allow_other_directives(text: &str) -> usize {
+    text.lines()
+        .filter(|line| {
+            let directive = line.split_once('#').map_or(*line, |(before, _)| before);
+            directive.trim() == "user_allow_other"
+        })
+        .count()
+}
+
+fn docker_run_block_containing(dockerfile: &str, needle: &str, source: &Path) -> String {
+    let lines: Vec<&str> = dockerfile.lines().collect();
+    let needle_index = lines
+        .iter()
+        .position(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("expected {needle:?} in {}", source.display()));
+    let start = (0..=needle_index)
+        .rev()
+        .find(|index| lines[*index].trim_start().starts_with("RUN "))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected a Docker RUN instruction before {needle:?} in {}",
+                source.display()
+            )
+        });
+    let mut end = start;
+    while lines[end].trim_end().ends_with('\\') {
+        end += 1;
+        assert!(
+            end < lines.len(),
+            "unterminated Docker RUN instruction in {}",
+            source.display()
+        );
+    }
+    assert!(
+        end >= needle_index,
+        "{needle:?} must be part of one Docker RUN instruction in {}",
+        source.display()
+    );
+
+    let block = lines[start..=end].join("\n");
+    block
+        .strip_prefix("RUN ")
+        .unwrap_or_else(|| {
+            panic!(
+                "RUN instruction in {} has unexpected indentation",
+                source.display()
+            )
+        })
+        .to_owned()
+}
+
 struct AhTestGuestResourceProfile {
     cpus: u32,
     memory_mb: u32,
@@ -671,10 +722,9 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("After=cloud-config.service")
             && script.contains("Wants=cloud-config.service")
             && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier")
-            && script.contains("Environment=HOME=/var/lib/ah/bootstrap")
-            && script.contains("Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share")
-            && script.contains("Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state")
-            && script.contains("Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache")
+            && script.contains("Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json")
+            && script.contains("Environment=HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime")
+            && script.contains("ReadWritePaths=/var/lib/ah /var/lib/cloud")
             && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never")
             && script.contains("Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin")
             && script.contains("Environment=AGENTFS_INTERPOSE_SOCKET=/var/lib/agentfs-daemon/agentfs.sock")
@@ -684,7 +734,8 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("hash -r 2>/dev/null || true")
             && script.contains("NoNewPrivileges=false")
             && script.contains("ProtectHome=tmpfs")
-            && script.contains("ReadWritePaths=/home/agent")
+            && script.contains("StateDirectory=ah/enrollment-daemon")
+            && script.contains("ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent")
             && script.contains("BindPaths=")
             && script.contains("BindPaths=/home/agent")
             && script.contains("ConditionPathExists=")
@@ -3732,6 +3783,12 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          for ExecuteAgent credential staging and agent-local state"
     );
     assert!(
+        nix_module.contains("lib.removePrefix \"/var/lib/\" path")
+            && nix_module.contains("StateDirectory = stateDirectory;")
+            && !nix_module.contains("StateDirectory = \"agent-harbor/enrollment-daemon\";"),
+        "NixOS enrollment daemon must derive StateDirectory from cfg.stateDir so the VM override owns exactly /var/lib/ah/enrollment-daemon"
+    );
+    assert!(
         !nix_module.contains("\"~@privileged\""),
         "NixOS enrollment daemon must not deny the chown/chgrp syscall family; \
          it needs unprivileged group ownership changes for its M11 control/router sockets"
@@ -3761,6 +3818,15 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         !nix_base.contains("ConditionPathExists = \"!/var/lib/ah/bootstrap.json\""),
         "NixOS VM bootstrap oneshot must run after cloud-init write_files creates bootstrap.json \
          so it can seed enrollments.toml"
+    );
+    assert!(
+        nix_base
+            .contains("\"AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json\"")
+            && nix_base.contains("ReadWritePaths = [")
+            && nix_base.contains("\"/var/lib/ah\"")
+            && nix_module.contains("StateDirectory = stateDirectory;")
+            && nix_module.contains("cfg.stateDir"),
+        "NixOS VM bootstrap oneshot must be able to unlink the transient handoff while the long-lived daemon derives its narrower writable state directory"
     );
     assert!(
         nix_base.contains("\"cloud-config.service\""),
@@ -3856,17 +3922,21 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          without falling back to raw workspace execution"
     );
     for env in [
-        "\"HOME=/var/lib/ah/bootstrap\"",
-        "\"XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share\"",
-        "\"XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state\"",
-        "\"XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache\"",
+        "\"HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime\"",
+        "\"XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/share\"",
+        "\"XDG_STATE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/state\"",
+        "\"XDG_CACHE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.cache\"",
     ] {
         assert!(
             nix_base.contains(env),
             "NixOS VM bootstrap oneshot must pin writable bootstrap-local state so ah logging \
-             works under ProtectHome=true; missing {env}"
+             stays inside the service state tree; missing {env}"
         );
     }
+    assert!(
+        nix_base.contains("ProtectHome = false;"),
+        "NixOS VM bootstrap oneshot must retain access to the payload-selected creator home; the long-lived enrollment daemon owns the home-directory sandbox"
+    );
 
     let sc28 = fs::read_to_string(repo.join("nix/sc28-devcontainer-images.nix"))
         .expect("read SC28 devcontainer image");
@@ -3963,10 +4033,11 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         .expect("read computer-use package set");
     assert!(
         computer_use_nix.contains("computerUseRuntimes = pkgs.lib.unique (")
-            && computer_use_nix.contains("pkgs.at-spi2-atk"),
+            && computer_use_nix.contains("pkgs.at-spi2-atk")
+            && computer_use_nix.contains("pkgs.dbus # dbus-send for managed AT-SPI bus discovery"),
         "computer-use runtimes must deduplicate explicit roots because nixpkgs \
-         can alias at-spi2-atk to at-spi2-core, and duplicate roots break \
-         dockerTools includeNixDB gcroot generation"
+         can alias at-spi2-atk to at-spi2-core, and must expose dbus-send to \
+         every shared production runtime that ships ah desktop"
     );
 
     for dockerfile in [
@@ -4078,6 +4149,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     );
     assert!(
         unit.contains("ProtectHome=tmpfs")
+            && unit.contains("StateDirectory=ah/enrollment-daemon")
             && unit.contains("ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent")
             && unit.contains("BindPaths=/home/agent"),
         "Ubuntu enrollment-agent unit must keep unrelated homes hidden while exposing /home/agent \
@@ -4141,6 +4213,20 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          expose only the dedicated agent home for ExecuteAgent credential staging"
     );
     assert!(
+        devcontainer_stage.contains(
+            "Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json"
+        ) && devcontainer_stage.contains("StateDirectory=ah/enrollment-daemon")
+            && devcontainer_stage.contains("AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER=1")
+            && devcontainer_stage.contains("exec sudo -n -u ah-enroll -- env")
+            && !devcontainer_stage.contains("exec /usr/local/bin/ah server enrollment-agent")
+            && devcontainer_stage.contains("ProtectHome=no")
+            && devcontainer_stage.contains("ReadWritePaths=/var/lib/ah\n")
+            && devcontainer_stage
+                .contains("ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent")
+            && devcontainer_stage.contains("--state-dir /var/lib/ah/enrollment-daemon"),
+        "devcontainer bootstrap must scrub the transient parent without spawning a duplicate daemon, then drop root before every enrollment-agent entry path uses the service-owned state directory"
+    );
+    assert!(
         devcontainer_stage.contains("SystemCallFilter=@system-service @chown")
             && devcontainer_stage.contains("SystemCallFilter=~@resources")
             && devcontainer_stage
@@ -4172,15 +4258,16 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         ("generic bootstrap unit", generic_bootstrap.as_str()),
     ] {
         for env in [
-            "Environment=HOME=/var/lib/ah/bootstrap",
-            "Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share",
-            "Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state",
-            "Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache",
+            "Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json",
+            "Environment=HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime",
+            "Environment=XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/share",
+            "Environment=XDG_STATE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/state",
+            "Environment=XDG_CACHE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.cache",
         ] {
             assert!(
                 unit.contains(env),
                 "{label} must pin writable bootstrap-local state so ah logging works under \
-                 ProtectHome=true; missing {env}"
+                 the hardened service sandbox; missing {env}"
             );
         }
         assert!(
@@ -4189,7 +4276,516 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
             "{label} must wait for cloud-config.service so cloud-init write_files has delivered \
              /var/lib/ah/bootstrap.json before the registry is seeded"
         );
+        assert!(
+            unit.contains("ReadWritePaths=/var/lib/ah")
+                && !unit.contains("ReadWritePaths=/var/lib/ah/enrollment-daemon"),
+            "{label} is a short-lived oneshot and must make the parent writable because unlinking the transient handoff modifies /var/lib/ah"
+        );
+        assert!(
+            unit.contains("ProtectHome=no"),
+            "{label} must allow the short-lived root oneshot to write the payload-selected creator's authorized_keys; the long-lived daemon owns the home-directory sandbox"
+        );
+        assert!(
+            !unit.contains("ConditionPathExists="),
+            "{label} must execute after a partial stage so it can repair the registry and scrub the transient handoff"
+        );
     }
+}
+
+#[test]
+fn qemu_stale_image_dropins_stage_bootstrap_inside_daemon_state() {
+    let script_path = repo_root().join("scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh");
+    let script = fs::read_to_string(&script_path).expect("read Linux VM bootstrap repair stage");
+    let log = write_test_evidence_log("qemu-stale-image-enrollment-dropins", script.as_bytes());
+
+    let bootstrap_dropin = script
+        .split_once("tee \"$override_root/ah-bootstrap-from-carrier.service.d/10-local-ah.conf\"")
+        .and_then(|(_, rest)| rest.split_once("\nUNIT\n"))
+        .map(|(dropin, _)| dropin)
+        .unwrap_or_else(|| {
+            panic!(
+                "bootstrap stale-image drop-in missing; full script: {}",
+                log.display()
+            )
+        });
+    assert!(
+        bootstrap_dropin.contains(
+            "Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json"
+        ) && bootstrap_dropin.contains("ReadWritePaths=")
+            && bootstrap_dropin.contains("ReadWritePaths=/var/lib/ah /var/lib/cloud")
+            && bootstrap_dropin.contains("ProtectHome=false"),
+        "QEMU stale-image bootstrap repair must stage and scrub the transient handoff and retain creator-key home access under the short-lived unit; full script: {}",
+        log.display()
+    );
+
+    let enrollment_dropin = script
+        .split_once("tee \"$override_root/ah-enrollment-daemon.service.d/10-local-ah.conf\"")
+        .and_then(|(_, rest)| rest.split_once("\nUNIT\n"))
+        .map(|(dropin, _)| dropin)
+        .unwrap_or_else(|| {
+            panic!(
+                "enrollment stale-image drop-in missing; full script: {}",
+                log.display()
+            )
+        });
+    assert!(
+        enrollment_dropin.contains("StateDirectory=ah/enrollment-daemon")
+            && enrollment_dropin.contains("ReadWritePaths=")
+            && enrollment_dropin
+                .contains("ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent")
+            && !enrollment_dropin.contains("ReadWritePaths=/var/lib/ah "),
+        "QEMU stale-image enrollment repair must grant exactly the service state tree, not /var/lib/ah; full script: {}",
+        log.display()
+    );
+}
+
+#[test]
+fn devcontainer_tini_entrypoint_drops_root_before_enrollment_agent() {
+    let source_path = repo_root().join("scripts/dev-vm/stages/devcontainer-install-ah-daemon.sh");
+    let source = fs::read_to_string(&source_path).expect("read devcontainer daemon stage");
+    let shim = source
+        .split_once("<<'SHIM'\n")
+        .and_then(|(_, rest)| rest.split_once("\nSHIM\n"))
+        .map(|(body, _)| body)
+        .expect("extract tini entrypoint shim");
+
+    let temp = tempfile::tempdir().expect("create entrypoint test directory");
+    let shim_path = temp.path().join("entrypoint.sh");
+    fs::write(&shim_path, shim).expect("write extracted entrypoint");
+    let fake_bin = temp.path().join("bin");
+    fs::create_dir(&fake_bin).expect("create fake binary directory");
+    let fake_sudo = fake_bin.join("sudo");
+    fs::write(
+        &fake_sudo,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$AH_TEST_SUDO_LOG\"\n",
+    )
+    .expect("write recording sudo");
+    fs::set_permissions(&fake_sudo, fs::Permissions::from_mode(0o755))
+        .expect("make recording sudo executable");
+    let sudo_log = temp.path().join("sudo.args");
+    let path = format!("{}:/usr/bin:/bin", fake_bin.display());
+    let bash = which::which("bash").expect("locate Bash before constraining the shim PATH");
+
+    let output = Command::new(bash)
+        .arg(&shim_path)
+        .env_remove("AH_BOOTSTRAP_PAYLOAD_BASE64")
+        .env("AH_TEST_SUDO_LOG", &sudo_log)
+        .env("PATH", &path)
+        .env("SSL_CERT_FILE", "/test/ssl.pem")
+        .env("NIX_SSL_CERT_FILE", "/test/nix-ssl.pem")
+        .env("NIX_CONFIG", "experimental-features = nix-command flakes")
+        .env("AH_NIX_DEVSHELL", "ci")
+        .env("AH_AGENT_NIX_DEVELOP", "always")
+        .env("AGENTFS_INTERPOSE_SOCKET", "/run/agentfs.sock")
+        .env("AH_EXTRAS_BUNDLE_BASE64", "extras")
+        .output()
+        .expect("execute extracted tini entrypoint");
+    let output_log = write_test_log("devcontainer_tini_privilege_drop", &output);
+    assert!(
+        output.status.success(),
+        "entrypoint failed before privilege drop; log={}",
+        output_log.display()
+    );
+
+    let actual: Vec<_> = fs::read_to_string(&sudo_log)
+        .expect("recording sudo invocation")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let expected = vec![
+        "-n".to_string(),
+        "-u".to_string(),
+        "ah-enroll".to_string(),
+        "--".to_string(),
+        "env".to_string(),
+        "HOME=/var/lib/ah/enrollment-daemon".to_string(),
+        "XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/.local/share".to_string(),
+        "XDG_STATE_HOME=/var/lib/ah/enrollment-daemon/.local/state".to_string(),
+        "XDG_CACHE_HOME=/var/lib/ah/enrollment-daemon/.cache".to_string(),
+        format!("PATH={path}"),
+        "SSL_CERT_FILE=/test/ssl.pem".to_string(),
+        "NIX_SSL_CERT_FILE=/test/nix-ssl.pem".to_string(),
+        "NIX_CONFIG=experimental-features = nix-command flakes".to_string(),
+        "AH_NIX_DEVSHELL=ci".to_string(),
+        "AH_AGENT_NIX_DEVELOP=always".to_string(),
+        "AGENTFS_INTERPOSE_SOCKET=/run/agentfs.sock".to_string(),
+        "AH_EXTRAS_BUNDLE_BASE64=extras".to_string(),
+        "/usr/local/bin/ah".to_string(),
+        "server".to_string(),
+        "enrollment-agent".to_string(),
+        "--state-dir".to_string(),
+        "/var/lib/ah/enrollment-daemon".to_string(),
+        "--idle-shutdown".to_string(),
+        "never".to_string(),
+    ];
+    assert_eq!(
+        actual,
+        expected,
+        "the generated entrypoint must hand the sole long-lived daemon to ah-enroll with only service-state paths; log={}",
+        output_log.display()
+    );
+}
+
+#[test]
+fn production_devcontainer_and_ubuntu_images_normalize_fuse_allow_other() {
+    let repo = repo_root();
+    let sc28_path = repo.join("nix/sc28-devcontainer-images.nix");
+    let sc28 = fs::read_to_string(&sc28_path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", sc28_path.display()));
+    let fuse_heredoc = sc28
+        .split_once("cat >$out/etc/fuse.conf <<'FUSE_CONF'\n")
+        .and_then(|(_, rest)| rest.split_once("\n        FUSE_CONF"))
+        .map(|(body, _)| body)
+        .unwrap_or_else(|| {
+            panic!(
+                "{} must materialize /etc/fuse.conf in its immutable runtime files",
+                sc28_path.display()
+            )
+        });
+    assert_eq!(
+        active_fuse_allow_other_directives(fuse_heredoc),
+        1,
+        "the pure-Nix devcontainer rootfs must contain exactly one active user_allow_other directive"
+    );
+    assert!(
+        sc28.contains("chmod 0444 $out/etc/fuse.conf")
+            && sc28.contains("runtimeFiles")
+            && sc28.contains("contents = lib.unique ("),
+        "the pure-Nix devcontainer must install the immutable fuse.conf through runtimeFiles"
+    );
+
+    for (label, relative_path) in [
+        (
+            "nix_on_ubuntu_devcontainer",
+            "packaging/devcontainers/nix-on-ubuntu-base/Dockerfile",
+        ),
+        (
+            "ubuntu_devcontainer",
+            "packaging/devcontainers/ubuntu-base/Dockerfile",
+        ),
+        (
+            "ubuntu_vm_cloud_image",
+            "packaging/sc27-base-images/ubuntu/Dockerfile",
+        ),
+    ] {
+        let source = repo.join(relative_path);
+        let dockerfile = fs::read_to_string(&source)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", source.display()));
+        let run_block = docker_run_block_containing(&dockerfile, "touch /etc/fuse.conf", &source);
+        assert!(
+            run_block.contains("printf '%s\\n' user_allow_other >>/etc/fuse.conf")
+                && run_block.contains("'/^[[:space:]]*user_allow_other[[:space:]]*$/d'")
+                && run_block.contains("'/^[[:space:]]*user_allow_other[[:space:]]*#/d'"),
+            "{relative_path} must remove active duplicates and append one canonical directive"
+        );
+
+        let temp = tempfile::tempdir().expect("create fuse.conf test directory");
+        let fuse_conf = temp.path().join("fuse.conf");
+        let first_result = temp.path().join("fuse.conf.first");
+        fs::write(
+            &fuse_conf,
+            "# distro default\n  # user_allow_other\nuser_allow_other\n  user_allow_other # duplicate\nmount_max = 42\n",
+        )
+        .expect("write representative distro fuse.conf");
+
+        let testable_block = run_block.replace("/etc/fuse.conf", "\"${AH_TEST_FUSE_CONF}\"");
+        let script = format!(
+            "set -euo pipefail\n{testable_block}\ncp -- \"$AH_TEST_FUSE_CONF\" \"$AH_TEST_FIRST_RESULT\"\n{testable_block}\ncmp -- \"$AH_TEST_FIRST_RESULT\" \"$AH_TEST_FUSE_CONF\"\ncat -- \"$AH_TEST_FUSE_CONF\"\n"
+        );
+        let output = Command::new("bash")
+            .args(["-c", &script])
+            .env("AH_TEST_FUSE_CONF", &fuse_conf)
+            .env("AH_TEST_FIRST_RESULT", &first_result)
+            .output()
+            .unwrap_or_else(|error| panic!("failed to execute {relative_path} RUN block: {error}"));
+        let log = write_test_log(&format!("{label}_fuse_allow_other"), &output);
+        assert!(
+            output.status.success(),
+            "{relative_path} FUSE normalization must be portable and byte-idempotent; full output written to {}",
+            log.display()
+        );
+
+        let normalized = fs::read_to_string(&fuse_conf).expect("read normalized fuse.conf");
+        assert_eq!(
+            active_fuse_allow_other_directives(&normalized),
+            1,
+            "{relative_path} must leave exactly one active user_allow_other directive; see {}",
+            log.display()
+        );
+        assert!(
+            normalized.contains("  # user_allow_other")
+                && normalized.contains("mount_max = 42")
+                && normalized.ends_with("user_allow_other\n"),
+            "{relative_path} must preserve unrelated/commented policy and append the canonical directive; see {}",
+            log.display()
+        );
+    }
+}
+
+#[test]
+fn production_nixos_guest_evaluates_active_fuse_allow_other() {
+    let repo = repo_root();
+    let output = Command::new("nix")
+        .arg("eval")
+        .arg("--json")
+        .arg("--apply")
+        .arg(
+            r#"cfg: {
+  enabled = cfg.programs.fuse.userAllowOther;
+  fuseConf = cfg.environment.etc."fuse.conf".text;
+}"#,
+        )
+        .arg(".#nixosConfigurations.ah-linux-nixos-base-qemu-x86_64-linux.config")
+        .current_dir(&repo)
+        .output()
+        .expect("evaluate production QEMU NixOS FUSE configuration");
+    let log = write_test_log(
+        "production_nixos_guest_evaluates_active_fuse_allow_other",
+        &output,
+    );
+    assert!(
+        output.status.success(),
+        "production QEMU NixOS FUSE configuration failed to evaluate; full output written to {}",
+        log.display()
+    );
+
+    let evaluated: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "NixOS FUSE evaluation did not return JSON ({error}); see {}",
+                log.display()
+            )
+        });
+    assert_eq!(
+        evaluated["enabled"],
+        true,
+        "the production NixOS image must enable programs.fuse.userAllowOther; see {}",
+        log.display()
+    );
+    let fuse_conf = evaluated["fuseConf"].as_str().expect("evaluated fuse.conf is a string");
+    assert_eq!(
+        active_fuse_allow_other_directives(fuse_conf),
+        1,
+        "the generated production /etc/fuse.conf must contain exactly one active user_allow_other directive; got {fuse_conf:?}; see {}",
+        log.display()
+    );
+}
+
+#[test]
+fn production_webui_csr_builds_offline_with_complete_yarn_cache() {
+    let repo = repo_root();
+    let derivation_output = Command::new("nix")
+        .args(["derivation", "show", ".#webui-csr", ".#webui-csr-deps"])
+        .current_dir(&repo)
+        .output()
+        .expect("evaluate the production WebUI CSR derivations");
+    let build_output = Command::new("nix")
+        .args(["build", "--no-link", ".#webui-csr", ".#webui-csr-deps"])
+        .current_dir(&repo)
+        .output()
+        .expect("build the production WebUI CSR and its Yarn cache");
+    let mut evidence = Vec::new();
+    for (label, output) in [
+        ("nix derivation show", &derivation_output),
+        ("nix build", &build_output),
+    ] {
+        evidence.extend_from_slice(
+            format!("{label}\nstatus: {}\n\nstdout:\n", output.status).as_bytes(),
+        );
+        evidence.extend_from_slice(&output.stdout);
+        evidence.extend_from_slice(b"\n\nstderr:\n");
+        evidence.extend_from_slice(&output.stderr);
+        evidence.extend_from_slice(b"\n\n");
+    }
+    let log = write_test_evidence_log(
+        "production_webui_csr_builds_offline_with_complete_yarn_cache",
+        &evidence,
+    );
+    assert!(
+        derivation_output.status.success(),
+        "production WebUI CSR derivations must evaluate; full output written to {}",
+        log.display()
+    );
+    assert!(
+        build_output.status.success(),
+        "production WebUI CSR must build from the pinned offline Yarn cache; full output written to {}",
+        log.display()
+    );
+
+    let derivations: serde_json::Value = serde_json::from_slice(&derivation_output.stdout)
+        .unwrap_or_else(|error| {
+            panic!(
+                "nix derivation show did not return JSON ({error}); see {}",
+                log.display()
+            )
+        });
+    let derivations = derivations.as_object().unwrap_or_else(|| {
+        panic!(
+            "nix derivation show must return a JSON object; see {}",
+            log.display()
+        )
+    });
+    let find_derivation_env = |name: &str| {
+        derivations
+            .values()
+            .find_map(|derivation| {
+                let env = derivation.get("env")?.as_object()?;
+                (env.get("name")?.as_str()? == name).then_some(env)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "nix derivation show omitted {name}; full output written to {}",
+                    log.display()
+                )
+            })
+    };
+    let csr_env = find_derivation_env("ah-webui-csr");
+    let deps_env = find_derivation_env("ah-webui-csr-deps");
+    let build_phase = csr_env
+        .get("buildPhase")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("CSR derivation omitted buildPhase; see {}", log.display()));
+    let offline_export =
+        build_phase.find("export YARN_ENABLE_NETWORK=false").unwrap_or_else(|| {
+            panic!(
+                "the evaluated production CSR build phase must disable Yarn network access; see {}",
+                log.display()
+            )
+        });
+    let yarn_install = build_phase.find("yarn install --immutable").unwrap_or_else(|| {
+        panic!(
+            "the evaluated production CSR build phase must install immutable dependencies; see {}",
+            log.display()
+        )
+    });
+    assert!(
+        offline_export < yarn_install,
+        "the production CSR build must disable Yarn network access before installation; see {}",
+        log.display()
+    );
+    assert!(
+        !csr_env.contains_key("outputHash"),
+        "the CSR bundle must remain a normal sandboxed derivation, not a network-capable fixed-output derivation; see {}",
+        log.display()
+    );
+    assert_eq!(
+        deps_env.get("outputHashMode").and_then(serde_json::Value::as_str),
+        Some("recursive"),
+        "the Yarn cache must use a recursive fixed-output hash; see {}",
+        log.display()
+    );
+    let csr_path = PathBuf::from(
+        csr_env.get("out").and_then(serde_json::Value::as_str).unwrap_or_else(|| {
+            panic!(
+                "CSR derivation omitted its output path; see {}",
+                log.display()
+            )
+        }),
+    );
+    let deps_path = PathBuf::from(
+        deps_env.get("out").and_then(serde_json::Value::as_str).unwrap_or_else(|| {
+            panic!(
+                "CSR dependency derivation omitted its output path; see {}",
+                log.display()
+            )
+        }),
+    );
+
+    let index_path = csr_path.join("index.html");
+    let index = fs::read_to_string(&index_path).unwrap_or_else(|error| {
+        panic!(
+            "production CSR output is missing readable {}: {error}; see {}",
+            index_path.display(),
+            log.display()
+        )
+    });
+    let entrypoint = index
+        .split("src=\"")
+        .skip(1)
+        .filter_map(|tail| tail.split_once('"').map(|(src, _)| src))
+        .find(|src| src.starts_with("/assets/") && src.ends_with(".js"))
+        .unwrap_or_else(|| {
+            panic!(
+                "production CSR index must reference a generated JavaScript entrypoint; see {}",
+                log.display()
+            )
+        });
+    let entrypoint_path = csr_path.join(entrypoint.trim_start_matches('/'));
+    let entrypoint_size = fs::metadata(&entrypoint_path)
+        .unwrap_or_else(|error| {
+            panic!(
+                "production CSR entrypoint {} is missing: {error}; see {}",
+                entrypoint_path.display(),
+                log.display()
+            )
+        })
+        .len();
+    assert!(
+        entrypoint_size > 0,
+        "production CSR JavaScript entrypoint must not be empty; see {}",
+        log.display()
+    );
+    fn output_tree_stats(path: &Path) -> std::io::Result<(usize, u64)> {
+        let mut files = 0;
+        let mut bytes = 0;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                let (child_files, child_bytes) = output_tree_stats(&entry.path())?;
+                files += child_files;
+                bytes += child_bytes;
+            } else if metadata.is_file() {
+                files += 1;
+                bytes += metadata.len();
+            }
+        }
+        Ok((files, bytes))
+    }
+    let (bundle_files, bundle_bytes) = output_tree_stats(&csr_path).unwrap_or_else(|error| {
+        panic!(
+            "failed to inspect production CSR output {}: {error}; see {}",
+            csr_path.display(),
+            log.display()
+        )
+    });
+    assert!(
+        bundle_files >= 10 && bundle_bytes >= 1024 * 1024,
+        "production CSR bundle must be nontrivial, found {bundle_files} files totaling {bundle_bytes} bytes; see {}",
+        log.display()
+    );
+
+    let yaml_archives: Vec<PathBuf> = fs::read_dir(&deps_path)
+        .unwrap_or_else(|error| {
+            panic!(
+                "failed to inspect production Yarn cache {}: {error}; see {}",
+                deps_path.display(),
+                log.display()
+            )
+        })
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with("yaml-npm-2.9.0-") && name.ends_with(".zip")
+            })
+        })
+        .collect();
+    assert_eq!(
+        yaml_archives.len(),
+        1,
+        "production Yarn cache must contain exactly one yaml@2.9.0 archive, found {yaml_archives:?}; see {}",
+        log.display()
+    );
+    let yaml_size = fs::metadata(&yaml_archives[0])
+        .unwrap_or_else(|error| panic!("failed to stat {}: {error}", yaml_archives[0].display()))
+        .len();
+    assert!(
+        yaml_size >= 1024,
+        "yaml@2.9.0 cache archive must not be empty; see {}",
+        log.display()
+    );
 }
 
 #[test]

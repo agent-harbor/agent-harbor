@@ -12,28 +12,28 @@
 //!    read paths in order (cloud-init NoCloud user-data, QEMU `fw_cfg`
 //!    sysfs, Tart virtio-fs share, Windows `ProgramData`).
 //! 2. Parse the payload, validate `schema_version == 1`.
-//! 3. Write the canonical bootstrap to `/var/lib/ah/bootstrap.json`
-//!    with mode `0600` (owner `ah-enroll` in production; the calling
-//!    UID in test mode).
+//! 3. Stage a service-owned redemption copy at
+//!    `/var/lib/ah/enrollment-daemon/bootstrap.json` with mode `0600`
+//!    (owner `ah-enroll` in production; the calling UID in test mode).
 //! 4. Append the creator's break-glass SSH key to
 //!    `~<ssh_user>/.ssh/authorized_keys`.
-//! 5. Seed an entry into the daemon's `enrollments.toml`, keyed by the
-//!    enrollment server's hostname, with `bootstrap_source` pointing at
-//!    the canonical `bootstrap.json`.
+//! 5. Seed an entry into the daemon's `enrollments.toml`, keyed by a
+//!    SHA-256 digest of the full normalized enrollment URL, with
+//!    `bootstrap_source` pointing at the staged redemption copy.
 //! 6. Scrub the carrier source (best-effort delete; full IMDS-leak
 //!    guards land in BI3).
 //! 7. Trigger `ah-enrollment-daemon.service` (also best-effort —
 //!    systemd ordering already brings the daemon up via `Wants=`).
 //!
-//! The script is **idempotent**: if `/var/lib/ah/bootstrap.json`
-//! already exists from a prior boot or from cloud-init `write_files`,
-//! the script logs `"already provisioned"`, parses the canonical
-//! payload, and ensures the enrollment registry is seeded without
-//! touching the original carrier. Boot-restart and snapshot-resume are
-//! not re-enrollment events.
+//! The script is **idempotent**: if the service-owned redemption copy
+//! already exists from a prior boot, the script logs `"already provisioned"`, parses the staged
+//! payload, idempotently repairs the enrollment registry, and removes a matching transient
+//! handoff left by a crash. The privileged creator-key write is retried only while that
+//! root-owned handoff still authenticates the service-owned copy. Boot-restart and
+//! snapshot-resume are not re-enrollment events.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -42,14 +42,20 @@ use tracing::{info, warn};
 use url::Url;
 
 use ah_cloud_bootstrap::{
-    BootstrapPayload, SCHEMA_VERSION, fetch_bootstrap_payload, nocloud, parse_second_stage,
+    BootstrapPayload, ENROLLMENT_BOOTSTRAP_STATE_PATH, GUEST_BOOTSTRAP_JSON_PATH, SCHEMA_VERSION,
+    fetch_bootstrap_payload, nocloud, parse_second_stage,
 };
+#[cfg(unix)]
+use ah_enroll_config::CURRENT_SCHEMA_VERSION;
 use ah_enroll_config::{
     EnrollmentEntry, EnrollmentRegistry, EnrollmentState, IdentityProviderKind,
 };
 
-/// Default install target for the canonical payload (Linux/macOS).
-pub const DEFAULT_BOOTSTRAP_JSON_PATH: &str = "/var/lib/ah/bootstrap.json";
+/// Default install target for the service-owned redemption copy.
+pub const DEFAULT_BOOTSTRAP_JSON_PATH: &str = ENROLLMENT_BOOTSTRAP_STATE_PATH;
+
+/// Canonical transient handoff accepted as an inbound carrier.
+pub const TRANSIENT_BOOTSTRAP_JSON_PATH: &str = GUEST_BOOTSTRAP_JSON_PATH;
 
 /// Default install target for the enrollment-daemon registry.
 pub const DEFAULT_ENROLLMENTS_TOML_PATH: &str = "/var/lib/ah/enrollment-daemon/enrollments.toml";
@@ -65,8 +71,8 @@ const CARRIER_WINDOWS: &str = r"C:\ProgramData\AgentHarbor\bootstrap.json";
 
 #[derive(Debug, Clone, Args)]
 pub struct BootstrapFromCarrierArgs {
-    /// Override the on-disk install path for the canonical bootstrap
-    /// (default `/var/lib/ah/bootstrap.json`). Used by tests so each
+    /// Override the on-disk install path for the service-owned redemption copy
+    /// (default `/var/lib/ah/enrollment-daemon/bootstrap.json`). Used by tests so each
     /// test process owns its own filesystem state.
     #[arg(long = "bootstrap-json")]
     pub bootstrap_json: Option<PathBuf>,
@@ -83,7 +89,7 @@ pub struct BootstrapFromCarrierArgs {
     #[arg(long = "home-dir")]
     pub home_dir: Option<PathBuf>,
 
-    /// Skip the `chown ah-enroll:ah-enroll` step on the canonical
+    /// Skip the `chown ah-enroll:ah-enroll` step on the staged
     /// payload. Required for tests running as an unprivileged UID.
     /// Production deployments invoked via the systemd unit MUST NOT
     /// set this — the unit runs as `root` and the script's chown step
@@ -140,18 +146,35 @@ struct BootstrapTargets {
 }
 
 fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
-    // ---- Idempotency / cloud-init direct-carrier gate.
+    // ---- Idempotency gate for an already staged redemption copy.
     //
-    // QEMU/NoCloud user-data writes the canonical file directly via
-    // cloud-init `write_files`. That file existing therefore does NOT
-    // prove the registry has already been seeded; it only proves the
-    // payload was delivered. Treat the canonical file as another
-    // carrier, but do not touch or scrub any original carrier path.
+    // A crash after staging but before registry seeding leaves this file in
+    // place. Re-parse it and repair the registry. A matching root-owned
+    // transient handoff may also complete the privileged creator-key step.
     if targets.bootstrap_json.exists() {
-        let payload = parse_canonical_payload(&targets.bootstrap_json)?;
+        let mut staged_file =
+            prepare_existing_staged_payload(&targets.bootstrap_json, targets.test_mode)?;
+        let payload = parse_canonical_payload(&mut staged_file, &targets.bootstrap_json)?;
         validate_schema_version(&payload)?;
+        if let Some(transient_handoff) =
+            matching_transient_handoff(&targets.bootstrap_json, &payload, targets.test_mode)?
+        {
+            // The staged file is writable by ah-enroll and must never, by
+            // itself, authorize a later root process to modify another
+            // account's authorized_keys. A matching root-owned transient
+            // handoff proves the creator fields still came from this launch.
+            if let Err(err) =
+                write_authorized_key(&payload, targets.home_dir.as_deref(), targets.test_mode)
+            {
+                warn!(error = %err, "write_authorized_key recovery failed (continuing)");
+            }
+            scrub_transient_handoff(&transient_handoff)?;
+        }
         seed_enrollment_if_needed(&targets, &payload)?;
-        trigger_daemon_if_needed(targets.test_mode);
+        trigger_daemon_if_needed(
+            targets.test_mode,
+            targets.bootstrap_json.parent().unwrap_or_else(|| Path::new(".")),
+        );
         info!(
             path = %targets.bootstrap_json.display(),
             "already provisioned"
@@ -166,7 +189,7 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
     }
 
     // ---- Discover the carrier.
-    let found = match locate_carrier()? {
+    let found = match locate_carrier(&targets.bootstrap_json, targets.test_mode)? {
         Some(found) => found,
         None if targets.allow_missing_carrier => {
             info!("no bootstrap carrier found; optional bootstrap skipped");
@@ -184,8 +207,9 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
 
     // ---- Schema-version gate.
     validate_schema_version(&payload)?;
+    validate_fresh_carrier_payload(&payload)?;
 
-    // ---- Write `/var/lib/ah/bootstrap.json` with mode 0600.
+    // ---- Write the service-owned redemption copy with mode 0600.
     write_canonical_payload(&targets.bootstrap_json, &payload, targets.test_mode)
         .context("write canonical bootstrap.json")?;
 
@@ -233,7 +257,10 @@ fn run_bootstrap(targets: BootstrapTargets) -> Result<()> {
     // unit-file ordering (`Wants=`) already pulls the daemon up; this
     // call exists so manual invocations work too. In test mode we skip
     // the systemctl call entirely.
-    trigger_daemon_if_needed(targets.test_mode);
+    trigger_daemon_if_needed(
+        targets.test_mode,
+        targets.bootstrap_json.parent().unwrap_or_else(|| Path::new(".")),
+    );
 
     info!(
         bootstrap_json = %targets.bootstrap_json.display(),
@@ -265,41 +292,50 @@ fn validate_schema_version(payload: &BootstrapPayload) -> Result<()> {
     )
 }
 
-fn parse_canonical_payload(path: &Path) -> Result<BootstrapPayload> {
-    let bytes = fs::read(path).with_context(|| format!("read canonical {}", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("parse canonical {}", path.display()))
+fn validate_fresh_carrier_payload(payload: &BootstrapPayload) -> Result<()> {
+    if payload.project_id.trim().is_empty() {
+        bail!("fresh bootstrap carrier project_id must be non-empty");
+    }
+    Ok(())
+}
+
+fn parse_canonical_payload(reader: &mut fs::File, path: &Path) -> Result<BootstrapPayload> {
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read canonical {}", path.display()))?;
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse canonical {}", path.display()))?;
+    if let Some(root) = value.as_object_mut() {
+        if let Some(authoritative_org) = root.get("org_id").cloned() {
+            // Stale images may contain the briefly shipped post-redemption shape
+            // with both `tenant_id` (carrier claim) and `org_id` (server result).
+            // Normalize in memory so crash recovery can proceed; the daemon's next
+            // state rewrite durably migrates the file to `tenant_id` only.
+            root.insert("tenant_id".to_string(), authoritative_org);
+            root.remove("org_id");
+        }
+    }
+    serde_json::from_value(value).with_context(|| format!("parse canonical {}", path.display()))
 }
 
 fn seed_enrollment_if_needed(targets: &BootstrapTargets, payload: &BootstrapPayload) -> Result<()> {
     // `changed` is only consulted on unix (chown-after-write). Bind it on unix,
     // discard the return on Windows.
-    #[cfg(unix)]
-    let changed = seed_enrollment(&targets.enrollments_toml, &targets.bootstrap_json, payload)
-        .context("seed enrollments.toml")?;
-    #[cfg(not(unix))]
-    let _ = seed_enrollment(&targets.enrollments_toml, &targets.bootstrap_json, payload)
-        .context("seed enrollments.toml")?;
-
-    // Chown enrollments.toml to ah-enroll:ah-enroll-admin so the
-    // daemon (running as ah-enroll) can reapply M11 §2.3.1 perms on
-    // startup. seed_enrollment writes the file via save_atomic which
-    // leaves it owned by the bootstrap caller (root). Without this
-    // chown the daemon's chmod call fails EPERM. Re-apply even when
-    // the entry was already current; a cloud-init direct carrier may
-    // be recovering from an earlier partial bootstrap.
-    #[cfg(unix)]
-    if !targets.test_mode && (changed || targets.enrollments_toml.exists()) {
-        if let Err(err) = chown_enrollments_toml(&targets.enrollments_toml) {
-            warn!(error = %err, "chown enrollments.toml failed (continuing)");
-        }
-    }
+    let _changed = seed_enrollment(
+        &targets.enrollments_toml,
+        &targets.bootstrap_json,
+        payload,
+        targets.test_mode,
+    )
+    .context("seed enrollments.toml")?;
 
     Ok(())
 }
 
-fn trigger_daemon_if_needed(test_mode: bool) {
-    if !test_mode {
-        if let Err(err) = trigger_enrollment_daemon() {
+fn trigger_daemon_if_needed(test_mode: bool, state_dir: &Path) {
+    if !test_mode && std::env::var_os("AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER").is_none() {
+        if let Err(err) = trigger_enrollment_daemon(state_dir) {
             warn!(error = %err, "trigger_enrollment_daemon failed (continuing)");
         }
     }
@@ -319,6 +355,9 @@ struct FoundCarrier {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CarrierKind {
+    /// `/var/lib/ah/bootstrap.json`, the external transient handoff.
+    /// It is copied into the service-owned state directory and scrubbed.
+    TransientHandoff,
     /// `/var/lib/cloud/instances/*/user-data.txt` — cloud-init NoCloud
     /// YAML wrapping the JSON in `write_files[0].content`.
     CloudInitUserData,
@@ -346,7 +385,7 @@ enum CarrierKind {
     ContainerEnv,
 }
 
-fn locate_carrier() -> Result<Option<FoundCarrier>> {
+fn locate_carrier(canonical_target: &Path, test_mode: bool) -> Result<Option<FoundCarrier>> {
     // SC10: in-container env-var carrier takes precedence over the
     // canonical §4 paths when set, so a launcher that delivers the BI1
     // payload as `--env AH_BOOTSTRAP_PAYLOAD_BASE64=…` doesn't need to
@@ -366,32 +405,58 @@ fn locate_carrier() -> Result<Option<FoundCarrier>> {
     if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_CLOUD_INIT") {
         let p = PathBuf::from(path);
         if p.exists() {
-            return Ok(Some(read_carrier(&p, CarrierKind::CloudInitUserData)?));
+            return Ok(Some(read_carrier(
+                &p,
+                CarrierKind::CloudInitUserData,
+                test_mode,
+            )?));
         }
     }
     if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_FW_CFG") {
         let p = PathBuf::from(path);
         if p.exists() {
-            return Ok(Some(read_carrier(&p, CarrierKind::FwCfgRaw)?));
+            return Ok(Some(read_carrier(&p, CarrierKind::FwCfgRaw, test_mode)?));
         }
     }
     if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_TART") {
         let p = PathBuf::from(path);
         if p.exists() {
-            return Ok(Some(read_carrier(&p, CarrierKind::TartVirtioFs)?));
+            return Ok(Some(read_carrier(
+                &p,
+                CarrierKind::TartVirtioFs,
+                test_mode,
+            )?));
         }
     }
     if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_NOCLOUD_ISO") {
         let p = PathBuf::from(path);
         if p.exists() {
-            return Ok(Some(read_carrier(&p, CarrierKind::NoCloudIso)?));
+            return Ok(Some(read_carrier(&p, CarrierKind::NoCloudIso, test_mode)?));
         }
     }
     if let Some(path) = std::env::var_os("AH_BOOTSTRAP_CARRIER_WINDOWS") {
         let p = PathBuf::from(path);
         if p.exists() {
-            return Ok(Some(read_carrier(&p, CarrierKind::WindowsProgramData)?));
+            return Ok(Some(read_carrier(
+                &p,
+                CarrierKind::WindowsProgramData,
+                test_mode,
+            )?));
         }
+    }
+
+    // The externally specified handoff is deliberately outside the long-lived
+    // daemon's writable sandbox. The privileged oneshot stages it into the
+    // service state directory and never retains this path as bootstrap_source.
+    let transient_handoff = std::env::var_os("AH_BOOTSTRAP_TRANSIENT_JSON_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(TRANSIENT_BOOTSTRAP_JSON_PATH));
+    if transient_handoff != canonical_target && transient_handoff.is_file() {
+        return Ok(Some(read_carrier(
+            &transient_handoff,
+            CarrierKind::TransientHandoff,
+            test_mode,
+        )?));
     }
     // Generic "any path" override for non-Windows tests that don't want
     // to think about which carrier kind they're using.
@@ -401,7 +466,7 @@ fn locate_carrier() -> Result<Option<FoundCarrier>> {
             // Best-guess: dispatch by extension. `.iso` → NoCloud ISO;
             // `.json` → plain JSON; otherwise treat as cloud-init YAML.
             let kind = guess_carrier_kind(&p);
-            return Ok(Some(read_carrier(&p, kind)?));
+            return Ok(Some(read_carrier(&p, kind, test_mode)?));
         }
     }
 
@@ -414,7 +479,7 @@ fn locate_carrier() -> Result<Option<FoundCarrier>> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(CARRIER_CLOUD_INIT_GLOB_ROOT));
     for ci in find_cloud_init_user_data_candidates(&cloud_init_root)? {
-        let carrier = read_carrier(&ci, CarrierKind::CloudInitUserData)?;
+        let carrier = read_carrier(&ci, CarrierKind::CloudInitUserData, test_mode)?;
         if let Err(err) = extract_inner_from_cloud_init(&carrier.bytes) {
             warn!(
                 error = %err,
@@ -427,17 +492,93 @@ fn locate_carrier() -> Result<Option<FoundCarrier>> {
     }
     let fw = Path::new(CARRIER_FW_CFG_RAW);
     if fw.exists() {
-        return Ok(Some(read_carrier(fw, CarrierKind::FwCfgRaw)?));
+        return Ok(Some(read_carrier(fw, CarrierKind::FwCfgRaw, test_mode)?));
     }
     let tart = Path::new(CARRIER_TART_SHARE);
     if tart.exists() {
-        return Ok(Some(read_carrier(tart, CarrierKind::TartVirtioFs)?));
+        return Ok(Some(read_carrier(
+            tart,
+            CarrierKind::TartVirtioFs,
+            test_mode,
+        )?));
     }
     let win = Path::new(CARRIER_WINDOWS);
     if win.exists() {
-        return Ok(Some(read_carrier(win, CarrierKind::WindowsProgramData)?));
+        return Ok(Some(read_carrier(
+            win,
+            CarrierKind::WindowsProgramData,
+            test_mode,
+        )?));
     }
     Ok(None)
+}
+
+/// Authenticate a transient handoff left by a crash after staging.
+///
+/// A different payload is never silently discarded: it can represent a new
+/// VM launch and requires the instance-identity reconciliation described by
+/// the wire specification. Failing closed is safer than enrolling with stale
+/// state while destroying the only copy of the new credential.
+fn matching_transient_handoff(
+    canonical_target: &Path,
+    staged_payload: &BootstrapPayload,
+    test_mode: bool,
+) -> Result<Option<PathBuf>> {
+    let transient_handoff = std::env::var_os("AH_BOOTSTRAP_TRANSIENT_JSON_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(TRANSIENT_BOOTSTRAP_JSON_PATH));
+    if transient_handoff == canonical_target || !transient_handoff.is_file() {
+        return Ok(None);
+    }
+
+    let transient_carrier =
+        read_carrier(&transient_handoff, CarrierKind::TransientHandoff, test_mode)?;
+    let transient_payload = parse_carrier(&transient_carrier)
+        .context("parse transient bootstrap handoff during crash recovery")?;
+    validate_schema_version(&transient_payload)?;
+    if !same_bootstrap_handoff(staged_payload, &transient_payload) {
+        bail!(
+            "transient bootstrap handoff `{}` differs from staged state `{}`; refusing to discard either credential",
+            transient_handoff.display(),
+            canonical_target.display()
+        );
+    }
+    Ok(Some(transient_handoff))
+}
+
+fn scrub_transient_handoff(transient_handoff: &Path) -> Result<()> {
+    fs::remove_file(transient_handoff)
+        .with_context(|| format!("remove transient handoff {}", transient_handoff.display()))?;
+    sync_parent_directory(transient_handoff)?;
+    Ok(())
+}
+
+/// Decide whether mutable staged state originated from the transient handoff.
+///
+/// After successful redemption the daemon replaces tenant/project fields with
+/// server authority and removes the JWT. The remaining immutable launch
+/// fields, including VM id, creator key, server endpoint, and non-empty token
+/// JTI, still bind the files strongly enough for delayed handoff cleanup.
+fn same_bootstrap_handoff(staged: &BootstrapPayload, transient: &BootstrapPayload) -> bool {
+    if staged == transient {
+        return true;
+    }
+    staged.schema_version == transient.schema_version
+        && staged.vm_id == transient.vm_id
+        && staged.creator == transient.creator
+        && staged.telemetry == transient.telemetry
+        && staged.enrollment.server_url == transient.enrollment.server_url
+        && staged.enrollment.fleet_url == transient.enrollment.fleet_url
+        && staged.enrollment.server_spiffe_id == transient.enrollment.server_spiffe_id
+        && staged.enrollment.server_tls_pin_sha256 == transient.enrollment.server_tls_pin_sha256
+        && staged.enrollment.method == transient.enrollment.method
+        && staged.enrollment.token.is_none()
+        && transient.enrollment.token.is_some()
+        && staged.enrollment.token_jti.as_deref().is_some_and(|jti| !jti.is_empty())
+        && staged.enrollment.token_jti == transient.enrollment.token_jti
+        && staged.enrollment.token_expires_at == transient.enrollment.token_expires_at
+        && staged.enrollment.iid_attestor == transient.enrollment.iid_attestor
+        && staged.enrollment.feature_set_hint == transient.enrollment.feature_set_hint
 }
 
 fn guess_carrier_kind(path: &Path) -> CarrierKind {
@@ -448,13 +589,55 @@ fn guess_carrier_kind(path: &Path) -> CarrierKind {
     }
 }
 
-fn read_carrier(path: &Path, kind: CarrierKind) -> Result<FoundCarrier> {
+fn read_carrier(path: &Path, kind: CarrierKind, test_mode: bool) -> Result<FoundCarrier> {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+        let mut file = options
+            .open(path)
+            .with_context(|| format!("open carrier without following links {}", path.display()))?;
+        let metadata =
+            file.metadata().with_context(|| format!("inspect carrier {}", path.display()))?;
+        if !metadata.file_type().is_file() {
+            bail!(
+                "bootstrap carrier `{}` is not a regular file",
+                path.display()
+            );
+        }
+        if kind == CarrierKind::TransientHandoff && !test_mode {
+            let mode = metadata.permissions().mode() & 0o777;
+            validate_transient_handoff_metadata(path, metadata.uid(), mode, metadata.nlink())?;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .with_context(|| format!("read carrier {}", path.display()))?;
+        bytes
+    };
+    #[cfg(not(unix))]
     let bytes = fs::read(path).with_context(|| format!("read carrier {}", path.display()))?;
+    #[cfg(not(unix))]
+    let _ = test_mode;
     Ok(FoundCarrier {
         source: path.to_path_buf(),
         kind,
         bytes,
     })
+}
+
+#[cfg(unix)]
+fn validate_transient_handoff_metadata(path: &Path, uid: u32, mode: u32, links: u64) -> Result<()> {
+    if uid != 0 || mode != 0o600 || links != 1 {
+        bail!(
+            "transient bootstrap handoff `{}` must be an unaliased root-owned file with mode 0600 (uid={uid}, mode={mode:04o}, links={links})",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// SC10: decode the `AH_BOOTSTRAP_PAYLOAD_BASE64` env carrier into the
@@ -561,9 +744,10 @@ fn extract_inner_json(found: &FoundCarrier) -> Result<Vec<u8>> {
     match found.kind {
         CarrierKind::CloudInitUserData => extract_inner_from_cloud_init(&found.bytes),
         CarrierKind::FwCfgRaw => Ok(found.bytes.clone()),
-        CarrierKind::TartVirtioFs | CarrierKind::WindowsProgramData | CarrierKind::ContainerEnv => {
-            Ok(found.bytes.clone())
-        }
+        CarrierKind::TransientHandoff
+        | CarrierKind::TartVirtioFs
+        | CarrierKind::WindowsProgramData
+        | CarrierKind::ContainerEnv => Ok(found.bytes.clone()),
         CarrierKind::NoCloudIso => {
             let (_meta, user) = nocloud::parse_iso(&found.bytes)
                 .ok_or_else(|| anyhow!("NoCloud ISO failed to parse"))?;
@@ -610,71 +794,174 @@ fn write_canonical_payload(
         serde_json::to_vec_pretty(payload).context("serialize bootstrap payload as JSON")?;
     bytes.push(b'\n');
 
-    // Write to <path>.tmp, fsync, rename — atomic swap.
-    let mut tmp = bootstrap_json.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .with_context(|| format!("open {}", tmp.display()))?;
+    // The directory is owned by the unprivileged service account in
+    // production. A fixed `<path>.tmp` name would let that account pre-create
+    // a symlink before this root oneshot runs. Use an unpredictable name and
+    // create_new so the privileged writer never follows an existing entry.
+    let parent = bootstrap_json.parent().context("bootstrap target has no parent directory")?;
+    let tmp = parent.join(format!(
+        ".bootstrap.json.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_result = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
         file.write_all(&bytes).with_context(|| format!("write {}", tmp.display()))?;
         file.sync_all().with_context(|| format!("fsync {}", tmp.display()))?;
-    }
 
+        #[cfg(unix)]
+        require_path_matches_open_file(&tmp, &file, "staged bootstrap temporary file")?;
+        fs::rename(&tmp, bootstrap_json)
+            .with_context(|| format!("rename to {}", bootstrap_json.display()))?;
+        #[cfg(unix)]
+        if !test_mode {
+            // Keep the temporary inode root-owned until it is at its final
+            // name. Chowning inside an ah-enroll-owned directory before the
+            // rename would let that account race the privileged writer.
+            chown_open_file_to_ah_enroll(&file)?;
+        }
+        #[cfg(not(unix))]
+        let _ = test_mode;
+        file.sync_all()
+            .with_context(|| format!("fsync metadata {}", bootstrap_json.display()))?;
+        #[cfg(unix)]
+        require_path_matches_open_file(bootstrap_json, &file, "published staged bootstrap")?;
+        sync_parent_directory(bootstrap_json)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_result
+}
+
+#[cfg(unix)]
+fn require_path_matches_open_file(
+    path: &Path,
+    expected: &fs::File,
+    description: &str,
+) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let actual = options.open(path).with_context(|| {
+        format!(
+            "reopen {description} without following links {}",
+            path.display()
+        )
+    })?;
+    let expected_metadata =
+        expected.metadata().with_context(|| format!("inspect {description}"))?;
+    let actual_metadata = actual.metadata().with_context(|| format!("reinspect {description}"))?;
+    if !actual_metadata.file_type().is_file()
+        || actual_metadata.nlink() != 1
+        || actual_metadata.dev() != expected_metadata.dev()
+        || actual_metadata.ino() != expected_metadata.ino()
+    {
+        bail!("{description} was replaced or hard-linked during bootstrap");
+    }
+    Ok(())
+}
+
+fn prepare_existing_staged_payload(path: &Path, test_mode: bool) -> Result<fs::File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
-        if !test_mode {
-            // Production: chown ah-enroll:ah-enroll so the daemon can
-            // read it without elevated privileges. We resolve the UID
-            // via the system password database; if the user is
-            // missing we fail loudly — the postinstall script is
-            // responsible for creating it.
-            chown_to_ah_enroll(&tmp)?;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+        let file = options.open(path).with_context(|| {
+            format!(
+                "open staged payload without following links {}",
+                path.display()
+            )
+        })?;
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("inspect staged payload {}", path.display()))?;
+        if !metadata.file_type().is_file() {
+            bail!(
+                "staged bootstrap payload `{}` is not a regular file",
+                path.display()
+            );
         }
+        if metadata.nlink() != 1 {
+            bail!(
+                "staged bootstrap payload `{}` must not have hard-link aliases (links={})",
+                path.display(),
+                metadata.nlink()
+            );
+        }
+        if !test_mode {
+            let service_uid = lookup_uid("ah-enroll")
+                .context("lookup ah-enroll UID (run the postinstall script first?)")?;
+            if metadata.uid() != 0 && metadata.uid() != service_uid {
+                bail!(
+                    "staged bootstrap payload `{}` has unexpected owner uid {}",
+                    path.display(),
+                    metadata.uid()
+                );
+            }
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 staged payload {}", path.display()))?;
+        if !test_mode {
+            chown_open_file_to_ah_enroll(&file)?;
+        }
+        file.sync_all()
+            .with_context(|| format!("fsync staged payload metadata {}", path.display()))?;
+        Ok(file)
     }
     #[cfg(not(unix))]
-    let _ = test_mode;
+    {
+        let _ = test_mode;
+        fs::OpenOptions::new()
+            .read(true)
+            .open(path)
+            .with_context(|| format!("open staged payload {}", path.display()))
+    }
+}
 
-    fs::rename(&tmp, bootstrap_json)
-        .with_context(|| format!("rename to {}", bootstrap_json.display()))?;
+fn sync_parent_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .with_context(|| format!("{} has no parent directory", path.display()))?;
+        fs::File::open(parent)
+            .with_context(|| format!("open parent directory {}", parent.display()))?
+            .sync_all()
+            .with_context(|| format!("fsync parent directory {}", parent.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
 #[cfg(unix)]
-fn chown_to_ah_enroll(path: &Path) -> Result<()> {
-    use nix::unistd::{Gid, Uid, chown};
+fn chown_open_file_to_ah_enroll(file: &fs::File) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
+
     let user_uid = lookup_uid("ah-enroll")
         .context("lookup ah-enroll UID (run the postinstall script first?)")?;
     let user_gid = lookup_gid("ah-enroll").context("lookup ah-enroll GID")?;
-    chown(
-        path,
-        Some(Uid::from_raw(user_uid)),
-        Some(Gid::from_raw(user_gid)),
-    )
-    .with_context(|| format!("chown ah-enroll:ah-enroll {}", path.display()))?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn chown_enrollments_toml(path: &Path) -> Result<()> {
-    use nix::unistd::{Gid, Uid, chown};
-    let user_uid = lookup_uid("ah-enroll")
-        .context("lookup ah-enroll UID (run the postinstall script first?)")?;
-    let group_gid = lookup_gid("ah-enroll-admin")
-        .context("lookup ah-enroll-admin GID (run the postinstall script first?)")?;
-    chown(
-        path,
-        Some(Uid::from_raw(user_uid)),
-        Some(Gid::from_raw(group_gid)),
-    )
-    .with_context(|| format!("chown ah-enroll:ah-enroll-admin {}", path.display()))?;
+    // SAFETY: `file` owns a live descriptor for the create-new inode. Using
+    // fchown avoids a path substitution race in the service-owned directory.
+    let result = unsafe { libc::fchown(file.as_raw_fd(), user_uid, user_gid) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("fchown ah-enroll:ah-enroll staged payload");
+    }
     Ok(())
 }
 
@@ -714,7 +1001,6 @@ fn write_authorized_key(
         resolve_home(&creator.ssh_user)?
     };
     let ssh_dir = home.join(".ssh");
-    fs::create_dir_all(&ssh_dir).with_context(|| format!("create {}", ssh_dir.display()))?;
     let auth_keys = ssh_dir.join("authorized_keys");
 
     // Assemble the line: `from="cidr1,cidr2" <key>` if a CIDR list is
@@ -728,20 +1014,125 @@ fn write_authorized_key(
     line.push_str(creator.ssh_authorized_key.trim());
     line.push('\n');
 
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&auth_keys)
-        .with_context(|| format!("open {}", auth_keys.display()))?;
-    file.write_all(line.as_bytes())
-        .with_context(|| format!("write {}", auth_keys.display()))?;
+    #[cfg(unix)]
+    let mut file = open_authorized_keys_beneath_home(&home)?;
+    #[cfg(not(unix))]
+    let mut file = {
+        fs::create_dir_all(&ssh_dir).with_context(|| format!("create {}", ssh_dir.display()))?;
+        fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(&auth_keys)
+            .with_context(|| format!("open {}", auth_keys.display()))?
+    };
+    fs2::FileExt::lock_exclusive(&file).with_context(|| format!("lock {}", auth_keys.display()))?;
+    if !file
+        .metadata()
+        .with_context(|| format!("inspect {}", auth_keys.display()))?
+        .file_type()
+        .is_file()
+    {
+        bail!(
+            "authorized-keys path `{}` is not a regular file",
+            auth_keys.display()
+        );
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&auth_keys, fs::Permissions::from_mode(0o600))
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| format!("chmod 0600 {}", auth_keys.display()))?;
     }
+    let mut existing = String::new();
+    file.read_to_string(&mut existing)
+        .with_context(|| format!("read {}", auth_keys.display()))?;
+    if existing.lines().any(|existing_line| existing_line == line.trim_end()) {
+        file.sync_all().with_context(|| format!("fsync {}", auth_keys.display()))?;
+        return Ok(());
+    }
+    file.seek(std::io::SeekFrom::End(0))
+        .with_context(|| format!("seek {}", auth_keys.display()))?;
+    file.write_all(line.as_bytes())
+        .with_context(|| format!("write {}", auth_keys.display()))?;
+    file.sync_all().with_context(|| format!("fsync {}", auth_keys.display()))?;
     Ok(())
+}
+
+/// Open `authorized_keys` relative to pinned home and `.ssh` descriptors.
+///
+/// `O_NOFOLLOW` on the final file alone does not prevent the account owner
+/// from swapping `.ssh` between validation and open. The `openat(2)` sequence
+/// keeps every user-controlled directory component pinned for the complete
+/// operation: <https://man7.org/linux/man-pages/man2/openat.2.html>.
+#[cfg(unix)]
+fn open_authorized_keys_beneath_home(home: &Path) -> Result<fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let home_dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(home)
+        .with_context(|| {
+            format!(
+                "open home directory without following links {}",
+                home.display()
+            )
+        })?;
+    let ssh_name = CString::new(".ssh").expect("static .ssh path has no NUL");
+    // SAFETY: home_dir is a live directory descriptor and ssh_name is a
+    // NUL-terminated single path component.
+    let mkdir_result = unsafe { libc::mkdirat(home_dir.as_raw_fd(), ssh_name.as_ptr(), 0o700) };
+    if mkdir_result != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EEXIST) {
+            return Err(error).with_context(|| format!("create {}/.ssh", home.display()));
+        }
+    }
+
+    // SAFETY: arguments follow the same descriptor/component contract above.
+    let ssh_fd = unsafe {
+        libc::openat(
+            home_dir.as_raw_fd(),
+            ssh_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if ssh_fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("open {}/.ssh without following links", home.display()));
+    }
+    // SAFETY: ssh_fd is newly returned and ownership transfers to File once.
+    let ssh_dir = unsafe { fs::File::from_raw_fd(ssh_fd) };
+
+    let auth_name = CString::new("authorized_keys").expect("static file name has no NUL");
+    // SAFETY: ssh_dir is pinned, auth_name is one NUL-terminated component,
+    // and O_NOFOLLOW rejects a final symlink.
+    let auth_fd = unsafe {
+        libc::openat(
+            ssh_dir.as_raw_fd(),
+            auth_name.as_ptr(),
+            libc::O_RDWR
+                | libc::O_APPEND
+                | libc::O_CREAT
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC
+                | libc::O_NONBLOCK,
+            0o600,
+        )
+    };
+    if auth_fd < 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "open {}/.ssh/authorized_keys without following links",
+                home.display()
+            )
+        });
+    }
+    // SAFETY: auth_fd is newly returned and ownership transfers to File once.
+    Ok(unsafe { fs::File::from_raw_fd(auth_fd) })
 }
 
 #[cfg(unix)]
@@ -762,17 +1153,314 @@ fn resolve_home(_user: &str) -> Result<PathBuf> {
 
 /// Seed (or update) a single entry in `enrollments.toml`. The entry is
 /// keyed by either `enrollment.name` (if the spec ever adds it to
-/// `EnrollmentDetails`) or the hostname of `enrollment.server_url`. The
-/// `bootstrap_source` field points at the canonical payload so the
+/// `EnrollmentDetails`) or a SHA-256 hash of the full normalized
+/// `enrollment.server_url`. The `bootstrap_source` field points at the staged payload so the
 /// daemon knows to redeem it on the first SVID-fetch attempt.
+#[cfg(unix)]
+struct SecureRegistryAccess {
+    directory: fs::File,
+    _lock: fs::File,
+    file_name: std::ffi::CString,
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl SecureRegistryAccess {
+    fn acquire(path: &Path) -> Result<Self> {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let parent = path.parent().context("enrollment registry path has no parent directory")?;
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(parent)
+            .with_context(|| {
+                format!(
+                    "open enrollment registry directory without following links {}",
+                    parent.display()
+                )
+            })?;
+        let file_name = path
+            .file_name()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| anyhow!("enrollment registry path has no file name"))?;
+        let file_name = std::ffi::CString::new(file_name.as_bytes())
+            .context("enrollment registry file name contains NUL")?;
+        let mut lock_bytes = b".".to_vec();
+        lock_bytes.extend_from_slice(file_name.as_bytes());
+        lock_bytes.extend_from_slice(b".bootstrap.lock");
+        let lock_name = std::ffi::CString::new(lock_bytes).expect("derived lock name has no NUL");
+
+        // SAFETY: directory is a live directory descriptor and lock_name is a
+        // single NUL-terminated component. O_NOFOLLOW/O_NONBLOCK prevents a
+        // service-owned symlink, FIFO, or device from redirecting/blocking root.
+        let lock_fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                lock_name.as_ptr(),
+                libc::O_RDWR
+                    | libc::O_CREAT
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if lock_fd < 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!("open enrollment registry lock beneath {}", parent.display())
+            });
+        }
+        // SAFETY: lock_fd is newly returned and ownership transfers once.
+        let lock = unsafe { fs::File::from_raw_fd(lock_fd) };
+        let lock_metadata = lock.metadata().context("inspect enrollment registry lock")?;
+        use std::os::unix::fs::MetadataExt as _;
+        if !lock_metadata.file_type().is_file() || lock_metadata.nlink() != 1 {
+            bail!("enrollment registry lock must be an unaliased regular file");
+        }
+        fs2::FileExt::lock_exclusive(&lock).context("lock enrollment registry")?;
+
+        Ok(Self {
+            directory,
+            _lock: lock,
+            file_name,
+            path: path.to_path_buf(),
+        })
+    }
+
+    fn open_named(&self, name: &std::ffi::CStr, flags: libc::c_int) -> std::io::Result<fs::File> {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        // SAFETY: self.directory and name satisfy openat's descriptor and
+        // NUL-terminated-component requirements. Callers supply O_NOFOLLOW.
+        let fd = unsafe { libc::openat(self.directory.as_raw_fd(), name.as_ptr(), flags, 0o600) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: fd is newly returned and ownership transfers once.
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
+    fn load_or_default(&self, test_mode: bool) -> Result<EnrollmentRegistry> {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let mut file = match self.open_named(
+            &self.file_name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        ) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(EnrollmentRegistry::default());
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "open enrollment registry without following links {}",
+                        self.path.display()
+                    )
+                });
+            }
+        };
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("inspect enrollment registry {}", self.path.display()))?;
+        if !metadata.file_type().is_file() || metadata.nlink() != 1 {
+            bail!(
+                "enrollment registry `{}` must be an unaliased regular file",
+                self.path.display()
+            );
+        }
+        if !test_mode {
+            let service_uid = lookup_uid("ah-enroll")
+                .context("lookup ah-enroll UID (run the postinstall script first?)")?;
+            if metadata.uid() != 0 && metadata.uid() != service_uid {
+                bail!(
+                    "enrollment registry `{}` has unexpected owner uid {}",
+                    self.path.display(),
+                    metadata.uid()
+                );
+            }
+        }
+
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)
+            .with_context(|| format!("read enrollment registry {}", self.path.display()))?;
+        let registry: EnrollmentRegistry = toml::from_str(&contents)
+            .with_context(|| format!("parse enrollment registry {}", self.path.display()))?;
+        if registry.version > CURRENT_SCHEMA_VERSION {
+            bail!(
+                "unsupported enrollment registry schema version {} (supported: {})",
+                registry.version,
+                CURRENT_SCHEMA_VERSION
+            );
+        }
+
+        file.set_permissions(fs::Permissions::from_mode(0o640))
+            .with_context(|| format!("chmod 0640 enrollment registry {}", self.path.display()))?;
+        if !test_mode {
+            fchown_registry_file(&file)?;
+        }
+        file.sync_all()
+            .with_context(|| format!("fsync enrollment registry {}", self.path.display()))?;
+        self.require_named_file(&self.file_name, &file, "validated enrollment registry")?;
+        Ok(registry)
+    }
+
+    fn save_atomic(&self, registry: &EnrollmentRegistry, test_mode: bool) -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if let Some(name) = &registry.default {
+            if registry.get(name).is_none() {
+                bail!("default enrollment `{name}` references no registry entry");
+            }
+        }
+        let serialized = toml::to_string_pretty(registry).context("serialize enrollments.toml")?;
+        let temp_name = std::ffi::CString::new(format!(
+            ".enrollments.toml.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ))
+        .expect("generated enrollment temp name has no NUL");
+        let mut temp_file = self
+            .open_named(
+                &temp_name,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+            .with_context(|| {
+                format!(
+                    "create enrollment registry temporary file beneath {}",
+                    self.path.display()
+                )
+            })?;
+        let prepare_result = (|| -> Result<()> {
+            temp_file
+                .write_all(serialized.as_bytes())
+                .context("write enrollment registry temporary file")?;
+            temp_file
+                .set_permissions(fs::Permissions::from_mode(0o640))
+                .context("chmod 0640 enrollment registry temporary file")?;
+            temp_file.sync_all().context("fsync enrollment registry temporary file")?;
+            self.require_named_file(&temp_name, &temp_file, "enrollment registry temporary file")
+        })();
+        if let Err(error) = prepare_result {
+            self.unlink_if_same_file(&temp_name, &temp_file);
+            return Err(error);
+        }
+
+        // SAFETY: both names are single NUL-terminated components beneath the
+        // same pinned directory. renameat replaces only that directory entry;
+        // it never follows an attacker-controlled destination symlink.
+        let rename_result = unsafe {
+            libc::renameat(
+                self.directory.as_raw_fd(),
+                temp_name.as_ptr(),
+                self.directory.as_raw_fd(),
+                self.file_name.as_ptr(),
+            )
+        };
+        if rename_result != 0 {
+            let err = std::io::Error::last_os_error();
+            self.unlink_if_same_file(&temp_name, &temp_file);
+            return Err(err).with_context(|| {
+                format!(
+                    "atomically replace enrollment registry {}",
+                    self.path.display()
+                )
+            });
+        }
+        self.require_named_file(&self.file_name, &temp_file, "published enrollment registry")?;
+        if !test_mode {
+            // Keep the temporary inode root-only until it has reached the final
+            // name. fchown acts on the pinned descriptor, then the identity
+            // check below detects a service-side unlink/substitution race.
+            fchown_registry_file(&temp_file)?;
+        }
+        temp_file.sync_all().context("fsync enrollment registry ownership")?;
+        self.require_named_file(&self.file_name, &temp_file, "owned enrollment registry")?;
+        self.directory.sync_all().with_context(|| {
+            format!(
+                "fsync enrollment registry directory {}",
+                self.path.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    fn require_named_file(
+        &self,
+        name: &std::ffi::CStr,
+        expected: &fs::File,
+        description: &str,
+    ) -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let actual = self
+            .open_named(
+                name,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+            .with_context(|| format!("reopen {description} without following links"))?;
+        let expected_metadata =
+            expected.metadata().with_context(|| format!("inspect {description}"))?;
+        let actual_metadata =
+            actual.metadata().with_context(|| format!("reinspect {description}"))?;
+        if !actual_metadata.file_type().is_file()
+            || actual_metadata.nlink() != 1
+            || actual_metadata.dev() != expected_metadata.dev()
+            || actual_metadata.ino() != expected_metadata.ino()
+        {
+            bail!("{description} was replaced or hard-linked during bootstrap");
+        }
+        Ok(())
+    }
+
+    fn unlink_if_same_file(&self, name: &std::ffi::CStr, expected: &fs::File) {
+        use std::os::fd::AsRawFd as _;
+        if self
+            .require_named_file(name, expected, "failed enrollment registry temporary file")
+            .is_ok()
+        {
+            // SAFETY: name is one component beneath the pinned directory. The
+            // identity check above ensures cleanup cannot remove a replacement.
+            let _ = unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) };
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fchown_registry_file(file: &fs::File) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
+    let user_uid = lookup_uid("ah-enroll")
+        .context("lookup ah-enroll UID (run the postinstall script first?)")?;
+    let group_gid = lookup_gid("ah-enroll-admin")
+        .context("lookup ah-enroll-admin GID (run the postinstall script first?)")?;
+    // SAFETY: file is a live descriptor for a validated, unaliased inode.
+    let result = unsafe { libc::fchown(file.as_raw_fd(), user_uid, group_gid) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("fchown ah-enroll:ah-enroll-admin enrollment registry");
+    }
+    Ok(())
+}
+
 fn seed_enrollment(
     enrollments_toml: &Path,
     bootstrap_json: &Path,
     payload: &BootstrapPayload,
+    test_mode: bool,
 ) -> Result<bool> {
     let name = derive_enrollment_name(&payload.enrollment.server_url)?;
-    let mut registry = EnrollmentRegistry::load_or_default(enrollments_toml)
-        .with_context(|| format!("load {}", enrollments_toml.display()))?;
+    #[cfg(unix)]
+    let secure_registry = SecureRegistryAccess::acquire(enrollments_toml)?;
+    #[cfg(unix)]
+    let mut registry = secure_registry.load_or_default(test_mode)?;
+    #[cfg(not(unix))]
+    let mut registry = {
+        let _ = test_mode;
+        EnrollmentRegistry::load_or_default(enrollments_toml)
+            .with_context(|| format!("load {}", enrollments_toml.display()))?
+    };
     let entry = EnrollmentEntry {
         name: name.clone(),
         remote_server: payload.enrollment.server_url.clone(),
@@ -806,21 +1494,29 @@ fn seed_enrollment(
     if !changed {
         return Ok(false);
     }
+    #[cfg(unix)]
+    secure_registry.save_atomic(&registry, test_mode)?;
+    #[cfg(not(unix))]
     registry
         .save_atomic(enrollments_toml)
         .with_context(|| format!("save {}", enrollments_toml.display()))?;
     Ok(true)
 }
 
-/// Hostname of the server URL, or the URL itself if it does not parse.
-/// Empty hostnames fall back to `"default"`.
+/// Stable filesystem-safe enrollment name derived from the complete endpoint.
+///
+/// Hashing the normalized full URL keeps two access points on different paths
+/// of one host from silently replacing each other's registry entries.
 fn derive_enrollment_name(server_url: &str) -> Result<String> {
     let url = Url::parse(server_url)
         .with_context(|| format!("parse enrollment server_url {server_url}"))?;
-    let host = url
-        .host_str()
+    url.host_str()
         .ok_or_else(|| anyhow!("enrollment server_url {server_url} has no host"))?;
-    Ok(host.to_string())
+    use sha2::{Digest as _, Sha256};
+    Ok(format!(
+        "bootstrap-{}",
+        hex::encode(Sha256::digest(url.as_str().as_bytes()))
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -853,7 +1549,8 @@ fn scrub_carrier(found: &FoundCarrier) -> Result<()> {
         // For the others, delete the file. The mountpoint itself
         // (virtio-fs share, cloud-init instance dir) is owned by other
         // code and we don't touch it.
-        CarrierKind::CloudInitUserData
+        CarrierKind::TransientHandoff
+        | CarrierKind::CloudInitUserData
         | CarrierKind::TartVirtioFs
         | CarrierKind::WindowsProgramData
         | CarrierKind::NoCloudIso => {
@@ -889,7 +1586,9 @@ fn post_write_leak_guards(found: &FoundCarrier) -> Result<()> {
     match found.kind {
         CarrierKind::TartVirtioFs => unmount_tart_share(&found.source),
         CarrierKind::CloudInitUserData | CarrierKind::NoCloudIso => run_scrub_azure_userdata(),
-        CarrierKind::FwCfgRaw | CarrierKind::WindowsProgramData => Ok(()),
+        CarrierKind::TransientHandoff | CarrierKind::FwCfgRaw | CarrierKind::WindowsProgramData => {
+            Ok(())
+        }
         // SC10: containers don't ship IMDS endpoints reachable from
         // within the container (Docker doesn't expose 169.254.x.x by
         // default; podman is equivalent). The env-var carrier is
@@ -984,7 +1683,7 @@ fn unmount_tart_share(carrier_source: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-fn trigger_enrollment_daemon() -> Result<()> {
+fn trigger_enrollment_daemon(state_dir: &Path) -> Result<()> {
     // SC10: when running inside a container, systemctl is typically
     // either absent or talks to a session bus that doesn't host the
     // unit. Detect the container case (the canonical heuristic is the
@@ -995,7 +1694,7 @@ fn trigger_enrollment_daemon() -> Result<()> {
     // single-PID-1 supervisor configurations (tini, dumb-init, or
     // bare bash).
     if is_running_in_container() || which::which("systemctl").is_err() {
-        spawn_enrollment_agent_child()?;
+        spawn_enrollment_agent_child(state_dir)?;
         return Ok(());
     }
 
@@ -1040,18 +1739,26 @@ fn is_running_in_container() -> bool {
 /// enrollment-agent then dials the host's fleet QUIC endpoint per its
 /// own lifecycle.
 #[cfg(target_os = "linux")]
-fn spawn_enrollment_agent_child() -> Result<()> {
+fn spawn_enrollment_agent_child(state_dir: &Path) -> Result<()> {
     let exe = std::env::current_exe().context("locate current ah binary")?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("server").arg("enrollment-agent");
+    let mut cmd = enrollment_agent_child_command(&exe, state_dir);
     // Inherit env so AH_* tracing controls and the standard XDG paths
     // reach the child.
     let _child = cmd.spawn().context("spawn ah server enrollment-agent")?;
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn enrollment_agent_child_command(exe: &Path, state_dir: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["server", "enrollment-agent", "--state-dir"])
+        .arg(state_dir)
+        .args(["--idle-shutdown", "never"]);
+    cmd
+}
+
 #[cfg(target_os = "macos")]
-fn trigger_enrollment_daemon() -> Result<()> {
+fn trigger_enrollment_daemon(_state_dir: &Path) -> Result<()> {
     // On macOS the dev image installs com.agent-harbor.enrollment-daemon
     // as a LaunchDaemon with KeepAlive=true. The daemon already starts
     // automatically at boot, but if it started BEFORE this oneshot
@@ -1075,7 +1782,7 @@ fn trigger_enrollment_daemon() -> Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn trigger_enrollment_daemon() -> Result<()> {
+fn trigger_enrollment_daemon(_state_dir: &Path) -> Result<()> {
     // No service manager wired on this platform yet; the daemon is
     // expected to be launched out of band.
     Ok(())
@@ -1090,10 +1797,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn derive_enrollment_name_uses_host() {
+    fn derive_enrollment_name_hashes_the_full_normalized_url() {
+        let production = derive_enrollment_name("https://ap.example.com:4433/prod").unwrap();
+        let staging = derive_enrollment_name("https://ap.example.com:4433/staging").unwrap();
+        assert!(production.starts_with("bootstrap-"));
+        assert_eq!(production.len(), "bootstrap-".len() + 64);
+        assert_ne!(production, staging, "paths on one host must not collide");
         assert_eq!(
-            derive_enrollment_name("https://ap.example.com:4433").unwrap(),
-            "ap.example.com"
+            production,
+            derive_enrollment_name("https://ap.example.com:4433/prod").unwrap()
         );
     }
 
@@ -1168,6 +1880,42 @@ mod tests {
         assert_eq!(
             guess_carrier_kind(Path::new("/tmp/a.txt")),
             CarrierKind::CloudInitUserData
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_handoff_requires_root_owner_and_exact_mode() {
+        let path = Path::new("/var/lib/ah/bootstrap.json");
+        validate_transient_handoff_metadata(path, 0, 0o600, 1)
+            .expect("unaliased root mode 0600 is valid");
+        assert!(validate_transient_handoff_metadata(path, 1000, 0o600, 1).is_err());
+        assert!(validate_transient_handoff_metadata(path, 0, 0o640, 1).is_err());
+        assert!(validate_transient_handoff_metadata(path, 0, 0o400, 1).is_err());
+        assert!(validate_transient_handoff_metadata(path, 0, 0o600, 2).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn container_fallback_uses_the_staged_payload_state_directory() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let command = enrollment_agent_child_command(
+            Path::new("/usr/local/bin/ah"),
+            Path::new("/custom/enrollment-state"),
+        );
+        let args: Vec<Vec<u8>> = command.get_args().map(|arg| arg.as_bytes().to_vec()).collect();
+        assert_eq!(
+            args,
+            [
+                "server",
+                "enrollment-agent",
+                "--state-dir",
+                "/custom/enrollment-state",
+                "--idle-shutdown",
+                "never",
+            ]
+            .map(|arg| arg.as_bytes().to_vec())
         );
     }
 }

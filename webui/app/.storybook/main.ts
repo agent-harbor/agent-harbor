@@ -90,8 +90,7 @@ const config: StorybookConfig = {
           ),
         }
       : {};
-    config.resolve.alias = {
-      ...(config.resolve.alias as Record<string, string>),
+    const prefixAliases: Record<string, string> = {
       '~': resolve(__dirname, '../src'),
       ...platformContractAliases,
       // The bare `@agent-harbor/platform` alias is installed only when the
@@ -106,6 +105,38 @@ const config: StorybookConfig = {
         '../../../electron-app/src/main/tray-activity.ts',
       ),
     };
+
+    // Vite accepts either object or array alias form; normalise to the array
+    // form so the `webui-shared` entries below can use regex `find` patterns.
+    const inheritedAlias = config.resolve.alias;
+    const inheritedEntries = Array.isArray(inheritedAlias)
+      ? inheritedAlias
+      : Object.entries((inheritedAlias as Record<string, string>) ?? {}).map(
+          ([find, replacement]) => ({ find, replacement }),
+        );
+
+    const sharedSourceRoot = resolve(__dirname, '../../shared/src');
+
+    config.resolve.alias = [
+      ...inheritedEntries,
+      ...Object.entries(prefixAliases).map(([find, replacement]) => ({ find, replacement })),
+      // Resolve the shared WebUI package from SOURCE, exactly as app.config.ts
+      // and vitest.config.ts do. Its published `dist/` is built by
+      // webui/shared/vite.config.ts, which has no `vite-plugin-solid-svg`, so
+      // the `?component-solid` icon imports there degrade into data-URI
+      // strings. Rendering one of those through `<Dynamic component={...}>`
+      // makes Solid call `document.createElement('data:image/svg+xml,…')`,
+      // which throws "is not a valid name". Building from source runs the
+      // icons through the solidSvg plugin registered below instead.
+      {
+        find: /^@agent-harbor\/webui-shared$/,
+        replacement: resolve(sharedSourceRoot, 'index.ts'),
+      },
+      {
+        find: /^@agent-harbor\/webui-shared\/(.*)$/,
+        replacement: `${sharedSourceRoot}/$1`,
+      },
+    ];
 
     // Add vite-plugin-solid-svg to handle SVG imports as SolidJS components
     config.plugins = config.plugins || [];

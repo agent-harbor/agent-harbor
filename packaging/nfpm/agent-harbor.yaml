@@ -85,6 +85,7 @@ depends:
   - nodejs
   # M3: Computer-use hard dependencies
   - sway
+  - dbus
   - at-spi2-core
   - ffmpeg
   - grim
@@ -103,6 +104,7 @@ overrides:
       - tmux
       - nodejs
       - sway
+      - dbus-tools
       - at-spi2-core
       - ffmpeg-free
       - grim
@@ -115,6 +117,7 @@ overrides:
       - tmux
       - nodejs
       - sway
+      - dbus
       - at-spi2-core
       - ffmpeg
       - grim

@@ -1202,9 +1202,12 @@ async fn derive_hello_identity(entry: &EnrollmentEntry) -> HelloIdentity {
             Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
                 Ok(v) => {
                     let vm_id = v.get("vm_id").and_then(|s| s.as_str()).map(|s| s.to_string());
-                    let org_id = v.get("org_id").and_then(|s| s.as_str()).map(|s| s.to_string());
-                    let project_id =
-                        v.get("project_id").and_then(|s| s.as_str()).map(|s| s.to_string());
+                    let org_id = persisted_org_id(&v).map(str::to_string);
+                    let project_id = v
+                        .get("project_id")
+                        .and_then(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     if let (Some(vm_id), Some(org_id)) = (vm_id, org_id) {
                         return HelloIdentity {
                             executor_id: vm_id,
@@ -1240,6 +1243,25 @@ async fn derive_hello_identity(entry: &EnrollmentEntry) -> HelloIdentity {
         org_id: entry.name.clone(),
         project_id: None,
     }
+}
+
+/// Read the authoritative organization from mutable bootstrap state.
+///
+/// Current writers keep the canonical wire spelling (`tenant_id`). A briefly
+/// shipped writer added `org_id` beside the original carrier value; when both
+/// are present, `org_id` is the server-authoritative value and must win during
+/// stale-image migration.
+fn persisted_org_id(value: &serde_json::Value) -> Option<&str> {
+    value
+        .get("org_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            value
+                .get("tenant_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+        })
 }
 
 async fn send_hello_and_await_ack(
@@ -1701,7 +1723,13 @@ pub mod production_connector {
         if parent.file_name().and_then(|name| name.to_str()) == Some("enrollment-daemon") {
             return Ok(parent.join(enrollment_name));
         }
-        Ok(parent.join("enrollment-daemon").join(enrollment_name))
+        // Pre-staging images pointed directly at the specified transient
+        // handoff. Preserve that one canonical compatibility case while
+        // treating every other parent as the configured service stateDir.
+        if bootstrap_source == std::path::Path::new("/var/lib/ah/bootstrap.json") {
+            return Ok(parent.join("enrollment-daemon").join(enrollment_name));
+        }
+        Ok(parent.join(enrollment_name))
     }
 
     async fn persist_authoritative_bootstrap_identity(
@@ -1713,10 +1741,15 @@ pub mod production_connector {
     ) -> Result<()> {
         let mut updated = original.clone();
         let root = updated.as_object_mut().context("bootstrap.json root must be an object")?;
+        // `BootstrapPayload` serializes the stable v1 wire spelling as
+        // `tenant_id`. Do not retain the short-lived `org_id` alias beside it:
+        // serde correctly rejects both aliases as a duplicate field on the
+        // next bootstrap run.
         root.insert(
-            "org_id".to_string(),
+            "tenant_id".to_string(),
             serde_json::Value::String(org_id.to_string()),
         );
+        root.remove("org_id");
         match project_id {
             Some(project_id) => {
                 root.insert(
@@ -1736,23 +1769,52 @@ pub mod production_connector {
             }
         }
 
-        let tmp = bootstrap_path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+        let parent = bootstrap_path.parent().ok_or_else(|| {
+            anyhow::anyhow!(
+                "bootstrap path `{}` has no parent directory",
+                bootstrap_path.display()
+            )
+        })?;
+        let tmp = parent.join(format!(
+            ".bootstrap.json.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
         let mut encoded = serde_json::to_vec(&updated).context("serialize bootstrap identity")?;
         encoded.push(b'\n');
-        tokio::fs::write(&tmp, encoded)
-            .await
-            .with_context(|| format!("write {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+        let persist_result = async {
+            use tokio::io::AsyncWriteExt;
+
+            let mut options = tokio::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                options.mode(0o600);
+            }
+            let mut file =
+                options.open(&tmp).await.with_context(|| format!("create {}", tmp.display()))?;
+            file.write_all(&encoded)
                 .await
-                .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
+                .with_context(|| format!("write {}", tmp.display()))?;
+            file.sync_all().await.with_context(|| format!("fsync {}", tmp.display()))?;
+            drop(file);
+
+            tokio::fs::rename(&tmp, bootstrap_path).await.with_context(|| {
+                format!("rename {} -> {}", tmp.display(), bootstrap_path.display())
+            })?;
+            #[cfg(unix)]
+            tokio::fs::File::open(parent)
+                .await
+                .with_context(|| format!("open parent directory {}", parent.display()))?
+                .sync_all()
+                .await
+                .with_context(|| format!("fsync parent directory {}", parent.display()))?;
+            Ok(())
         }
-        tokio::fs::rename(&tmp, bootstrap_path)
-            .await
-            .with_context(|| format!("rename {} -> {}", tmp.display(), bootstrap_path.display()))?;
-        Ok(())
+        .await;
+        if persist_result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        persist_result
     }
 
     async fn remove_consumed_bootstrap_token_if_present(
@@ -1763,13 +1825,12 @@ pub mod production_connector {
             .with_context(|| format!("read {}", bootstrap_path.display()))?;
         let parsed: serde_json::Value = serde_json::from_str(&raw)
             .with_context(|| format!("parse {}", bootstrap_path.display()))?;
-        if parsed.pointer("/enrollment/token").is_none() {
+        let has_token = parsed.pointer("/enrollment/token").is_some();
+        let has_legacy_org_alias = parsed.get("org_id").is_some();
+        if !has_token && !has_legacy_org_alias {
             return Ok(());
         }
-        let org_id = parsed
-            .get("org_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
+        let org_id = persisted_org_id(&parsed)
             .context("cannot remove bootstrap token before authoritative tenant is persisted")?;
         let project_id = parsed.get("project_id").and_then(serde_json::Value::as_str);
         persist_authoritative_bootstrap_identity(bootstrap_path, &parsed, org_id, project_id, false)
@@ -1960,15 +2021,40 @@ pub mod production_connector {
             )
             .expect("custom identity dir");
             assert_eq!(custom, Path::new("/tmp/ah/enrollment-daemon/vm-2"));
+
+            let custom_state_dir = identity_dir_for_bootstrap_source(
+                Path::new("/srv/ah-state/bootstrap.json"),
+                "vm-3",
+            )
+            .expect("custom stateDir identity dir");
+            assert_eq!(custom_state_dir, Path::new("/srv/ah-state/vm-3"));
         }
 
         #[tokio::test]
-        async fn redeemed_bootstrap_uses_authoritative_identity_and_drops_token() {
+        async fn redeemed_bootstrap_atomically_persists_inside_service_state_directory() {
             let tmp = tempfile::tempdir().expect("tempdir");
-            let path = tmp.path().join("bootstrap.json");
+            let state_dir = tmp.path().join("var-lib-ah").join("enrollment-daemon");
+            tokio::fs::create_dir_all(&state_dir)
+                .await
+                .expect("create service state directory");
+            let path = state_dir.join("bootstrap.json");
             let original = serde_json::json!({
+                "schema_version": 1,
                 "vm_id": "byo-physical-id",
-                "enrollment": { "token": "single-use-secret" }
+                "tenant_id": "tenant-from-carrier",
+                "project_id": "project-from-carrier",
+                "creator": {
+                    "ssh_authorized_key": "",
+                    "ssh_user": "agent",
+                    "purpose": "test"
+                },
+                "enrollment": {
+                    "server_url": "https://access-point.example.com",
+                    "server_spiffe_id": "spiffe://example.test/ah/server",
+                    "server_tls_pin_sha256": "00",
+                    "method": "jwt_token",
+                    "token": "single-use-secret"
+                }
             });
             tokio::fs::write(&path, serde_json::to_vec(&original).unwrap()).await.unwrap();
 
@@ -1990,9 +2076,30 @@ pub mod production_connector {
                 &tokio::fs::read(&path).await.expect("read persisted bootstrap"),
             )
             .expect("parse persisted bootstrap");
-            assert_eq!(persisted["org_id"], "tenant-from-server");
+            assert_eq!(persisted["tenant_id"], "tenant-from-server");
+            assert!(
+                persisted.get("org_id").is_none(),
+                "mutable state must retain only the canonical tenant_id spelling"
+            );
             assert_eq!(persisted["project_id"], "project-from-server");
             assert!(persisted["enrollment"].get("token").is_none());
+            let typed: ah_cloud_bootstrap::BootstrapPayload =
+                serde_json::from_value(persisted.clone())
+                    .expect("authoritative state remains readable as a bootstrap payload");
+            assert_eq!(typed.org_id, "tenant-from-server");
+            assert_eq!(typed.project_id, "project-from-server");
+            assert!(typed.enrollment.token.is_none());
+            assert_eq!(path.parent(), Some(state_dir.as_path()));
+            let mut entries = tokio::fs::read_dir(&state_dir).await.expect("read state dir");
+            let mut names = Vec::new();
+            while let Some(entry) = entries.next_entry().await.expect("read state entry") {
+                names.push(entry.file_name());
+            }
+            assert_eq!(
+                names,
+                vec![std::ffi::OsString::from("bootstrap.json")],
+                "atomic persistence must not leave sibling temporary files behind"
+            );
 
             // Idempotent reconnect repair: a post-SVID/pre-scrub crash can run
             // cleanup again without changing the authoritative identity.
@@ -2007,6 +2114,40 @@ pub mod production_connector {
                     0o600
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn consumed_bootstrap_migrates_legacy_dual_tenant_spelling() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("bootstrap.json");
+            tokio::fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 1,
+                    "vm_id": "vm-legacy",
+                    "tenant_id": "untrusted-carrier-tenant",
+                    "org_id": "authoritative-server-tenant",
+                    "project_id": "project-a",
+                    "enrollment": {}
+                }))
+                .expect("serialize legacy state"),
+            )
+            .await
+            .expect("write legacy state");
+
+            remove_consumed_bootstrap_token_if_present(&path)
+                .await
+                .expect("normalize legacy state");
+
+            let persisted: serde_json::Value = serde_json::from_slice(
+                &tokio::fs::read(&path).await.expect("read normalized state"),
+            )
+            .expect("parse normalized state");
+            assert_eq!(
+                persisted["tenant_id"], "authoritative-server-tenant",
+                "the server-authoritative legacy alias must win migration"
+            );
+            assert!(persisted.get("org_id").is_none());
         }
     }
 }

@@ -116,12 +116,28 @@ set -euo pipefail
 # host-driven recipe sessions; malformed carriers still fail the
 # entrypoint instead of being silently ignored.
 if [[ -n "${AH_BOOTSTRAP_PAYLOAD_BASE64:-}" ]]; then
-  /usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier
+  AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER=1 \
+    /usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier
 fi
 
-# Phase 2: enrollment-agent as PID-1 (under tini). This is the
-# long-lived process the host-side server polls via QUIC.
-exec /usr/local/bin/ah server enrollment-agent --idle-shutdown never
+# Phase 2: enrollment-agent as PID-1 (under tini). Drop the root identity used
+# only for carrier staging before starting the long-lived network daemon.
+exec sudo -n -u ah-enroll -- env \
+  HOME=/var/lib/ah/enrollment-daemon \
+  XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/.local/share \
+  XDG_STATE_HOME=/var/lib/ah/enrollment-daemon/.local/state \
+  XDG_CACHE_HOME=/var/lib/ah/enrollment-daemon/.cache \
+  PATH="$PATH" \
+  SSL_CERT_FILE="${SSL_CERT_FILE:-}" \
+  NIX_SSL_CERT_FILE="${NIX_SSL_CERT_FILE:-}" \
+  NIX_CONFIG="${NIX_CONFIG:-}" \
+  AH_NIX_DEVSHELL="${AH_NIX_DEVSHELL:-}" \
+  AH_AGENT_NIX_DEVELOP="${AH_AGENT_NIX_DEVELOP:-}" \
+  AGENTFS_INTERPOSE_SOCKET="${AGENTFS_INTERPOSE_SOCKET:-}" \
+  AH_EXTRAS_BUNDLE_BASE64="${AH_EXTRAS_BUNDLE_BASE64:-}" \
+  /usr/local/bin/ah server enrollment-agent \
+  --state-dir /var/lib/ah/enrollment-daemon \
+  --idle-shutdown never
 SHIM
 
   # Wire ENTRYPOINT so a `docker commit` snapshot uses it. The
@@ -145,6 +161,21 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier
 RemainAfterExit=yes
+Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json
+Environment=HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime
+Environment=XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/share
+Environment=XDG_STATE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/state
+Environment=XDG_CACHE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.cache
+NoNewPrivileges=yes
+ProtectSystem=strict
+# bootstrap-from-carrier writes the payload-selected creator key; the
+# long-lived enrollment service below retains ProtectHome=tmpfs.
+ProtectHome=no
+PrivateTmp=yes
+# The oneshot deletes /var/lib/ah/bootstrap.json after staging; unlink needs
+# write access to the parent directory. The long-lived unit below remains
+# restricted to /var/lib/ah/enrollment-daemon.
+ReadWritePaths=/var/lib/ah
 
 [Install]
 WantedBy=multi-user.target
@@ -171,7 +202,7 @@ UNIT
 User=ah-enroll
 Group=ah-enroll
 SupplementaryGroups=ah-enroll-admin ah-enroll-client
-StateDirectory=agent-harbor/enrollment-daemon
+StateDirectory=ah/enrollment-daemon
 StateDirectoryMode=0750
 WorkingDirectory=/var/lib/ah/enrollment-daemon
 Restart=on-failure

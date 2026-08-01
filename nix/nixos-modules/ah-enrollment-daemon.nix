@@ -37,6 +37,15 @@ let
   # enable`, which calls `systemctl enable ${unitName}` and expects
   # the unit at `/etc/systemd/system/${unitName}`.
   unitName = "ah-enrollment-daemon.service";
+
+  # StateDirectory= paths are relative to /var/lib. Derive it from the
+  # configured absolute state path so VM images that use /var/lib/ah do not
+  # accidentally expose a second writable enrollment tree.
+  stateDirectory =
+    let
+      path = toString cfg.stateDir;
+    in
+    if lib.hasPrefix "/var/lib/" path then lib.removePrefix "/var/lib/" path else null;
 in
 {
   options.services.agent-harbor.enrollment-daemon = {
@@ -231,10 +240,11 @@ in
         RuntimeDirectory = "agent-harbor";
         RuntimeDirectoryMode = "0755";
 
-        # State directory: systemd creates `/var/lib/agent-harbor` on
-        # start (idempotent) so the daemon's first run on a fresh host
-        # does not have to bootstrap the directory tree manually.
-        StateDirectory = "agent-harbor/enrollment-daemon";
+        # For /var/lib-backed configurations systemd creates exactly
+        # cfg.stateDir and makes that tree writable under ProtectSystem=strict.
+        # Other absolute paths are created by the tmpfiles rule and opened only
+        # by the explicit ReadWritePaths entry below.
+        StateDirectory = stateDirectory;
         StateDirectoryMode = "0750";
 
         WorkingDirectory = cfg.stateDir;

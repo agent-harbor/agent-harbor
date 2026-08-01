@@ -14,7 +14,7 @@
     "build": "tsc && electron-builder",
     "build:dev": "vite build || true && vite build --config vite.onboarding.config.ts",
     "preview": "vite preview",
-    "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 10",
+    "lint": "node scripts/check-eslint-coverage.mjs && eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "format": "prettier --write \"src/**/*.{ts,tsx,json}\"",
     "type-check": "tsc --noEmit",
     "pretest": "npm run build:dev",
@@ -44,7 +44,8 @@
     "vite": "^6.0.3",
     "vite-plugin-electron": "^0.28.8",
     "vite-plugin-electron-renderer": "^0.14.6",
-    "vite-plugin-solid": "^2.10.2"
+    "vite-plugin-solid": "^2.10.2",
+    "yaml": "^2.9.0"
   },
   "engines": {
     "node": ">=18.0.0",

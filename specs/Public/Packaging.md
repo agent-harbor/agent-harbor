@@ -486,6 +486,7 @@ The `agent-harbor` package declares both hard and soft dependencies on system pa
 | `tmux`         | Hard | Terminal multiplexer — required for `ah` session management                                                                                           |
 | `sway`         | Hard | Headless Wayland compositor for desktop automation sessions (Linux)                                                                                   |
 | `wtype`        | Hard | Wayland virtual keyboard input for managed sway desktop sessions (Linux)                                                                              |
+| `dbus`         | Hard | `dbus-send` client used to discover the private AT-SPI bus for managed application launches (Linux; `dbus-tools` on RPM distributions)                |
 | `appium`       | Hard | Desktop/mobile automation server for computer-use; Nix bundles the pinned npm payload, lightweight native packages stage it as versioned package data |
 | `at-spi2-core` | Hard | Accessibility bus for desktop automation (Linux)                                                                                                      |
 | `ffmpeg`       | Hard | Video processing and X11 fallback capture for desktop sessions                                                                                        |

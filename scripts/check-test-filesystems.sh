@@ -8,6 +8,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
 
+ZFS_DELEGATION_READY=false
+
 echo "Checking test filesystems status..."
 echo "Cache directory: $CACHE_DIR"
 echo ""
@@ -15,7 +17,16 @@ echo ""
 # Check if cache directory exists
 if [ -d "$CACHE_DIR" ]; then
   echo "✅ Cache directory exists"
-  ls -la "$CACHE_DIR" | grep -E "(zfs_backing|btrfs_backing|apfs_backing|fskit_backing|\.img$|\.sparseimage$|\.dmg$)" || echo "   No backing files found"
+  BACKING_FILE_LIST=$(find "$CACHE_DIR" ! -path "$CACHE_DIR" -prune \
+    \( -name 'zfs_backing*' -o -name 'btrfs_backing*' -o \
+    -name 'apfs_backing*' -o -name 'fskit_backing*' -o \
+    -name '*.img' -o -name '*.sparseimage' -o -name '*.dmg' \) \
+    -exec ls -la {} +)
+  if [ -n "$BACKING_FILE_LIST" ]; then
+    printf '%s\n' "$BACKING_FILE_LIST"
+  else
+    echo "   No backing files found"
+  fi
 else
   echo "❌ Cache directory does not exist"
   echo "   Run 'just create-test-filesystems' to set up test filesystems"
@@ -46,16 +57,26 @@ if command -v zfs >/dev/null 2>&1; then
   if zfs list "$ZFS_TEST_DATASET" >/dev/null 2>&1; then
     echo "  ✅ ZFS dataset '$ZFS_TEST_DATASET' exists"
 
-    MOUNTPOINT=$(zfs get -H -o value mountpoint "$ZFS_TEST_DATASET")
-    if [ -d "$MOUNTPOINT" ]; then
+    if ! MOUNTPOINT=$(zfs get -H -o value mountpoint "$ZFS_TEST_DATASET"); then
+      echo "  ❌ Failed to inspect the dataset mountpoint"
+      MOUNTPOINT="<unknown>"
+      ZFS_MOUNTED="<unknown>"
+    elif ! ZFS_MOUNTED=$(zfs get -H -o value mounted "$ZFS_TEST_DATASET"); then
+      echo "  ❌ Failed to inspect whether the dataset is mounted"
+      ZFS_MOUNTED="<unknown>"
+    fi
+    if [ "$ZFS_MOUNTED" = "yes" ] && [ -d "$MOUNTPOINT" ]; then
       echo "  ✅ Dataset mounted at $MOUNTPOINT"
       ZFS_USED=$(zfs get -H -o value used "$ZFS_TEST_DATASET" 2>/dev/null || echo "?")
       ZFS_AVAIL=$(zfs get -H -o value available "$ZFS_TEST_DATASET" 2>/dev/null || echo "?")
       ZFS_REFER=$(zfs get -H -o value referenced "$ZFS_TEST_DATASET" 2>/dev/null || echo "?")
       ZFS_QUOTA=$(zfs get -H -o value quota "${ZFS_TEST_DATASET%/*}" 2>/dev/null || echo "none")
       echo "  📊 Capacity: used=$ZFS_USED  available=$ZFS_AVAIL  referenced=$ZFS_REFER  quota=$ZFS_QUOTA"
+      if bash "$SCRIPT_DIR/check-zfs-test-delegation.sh" "$ZFS_TEST_DATASET"; then
+        ZFS_DELEGATION_READY=true
+      fi
     else
-      echo "  ❌ Dataset not mounted (expected at $MOUNTPOINT)"
+      echo "  ❌ Dataset not mounted (expected at $MOUNTPOINT, mounted=$ZFS_MOUNTED)"
     fi
   else
     echo "  ❌ ZFS dataset '$ZFS_TEST_DATASET' missing"
@@ -327,9 +348,14 @@ FSKIT_BUMP_READY=false
 
 if command -v zfs >/dev/null 2>&1; then
   if [ -n "${AH_ZFS_NATIVE_PARENT:-}" ]; then
-    zfs list "$AH_ZFS_NATIVE_PARENT/$ZFS_POOL/test_dataset" >/dev/null 2>&1 && ZFS_READY=true
+    if $ZFS_DELEGATION_READY &&
+      zfs list "$AH_ZFS_NATIVE_PARENT/$ZFS_POOL/test_dataset" >/dev/null 2>&1; then
+      ZFS_READY=true
+    fi
   elif zpool list "$ZFS_POOL" >/dev/null 2>&1 && zfs list "$ZFS_POOL/test_dataset" >/dev/null 2>&1; then
-    ZFS_READY=true
+    if $ZFS_DELEGATION_READY; then
+      ZFS_READY=true
+    fi
   fi
 fi
 

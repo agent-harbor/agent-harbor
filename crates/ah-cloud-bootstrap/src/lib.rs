@@ -50,6 +50,28 @@ pub use platforms::*;
 /// `Cloud-VM-Bootstrap-Wire.md §2`.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Service-owned directory that holds mutable in-guest enrollment state.
+///
+/// The enrollment daemon runs under `ProtectSystem=strict`, so every file it
+/// updates after first boot must live below this directory. Keep this path in
+/// sync with the VM image systemd units and NixOS module configuration.
+pub const GUEST_ENROLLMENT_STATE_DIR: &str = "/var/lib/ah/enrollment-daemon";
+
+/// Canonical transient bootstrap handoff populated by VM launchers.
+///
+/// This external path is part of the Cloud-VM-Bootstrap-Wire contract. The
+/// privileged bootstrap oneshot moves its contents into
+/// [`ENROLLMENT_BOOTSTRAP_STATE_PATH`] and deletes this handoff before the
+/// long-lived enrollment daemon starts.
+pub const GUEST_BOOTSTRAP_JSON_PATH: &str = "/var/lib/ah/bootstrap.json";
+
+/// Service-owned mutable copy consumed by the enrollment daemon.
+///
+/// JWT redemption atomically replaces this file to persist authoritative
+/// identity and scrub the consumed token. Its parent is writable under the
+/// daemon's `ProtectSystem=strict` sandbox.
+pub const ENROLLMENT_BOOTSTRAP_STATE_PATH: &str = "/var/lib/ah/enrollment-daemon/bootstrap.json";
+
 /// Per-VM ephemeral credential the operator (creator) holds and that
 /// lets them SSH back into the VM for break-glass administration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +198,12 @@ pub struct BootstrapPayload {
     #[serde(rename = "tenant_id", alias = "org_id")]
     pub org_id: String,
     /// Project within the tenant.
+    ///
+    /// Fresh carrier payloads must provide a non-empty value. The default is
+    /// accepted only when reading service-owned state written after enrollment,
+    /// because the authoritative server response can explicitly have no
+    /// project assignment.
+    #[serde(default)]
     pub project_id: String,
     /// Per-VM ephemeral creator credential.
     pub creator: CreatorCredential,
@@ -501,7 +529,8 @@ pub trait Renderer {
 /// We use cloud-config YAML with `write_files:` since that's the most
 /// portable shape cloud-init understands across NoCloud, EC2, GCE,
 /// Azure, OCI, OpenStack and DigitalOcean datasources. The in-guest
-/// bootstrap script then reads `/var/lib/ah/bootstrap.json` directly.
+/// bootstrap script then stages [`GUEST_BOOTSTRAP_JSON_PATH`] into the
+/// enrollment service's private state directory.
 pub fn render_cloud_init_yaml(payload: &BootstrapPayload) -> Result<String, RenderError> {
     let bootstrap_json = serde_json::to_string(payload)?;
     let doc = serde_yaml::Value::Mapping({
@@ -513,7 +542,7 @@ pub fn render_cloud_init_yaml(payload: &BootstrapPayload) -> Result<String, Rend
                 let mut f = serde_yaml::Mapping::new();
                 f.insert(
                     serde_yaml::Value::String("path".to_string()),
-                    serde_yaml::Value::String("/var/lib/ah/bootstrap.json".to_string()),
+                    serde_yaml::Value::String(GUEST_BOOTSTRAP_JSON_PATH.to_string()),
                 );
                 f.insert(
                     serde_yaml::Value::String("permissions".to_string()),
@@ -521,7 +550,7 @@ pub fn render_cloud_init_yaml(payload: &BootstrapPayload) -> Result<String, Rend
                 );
                 f.insert(
                     serde_yaml::Value::String("owner".to_string()),
-                    serde_yaml::Value::String("ah-enroll:ah-enroll".to_string()),
+                    serde_yaml::Value::String("root:root".to_string()),
                 );
                 f.insert(
                     serde_yaml::Value::String("content".to_string()),
@@ -682,6 +711,21 @@ mod tests {
     }
 
     #[test]
+    fn payload_reader_accepts_authoritative_state_without_project() {
+        let mut value = serde_json::to_value(sample_payload()).expect("serialize payload");
+        value.as_object_mut().expect("bootstrap payload object").remove("project_id");
+        let log_path = write_wire_test_log("payload-accepts-projectless-state", &value);
+
+        let payload: BootstrapPayload = serde_json::from_value(value).unwrap_or_else(|err| {
+            panic!(
+                "reader rejected authoritative projectless state: {err}; log={}",
+                log_path.display()
+            )
+        });
+        assert!(payload.project_id.is_empty());
+    }
+
+    #[test]
     fn second_stage_descriptor_roundtrips() {
         let d = SecondStageDescriptor::new(
             "https://ap.example.com/api/v1/executors/bootstrap-pickup/vm-1",
@@ -728,6 +772,22 @@ mod tests {
             .and_then(|m| m.get("content"))
             .and_then(|c| c.as_str())
             .expect("content");
+        let path = parsed
+            .get("write_files")
+            .and_then(|v| v.as_sequence())
+            .and_then(|s| s.first())
+            .and_then(|m| m.get("path"))
+            .and_then(|path| path.as_str())
+            .expect("path");
+        assert_eq!(path, GUEST_BOOTSTRAP_JSON_PATH);
+        let owner = parsed
+            .get("write_files")
+            .and_then(|v| v.as_sequence())
+            .and_then(|s| s.first())
+            .and_then(|m| m.get("owner"))
+            .and_then(|owner| owner.as_str())
+            .expect("owner");
+        assert_eq!(owner, "root:root");
         let back: BootstrapPayload = serde_json::from_str(content).unwrap();
         assert_eq!(back, p);
     }

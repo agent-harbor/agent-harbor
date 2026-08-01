@@ -219,7 +219,10 @@ carrier the cloud uses. The script's lookup order:
 The script:
 
 1. Locates the payload via the first matching source above.
-2. Parses, validates `schema_version == 1`, refuses on unknown major.
+2. Parses, validates `schema_version == 1`, refuses on unknown major, and
+   rejects a fresh carrier whose required `project_id` is missing or empty.
+   Service-owned post-enrollment state may omit `project_id` only after the
+   server authoritatively returns no project assignment.
 3. If the document has a **top-level** `method == "second_stage"`
    (i.e. it is a `SecondStageDescriptor`, not a full
    `BootstrapPayload`), performs the §5 fetch to obtain the full
@@ -227,15 +230,45 @@ The script:
    `enrollment.method` value.
 4. Writes `creator.ssh_authorized_key` into the configured user's
    `~/.ssh/authorized_keys` with `from=` clause if `ssh_from_cidrs`
-   is non-empty.
-5. Writes the canonical bootstrap to `/var/lib/ah/bootstrap.json`
-   with mode `0600` owned by the `ah-enroll` service user.
-6. **Scrubs the original carrier** per §6.
-7. Triggers `ah-enrollment-daemon.service`.
+   is non-empty. Linux service definitions permit home access only for this
+   short-lived privileged oneshot; the long-lived enrollment daemon retains
+   its separate home-directory sandbox. A later oneshot run MUST NOT trust the
+   service-owned staged copy alone to authorize this privileged write. It may
+   retry the write only while a matching root-owned transient handoff still
+   authenticates the creator fields. Unix implementations pin the selected
+   home and `.ssh` directories and open `authorized_keys` relative to those
+   descriptors without following symbolic links.
+5. Treats `/var/lib/ah/bootstrap.json` as the canonical **transient handoff**
+   when a launcher/cloud-init supplied that path. Other carriers (for example
+   `fw_cfg` or a Tart share) may be staged directly without first creating the
+   transient path. Any transient handoff has mode `0600`, is owned by
+   `root:root`, and has exactly one hard link; the privileged oneshot opens it
+   without following links and rejects any non-regular, aliased,
+   service-owned, or mode-broadened replacement.
+6. Before starting the hardened long-lived daemon, atomically writes a
+   service-owned redemption copy at
+   `/var/lib/ah/enrollment-daemon/bootstrap.json`, points the seeded
+   enrollment registry entry at that copy, and deletes a matching canonical
+   transient handoff. The short-lived privileged oneshot may write
+   `/var/lib/ah` because unlinking the handoff modifies its parent directory;
+   `ah-enrollment-daemon.service` itself remains writable only inside its
+   service state directory under `ProtectSystem=strict`.
+   Existing staged files are opened without following symbolic links, rejected
+   if hard-linked or owned by an unexpected account, repaired to mode `0600`,
+   and stale post-redemption files using both the canonical
+   `tenant_id` and the briefly shipped `org_id` alias are normalized in memory
+   so cached images remain recoverable. The enrollment registry is likewise
+   read through a no-follow descriptor, rejects hard-link aliases and
+   unexpected owners, and is published from a randomized create-new temporary
+   file under an advisory bootstrap lock. Mode and ownership changes operate
+   on pinned descriptors, and inode identity is checked across publication so
+   the service-owned directory cannot redirect privileged path operations.
+7. **Scrubs the original carrier** per §6.
+8. Triggers `ah-enrollment-daemon.service`.
 
 The script's re-run guard is bound to the **instance identity**, not to
-the mere presence of `/var/lib/ah/bootstrap.json` — that file is deleted
-once the SVID materializes (§6, §9 Phase 2), and some carriers (`fw_cfg`,
+the mere presence of `/var/lib/ah/bootstrap.json` — that transient file is
+deleted during privileged staging, and some carriers (`fw_cfg`,
 NoCloud ISO, config-drive) cannot be scrubbed, so keying idempotency on
 the bootstrap file alone would re-read the carrier and re-enroll on every
 reboot. The script instead keys on a durable **`/var/lib/ah/bootstrap.done`**
@@ -373,11 +406,17 @@ enrollment token is never readable by general processes:
    - macOS guest (Tart): no IMDS; the equivalent is unmounting the
      `ah-bootstrap` share once consumed (§4 step 6).
    - Windows: Windows Firewall outbound rule scoped via service SID.
-3. **Tighten `/var/lib/ah/bootstrap.json` permissions.** Mode
-   `0600`, owner `ah-enroll`, group `ah-enroll`, no ACL extensions.
-   The file is deleted by `ah-enrollment-daemon.service` immediately after the
-   SVID is materialized — its only legitimate readers are the
-   bootstrap script (writing) and the enroll daemon (reading once).
+3. **Tighten and stage `/var/lib/ah/bootstrap.json`.** The canonical
+   transient handoff has mode `0600`, owner `root`, group `root`, exactly one
+   hard link, and no ACL extensions. The privileged bootstrap oneshot atomically copies
+   it to `/var/lib/ah/enrollment-daemon/bootstrap.json` and deletes the
+   transient handoff before launching the long-lived daemon. The daemon may
+   replace only the staged sibling file while persisting authoritative
+   identity and removing the consumed token; `/var/lib/ah` itself remains
+   read-only to the long-lived daemon under `ProtectSystem=strict`. The
+   privileged staging oneshot receives temporary write access to that parent
+   because deleting the handoff cannot be implemented with a writable bind of
+   the file alone: `unlink(2)` changes the parent directory.
 4. **Scrub creator pubkey carry-over.** The
    `~admin/.ssh/authorized_keys` written by the bootstrap script
    uses the `from=` clause from `creator.ssh_from_cidrs` to limit
@@ -494,21 +533,25 @@ multiplexes enrollments per
 
 - Provided by the base image.
 - Reads the bootstrap payload from the carrier (§4), validates,
-  scrubs (§6), writes `/var/lib/ah/bootstrap.json`.
+  consumes the canonical transient handoff at `/var/lib/ah/bootstrap.json`
+  when the launcher supplied one, stages the daemon redemption copy at
+  `/var/lib/ah/enrollment-daemon/bootstrap.json`, and scrubs the handoff and
+  carrier (§6).
 - Performs second-stage fetch if needed (§5).
 - Writes `creator.ssh_authorized_key` if present.
 - **Seeds the enrollment registry**: performs an atomic, lock-guarded
   **upsert** (not a raw append) into
   `/var/lib/ah/enrollment-daemon/enrollments.toml` keyed by the
-  enrollment `<name>`, pointing at the bootstrap file as the redemption
-  source. The `<name>` defaults to a hash of the **full**
+  enrollment `<name>`, pointing at the service-owned staged copy as the
+  redemption source. The `<name>` defaults to a hash of the **full**
   `bootstrap.json::enrollment.server_url` (not just its hostname, so
   `…/prod` and `…/staging` on one host do not collide), and the write
-  goes through the same temp-write + rename + lock path as
-  `ah enroll install`
-  ([Executor-Enrollment.md §2.3](Executor-Enrollment.md#23-data-driven-enrollment-management--ah-enroll))
-  so a concurrent first-boot seed and operator `ah enroll` cannot tear
-  the file.
+  uses no-follow descriptor-relative reads and a randomized create-new
+  temporary file plus rename under a bootstrap lock. Two bootstrap processes
+  racing are therefore serialized; a stale image resumed twice cannot create
+  duplicate rows. Other enrollment-registry writers must converge on this
+  shared locking protocol before concurrent CLI mutation during first boot is
+  supported.
 - Triggers `ah-enrollment-daemon.service` and exits.
 
 **Phase 2 — initial redemption** _(inside
@@ -530,11 +573,22 @@ without restart)_
     agent (or writes them to the file-IDP path).
   - For `iid_*`: fetches the cloud-native attestation document,
     posts it to the same endpoint, receives the SVID.
-- Once the SVID is materialized for that enrollment, the daemon
-  clears the entry's `bootstrap_source` pointer (so subsequent
-  daemon restarts skip the redemption attempt — the SVID is now
-  the source of truth) and deletes `/var/lib/ah/bootstrap.json`
-  if no other enrollment still references it.
+- Once the SVID is materialized for that enrollment, the daemon durably and
+  atomically replaces the staged copy with the server-authoritative executor
+  identity, using the canonical `tenant_id` spelling, and removes the consumed
+  token. If the authoritative response has no project assignment, the mutable
+  service state may omit `project_id`; fresh carrier payloads still require the
+  non-empty §2 field. A crash-delayed canonical handoff is scrubbed on the next
+  Phase-1 run only when immutable launch fields (including VM id, creator key,
+  endpoint, and non-empty token JTI) prove it is the source of the rewritten
+  state. Reconnects never attempt to mutate a path outside the service-owned
+  state directory.
+- A process crash after the enrollment endpoint returns the SVID but before
+  any local response bytes become durable is not replay-recoverable under the
+  current `409 token_already_used` server contract. Closing that irreducible
+  client-side window requires the server to replay the same bounded enrollment
+  result for the same consumed JTI and VM identity; guest-side write ordering
+  alone cannot recover a response that was never persisted.
 
 **Phase 3 — steady-state inside the same `ah-enrollment-daemon.service`**
 _(the executor's presence subject)_

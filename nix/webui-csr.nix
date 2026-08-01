@@ -131,7 +131,7 @@ let
     # Hash of the populated yarn-berry cache for the whole workspace. Recompute
     # (set to lib.fakeHash, build, pin the reported value) whenever yarn.lock or
     # any workspace dependency set changes.
-    outputHash = "sha256-3SLq6yysHkh/1v69oZ7KMYwef80ZLXBc6HEfnISt78k=";
+    outputHash = "sha256-TNCGv65J95BnAy5eylymxT2cIXvUGkME4kEz6gExF1E=";
   };
 
   # ---- The CSR bundle (offline build) ----------------------------------------

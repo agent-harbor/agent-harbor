@@ -2930,8 +2930,10 @@ webui-test-a11y:
 webui-test-perf:
     cd webui/e2e-tests && ./start-servers.sh tests/performance-tests.spec.ts
 
-# Run all WebUI test suites (unit, scenario, E2E, a11y, perf)
-webui-test-all: webui-test-unit webui-test-scenario webui-test-e2e
+# Run all WebUI test suites (unit, scenario, Storybook stories, E2E).
+# a11y and perf are NOT included — run `just webui-test-a11y` /
+# `just webui-test-perf` separately.
+webui-test-all: webui-test-unit webui-test-scenario webui-test-storybook webui-test-e2e
 
 # Run WebUI E2E tests in headed mode (visible browser)
 webui-test-headed:

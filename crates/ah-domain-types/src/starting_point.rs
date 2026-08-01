@@ -818,33 +818,47 @@ pub enum StartingPointMode {
     Specific(StartingPointId),
 }
 
-// For `clap::ValueEnum` we can only derive it for unit variants. Since
-// `Specific(StartingPointId)` carries data, we provide a manual
-// implementation that covers the three unit variants and falls back to
-// treating unknown strings as `Specific` IDs.
-//
-// The `clap` feature gate mirrors the pattern used in `fs_snapshots.rs`.
+/// Open-ended CLI parser for [`StartingPointMode`].
+///
+/// The named modes remain available to help and completion generators, while
+/// parsing delegates to [`FromStr`](std::str::FromStr) so an arbitrary
+/// starting-point ID is not mistaken for an invalid enum value.
 #[cfg(feature = "clap")]
-impl clap::ValueEnum for StartingPointMode {
-    fn value_variants<'a>() -> &'a [Self] {
-        // Only the unit variants are listed as CLI completions.
-        // `Specific` is handled via the fallback in `from_str`.
-        static VARIANTS: &[StartingPointMode] = &[
-            StartingPointMode::Auto,
-            StartingPointMode::Clean,
-            StartingPointMode::Dirty,
-        ];
-        VARIANTS
+#[derive(Clone, Debug)]
+pub struct StartingPointModeValueParser;
+
+#[cfg(feature = "clap")]
+impl clap::builder::TypedValueParser for StartingPointModeValueParser {
+    type Value = StartingPointMode;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        let value = clap::builder::StringValueParser::new().parse_ref(cmd, arg, value)?;
+        match value.parse() {
+            Ok(mode) => Ok(mode),
+            Err(never) => match never {},
+        }
     }
 
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        match self {
-            StartingPointMode::Auto => Some(clap::builder::PossibleValue::new("auto")),
-            StartingPointMode::Clean => Some(clap::builder::PossibleValue::new("clean")),
-            StartingPointMode::Dirty => Some(clap::builder::PossibleValue::new("dirty")),
-            // `Specific` is not a fixed variant; it accepts arbitrary IDs.
-            StartingPointMode::Specific(_) => None,
-        }
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(
+            ["auto", "clean", "dirty"].into_iter().map(clap::builder::PossibleValue::new),
+        ))
+    }
+}
+
+#[cfg(feature = "clap")]
+impl clap::builder::ValueParserFactory for StartingPointMode {
+    type Parser = StartingPointModeValueParser;
+
+    fn value_parser() -> Self::Parser {
+        StartingPointModeValueParser
     }
 }
 

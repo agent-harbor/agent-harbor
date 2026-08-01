@@ -26,19 +26,25 @@ function resolveElectronCli(): string | undefined {
   // Preferred: exact path to Electron's CLI entry
   try {
     return require.resolve('electron/cli.js');
-  } catch {}
+  } catch {
+    // Continue through the PnP-aware resolution fallbacks below.
+  }
 
   // Fallback for Node >= 20: import.meta.resolve returns a file URL
   try {
     const url = import.meta.resolve('electron/cli.js');
     return fileURLToPath(url);
-  } catch {}
+  } catch {
+    // Continue to the package's exported executable path.
+  }
 
   // Last resort: the 'electron' package exports the binary path as a string
   try {
     const binPath = require('electron') as unknown as string;
     return binPath;
-  } catch {}
+  } catch {
+    // Electron is optional for configuration-only consumers.
+  }
 
   return undefined;
 }

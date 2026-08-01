@@ -64,6 +64,56 @@ const withTheme = (Story: () => any, context: any) => {
   return <Story />;
 };
 
+/**
+ * Console-error collector consumed by `.storybook/test-runner.ts`.
+ *
+ * The test-runner's `postVisit` hook fails a story that emitted console
+ * errors, which it reads from `window.__STORYBOOK_CONSOLE_ERRORS__`. Nothing
+ * ever created that global — the runner does not inject one — so the check
+ * silently read `[]` for every story and never fired. Install the collector
+ * here, in the preview iframe where the stories actually run.
+ *
+ * Scope is deliberately `console.error` only, matching what the hook claims to
+ * enforce. Browser-generated messages (a failed resource fetch, a CSP
+ * violation) are not console API calls and are intentionally not captured:
+ * they are properties of the Storybook environment rather than of the
+ * component under test.
+ */
+declare global {
+  interface Window {
+    __STORYBOOK_CONSOLE_ERRORS__?: string[];
+  }
+}
+
+function formatConsoleArg(arg: unknown): string {
+  if (arg instanceof Error) {
+    return arg.stack ?? `${arg.name}: ${arg.message}`;
+  }
+  if (typeof arg === 'string') {
+    return arg;
+  }
+  try {
+    return JSON.stringify(arg);
+  } catch {
+    // Circular structures, getters that throw, DOM nodes — never let
+    // formatting a diagnostic become the failure being diagnosed.
+    return String(arg);
+  }
+}
+
+if (typeof window !== 'undefined' && !window.__STORYBOOK_CONSOLE_ERRORS__) {
+  window.__STORYBOOK_CONSOLE_ERRORS__ = [];
+  const forwardToConsole = console.error.bind(console);
+  console.error = (...args: unknown[]) => {
+    try {
+      window.__STORYBOOK_CONSOLE_ERRORS__?.push(args.map(formatConsoleArg).join(' '));
+    } catch {
+      // Collection is best-effort; it must never suppress the original call.
+    }
+    forwardToConsole(...args);
+  };
+}
+
 export const globalTypes = {
   theme: {
     name: 'Theme',

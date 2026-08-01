@@ -101,23 +101,6 @@ function unwrap(iconSvg: string): string {
   return iconSvg.slice(open, close);
 }
 
-/** Place an icon at (x, y) at the given size, rendered against the icon's own viewBox. */
-function placeIcon(
-  activity: TrayActivity,
-  state: ActivityState,
-  phase: number,
-  size: number,
-  x: number,
-  y: number,
-): string {
-  const svg = buildActivitySvg(activity, state, { size, phase });
-  return (
-    `<g transform="translate(${x},${y})">${unwrap(svg).replace(/^<svg[^>]*>/, '')}</g>`
-      // unwrap() already removed the outer tag; the replace is a safety net.
-      .replace(/^<g[^>]*><\/g>/, '')
-  );
-}
-
 // Sparkline variants (all at nearTarget) so the review can judge the graph
 // shape across a few representative trajectories.
 const SPARKLINE_VARIANTS: Array<{ label: string; history: number[] }> = [

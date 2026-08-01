@@ -89,6 +89,11 @@
           hash = "sha256-kPEFm1r6OGDCGPfeB66fyBdxJ3k3Zhg4LQ5yJiPkqH4=";
         };
 
+        # The driver retains the bus-qualified pyatspi object in
+        # session.elements. Focus that exact object before its process-global
+        # keyboard fallback instead of reconstructing an ambiguous object path.
+        patches = [ ../patches/selenium-webdriver-at-spi-exact-element-focus.patch ];
+
         nativeBuildInputs = [
           pkgs.cmake
           pkgs.kdePackages.extra-cmake-modules
@@ -154,6 +159,7 @@
                 pkgs.procps
                 pkgs.ruby
                 pkgs.systemd
+                pkgs.wtype
                 pkgs.wireplumber
               ]
             }" \
@@ -204,6 +210,7 @@
             pkgs.cage # Fallback wlroots compositor for desktop sessions
             pkgs.wayland-utils # wayland-info for diagnostics
             pkgs.wtype # Wayland virtual keyboard input for managed sway sessions
+            pkgs.dbus # dbus-send for managed AT-SPI bus discovery during desktop launch
             atSpi2Core # AT-SPI2 accessibility bus (Linux)
             pkgs.at-spi2-atk # ATK bridge for AT-SPI2 (Linux)
             pkgs.grim # Wayland-native screenshots for ah desktop screenshot/ocr

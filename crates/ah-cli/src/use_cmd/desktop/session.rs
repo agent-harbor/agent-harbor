@@ -20,6 +20,7 @@ use chrono::Utc;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use tokio::time::sleep;
+use wait_timeout::ChildExt;
 
 pub(crate) const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30 * 60;
 const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
@@ -588,8 +589,7 @@ impl InternalSessionHostArgs {
             if let Err(error) = wait_for_webdriver_endpoint(&self.endpoint, Duration::from_secs(15))
             {
                 let mut child = child;
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_managed_child(&mut child, "AT-SPI WebDriver");
                 return Err(error).with_context(|| {
                     format!(
                         "AT-SPI WebDriver endpoint did not become ready for desktop session {}",
@@ -617,8 +617,7 @@ impl InternalSessionHostArgs {
             };
             if let Err(error) = save_metadata(&metadata) {
                 let mut child = child;
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_managed_child(&mut child, "AT-SPI WebDriver");
                 return Err(error);
             }
             Some(child)
@@ -641,16 +640,32 @@ impl InternalSessionHostArgs {
             Err(error) => {
                 #[cfg(target_os = "linux")]
                 if let Some(child) = webdriver.as_mut() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_managed_child(child, "AT-SPI WebDriver");
                 }
                 let _ = std::fs::remove_file(metadata_path(&self.id));
                 return Err(error.into());
             }
         };
 
+        #[cfg(unix)]
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .context("install desktop lifecycle SIGTERM handler")?;
+
         loop {
-            sleep(Duration::from_millis(250)).await;
+            #[cfg(unix)]
+            let terminating = tokio::select! {
+                _ = sleep(Duration::from_millis(250)) => false,
+                _ = sigterm.recv() => true,
+            };
+            #[cfg(not(unix))]
+            let terminating = {
+                sleep(Duration::from_millis(250)).await;
+                false
+            };
+            if terminating {
+                let _ = registry.remove(&entity.id);
+                break;
+            }
             let entity = match registry.get(&entity.id)? {
                 Some(entity) => entity,
                 None => break,
@@ -662,8 +677,7 @@ impl InternalSessionHostArgs {
         }
         #[cfg(target_os = "linux")]
         if let Some(child) = webdriver.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_managed_child(child, "AT-SPI WebDriver");
         }
         let _ = std::fs::remove_file(metadata_path(&self.id));
         Ok(())
@@ -737,22 +751,39 @@ fn desktop_session_artifacts_dir(session_id: &str) -> PathBuf {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn sway_ipc_socket_for_entity(entity: &Entity) -> Option<PathBuf> {
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).or_else(|| {
+    let mut runtime_dirs = Vec::new();
+    if let Ok(Some(metadata)) = load_metadata(&entity.id) {
+        let display = PathBuf::from(metadata.display_handle);
+        if display.is_absolute() {
+            if let Some(parent) = display.parent() {
+                runtime_dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+    let host_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).or_else(|| {
         let uid = unsafe { libc::getuid() };
         let fallback = PathBuf::from(format!("/run/user/{uid}"));
         fallback.is_dir().then_some(fallback)
-    })?;
+    });
+    if let Some(host_runtime_dir) = host_runtime_dir {
+        if !runtime_dirs.contains(&host_runtime_dir) {
+            runtime_dirs.push(host_runtime_dir);
+        }
+    }
     let prefix = format!("ah-cu-{}-", entity.pid);
 
-    std::fs::read_dir(runtime_dir)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let file_name = entry.file_name();
-            let file_name = file_name.to_string_lossy();
-            (file_name.starts_with(&prefix) && file_name.ends_with("-ipc")).then_some(entry.path())
-        })
-        .min()
+    runtime_dirs.into_iter().find_map(|runtime_dir| {
+        std::fs::read_dir(runtime_dir)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let file_name = entry.file_name();
+                let file_name = file_name.to_string_lossy();
+                (file_name.starts_with(&prefix) && file_name.ends_with("-ipc"))
+                    .then_some(entry.path())
+            })
+            .min()
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -1318,11 +1349,35 @@ fn kill_one(registry: &Registry, target: &str) -> Result<()> {
 }
 
 fn terminate_process(pid: u32) {
-    terminate_lifecycle_host_process_group(pid);
+    #[cfg(unix)]
+    let descendants = descendant_process_refs(pid);
 
     #[cfg(unix)]
     unsafe {
+        // The lifecycle host handles SIGTERM and unwinds WebDriver, AT-SPI,
+        // Sway, and D-Bus in dependency order. Give that path a chance before
+        // using the process-group fallback for a wedged or foreign host.
         libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+
+    #[cfg(unix)]
+    {
+        let host_exited = wait_for_pid_exit(pid, Duration::from_secs(5));
+        // A host that terminates before installing its signal handler can
+        // leave startup children behind. Sweep its detached process group even
+        // when the host itself has already exited.
+        terminate_lifecycle_host_process_group(pid);
+        signal_process_refs(&descendants, libc::SIGTERM);
+        let group_exited = wait_for_process_group_exit(pid, Duration::from_secs(2));
+        let descendants_exited = wait_for_process_refs_exit(&descendants, Duration::from_secs(2));
+        if !host_exited || !group_exited || !descendants_exited {
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+            signal_process_refs(&descendants, libc::SIGKILL);
+            let _ = wait_for_process_refs_exit(&descendants, Duration::from_secs(1));
+        }
     }
 
     #[cfg(windows)]
@@ -1332,9 +1387,188 @@ fn terminate_process(pid: u32) {
 }
 
 fn terminate_lifecycle_host(child: &mut std::process::Child) {
-    terminate_lifecycle_host_process_group(child.id());
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let descendants = descendant_process_refs(pid);
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        let host_exited = matches!(child.wait_timeout(Duration::from_secs(5)), Ok(Some(_)));
+        terminate_lifecycle_host_process_group(pid);
+        signal_process_refs(&descendants, libc::SIGTERM);
+        let group_exited = wait_for_process_group_exit(pid, Duration::from_secs(2));
+        let descendants_exited = wait_for_process_refs_exit(&descendants, Duration::from_secs(2));
+        if host_exited && group_exited && descendants_exited {
+            return;
+        }
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+        signal_process_refs(&descendants, libc::SIGKILL);
+        let _ = wait_for_process_refs_exit(&descendants, Duration::from_secs(1));
+    }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if process_is_gone_or_zombie(pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_process_group_exit(pgid: u32, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let exists = unsafe { libc::kill(-(pgid as libc::pid_t), 0) == 0 };
+        if !exists {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn descendant_process_refs(root_pid: u32) -> Vec<ProcessRef> {
+    let mut by_parent = std::collections::HashMap::<u32, Vec<ProcessRef>>::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(Some(info)) = read_process_info(pid) else {
+            continue;
+        };
+        by_parent.entry(info.ppid).or_default().push(ProcessRef {
+            pid: info.pid,
+            start_time: info.start_time,
+        });
+    }
+
+    let mut descendants = Vec::new();
+    let mut parents = vec![root_pid];
+    while let Some(parent) = parents.pop() {
+        let Some(children) = by_parent.remove(&parent) else {
+            continue;
+        };
+        for child in children {
+            parents.push(child.pid);
+            descendants.push(child);
+            if descendants.len() >= 16_384 {
+                tracing::warn!(
+                    root_pid,
+                    "Managed process tree exceeded cleanup safety bound"
+                );
+                descendants.reverse();
+                return descendants;
+            }
+        }
+    }
+    // Signal leaves before their parents so a wrapper cannot orphan a child
+    // into a different process group before that child is captured.
+    descendants.reverse();
+    descendants
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn descendant_process_refs(_root_pid: u32) -> Vec<ProcessRef> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn process_ref_is_alive(process: ProcessRef) -> bool {
+    if process_is_gone_or_zombie(process.pid) {
+        return false;
+    }
+    matches!(
+        read_process_info(process.pid),
+        Ok(Some(info)) if info.start_time == process.start_time
+    )
+}
+
+#[cfg(unix)]
+fn signal_process_refs(processes: &[ProcessRef], signal: libc::c_int) {
+    for process in processes {
+        if process_ref_is_alive(*process) {
+            unsafe {
+                libc::kill(process.pid as libc::pid_t, signal);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_process_refs_exit(processes: &[ProcessRef], timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if processes.iter().all(|process| !process_ref_is_alive(*process)) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_gone_or_zombie(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    let Some(command_end) = stat.rfind(')') else {
+        return false;
+    };
+    // `/proc/<pid>/stat` puts the single-byte process state after the final
+    // `)` of the command name. A zombie has exited and cannot participate in
+    // cleanup; only its parent can reap the remaining process-table record.
+    stat.as_bytes().get(command_end + 2) == Some(&b'Z')
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_is_gone_or_zombie(pid: u32) -> bool {
+    read_process_info(pid).ok().flatten().is_none()
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_managed_child(child: &mut Child, label: &str) {
+    let descendants = descendant_process_refs(child.id());
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        signal_process_refs(&descendants, libc::SIGTERM);
+        if !wait_for_process_refs_exit(&descendants, Duration::from_secs(2)) {
+            signal_process_refs(&descendants, libc::SIGKILL);
+        }
+        return;
+    }
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let child_exited = matches!(child.wait_timeout(Duration::from_secs(5)), Ok(Some(_)));
+    signal_process_refs(&descendants, libc::SIGTERM);
+    let descendants_exited = wait_for_process_refs_exit(&descendants, Duration::from_secs(2));
+    if child_exited && descendants_exited {
+        return;
+    }
+    tracing::warn!(pid = child.id(), %label, "Managed process tree ignored SIGTERM; using SIGKILL");
+    signal_process_refs(&descendants, libc::SIGKILL);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = wait_for_process_refs_exit(&descendants, Duration::from_secs(1));
 }
 
 #[cfg(unix)]
