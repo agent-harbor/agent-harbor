@@ -16,7 +16,6 @@ use ah_agents::cursor_deeplink::{DeeplinkRejection, build_deeplink, check_prompt
 use ah_agents::gui_launcher::{DesktopWindow, window_matches_workspace};
 use std::path::Path;
 
-
 fn window(app: &str, title: &str, document: Option<&str>, focused: bool) -> DesktopWindow {
     DesktopWindow {
         app: app.to_string(),
@@ -221,7 +220,11 @@ async fn verify_prompt_prefill_and_submit_roundtrip() {
     let workspace = std::env::current_dir().expect("cwd");
     let agent = ah_agents::cursor::CursorGuiAgent::new();
     agent
-        .deliver_prompt(&workspace, "canary prompt", std::time::Duration::from_secs(30))
+        .deliver_prompt(
+            &workspace,
+            "canary prompt",
+            std::time::Duration::from_secs(30),
+        )
         .await
         .expect("prompt delivery against a verified window");
 }

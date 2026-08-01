@@ -9,10 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_agents::session_watchers::{
-    AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
-    GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher, OpenCodeSessionWatcher,
-    QwenSessionWatcher, SessionFileEvent, SessionFileWatcher, create_watcher_for_path,
-    infer_agent_type_from_path,
+    AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher, GeminiSessionWatcher,
+    GooseSessionWatcher, GrokSessionWatcher, OpenCodeSessionWatcher, QwenSessionWatcher,
+    SessionFileEvent, SessionFileWatcher, create_watcher_for_path, infer_agent_type_from_path,
 };
 use ah_agents::{
     AntiGravitySessionWriter, ClaudeCodeSessionWriter, CodexSessionWriter, GeminiSessionWriter,
@@ -1617,9 +1616,9 @@ mod tests {
     #[tokio::test]
     async fn converts_antigravity_session_file_to_claude_with_existing_infrastructure() {
         let temp = TempDir::new().expect("temp dir");
-        let input = temp
-            .path()
-            .join(".gemini/antigravity-cli/brain/conv-0001/.system_generated/logs/transcript.jsonl");
+        let input = temp.path().join(
+            ".gemini/antigravity-cli/brain/conv-0001/.system_generated/logs/transcript.jsonl",
+        );
         std::fs::create_dir_all(input.parent().unwrap()).expect("input parent");
 
         let writer = AntiGravitySessionWriter::new();
@@ -1661,9 +1660,9 @@ mod tests {
         let temp = TempDir::new().expect("temp dir");
         let claude = temp.path().join(".claude/projects/proj/session.jsonl");
         let codex = temp.path().join(".codex/sessions/2026/06/17/session.rollout.jsonl");
-        let antigravity = temp
-            .path()
-            .join(".gemini/antigravity-cli/brain/conv-0001/.system_generated/logs/transcript.jsonl");
+        let antigravity = temp.path().join(
+            ".gemini/antigravity-cli/brain/conv-0001/.system_generated/logs/transcript.jsonl",
+        );
         std::fs::create_dir_all(claude.parent().unwrap()).expect("claude parent");
         std::fs::create_dir_all(codex.parent().unwrap()).expect("codex parent");
         std::fs::create_dir_all(antigravity.parent().unwrap()).expect("antigravity parent");

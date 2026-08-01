@@ -61,9 +61,7 @@ fn credential_path(agent: &str, home: &Path) -> PathBuf {
     match agent {
         "claude" => home.join(".config/claude/auth.json"),
         "cursor" => home.join(".config/cursor/auth.json"),
-        "agy" | "antigravity" => {
-            home.join(".gemini/antigravity-cli/antigravity-oauth-token")
-        }
+        "agy" | "antigravity" => home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
         _ => home.join(".codex/auth.json"),
     }
 }

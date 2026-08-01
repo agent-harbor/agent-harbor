@@ -5338,11 +5338,11 @@ impl TaskExecutor {
                 AgentSoftware::Grok => Box::new(
                     ah_agents::session_watchers::GrokSessionWatcher::new(session_file.clone()),
                 ),
-                AgentSoftware::AntiGravity => Box::new(
-                    ah_agents::session_watchers::AntiGravitySessionWatcher::new(
+                AgentSoftware::AntiGravity => {
+                    Box::new(ah_agents::session_watchers::AntiGravitySessionWatcher::new(
                         session_file.clone(),
-                    ),
-                ),
+                    ))
+                }
                 _ => return,
             };
 

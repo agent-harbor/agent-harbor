@@ -406,11 +406,11 @@ The system defines two execution modes:
 
 The backend is chosen by `AH_DESKTOP_SESSION_BACKEND`:
 
-| Value | Backend | Behaviour |
-|-------|---------|-----------|
-| unset | `real` (Linux), `local` (macOS) | Linux bootstraps a nested sway compositor and private AT-SPI bus; macOS attaches to the login session, since it admits no second GUI session for the same user |
-| `local` | `local` | Attach to the desktop the operator is already logged into (`current_user` mode) |
-| `mock` | `mock` | Fixture tree; no desktop required |
+| Value   | Backend                         | Behaviour                                                                                                                                                      |
+| ------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| unset   | `real` (Linux), `local` (macOS) | Linux bootstraps a nested sway compositor and private AT-SPI bus; macOS attaches to the login session, since it admits no second GUI session for the same user |
+| `local` | `local`                         | Attach to the desktop the operator is already logged into (`current_user` mode)                                                                                |
+| `mock`  | `mock`                          | Fixture tree; no desktop required                                                                                                                              |
 
 `local` is deliberately opt-in on Linux, and it is announced when a session
 starts. Automation in this mode moves the operator's real cursor, types into

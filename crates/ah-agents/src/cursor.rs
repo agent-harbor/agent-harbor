@@ -1410,9 +1410,7 @@ impl CursorGuiAgent {
             return Ok(path);
         }
 
-        let bundled = PathBuf::from(
-            "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
-        );
+        let bundled = PathBuf::from("/Applications/Cursor.app/Contents/Resources/app/bin/cursor");
         if bundled.exists() {
             return Ok(bundled);
         }
@@ -1513,9 +1511,9 @@ impl CursorGuiAgent {
 
     /// Type the prompt into the focused composer.
     async fn type_prompt(&self, prompt: &str) -> Result<(), AgentError> {
-        crate::gui_launcher::type_text(prompt).await.map_err(|e| {
-            AgentError::ConfigurationError(format!("typing the prompt failed: {e}"))
-        })
+        crate::gui_launcher::type_text(prompt)
+            .await
+            .map_err(|e| AgentError::ConfigurationError(format!("typing the prompt failed: {e}")))
     }
 
     fn locate_app(&self) -> Result<PathBuf, AgentError> {

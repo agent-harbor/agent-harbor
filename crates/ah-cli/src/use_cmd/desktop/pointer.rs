@@ -662,7 +662,10 @@ impl ScrollArgs {
             report_local_pointer_ok(
                 "desktop_scroll",
                 self.json,
-                &format!("scrolled {:?} by {} at ({}, {})", self.direction, self.amount, self.x, self.y),
+                &format!(
+                    "scrolled {:?} by {} at ({}, {})",
+                    self.direction, self.amount, self.x, self.y
+                ),
             )
         }
 

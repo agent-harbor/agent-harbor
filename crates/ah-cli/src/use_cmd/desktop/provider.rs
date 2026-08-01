@@ -159,8 +159,10 @@ pub async fn click_at(x: f64, y: f64, button: &str) -> Result<()> {
 pub async fn scroll_at(x: f64, y: f64, delta_y: i32) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        return tokio::task::spawn_blocking(move || super::macos_substrate::scroll_at(x, y, delta_y))
-            .await?;
+        return tokio::task::spawn_blocking(move || {
+            super::macos_substrate::scroll_at(x, y, delta_y)
+        })
+        .await?;
     }
 
     #[cfg(not(target_os = "macos"))]

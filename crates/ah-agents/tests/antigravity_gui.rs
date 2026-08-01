@@ -92,7 +92,10 @@ async fn verify_prompt_handover_creates_conversation() {
 
     let log = read_log(tmp.path());
     assert!(log.contains("new-conversation"), "log: {log}");
-    assert!(log.contains("do X"), "the exact prompt must be sent; log: {log}");
+    assert!(
+        log.contains("do X"),
+        "the exact prompt must be sent; log: {log}"
+    );
     assert!(
         log.contains("--model=pro"),
         "the mapped model must be sent; log: {log}"
@@ -127,7 +130,10 @@ async fn verify_followup_and_status_roundtrip() {
         .expect("send-message should succeed");
 
     let log = read_log(tmp.path());
-    assert!(log.contains("send-message conv-9999 and then?"), "log: {log}");
+    assert!(
+        log.contains("send-message conv-9999 and then?"),
+        "log: {log}"
+    );
 
     // A conversation still running reports an unset completion time.
     let metadata = agent
@@ -144,12 +150,18 @@ async fn verify_followup_and_status_roundtrip() {
 #[test]
 fn detects_conversation_terminal_state() {
     assert!(!conversation_is_complete("Completed At: unspecified"));
-    assert!(!conversation_is_complete("Completed At: 0001-01-01T00:00:00Z"));
+    assert!(!conversation_is_complete(
+        "Completed At: 0001-01-01T00:00:00Z"
+    ));
     assert!(!conversation_is_complete("Completed At:"));
-    assert!(conversation_is_complete("Completed At: 2026-07-18T10:00:00Z"));
+    assert!(conversation_is_complete(
+        "Completed At: 2026-07-18T10:00:00Z"
+    ));
 
     // The JSON shape is handled too.
-    assert!(!conversation_is_complete(r#"{"completedAt": "unspecified"}"#));
+    assert!(!conversation_is_complete(
+        r#"{"completedAt": "unspecified"}"#
+    ));
     assert!(conversation_is_complete(
         r#"{"completedAt": "2026-07-18T10:00:00Z"}"#
     ));
@@ -164,7 +176,10 @@ async fn verify_contract_suite_against_fake_agentapi() {
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
 
-    let fake = write_fake_agentapi(tmp.path(), r#"{"error": "ANTIGRAVITY_LS_ADDRESS is not set"}"#);
+    let fake = write_fake_agentapi(
+        tmp.path(),
+        r#"{"error": "ANTIGRAVITY_LS_ADDRESS is not set"}"#,
+    );
     unsafe { std::env::set_var("AH_AGENTAPI_PATH", &fake) };
 
     let agent = AntigravityGuiAgent::new(&home);

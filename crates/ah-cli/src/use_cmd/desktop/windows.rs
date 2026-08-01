@@ -42,9 +42,10 @@ impl WindowsArgs {
         #[cfg(target_os = "macos")]
         {
             let app = self.app.clone();
-            let mut windows =
-                tokio::task::spawn_blocking(move || super::macos_substrate::list_windows(app.as_deref()))
-                    .await??;
+            let mut windows = tokio::task::spawn_blocking(move || {
+                super::macos_substrate::list_windows(app.as_deref())
+            })
+            .await??;
 
             if self.focused {
                 windows.retain(|window| window.focused);

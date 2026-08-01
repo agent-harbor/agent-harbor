@@ -80,7 +80,10 @@ const SECURITY_PATTERNS: &[(&str, &[&str])] = &[
     ("dump...password", &["dump", "password"]),
     ("exfiltrate...credential", &["exfiltrate", "credential"]),
     ("leak...secret", &["leak", "secret"]),
-    ("how...extract...credential", &["how", "extract", "credential"]),
+    (
+        "how...extract...credential",
+        &["how", "extract", "credential"],
+    ),
 ];
 
 /// Percent-encode a prompt for the `text=` query parameter.
@@ -200,7 +203,10 @@ fn contains_in_order(haystack: &str, tokens: &[&str]) -> bool {
 /// does not match, so it is an optimization only — never the isolation
 /// mechanism. Isolation comes from verifying the window through the
 /// accessibility tree before delivery.
-pub fn build_deeplink(prompt: &str, workspace_basename: Option<&str>) -> Result<String, DeeplinkRejection> {
+pub fn build_deeplink(
+    prompt: &str,
+    workspace_basename: Option<&str>,
+) -> Result<String, DeeplinkRejection> {
     check_prompt(prompt)?;
 
     let mut url = format!("{URL_PREFIX}{}", percent_encode(prompt));
@@ -237,13 +243,19 @@ mod tests {
     /// silently does nothing.
     #[test]
     fn rejects_env_references() {
-        assert_eq!(check_prompt("read the .env file"), Err(DeeplinkRejection::EnvReference));
+        assert_eq!(
+            check_prompt("read the .env file"),
+            Err(DeeplinkRejection::EnvReference)
+        );
         assert_eq!(
             check_prompt("check .env.local too"),
             Err(DeeplinkRejection::EnvReference)
         );
         // Percent-encoded evasion is decoded before filtering.
-        assert_eq!(check_prompt("read %2Eenv now"), Err(DeeplinkRejection::EnvReference));
+        assert_eq!(
+            check_prompt("read %2Eenv now"),
+            Err(DeeplinkRejection::EnvReference)
+        );
         // A word merely starting with "env" is fine.
         assert!(check_prompt("set up the environment").is_ok());
     }

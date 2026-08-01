@@ -109,11 +109,7 @@ unsafe extern "C" {
         virtual_key: u16,
         key_down: bool,
     ) -> *mut c_void;
-    fn CGEventKeyboardSetUnicodeString(
-        event: *mut c_void,
-        length: usize,
-        string: *const u16,
-    );
+    fn CGEventKeyboardSetUnicodeString(event: *mut c_void, length: usize, string: *const u16);
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventPost(tap: u32, event: *mut c_void);
     fn CGEventCreateMouseEvent(
@@ -393,10 +389,7 @@ impl AxElement {
             return Ok(Vec::new());
         }
         let array: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(names) };
-        Ok(array
-            .iter()
-            .map(|action| normalize_action_name(&action.to_string()))
-            .collect())
+        Ok(array.iter().map(|action| normalize_action_name(&action.to_string())).collect())
     }
 
     /// Perform a named accessibility action.
@@ -740,7 +733,11 @@ pub fn desktop_tree(app: Option<&str>, max_depth: u32) -> Result<AccessibilityNo
 
     if let Some(app_name) = app {
         let element = application_element(app_name)?;
-        return build_node(&element, format!("/{}", app_name.replace(' ', "_")), max_depth);
+        return build_node(
+            &element,
+            format!("/{}", app_name.replace(' ', "_")),
+            max_depth,
+        );
     }
 
     // No single AX root spans applications, so synthesize one whose children
@@ -823,11 +820,7 @@ pub fn list_windows(app: Option<&str>) -> Result<Vec<WindowInfo>> {
                 app: target.name.clone(),
                 title: window.title().ok().flatten().unwrap_or_default(),
                 document: window.document().ok().flatten(),
-                focused: window
-                    .bool_attribute("AXFocused")
-                    .ok()
-                    .flatten()
-                    .unwrap_or(false),
+                focused: window.bool_attribute("AXFocused").ok().flatten().unwrap_or(false),
                 bounds: window.bounds().ok().flatten(),
             });
         }
@@ -850,10 +843,7 @@ pub fn flatten(root: &AccessibilityNode) -> Vec<&AccessibilityNode> {
 }
 
 /// Find the node at an exact element path.
-pub fn find_by_path<'a>(
-    root: &'a AccessibilityNode,
-    path: &str,
-) -> Option<&'a AccessibilityNode> {
+pub fn find_by_path<'a>(root: &'a AccessibilityNode, path: &str) -> Option<&'a AccessibilityNode> {
     flatten(root).into_iter().find(|node| node.path == path)
 }
 
@@ -1066,8 +1056,8 @@ fn parse_key_combination(combo: &str) -> Result<(u64, u16)> {
         }
     }
 
-    let base = base
-        .ok_or_else(|| anyhow::anyhow!("key combination `{combo}` names no non-modifier key"))?;
+    let base =
+        base.ok_or_else(|| anyhow::anyhow!("key combination `{combo}` names no non-modifier key"))?;
     Ok((flags, base))
 }
 
@@ -1107,9 +1097,8 @@ pub fn click_at(x: f64, y: f64, button: &str) -> Result<()> {
 
     // Move first: applications that track hover state need the move event to
     // resolve which element the subsequent click targets.
-    let move_event = CgEvent(unsafe {
-        CGEventCreateMouseEvent(source.0, K_CG_EVENT_MOUSE_MOVED, position, 0)
-    });
+    let move_event =
+        CgEvent(unsafe { CGEventCreateMouseEvent(source.0, K_CG_EVENT_MOUSE_MOVED, position, 0) });
     unsafe { CGEventPost(K_CG_HID_EVENT_TAP, move_event.0) };
     std::thread::sleep(Duration::from_millis(20));
 

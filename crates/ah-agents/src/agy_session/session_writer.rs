@@ -623,7 +623,8 @@ mod tests {
             if line.trim().is_empty() {
                 continue;
             }
-            for event in watcher.parse_entry_for_test(0, line).expect("watcher parses writer output")
+            for event in
+                watcher.parse_entry_for_test(0, line).expect("watcher parses writer output")
             {
                 kinds.push(event.entry_type);
             }

@@ -109,7 +109,11 @@ impl AntiGravityAgent {
             ))
         })?;
 
-        if !value.get("token").and_then(|t| t.as_str()).is_some_and(|t| !t.trim().is_empty()) {
+        if !value
+            .get("token")
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| !t.trim().is_empty())
+        {
             return Err(AgentError::CredentialCopyFailed(format!(
                 "AntiGravity OAuth token at {:?} has no non-empty `token` field; \
                  run `agy` once and sign in to populate it",

@@ -395,7 +395,11 @@ fn verify_unsupported_extra_pieces_reported_honestly() {
         outcome.unsupported
     );
     // The supported piece still translates.
-    assert_eq!(outcome.mcp_servers.len(), 1, "MCP is hostable and must apply");
+    assert_eq!(
+        outcome.mcp_servers.len(),
+        1,
+        "MCP is hostable and must apply"
+    );
 }
 
 /// CU5: the Cursor GUI shares the CLI's native surfaces, so an Extra

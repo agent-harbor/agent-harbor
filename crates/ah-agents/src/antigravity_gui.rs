@@ -443,10 +443,9 @@ fn extract_conversation_id(output: &str) -> Option<String> {
         }
     }
 
-    let uuid = Regex::new(
-        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
-    )
-    .ok()?;
+    let uuid =
+        Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+            .ok()?;
     uuid.find(output).map(|m| m.as_str().to_string())
 }
 
@@ -514,7 +513,11 @@ impl AntigravityGuiAgent {
         let mut cmd = tokio::process::Command::new(&binary);
         // A wrapper named `agy` needs the `agentapi` subcommand; a binary that
         // IS agentapi takes the command directly. Tests substitute the latter.
-        if binary.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("agy")) {
+        if binary
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("agy"))
+        {
             cmd.arg("agentapi");
         }
         cmd.args(args);
@@ -723,7 +726,11 @@ impl AgentExecutor for AntigravityGuiAgent {
             .unwrap_or_else(|| PathBuf::from("agy"));
 
         let mut cmd = tokio::process::Command::new(&binary);
-        if binary.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("agy")) {
+        if binary
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("agy"))
+        {
             cmd.arg("agentapi");
         }
         cmd.arg("get-conversation-metadata").arg(&conversation_id);

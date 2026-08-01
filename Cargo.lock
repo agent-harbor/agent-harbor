@@ -1184,6 +1184,7 @@ dependencies = [
  "clap_complete",
  "colored",
  "config-core",
+ "core-foundation 0.10.1",
  "crossbeam-channel",
  "crossterm 0.28.1",
  "dirs 5.0.1",

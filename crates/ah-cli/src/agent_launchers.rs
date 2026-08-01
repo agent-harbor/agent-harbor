@@ -1575,7 +1575,11 @@ define_agent_launcher!(AmpArgs, AgentSoftware::Amp, "Launch Sourcegraph Amp agen
 // stringifies to `cursor-cli`, which the REST task executor emits as the
 // direct-launcher subcommand. Repointing `ah cursor` at the GUI would break
 // REST-spawned launches and silently change what an existing invocation runs.
-define_agent_launcher!(CursorArgs, AgentSoftware::CursorCli, "Launch Cursor CLI agent");
+define_agent_launcher!(
+    CursorArgs,
+    AgentSoftware::CursorCli,
+    "Launch Cursor CLI agent"
+);
 
 define_agent_launcher!(
     CursorGuiArgs,

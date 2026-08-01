@@ -49,12 +49,12 @@ Two properties of Cursor's handler shape this path:
   final submit is performed through desktop automation (`ah desktop key`).
 - **It rejects some prompts silently.** Any `.env` mention, several
   exfiltration patterns, and a ~10 kB URL cap cause the handler to do nothing
-  at all, with no error. Agent Harbor therefore *pre-checks* the prompt against
+  at all, with no error. Agent Harbor therefore _pre-checks_ the prompt against
   a mirror of those rules and routes rejected prompts to the typing fallback,
   rather than firing a deeplink that leaves the composer empty.
 
 The `workspace=` parameter is an undocumented routing hint matched on
-*basename*, and it falls back to the current window on no-match. It is an
+_basename_, and it falls back to the current window on no-match. It is an
 optimization only — never the isolation mechanism.
 
 Focus is re-verified immediately before the submit: focus can move between

@@ -9,7 +9,7 @@ SQLite trajectory stores). Nothing here is taken from vendor documentation;
 > [!IMPORTANT]
 > An earlier revision of the AntiGravity integration assumed sessions lived at
 > `~/.antigravity/sessions/<session-id>/transcript.jsonl`. **That directory does
-> not exist in any `agy` installation.** `agy` keeps *all* of its state under
+> not exist in any `agy` installation.** `agy` keeps _all_ of its state under
 > `~/.gemini/`. The corrected locations are below.
 
 ## On-disk layout
@@ -17,18 +17,18 @@ SQLite trajectory stores). Nothing here is taken from vendor documentation;
 `agy` stores nothing under `~/.antigravity`. Everything lives beneath
 `~/.gemini`:
 
-| Path | Role |
-|------|------|
-| `~/.gemini/antigravity-cli/antigravity-oauth-token` | Credentials (see below) |
-| `~/.gemini/antigravity-cli/history.jsonl` | Cross-conversation prompt history |
-| `~/.gemini/antigravity-cli/conversations/<conversation-id>.db` | SQLite trajectory store (authoritative) |
-| `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` | Plain-text transcript mirror (what AH parses) |
-| `~/.gemini/antigravity-cli/cache/onboarding.json` | Onboarding completion flags |
-| `~/.gemini/config/config.json` | User settings (`{"userSettings": {...}}`) |
-| `~/.gemini/config/mcp_config.json` | MCP server registrations |
-| `~/.gemini/config/projects/<project-uuid>.json`, `~/.gemini/projects.json` | Project registry (shared with the Antigravity GUI) |
+| Path                                                                                        | Role                                               |
+| ------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `~/.gemini/antigravity-cli/antigravity-oauth-token`                                         | Credentials (see below)                            |
+| `~/.gemini/antigravity-cli/history.jsonl`                                                   | Cross-conversation prompt history                  |
+| `~/.gemini/antigravity-cli/conversations/<conversation-id>.db`                              | SQLite trajectory store (authoritative)            |
+| `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` | Plain-text transcript mirror (what AH parses)      |
+| `~/.gemini/antigravity-cli/cache/onboarding.json`                                           | Onboarding completion flags                        |
+| `~/.gemini/config/config.json`                                                              | User settings (`{"userSettings": {...}}`)          |
+| `~/.gemini/config/mcp_config.json`                                                          | MCP server registrations                           |
+| `~/.gemini/config/projects/<project-uuid>.json`, `~/.gemini/projects.json`                  | Project registry (shared with the Antigravity GUI) |
 
-`<conversation-id>` is a v4 UUID. It is *not* derived from the working
+`<conversation-id>` is a v4 UUID. It is _not_ derived from the working
 directory — unlike Claude Code or Grok, `agy` does not encode the cwd into the
 session path. The cwd association is recorded inside the trajectory instead
 (`history.jsonl` carries a `workspace` field per prompt).
@@ -104,50 +104,56 @@ supported, stable-enough surface and is what the watcher and writer target.
 One JSON object per line, appended in step order. Full key set observed across
 44,481 entries:
 
-| Key | Presence | Type | Notes |
-|-----|----------|------|-------|
-| `step_index` | always | integer | Monotonic per conversation; **the only correlation handle** |
-| `source` | always | string | `SYSTEM` \| `MODEL` \| `USER_EXPLICIT` |
-| `type` | always | string | See the type table below |
-| `status` | always | string | `DONE` \| `RUNNING` |
-| `created_at` | always | string | RFC 3339, UTC (`2026-07-21T03:53:31Z`) |
-| `content` | 39,768 / 44,481 | string | Free text; shape varies by `type` |
-| `tool_calls` | 7,909 | array | Only on `PLANNER_RESPONSE` |
-| `thinking` | 1,001 | string | Only on `PLANNER_RESPONSE` |
-| `truncated_fields` | 1,903 | array | Names of fields elided for length |
-| `error` | 35 | string | Only on `ERROR_MESSAGE` |
+| Key                | Presence        | Type    | Notes                                                       |
+| ------------------ | --------------- | ------- | ----------------------------------------------------------- |
+| `step_index`       | always          | integer | Monotonic per conversation; **the only correlation handle** |
+| `source`           | always          | string  | `SYSTEM` \| `MODEL` \| `USER_EXPLICIT`                      |
+| `type`             | always          | string  | See the type table below                                    |
+| `status`           | always          | string  | `DONE` \| `RUNNING`                                         |
+| `created_at`       | always          | string  | RFC 3339, UTC (`2026-07-21T03:53:31Z`)                      |
+| `content`          | 39,768 / 44,481 | string  | Free text; shape varies by `type`                           |
+| `tool_calls`       | 7,909           | array   | Only on `PLANNER_RESPONSE`                                  |
+| `thinking`         | 1,001           | string  | Only on `PLANNER_RESPONSE`                                  |
+| `truncated_fields` | 1,903           | array   | Names of fields elided for length                           |
+| `error`            | 35              | string  | Only on `ERROR_MESSAGE`                                     |
 
 #### `type` values (observed frequency)
 
-| `type` | Count | `source` | Meaning |
-|--------|-------|----------|---------|
-| `SYSTEM_MESSAGE` | 27,367 | SYSTEM | Injected context / prompt scaffolding |
-| `PLANNER_RESPONSE` | 8,908 | MODEL | Assistant turn; carries `content`, `thinking`, `tool_calls` |
-| `VIEW_FILE` | 2,479 | MODEL | Tool result — file read |
-| `RUN_COMMAND` | 2,108 | MODEL | Tool result — shell |
-| `GREP_SEARCH` | 1,517 | MODEL | Tool result — grep |
-| `GENERIC` | 1,000 | MODEL | Tool result — unclassified |
-| `CODE_ACTION` | 480 | MODEL | Tool result — edit applied |
-| `LIST_DIRECTORY` | 190 | MODEL | Tool result — directory listing |
-| `USER_INPUT` | 122 | USER_EXPLICIT | User turn |
-| `CHECKPOINT` | 116 | SYSTEM | Context-truncation summary |
-| `CONVERSATION_HISTORY` | 86 | SYSTEM | Prior-conversation digest |
-| `ERROR_MESSAGE` | 36 | SYSTEM | Tool/model error, with `error` |
-| `FIND` | 35 | MODEL | Tool result — find-by-name |
-| `INVOKE_SUBAGENT` | 28 | MODEL | Sub-agent dispatch |
-| `SEARCH_WEB` | 7 | MODEL | Tool result — web search |
-| `ASK_QUESTION` | 1 | MODEL | Agent question to the user |
-| `READ_URL_CONTENT` | 1 | MODEL | Tool result — URL fetch |
+| `type`                 | Count  | `source`      | Meaning                                                     |
+| ---------------------- | ------ | ------------- | ----------------------------------------------------------- |
+| `SYSTEM_MESSAGE`       | 27,367 | SYSTEM        | Injected context / prompt scaffolding                       |
+| `PLANNER_RESPONSE`     | 8,908  | MODEL         | Assistant turn; carries `content`, `thinking`, `tool_calls` |
+| `VIEW_FILE`            | 2,479  | MODEL         | Tool result — file read                                     |
+| `RUN_COMMAND`          | 2,108  | MODEL         | Tool result — shell                                         |
+| `GREP_SEARCH`          | 1,517  | MODEL         | Tool result — grep                                          |
+| `GENERIC`              | 1,000  | MODEL         | Tool result — unclassified                                  |
+| `CODE_ACTION`          | 480    | MODEL         | Tool result — edit applied                                  |
+| `LIST_DIRECTORY`       | 190    | MODEL         | Tool result — directory listing                             |
+| `USER_INPUT`           | 122    | USER_EXPLICIT | User turn                                                   |
+| `CHECKPOINT`           | 116    | SYSTEM        | Context-truncation summary                                  |
+| `CONVERSATION_HISTORY` | 86     | SYSTEM        | Prior-conversation digest                                   |
+| `ERROR_MESSAGE`        | 36     | SYSTEM        | Tool/model error, with `error`                              |
+| `FIND`                 | 35     | MODEL         | Tool result — find-by-name                                  |
+| `INVOKE_SUBAGENT`      | 28     | MODEL         | Sub-agent dispatch                                          |
+| `SEARCH_WEB`           | 7      | MODEL         | Tool result — web search                                    |
+| `ASK_QUESTION`         | 1      | MODEL         | Agent question to the user                                  |
+| `READ_URL_CONTENT`     | 1      | MODEL         | Tool result — URL fetch                                     |
 
 #### `tool_calls` shape
 
 ```json
-{"name": "grep_search",
- "args": {"Query": "\"state_vm.nim\"", "CaseInsensitive": "true",
-          "IsRegex": "false", "MatchPerLine": "false",
-          "SearchPath": "\"/abs/path\"",
-          "toolAction": "\"Finding state_vm.nim\"",
-          "toolSummary": "\"Find state_vm.nim\""}}
+{
+  "name": "grep_search",
+  "args": {
+    "Query": "\"state_vm.nim\"",
+    "CaseInsensitive": "true",
+    "IsRegex": "false",
+    "MatchPerLine": "false",
+    "SearchPath": "\"/abs/path\"",
+    "toolAction": "\"Finding state_vm.nim\"",
+    "toolSummary": "\"Find state_vm.nim\""
+  }
+}
 ```
 
 Two properties matter for the adapter:
@@ -193,11 +199,11 @@ so a forked/replayed session does not accumulate stale clocks.
 Created At: 2026-07-17T14:59:59+03:00
 Completed At: 2026-07-17T14:59:59+03:00
 
-				The command completed successfully.
-				Stdout:
-				<stdout>
-				Stderr:
-				<stderr>
+    The command completed successfully.
+    Stdout:
+    <stdout>
+    Stderr:
+    <stderr>
 ```
 
 Leading tabs are literal. `Completed At:` is the terminal-state marker — it is
@@ -209,7 +215,7 @@ absent (or `unspecified`) while `status` is `RUNNING`.
 exactly two keys:
 
 ```json
-{"auth_method": "...", "token": "..."}
+{ "auth_method": "...", "token": "..." }
 ```
 
 There is no `auth.json`, and the binary exposes no `AGY_API_KEY` /
@@ -225,20 +231,20 @@ plus one **undocumented** subcommand, `agentapi` (below).
 
 Session-relevant flags:
 
-| Flag | Effect |
-|------|--------|
-| `-p`, `--print`, `--prompt` | Run one prompt non-interactively and print the response |
-| `--output-format` | Output format for print mode: `text` (default), `json`, `stream-json` |
-| `--print-timeout` | Timeout for print mode (default `5m0s`) |
-| `-i`, `--prompt-interactive` | Seed the TUI with an opening prompt and continue interactively |
-| `-c`, `--continue` | Continue the most recent conversation |
-| `--conversation <ID>` | Resume a conversation by id |
-| `--project <ID>`, `--new-project` | Bind the session to a project |
-| `--model <ID>` | Model for the session (`agy models` lists the catalog) |
-| `--effort` | Reasoning effort (`low|medium|high`) |
-| `--dangerously-skip-permissions` | Auto-approve tool permission prompts |
-| `--add-dir` | Add a directory to the workspace (repeatable) |
-| `--sandbox` | Run with terminal restrictions |
+| Flag                              | Effect                                                                |
+| --------------------------------- | --------------------------------------------------------------------- | ------ | ------ |
+| `-p`, `--print`, `--prompt`       | Run one prompt non-interactively and print the response               |
+| `--output-format`                 | Output format for print mode: `text` (default), `json`, `stream-json` |
+| `--print-timeout`                 | Timeout for print mode (default `5m0s`)                               |
+| `-i`, `--prompt-interactive`      | Seed the TUI with an opening prompt and continue interactively        |
+| `-c`, `--continue`                | Continue the most recent conversation                                 |
+| `--conversation <ID>`             | Resume a conversation by id                                           |
+| `--project <ID>`, `--new-project` | Bind the session to a project                                         |
+| `--model <ID>`                    | Model for the session (`agy models` lists the catalog)                |
+| `--effort`                        | Reasoning effort (`low                                                | medium | high`) |
+| `--dangerously-skip-permissions`  | Auto-approve tool permission prompts                                  |
+| `--add-dir`                       | Add a directory to the workspace (repeatable)                         |
+| `--sandbox`                       | Run with terminal restrictions                                        |
 
 There is **no** `--non-interactive` flag (the headless switch is `--print`) and
 no endpoint override of any kind: no `--api-base-url`, and the binary carries
@@ -280,7 +286,7 @@ confined to one module and gated on a tested-version allowlist.
 ## Open questions
 
 - The protobuf field numbering above is derived from wire-format inspection of
-  one `agy` version. It is sufficient to *locate* the transcript mirror but is
+  one `agy` version. It is sufficient to _locate_ the transcript mirror but is
   not a stable parsing contract; treat any direct `.db` consumption as
   unsupported until Google publishes a descriptor.
 - `has_subtrajectory` / `parent_references` model sub-agent trajectories. The

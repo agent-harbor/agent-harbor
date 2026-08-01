@@ -279,10 +279,13 @@ async fn run_desktop_verb(args: &[&str]) -> Result<(), String> {
     }
     cmd.stdin(Stdio::null());
 
-    let output = cmd
-        .output()
-        .await
-        .map_err(|e| format!("failed to run `{} desktop {}`: {e}", ah_bin.display(), args[0]))?;
+    let output = cmd.output().await.map_err(|e| {
+        format!(
+            "failed to run `{} desktop {}`: {e}",
+            ah_bin.display(),
+            args[0]
+        )
+    })?;
 
     if output.status.success() {
         Ok(())
@@ -347,7 +350,10 @@ mod tests {
     #[test]
     fn empty_document_falls_back_to_title() {
         let workspace = Path::new("/work/repo");
-        assert!(!window_matches_workspace(&window(Some(""), "other"), workspace));
+        assert!(!window_matches_workspace(
+            &window(Some(""), "other"),
+            workspace
+        ));
         assert!(window_matches_workspace(
             &window(Some(""), "repo — /work/repo"),
             workspace

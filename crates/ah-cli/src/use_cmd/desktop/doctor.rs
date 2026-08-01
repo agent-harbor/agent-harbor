@@ -815,7 +815,10 @@ fn build_macos_report() -> CapabilityReport {
     }];
 
     capabilities.push(gated("tree.read", "AXUIElement accessibility tree"));
-    capabilities.push(gated("tree.write", "AXUIElement actions (press, confirm, focus)"));
+    capabilities.push(gated(
+        "tree.write",
+        "AXUIElement actions (press, confirm, focus)",
+    ));
     capabilities.push(gated("input.keyboard", "CGEvent keyboard synthesis"));
     capabilities.push(gated("input.pointer", "CGEvent pointer synthesis"));
 
@@ -846,8 +849,7 @@ fn build_macos_report() -> CapabilityReport {
         requires: vec!["screen-recording-permission".to_string()],
         reason_code: None,
         details: Some(
-            "screencapture(1); Screen Recording is a distinct grant from Accessibility"
-                .to_string(),
+            "screencapture(1); Screen Recording is a distinct grant from Accessibility".to_string(),
         ),
     });
 

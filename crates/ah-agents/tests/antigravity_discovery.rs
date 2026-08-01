@@ -125,7 +125,10 @@ fn verify_capability_model_reports_gui_agent_facets() {
     let gui = AgentSoftware::Antigravity;
 
     // A GUI agent has no ACP transport and no session file AH can watch.
-    assert!(!gui.supports_acp(), "the GUI is driven through agentapi, not ACP");
+    assert!(
+        !gui.supports_acp(),
+        "the GUI is driven through agentapi, not ACP"
+    );
     assert!(!gui.has_session_watcher());
     assert!(!gui.has_session_writer());
 

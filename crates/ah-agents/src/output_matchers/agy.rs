@@ -234,7 +234,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn test_antigravity_output_matcher_tool_starts() {
         let matcher = AntiGravityOutputMatcher::new();
