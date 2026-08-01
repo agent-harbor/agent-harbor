@@ -239,6 +239,17 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@agent-harbor/workflow-sdk@workspace:packages/workflow-sdk":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/workflow-sdk@workspace:packages/workflow-sdk"
+  dependencies:
+    "@types/node": "npm:^24.10.1"
+    commander: "npm:^13.1.0"
+    typescript: "npm:5.9.3"
+    zod: "npm:^4.1.13"
+  languageName: unknown
+  linkType: soft
+
 "@agentclientprotocol/sdk@npm:^0.8.0":
   version: 0.8.0
   resolution: "@agentclientprotocol/sdk@npm:0.8.0"

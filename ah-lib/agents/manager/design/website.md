@@ -5,8 +5,8 @@ You are orchestrating a website design process. The developer has requested a we
 ## Workflow Instructions
 
 1. **Concurrent Exploration**: Spawn multiple implementation agents concurrently. Assign each agent a distinct visual style or aesthetic mood board based on the developer's brief (e.g., Glassmorphism Future, Brutalist Archive, Holographic Matrix, Deep-Tech Minimalist).
-2. **Pure Code Prototyping**: Instruct the implementation agents to build the prototypes using pure HTML and vanilla CSS. 
-   - Avoid component libraries or rigid frameworks initially, so the agents are fully unconstrained. 
+2. **Pure Code Prototyping**: Instruct the implementation agents to build the prototypes using pure HTML and vanilla CSS.
+   - Avoid component libraries or rigid frameworks initially, so the agents are fully unconstrained.
    - Avoid generic placeholders (like "lorem ipsum"). Provide contextually relevant, "diegetic" copy based on the project's specs to ensure the typography and layout are evaluated realistically.
 3. **Agentic Visual Iteration**: Do not rely on blind rigid loops (which are stateless and prone to false convergence). Instead, implement an agentic iteration loop:
    - Have the implementation agents use headless browsers to take screenshots of their rendered HTML pages.

@@ -19,7 +19,8 @@
       "js-libs/milestones-file",
       "js-libs/plugin-host",
       "ide-plugins/vscode",
-      "platform"
+      "platform",
+      "packages/workflow-sdk"
     ]
   },
   "scripts": {

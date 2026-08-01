@@ -4963,7 +4963,8 @@ test-vault-pki: identity-services-start
 # workspace's `tsconfig.json` (cwd = the workspace dir) — no
 # PATH dependency, no yarn shell wrapper.
 build-loop-driver:
-    if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ]; then yarn install --immutable; fi
+    if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ] || [ ! -e node_modules/@agent-harbor/workflow-sdk ]; then yarn install --immutable; fi
+    cd packages/workflow-sdk && node ../../node_modules/typescript/bin/tsc
     cd ah-lib && node ../node_modules/typescript/bin/tsc
     cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc
     cd js-libs/milestones-file && node ../../node_modules/typescript/bin/tsc

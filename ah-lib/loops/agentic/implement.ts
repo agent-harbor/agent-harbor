@@ -1,3 +1,8 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -52,18 +57,19 @@ const rawAgent = typeof args['agent'] === 'string' ? args['agent'] : 'gemini-1.5
 
 // Map agent to default model
 let agent = rawAgent;
-if (agent === 'gemini' || agent === 'gemini-pro' || agent === 'pro') agent = 'gemini-1.5-pro-preview-0409';
+if (agent === 'gemini' || agent === 'gemini-pro' || agent === 'pro')
+  agent = 'gemini-1.5-pro-preview-0409';
 else if (agent === 'gemini-flash' || agent === 'flash') agent = 'gemini-1.5-flash-preview-0514';
 else if (agent === 'claude' || agent === 'sonnet') agent = 'claude-3-5-sonnet-20240620';
 else if (agent === 'opus') agent = 'claude-3-opus-20240229';
 else if (agent === 'haiku') agent = 'claude-3-haiku-20240307';
 
 const pinAgent = args['pin-agent'];
-const agentPolicy = pinAgent 
+const agentPolicy = pinAgent
   ? `It is **pinned** (\`--pin-agent\`): use \`${agent}\` for every role — any \`--agent\` override is ignored (\`AH_FORCE_AGENT\` enforces this).`
   : "Only pass `--agent <name>` for a different agent, and only if the user's instructions explicitly ask for one in a given role.";
 
-const workspace = repoRoot; 
+const workspace = repoRoot;
 
 if (isDryRun) {
   const workflowPath = path.join(repoRoot, 'ah-lib/workflows/subagent-milestone-execution.md');
@@ -74,7 +80,7 @@ if (isDryRun) {
 
   const raw = fs.readFileSync(workflowPath, 'utf8');
   const body = extractFencedPrompt(raw);
-  
+
   if (!body) {
     console.error(`No fenced prompt block found under ## Prompt in ${workflowPath}`);
     process.exit(1);
@@ -86,13 +92,13 @@ if (isDryRun) {
     .replaceAll('${agent}', agent)
     .replaceAll('${agent_policy}', agentPolicy);
 
-  console.log("Outer loop mode: agentic");
+  console.log('Outer loop mode: agentic');
   console.log(`Driver execution location: ${workspace}`);
-  console.log("@dry-run-prompt");
+  console.log('@dry-run-prompt');
   console.log(substituted);
-  console.log("@end-dry-run-prompt");
+  console.log('@end-dry-run-prompt');
   process.exit(0);
 }
 
 // TODO: Handle active execution here
-console.log("Executing agentic loop... (placeholder)");
+console.log('Executing agentic loop... (placeholder)');

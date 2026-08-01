@@ -1,3 +1,8 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import { Workflow } from '@agent-harbor/workflow-sdk';
 
 const researchWorkflow = new Workflow({
@@ -35,8 +40,10 @@ if (args.service) forwardedArgs.push(`--service=${args.service}`);
 if (args.all) forwardedArgs.push(`--all`);
 if (args.withAgents) forwardedArgs.push(`--with-agents`);
 if (args.onlyAgents) forwardedArgs.push(`--only-agents`);
-if (args.include && args.include.length > 0) args.include.forEach((i: string) => forwardedArgs.push(`--include=${i}`));
-if (args.exclude && args.exclude.length > 0) args.exclude.forEach((e: string) => forwardedArgs.push(`--exclude=${e}`));
+if (args.include && args.include.length > 0)
+  args.include.forEach((i: string) => forwardedArgs.push(`--include=${i}`));
+if (args.exclude && args.exclude.length > 0)
+  args.exclude.forEach((e: string) => forwardedArgs.push(`--exclude=${e}`));
 if (args.allowLogin) forwardedArgs.push(`--allow-login`);
 if (args.model) forwardedArgs.push(`--model=${args.model}`);
 if (args.browserProfile) forwardedArgs.push(`--browser-profile=${args.browserProfile}`);
@@ -48,12 +55,12 @@ if (args.noAutoHalt) forwardedArgs.push(`--no-auto-halt`);
 if (args.json) forwardedArgs.push(`--json`);
 if (args.verbose) forwardedArgs.push(`--verbose`);
 if (args.attachBundle && args.attachBundle.length > 0) {
-    args.attachBundle.forEach((b: string) => forwardedArgs.push(`--attach-bundle=${b}`));
+  args.attachBundle.forEach((b: string) => forwardedArgs.push(`--attach-bundle=${b}`));
 }
 
 if (args.question) {
-    let q = Array.isArray(args.question) ? args.question.join(' ') : args.question;
-    forwardedArgs.push(`"${q.replace(/"/g, '\\"')}"`);
+  let q = Array.isArray(args.question) ? args.question.join(' ') : args.question;
+  forwardedArgs.push(`"${q.replace(/"/g, '\\"')}"`);
 }
 
 const argsString = forwardedArgs.join(' ');

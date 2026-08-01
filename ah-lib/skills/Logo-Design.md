@@ -6,6 +6,7 @@
 ## 1. The Core Philosophy (Diegetic Design)
 
 When designing logos (especially for deep-tech or narrative-driven projects), agents should conceptualize the logo as a **physical or diegetic artifact** rather than a flat graphic.
+
 - Does it represent a UI readout? A physical stamp? A hardware seal?
 - Design with structural geometry instead of overly complex SVG paths.
 - Ensure the logo uses `currentColor` or standard CSS custom properties so it can be themed externally.
@@ -13,7 +14,7 @@ When designing logos (especially for deep-tech or narrative-driven projects), ag
 ## 2. The Recommended Stack
 
 1. **Generation**: Use code-heavy models (e.g., Claude 3.5 Sonnet / Claude Opus / Codex) to generate the raw `logo.svg`.
-2. **Contextual Presentation**: *Never* generate an SVG in isolation. The agent must concurrently generate a `preview.html` file that embeds the SVG and displays it:
+2. **Contextual Presentation**: _Never_ generate an SVG in isolation. The agent must concurrently generate a `preview.html` file that embeds the SVG and displays it:
    - At multiple scales (e.g., 16px, 24px, 48px, 120px, 320px).
    - In both Light and Dark modes (using CSS media queries or class toggles).
    - In realistic contexts (e.g., a mock navigation bar, a footer stamp, or an app icon).
@@ -22,6 +23,7 @@ When designing logos (especially for deep-tech or narrative-driven projects), ag
 ## 3. The Iteration Loop (Screenshot-Driven)
 
 If visual refinement is necessary:
+
 1. Generate the `logo.svg` and `preview.html`.
 2. Use **Playwright MCP** or a Headless Chrome wrapper to take a screenshot of `preview.html` at specific viewport sizes.
 3. Pass the screenshot to a **Visual Design Reviewer sub-agent**.
@@ -29,11 +31,12 @@ If visual refinement is necessary:
 5. The generator model implements the fixes in the SVG coordinates and CSS.
 6. Repeat until the reviewer scores the design 10/10.
 
-*Note: If the Playwright server hangs or is unavailable in the environment, fallback to static structural validation (checking XML validity, CSS balance, and numerical geometry limits in the code).*
+_Note: If the Playwright server hangs or is unavailable in the environment, fallback to static structural validation (checking XML validity, CSS balance, and numerical geometry limits in the code)._
 
 ## 4. Multi-Agent Competitions
 
 When exploring early concepts, rely on a multi-agent competition:
+
 1. Spawn 3-5 subagents using Agent Harbor tooling (e.g., dispatching concurrent `ah <agent>` jobs with different models).
 2. Provide open-ended prompts to foster maximum creativity (or constrain them to a specific shape).
 3. Require each agent to output into isolated subdirectories (e.g., `logos/model-a/`, `logos/model-b/`).

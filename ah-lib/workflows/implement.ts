@@ -1,6 +1,9 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import { Workflow } from '@agent-harbor/workflow-sdk';
-import * as fs from 'fs';
-import * as path from 'path';
 
 // Define the `/implement` workflow
 const implementWorkflow = new Workflow({
@@ -9,7 +12,7 @@ const implementWorkflow = new Workflow({
 });
 
 // Configure options and file-completion hooks
-implementWorkflow.addOption('--file <path>', 'Path to milestones file', async (current: string) => {
+implementWorkflow.addOption('--file <path>', 'Path to milestones file', async (_current: string) => {
   return ['plan.milestones.org'];
 });
 
@@ -17,7 +20,10 @@ implementWorkflow.addArgument('milestones', 'Milestones to implement (e.g., M1, 
 implementWorkflow.addArgument('guidance', 'Extra guidance for a single-milestone run');
 
 implementWorkflow.addOption('--loop <mode>', 'Outer-loop mode (rigid|smart|agentic|program)');
-implementWorkflow.addOption('--milestone-strategy <strategy>', 'Inner strategy (single|backlog|auto)');
+implementWorkflow.addOption(
+  '--milestone-strategy <strategy>',
+  'Inner strategy (single|backlog|auto)',
+);
 implementWorkflow.addOption('--agent <name>', 'Specific agent to use');
 implementWorkflow.addOption('--working-copy <mode>', 'Working copy mode (in-place|branch|share)');
 implementWorkflow.addOption('--pin-agent', 'Force the agent for all roles');

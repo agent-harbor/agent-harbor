@@ -213,6 +213,8 @@ async fn run() -> Result<()> {
         Some(Commands::Research(_)) => true,
         Some(Commands::Spec(_)) => true,
         Some(Commands::Plan(_)) => true,
+        Some(Commands::Exec(_)) => true,
+        Some(Commands::Design(_)) => true,
         // browser-profiles reads cookie databases which produces debug output
         Some(Commands::BrowserProfiles(_)) => true,
         // browser automation lifecycle/doctor checks may launch Electron.
@@ -564,6 +566,13 @@ async fn run() -> Result<()> {
         Some(Commands::Research(args)) => args.run(&config_result.config, &ah_lib).await,
         Some(Commands::Spec(args)) => args.run(&config_result.config, &ah_lib).await,
         Some(Commands::Plan(args)) => args.run(&config_result.config, &ah_lib).await,
+        Some(Commands::Exec(args)) => {
+            let repo_root =
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            args.clone().run(&repo_root, &config_result.config).await
+        }
+        Some(Commands::Design(args)) => args.run(&config_result.config).await,
+
         Some(Commands::ShowSandboxExecution(args)) => args.run().await,
         Some(Commands::Tui(args)) => {
             args.run(

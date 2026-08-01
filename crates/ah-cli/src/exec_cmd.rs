@@ -1,3 +1,6 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use ah_domain_types::NodejsInterpreter;
 use anyhow::{Context, Result};
 use clap::Args;
@@ -27,8 +30,18 @@ impl ExecArgs {
         repo_root: &std::path::Path,
         config: &crate::config::Config,
     ) -> Result<()> {
-        let mut script_path =
-            repo_root.join("ah-lib").join("dist").join("workflows").join(format!("{}.js", self.workflow));
+        let mut script_path = repo_root
+            .join("ah-lib")
+            .join("dist")
+            .join("workflows")
+            .join(format!("{}.js", self.workflow));
+            
+        if !script_path.exists() {
+            script_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../ah-lib/dist/workflows")
+                .join(format!("{}.js", self.workflow));
+        }
+        
         if !script_path.exists() {
             // fallback for full path
             script_path = std::path::PathBuf::from(&self.workflow);
@@ -42,13 +55,13 @@ impl ExecArgs {
         let target = self.rest.client_or_start_local_daemon(config).await?;
         let base_url = target.base_url();
         let api_url = base_url.to_string();
-        
+
         let mut sdk_url = base_url.clone();
         if !sdk_url.path().ends_with("/api/v1/") && !sdk_url.path().ends_with("/api/v1") {
             sdk_url = sdk_url.join("api/v1").unwrap();
         }
         let sdk_url_str = sdk_url.to_string();
-        
+
         // Extract the API key or Bearer token from the resolved AuthConfig
         let auth_token = match &target.rest_client().auth().method {
             ah_rest_client::AuthMethod::ApiKey(token) => token.clone(),

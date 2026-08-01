@@ -1,3 +1,8 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import { Workflow } from '@agent-harbor/workflow-sdk';
 
 const specWorkflow = new Workflow({
@@ -40,9 +45,13 @@ if (action === 'new') {
   specWorkflow.emitRunScript(`ah-lib/dist/loops/rigid/spec-new.js ${argsString}`.trim());
 } else if (action === 'refine') {
   if (options['review-only'] || options.reviewOnly) {
-    specWorkflow.emitRunScript(`ah-lib/dist/loops/subcommands/spec-review-only.js ${argsString}`.trim());
+    specWorkflow.emitRunScript(
+      `ah-lib/dist/loops/subcommands/spec-review-only.js ${argsString}`.trim(),
+    );
   } else if (options['apply-findings'] || options.applyFindings) {
-    specWorkflow.emitRunScript(`ah-lib/dist/loops/subcommands/spec-apply-findings.js ${argsString}`.trim());
+    specWorkflow.emitRunScript(
+      `ah-lib/dist/loops/subcommands/spec-apply-findings.js ${argsString}`.trim(),
+    );
   } else if (options.loop === 'rigid') {
     specWorkflow.emitRunScript(`ah-lib/dist/loops/rigid/spec-refine.js ${argsString}`.trim());
   } else if (options.loop === 'smart') {

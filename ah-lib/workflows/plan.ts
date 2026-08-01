@@ -1,3 +1,8 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import { Workflow } from '@agent-harbor/workflow-sdk';
 
 const planWorkflow = new Workflow({
@@ -50,7 +55,7 @@ if (args.browserProfile) forwardedArgs.push(`--browser-profile=${args.browserPro
 if (args.timeout) forwardedArgs.push(`--timeout=${args.timeout}`);
 if (args.parallelTracks) forwardedArgs.push(`--parallel-tracks`);
 if (args.tracks && args.tracks.length > 0) {
-    args.tracks.forEach((t: string) => forwardedArgs.push(`--tracks=${t}`));
+  args.tracks.forEach((t: string) => forwardedArgs.push(`--tracks=${t}`));
 }
 if (args.stream) forwardedArgs.push(`--stream`);
 if (args.noStream) forwardedArgs.push(`--no-stream`);
@@ -62,7 +67,7 @@ if (args.dryRun) forwardedArgs.push(`--dry-run`);
 // Support multiple --related-spec (commander may pass an array or string)
 if (args.relatedSpec) {
   if (Array.isArray(args.relatedSpec)) {
-    args.relatedSpec.forEach(rs => forwardedArgs.push(`--related-spec=${rs}`));
+    args.relatedSpec.forEach((rs: string) => forwardedArgs.push(`--related-spec=${rs}`));
   } else {
     forwardedArgs.push(`--related-spec=${args.relatedSpec}`);
   }
@@ -70,11 +75,11 @@ if (args.relatedSpec) {
 if (args.directory) forwardedArgs.push(`--directory=${args.directory}`);
 if (args.force) forwardedArgs.push(`--force`);
 if (args.goal) {
-    // If it's an array of positional args, join them. 
-    // In commander, defined arguments are passed directly. Wait, I should just take `process.argv.slice(2)` and grab trailing strings.
-    // Actually, commander gives `args.goal`.
-    let goal = Array.isArray(args.goal) ? args.goal.join(' ') : args.goal;
-    forwardedArgs.push(`"${goal.replace(/"/g, '\\"')}"`);
+  // If it's an array of positional args, join them.
+  // In commander, defined arguments are passed directly. Wait, I should just take `process.argv.slice(2)` and grab trailing strings.
+  // Actually, commander gives `args.goal`.
+  let goal = Array.isArray(args.goal) ? args.goal.join(' ') : args.goal;
+  forwardedArgs.push(`"${goal.replace(/"/g, '\\"')}"`);
 }
 
 const argsString = forwardedArgs.join(' ');

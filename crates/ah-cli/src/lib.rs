@@ -29,9 +29,11 @@ pub mod config;
 pub mod config_commands;
 pub mod credentials;
 pub mod daemon;
+pub mod design_cmd;
 pub(crate) mod display_session;
 pub mod editor;
 pub mod editor_mux;
+pub mod exec_cmd;
 pub mod enroll;
 pub mod executor;
 pub mod extras;
@@ -257,6 +259,8 @@ pub enum Commands {
     Spec(spec::SpecArgs),
     /// Generate a milestone plan from specs and features
     Plan(plan::PlanArgs),
+    Exec(exec_cmd::ExecArgs),
+    Design(design_cmd::DesignArgs),
     ShowSandboxExecution(show_execution::ShowExecArgs),
     Config {
         #[command(subcommand)]
@@ -613,6 +617,8 @@ impl Cli {
             Some(Commands::Research(_)) => {}
             Some(Commands::Spec(_)) => {}
             Some(Commands::Plan(_)) => {}
+            Some(Commands::Exec(_)) => {}
+            Some(Commands::Design(_)) => {}
             Some(Commands::ShowSandboxExecution(_)) => {}
             Some(Commands::Config { .. }) => {}
             Some(Commands::Onboard(_)) => {}
