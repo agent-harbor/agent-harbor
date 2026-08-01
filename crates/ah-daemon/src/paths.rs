@@ -193,7 +193,17 @@ pub fn control_socket_path_from_env_or_default() -> PathBuf {
 /// Ensure the parent directory of `path` exists with `0o700` permissions on
 /// Unix. Mirrors `ah_acp_bridge::ensure_uds_parent`. Errors are returned for
 /// directory creation failures; permission tightening is best-effort.
+///
+/// A Windows named-pipe endpoint (`\\.\pipe\<name>`, e.g. the value
+/// `ah_core::task_manager_wire::task_manager_socket_path` returns there) is NOT
+/// a filesystem path: its "parent" is the NPFS device root, which cannot be
+/// created and must not be touched. Such endpoints are recognised via
+/// [`ah_ipc::is_named_pipe_path`] and skipped, so callers can pass every IPC
+/// endpoint through this helper uniformly on both platforms.
 pub fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+    if ah_ipc::is_named_pipe_path(path) {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]

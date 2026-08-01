@@ -190,17 +190,16 @@ enum ResolvedTransport {
 }
 
 // `DaemonUpstream`, `parse_upstream`, `handle_daemon_connection`, and
-// `run_inline_acp_for_stream` are only consumed by the unix-gated ACP
-// bridging inside `daemon::runtime::run_unified_server` and its unix-only
-// tests below. Gate them to match.
-#[cfg(unix)]
+// `run_inline_acp_for_stream` are consumed by the ACP bridging inside
+// `daemon::runtime::run_unified_server`, which runs on every platform (the
+// accepted stream is an `ah_ipc::IpcStream`: a Unix socket on POSIX, a named
+// pipe on Windows), so they are cross-platform too.
 #[derive(Clone, Debug)]
 pub(crate) enum DaemonUpstream {
     WebSocket(String),
     Rest(String),
 }
 
-#[cfg(unix)]
 pub(crate) fn parse_upstream(remote: &str) -> DaemonUpstream {
     if remote.starts_with("http://") || remote.starts_with("https://") {
         DaemonUpstream::Rest(remote.to_string())
@@ -1302,7 +1301,6 @@ where
     Ok(())
 }
 
-#[cfg(unix)]
 pub(crate) async fn handle_daemon_connection<S>(
     stream: S,
     upstream: DaemonUpstream,
@@ -1342,7 +1340,6 @@ where
 /// per-connection ACP without a remote upstream should pass
 /// `--remote-server <local-REST-URL>` or run a foreground
 /// `ah acp server --daemonize=never`.
-#[cfg(unix)]
 pub(crate) async fn run_inline_acp_for_stream<S>(stream: S, _idle_timeout: u64) -> Result<()>
 where
     S: ah_ipc::IpcStream + 'static,

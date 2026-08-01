@@ -73,7 +73,16 @@ impl Drop for SocketCleanup {
     }
 }
 
+/// Create the parent directory of a listener path.
+///
+/// A Windows named-pipe endpoint (`\\.\pipe\<name>`) has no filesystem parent —
+/// its prefix is the NPFS device root — so it is recognised and skipped rather
+/// than fed to `create_dir_all`, which would fail. See
+/// [`ah_ipc::is_named_pipe_path`].
 fn ensure_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
+    if ah_ipc::is_named_pipe_path(path) {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
@@ -185,6 +194,7 @@ pub fn bind_paths(paths: Vec<PathBuf>) -> Result<PreBoundListeners> {
             let _ = std::fs::remove_file(&path);
         }
         let l = bind_ipc_listener_private(&path)
+            .map_err(|err| annotate_bind_error(&path, err))
             .with_context(|| format!("binding IPC listener {}", path.display()))?;
         #[cfg(unix)]
         if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
@@ -226,6 +236,44 @@ fn bind_ipc_listener_private(path: &std::path::Path) -> std::io::Result<IpcListe
 #[cfg(not(unix))]
 fn bind_ipc_listener_private(path: &std::path::Path) -> std::io::Result<IpcListener> {
     IpcListener::bind(path)
+}
+
+/// Turn an opaque platform bind failure into an actionable one.
+///
+/// The Windows named-pipe transport binds with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+/// which is how the daemon gets mutual exclusion for free: a second daemon
+/// asking for the same endpoint is rejected instead of silently stealing it
+/// (the Unix path has no equivalent — it unlinks the stale path and rebinds).
+/// The rejection surfaces as a bare `ERROR_ACCESS_DENIED` / "Access is denied.
+/// (os error 5)", which reads like a permissions problem and sends operators
+/// down the wrong path entirely. Name the actual cause instead: some live
+/// process already owns this endpoint. That most often means a daemon is
+/// running whose discovery beacon (PID file) was removed or does not match, so
+/// the client concluded it had to spawn a replacement.
+///
+/// Unix is unaffected — the annotation is Windows-only and the error value is
+/// returned untouched everywhere else.
+fn annotate_bind_error(path: &std::path::Path, err: std::io::Error) -> anyhow::Error {
+    #[cfg(windows)]
+    {
+        // `PermissionDenied` is what `ERROR_ACCESS_DENIED` maps to; `AlreadyExists`
+        // covers `ERROR_PIPE_BUSY`-shaped rejections from other pipe-creation paths.
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+        ) {
+            return anyhow::Error::new(err).context(format!(
+                "named pipe {} is already owned by a live process (Windows rejects a second \
+                 first-instance bind); a daemon is probably still running without a matching \
+                 PID file — stop it before starting another",
+                ah_ipc::to_pipe_name(path)
+            ));
+        }
+    }
+    // Only the Windows branch consults the path; keep the signature uniform so
+    // the call site does not need a `cfg`.
+    let _ = path;
+    anyhow::Error::new(err)
 }
 
 /// A bound listener paired with the handler that will dispatch its

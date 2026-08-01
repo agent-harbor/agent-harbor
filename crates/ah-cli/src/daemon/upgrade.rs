@@ -222,8 +222,6 @@ pub(crate) fn wait_for_activation_successor_ready(
 /// Best-effort by design: any failure is logged and swallowed. A daemon that
 /// cannot signal readiness must still serve, and an older launcher that never set
 /// the token must still be able to discover us via the PID file.
-// Only reached from the `#[cfg(unix)]` `run_unified_server` in `runtime.rs`.
-#[cfg(unix)]
 pub(crate) fn signal_readiness_if_requested() {
     let Some(token) = std::env::var_os(ah_daemon::client::READY_TOKEN_ENV) else {
         return;
@@ -369,10 +367,7 @@ pub(crate) fn validate_upgrade_before_drain() -> Result<()> {
     Ok(())
 }
 
-// The only test in this module (`readiness_signal_failure_log_does_not_expose_ready_token`)
-// exercises `signal_readiness_if_requested`, which is Unix-only — so the whole
-// test module (plus its trace-buffer / env-guard helpers) is unix-only too.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::env;

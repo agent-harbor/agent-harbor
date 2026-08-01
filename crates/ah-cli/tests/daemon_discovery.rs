@@ -16,8 +16,15 @@
 //! - C4 — `stale_socket_with_dead_pid_respawns`
 //! - C5 — satisfied by the file existing with C1–C4
 //! - Honesty — `production_entry_refuses_when_inproc_env_set`
-
-#![cfg(unix)]
+//!
+//! This file used to be `#![cfg(unix)]` in its entirety. That was wrong for
+//! most of it: discovery, spawn, and connect all go through `ah_ipc`, which is
+//! a cross-platform abstraction (Unix domain sockets on POSIX, named pipes on
+//! Windows), and the daemon it drives now runs on every platform too. The
+//! blanket gate meant none of this ran on the platform where the daemon was
+//! actually broken. The gate now sits on the two individual tests whose
+//! *premise* is genuinely POSIX — a leftover regular file sitting at the
+//! socket path, which only blocks a `bind()` on Unix — and nowhere else.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -110,10 +117,37 @@ fn make_daemon_closure(
     }
 }
 
-async fn wait_for_path(path: &Path, timeout: Duration) -> bool {
+/// Whether a control-socket endpoint is currently bound by *someone*.
+///
+/// The transports disagree about what "bound" looks like on disk, so asking
+/// the filesystem is only meaningful on Unix. A Windows named pipe lives in
+/// NPFS and leaves nothing at the path it was derived from, so the only honest
+/// observation there is whether a client can reach it. Both branches answer the
+/// same question — "is this endpoint live?" — which is what every caller below
+/// actually wants to assert.
+async fn control_endpoint_is_live(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.exists()
+    }
+    #[cfg(windows)]
+    {
+        // Deliberately NOT `ah_ipc::connect`: that helper retries for five
+        // seconds so a caller that genuinely wants the daemon rides out the
+        // window where a pipe server is between accept iterations. Here we are
+        // asking a yes/no question — and asking it in a pre-condition, where
+        // the expected answer is "no" — so a single unretried open is both the
+        // correct probe and the difference between an instant assertion and a
+        // five-second one.
+        use tokio::net::windows::named_pipe::ClientOptions;
+        ClientOptions::new().open(ah_ipc::to_pipe_name(path)).is_ok()
+    }
+}
+
+async fn wait_for_control_endpoint(path: &Path, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if path.exists() {
+        if control_endpoint_is_live(path).await {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -146,7 +180,10 @@ async fn cold_spawns_daemon_and_returns_stream() {
     let opts = env.opts();
 
     assert!(!env.pid_file.exists(), "pre-condition: PID file absent");
-    assert!(!env.control_sock.exists(), "pre-condition: socket absent");
+    assert!(
+        !control_endpoint_is_live(&env.control_sock).await,
+        "pre-condition: control endpoint not yet bound"
+    );
 
     let started = Instant::now();
     let stream = tokio::time::timeout(
@@ -172,7 +209,10 @@ async fn cold_spawns_daemon_and_returns_stream() {
         "daemon must be started exactly once"
     );
     assert!(env.pid_file.exists(), "PID file should have appeared");
-    assert!(env.control_sock.exists(), "control socket should be bound");
+    assert!(
+        control_endpoint_is_live(&env.control_sock).await,
+        "control socket should be bound"
+    );
 
     let raw = std::fs::read_to_string(&env.pid_file).unwrap();
     let parsed: DaemonPidFile = serde_json::from_str(&raw).unwrap();
@@ -203,7 +243,7 @@ async fn warm_returns_stream_without_spawning() {
         "pre-spawned daemon should have written its PID file"
     );
     assert!(
-        wait_for_path(&env.control_sock, Duration::from_secs(1)).await,
+        wait_for_control_endpoint(&env.control_sock, Duration::from_secs(5)).await,
         "pre-spawned daemon should have bound its socket"
     );
     assert_eq!(counter.load(Ordering::SeqCst), 1, "pre-spawn counted once");
@@ -284,6 +324,12 @@ async fn stale_pid_replaces_file_and_spawns() {
 /// + leftover-socket-file trick from the M3 spec by including the
 /// leftover stub at the control-socket path; the cleanup must replace
 /// both with fresh, valid state.
+///
+/// POSIX-only by premise, not by accident: the hazard being tested is a stale
+/// *inode* at the bind path, which is a property of `AF_UNIX` addressing. A
+/// Windows named pipe is not addressed through the filesystem, so no file at
+/// that path can ever block the bind and there is nothing here to reproduce.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn stale_socket_respawns_with_fresh_state() {
@@ -342,6 +388,12 @@ async fn stale_socket_respawns_with_fresh_state() {
 /// socket file is missing entirely. The connect call returns `ENOENT`,
 /// the helper unlinks the PID file and respawns. This directly exercises
 /// the stale-socket retry branch in `forward_uds`-style logic.
+///
+/// POSIX-only for the same reason as the test above, plus one of its own: it
+/// asserts that `cleanup_stale` UNLINKED both discovery paths before the
+/// respawn, and on Windows the control-socket path is never a file, so that
+/// assertion would be vacuously true and would stop testing anything.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
 async fn live_pid_missing_socket_triggers_respawn() {

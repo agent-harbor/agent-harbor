@@ -11,11 +11,14 @@
 //! dead daemon was indistinguishable from a hung one and every launcher burned
 //! its **entire** discovery budget before giving up.
 //!
-//! That is not a hypothetical on Windows: `ah daemon serve` cannot run there at
-//! all (`run_unified_server` in `ah-cli` is `#[cfg(unix)]` and the Windows stub
-//! bails immediately), so every `ah agent record` invocation — i.e. every cell
-//! of the agent version matrices — spawned a daemon that died instantly and
-//! then waited out the backstop.
+//! That was not a hypothetical on Windows: `ah daemon serve` could not run
+//! there at all (`run_unified_server` in `ah-cli` was `#[cfg(unix)]` and the
+//! Windows stub bailed immediately), so every `ah agent record` invocation —
+//! i.e. every cell of the agent version matrices — spawned a daemon that died
+//! instantly and then waited out the backstop. The daemon serves on Windows now
+//! (see `ah-cli/tests/daemon_serves_on_every_platform.rs`), but prompt death
+//! detection remains load-bearing: a daemon can still fail to start for other
+//! reasons, and a launcher must learn that in milliseconds, not minutes.
 //!
 //! These tests therefore assert on *promptness*, not just on the final verdict:
 //! a correct implementation reports the death as an event, so it must return in

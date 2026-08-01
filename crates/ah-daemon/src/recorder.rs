@@ -1074,11 +1074,13 @@ pub struct DaemonSessionClient {
     /// which does not throttle anything when the expensive part is the attempt
     /// itself rather than the gap between attempts. Daemon discovery can spawn
     /// the daemon up to `MAX_SPAWN_ATTEMPTS` times before giving up, so an
-    /// unreachable daemon cost a full spawn storm PER QUEUED EVENT: on Windows,
-    /// where `ah daemon serve` cannot run at all (`run_unified_server` is
-    /// `#[cfg(unix)]`), one `ah agent record` of a trivial command spawned 19
-    /// doomed daemons and took 9.1 s for ~0.3 s of work — a cost paid by every
-    /// cell of the agent version matrices.
+    /// unreachable daemon cost a full spawn storm PER QUEUED EVENT: back when
+    /// `ah daemon serve` could not run on Windows at all (`run_unified_server`
+    /// was `#[cfg(unix)]`), one `ah agent record` of a trivial command spawned
+    /// 19 doomed daemons and took 9.1 s for ~0.3 s of work — a cost paid by
+    /// every cell of the agent version matrices. The daemon runs on Windows
+    /// now, so that particular cause is gone, but the rate limit still bounds
+    /// the cost of any other reason the daemon is unreachable.
     ///
     /// Recording the deadline instead of sleeping on it makes the backoff
     /// actually bound the attempt RATE: callers that come back inside the

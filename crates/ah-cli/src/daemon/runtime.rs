@@ -17,56 +17,49 @@
 //! - [`UnifiedServerConfig`] — fully resolved inputs (env vars,
 //!   defaults, and CLI overrides already applied).
 //! - [`run_unified_server`] — runs the server to completion (returns
-//!   when the accept loop exits or a SIGTERM/SIGINT is received).
+//!   when the accept loop exits or the OS asks the process to shut down:
+//!   SIGTERM/SIGINT on POSIX, a console control event on Windows — see
+//!   `ShutdownSignals`).
 
-// The runtime entry point (`run_unified_server`) is `#[cfg(unix)]`; the
-// `#[cfg(not(unix))]` variant just bails. Every helper import below is
-// consumed only from the unix implementation and its unix-only test harness,
-// so gate them to match.
-#[cfg(unix)]
+// `run_unified_server` is cross-platform: the control socket, ACP socket, and
+// recording aggregator socket are all bound through `ah_ipc::IpcListener`
+// (Unix domain sockets on POSIX, named pipes on Windows) and the REST listener
+// is plain TCP. Only two sub-features remain genuinely POSIX-only and stay
+// gated at their use sites inside the function:
+//
+//   * the activation-store runtime-root pin (`AH_ACTIVATION_STORE`), whose
+//     live-reference/GC-root lifetime protocol is part of the Unix packaging
+//     story, and
+//   * daemon hot-upgrade, which hands bound listener fds to a successor across
+//     `exec` — a Unix mechanism with no Windows analogue.
 use std::fs;
-#[cfg(unix)]
 use std::io::ErrorKind;
 use std::net::IpAddr;
-#[cfg(unix)]
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::Duration;
-#[cfg(unix)]
 use std::time::Instant;
 
 use ah_rest_server::enrollment::svid::SvidIssuer;
 
-#[cfg(unix)]
 use anyhow::Context;
 use anyhow::{Result, bail};
-#[cfg(unix)]
 use chrono::Utc;
-#[cfg(unix)]
 use tracing::{debug, info, warn};
 
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
-// `should_reconcile_stale_recordings_on_startup` is defined only under
-// `#[cfg(unix)]` in super::serve (activation-store platform bits are
-// unix-only), and the sole caller lives inside the unix-gated
-// `run_unified_server` below — gate the import to match so Windows builds.
-#[cfg(unix)]
 use super::serve::should_reconcile_stale_recordings_on_startup;
-#[cfg(unix)]
 use super::serve::{
     bind_rest_listener, handle_acp_connection, load_daemon_rendezvous_url,
     resolve_active_threshold, resolve_webui_shim_path,
 };
-#[cfg(unix)]
 use super::upgrade::signal_readiness_if_requested;
 #[cfg(unix)]
 use super::upgrade::{
     request_upgrade_drain, should_fail_upgrade_before_drain, validate_upgrade_before_drain,
 };
-#[cfg(unix)]
 use super::{
     DaemonPidFile, RestEndpoint, absolutize, is_pid_alive, read_pid_file_opt,
     write_pid_file_atomic, write_webui_pid_shim,
@@ -147,16 +140,29 @@ pub struct UnifiedServerConfig {
         Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
 }
 
-// The four helpers below (`nonempty_env`, `resolve_presence_tick_interval`,
-// `spawn_executor_presence_tick_loop`, `image_gc_reconciliation_counters`) are
-// only reached from the `#[cfg(unix)]` `run_unified_server` implementation and
-// the `#[cfg(all(test, unix))]` test-only harness below. Gate them so Windows
-// clippy does not flag them as dead code.
-#[cfg(unix)]
 fn nonempty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
+}
+
+/// Best-effort removal of a stale on-disk socket file before rebinding it.
+///
+/// On Unix an abandoned `AF_UNIX` path blocks `bind()` until it is unlinked, so
+/// this is load-bearing. On Windows the listener is a named pipe, which the
+/// kernel reclaims when its last instance handle closes and which has no
+/// filesystem entry to unlink — and for an endpoint written directly as
+/// `\\.\pipe\<name>` (what `task_manager_socket_path()` returns there) calling
+/// `remove_file` would be an operation against the NPFS device namespace. Skip
+/// those explicitly; a plain path that happens to hold a stray regular file
+/// left by an older build is still cleaned up.
+fn remove_stale_socket_file(path: &std::path::Path) {
+    if ah_ipc::is_named_pipe_path(path) {
+        return;
+    }
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Resolve a local recorder session-socket path for the daemon's
@@ -196,7 +202,6 @@ fn resolve_local_session_socket(
     }
 }
 
-#[cfg(unix)]
 fn resolve_presence_tick_interval() -> Duration {
     std::env::var("AH_PRESENCE_TICK_INTERVAL_MS")
         .ok()
@@ -206,7 +211,6 @@ fn resolve_presence_tick_interval() -> Duration {
         .max(Duration::from_millis(25))
 }
 
-#[cfg(unix)]
 fn spawn_executor_presence_tick_loop(
     presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
     interval: Duration,
@@ -230,6 +234,19 @@ fn spawn_executor_presence_tick_loop(
     })
 }
 
+/// OS shutdown-request source for the daemon's `tokio::select!` shutdown arm.
+///
+/// The runtime must be able to await "an orderly shutdown was requested"
+/// without knowing *which* OS mechanism delivered it, because the mechanisms
+/// have no common shape: POSIX delivers real signals, Windows delivers console
+/// control events through a completely different API. This type is the seam —
+/// [`ShutdownSignals::install`] arms every source that platform offers and
+/// [`ShutdownSignals::recv`] resolves with a human-readable name for whichever
+/// fired first, purely for the shutdown log line.
+///
+/// Unix behaviour is byte-identical to the pre-Windows implementation:
+/// SIGTERM and SIGINT, installed with the same contexts, reported with the
+/// same two strings.
 #[cfg(unix)]
 struct ShutdownSignals {
     sigterm: tokio::signal::unix::Signal,
@@ -254,12 +271,60 @@ impl ShutdownSignals {
     }
 }
 
-// The non-unix stub of `ShutdownSignals` used to exist to keep
-// `run_unified_server` compileable on Windows, but the entry point now bails
-// out on non-unix (see below) and never installs signal handlers — so the stub
-// would be dead code. Delete it rather than `#[allow(dead_code)]`-ing.
+/// Windows console-control-event counterpart of the POSIX signal set above.
+///
+/// The mapping is chosen so the daemon reacts to every orderly-termination
+/// request Windows can deliver to a console process, which together cover the
+/// same ground as SIGINT + SIGTERM:
+///
+/// * `CTRL_C_EVENT` / `CTRL_BREAK_EVENT` — the interactive interrupts, the
+///   direct analogue of SIGINT. `CTRL_BREAK_EVENT` matters in particular
+///   because it is the only one of the two that can be *sent* to another
+///   process group programmatically (`GenerateConsoleCtrlEvent`), so it is
+///   what a supervisor uses in place of `kill -TERM`.
+/// * `CTRL_CLOSE_EVENT` / `CTRL_LOGOFF_EVENT` / `CTRL_SHUTDOWN_EVENT` — the
+///   system-initiated terminations (console closed, user logging off, machine
+///   shutting down), the analogue of SIGTERM. Windows grants only a few
+///   seconds after these before killing the process, which is why the shutdown
+///   arm's work is limited to aborting the accept loop and dropping the
+///   cleanup guards.
+///
+/// A daemon started detached has no console attached, so these simply never
+/// fire; the accept-loop / REST arms of the `select!` still govern its
+/// lifetime, exactly as on Unix when no signal arrives.
+#[cfg(windows)]
+struct ShutdownSignals {
+    ctrl_c: tokio::signal::windows::CtrlC,
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    ctrl_close: tokio::signal::windows::CtrlClose,
+    ctrl_logoff: tokio::signal::windows::CtrlLogoff,
+    ctrl_shutdown: tokio::signal::windows::CtrlShutdown,
+}
 
-#[cfg(unix)]
+#[cfg(windows)]
+impl ShutdownSignals {
+    fn install() -> Result<Self> {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+        Ok(Self {
+            ctrl_c: ctrl_c().context("install CTRL_C_EVENT handler")?,
+            ctrl_break: ctrl_break().context("install CTRL_BREAK_EVENT handler")?,
+            ctrl_close: ctrl_close().context("install CTRL_CLOSE_EVENT handler")?,
+            ctrl_logoff: ctrl_logoff().context("install CTRL_LOGOFF_EVENT handler")?,
+            ctrl_shutdown: ctrl_shutdown().context("install CTRL_SHUTDOWN_EVENT handler")?,
+        })
+    }
+
+    async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.ctrl_c.recv() => "CTRL_C_EVENT",
+            _ = self.ctrl_break.recv() => "CTRL_BREAK_EVENT",
+            _ = self.ctrl_close.recv() => "CTRL_CLOSE_EVENT",
+            _ = self.ctrl_logoff.recv() => "CTRL_LOGOFF_EVENT",
+            _ = self.ctrl_shutdown.recv() => "CTRL_SHUTDOWN_EVENT",
+        }
+    }
+}
+
 fn image_gc_reconciliation_counters(
     outcome: &crate::gc::ImageGcReconcileOutcome,
 ) -> ah_local_db::ImageGcReconciliationCounters {
@@ -273,7 +338,6 @@ fn image_gc_reconciliation_counters(
     }
 }
 
-#[cfg(unix)]
 fn reconcile_startup_image_artifacts(
     db: &ah_local_db::Database,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
@@ -369,25 +433,17 @@ fn reconcile_startup_image_artifacts(
     })
 }
 
-// `run_unified_server` calls out to helpers (`remove_daemon_pid_file_if_owned`,
-// `daemon_join_result`, `rest_join_result`, `should_reconcile_stale_recordings_on_startup`)
-// that are gated `#[cfg(unix)]` because the activation store / signal /
-// legacy-webui-shim plumbing they depend on is unix-only. Gate the whole
-// entry point on unix and provide a Windows stub that bails, matching the
-// existing pattern used for other unix-only server entry points.
-#[cfg(not(unix))]
-pub async fn run_unified_server(_config: UnifiedServerConfig) -> Result<()> {
-    bail!("ah server start is not yet supported on this platform");
-}
-
-#[cfg(unix)]
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
-    // Install signal handlers FIRST, before any other work. The B5
+    // Install shutdown handlers FIRST, before any other work. The B5
     // `sigterm_triggers_graceful_shutdown` integration test can send
     // SIGTERM to the test process within ~40 ms of spawning the daemon,
     // before slow startup steps finish. On Unix we catch SIGTERM/SIGINT;
-    // on Windows we install the cross-platform Ctrl-C handler.
+    // on Windows we catch the console control events (see `ShutdownSignals`).
     let mut shutdown_signals = ShutdownSignals::install()?;
+    // The activation store's runtime-root pin is part of the Unix packaging /
+    // hot-upgrade story (live references + Nix GC roots), which has no Windows
+    // counterpart. Skipping it there costs nothing: `AH_ACTIVATION_STORE` is
+    // never set by a Windows install.
     #[cfg(unix)]
     let _runtime_root_pin =
         pin_daemon_runtime_root_if_configured().context("pinning daemon runtime root")?;
@@ -551,18 +607,12 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // Pre-clean any stale sockets so `lifecycle::bind_paths` can bind
     // without racing against itself; `bind_paths` also clears them but
     // doing it here keeps the PID file write and socket bind consistent.
-    if control_sock_path.exists() {
-        let _ = fs::remove_file(&control_sock_path);
-    }
+    remove_stale_socket_file(&control_sock_path);
     if let Some(acp) = acp_sock_path.as_ref() {
-        if acp.exists() {
-            let _ = fs::remove_file(acp);
-        }
+        remove_stale_socket_file(acp);
     }
     if let Some(tm) = task_manager_sock_path.as_ref() {
-        if tm.exists() {
-            let _ = fs::remove_file(tm);
-        }
+        remove_stale_socket_file(tm);
     }
 
     // M8: shared tray-metrics aggregator. Constructed once and shared
@@ -2045,7 +2095,6 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     result
 }
 
-#[cfg(unix)]
 fn daemon_join_result(
     join_res: std::result::Result<Result<()>, tokio::task::JoinError>,
 ) -> Result<()> {
@@ -2058,7 +2107,6 @@ fn daemon_join_result(
     }
 }
 
-#[cfg(unix)]
 fn rest_join_result(
     join_res: std::result::Result<Result<()>, tokio::task::JoinError>,
 ) -> Result<()> {
@@ -2074,11 +2122,6 @@ fn rest_join_result(
     }
 }
 
-// Only called from `#[cfg(unix)]` code paths (the daemon runtime is
-// unix-only for now) and uses unix-scoped imports (`ErrorKind`,
-// `read_pid_file_opt`, the `tracing` macros brought in above). Gate the
-// helper so the Windows build does not try to resolve those imports.
-#[cfg(unix)]
 fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
     match read_pid_file_opt(path) {
         Ok(Some(contents)) if contents.pid == owner_pid => {
@@ -2108,8 +2151,6 @@ fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) 
     }
 }
 
-// Both helpers below are only reached from `run_unified_server` (unix-only).
-#[cfg(unix)]
 fn resolve_configured_webui_shim_path(
     override_path: Option<&std::path::Path>,
     pid_file_path: &std::path::Path,
@@ -2123,7 +2164,6 @@ fn resolve_configured_webui_shim_path(
         .unwrap_or_else(|| resolve_webui_shim_path(None))
 }
 
-#[cfg(unix)]
 fn remove_json_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
@@ -2167,7 +2207,6 @@ fn remove_json_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
     }
 }
 
-#[cfg(unix)]
 async fn resolve_operations_worker_orchestrators()
 -> std::collections::BTreeMap<String, Arc<dyn ah_cloud_vm::CloudOrchestrator>> {
     match tokio::task::spawn_blocking(resolve_operations_worker_orchestrators_blocking).await {
@@ -2182,7 +2221,6 @@ async fn resolve_operations_worker_orchestrators()
     }
 }
 
-#[cfg(unix)]
 fn resolve_operations_worker_orchestrators_blocking()
 -> std::collections::BTreeMap<String, Arc<dyn ah_cloud_vm::CloudOrchestrator>> {
     // Some adapters construct blocking clients during initialization. Resolve
@@ -2206,10 +2244,7 @@ fn resolve_operations_worker_orchestrators_blocking()
     orchestrators
 }
 
-// No non-unix stub for `resolve_operations_worker_orchestrators`: the only
-// caller (`run_unified_server`) is itself `#[cfg(unix)]`.
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

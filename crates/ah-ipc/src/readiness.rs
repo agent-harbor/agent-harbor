@@ -629,9 +629,12 @@ impl ReadinessWaiter {
     /// Skipping it on Windows is not a small loss of fidelity, it is a
     /// pathological cost: every failed spawn then burns the caller's entire
     /// backstop. That is what made each `ah agent record` invocation on Windows
-    /// pay the full daemon-discovery budget, because `ah daemon serve` exits
-    /// immediately there (`run_unified_server` is `#[cfg(unix)]`) and the
-    /// launcher had no way to notice.
+    /// pay the full daemon-discovery budget back when `run_unified_server` was
+    /// `#[cfg(unix)]` and the Windows daemon exited immediately — the launcher
+    /// had no way to notice. The daemon runs on Windows now, but this stays
+    /// load-bearing: a daemon can still fail to start for other reasons (a
+    /// corrupt database, an endpoint already owned by another process), and
+    /// those must surface as an event rather than as a multi-minute stall.
     ///
     /// The waiter keeps its own duplicate of the process handle, so the caller
     /// is free to drop the [`std::process::Child`] immediately after this
