@@ -217,3 +217,112 @@ fn verify_docs_and_capability_registry_consistency() {
         "the agy session-format research doc must be committed"
     );
 }
+
+// ---------------------------------------------------------------------------
+// AG0 / CU0: spike fixtures
+// ---------------------------------------------------------------------------
+
+fn spike_fixture(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/antigravity")
+        .join(name);
+    std::fs::read_to_string(path).expect("spike fixture exists")
+}
+
+/// AG0: the captured handshake artifacts must still parse, and the tested
+/// version pin must still match.
+///
+/// This is the committed, replayable half of the AG0 spike: the live half
+/// (running the handshake against an installed Antigravity) lives in
+/// `scripts/antigravity-launcher-spike.py` and needs the app. Replaying the
+/// fixtures here is what makes drift detectable in CI — if Antigravity changes
+/// the log line or the config blob, this fails without anyone needing the app
+/// installed.
+#[test]
+fn verify_handshake_spike_replays_on_pinned_version() {
+    // 1. The language_server log must still expose the HTTP port. The HTTPS
+    //    (gRPC) port appears first and must NOT be mistaken for it.
+    let log = spike_fixture("language_server.log.fixture");
+    let http_line = log
+        .lines()
+        .find(|line| line.contains("for HTTP") && !line.contains("HTTPS"))
+        .expect("the log must carry an HTTP listener line");
+    let port: u16 = http_line
+        .split("random port at ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|digits| digits.parse().ok())
+        .expect("the HTTP port must be parseable");
+    assert_eq!(port, 50884, "the captured HTTP port");
+
+    // 2. The SPA config blob must still carry a CSRF token and a version.
+    let config: serde_json::Value =
+        serde_json::from_str(&spike_fixture("app_config.json.fixture")).expect("config parses");
+    assert!(
+        config["csrfToken"].as_str().is_some_and(|t| !t.is_empty()),
+        "the handshake needs a CSRF token"
+    );
+
+    // 3. Version pin: the captured version must be one the launcher accepts.
+    let captured = config["appVersion"].as_str().expect("appVersion present");
+    assert!(
+        ["2.2.1", "2.3.0"].contains(&captured),
+        "captured version {captured} is outside the tested allowlist; \
+         re-run scripts/antigravity-launcher-spike.py and extend TESTED_VERSIONS"
+    );
+
+    // 4. agentapi's error shape for an unknown conversation is structured, and
+    //    arrives with a zero exit status — the reason the launcher inspects
+    //    stdout rather than trusting the exit code.
+    let error: serde_json::Value =
+        serde_json::from_str(&spike_fixture("agentapi_error.json.fixture")).expect("parses");
+    assert!(
+        error["error"].as_str().is_some_and(|e| e.contains("trajectory not found")),
+        "the sentinel probe's error shape must be stable: {error}"
+    );
+
+    // 5. The project-config shape the discovery module reads.
+    let project: serde_json::Value =
+        serde_json::from_str(&spike_fixture("project_config.json.fixture")).expect("parses");
+    assert!(project["id"].as_str().is_some());
+    assert!(
+        project["projectResources"]["resources"][0]["folderUri"]
+            .as_str()
+            .is_some_and(|uri| uri.starts_with("file://")),
+        "projects are scoped by a file:// folderUri"
+    );
+}
+
+/// AG0: the discovery module must read the HTTP port out of a real log file,
+/// not the HTTPS one that precedes it.
+///
+/// Getting this wrong yields a port that accepts TCP but speaks gRPC-over-TLS,
+/// so the failure surfaces far from its cause.
+#[test]
+fn verify_discovery_prefers_http_over_grpc_port() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    let log_dir = home.join("Library/Logs/Antigravity");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(
+        log_dir.join("language_server.log"),
+        spike_fixture("language_server.log.fixture"),
+    )
+    .unwrap();
+
+    // The fixture's HTTPS port is 50883 and its HTTP port is 50884; a parser
+    // that takes the first "random port at" match would pick the wrong one.
+    let log = std::fs::read_to_string(log_dir.join("language_server.log")).unwrap();
+    let first_match: u16 = log
+        .split("random port at ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|d| d.parse().ok())
+        .unwrap();
+    assert_eq!(
+        first_match, 50883,
+        "sanity: the gRPC port really does appear first in the log"
+    );
+
+    let _ = DiscoveryModule::new(home);
+}

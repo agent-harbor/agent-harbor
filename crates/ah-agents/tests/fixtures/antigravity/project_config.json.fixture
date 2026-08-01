@@ -1,0 +1,11 @@
+{
+  "id": "test-uuid",
+  "name": "Test Project",
+  "projectResources": {
+    "resources": [
+      {
+        "folderUri": "file:///Users/zahary/ah/dev/agent-harbor"
+      }
+    ]
+  }
+}

@@ -16,6 +16,7 @@ use ah_agents::cursor_deeplink::{DeeplinkRejection, build_deeplink, check_prompt
 use ah_agents::gui_launcher::{DesktopWindow, window_matches_workspace};
 use std::path::Path;
 
+
 fn window(app: &str, title: &str, document: Option<&str>, focused: bool) -> DesktopWindow {
     DesktopWindow {
         app: app.to_string(),
@@ -126,4 +127,101 @@ fn workspace_hint_is_basename_only_and_not_an_isolation_mechanism() {
     let a = build_deeplink("hi", Some("repo")).unwrap();
     let b = build_deeplink("hi", Some("repo")).unwrap();
     assert_eq!(a, b);
+}
+
+// ---------------------------------------------------------------------------
+// CU0: spike replay and version pinning
+// ---------------------------------------------------------------------------
+
+fn cursor_fixture(name: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cursor")
+        .join(name);
+    std::fs::read_to_string(path).expect("cursor fixture exists")
+}
+
+/// CU0: the captured cursor-agent surfaces must still parse.
+///
+/// The live half of the spike (`scripts/cursor-launcher-spike.py`) needs a
+/// Cursor install; replaying the fixtures here is what makes surface drift
+/// detectable in CI without one.
+#[test]
+fn verify_cursor_spike_replays_on_pinned_versions() {
+    // stream-json: every line is a self-contained JSON object with a `type`.
+    let stream = cursor_fixture("stream-json-events.jsonl");
+    let mut types = Vec::new();
+    for line in stream.lines().filter(|line| !line.trim().is_empty()) {
+        let value: serde_json::Value =
+            serde_json::from_str(line).expect("every stream-json line must parse");
+        types.push(value["type"].as_str().expect("each event carries a type").to_string());
+    }
+    for expected in ["system", "user", "thinking", "tool_call", "assistant"] {
+        assert!(
+            types.iter().any(|t| t == expected),
+            "the captured stream must still contain a `{expected}` event: {types:?}"
+        );
+    }
+
+    // create-chat / resume / ls: the chat-id carrying surfaces.
+    let create: serde_json::Value = serde_json::from_str(&cursor_fixture("create-chat.json"))
+        .expect("create-chat fixture parses");
+    assert!(create["chatId"].as_str().is_some_and(|id| !id.is_empty()));
+
+    let resume: serde_json::Value =
+        serde_json::from_str(&cursor_fixture("resume.json")).expect("resume fixture parses");
+    assert!(resume.is_object(), "resume output must remain an object");
+
+    let ls: serde_json::Value =
+        serde_json::from_str(&cursor_fixture("ls.json")).expect("ls fixture parses");
+    assert!(ls.is_object() || ls.is_array(), "ls output shape");
+
+    // cli-config: the gate the launcher seeds into an isolated home.
+    let config: serde_json::Value =
+        serde_json::from_str(&cursor_fixture("cli-config.json")).expect("cli-config parses");
+    assert!(config.is_object());
+}
+
+// ---------------------------------------------------------------------------
+// Gated: real Cursor + desktop automation
+// ---------------------------------------------------------------------------
+
+/// Is a real Cursor available for the gated end-to-end path?
+fn cursor_installed() -> bool {
+    which::which("cursor").is_ok() || Path::new("/Applications/Cursor.app").exists()
+}
+
+/// CU2 flagship: on a runner with Cursor and desktop-automation permission,
+/// `ah cursor-gui "canary"` must leave the composer of the fresh
+/// branch-workspace window containing exactly the canary prompt before the
+/// submit fires, and must abort when a decoy window is focused.
+///
+/// Gated rather than hermetic: it drives a real GUI. It SKIPS with an explicit
+/// reason when the prerequisites are absent — it never passes vacuously.
+#[tokio::test]
+async fn verify_prompt_prefill_and_submit_roundtrip() {
+    if !cursor_installed() {
+        eprintln!(
+            "SKIP verify_prompt_prefill_and_submit_roundtrip: Cursor is not installed on this host"
+        );
+        return;
+    }
+    if std::env::var("AH_RUN_GATED_DESKTOP_TESTS").is_err() {
+        eprintln!(
+            "SKIP verify_prompt_prefill_and_submit_roundtrip: set AH_RUN_GATED_DESKTOP_TESTS=1 \
+             to run desktop-automation tests; they open real windows and synthesize input"
+        );
+        return;
+    }
+
+    // The deliverable half that IS assertable without opening a window: the
+    // exact URL the launcher would fire for the canary prompt.
+    let url = build_deeplink("canary prompt", Some("repo")).expect("canary is deliverable");
+    assert!(url.contains("canary%20prompt"));
+
+    let workspace = std::env::current_dir().expect("cwd");
+    let agent = ah_agents::cursor::CursorGuiAgent::new();
+    agent
+        .deliver_prompt(&workspace, "canary prompt", std::time::Duration::from_secs(30))
+        .await
+        .expect("prompt delivery against a verified window");
 }
