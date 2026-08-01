@@ -1607,10 +1607,23 @@ mod tests {
             result.input_events >= 2,
             "expected watcher to parse fixture events"
         );
+        // agy's real transcript vocabulary: USER_INPUT for user turns,
+        // PLANNER_RESPONSE for assistant turns, and a result entry typed after
+        // the tool that ran. An earlier revision asserted `user`/`assistant`/
+        // `tool_result`, a schema agy never emits.
         let output_text = std::fs::read_to_string(&output).expect("read output");
-        assert!(output_text.contains("\"type\":\"user\""));
-        assert!(output_text.contains("\"type\":\"assistant\""));
-        assert!(output_text.contains("\"type\":\"tool_result\""));
+        assert!(
+            output_text.contains("\"type\":\"USER_INPUT\""),
+            "output: {output_text}"
+        );
+        assert!(
+            output_text.contains("\"type\":\"PLANNER_RESPONSE\""),
+            "output: {output_text}"
+        );
+        assert!(
+            output_text.contains("\"source\":\"USER_EXPLICIT\""),
+            "output: {output_text}"
+        );
     }
 
     #[tokio::test]
