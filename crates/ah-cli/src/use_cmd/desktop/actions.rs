@@ -145,8 +145,9 @@ pub struct KeyArgs {
 ///
 /// The AT-SPI driver uses tag names that match the role names from the XML
 /// source. Path segments with indices like `push button[0]` become
-/// `push button[1]` in XPath (1-based indexing). Segments without indices
-/// select the first match.
+/// `push button[1]` in XPath (1-based indexing). Segments without indices stay
+/// unindexed: parsed tree paths omit ancestor indices, so adding `[1]` would
+/// change which element the path names.
 pub(crate) fn path_to_xpath(path: &str) -> String {
     let trimmed = path.trim_start_matches('/');
     if trimmed.is_empty() {
@@ -156,11 +157,60 @@ pub(crate) fn path_to_xpath(path: &str) -> String {
     let mut xpath = String::new();
     for segment in split_path_segments(trimmed) {
         let (role, idx) = parse_segment(&segment);
-        // XPath uses 1-based indexing
-        let xpath_idx = idx + 1;
-        xpath.push_str(&format!("/{}[{}]", role, xpath_idx));
+        xpath.push('/');
+        xpath.push_str(&xpath_name_test(role));
+        if let Some(idx) = idx {
+            // parse_segment only returns representable zero-based indices.
+            xpath.push_str(&format!("[{}]", idx + 1));
+        }
     }
     xpath
+}
+
+/// Return an XPath node test for an AT-SPI source element name.
+///
+/// Tree-generated paths normally contain XML names such as `document_web`.
+/// Using `name()` for any other input keeps legacy role-like paths usable
+/// without allowing brackets, quotes, or operators to become XPath syntax.
+fn xpath_name_test(name: &str) -> String {
+    if is_unprefixed_xpath_name(name) {
+        name.to_string()
+    } else {
+        format!("*[name()={}]", xpath_string_literal(name))
+    }
+}
+
+/// Recognize a conservative subset of XML NCNames that are also safe as an
+/// unprefixed XPath node test. In particular, a colon would be interpreted as
+/// a namespace prefix by XPath and can fail when the driver has no binding.
+fn is_unprefixed_xpath_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+/// Quote an arbitrary string as an XPath 1.0 literal.
+fn xpath_string_literal(value: &str) -> String {
+    if !value.contains('\'') {
+        return format!("'{value}'");
+    }
+    if !value.contains('"') {
+        return format!("\"{value}\"");
+    }
+
+    let mut parts = Vec::new();
+    for (index, part) in value.split('\'').enumerate() {
+        if index > 0 {
+            parts.push("\"'\"".to_string());
+        }
+        if !part.is_empty() {
+            parts.push(format!("'{part}'"));
+        }
+    }
+    format!("concat({})", parts.join(","))
 }
 
 /// Split a path string into segments, respecting that role names can contain
@@ -208,22 +258,28 @@ fn is_role_continuation(_next: &str, _current: &str) -> bool {
     false
 }
 
-/// Parse a path segment into (role, 0-based index).
+/// Parse a path segment into (role, optional 0-based index).
 ///
 /// Examples:
-///   "push button[0]" -> ("push button", 0)
-///   "frame"          -> ("frame", 0)
-///   "text[2]"        -> ("text", 2)
-fn parse_segment(segment: &str) -> (&str, usize) {
+///   "push button[0]" -> ("push button", Some(0))
+///   "frame"          -> ("frame", None)
+///   "text[2]"        -> ("text", Some(2))
+///
+/// A malformed or unrepresentable suffix is part of the element name. It is
+/// subsequently quoted by `xpath_name_test` rather than interpreted as XPath.
+fn parse_segment(segment: &str) -> (&str, Option<usize>) {
     if let Some(bracket_start) = segment.rfind('[') {
         if segment.ends_with(']') {
             let role = &segment[..bracket_start];
             let idx_str = &segment[bracket_start + 1..segment.len() - 1];
-            let idx = idx_str.parse::<usize>().unwrap_or(0);
-            return (role, idx);
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if idx.checked_add(1).is_some() {
+                    return (role, Some(idx));
+                }
+            }
         }
     }
-    (segment, 0)
+    (segment, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -466,7 +522,21 @@ impl DoActionArgs {
                         .value
                         .as_deref()
                         .ok_or_else(|| anyhow::anyhow!("set_value action requires --value"))?;
-                    client.send_keys_to_element(&webdriver_session_id, &element_id, value).await?;
+                    match client
+                        .send_keys_to_element(&webdriver_session_id, &element_id, value)
+                        .await
+                    {
+                        Err(error) if should_use_atspi_focus_fallback(&error) => {
+                            set_value_with_atspi_focus(&target, &element_id, value).map_err(
+                                |fallback_error| {
+                                    anyhow::anyhow!(
+                                        "{error}; AT-SPI component-focus fallback also failed: {fallback_error}"
+                                    )
+                                },
+                            )?;
+                        }
+                        result => result?,
+                    }
                 }
                 action => {
                     // Try a generic click for activate, select, etc.
@@ -861,6 +931,190 @@ fn wtype_text(target: &super::session::DesktopTargetSession, text: &str) -> Resu
 }
 
 #[cfg(target_os = "linux")]
+fn should_use_atspi_focus_fallback(error: &anyhow::Error) -> bool {
+    // selenium-webdriver-at-spi falls back from EditableText to a non-standard
+    // `SetFocus` action. Chromium exposes the standard Component.GrabFocus
+    // method instead, so this exact driver diagnostic is recoverable.
+    error.to_string().contains("actions list didn't contain SetFocus")
+}
+
+#[cfg(target_os = "linux")]
+fn set_value_with_atspi_focus(
+    target: &super::session::DesktopTargetSession,
+    element_id: &str,
+    text: &str,
+) -> Result<()> {
+    let object_path = webdriver_atspi_object_path(element_id)?;
+    let metadata = super::session::load_metadata(&target.entity.id)?.ok_or_else(|| {
+        anyhow::anyhow!("missing desktop session metadata for {}", target.entity.id)
+    })?;
+    let session_bus = metadata.accessibility_handle.trim();
+    validate_local_dbus_address(session_bus, "managed desktop D-Bus")?;
+    let atspi_bus = query_atspi_bus_address(session_bus)?;
+    focus_atspi_component(&atspi_bus, &object_path)?;
+
+    // Give Chromium's renderer event loop time to observe GrabFocus before the
+    // virtual keyboard appears. The leading Left key also primes headless Sway:
+    // its first key event may create the virtual device and be discarded, and
+    // Left is harmless because Ctrl+A immediately replaces the selection.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    wtype_replace_text(target, text)
+}
+
+#[cfg(target_os = "linux")]
+fn webdriver_atspi_object_path(element_id: &str) -> Result<String> {
+    const PREFIX: &str = "-org-a11y-atspi-accessible-";
+    let object_id = element_id
+        .strip_prefix(PREFIX)
+        .ok_or_else(|| anyhow::anyhow!("WebDriver returned an unsupported AT-SPI element ID"))?;
+    if object_id.is_empty() || !object_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        anyhow::bail!("WebDriver returned a malformed AT-SPI element ID");
+    }
+    Ok(format!("/org/a11y/atspi/accessible/{object_id}"))
+}
+
+#[cfg(target_os = "linux")]
+fn query_atspi_bus_address(session_bus: &str) -> Result<String> {
+    let output = run_dbus_send(
+        session_bus,
+        &[
+            "--dest=org.a11y.Bus",
+            "/org/a11y/bus",
+            "org.a11y.Bus.GetAddress",
+        ],
+    )
+    .context("query org.a11y.Bus.GetAddress")?;
+    let address = std::str::from_utf8(&output.stdout)
+        .context("org.a11y.Bus.GetAddress returned non-UTF-8 output")?
+        .trim();
+    validate_local_dbus_address(address, "AT-SPI")?;
+    Ok(address.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn focus_atspi_component(atspi_bus: &str, object_path: &str) -> Result<()> {
+    let output = run_dbus_send(
+        atspi_bus,
+        &[
+            "--dest=org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.ListNames",
+        ],
+    )
+    .context("list AT-SPI bus names")?;
+    let names = std::str::from_utf8(&output.stdout)
+        .context("AT-SPI ListNames returned non-UTF-8 output")?
+        .split_whitespace()
+        .filter(|token| is_unique_dbus_name(token));
+
+    let mut attempted = 0_usize;
+    for name in names {
+        attempted += 1;
+        let destination = format!("--dest={name}");
+        let Ok(output) = run_dbus_send(
+            atspi_bus,
+            &[
+                destination.as_str(),
+                object_path,
+                "org.a11y.atspi.Component.GrabFocus",
+            ],
+        ) else {
+            continue;
+        };
+        if std::str::from_utf8(&output.stdout)
+            .is_ok_and(|reply| reply.split_whitespace().eq(["boolean", "true"]))
+        {
+            return Ok(());
+        }
+    }
+
+    anyhow::bail!(
+        "no AT-SPI application accepted Component.GrabFocus for {object_path} ({attempted} bus names tried)"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn is_unique_dbus_name(value: &str) -> bool {
+    let Some(value) = value.strip_prefix(':') else {
+        return false;
+    };
+    value.split('.').all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn validate_local_dbus_address(address: &str, label: &str) -> Result<()> {
+    let endpoint = address
+        .strip_prefix("unix:path=")
+        .or_else(|| address.strip_prefix("unix:abstract="))
+        .and_then(|properties| properties.split(',').next())
+        .filter(|endpoint| !endpoint.is_empty());
+    if endpoint.is_none()
+        || address.contains(';')
+        || address.chars().any(char::is_whitespace)
+        || address.chars().any(char::is_control)
+    {
+        anyhow::bail!("{label} returned an invalid private Unix D-Bus address");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_dbus_send(bus: &str, args: &[&str]) -> Result<std::process::Output> {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use wait_timeout::ChildExt;
+
+    let mut child = std::process::Command::new("dbus-send")
+        .arg(format!("--bus={bus}"))
+        .arg("--print-reply=literal")
+        .arg("--reply-timeout=750")
+        .args(args)
+        .env("DBUS_SESSION_BUS_ADDRESS", bus)
+        .env_remove("AT_SPI_BUS_ADDRESS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run dbus-send")?;
+    if child
+        .wait_timeout(Duration::from_secs(1))
+        .context("wait for dbus-send")?
+        .is_none()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("dbus-send timed out");
+    }
+    let output = child.wait_with_output().context("collect dbus-send output")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "dbus-send exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output)
+}
+
+#[cfg(target_os = "linux")]
+fn wtype_replace_text(target: &super::session::DesktopTargetSession, text: &str) -> Result<()> {
+    let mut cmd = std::process::Command::new("wtype");
+    apply_wayland_input_environment(target, &mut cmd)?;
+    cmd.args(["-k", "Left", "-M", "ctrl", "-k", "a", "-m", "ctrl"]);
+    if text.is_empty() {
+        cmd.args(["-k", "BackSpace"]);
+    } else {
+        cmd.arg("--").arg(text);
+    }
+    run_input_command(cmd, "wtype replace text")
+}
+
+#[cfg(target_os = "linux")]
 fn wtype_key(target: &super::session::DesktopTargetSession, key: &str) -> Result<()> {
     let mut cmd = std::process::Command::new("wtype");
     apply_wayland_input_environment(target, &mut cmd)?;
@@ -1008,51 +1262,261 @@ fn wtype_key_name(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static PATH_LOG_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn path_test_log(test_name: &str, diagnostics: &str) -> PathBuf {
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-logs")
+            .join("desktop-actions");
+        fs::create_dir_all(&log_dir).expect("create desktop action test log directory");
+        let ordinal = PATH_LOG_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let log_path = log_dir.join(format!("{test_name}-{}-{ordinal}.log", std::process::id()));
+        fs::write(&log_path, diagnostics).expect("write desktop action test log");
+        log_path
+    }
+
+    fn log_context(log_path: &std::path::Path) -> String {
+        format!(
+            "log={} size={} bytes",
+            log_path.display(),
+            fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0)
+        )
+    }
+
+    fn assert_xpath_cases(test_name: &str, cases: &[(&str, &str)]) {
+        let actual: Vec<(&str, String)> =
+            cases.iter().map(|(path, _)| (*path, path_to_xpath(path))).collect();
+        let diagnostics = actual
+            .iter()
+            .zip(cases)
+            .map(|((path, actual), (_, expected))| {
+                format!("path={path:?}\nexpected={expected:?}\nactual={actual:?}\n")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let log_path = path_test_log(test_name, &diagnostics);
+
+        for ((path, actual), (_, expected)) in actual.iter().zip(cases) {
+            assert_eq!(
+                actual,
+                expected,
+                "path {path:?} converted incorrectly; {}",
+                log_context(&log_path)
+            );
+        }
+    }
 
     // ---- path_to_xpath ----
 
     #[test]
-    fn test_path_to_xpath_simple() {
-        assert_eq!(
-            path_to_xpath("/application/frame[0]/push button[0]"),
-            "/application[1]/frame[1]/push button[1]"
+    fn test_path_to_xpath_preserves_omitted_ancestor_indices() {
+        assert_xpath_cases(
+            "test_path_to_xpath_preserves_omitted_ancestor_indices",
+            &[
+                ("/application/frame", "/application/frame"),
+                (
+                    "/desktop_frame/application/frame[0]/entry[12]",
+                    "/desktop_frame/application/frame[1]/entry[13]",
+                ),
+                ("/app/frame[2]/text[1]", "/app/frame[3]/text[2]"),
+            ],
         );
     }
 
     #[test]
-    fn test_path_to_xpath_no_index() {
-        assert_eq!(
-            path_to_xpath("/application/frame"),
-            "/application[1]/frame[1]"
+    fn test_path_to_xpath_handles_xml_and_quoted_names_without_xpath_injection() {
+        assert_xpath_cases(
+            "test_path_to_xpath_handles_xml_and_quoted_names_without_xpath_injection",
+            &[
+                (
+                    "/document_web/menu-item[0]/entry[12]",
+                    "/document_web/menu-item[1]/entry[13]",
+                ),
+                (
+                    "/application/push button[0]",
+                    "/application/*[name()='push button'][1]",
+                ),
+                (
+                    "/application/namespace:entry[0]",
+                    "/application/*[name()='namespace:entry'][1]",
+                ),
+                (
+                    "/entry[0 or @name='Admin']",
+                    "/*[name()=\"entry[0 or @name='Admin']\"]",
+                ),
+            ],
         );
     }
 
     #[test]
-    fn test_path_to_xpath_with_indices() {
-        assert_eq!(
-            path_to_xpath("/app/frame[2]/text[1]"),
-            "/app[1]/frame[3]/text[2]"
+    fn test_xpath_string_literal_quotes_single_and_double_quotes() {
+        let value = "say'\"hello";
+        let actual = xpath_string_literal(value);
+        let expected = r#"concat('say',"'",'"hello')"#;
+        let log_path = path_test_log(
+            "test_xpath_string_literal_quotes_single_and_double_quotes",
+            &format!("value={value:?}\nexpected={expected:?}\nactual={actual:?}\n"),
         );
+        assert_eq!(actual, expected, "{}", log_context(&log_path));
     }
 
     #[test]
     fn test_path_to_xpath_empty() {
-        assert_eq!(path_to_xpath("/"), "//*");
-        assert_eq!(path_to_xpath(""), "//*");
+        assert_xpath_cases("test_path_to_xpath_empty", &[("/", "//*"), ("", "//*")]);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_parsed_nested_tree_path_round_trips_to_xpath() {
+        let source = r#"<desktop_frame name="main">
+            <application name="Chromium">
+                <frame name="Agent Harbor">
+                    <panel name="Task form">
+                        <entry name="Title"/>
+                        <entry name="Task description"/>
+                    </panel>
+                </frame>
+            </application>
+        </desktop_frame>"#;
+        let tree =
+            super::super::tree::parse_atspi_source(source, 10).expect("parse nested AT-SPI source");
+        let entry = &tree.children[0].children[0].children[0].children[1];
+        let xpath = path_to_xpath(&entry.path);
+        let expected_path = "/desktop_frame/application/frame/panel/entry[1]";
+        let expected_xpath = "/desktop_frame/application/frame/panel/entry[2]";
+        let diagnostics = format!(
+            "source:\n{source}\n\nparsed_tree:\n{}\n\nentry_path={}\nxpath={}\n",
+            serde_json::to_string_pretty(&tree).expect("serialize parsed tree"),
+            entry.path,
+            xpath
+        );
+        let log_path = path_test_log(
+            "test_parsed_nested_tree_path_round_trips_to_xpath",
+            &diagnostics,
+        );
+
+        assert_eq!(
+            entry.path,
+            expected_path,
+            "parser path contract changed; {}",
+            log_context(&log_path)
+        );
+        assert_eq!(
+            xpath,
+            expected_xpath,
+            "parsed path did not round-trip to the equivalent XPath; {}",
+            log_context(&log_path)
+        );
     }
 
     // ---- parse_segment ----
 
     #[test]
     fn test_parse_segment_with_index() {
-        assert_eq!(parse_segment("push button[0]"), ("push button", 0));
-        assert_eq!(parse_segment("text[3]"), ("text", 3));
+        let actual = [parse_segment("push button[0]"), parse_segment("text[37]")];
+        let expected = [("push button", Some(0)), ("text", Some(37))];
+        let log_path = path_test_log(
+            "test_parse_segment_with_index",
+            &format!("expected={expected:?}\nactual={actual:?}\n"),
+        );
+        assert_eq!(actual, expected, "{}", log_context(&log_path));
     }
 
     #[test]
-    fn test_parse_segment_without_index() {
-        assert_eq!(parse_segment("frame"), ("frame", 0));
-        assert_eq!(parse_segment("application"), ("application", 0));
+    fn test_parse_segment_distinguishes_omitted_and_malformed_indices() {
+        let overflow = format!("entry[{}]", usize::MAX);
+        let actual = [
+            parse_segment("frame"),
+            parse_segment("entry[]"),
+            parse_segment("entry[not-a-number]"),
+            parse_segment(&overflow),
+        ];
+        let expected = [
+            ("frame", None),
+            ("entry[]", None),
+            ("entry[not-a-number]", None),
+            (overflow.as_str(), None),
+        ];
+        let log_path = path_test_log(
+            "test_parse_segment_distinguishes_omitted_and_malformed_indices",
+            &format!("expected={expected:?}\nactual={actual:?}\n"),
+        );
+        assert_eq!(actual, expected, "{}", log_context(&log_path));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_webdriver_atspi_object_path_rejects_malformed_ids() {
+        let valid = webdriver_atspi_object_path("-org-a11y-atspi-accessible-266");
+        let invalid = [
+            webdriver_atspi_object_path("task-description"),
+            webdriver_atspi_object_path("-org-a11y-atspi-accessible-"),
+            webdriver_atspi_object_path("-org-a11y-atspi-accessible-../../bus"),
+        ];
+        let log_path = path_test_log(
+            "test_webdriver_atspi_object_path_rejects_malformed_ids",
+            &format!("valid={valid:?}\ninvalid={invalid:?}\n"),
+        );
+        assert_eq!(
+            valid.expect("valid packaged-driver ID"),
+            "/org/a11y/atspi/accessible/266",
+            "{}",
+            log_context(&log_path)
+        );
+        assert!(
+            invalid.iter().all(Result::is_err),
+            "malformed IDs must not become D-Bus object paths; {}",
+            log_context(&log_path)
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_atspi_fallback_rejects_remote_buses_and_malformed_unique_names() {
+        let addresses = [
+            ("unix:path=/run/user/1000/at-spi/bus,guid=abc", true),
+            ("unix:abstract=/tmp/at-spi", true),
+            ("tcp:host=attacker.example", false),
+            ("unix:path=/tmp/good;tcp:host=attacker.example", false),
+            ("unix:path=/tmp/with space", false),
+        ];
+        let address_results = addresses
+            .iter()
+            .map(|(address, _)| validate_local_dbus_address(address, "test").is_ok())
+            .collect::<Vec<_>>();
+        let names = [
+            (":1.2", true),
+            (":app_1.worker-2", true),
+            ("org.example.App", false),
+            (":1", true),
+            (":1..2", false),
+            (":1/2", false),
+        ];
+        let name_results =
+            names.iter().map(|(name, _)| is_unique_dbus_name(name)).collect::<Vec<_>>();
+        let log_path = path_test_log(
+            "test_atspi_fallback_rejects_remote_buses_and_malformed_unique_names",
+            &format!(
+                "addresses={addresses:?}\naddress_results={address_results:?}\nnames={names:?}\nname_results={name_results:?}\n"
+            ),
+        );
+        assert_eq!(
+            address_results,
+            addresses.iter().map(|(_, expected)| *expected).collect::<Vec<_>>(),
+            "{}",
+            log_context(&log_path)
+        );
+        assert_eq!(
+            name_results,
+            names.iter().map(|(_, expected)| *expected).collect::<Vec<_>>(),
+            "{}",
+            log_context(&log_path)
+        );
     }
 
     // ---- parse_key_name ----

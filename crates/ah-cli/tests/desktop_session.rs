@@ -1774,6 +1774,167 @@ fn e2e_desktop_launch_terminates_timed_out_atspi_queries() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices() {
+    let env = TestEnv::new(
+        "e2e_desktop_action_uses_fresh_tree_path_without_synthesized_ancestor_indices",
+    );
+    let tree_path = "/desktop_frame/application/frame/panel/panel/panel/panel/panel/panel/document_web/section/landmark/landmark/landmark/article/section/entry[0]";
+    let expected_xpath = "/desktop_frame/application/frame/panel/panel/panel/panel/panel/panel/document_web/section/landmark/landmark/landmark/article/section/entry[1]";
+    let (endpoint, server) = spawn_element_action_webdriver_server(expected_xpath.to_string());
+    let fake_bin = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("fake bin dir");
+    let dbus_log = env._tmp.path().join("dbus-send.log");
+    let sway_log = env._tmp.path().join("swaymsg.log");
+    let wtype_log = env._tmp.path().join("wtype.log");
+    write_executable(
+        &fake_bin.join("dbus-send"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_DBUS_LOG\"\ncase \"$*\" in\n  *org.a11y.Bus.GetAddress*) printf ' unix:path=/tmp/ah-action-atspi-bus\\n' ;;\n  *org.freedesktop.DBus.ListNames*) printf ' array [ :1.2 ]\\n' ;;\n  *--dest=:1.2*org.a11y.atspi.Component.GrabFocus*) printf ' boolean true\\n' ;;\n  *) exit 1 ;;\nesac\n",
+    );
+    write_executable(
+        &fake_bin.join("swaymsg"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\n' \"$*\" >> \"$FAKE_SWAYMSG_LOG\"\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"seat0\",\"capabilities\":0,\"devices\":[]}]\\n' ;;\nesac\n",
+    );
+    write_executable(
+        &fake_bin.join("wtype"),
+        "#!/bin/sh\nset -eu\nprintf 'args=%s\\nwayland=%s\\ndisplay=%s\\ndbus=%s\\n' \"$*\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" \"${DBUS_SESSION_BUS_ADDRESS-unset}\" >> \"$FAKE_WTYPE_LOG\"\n",
+    );
+    let (session_id, mut session_host) =
+        env.register_real_desktop_session("tree-path-action", &endpoint);
+    let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
+    fs::write(&sway_socket, "").expect("fake sway socket marker");
+    let metadata_dir = env.write_desktop_metadata(
+        &session_id,
+        &endpoint,
+        "wayland-action-test",
+        "unix:path=/tmp/ah-action-session-bus",
+    );
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var_os("PATH").unwrap_or_default().to_string_lossy()
+    );
+
+    let mut command = env.real_desktop_command();
+    command
+        .args([
+            "desktop",
+            "action",
+            tree_path,
+            "set_value",
+            "--value",
+            "review credentials boundary",
+            "--session",
+            &session_id,
+            "--json",
+        ])
+        .env("PATH", &path)
+        .env("XDG_RUNTIME_DIR", &env.runtime_dir)
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .env("FAKE_DBUS_LOG", &dbus_log)
+        .env("FAKE_SWAYMSG_LOG", &sway_log)
+        .env("FAKE_WTYPE_LOG", &wtype_log)
+        .env("WAYLAND_DISPLAY", "host-wayland")
+        .env("DISPLAY", ":42")
+        .env("DBUS_SESSION_BUS_ADDRESS", "host-dbus");
+    let output = command.output().expect("run desktop action with fresh tree path");
+    env.log_output(
+        "desktop-action-fresh-tree-path",
+        &[
+            "desktop",
+            "action",
+            tree_path,
+            "set_value",
+            "--session",
+            &session_id,
+            "--json",
+        ],
+        &output,
+    );
+    env.assert_success("desktop action fresh tree path", &output);
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "action output should be JSON ({error}); stdout={} {}",
+            String::from_utf8_lossy(&output.stdout),
+            env.failure_context()
+        )
+    });
+    assert_eq!(
+        report["success"],
+        true,
+        "the strict WebDriver rejects the old ancestor-[1] XPath; report={report} {}",
+        env.failure_context()
+    );
+
+    let requests = server.join().expect("join fake WebDriver").unwrap_or_else(|error| {
+        panic!("fake WebDriver failed: {error}; {}", env.failure_context())
+    });
+    for (index, request) in requests.iter().enumerate() {
+        env.log_child_line(
+            &format!("WebDriver request {index}"),
+            &format!("{} {}\n{}", request.method, request.path, request.body),
+        );
+    }
+    assert_eq!(
+        request_routes(&requests),
+        [
+            "GET /status",
+            "POST /session",
+            "POST /session/actions-1/element",
+            "POST /session/actions-1/element/-org-a11y-atspi-accessible-266/value",
+            "DELETE /session/actions-1",
+        ],
+        "set_value should resolve the path, update the element, and clean up; {}",
+        env.failure_context()
+    );
+    let find_body: Value = serde_json::from_str(&requests[2].body).expect("find-element JSON");
+    assert_eq!(
+        find_body,
+        serde_json::json!({"using": "xpath", "value": expected_xpath}),
+        "the exact tree path must preserve every omitted ancestor index; {}",
+        env.failure_context()
+    );
+    let value_body: Value = serde_json::from_str(&requests[3].body).expect("element value JSON");
+    assert_eq!(
+        value_body,
+        serde_json::json!({"text": "review credentials boundary"}),
+        "set_value payload changed; {}",
+        env.failure_context()
+    );
+    let dbus_calls = fs::read_to_string(&dbus_log).expect("dbus-send log");
+    assert!(
+        dbus_calls.contains("--bus=unix:path=/tmp/ah-action-session-bus")
+            && dbus_calls.contains("org.a11y.Bus.GetAddress")
+            && dbus_calls.contains("--bus=unix:path=/tmp/ah-action-atspi-bus")
+            && dbus_calls.contains(
+                "--dest=:1.2 /org/a11y/atspi/accessible/266 org.a11y.atspi.Component.GrabFocus"
+            ),
+        "fallback must focus the exact private-bus AT-SPI object; calls={dbus_calls:?} {}",
+        env.failure_context()
+    );
+    let wtype_calls = fs::read_to_string(&wtype_log).expect("wtype log");
+    assert!(
+        wtype_calls.contains("args=-k Left -M ctrl -k a -m ctrl -- review credentials boundary")
+            && wtype_calls.contains("wayland=wayland-action-test")
+            && wtype_calls.contains("display=unset")
+            && wtype_calls.contains("dbus=unix:path=/tmp/ah-action-session-bus"),
+        "fallback must replace text in one primed target-session transaction; calls={wtype_calls:?} {}",
+        env.failure_context()
+    );
+    assert_sway_preflight_only(&env, &sway_log, &sway_socket);
+
+    let _ = env
+        .real_desktop_command()
+        .args(["desktop", "session", "kill", &session_id])
+        .output();
+    if session_host.try_wait().expect("query fake host").is_none() {
+        let _ = session_host.kill();
+    }
+    let _ = session_host.wait();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn e2e_desktop_click_falls_back_to_sway_ipc_for_managed_session() {
     let env = TestEnv::new("e2e_desktop_click_falls_back_to_sway_ipc_for_managed_session");
     let (endpoint, server) = spawn_actions_failing_webdriver_server();
@@ -3019,6 +3180,73 @@ fn spawn_tree_webdriver_server_with_source(
 #[cfg(target_os = "linux")]
 fn spawn_actions_failing_webdriver_server() -> (String, FakeWebDriverServer<Vec<HttpRequest>>) {
     spawn_actions_failing_webdriver_server_for_attempts(1)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_element_action_webdriver_server(
+    expected_xpath: String,
+) -> (String, FakeWebDriverServer<Vec<HttpRequest>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake WebDriver");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let server_cancelled = Arc::clone(&cancelled);
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            r#"{"value":{"ready":true,"message":"fake webdriver ready"}}"#,
+        )?;
+        requests.push(request);
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            r#"{"value":{"sessionId":"actions-1","capabilities":{"app":"Root"}}}"#,
+        )?;
+        requests.push(request);
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        let find_body: Value = serde_json::from_str(&request.body)
+            .map_err(|error| format!("parse find-element body: {error}"))?;
+        let xpath_matches =
+            find_body == serde_json::json!({"using": "xpath", "value": expected_xpath});
+        if xpath_matches {
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                r#"{"value":{"element-6066-11e4-a52e-4f735466cecf":"-org-a11y-atspi-accessible-266"}}"#,
+            )?;
+        } else {
+            write_http_response(
+                &mut stream,
+                "404 Not Found",
+                r#"{"value":{"error":"no such element","message":"strict XPath mismatch"}}"#,
+            )?;
+        }
+        requests.push(request);
+
+        if xpath_matches {
+            let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+            write_http_response(
+                &mut stream,
+                "500 Internal Server Error",
+                r#"{"value":{"error":"unknown error","message":"element's actions list didn't contain SetFocus. The element may be malformed"}}"#,
+            )?;
+            requests.push(request);
+        }
+
+        let (mut stream, request) = accept_http_request(&listener, &server_cancelled)?;
+        write_http_response(&mut stream, "200 OK", r#"{"value":null}"#)?;
+        requests.push(request);
+
+        Ok(requests)
+    });
+    (endpoint, FakeWebDriverServer::new(cancelled, handle, true))
 }
 
 #[cfg(target_os = "linux")]
