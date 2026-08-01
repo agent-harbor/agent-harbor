@@ -33,7 +33,16 @@ Surfaced conversations list historical turns in the side panel of the GUI. Stand
 
 ### Where are chat sessions stored?
 
-- `~/.antigravity/sessions/` (JSONL format session transcripts)
+Antigravity stores nothing under `~/.antigravity`. Both the GUI and the `agy`
+CLI share the Gemini home:
+
+- `~/.gemini/antigravity-cli/conversations/<id>.db` — SQLite trajectory store
+  (authoritative; opaque protobuf payloads)
+- `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`
+  — plain-text transcript mirror, which is what Agent Harbor parses
+
+See [AntiGravity Session File Format](../../Research/AntiGravity-Session-File-Format.md)
+for the full derivation.
 
 ### How to run the agent with a set of MCP servers?
 
@@ -41,4 +50,11 @@ MCP configurations translate into the global `~/.gemini/config/mcp_config.json` 
 
 ### Credentials
 
-Authentication can be managed via Google Account OAuth within the Antigravity desktop Electron shell. For headless/CLI and Agent Harbor integrations, credentials are at `~/.antigravity/auth.json` or via the `AGY_API_KEY` environment variable.
+Authentication is Google Account OAuth, performed in the Antigravity desktop
+shell or by running `agy` once and signing in. The resulting token is stored at
+`~/.gemini/antigravity-cli/antigravity-oauth-token` as
+`{"auth_method": "...", "token": "..."}`.
+
+There is no API-key environment variable: the `agy` binary exposes no
+`AGY_API_KEY`. `GEMINI_DIR` relocates the whole state directory, and is how
+Agent Harbor projects a managed home.

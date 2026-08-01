@@ -492,74 +492,130 @@ impl SessionFileWatcher for AntiGravitySessionWatcher {
 mod tests {
     use super::*;
 
+    /// The user turn round-trips with agent type tagged, against the real
+    /// USER_INPUT shape rather than the `{"type":"user"}` an earlier revision
+    /// invented.
     #[test]
     fn test_antigravity_parse_user_message() {
         let watcher = AntiGravitySessionWatcher::new(PathBuf::from("/tmp/transcript.jsonl"));
-        let json = r#"{"type": "user", "content": "hello world"}"#;
+        let json = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-07-17T11:59:54Z","content":"<USER_REQUEST>\nhello world\n</USER_REQUEST>"}"#;
 
-        let events = watcher.parse_entry(0, json).unwrap();
+        let events = watcher.parse_entry_for_test(0, json).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].agent_type, AgentType::AntiGravity);
         match &events[0].entry_type {
-            SessionEntryType::UserMessage { content } => {
-                assert_eq!(content, "hello world");
-            }
-            other => panic!("Expected UserMessage, got {:?}", other),
+            SessionEntryType::UserMessage { content } => assert_eq!(content, "hello world"),
+            other => panic!("Expected UserMessage, got {other:?}"),
         }
     }
 
-    #[test]
-    fn test_antigravity_parse_assistant_message_and_tools() {
-        let watcher = AntiGravitySessionWatcher::new(PathBuf::from("/tmp/transcript.jsonl"));
-        let json = r#"{"type": "assistant", "content": "thinking...", "tool_calls": [{"id": "call_1", "name": "edit_file", "args": {"path": "main.rs"}}]}"#;
-
-        let events = watcher.parse_entry(0, json).unwrap();
-        assert_eq!(events.len(), 2);
-
-        match &events[0].entry_type {
-            SessionEntryType::AgentMessage {
-                content,
-                is_thinking,
-            } => {
-                assert_eq!(content, "thinking...");
-                assert!(!is_thinking);
-            }
-            other => panic!("Expected AgentMessage, got {:?}", other),
-        }
-
-        match &events[1].entry_type {
-            SessionEntryType::ToolUse {
-                tool_name,
-                tool_id,
-                args,
-            } => {
-                assert_eq!(tool_name, "edit_file");
-                assert_eq!(tool_id.as_deref(), Some("call_1"));
-                assert_eq!(args["path"], "main.rs");
-            }
-            other => panic!("Expected ToolUse, got {:?}", other),
-        }
-    }
-
+    /// Tool results are typed after the tool that produced them; agy has no
+    /// single "tool result" discriminator and no tool-call id, so results pair
+    /// with their call positionally.
     #[test]
     fn test_antigravity_parse_tool_result() {
         let watcher = AntiGravitySessionWatcher::new(PathBuf::from("/tmp/transcript.jsonl"));
-        let json = r#"{"type": "tool_result", "tool_use_id": "call_1", "output": "success", "is_error": false}"#;
+        let json = r#"{"step_index":11,"source":"MODEL","type":"RUN_COMMAND","status":"DONE","created_at":"2026-07-17T11:59:59Z","content":"the command completed successfully"}"#;
 
-        let events = watcher.parse_entry(0, json).unwrap();
+        let events = watcher.parse_entry_for_test(0, json).unwrap();
         assert_eq!(events.len(), 1);
-
         match &events[0].entry_type {
             SessionEntryType::ToolResult {
                 tool_id,
                 content,
                 is_error,
             } => {
-                assert_eq!(tool_id, "call_1");
-                assert_eq!(content, "success");
+                assert_eq!(content, "the command completed successfully");
                 assert!(!is_error);
+                // Correlates with the PLANNER_RESPONSE at the preceding index.
+                assert_eq!(tool_id, "agy:10:0");
             }
-            other => panic!("Expected ToolResult, got {:?}", other),
+            other => panic!("Expected ToolResult, got {other:?}"),
+        }
+    }
+
+    /// ERROR_MESSAGE carries its detail in `error` and must surface as a failed
+    /// tool result, not as agent prose.
+    #[test]
+    fn test_antigravity_parse_error_entry() {
+        let watcher = AntiGravitySessionWatcher::new(PathBuf::from("/tmp/transcript.jsonl"));
+        let json = r#"{"step_index":5,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-07-17T21:01:18Z","error":"invalid tool call","content":"Created At: ..."}"#;
+
+        let events = watcher.parse_entry_for_test(0, json).unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0].entry_type {
+            SessionEntryType::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(is_error);
+                assert_eq!(content, "invalid tool call");
+            }
+            other => panic!("Expected an errored ToolResult, got {other:?}"),
+        }
+    }
+
+    /// M8: assistant turns must parse out of the real transcript shape —
+    /// prose, reasoning, and calls all arrive on one PLANNER_RESPONSE line.
+    #[test]
+    fn test_agy_parse_assistant_message() {
+        let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
+        let line = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE",
+            "status":"DONE","created_at":"2026-07-17T11:59:55Z",
+            "content":"I will look for the file.","thinking":"Where is it?",
+            "tool_calls":[{"name":"grep_search","args":{"Query":"\"needle\"","IsRegex":"false"}}]}"#
+            .replace('\n', " ");
+
+        let events = watcher.parse_entry_for_test(0, &line).expect("parses");
+        let kinds: Vec<&SessionEntryType> = events.iter().map(|e| &e.entry_type).collect();
+
+        // Reasoning is surfaced as thinking, not folded into the message.
+        assert!(matches!(
+            kinds[0],
+            SessionEntryType::AgentMessage { is_thinking: true, content } if content == "Where is it?"
+        ));
+        assert!(matches!(
+            kinds[1],
+            SessionEntryType::AgentMessage { is_thinking: false, content }
+                if content == "I will look for the file."
+        ));
+        // agy double-encodes arg values; the watcher must decode them.
+        assert!(matches!(
+            kinds[2],
+            SessionEntryType::ToolUse { tool_name, args, .. }
+                if tool_name == "grep_search"
+                    && args["Query"] == "needle"
+                    && args["IsRegex"] == false
+        ));
+    }
+
+    /// USER_INPUT arrives wrapped in an envelope carrying a wall clock; a fork
+    /// that replayed the metadata block would feed a stale clock back as user
+    /// intent.
+    #[test]
+    fn test_agy_unwraps_user_request_envelope() {
+        let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
+        let line = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-07-17T11:59:54Z","content":"<USER_REQUEST>\nFix the bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-07-17T14:59:54+03:00\n</ADDITIONAL_METADATA>"}"#;
+
+        let events = watcher.parse_entry_for_test(0, line).expect("parses");
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0].entry_type,
+            SessionEntryType::UserMessage { content } if content == "Fix the bug"
+        ));
+    }
+
+    /// SYSTEM_MESSAGE is 60% of a real transcript. Emitting Unknown for it
+    /// would bury genuinely unrecognized entries under tens of thousands of
+    /// events.
+    #[test]
+    fn test_agy_ignores_prompt_scaffolding() {
+        let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
+        for entry_type in ["SYSTEM_MESSAGE", "CHECKPOINT", "CONVERSATION_HISTORY"] {
+            let line = format!(
+                r#"{{"step_index":1,"source":"SYSTEM","type":"{entry_type}","status":"DONE","created_at":"2026-07-17T11:59:54Z","content":"scaffolding"}}"#
+            );
+            let events = watcher.parse_entry_for_test(0, &line).expect("parses");
+            assert!(events.is_empty(), "{entry_type} must not emit an event");
         }
     }
 }

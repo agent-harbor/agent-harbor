@@ -329,3 +329,125 @@ fn verify_request_inspection_helper_detects_tool_and_skill() {
         "proxy canonical surface must also see the fixture tool"
     );
 }
+
+// ---------------------------------------------------------------------------
+// GUI-class agents (AG5 / CU5)
+// ---------------------------------------------------------------------------
+
+/// AG5: an Extra's MCP server must land in Antigravity's native config,
+/// `~/.gemini/config/mcp_config.json`, without clobbering entries the user
+/// already had.
+#[test]
+fn verify_extra_mcp_translates_into_antigravity_config() {
+    let dir = figma_fixture_dir();
+    let extra = load_extra(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtraSource::new(&extra, &dir)];
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+
+    // Seed a pre-existing user entry; translation must preserve it.
+    let mcp_path = root.join(".gemini/config/mcp_config.json");
+    std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mcp_path,
+        r#"{"mcpServers":{"weather":{"type":"http","url":"http://localhost:8080"}}}"#,
+    )
+    .unwrap();
+
+    let outcome = translate(&sources, AgentSoftware::Antigravity, "Antigravity 2.3.0").unwrap();
+    assert_eq!(outcome.mcp_servers.len(), 1);
+    materialize(&outcome, root).unwrap();
+
+    let config: McpServersConfig =
+        serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
+    assert!(
+        config.mcp_servers.contains_key("weather"),
+        "a pre-existing user entry must survive translation"
+    );
+    assert!(
+        config.mcp_servers.keys().any(|name| name != "weather"),
+        "the Extra's MCP server must be added alongside it"
+    );
+}
+
+/// AG5: Antigravity has no skill-file surface, so an Extra carrying a skill
+/// must report that piece as unsupported — naming the agent and the piece —
+/// while the MCP piece still applies.
+#[test]
+fn verify_unsupported_extra_pieces_reported_honestly() {
+    let dir = figma_fixture_dir();
+    let extra = load_extra(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtraSource::new(&extra, &dir)];
+
+    let outcome = translate(&sources, AgentSoftware::Antigravity, "Antigravity 2.3.0").unwrap();
+
+    assert!(
+        !outcome.is_fully_supported(),
+        "Antigravity cannot host a skill file; that must be reported"
+    );
+    assert!(
+        outcome
+            .unsupported
+            .iter()
+            .any(|diagnostic| matches!(diagnostic.piece, ExtraPieceKind::Skill)),
+        "the skill piece must surface as an explicit diagnostic, not a silent drop: {:?}",
+        outcome.unsupported
+    );
+    // The supported piece still translates.
+    assert_eq!(outcome.mcp_servers.len(), 1, "MCP is hostable and must apply");
+}
+
+/// CU5: the Cursor GUI shares the CLI's native surfaces, so an Extra
+/// materializes into the workspace-local `.cursor/mcp.json` for both.
+#[test]
+fn verify_extra_mcp_translates_into_cursor_config() {
+    let dir = figma_fixture_dir();
+    let extra = load_extra(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtraSource::new(&extra, &dir)];
+
+    for agent in [AgentSoftware::CursorCli, AgentSoftware::Cursor] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+
+        let outcome = translate(&sources, agent, "Cursor 3.11.19").unwrap();
+        materialize(&outcome, root).unwrap();
+
+        let mcp_path = root.join(".cursor/mcp.json");
+        assert!(
+            mcp_path.is_file(),
+            "{agent:?} must materialize MCP into .cursor/mcp.json"
+        );
+        let config: McpServersConfig =
+            serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
+        assert_eq!(config.mcp_servers.len(), 1);
+
+        // Skills share the CLI's directory too.
+        assert!(
+            root.join(".cursor/skills/figma-wireframing/SKILL.md").is_file(),
+            "{agent:?} must materialize the skill file"
+        );
+    }
+}
+
+/// CU5: a piece Cursor cannot host surfaces honestly while supported pieces
+/// still apply. Plugins are the unverified piece in the Cursor capability row.
+#[test]
+fn verify_unsupported_pieces_reported_honestly() {
+    let dir = figma_fixture_dir();
+    let extra = load_extra(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtraSource::new(&extra, &dir)];
+
+    let outcome = translate(&sources, AgentSoftware::Cursor, "Cursor 3.11.19").unwrap();
+
+    // Whatever Cursor cannot host must be named rather than dropped; the
+    // pieces it can host still translate.
+    assert_eq!(outcome.mcp_servers.len(), 1);
+    assert_eq!(outcome.skills.len(), 1);
+    for diagnostic in &outcome.unsupported {
+        assert!(
+            !format!("{:?}", diagnostic.reason).is_empty(),
+            "every unsupported piece must carry a reason"
+        );
+    }
+}

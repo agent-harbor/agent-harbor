@@ -392,6 +392,22 @@ mod tests {
         assert_eq!(agent.name(), "agy");
     }
 
+    /// M5: the executor's identity and its state layout must agree with the
+    /// agent registry, or `agent_by_name` resolves an executor that writes
+    /// somewhere the watcher never looks.
+    #[test]
+    fn test_antigravity_executor_name() {
+        let agent = AntiGravityAgent::new();
+        assert_eq!(agent.name(), "agy");
+
+        let home = PathBuf::from("/tmp/agy-home");
+        assert_eq!(
+            agent.state_dir(&home),
+            home.join(".gemini").join("antigravity-cli"),
+            "state must live under agy's real home, not ~/.antigravity"
+        );
+    }
+
     /// `agy` shares Gemini's home; it never creates `~/.antigravity`.
     #[test]
     fn test_antigravity_config_dir() {

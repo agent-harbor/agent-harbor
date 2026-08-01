@@ -212,6 +212,29 @@ impl AgentOutputMatcher for AntiGravityOutputMatcher {
 mod tests {
     use super::*;
 
+    /// M9: agent prose must be distinguishable from shell and tool output, or
+    /// the native-TUI harness records command echoes as assistant messages.
+    #[test]
+    fn test_agy_is_agent_message() {
+        // agy marks assistant turns with a leading bullet.
+        assert!(AntiGravityOutputMatcher::is_message_line(
+            "⏺ I will now create the greeting file."
+        ));
+
+        // Tool invocations and their output are not agent messages.
+        assert!(!AntiGravityOutputMatcher::is_message_line(
+            "Executing tool: write_to_file"
+        ));
+        assert!(!AntiGravityOutputMatcher::is_message_line(""));
+
+        // The bullet is stripped from the extracted content.
+        assert_eq!(
+            AntiGravityOutputMatcher::extract_message("⏺ Hello there").as_deref(),
+            Some("Hello there")
+        );
+    }
+
+
     #[test]
     fn test_antigravity_output_matcher_tool_starts() {
         let matcher = AntiGravityOutputMatcher::new();

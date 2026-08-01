@@ -10,26 +10,58 @@
 
 Canonical invocations for starting tasks with the Cursor GUI launcher:
 
-- Direct prompt:
+- GUI (opens a new Cursor window on the branch workspace):
+  ```bash
+  ah cursor-gui "Refactor the database queries"
+  ```
+- Headless CLI (`cursor-agent`):
   ```bash
   ah cursor "Refactor the database queries"
   ```
+
+`ah cursor` drives the headless **CLI**; the GUI launcher is `ah cursor-gui`.
+`ah cursor-cli` is a visible alias of `ah cursor` that the REST task executor
+emits.
 
 ### Window Isolation and Project Routing
 
 Agent Harbor guarantees workspace isolation for Cursor GUI sessions by:
 
-- Spawning Cursor with the `-n` (new-window) flag pointing to the absolute path of the branch workspace directory.
-- Bypassing pre-existing open windows.
-- Wait-asserting focus on the new workspace window by querying the OS accessibility tree (`ah desktop`).
+- Spawning `cursor -n <workspace>` to force a NEW window. A reused window would
+  bind the session to whatever workspace that window already had open.
+- Waiting for a window that belongs to **this** workspace before delivering
+  anything, via `ah desktop windows`. Identity comes from the window's
+  `AXDocument` (a `file://` URL), not its title: two branches of one repository
+  produce windows with identical basenames, so title matching would silently
+  deliver the prompt into the wrong branch.
+- Refusing to proceed when several windows match, rather than guessing which
+  one owns the session.
 
 ### Prompt Handover & Automation
 
-The starting prompt is prefills via the official deep link schema:
+The starting prompt is pre-filled via the official deeplink:
 `cursor://anysphere.cursor-deeplink/prompt?text=...&workspace=...`
-If content filtering blocks the deeplink prefill, Agent Harbor falls back to typing the prompt into Cursor's composer panel via accessibility desktop-automation (`ah desktop`) and submits it.
+
+Two properties of Cursor's handler shape this path:
+
+- **It only pre-fills; it never submits.** That is deliberate — a URL handler
+  that could make an agent act would be a remote-code-execution vector — so the
+  final submit is performed through desktop automation (`ah desktop key`).
+- **It rejects some prompts silently.** Any `.env` mention, several
+  exfiltration patterns, and a ~10 kB URL cap cause the handler to do nothing
+  at all, with no error. Agent Harbor therefore *pre-checks* the prompt against
+  a mirror of those rules and routes rejected prompts to the typing fallback,
+  rather than firing a deeplink that leaves the composer empty.
+
+The `workspace=` parameter is an undocumented routing hint matched on
+*basename*, and it falls back to the current window on no-match. It is an
+optimization only — never the isolation mechanism.
+
+Focus is re-verified immediately before the submit: focus can move between
+delivery and submission, and submitting into whatever then holds focus is
+exactly what the verification exists to prevent.
 
 ### Extras Compatibility
 
 - **MCP**: Merged into the workspace-local `.cursor/mcp.json` file.
-- **Rules**: Translated as prompt instructions into the workspace `.cursorrules` and `.cursor/rules/` directory.
+- **Rules**: Written to the workspace `.cursor/rules/` directory.
