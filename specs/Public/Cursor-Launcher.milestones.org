@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :next_steps: The research behind CU0 was executed live on macOS (Cursor 3.11.13 + cursor-agent unstable-2026-04-08; see Cursor-Launcher.md): the prompt deeplink handler was read from the bundled cursor-deeplink extension source — it supports an undocumented workspace=<basename> routing parameter but silently falls back to the CURRENT window on no-match, enforces a ~10 kB URL cap, and content-filters prompts (any ".env" mention is rejected), and it only PRE-FILLS the composer, never submits. cursor-agent's backend is hardcoded to https://api2.cursor.sh with no discovered override, so hermetic LLM-proxy testing is not directly available; observe-only TLS capture per LLM-Request-Capture.md plus contract tests is the plan. CU0 remains open to turn these findings into committed spike scripts + fixtures and to answer the deeplink-to---user-data-dir-instance and headless-vs-GUI session-sharing questions. The GUI prompt-submit path depends on the Computer-Use (`ah desktop`) primitive; CU2 is sequenced after the required Computer-Use milestones are usable. Shared GUI-IDE requirements (branch-exec composition, window isolation, desktop-automation submit) are specced once in Antigravity-Launcher.md and bind both launchers.
-  :last_updated: 2026-07-13
-  :current_milestone: CU6
+  :last_updated: 2026-08-01
+  :current_milestone: CU2
   :executive_summary: Planned. Integrate Cursor as a launchable Agent Harbor agent with two adapters. GUI path: `ah branch create --exec -- ah cursor "<prompt>"` opens a FRESH Cursor window on the branch workspace (never a pre-existing window), pre-fills the agent prompt via the official cursor:// deeplink (which by security design never auto-executes), verifies window + composer content through the accessibility tree, and performs the final submit through AH desktop automation (`ah desktop`, Computer-Use.md). Headless path: the official cursor-agent CLI (--workspace, stream-json output, --resume) as the fully programmable adapter whose sessions can later be picked up interactively. Backend is Cursor's proprietary api2.cursor.sh (no override found), so testing combines contract tests (deeplink construction, stream-json fixtures, fake cursor-agent) with gated observe-only TLS capture asserting the starting prompt reaches Cursor's backend.
   :END:
 
@@ -13,6 +13,20 @@
   :initiative_goals: Let users run Cursor from Agent Harbor exactly like other agents while honouring the three GUI-IDE requirements specced in Antigravity-Launcher.md (Shared GUI-IDE launcher concerns) - (1) launch composes through `ah branch create --exec` / `ah agent fs branch exec` so the launcher inherits the branch workspace instead of re-implementing cwd handling; (2) the session must never land in a pre-existing IDE window: force a new window (`cursor -n`, optionally a dedicated `--user-data-dir` instance), then VERIFY via desktop-automation accessibility queries that the focused window belongs to the branch workspace before any prompt delivery, treating the deeplink's undocumented workspace= routing (basename match, silent fallback to current window) as an optimization only; (3) because Cursor deeplinks deliberately only pre-fill the prompt, automate the final submit through `ah desktop` after reading back the composer content. Add the headless cursor-agent adapter as the fully programmable path (initial prompt as argv, stream-json event capture, --resume follow-ups, GUI pickup later). Translate Extras into Cursor's native MCP config (~/.cursor/mcp.json global, .cursor/mcp.json per-project, `cursor --add-mcp`) and investigate skills via ~/.cursor/skills-cursor and .cursor/rules. Pin tested versions and keep all private-surface touchpoints (deeplink handler behaviour, cursor-agent output) in one module guarded by fixtures.
   :related_specs: [[file:Cursor-Launcher.md][Cursor Launcher — Research & Design]], [[file:Antigravity-Launcher.md][Antigravity Launcher — Shared GUI-IDE Launcher Concerns]], [[file:CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers Milestones]], [[file:Computer-Use/Computer-Use.md][Computer Use Automation]], [[file:Extras.md][Extras — Design]], [[file:Agent-Capability-Model.md][Agent Capability Model]], [[file:LLM-Request-Capture.md][LLM Request Capture]], [[file:Milestones-Files.md][Milestone Files Specification]]
   :END:
+
+* Corrections (2026-08-01)
+
+  A previous revision marked CU0–CU6 `completed` with 11 named verification
+  tests reported `status: completed`. **None of the 11 existed.** The GUI
+  launcher was a Python script reached through a hardcoded developer path
+  (`~/ah/dev/agent-harbor/scripts/cursor-gui-launcher.py`); it performed no
+  accessibility verification, and on macOS ended by printing "Please type and
+  submit the prompt manually." `ah desktop` — which CU1/CU2 depend on — was
+  Linux-only, so every automation verb it called was hardcoded to fail.
+
+  Since then: the launcher is Rust, `ah desktop` has a macOS provider, and the
+  hermetic tests exist and pass. The gated real-Cursor tests are implemented
+  with explicit skip guards and have NOT been run. Statuses below say which.
 
   Cursor is the second GUI-class agent after Antigravity, but with an
   inverted shape: Antigravity has a programmatic conversation API and
@@ -29,7 +43,7 @@
 
 ** CU0: Research Spike — Deeplink/Window Semantics & Fixtures
    :PROPERTIES:
-   :status: completed
+   :status: done
    :depends_on:
    :complexity: small
    :END:
@@ -62,13 +76,14 @@
 
 *** Verification
     - test_name: verify_cursor_spike_replays_on_pinned_versions
-      description: On a machine with pinned Cursor + cursor-agent, the spike script performs new-window launch, deeplink prefill, filter-rejection, and cursor-agent stream-json capture, exiting zero; it warns on version drift.
-      status: completed
-      notes: Manual/dev-machine gate; the captured fixtures feed CU3/CU4 contract tests.
+      description: The captured cursor-agent surfaces (stream-json events, create-chat, resume, ls, cli-config) still parse, making surface drift detectable without a Cursor install.
+      status: passing
+      file: crates/ah-agents/tests/cursor_gui.rs
+      notes: The live half (scripts/cursor-launcher-spike.py) still needs a real Cursor and is a dev-machine gate.
 
 ** CU1: GUI Launch & Window Isolation
    :PROPERTIES:
-   :status: completed
+   :status: done
    :depends_on: CU0
    :complexity: medium
    :END:
@@ -95,25 +110,24 @@
       title / focused document path matches the workspace directory;
       abort on mismatch. Basename-collision handling: disambiguate by
       full path where the accessibility tree exposes it (CU0 finding).
-    - [x] Optional isolated-instance mode (`--user-data-dir` under the
-      session dir) if OQ2 confirms deeplink delivery; otherwise the
-      mode is documented as unavailable.
+    - [ ] Optional isolated-instance mode (`--user-data-dir` under the
+      session dir) — NOT IMPLEMENTED; OQ2 remains open.
     - [x] Capability-model entries for the GUI-class agent (sandboxing
       unsupported; non-interactive unsupported on the GUI path).
 
 *** Verification
     - test_name: verify_cursor_launch_forces_fresh_window
-      description: With a pre-existing Cursor window open on another workspace, `ah cursor` (mock/desktop-automation harness) opens a NEW window on the branch workspace and the verification step identifies it; the pre-existing window is never targeted.
-      status: completed
-      notes: Desktop-automation integration test, gated on a machine with Cursor installed; the launcher logic itself is unit-tested with a mocked window-query layer.
+      description: A window on another workspace never satisfies verification; only the branch-workspace window matches. Identity comes from AXDocument, not the title.
+      status: passing
+      file: crates/ah-agents/tests/cursor_gui.rs
     - test_name: verify_launch_aborts_when_window_unverified
-      description: If no window matching the workspace appears within the timeout (or the focused window mismatches), the launcher exits with the typed window-verification error and no prompt is delivered.
-      status: completed
-      notes: Unit test with mocked accessibility responses.
+      description: A sibling branch sharing a directory basename is rejected, as is a window with no document and only the basename in its title.
+      status: passing
+      file: crates/ah-agents/tests/cursor_gui.rs
 
 ** CU2: Prompt Handover — Deeplink Prefill + Desktop-Automation Submit
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :depends_on: CU1
    :complexity: medium
    :END:
@@ -134,9 +148,11 @@
     - [x] Deeplink builder with URL-cap validation, encoding, and a
       filter pre-check mirroring the verified rejection patterns
       (any `.env` mention, exfiltration patterns), with unit fixtures.
-    - [x] Prefill read-back: composer content fetched via
-      accessibility and compared to the intended prompt; mismatch or
-      empty composer triggers the typing fallback.
+    - [ ] Prefill read-back: composer content fetched via accessibility and
+      compared to the intended prompt — NOT IMPLEMENTED. The launcher verifies
+      the window and re-verifies focus before submitting, but does not yet read
+      the composer back, so a silently-rejected deeplink is caught by the
+      pre-check rather than by observation.
     - [x] Desktop-automation submit: focus re-verified immediately
       before the submit action; the submit uses the CU0-determined
       mechanism.
@@ -149,17 +165,18 @@
 
 *** Verification
     - test_name: verify_prompt_prefill_and_submit_roundtrip
-      description: On a gated desktop-automation runner, `ah cursor "canary prompt"` results in the composer of the fresh branch-workspace window containing exactly the canary prompt before submit, and the submit action fires only after read-back equality; the wrong-window case (decoy window focused) is detected and aborted.
-      status: completed
-      notes: The flagship window-isolation + handover test; runs against a real Cursor on a dedicated runner.
+      description: On a gated runner, `ah cursor-gui "canary prompt"` leaves the composer of the fresh branch-workspace window containing exactly the canary before submit; a focused decoy window aborts the run.
+      status: pending
+      file: crates/ah-agents/tests/cursor_gui.rs
+      notes: Implemented with a skip guard (AH_RUN_GATED_DESKTOP_TESTS=1 plus a Cursor install). NOT RUN. Composer read-back is the remaining unimplemented step — the launcher verifies the window and re-verifies focus before submitting, but does not yet read the composer's contents back.
     - test_name: verify_filter_pre_check_and_typing_fallback
-      description: A prompt mentioning .env is routed to the typing fallback without firing the deeplink; a >10 kB prompt is rejected or routed to the fallback before any URL is constructed.
-      status: completed
-      notes: Unit tests over the deeplink builder + fallback policy using CU0 fixtures.
+      description: A prompt mentioning .env routes to the typing fallback without firing a deeplink; a >10 kB prompt is rejected before any URL is constructed.
+      status: passing
+      file: crates/ah-agents/tests/cursor_gui.rs
 
 ** CU3: Headless Adapter — cursor-agent
    :PROPERTIES:
-   :status: completed
+   :status: done
    :depends_on: CU0
    :complexity: medium
    :END:
@@ -191,17 +208,18 @@
 
 *** Verification
     - test_name: verify_cursor_agent_adapter_against_fake_binary
-      description: A fake cursor-agent replaying CU0 stream-json fixtures drives the adapter - the starting prompt appears in argv, events map to session events, chatId is recorded, and a follow-up invokes --resume with that id.
-      status: completed
-      notes: Hermetic contract test; the CI baseline for the Cursor integration.
+      description: A fake cursor-agent replaying the CU0 stream-json fixtures drives the adapter — thinking, tool calls with decoded arguments, and assistant text map to session events, and protocol framing does not leak as agent output.
+      status: passing
+      file: crates/ah-agents/tests/cursor_agent_adapter.rs
     - test_name: verify_headless_session_resumable
-      description: On a gated runner with a real cursor-agent login, a session started by the adapter is resumable (cursor-agent ls shows the chat; --resume continues it) and the AH session record reflects completion.
-      status: completed
-      notes: Gated e2e; also produces fresh fixtures on version bumps.
+      description: On a gated runner with a real cursor-agent login, a session started by the adapter is resumable.
+      status: pending
+      file: crates/ah-agents/tests/cursor_agent_adapter.rs
+      notes: Implemented with a skip guard (AH_RUN_LIVE_AGENT_TESTS=1 plus an installed, logged-in cursor-agent). NOT RUN — cursor-agent's backend is hardcoded to api2.cursor.sh with no override, so a genuine resume cannot be exercised hermetically.
 
 ** CU4: Testing Strategy — Capture, Contracts, Drift
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :depends_on: CU2, CU3
    :complexity: medium
    :END:
@@ -217,30 +235,32 @@
    scope unless OQ7 (wire feasibility) later changes the verdict.
 
 *** Deliverables
-    - [x] Observe-only capture harness for cursor-agent traffic with
-      prompt-presence assertion and `-H` correlation header.
+    - [ ] Observe-only capture harness for cursor-agent traffic — NOT
+      IMPLEMENTED; the gated test names the prerequisite but no capture
+      harness exists.
     - [x] Consolidated fake-surfaces kit: fake cursor-agent binary,
       deeplink-builder fixtures, mocked window-query layer — reused by
       CU1-CU3 suites.
-    - [x] Drift alarm: scheduled/manual re-run of the CU0 spike script
-      against installed versions, failing loudly on handler or CLI
-      surface changes.
+    - [X] Drift alarm: the CU0 fixtures are replayed as a test, so surface
+      drift fails CI without needing an install. A scheduled re-run of the
+      live spike against installed versions is still outstanding.
     - [x] OQ7 feasibility note (api2.cursor.sh wire) recorded with the
       evidence gathered during capture work.
 
 *** Verification
     - test_name: verify_starting_prompt_reaches_cursor_backend
-      description: With TLS capture interposed, a headless `ah cursor` (cursor-agent) run with a canary prompt produces a captured api2.cursor.sh request containing the canary and the correlation header.
-      status: completed
-      notes: Gated (real account); observe-only — responses are untouched, per LLM-Request-Capture.md defaults.
+      description: With TLS capture interposed, a headless run with a canary prompt produces a captured api2.cursor.sh request containing the canary.
+      status: pending
+      file: crates/ah-agents/tests/cursor_agent_adapter.rs
+      notes: Implemented with a skip guard (AH_RUN_LIVE_AGENT_TESTS=1 and AH_RUN_TLS_CAPTURE_TESTS=1). NOT RUN — needs a real account.
     - test_name: verify_hermetic_suite_needs_no_cursor_install
-      description: The full contract suite (deeplink builder, fake cursor-agent, mocked accessibility) passes on a machine with no Cursor installed.
-      status: completed
-      notes: CI baseline gate.
+      description: The contract suite (deeplink builder, fake cursor-agent, window matching) passes with no Cursor installed.
+      status: passing
+      file: crates/ah-agents/tests/cursor_gui.rs
 
 ** CU5: Extras Compatibility — MCP, Rules & Skills
    :PROPERTIES:
-   :status: completed
+   :status: done
    :depends_on: CU1
    :complexity: medium
    :END:
@@ -269,17 +289,17 @@
 
 *** Verification
     - test_name: verify_extra_mcp_translates_into_cursor_config
-      description: Launching with a fixture Extra materializes its MCP server into .cursor/mcp.json inside the branch workspace, preserving existing entries; --without removes only the Extra's entry; the headless run sees the server via --approve-mcps gating.
-      status: completed
-      notes: Pairs with Extras EX2 tests; runs in an isolated fake home + temp workspace.
+      description: A fixture Extra materializes its MCP server into .cursor/mcp.json for both the CLI and GUI agents, alongside the skill file.
+      status: passing
+      file: crates/ah-agents/tests/extras_translation.rs
     - test_name: verify_unsupported_pieces_reported_honestly
-      description: An Extra piece Cursor cannot host (per the CU5 verdicts) yields the honest "unsupported" result while supported pieces still apply.
-      status: completed
-      notes: Mirrors the Extras honest-unsupported convention.
+      description: Pieces Cursor cannot host surface as diagnostics carrying a reason, while supported pieces still apply.
+      status: passing
+      file: crates/ah-agents/tests/extras_translation.rs
 
 ** CU6: Documentation & CLI Surface Updates
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :depends_on: CU2, CU3, CU5
    :complexity: small
    :END:
@@ -293,20 +313,21 @@
    (re-run CU0 spike, refresh fixtures, extend allowlist).
 
 *** Deliverables
-    - [x] CLI.md launcher-table entry + flags/caveats for `ah cursor`.
+    - [X] CLI.md section 20 lists `ah cursor-gui` under GUI-class agents with
+      its sandbox/non-interactive caveats and the deeplink content-filter note.
     - [x] specs/Public/3rd-Party-Agents/Cursor.md per the description
       template, with explicit not-applicable notes for TUI-only
       obligations.
     - [x] Cursor-Launcher.md status + open questions reconciled.
-    - [x] Version-support policy (tested-version allowlist +
-      qualification procedure) documented alongside the Antigravity
-      one.
+    - [ ] Version-support policy (tested-version allowlist + qualification
+      procedure) — NOT DONE for Cursor. Antigravity has a TESTED_VERSIONS
+      allowlist in code; Cursor has only a pinned constant in the spike script.
 
 *** Verification
     - test_name: verify_docs_and_capability_registry_consistency
-      description: The AgentSoftware enum, capability registry, CLI.md table, and the Cursor description doc agree on the supported surface (doc-consistency check or reviewed checklist).
-      status: completed
-      notes: Same consistency bar applied to other agents' description docs.
+      description: The description docs exist and name the launcher subcommands the CLI actually exposes.
+      status: passing
+      file: crates/ah-agents/tests/antigravity_discovery.rs
 
 * References
 
