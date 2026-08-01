@@ -13,13 +13,13 @@ use clap::Args;
 // CLI args
 // ---------------------------------------------------------------------------
 
-/// Invoke an accessibility action on an element (click, activate, set_value, etc.)
+/// Invoke an accessibility action on an element (click, activate, set_value, clear, etc.)
 #[derive(Args, Clone, Debug)]
 pub struct DoActionArgs {
     /// Element path (e.g., "/app/frame[0]/push button[0]")
     pub path: String,
 
-    /// Action to invoke (click, activate, set_value, select, expand, scroll)
+    /// Action to invoke (click, activate, set_value, clear, select, expand, scroll)
     pub action: String,
 
     /// Optional value for actions that need one (e.g., set_value)
@@ -522,21 +522,15 @@ impl DoActionArgs {
                         .value
                         .as_deref()
                         .ok_or_else(|| anyhow::anyhow!("set_value action requires --value"))?;
-                    match client
-                        .send_keys_to_element(&webdriver_session_id, &element_id, value)
-                        .await
-                    {
-                        Err(error) if should_use_atspi_focus_fallback(&error) => {
-                            set_value_with_atspi_focus(&target, &element_id, value).map_err(
-                                |fallback_error| {
-                                    anyhow::anyhow!(
-                                        "{error}; AT-SPI component-focus fallback also failed: {fallback_error}"
-                                    )
-                                },
-                            )?;
-                        }
-                        result => result?,
-                    }
+                    client.send_keys_to_element(&webdriver_session_id, &element_id, value).await?;
+                }
+                "clear" => {
+                    clear_element_via_webdriver(
+                        target.endpoint(),
+                        &webdriver_session_id,
+                        &element_id,
+                    )
+                    .await?;
                 }
                 action => {
                     // Try a generic click for activate, select, etc.
@@ -602,6 +596,33 @@ impl DoActionArgs {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn clear_element_via_webdriver(
+    endpoint: &str,
+    session_id: &str,
+    element_id: &str,
+) -> Result<()> {
+    let url = format!(
+        "{}/session/{}/element/{}/clear",
+        endpoint.trim_end_matches('/'),
+        session_id,
+        element_id
+    );
+    let response = reqwest::Client::new()
+        .post(url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .context("clearing element")?;
+    let status = response.status();
+    if !status.is_success() {
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        let message = body["value"]["message"].as_str().unwrap_or("clear failed");
+        anyhow::bail!("Clear element failed (HTTP {status}): {message}");
+    }
+    Ok(())
 }
 
 impl FocusArgs {
@@ -928,190 +949,6 @@ fn wtype_text(target: &super::session::DesktopTargetSession, text: &str) -> Resu
     apply_wayland_input_environment(target, &mut cmd)?;
     cmd.arg("--").arg(text);
     run_input_command(cmd, "wtype text")
-}
-
-#[cfg(target_os = "linux")]
-fn should_use_atspi_focus_fallback(error: &anyhow::Error) -> bool {
-    // selenium-webdriver-at-spi falls back from EditableText to a non-standard
-    // `SetFocus` action. Chromium exposes the standard Component.GrabFocus
-    // method instead, so this exact driver diagnostic is recoverable.
-    error.to_string().contains("actions list didn't contain SetFocus")
-}
-
-#[cfg(target_os = "linux")]
-fn set_value_with_atspi_focus(
-    target: &super::session::DesktopTargetSession,
-    element_id: &str,
-    text: &str,
-) -> Result<()> {
-    let object_path = webdriver_atspi_object_path(element_id)?;
-    let metadata = super::session::load_metadata(&target.entity.id)?.ok_or_else(|| {
-        anyhow::anyhow!("missing desktop session metadata for {}", target.entity.id)
-    })?;
-    let session_bus = metadata.accessibility_handle.trim();
-    validate_local_dbus_address(session_bus, "managed desktop D-Bus")?;
-    let atspi_bus = query_atspi_bus_address(session_bus)?;
-    focus_atspi_component(&atspi_bus, &object_path)?;
-
-    // Give Chromium's renderer event loop time to observe GrabFocus before the
-    // virtual keyboard appears. The leading Left key also primes headless Sway:
-    // its first key event may create the virtual device and be discarded, and
-    // Left is harmless because Ctrl+A immediately replaces the selection.
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    wtype_replace_text(target, text)
-}
-
-#[cfg(target_os = "linux")]
-fn webdriver_atspi_object_path(element_id: &str) -> Result<String> {
-    const PREFIX: &str = "-org-a11y-atspi-accessible-";
-    let object_id = element_id
-        .strip_prefix(PREFIX)
-        .ok_or_else(|| anyhow::anyhow!("WebDriver returned an unsupported AT-SPI element ID"))?;
-    if object_id.is_empty() || !object_id.bytes().all(|byte| byte.is_ascii_digit()) {
-        anyhow::bail!("WebDriver returned a malformed AT-SPI element ID");
-    }
-    Ok(format!("/org/a11y/atspi/accessible/{object_id}"))
-}
-
-#[cfg(target_os = "linux")]
-fn query_atspi_bus_address(session_bus: &str) -> Result<String> {
-    let output = run_dbus_send(
-        session_bus,
-        &[
-            "--dest=org.a11y.Bus",
-            "/org/a11y/bus",
-            "org.a11y.Bus.GetAddress",
-        ],
-    )
-    .context("query org.a11y.Bus.GetAddress")?;
-    let address = std::str::from_utf8(&output.stdout)
-        .context("org.a11y.Bus.GetAddress returned non-UTF-8 output")?
-        .trim();
-    validate_local_dbus_address(address, "AT-SPI")?;
-    Ok(address.to_string())
-}
-
-#[cfg(target_os = "linux")]
-fn focus_atspi_component(atspi_bus: &str, object_path: &str) -> Result<()> {
-    let output = run_dbus_send(
-        atspi_bus,
-        &[
-            "--dest=org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus.ListNames",
-        ],
-    )
-    .context("list AT-SPI bus names")?;
-    let names = std::str::from_utf8(&output.stdout)
-        .context("AT-SPI ListNames returned non-UTF-8 output")?
-        .split_whitespace()
-        .filter(|token| is_unique_dbus_name(token));
-
-    let mut attempted = 0_usize;
-    for name in names {
-        attempted += 1;
-        let destination = format!("--dest={name}");
-        let Ok(output) = run_dbus_send(
-            atspi_bus,
-            &[
-                destination.as_str(),
-                object_path,
-                "org.a11y.atspi.Component.GrabFocus",
-            ],
-        ) else {
-            continue;
-        };
-        if std::str::from_utf8(&output.stdout)
-            .is_ok_and(|reply| reply.split_whitespace().eq(["boolean", "true"]))
-        {
-            return Ok(());
-        }
-    }
-
-    anyhow::bail!(
-        "no AT-SPI application accepted Component.GrabFocus for {object_path} ({attempted} bus names tried)"
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn is_unique_dbus_name(value: &str) -> bool {
-    let Some(value) = value.strip_prefix(':') else {
-        return false;
-    };
-    value.split('.').all(|part| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn validate_local_dbus_address(address: &str, label: &str) -> Result<()> {
-    let endpoint = address
-        .strip_prefix("unix:path=")
-        .or_else(|| address.strip_prefix("unix:abstract="))
-        .and_then(|properties| properties.split(',').next())
-        .filter(|endpoint| !endpoint.is_empty());
-    if endpoint.is_none()
-        || address.contains(';')
-        || address.chars().any(char::is_whitespace)
-        || address.chars().any(char::is_control)
-    {
-        anyhow::bail!("{label} returned an invalid private Unix D-Bus address");
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn run_dbus_send(bus: &str, args: &[&str]) -> Result<std::process::Output> {
-    use std::process::Stdio;
-    use std::time::Duration;
-    use wait_timeout::ChildExt;
-
-    let mut child = std::process::Command::new("dbus-send")
-        .arg(format!("--bus={bus}"))
-        .arg("--print-reply=literal")
-        .arg("--reply-timeout=750")
-        .args(args)
-        .env("DBUS_SESSION_BUS_ADDRESS", bus)
-        .env_remove("AT_SPI_BUS_ADDRESS")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("run dbus-send")?;
-    if child
-        .wait_timeout(Duration::from_secs(1))
-        .context("wait for dbus-send")?
-        .is_none()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        anyhow::bail!("dbus-send timed out");
-    }
-    let output = child.wait_with_output().context("collect dbus-send output")?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "dbus-send exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(output)
-}
-
-#[cfg(target_os = "linux")]
-fn wtype_replace_text(target: &super::session::DesktopTargetSession, text: &str) -> Result<()> {
-    let mut cmd = std::process::Command::new("wtype");
-    apply_wayland_input_environment(target, &mut cmd)?;
-    cmd.args(["-k", "Left", "-M", "ctrl", "-k", "a", "-m", "ctrl"]);
-    if text.is_empty() {
-        cmd.args(["-k", "BackSpace"]);
-    } else {
-        cmd.arg("--").arg(text);
-    }
-    run_input_command(cmd, "wtype replace text")
 }
 
 #[cfg(target_os = "linux")]
@@ -1447,76 +1284,6 @@ mod tests {
             &format!("expected={expected:?}\nactual={actual:?}\n"),
         );
         assert_eq!(actual, expected, "{}", log_context(&log_path));
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn test_webdriver_atspi_object_path_rejects_malformed_ids() {
-        let valid = webdriver_atspi_object_path("-org-a11y-atspi-accessible-266");
-        let invalid = [
-            webdriver_atspi_object_path("task-description"),
-            webdriver_atspi_object_path("-org-a11y-atspi-accessible-"),
-            webdriver_atspi_object_path("-org-a11y-atspi-accessible-../../bus"),
-        ];
-        let log_path = path_test_log(
-            "test_webdriver_atspi_object_path_rejects_malformed_ids",
-            &format!("valid={valid:?}\ninvalid={invalid:?}\n"),
-        );
-        assert_eq!(
-            valid.expect("valid packaged-driver ID"),
-            "/org/a11y/atspi/accessible/266",
-            "{}",
-            log_context(&log_path)
-        );
-        assert!(
-            invalid.iter().all(Result::is_err),
-            "malformed IDs must not become D-Bus object paths; {}",
-            log_context(&log_path)
-        );
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn test_atspi_fallback_rejects_remote_buses_and_malformed_unique_names() {
-        let addresses = [
-            ("unix:path=/run/user/1000/at-spi/bus,guid=abc", true),
-            ("unix:abstract=/tmp/at-spi", true),
-            ("tcp:host=attacker.example", false),
-            ("unix:path=/tmp/good;tcp:host=attacker.example", false),
-            ("unix:path=/tmp/with space", false),
-        ];
-        let address_results = addresses
-            .iter()
-            .map(|(address, _)| validate_local_dbus_address(address, "test").is_ok())
-            .collect::<Vec<_>>();
-        let names = [
-            (":1.2", true),
-            (":app_1.worker-2", true),
-            ("org.example.App", false),
-            (":1", true),
-            (":1..2", false),
-            (":1/2", false),
-        ];
-        let name_results =
-            names.iter().map(|(name, _)| is_unique_dbus_name(name)).collect::<Vec<_>>();
-        let log_path = path_test_log(
-            "test_atspi_fallback_rejects_remote_buses_and_malformed_unique_names",
-            &format!(
-                "addresses={addresses:?}\naddress_results={address_results:?}\nnames={names:?}\nname_results={name_results:?}\n"
-            ),
-        );
-        assert_eq!(
-            address_results,
-            addresses.iter().map(|(_, expected)| *expected).collect::<Vec<_>>(),
-            "{}",
-            log_context(&log_path)
-        );
-        assert_eq!(
-            name_results,
-            names.iter().map(|(_, expected)| *expected).collect::<Vec<_>>(),
-            "{}",
-            log_context(&log_path)
-        );
     }
 
     // ---- parse_key_name ----

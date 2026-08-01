@@ -89,6 +89,11 @@
           hash = "sha256-kPEFm1r6OGDCGPfeB66fyBdxJ3k3Zhg4LQ5yJiPkqH4=";
         };
 
+        # The driver retains the bus-qualified pyatspi object in
+        # session.elements. Focus that exact object before its process-global
+        # keyboard fallback instead of reconstructing an ambiguous object path.
+        patches = [ ../patches/selenium-webdriver-at-spi-exact-element-focus.patch ];
+
         nativeBuildInputs = [
           pkgs.cmake
           pkgs.kdePackages.extra-cmake-modules
@@ -154,6 +159,7 @@
                 pkgs.procps
                 pkgs.ruby
                 pkgs.systemd
+                pkgs.wtype
                 pkgs.wireplumber
               ]
             }" \
