@@ -100,7 +100,7 @@ export function findMockAgentBinary(options?: Pick<MockAgentOptions, 'binaryPath
   // Check common locations relative to project root
   const repoRoot = path.resolve(__dirname, '../../../../../..');
   // Honor CARGO_TARGET_DIR (the devshell relocates the build dir out of tree).
-  const targetDir = process.env.CARGO_TARGET_DIR ?? path.join(repoRoot, 'target');
+  const targetDir = process.env['CARGO_TARGET_DIR'] ?? path.join(repoRoot, 'target');
   const commonPaths = [
     path.join(repoRoot, 'bin/mock-agent'),
     path.join(targetDir, 'debug/mock-agent'),
