@@ -28,6 +28,14 @@ pub struct DoctorArgs {
     /// Output in JSON format
     #[arg(long)]
     pub json: bool,
+
+    /// Ask the OS to prompt for any missing automation permission.
+    ///
+    /// On macOS this raises the system Accessibility dialog. It is opt-in
+    /// because a probe that blocks on a modal is useless in CI or in a
+    /// background agent run — the default reports the missing grant instead.
+    #[arg(long)]
+    pub request_permissions: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -401,7 +409,6 @@ fn missing_dependency_details(missing_packages: &[String], missing_services: &[S
 // Human-readable rendering
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
 fn render_human(report: &CapabilityReport) {
     println!("Desktop Automation Doctor");
     println!("========================");
@@ -422,7 +429,28 @@ fn render_human(report: &CapabilityReport) {
 
 impl DoctorArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            if self.request_permissions && !super::macos_substrate::is_trusted(false) {
+                eprintln!(
+                    "Requesting macOS Accessibility permission; approve the system dialog, \
+                     then re-run `ah desktop doctor` to confirm."
+                );
+                // Raising the prompt is the whole point of the flag; the return
+                // value is the pre-prompt state and is deliberately ignored.
+                let _ = super::macos_substrate::is_trusted(true);
+            }
+
+            let report = build_macos_report();
+            if self.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                render_human(&report);
+            }
+            return Ok(());
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             if self.json {
                 let report = CapabilityReport {
@@ -432,7 +460,10 @@ impl DoctorArgs {
                 };
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                eprintln!("Desktop automation doctor is currently only supported on Linux.");
+                eprintln!(
+                    "Desktop automation is implemented for Linux and macOS; \
+                     this platform has no accessibility provider."
+                );
             }
             return Ok(());
         }
@@ -734,5 +765,95 @@ mod tests {
             "degraded tree.write details should explain the unavailable managed seat: {entry:?}; {}",
             log_failure_hint(&log)
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macOS probes
+// ---------------------------------------------------------------------------
+
+/// Probe the macOS host for desktop-automation capability.
+///
+/// macOS cannot host an isolated GUI login session, so the execution mode is
+/// always `local`: automation drives the desktop the operator is logged into.
+/// Everything hinges on one grant — Accessibility — so that is reported first
+/// and every dependent capability degrades in step with it.
+#[cfg(target_os = "macos")]
+fn build_macos_report() -> CapabilityReport {
+    use super::macos_substrate;
+
+    let trusted = macos_substrate::is_trusted(false);
+
+    let gated = |feature: &str, details: &str| CapabilityEntry {
+        feature: feature.to_string(),
+        state: if trusted {
+            CapabilityState::Supported
+        } else {
+            CapabilityState::Unavailable
+        },
+        requires: vec!["accessibility-permission".to_string()],
+        reason_code: (!trusted).then(|| "accessibility_permission_denied".to_string()),
+        details: Some(details.to_string()),
+    };
+
+    let mut capabilities = vec![CapabilityEntry {
+        feature: "accessibility-permission".to_string(),
+        state: if trusted {
+            CapabilityState::Supported
+        } else {
+            CapabilityState::Unavailable
+        },
+        requires: vec![],
+        reason_code: (!trusted).then(|| "accessibility_permission_denied".to_string()),
+        details: Some(if trusted {
+            "granted".to_string()
+        } else {
+            "Grant in System Settings → Privacy & Security → Accessibility. \
+             When running from a terminal the grant attaches to the terminal app."
+                .to_string()
+        }),
+    }];
+
+    capabilities.push(gated("tree.read", "AXUIElement accessibility tree"));
+    capabilities.push(gated("tree.write", "AXUIElement actions (press, confirm, focus)"));
+    capabilities.push(gated("input.keyboard", "CGEvent keyboard synthesis"));
+    capabilities.push(gated("input.pointer", "CGEvent pointer synthesis"));
+
+    // Application enumeration goes through lsappinfo, which needs no grant.
+    let lsappinfo = std::process::Command::new("lsappinfo")
+        .arg("list")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    capabilities.push(CapabilityEntry {
+        feature: "apps.enumerate".to_string(),
+        state: if lsappinfo {
+            CapabilityState::Supported
+        } else {
+            CapabilityState::Unavailable
+        },
+        requires: vec!["lsappinfo".to_string()],
+        reason_code: (!lsappinfo).then(|| "lsappinfo_unavailable".to_string()),
+        details: Some("lsappinfo list".to_string()),
+    });
+
+    // Screen capture is a separate TCC grant from Accessibility; screencapture
+    // itself is always present, so report it as available-but-unverified rather
+    // than claiming a permission we have not probed.
+    capabilities.push(CapabilityEntry {
+        feature: "screenshot".to_string(),
+        state: CapabilityState::Available,
+        requires: vec!["screen-recording-permission".to_string()],
+        reason_code: None,
+        details: Some(
+            "screencapture(1); Screen Recording is a distinct grant from Accessibility"
+                .to_string(),
+        ),
+    });
+
+    CapabilityReport {
+        host: "macos".to_string(),
+        execution_mode: "local".to_string(),
+        capabilities,
     }
 }

@@ -227,7 +227,29 @@ impl ListAppsArgs {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &self;
-            anyhow::bail!("desktop list-apps is only implemented for Linux in this milestone");
+            #[cfg(target_os = "macos")]
+            {
+                let apps = super::macos_substrate::list_running_apps()?;
+                if self.json {
+                    let payload: Vec<_> = apps
+                        .iter()
+                        .map(|app| serde_json::json!({ "name": app.name, "pid": app.pid }))
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else {
+                    for app in &apps {
+                        println!("{} (pid {})", app.name, app.pid);
+                    }
+                    println!("\n{} application(s).", apps.len());
+                }
+                return Ok(());
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            anyhow::bail!(
+                "desktop automation is implemented for Linux and macOS; \
+                 this platform has no accessibility provider"
+            );
         }
 
         #[cfg(target_os = "linux")]

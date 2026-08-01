@@ -464,21 +464,60 @@ pub(crate) fn build_key_actions_payload(combo: &str) -> serde_json::Value {
     })
 }
 
+/// Emit a success result for a local-session action.
+///
+/// The Linux path reports through the Appium session id; local-session runs
+/// have no such id, so they report `local` — the field stays populated so
+/// downstream JSON consumers do not have to special-case a platform.
+#[cfg(target_os = "macos")]
+fn report_local_ok(command: &str, json: bool, summary: &str) -> anyhow::Result<()> {
+    use ah_domain_types::desktop_protocol::DesktopResult;
+
+    if json {
+        let result = DesktopResult {
+            session_id: "local".to_string(),
+            command: command.to_string(),
+            success: true,
+            data: Some(serde_json::json!({ "summary": summary })),
+            error: None,
+        };
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("{summary}");
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
 
 impl DoActionArgs {
+    /// Report a successful local-session action in the caller's chosen format.
+    #[cfg(target_os = "macos")]
+    fn report_ok(&self, summary: &str) -> Result<()> {
+        report_local_ok("desktop_do_action", self.json, summary)
+    }
+
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
-            let _ = &self;
-            anyhow::bail!("desktop_do_action is only implemented for Linux in this milestone");
+            super::provider::perform_action(&self.path, &self.action).await?;
+            self.report_ok(&format!("performed {} on {}", self.action, self.path))
         }
 
         #[cfg(target_os = "linux")]
         {
             self.run_linux().await
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = &self;
+            anyhow::bail!(
+                "desktop automation is implemented for Linux and macOS; \
+                 this platform has no accessibility provider"
+            )
         }
     }
 
@@ -626,16 +665,31 @@ async fn clear_element_via_webdriver(
 }
 
 impl FocusArgs {
+    /// Report a successful local-session action in the caller's chosen format.
+    #[cfg(target_os = "macos")]
+    fn report_ok(&self, summary: &str) -> Result<()> {
+        report_local_ok("desktop_focus", self.json, summary)
+    }
+
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
-            let _ = &self;
-            anyhow::bail!("desktop_focus is only implemented for Linux in this milestone");
+            super::provider::focus_element(&self.path).await?;
+            self.report_ok(&format!("focused {}", self.path))
         }
 
         #[cfg(target_os = "linux")]
         {
             self.run_linux().await
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = &self;
+            anyhow::bail!(
+                "desktop automation is implemented for Linux and macOS; \
+                 this platform has no accessibility provider"
+            )
         }
     }
 
@@ -718,16 +772,31 @@ impl FocusArgs {
 }
 
 impl TypeArgs {
+    /// Report a successful local-session action in the caller's chosen format.
+    #[cfg(target_os = "macos")]
+    fn report_ok(&self, summary: &str) -> Result<()> {
+        report_local_ok("desktop_type", self.json, summary)
+    }
+
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
-            let _ = &self;
-            anyhow::bail!("desktop_type is only implemented for Linux in this milestone");
+            super::provider::type_text(&self.text).await?;
+            self.report_ok(&format!("typed {} character(s)", self.text.chars().count()))
         }
 
         #[cfg(target_os = "linux")]
         {
             self.run_linux().await
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = &self;
+            anyhow::bail!(
+                "desktop automation is implemented for Linux and macOS; \
+                 this platform has no accessibility provider"
+            )
         }
     }
 
@@ -814,16 +883,31 @@ impl TypeArgs {
 }
 
 impl KeyArgs {
+    /// Report a successful local-session action in the caller's chosen format.
+    #[cfg(target_os = "macos")]
+    fn report_ok(&self, summary: &str) -> Result<()> {
+        report_local_ok("desktop_key", self.json, summary)
+    }
+
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
-            let _ = &self;
-            anyhow::bail!("desktop_key is only implemented for Linux in this milestone");
+            super::provider::press_key(&self.key).await?;
+            self.report_ok(&format!("pressed {}", self.key))
         }
 
         #[cfg(target_os = "linux")]
         {
             self.run_linux().await
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = &self;
+            anyhow::bail!(
+                "desktop automation is implemented for Linux and macOS; \
+                 this platform has no accessibility provider"
+            )
         }
     }
 

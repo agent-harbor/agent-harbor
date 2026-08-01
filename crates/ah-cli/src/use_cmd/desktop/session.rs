@@ -216,17 +216,37 @@ pub(crate) struct DesktopTargetSession {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DesktopSessionBackend {
+    /// An isolated desktop the substrate brings up itself (nested compositor +
+    /// private accessibility bus on Linux). The default, because automation
+    /// must not disturb the operator's desktop.
     Real,
+    /// The desktop session that is already running and logged in.
+    ///
+    /// Opt-in: automation moves the real cursor, types into whatever holds
+    /// focus, and reads the real accessibility tree. This is the only mode
+    /// available on macOS, where the window server admits no second GUI login
+    /// session for the same user, and it is useful on Linux to avoid standing
+    /// up a nested session just to drive an application the operator can see.
+    Local,
+    /// No desktop at all; fixtures stand in for the tree.
     Mock,
 }
 
 impl DesktopSessionBackend {
     pub(crate) fn from_env() -> Self {
-        if std::env::var("AH_DESKTOP_SESSION_BACKEND").as_deref() == Ok("mock") {
-            Self::Mock
-        } else {
-            Self::Real
+        match std::env::var("AH_DESKTOP_SESSION_BACKEND").as_deref() {
+            Ok("mock") => Self::Mock,
+            Ok("local") => Self::Local,
+            // macOS has no way to bootstrap an isolated GUI session, so the
+            // local desktop is the only substrate that can work there.
+            _ if cfg!(target_os = "macos") => Self::Local,
+            _ => Self::Real,
         }
+    }
+
+    /// Whether this backend drives the operator's own desktop.
+    pub(crate) fn is_local(self) -> bool {
+        matches!(self, Self::Local)
     }
 }
 
@@ -572,9 +592,25 @@ impl InternalSessionHostArgs {
         if backend == DesktopSessionBackend::Real {
             substrate = Some(super::linux_substrate::LinuxSubstrate::bootstrap()?);
         }
+        #[cfg(target_os = "linux")]
+        if backend.is_local() {
+            // Local mode deliberately skips the nested compositor and private
+            // bus: the point is to attach to the desktop the operator is
+            // already looking at, using their WAYLAND_DISPLAY/DISPLAY and
+            // session AT-SPI bus inherited from the environment.
+            eprintln!(
+                "warning: desktop session {} attaches to your LOCAL desktop; \
+                 automation will move the real cursor and type into the focused window",
+                self.id
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         if backend == DesktopSessionBackend::Real {
-            bail!("desktop session hosts are only implemented on Linux outside mock mode");
+            bail!(
+                "an isolated desktop session cannot be created on this platform; \
+                 use the local desktop with AH_DESKTOP_SESSION_BACKEND=local \
+                 (the default on macOS) or a mock session for tests"
+            );
         }
 
         let self_ref = self_process_ref()?;
@@ -978,6 +1014,23 @@ pub(crate) fn resolve_existing_target_session(
     })
 }
 
+/// Return a mock tree when the resolved session is a mock one.
+///
+/// The provider dispatch consults this before any platform work so the command
+/// surface stays testable on machines with no desktop. Returns `Ok(None)` when
+/// the session is real or local, or when no session exists yet — resolving a
+/// session is the caller's job and must not be forced by a mock probe.
+pub(crate) async fn mock_tree_if_mock_session(
+    explicit: Option<&str>,
+    endpoint: &str,
+) -> Result<Option<ah_domain_types::desktop_protocol::AccessibilityNode>> {
+    if DesktopSessionBackend::from_env() != DesktopSessionBackend::Mock {
+        return Ok(None);
+    }
+    let target = resolve_or_create_target_session(explicit, false, endpoint).await?;
+    Ok(target.is_mock().then(|| mock_tree(&target)))
+}
+
 pub(crate) fn mock_tree(
     session: &DesktopTargetSession,
 ) -> ah_domain_types::desktop_protocol::AccessibilityNode {
@@ -1278,6 +1331,7 @@ fn self_process_ref() -> Result<ProcessRef> {
 fn rpc_endpoint_for_backend(backend: DesktopSessionBackend, endpoint: &str) -> String {
     match backend {
         DesktopSessionBackend::Real => format!("appium:{endpoint}"),
+        DesktopSessionBackend::Local => format!("local:{endpoint}"),
         DesktopSessionBackend::Mock => format!("mock:{endpoint}"),
     }
 }
@@ -1285,6 +1339,7 @@ fn rpc_endpoint_for_backend(backend: DesktopSessionBackend, endpoint: &str) -> S
 fn backend_from_entity(entity: &Entity) -> &'static str {
     match backend_from_entity_kind(entity) {
         DesktopSessionBackend::Real => "real",
+        DesktopSessionBackend::Local => "local",
         DesktopSessionBackend::Mock => "mock",
     }
 }
@@ -1292,6 +1347,7 @@ fn backend_from_entity(entity: &Entity) -> &'static str {
 fn backend_from_entity_kind(entity: &Entity) -> DesktopSessionBackend {
     match entity.rpc_endpoint.as_deref() {
         Some(endpoint) if endpoint.starts_with("mock:") => DesktopSessionBackend::Mock,
+        Some(endpoint) if endpoint.starts_with("local:") => DesktopSessionBackend::Local,
         _ => DesktopSessionBackend::Real,
     }
 }

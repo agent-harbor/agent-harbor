@@ -46,22 +46,21 @@ pub struct TreeArgs {
 
 impl TreeArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = &self;
-            anyhow::bail!("desktop_get_tree is only implemented for Linux in this milestone");
-        }
+        let tree = super::provider::fetch_tree(
+            self.session.as_deref(),
+            self.new_session,
+            &self.endpoint,
+            self.app.as_deref(),
+            self.max_depth,
+        )
+        .await?;
 
-        #[cfg(target_os = "linux")]
-        {
-            let tree = self.fetch_linux_tree().await?;
-            if self.json {
-                println!("{}", serde_json::to_string_pretty(&tree)?);
-            } else {
-                render_human(&tree, 0);
-            }
-            Ok(())
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&tree)?);
+        } else {
+            render_human(&tree, 0);
         }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -111,7 +110,6 @@ impl TreeArgs {
 // Human-readable rendering
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
 fn render_human(node: &AccessibilityNode, depth: usize) {
     let indent = "  ".repeat(depth);
     let states_str = if node.states.is_empty() {
