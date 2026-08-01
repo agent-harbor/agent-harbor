@@ -13,7 +13,9 @@ the user's behalf**: an accountant agent that logs into online-banking portals t
 export statements and invoices; marketing agents that drive social and forum
 accounts to monitor and post (see `ah-lib/skills/Marketing-Operations.md`);
 BYOS agents that act inside a user's SaaS subscription
-(`platform/specs/Third-Party-Web-Integration.md`). All of them share one property
+(`platform/specs/Third-Party-Web-Integration.md`, hereafter **TPWI** —
+platform-private: it lives in the commercial `platform/` submodule and is not
+available in the open-source checkout). All of them share one property
 the platform does **not** yet provide: the agent must be able to _use_ a logged-in
 session to do its authorized job, while being **structurally unable to extract the
 reusable secret** (session cookie, bearer token, or password) behind it.
@@ -25,9 +27,8 @@ session** — **full-access** (today's behaviour: unrestricted, scriptable) and
 **credential-domain isolation** that makes the restricted class meaningful. It is
 the browser/desktop-session generalization of the credential-broker isolation
 already specified for LLM tokens in
-`platform/specs/Third-Party-Web-Integration.md` §"Third-party grant credential
-isolation profile" and the human-only login domain in
-`Interactive-Login-Requests.md`.
+TPWI §"Third-party grant credential isolation profile" (platform-private) and
+the human-only login domain in `Interactive-Login-Requests.md`.
 
 ## Motivation and the core principle
 
@@ -83,7 +84,8 @@ Both are valid; they protect different credential shapes and **compose**.
    **separate security domain** (own OS user / container / VM) that the agent
    reaches _only_ through the restricted RPC. A capability "stripped" in-process is
    not sufficient (same conclusion TPWI reaches at
-   `Third-Party-Web-Integration.md` §"Host-execution confinement").
+   `platform/specs/Third-Party-Web-Integration.md` §"Host-execution confinement
+   for third-party grants"; platform-private).
 4. **The secret is provisioned without the agent present** (login domain), and
    **egress is bounded** so even legitimately-observed data cannot leave to an
    unsanctioned destination.
@@ -187,8 +189,9 @@ For **header/token auth** (LLM subscriptions, some SaaS, API-style sites): the
 secret need not live in the browser at all. An authenticating proxy **outside the
 agent VM** holds it and injects it at egress (adds the `Authorization`/`Cookie`
 header, strips `Set-Cookie` from responses), exactly as TPWI's credential broker
-does for LLM tokens (`Third-Party-Web-Integration.md` §"credential isolation
-profile"). Because the secret is never in the browser, this works **even with a
+does for LLM tokens (`platform/specs/Third-Party-Web-Integration.md`
+§"Third-party grant credential isolation profile"; platform-private). Because
+the secret is never in the browser, this works **even with a
 full-access browser** — the agent can use the session but there is no secret in
 its reach to extract. This is the preferred mechanism where the auth shape allows
 it, because it does not cost the agent its scriptable surface.
@@ -349,5 +352,7 @@ credential-isolated harvest (red-team no-exfil).
 `Interactive-Login-Requests.md` · `Agent-Browsers/Agent-Browser-Profiles.md` ·
 `Browser-Automation/Browser-Command.md` · `Computer-Use/Computer-Use.md` ·
 `Sandbox-Profiles.md` · `Managed-Agent-Sandbox-Executor.md` · `Scheduled-Tasks.md` ·
-`platform/specs/Third-Party-Web-Integration.md` (BYOS credential broker) ·
+`platform/specs/Third-Party-Web-Integration.md` (BYOS credential broker;
+**platform-private** — the commercial submodule, not part of the open-source
+checkout; every other document listed here is public) ·
 `ah-lib/skills/Marketing-Operations.md`.
