@@ -21,7 +21,7 @@ SupplementaryGroups=ah-enroll-admin ah-enroll-client
 
 RuntimeDirectory=agent-harbor
 RuntimeDirectoryMode=0755
-StateDirectory=agent-harbor/enrollment-daemon
+StateDirectory=ah/enrollment-daemon
 StateDirectoryMode=0750
 WorkingDirectory=/var/lib/ah/enrollment-daemon
 

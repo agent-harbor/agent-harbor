@@ -19,15 +19,23 @@ Type=oneshot
 ExecStart=/usr/bin/ah server bootstrap-from-carrier
 RemainAfterExit=yes
 User=root
-Environment=HOME=/var/lib/ah/bootstrap
-Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share
-Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state
-Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache
+Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json
+Environment=HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime
+Environment=XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/share
+Environment=XDG_STATE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/state
+Environment=XDG_CACHE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.cache
 
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
+# The oneshot writes the payload-selected creator's authorized_keys. Keep home
+# access confined to this short-lived root service; the enrollment daemon uses
+# ProtectHome=tmpfs.
+ProtectHome=no
 PrivateTmp=yes
+# unlink(2) updates the parent directory, so the transient handoff cannot be
+# removed by making only /var/lib/ah/bootstrap.json writable. This broader
+# path is confined to the short-lived root oneshot; the daemon has a separate,
+# state-directory-only sandbox.
 ReadWritePaths=/var/lib/ah /var/lib/cloud
 
 StandardOutput=journal

@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BI6 (per-cloud smoke matrix). BI3 (IMDS-leak guards), BI4 (Packer-time guard) and BI5 (second-stage pickup) have all landed; the remaining image-template integration is tracked in the external ah-vm-image-templates repo.
-  :last_updated: 2026-06-11
+  :next_steps: Complete the BI2 instance-identity bootstrap.done guard, move every enrollment-registry writer onto the bootstrap lock protocol, and make one-time enrollment redemption replay the same bounded result after a crash between the HTTP 200 response and durable local SVID publication; then BI6 (per-cloud smoke matrix). BI3 (IMDS-leak guards), BI4 (Packer-time guard) and BI5 (second-stage pickup) have all landed; the remaining image-template integration is tracked in the external ah-vm-image-templates repo.
+  :last_updated: 2026-08-01
   :current_milestone: BI5 (complete)
   :END:
 
@@ -221,8 +221,9 @@
    The Phase-1 oneshot service the base image ships: reads the
    bootstrap payload from whichever carrier the cloud delivered,
    validates =schema_version=, performs second-stage pickup if
-   needed (gated by BI5), writes the canonical payload to
-   =/var/lib/ah/bootstrap.json=, writes the creator pubkey to
+   needed (gated by BI5), consumes the canonical transient handoff at
+   =/var/lib/ah/bootstrap.json= when supplied, stages the daemon redemption copy at
+   =/var/lib/ah/enrollment-daemon/bootstrap.json=, writes the creator pubkey to
    =authorized_keys=, scrubs the carrier per BI3, seeds an entry
    into =/var/lib/ah/enrollment-daemon/enrollments.toml=, and
    triggers =ah-enrollment-daemon.service=.
@@ -240,17 +241,37 @@
       (=AH_BOOTSTRAP_CARRIER_CLOUD_INIT=, =AH_BOOTSTRAP_CARRIER_FW_CFG=,
       =AH_BOOTSTRAP_CARRIER_TART=, =AH_BOOTSTRAP_CARRIER_NOCLOUD_ISO=,
       =AH_BOOTSTRAP_CARRIER_WINDOWS=, =AH_BOOTSTRAP_CARRIER_PATH=).
-    - [X] Idempotency check: skip Phase 1 if
-      =/var/lib/ah/bootstrap.json= already exists. The script logs
-      and emits "already provisioned" on stderr then exits 0.
+    - [X] Partial-stage crash repair: if the service-owned staged copy at
+      =/var/lib/ah/enrollment-daemon/bootstrap.json= already exists, validate it,
+      retry the creator-key write only while an identical root-owned transient
+      handoff authenticates the staged fields, scrub that handoff, repair the
+      registry, log "already provisioned", and exit 0. A staged copy alone is
+      never trusted for a privileged home-directory write. A conflicting
+      transient/staged pair fails closed without deleting either credential.
+    - [ ] Replace the provisional file-presence re-run guard with the normative
+      =/var/lib/ah/bootstrap.done= instance-identity + owner-nonce guard described
+      in §4. This pre-existing BI2 gap is not part of the enrollment persistence
+      repair and must not be represented as complete.
     - [X] =enrollments.toml= seeding: append a single entry keyed
-      by =enrollment.server_url='s hostname. The entry carries the
+      by =bootstrap-= plus the lowercase SHA-256 of the normalized full
+      =enrollment.server_url=. Hashing the complete URL prevents two endpoint
+      paths on one host from replacing each other. The entry carries the
       new =bootstrap-source= field (added to
       [[file:../../crates/ah-enroll-config/src/lib.rs][ah-enroll-config::EnrollmentEntry]])
-      pointing at =/var/lib/ah/bootstrap.json= so M10's daemon
-      knows to redeem the payload on the first SVID-fetch attempt
-      and to clear the pointer after a successful redemption (per
-      §9 Phase 2).
+      pointing at =/var/lib/ah/enrollment-daemon/bootstrap.json= so M10's daemon
+      knows to redeem the payload on the first SVID-fetch attempt and
+      atomically replace it with server-authoritative identity while removing
+      the consumed token (per §9 Phase 2).
+    - [X] Privileged registry persistence uses no-follow descriptor-relative
+      reads, rejects symlink/hard-link aliases and unexpected owners, writes a
+      randomized create-new temporary file, and applies mode/ownership through
+      pinned descriptors. A bootstrap-specific advisory lock serializes
+      concurrent first-boot upserts.
+    - [ ] Move all non-bootstrap enrollment-registry writers onto the same
+      shared lock protocol before supporting concurrent =ah enroll= mutation
+      during first boot. The existing general-purpose registry helper remains
+      outside this production-failure repair and must not be described as
+      sharing the bootstrap lock yet.
     - [X] macOS LaunchDaemon equivalent for Tart guests
       (=packaging/macos/com.agent-harbor.bootstrap.plist=). NB:
       this plist installs the same Rust binary as the systemd
@@ -267,7 +288,7 @@
         share), set up a tempdir with a known sentinel payload,
         point the bootstrap binary at that tempdir via the
         =AH_BOOTSTRAP_CARRIER_*= env-vars, run it as a child
-        process, assert: (1) =/var/lib/ah/bootstrap.json= written
+        process, assert: (1) the service-owned redemption copy is written
         with mode 0600 (chown to =ah-enroll= skipped under
         =--test-mode=, documented in the binary's
         =--test-mode= flag), (2) =enrollments.toml= gains one
@@ -280,10 +301,186 @@
         the test asserts this exact behavior).
       status: passing
 
+    - test_name: bootstrap_stages_transient_handoff_into_service_owned_state_directory
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        REGRESSION TEST (2026-08-01). Delivers the specified transient
+        =/var/lib/ah/bootstrap.json= shape, runs the privileged bootstrap
+        path in isolated test mode, and asserts that the handoff is scrubbed,
+        the mode-0600 staged copy exists under the enrollment state directory, and
+        =bootstrap-source= points only at that writable copy.
+      status: passing
+
+    - test_name: cloud_init_yaml_starts_with_marker / cloud_init_runtime_env_writes_systemd_dropin_for_ci_shell
+      file: crates/ah-cloud-bootstrap/src/lib.rs; crates/ah-cli/src/agent/vm_session_launcher.rs
+      description: |
+        PACKAGING CONTRACT TESTS (2026-08-01). Parse both generic-cloud and
+        VM-session cloud-config output and prove the canonical transient entry
+        is root:root mode 0600, while its path remains /var/lib/ah/bootstrap.json.
+      status: passing
+
+    - test_name: transient_handoff_requires_root_owner_and_exact_mode
+      file: crates/ah-cli/src/server/bootstrap_from_carrier.rs
+      description: |
+        SECURITY POLICY TEST (2026-08-01). Drives the metadata validator used
+        by the no-follow carrier reader and proves only uid 0 with exact mode
+        0600 and a single hard link is accepted outside isolated test mode.
+      status: passing
+
+    - test_name: bootstrap_recovery_does_not_trust_service_owned_creator_key
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        PRIVILEGE-BOUNDARY TEST (2026-08-01). Supplies only an ah-enroll-writable
+        staged payload and proves registry recovery succeeds without using its
+        creator fields to modify authorized_keys as root.
+      status: passing
+
+    - test_name: bootstrap_refuses_fresh_carrier_without_project
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        WIRE-VALIDATION TEST (2026-08-01). Removes project_id from a fresh
+        carrier and proves the privileged bootstrap path rejects it without
+        staging, scrubbing, or seeding enrollment state. This keeps the
+        post-redemption serde compatibility default from weakening §2 input
+        validation.
+      status: passing
+
+    - test_name: bootstrap_recovers_after_staging_before_registry_seed_or_transient_scrub
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        REGRESSION TEST (2026-08-01). Reproduces a crash after the staged copy
+        became durable but before registry seeding/transient scrub, then proves
+        the next invocation repairs the registry and removes the matching
+        handoff.
+      status: passing
+
+    - test_name: bootstrap_rejects_conflicting_transient_and_staged_credentials
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        SECURITY TEST (2026-08-01). Proves recovery fails closed and preserves
+        a new-launch credential when it differs from stale staged state.
+      status: passing
+
+    - test_name: bootstrap_scrubs_matching_handoff_after_authoritative_state_rewrite
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        CRASH-RECOVERY TEST (2026-08-01). Reproduces a stale cached-image file
+        containing both tenant spellings after authoritative identity rewrite
+        and no token, then proves immutable launch identity permits safe delayed
+        handoff scrub while the registry is repaired.
+      status: passing
+
+    - test_name: bootstrap_does_not_follow_precreated_legacy_temp_symlink
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        SECURITY TEST (2026-08-01). Pre-creates the former fixed temporary path
+        as a symlink and proves the privileged writer uses collision-resistant
+        create-new staging without modifying the symlink target or leaking a
+        random temporary file.
+      status: passing
+
+    - test_name: bootstrap_does_not_follow_precreated_registry_temp_symlink
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        PRIVILEGE-BOUNDARY TEST (2026-08-01). Pre-creates the legacy fixed
+        enrollments.toml.tmp path as a symlink and proves root registry
+        persistence neither follows it nor changes its target, while still
+        publishing the expected registry without leaked random temp files.
+      status: passing
+
+    - test_name: bootstrap_rejects_symlinked_enrollment_registry
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        PRIVILEGE-BOUNDARY TEST (2026-08-01). Replaces an idempotent registry
+        path with a symlink and proves recovery fails closed without parsing,
+        chowning, or changing the symlink target.
+      status: passing
+
+    - test_name: bootstrap_rejects_symlinked_staged_payload
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        SECURITY TEST (2026-08-01). Points the staged path at a valid external
+        payload and proves recovery fails closed without changing the target or
+        seeding the registry.
+      status: passing
+
+    - test_name: bootstrap_rejects_hardlinked_staged_payload
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        SECURITY TEST (2026-08-01). Hard-links staged state to an external
+        sentinel and proves privileged recovery rejects it before changing the
+        shared inode's mode, contents, or enrollment registry.
+      status: passing
+
+    - test_name: bootstrap_does_not_follow_authorized_keys_symlink
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        PRIVILEGE-BOUNDARY TEST (2026-08-01). Presents a valid carrier while
+        authorized_keys is a symlink, then proves the root bootstrap path does
+        not modify its target and enrollment continues without the optional
+        break-glass key.
+      status: passing
+
+    - test_name: bootstrap_does_not_follow_ssh_directory_symlink
+      file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs
+      description: |
+        PRIVILEGE-BOUNDARY TEST (2026-08-01). Replaces the payload-selected
+        home .ssh directory with a symlink and proves the descriptor-relative
+        writer rejects the redirect without changing its authorized_keys.
+      status: passing
+
+    - test_name: redeemed_bootstrap_atomically_persists_inside_service_state_directory
+      file: crates/ah-cli/src/server/enrollment_pool.rs
+      description: |
+        PRODUCTION-PATH TEST (2026-08-01). Exercises the daemon's actual
+        authoritative rewrite and token scrub, verifies canonical tenant_id,
+        mode 0600, the service-owned parent, idempotent retry, and no leaked
+        sibling temporary files.
+      status: passing
+
+    - test_name: bootstrap_redeemed_identity_dir_uses_enrollment_state_tree
+      file: crates/ah-cli/src/server/enrollment_pool.rs
+      description: |
+        CONFIGURATION TEST (2026-08-01). Proves SVID files land directly under
+        the bootstrap source's service-owned parent for default and custom
+        stateDir values, while retaining the canonical pre-staging
+        /var/lib/ah/bootstrap.json compatibility mapping.
+      status: passing
+
+    - test_name: consumed_bootstrap_migrates_legacy_dual_tenant_spelling
+      file: crates/ah-cli/src/server/enrollment_pool.rs
+      description: |
+        STALE-IMAGE COMPATIBILITY TEST (2026-08-01). Proves a file carrying the
+        briefly shipped tenant_id + org_id pair is rewritten with the
+        server-authoritative value under the canonical tenant_id key only.
+      status: passing
+
+    - test_name: qemu_stale_image_dropins_stage_bootstrap_inside_daemon_state
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+      description: |
+        REGRESSION TEST (2026-08-01). Verifies the QEMU Layer-3 stale-image
+        repair drop-ins reset inherited StateDirectory/ReadWritePaths, grant
+        the short-lived bootstrap oneshot the parent access required to unlink
+        the handoff plus the home access required for the creator key, and grant
+        the enrollment daemon only
+        =/var/lib/ah/enrollment-daemon= (plus the dedicated agent home).
+      status: passing
+
+    - test_name: devcontainer_tini_entrypoint_drops_root_before_enrollment_agent
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+      description: |
+        CROSS-RUNTIME PRIVILEGE TEST (2026-08-01). Verifies the tini-based
+        devcontainer entrypoint by executing the generated shim against a
+        recording sudo double. It proves root is used only for transient
+        carrier staging and that the sole long-lived enrollment agent is execed
+        as ah-enroll with its HOME, XDG paths, and stateDir confined to the
+        service-owned state tree.
+      status: passing
+
     - test_name: bootstrap_idempotent_on_second_boot
       file: crates/ah-cli/tests/server_bootstrap_from_carrier.rs (NEW)
       description: |
-        INTEGRATION TEST. With =/var/lib/ah/bootstrap.json= already
+        INTEGRATION TEST. With the staged service-owned redemption copy already
         present, run the bootstrap binary. Assert it exits 0 with
         "already provisioned" on stderr and makes no changes
         (=enrollments.toml= mtime unchanged, =authorized_keys=

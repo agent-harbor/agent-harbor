@@ -316,8 +316,9 @@ in
 
   # The dormant-module's default state dir is
   # `/var/lib/agent-harbor/enrollment-daemon`; the SC27 brief asks for
-  # `/var/lib/ah/enrollment-daemon`, matching the spec's bootstrap
-  # carrier path. The override above pins it explicitly so the
+  # `/var/lib/ah/enrollment-daemon`. The privileged bootstrap oneshot stages
+  # the specified `/var/lib/ah/bootstrap.json` handoff into this service-owned
+  # tree before the long-lived daemon starts.
   # systemd unit, the bootstrap service, and the bootstrap-carrier
   # binary all agree on the layout.
 
@@ -332,8 +333,8 @@ in
   # Mirror of packaging/macos/com.agent-harbor.bootstrap.plist:
   # run `ah server bootstrap-from-carrier` once at first boot, then
   # let `ah-enrollment-daemon` take over. Idempotency comes from the
-  # binary itself (it skips if `/var/lib/ah/bootstrap.json` already
-  # exists).
+  # binary itself (it skips if the staged service-owned payload already
+  # exists). `/var/lib/ah/bootstrap.json` remains a transient input.
   systemd.services.ah-bootstrap-from-carrier = {
     description = "Agent Harbor first-boot bootstrap pickup";
     documentation = [
@@ -359,18 +360,25 @@ in
       RemainAfterExit = true;
       User = "root";
       Environment = [
-        "HOME=/var/lib/ah/bootstrap"
-        "XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share"
-        "XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state"
-        "XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache"
+        "AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json"
+        "HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime"
+        "XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/share"
+        "XDG_STATE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/state"
+        "XDG_CACHE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.cache"
       ];
 
       # Same hardening profile as packaging/systemd/ah-bootstrap.service.
       NoNewPrivileges = true;
       ProtectSystem = "strict";
-      ProtectHome = true;
+      # The payload-selected creator home is the destination for the
+      # break-glass key. This short-lived root oneshot therefore cannot hide
+      # /home; the long-lived enrollment daemon keeps ProtectHome isolation.
+      ProtectHome = false;
       PrivateTmp = true;
       ReadWritePaths = [
+        # Deleting bootstrap.json modifies /var/lib/ah itself. This access is
+        # limited to the privileged oneshot; the daemon keeps its narrower
+        # state-directory boundary below.
         "/var/lib/ah"
         "/var/lib/cloud"
       ];

@@ -9,7 +9,8 @@
 
   Pairs with com.agent-harbor.bootstrap.plist:
     - bootstrap.plist runs once at boot, reads the BI1 carrier from
-      the virtio-fs share, writes /var/lib/ah/bootstrap.json + seeds
+      the virtio-fs share, stages it at
+      /var/lib/ah/enrollment-daemon/bootstrap.json, seeds
       enrollments.toml, then exits.
     - enrollment-daemon.plist (this one) runs continuously. It picks
       up the seeded enrollments.toml, redeems the JWT against the
@@ -46,8 +47,8 @@
     <true/>
 
     <!-- Run as the dedicated ah-enroll user (BI3 hygiene). The
-         bootstrap daemon's first-run path chowns
-         /var/lib/ah/bootstrap.json + the state dir to this UID. -->
+         bootstrap daemon's first-run path chowns the staged redemption copy
+         and state dir to this UID. -->
     <key>UserName</key>
     <string>ah-enroll</string>
 

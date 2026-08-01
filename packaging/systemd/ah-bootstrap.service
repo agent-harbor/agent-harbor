@@ -21,10 +21,9 @@ Documentation=https://github.com/agent-harbor/agent-harbor
 After=cloud-config.service cloud-init.target local-fs.target ah-imds-firewall.service
 Wants=cloud-config.service cloud-init.target ah-imds-firewall.service
 
-# Skip if the canonical bootstrap.json already exists (idempotency is
-# also enforced in the binary, but ConditionPathExists lets systemd
-# short-circuit before forking ah).
-ConditionPathExists=!/var/lib/ah/bootstrap.json
+# Idempotency stays in the binary. Do not use ConditionPathExists here: after
+# a crash between staging and registry seeding, the staged file exists but the
+# oneshot still has to repair enrollments.toml and scrub the transient handoff.
 
 # The enrollment-daemon takes over from us. We don't Require= it
 # (failures in the bootstrap MUST NOT block the enrollment-daemon from
@@ -37,17 +36,22 @@ Before=ah-enrollment-daemon.service
 Type=oneshot
 ExecStart=/usr/bin/ah server bootstrap-from-carrier
 RemainAfterExit=yes
-Environment=HOME=/var/lib/ah/bootstrap
-Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share
-Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state
-Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache
+Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json
+Environment=HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime
+Environment=XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/share
+Environment=XDG_STATE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/state
+Environment=XDG_CACHE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.cache
 
-# Security hardening. The script needs root to chown bootstrap.json to
-# ah-enroll:ah-enroll and to delete the carrier source under
-# /var/lib/cloud, but it does not need full system capabilities.
+# Security hardening. This short-lived root oneshot must modify /var/lib/ah
+# itself because unlinking the transient handoff changes its parent directory.
+# The long-lived enrollment daemon remains writable only below
+# /var/lib/ah/enrollment-daemon.
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
+# The oneshot writes the payload-selected creator's authorized_keys. Keep home
+# access confined to this short-lived root service; the enrollment daemon uses
+# its own ProtectHome sandbox.
+ProtectHome=no
 PrivateTmp=yes
 ReadWritePaths=/var/lib/ah /var/lib/cloud
 

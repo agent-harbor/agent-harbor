@@ -722,10 +722,9 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("After=cloud-config.service")
             && script.contains("Wants=cloud-config.service")
             && script.contains("ExecStart=/usr/local/bin/ah server bootstrap-from-carrier --allow-missing-carrier")
-            && script.contains("Environment=HOME=/var/lib/ah/bootstrap")
-            && script.contains("Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share")
-            && script.contains("Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state")
-            && script.contains("Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache")
+            && script.contains("Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json")
+            && script.contains("Environment=HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime")
+            && script.contains("ReadWritePaths=/var/lib/ah /var/lib/cloud")
             && script.contains("ExecStart=/usr/local/bin/ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon --idle-shutdown never")
             && script.contains("Environment=PATH=/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin")
             && script.contains("Environment=AGENTFS_INTERPOSE_SOCKET=/var/lib/agentfs-daemon/agentfs.sock")
@@ -735,7 +734,8 @@ fn agent_harbor_linux_vm_recipe_parses_and_uses_shared_project_bootstrap() {
             && script.contains("hash -r 2>/dev/null || true")
             && script.contains("NoNewPrivileges=false")
             && script.contains("ProtectHome=tmpfs")
-            && script.contains("ReadWritePaths=/home/agent")
+            && script.contains("StateDirectory=ah/enrollment-daemon")
+            && script.contains("ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent")
             && script.contains("BindPaths=")
             && script.contains("BindPaths=/home/agent")
             && script.contains("ConditionPathExists=")
@@ -3783,6 +3783,12 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          for ExecuteAgent credential staging and agent-local state"
     );
     assert!(
+        nix_module.contains("lib.removePrefix \"/var/lib/\" path")
+            && nix_module.contains("StateDirectory = stateDirectory;")
+            && !nix_module.contains("StateDirectory = \"agent-harbor/enrollment-daemon\";"),
+        "NixOS enrollment daemon must derive StateDirectory from cfg.stateDir so the VM override owns exactly /var/lib/ah/enrollment-daemon"
+    );
+    assert!(
         !nix_module.contains("\"~@privileged\""),
         "NixOS enrollment daemon must not deny the chown/chgrp syscall family; \
          it needs unprivileged group ownership changes for its M11 control/router sockets"
@@ -3812,6 +3818,15 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         !nix_base.contains("ConditionPathExists = \"!/var/lib/ah/bootstrap.json\""),
         "NixOS VM bootstrap oneshot must run after cloud-init write_files creates bootstrap.json \
          so it can seed enrollments.toml"
+    );
+    assert!(
+        nix_base
+            .contains("\"AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json\"")
+            && nix_base.contains("ReadWritePaths = [")
+            && nix_base.contains("\"/var/lib/ah\"")
+            && nix_module.contains("StateDirectory = stateDirectory;")
+            && nix_module.contains("cfg.stateDir"),
+        "NixOS VM bootstrap oneshot must be able to unlink the transient handoff while the long-lived daemon derives its narrower writable state directory"
     );
     assert!(
         nix_base.contains("\"cloud-config.service\""),
@@ -3907,17 +3922,21 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          without falling back to raw workspace execution"
     );
     for env in [
-        "\"HOME=/var/lib/ah/bootstrap\"",
-        "\"XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share\"",
-        "\"XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state\"",
-        "\"XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache\"",
+        "\"HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime\"",
+        "\"XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/share\"",
+        "\"XDG_STATE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/state\"",
+        "\"XDG_CACHE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.cache\"",
     ] {
         assert!(
             nix_base.contains(env),
             "NixOS VM bootstrap oneshot must pin writable bootstrap-local state so ah logging \
-             works under ProtectHome=true; missing {env}"
+             stays inside the service state tree; missing {env}"
         );
     }
+    assert!(
+        nix_base.contains("ProtectHome = false;"),
+        "NixOS VM bootstrap oneshot must retain access to the payload-selected creator home; the long-lived enrollment daemon owns the home-directory sandbox"
+    );
 
     let sc28 = fs::read_to_string(repo.join("nix/sc28-devcontainer-images.nix"))
         .expect("read SC28 devcontainer image");
@@ -4130,6 +4149,7 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
     );
     assert!(
         unit.contains("ProtectHome=tmpfs")
+            && unit.contains("StateDirectory=ah/enrollment-daemon")
             && unit.contains("ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent")
             && unit.contains("BindPaths=/home/agent"),
         "Ubuntu enrollment-agent unit must keep unrelated homes hidden while exposing /home/agent \
@@ -4193,6 +4213,20 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
          expose only the dedicated agent home for ExecuteAgent credential staging"
     );
     assert!(
+        devcontainer_stage.contains(
+            "Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json"
+        ) && devcontainer_stage.contains("StateDirectory=ah/enrollment-daemon")
+            && devcontainer_stage.contains("AH_BOOTSTRAP_SKIP_DAEMON_TRIGGER=1")
+            && devcontainer_stage.contains("exec sudo -n -u ah-enroll -- env")
+            && !devcontainer_stage.contains("exec /usr/local/bin/ah server enrollment-agent")
+            && devcontainer_stage.contains("ProtectHome=no")
+            && devcontainer_stage.contains("ReadWritePaths=/var/lib/ah\n")
+            && devcontainer_stage
+                .contains("ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent")
+            && devcontainer_stage.contains("--state-dir /var/lib/ah/enrollment-daemon"),
+        "devcontainer bootstrap must scrub the transient parent without spawning a duplicate daemon, then drop root before every enrollment-agent entry path uses the service-owned state directory"
+    );
+    assert!(
         devcontainer_stage.contains("SystemCallFilter=@system-service @chown")
             && devcontainer_stage.contains("SystemCallFilter=~@resources")
             && devcontainer_stage
@@ -4224,15 +4258,16 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
         ("generic bootstrap unit", generic_bootstrap.as_str()),
     ] {
         for env in [
-            "Environment=HOME=/var/lib/ah/bootstrap",
-            "Environment=XDG_DATA_HOME=/var/lib/ah/bootstrap/.local/share",
-            "Environment=XDG_STATE_HOME=/var/lib/ah/bootstrap/.local/state",
-            "Environment=XDG_CACHE_HOME=/var/lib/ah/bootstrap/.cache",
+            "Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json",
+            "Environment=HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime",
+            "Environment=XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/share",
+            "Environment=XDG_STATE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.local/state",
+            "Environment=XDG_CACHE_HOME=/var/lib/ah/enrollment-daemon/bootstrap-runtime/.cache",
         ] {
             assert!(
                 unit.contains(env),
                 "{label} must pin writable bootstrap-local state so ah logging works under \
-                 ProtectHome=true; missing {env}"
+                 the hardened service sandbox; missing {env}"
             );
         }
         assert!(
@@ -4241,7 +4276,154 @@ fn enrollment_daemon_packaging_grants_daemon_supplementary_groups() {
             "{label} must wait for cloud-config.service so cloud-init write_files has delivered \
              /var/lib/ah/bootstrap.json before the registry is seeded"
         );
+        assert!(
+            unit.contains("ReadWritePaths=/var/lib/ah")
+                && !unit.contains("ReadWritePaths=/var/lib/ah/enrollment-daemon"),
+            "{label} is a short-lived oneshot and must make the parent writable because unlinking the transient handoff modifies /var/lib/ah"
+        );
+        assert!(
+            unit.contains("ProtectHome=no"),
+            "{label} must allow the short-lived root oneshot to write the payload-selected creator's authorized_keys; the long-lived daemon owns the home-directory sandbox"
+        );
+        assert!(
+            !unit.contains("ConditionPathExists="),
+            "{label} must execute after a partial stage so it can repair the registry and scrub the transient handoff"
+        );
     }
+}
+
+#[test]
+fn qemu_stale_image_dropins_stage_bootstrap_inside_daemon_state() {
+    let script_path = repo_root().join("scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh");
+    let script = fs::read_to_string(&script_path).expect("read Linux VM bootstrap repair stage");
+    let log = write_test_evidence_log("qemu-stale-image-enrollment-dropins", script.as_bytes());
+
+    let bootstrap_dropin = script
+        .split_once("tee \"$override_root/ah-bootstrap-from-carrier.service.d/10-local-ah.conf\"")
+        .and_then(|(_, rest)| rest.split_once("\nUNIT\n"))
+        .map(|(dropin, _)| dropin)
+        .unwrap_or_else(|| {
+            panic!(
+                "bootstrap stale-image drop-in missing; full script: {}",
+                log.display()
+            )
+        });
+    assert!(
+        bootstrap_dropin.contains(
+            "Environment=AH_BOOTSTRAP_JSON_PATH=/var/lib/ah/enrollment-daemon/bootstrap.json"
+        ) && bootstrap_dropin.contains("ReadWritePaths=")
+            && bootstrap_dropin.contains("ReadWritePaths=/var/lib/ah /var/lib/cloud")
+            && bootstrap_dropin.contains("ProtectHome=false"),
+        "QEMU stale-image bootstrap repair must stage and scrub the transient handoff and retain creator-key home access under the short-lived unit; full script: {}",
+        log.display()
+    );
+
+    let enrollment_dropin = script
+        .split_once("tee \"$override_root/ah-enrollment-daemon.service.d/10-local-ah.conf\"")
+        .and_then(|(_, rest)| rest.split_once("\nUNIT\n"))
+        .map(|(dropin, _)| dropin)
+        .unwrap_or_else(|| {
+            panic!(
+                "enrollment stale-image drop-in missing; full script: {}",
+                log.display()
+            )
+        });
+    assert!(
+        enrollment_dropin.contains("StateDirectory=ah/enrollment-daemon")
+            && enrollment_dropin.contains("ReadWritePaths=")
+            && enrollment_dropin
+                .contains("ReadWritePaths=/var/lib/ah/enrollment-daemon /home/agent")
+            && !enrollment_dropin.contains("ReadWritePaths=/var/lib/ah "),
+        "QEMU stale-image enrollment repair must grant exactly the service state tree, not /var/lib/ah; full script: {}",
+        log.display()
+    );
+}
+
+#[test]
+fn devcontainer_tini_entrypoint_drops_root_before_enrollment_agent() {
+    let source_path = repo_root().join("scripts/dev-vm/stages/devcontainer-install-ah-daemon.sh");
+    let source = fs::read_to_string(&source_path).expect("read devcontainer daemon stage");
+    let shim = source
+        .split_once("<<'SHIM'\n")
+        .and_then(|(_, rest)| rest.split_once("\nSHIM\n"))
+        .map(|(body, _)| body)
+        .expect("extract tini entrypoint shim");
+
+    let temp = tempfile::tempdir().expect("create entrypoint test directory");
+    let shim_path = temp.path().join("entrypoint.sh");
+    fs::write(&shim_path, shim).expect("write extracted entrypoint");
+    let fake_bin = temp.path().join("bin");
+    fs::create_dir(&fake_bin).expect("create fake binary directory");
+    let fake_sudo = fake_bin.join("sudo");
+    fs::write(
+        &fake_sudo,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$AH_TEST_SUDO_LOG\"\n",
+    )
+    .expect("write recording sudo");
+    fs::set_permissions(&fake_sudo, fs::Permissions::from_mode(0o755))
+        .expect("make recording sudo executable");
+    let sudo_log = temp.path().join("sudo.args");
+    let path = format!("{}:/usr/bin:/bin", fake_bin.display());
+    let bash = which::which("bash").expect("locate Bash before constraining the shim PATH");
+
+    let output = Command::new(bash)
+        .arg(&shim_path)
+        .env_remove("AH_BOOTSTRAP_PAYLOAD_BASE64")
+        .env("AH_TEST_SUDO_LOG", &sudo_log)
+        .env("PATH", &path)
+        .env("SSL_CERT_FILE", "/test/ssl.pem")
+        .env("NIX_SSL_CERT_FILE", "/test/nix-ssl.pem")
+        .env("NIX_CONFIG", "experimental-features = nix-command flakes")
+        .env("AH_NIX_DEVSHELL", "ci")
+        .env("AH_AGENT_NIX_DEVELOP", "always")
+        .env("AGENTFS_INTERPOSE_SOCKET", "/run/agentfs.sock")
+        .env("AH_EXTRAS_BUNDLE_BASE64", "extras")
+        .output()
+        .expect("execute extracted tini entrypoint");
+    let output_log = write_test_log("devcontainer_tini_privilege_drop", &output);
+    assert!(
+        output.status.success(),
+        "entrypoint failed before privilege drop; log={}",
+        output_log.display()
+    );
+
+    let actual: Vec<_> = fs::read_to_string(&sudo_log)
+        .expect("recording sudo invocation")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let expected = vec![
+        "-n".to_string(),
+        "-u".to_string(),
+        "ah-enroll".to_string(),
+        "--".to_string(),
+        "env".to_string(),
+        "HOME=/var/lib/ah/enrollment-daemon".to_string(),
+        "XDG_DATA_HOME=/var/lib/ah/enrollment-daemon/.local/share".to_string(),
+        "XDG_STATE_HOME=/var/lib/ah/enrollment-daemon/.local/state".to_string(),
+        "XDG_CACHE_HOME=/var/lib/ah/enrollment-daemon/.cache".to_string(),
+        format!("PATH={path}"),
+        "SSL_CERT_FILE=/test/ssl.pem".to_string(),
+        "NIX_SSL_CERT_FILE=/test/nix-ssl.pem".to_string(),
+        "NIX_CONFIG=experimental-features = nix-command flakes".to_string(),
+        "AH_NIX_DEVSHELL=ci".to_string(),
+        "AH_AGENT_NIX_DEVELOP=always".to_string(),
+        "AGENTFS_INTERPOSE_SOCKET=/run/agentfs.sock".to_string(),
+        "AH_EXTRAS_BUNDLE_BASE64=extras".to_string(),
+        "/usr/local/bin/ah".to_string(),
+        "server".to_string(),
+        "enrollment-agent".to_string(),
+        "--state-dir".to_string(),
+        "/var/lib/ah/enrollment-daemon".to_string(),
+        "--idle-shutdown".to_string(),
+        "never".to_string(),
+    ];
+    assert_eq!(
+        actual,
+        expected,
+        "the generated entrypoint must hand the sole long-lived daemon to ah-enroll with only service-state paths; log={}",
+        output_log.display()
+    );
 }
 
 #[test]
