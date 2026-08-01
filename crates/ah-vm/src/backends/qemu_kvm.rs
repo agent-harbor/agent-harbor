@@ -89,7 +89,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
-use crate::orchestrator::{durable_rename, open_alias_lock_file};
+use crate::orchestrator::{durable_rename, open_alias_lock_file, sync_staged_artifact};
 use crate::{
     ExecOptions, ExecResult, SshEndpoint, VM_OWNED_CLEANUP_MARKER_FILE, VmCreateOptions, VmError,
     VmId, VmImageSize, VmImageStoreReconcileFailure, VmImageStoreReconcileOptions,
@@ -451,9 +451,7 @@ impl QemuKvmOrchestrator {
             }
         }
 
-        File::open(update.tmp_path())
-            .and_then(|file| file.sync_all())
-            .map_err(VmError::Io)?;
+        sync_staged_artifact(update.tmp_path()).map_err(VmError::Io)?;
         update.commit()?;
         Ok(alias.to_owned())
     }

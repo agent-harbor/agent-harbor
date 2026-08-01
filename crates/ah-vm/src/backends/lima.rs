@@ -51,7 +51,7 @@ use std::process::Command;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
-use crate::orchestrator::{durable_rename, open_alias_lock_file};
+use crate::orchestrator::{durable_rename, open_alias_lock_file, sync_staged_artifact};
 use crate::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
     VmState,
@@ -952,9 +952,7 @@ fn import_lima_image_atomically(
         }
     }
 
-    File::open(update.tmp_path())
-        .and_then(|file| file.sync_all())
-        .map_err(VmError::Io)?;
+    sync_staged_artifact(update.tmp_path()).map_err(VmError::Io)?;
     update.commit()?;
     Ok(alias.to_owned())
 }

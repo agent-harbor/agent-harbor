@@ -75,6 +75,27 @@ pub(crate) fn open_alias_lock_file(path: &Path) -> Result<fs::File, VmError> {
     Ok(file)
 }
 
+/// Flush a staged artifact's contents to stable storage before publication.
+///
+/// The staging file is closed by the time this runs, so the barrier needs a
+/// fresh handle. Unix `fsync(2)` accepts any descriptor, so a read-only open is
+/// the least-privilege choice there. Windows implements the barrier with
+/// `FlushFileBuffers`, which documents that "the handle must have the
+/// GENERIC_WRITE access right" and fails a read-only handle with
+/// `ERROR_ACCESS_DENIED` (os error 5) — a pure durability barrier is a *write*
+/// operation on Windows. Requesting write access there is therefore required
+/// for the flush to happen at all; the alternative (skipping the sync) would
+/// silently drop the durability guarantee that the alias transaction rests on.
+///
+/// See <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers>.
+pub(crate) fn sync_staged_artifact(staged: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    let file = fs::File::open(staged)?;
+    #[cfg(windows)]
+    let file = fs::OpenOptions::new().read(true).write(true).open(staged)?;
+    file.sync_all()
+}
+
 /// Rename a staged artifact into place and durably commit the directory entry.
 ///
 /// Opening the parent before the rename keeps failures such as an inaccessible
