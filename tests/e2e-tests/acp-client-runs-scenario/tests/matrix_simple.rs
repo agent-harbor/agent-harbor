@@ -267,10 +267,12 @@ mod tests {
         assert!(all_agents.contains(&AgentType::Goose));
         assert!(all_agents.contains(&AgentType::Grok));
         assert!(all_agents.contains(&AgentType::MockAgent));
-        assert_eq!(all_agents.len(), 7, "Should define 7 agent types");
+        // AntiGravity was removed from the ACP transport matrices: `agy` exposes
+        // no ACP subcommand (see AntiGravity-Integration.milestones.org M7/M11).
+        assert_eq!(all_agents.len(), 6, "Should define 6 agent types");
 
         let testable_agents: Vec<_> = all_agents.iter().filter(|a| a.is_testable()).collect();
-        assert_eq!(testable_agents.len(), 7, "All 7 agents should be testable");
+        assert_eq!(testable_agents.len(), 6, "All 6 agents should be testable");
 
         // Verify Goose is testable (uses goose-local wrapper with vendor v1.19.0)
         assert!(

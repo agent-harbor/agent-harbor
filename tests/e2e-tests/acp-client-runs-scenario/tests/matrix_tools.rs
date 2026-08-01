@@ -500,7 +500,9 @@ mod tests {
         assert!(agents.contains(&AgentType::Codex));
         assert!(agents.contains(&AgentType::ClaudeCode));
         assert!(agents.contains(&AgentType::Grok));
-        assert_eq!(agents.len(), 5, "Should test 5 agent types for tool calls");
+        // AntiGravity was removed from the ACP transport matrices: `agy` exposes
+        // no ACP subcommand (see AntiGravity-Integration.milestones.org M7/M11).
+        assert_eq!(agents.len(), 4, "Should test 4 agent types for tool calls");
     }
 
     /// Documents coverage mapping: old individual tests to new matrix tests.
