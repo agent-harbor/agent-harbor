@@ -945,7 +945,11 @@ impl SessionStore for InMemorySessionStore {
                     Ok(Some(diff_event)) => self.push_event(session_id, diff_event).await?,
                     Ok(None) => {}
                     Err(err) => {
-                        warn!(error = %err, "auto snapshot creation failed");
+                        // `%err` on an `anyhow::Error` prints only the outermost context, which
+                        // for this path is the bare string "snapshot_now_with_options" — the
+                        // actual reason the provider refused is dropped. `{:#}` keeps the whole
+                        // cause chain so a failing snapshot is diagnosable from the log alone.
+                        warn!(error = format!("{err:#}"), "auto snapshot creation failed");
                     }
                 }
             }
@@ -2661,7 +2665,8 @@ impl SessionStore for DatabaseSessionStore {
                             // because we can't access the session store from the background task.
                         }
                         Err(err) => {
-                            warn!(error = %err, "auto snapshot creation failed");
+                            // `{:#}` rather than `%err`; see `add_session_event`.
+                            warn!(error = format!("{err:#}"), "auto snapshot creation failed");
                         }
                     }
                 });

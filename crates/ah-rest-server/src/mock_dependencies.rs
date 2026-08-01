@@ -819,7 +819,8 @@ impl SessionStore for ScenarioSessionStore {
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        warn!(error = %err, "auto snapshot creation failed");
+                        // `{:#}` rather than `%err`; see `models::add_session_event`.
+                        warn!(error = format!("{err:#}"), "auto snapshot creation failed");
                     }
                 }
             }

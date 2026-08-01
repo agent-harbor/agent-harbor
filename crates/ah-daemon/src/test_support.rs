@@ -15,7 +15,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use sysinfo::{Pid as SysPid, ProcessStatus, Signal as ProcessSignal, System};
+use sysinfo::{
+    Pid as SysPid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal as ProcessSignal,
+    System, UpdateKind,
+};
 use tracing::warn;
 
 // The production daemon can spend up to five seconds flushing its uploader on
@@ -31,6 +34,42 @@ const SCOPED_DAEMON_ENV: [&str; 4] = [
     "AH_DAEMON_DB_PATH",
     "AH_SOCKET_DIR",
 ];
+
+/// The per-process attributes [`TestDaemonEnvironment::snapshot_owned_process_tree`]
+/// actually reads: the executable path, the argv, and the environment block.
+///
+/// `System::new_all()` would instead refresh EVERYTHING for EVERY process on
+/// the host — including per-process CPU accounting, IO counters
+/// (`GetProcessIoCounters`), and the owning user, whose Windows implementation
+/// opens a token and resolves the SID to an account name (a domain round-trip
+/// on domain-joined machines). None of that is consulted here, and this
+/// snapshot runs several times per test *cell*, in a poll loop, for every cell
+/// of the agent version matrices. Narrowing the refresh keeps the discovery
+/// semantics identical while removing work that was never used.
+fn owned_tree_refresh_kind() -> ProcessRefreshKind {
+    ProcessRefreshKind::new()
+        .with_exe(UpdateKind::Always)
+        .with_cmd(UpdateKind::Always)
+        .with_environ(UpdateKind::Always)
+}
+
+/// Refresh only the already-identified PIDs. `survivors_in` and `signal` consult
+/// nothing but `start_time()` and `status()`, both of which are part of the
+/// base process record, so a targeted refresh is exactly equivalent to a
+/// full-host scan for their purposes — and is O(identities) instead of
+/// O(processes on the host). Mirrors the same treatment already applied to
+/// `mock_multiplexer::refresh_identity_processes`.
+fn refresh_known_processes(system: &mut System, identities: &[TestDaemonProcessIdentity]) {
+    let pids = identities.iter().map(|identity| SysPid::from_u32(identity.pid)).collect::<Vec<_>>();
+    if pids.is_empty() {
+        return;
+    }
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        true,
+        ProcessRefreshKind::new(),
+    );
+}
 
 #[derive(Clone, Copy, Debug)]
 struct TestDaemonProcessIdentity {
@@ -87,9 +126,26 @@ impl TestDaemonEnvironment {
     }
 
     fn snapshot_owned_process_tree(&self) -> Result<Vec<TestDaemonProcessIdentity>> {
-        let system = System::new_all();
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            owned_tree_refresh_kind(),
+        );
         let expected_executable =
             self.executable.canonicalize().unwrap_or_else(|_| self.executable.clone());
+        // `canonicalize` is a syscall per candidate, and the host process table
+        // is dominated by repeats of the same handful of executables (many
+        // `rustc.exe`, many test binaries). Memoize per distinct exe path so a
+        // full scan performs one canonicalization per distinct binary rather
+        // than one per process. The comparison below is unchanged.
+        let mut canonical_exe_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        let mut canonical_exe = |path: &Path| -> Option<PathBuf> {
+            canonical_exe_cache
+                .entry(path.to_path_buf())
+                .or_insert_with(|| path.canonicalize().ok())
+                .clone()
+        };
         let expected_pid_environment =
             Self::environment_assignment("AH_DAEMON_PID_FILE", &self.pid_file);
         let expected_control_environment =
@@ -103,7 +159,7 @@ impl TestDaemonEnvironment {
                 if process.thread_kind().is_some() {
                     return None;
                 }
-                let actual_executable = process.exe()?.canonicalize().ok()?;
+                let actual_executable = canonical_exe(process.exe()?)?;
                 if actual_executable != expected_executable {
                     return None;
                 }
@@ -221,8 +277,15 @@ impl TestDaemonEnvironment {
         Ok(identities)
     }
 
-    fn survivors(identities: &[TestDaemonProcessIdentity]) -> Vec<TestDaemonProcessIdentity> {
-        let system = System::new_all();
+    /// Filter `identities` down to those still alive in an already-refreshed
+    /// `system`. Taking the `System` by reference rather than building one
+    /// internally lets the polling loop in [`Self::wait_for_exit`] reuse a
+    /// single instance across iterations instead of rebuilding the process
+    /// table on every tick.
+    fn survivors_in(
+        system: &System,
+        identities: &[TestDaemonProcessIdentity],
+    ) -> Vec<TestDaemonProcessIdentity> {
         identities
             .iter()
             .copied()
@@ -236,7 +299,8 @@ impl TestDaemonEnvironment {
     }
 
     fn signal(identities: &[TestDaemonProcessIdentity], signal: ProcessSignal) {
-        let system = System::new_all();
+        let mut system = System::new();
+        refresh_known_processes(&mut system, identities);
         for identity in identities {
             let Some(process) = system.process(SysPid::from_u32(identity.pid)) else {
                 continue;
@@ -255,8 +319,10 @@ impl TestDaemonEnvironment {
         timeout: Duration,
     ) -> Vec<TestDaemonProcessIdentity> {
         let deadline = Instant::now() + timeout;
+        let mut system = System::new();
         loop {
-            let survivors = Self::survivors(identities);
+            refresh_known_processes(&mut system, identities);
+            let survivors = Self::survivors_in(&system, identities);
             if survivors.is_empty() || Instant::now() >= deadline {
                 return survivors;
             }

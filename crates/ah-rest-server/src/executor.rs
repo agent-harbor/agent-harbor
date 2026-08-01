@@ -5216,20 +5216,21 @@ impl TaskExecutor {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
 
-                // A newly discovered watcher starts from byte zero. Wait until each
-                // one has consumed the file size observed after process exit before
-                // stopping it, then join the forwarding tasks so persistence is a
-                // barrier for the terminal session status.
+                // A newly discovered watcher starts from the beginning of its
+                // source. Wait until each one has consumed everything the source
+                // held after process exit before stopping it, then join the
+                // forwarding tasks so persistence is a barrier for the terminal
+                // session status.
+                //
+                // Ask each watcher whether it is caught up rather than comparing
+                // offsets to file lengths here: only the watcher knows what unit
+                // its progress is measured in (see
+                // `SessionFileWatcher::is_caught_up`).
                 let drain_deadline =
                     tokio::time::Instant::now() + NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT;
                 loop {
-                    let all_caught_up = watchers.iter().all(|(session_file, watcher)| {
-                        match std::fs::metadata(session_file) {
-                            Ok(metadata) => watcher.current_offset() >= metadata.len(),
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                            Err(_) => false,
-                        }
-                    });
+                    let all_caught_up =
+                        watchers.iter().all(|(_, watcher)| watcher.is_caught_up());
                     if all_caught_up || tokio::time::Instant::now() >= drain_deadline {
                         if !all_caught_up {
                             warn!(
@@ -5344,19 +5345,17 @@ impl TaskExecutor {
             };
 
             // Phase 4: Forward events to the session store. Once the process
-            // exits, keep receiving until the watcher reaches the file size
-            // observed at that boundary; its offset advances only after all
-            // events from a read have entered this channel.
+            // exits, keep receiving until the watcher reports it has consumed
+            // everything its source held at that boundary; a watcher's progress
+            // advances only after all events from a read have entered this
+            // channel.
             let mut task_running = true;
             let mut drain_deadline = None;
             loop {
                 if !task_running {
-                    let caught_up = match std::fs::metadata(&session_file) {
-                        Ok(metadata) => watcher.current_offset() >= metadata.len(),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                        Err(_) => false,
-                    };
-                    if caught_up {
+                    // The watcher decides; see `SessionFileWatcher::is_caught_up`
+                    // for why this cannot be an offset-vs-file-length check here.
+                    if watcher.is_caught_up() {
                         break;
                     }
                     let deadline = drain_deadline.get_or_insert_with(|| {

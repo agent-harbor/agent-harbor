@@ -72,7 +72,18 @@ is_agent_harbor_tempdir() {
   [[ -e "$dir/agent-requests" ]] && return 0
   [[ -e "$dir/workspace/.opencode" ]] && return 0
   [[ -e "$dir/workspace/.git/opencode" ]] && return 0
-  find "$dir" -maxdepth 1 -name 'ah-recording-*.ahr' -print -quit 2>/dev/null | grep -q .
+  # `compgen -G` is a bash builtin that answers "does this glob match any
+  # existing path?" with the same truth value as the previous
+  # `find … -print -quit | grep -q .`, but WITHOUT forking. That matters a
+  # lot here: this predicate runs once per candidate `.tmp*` directory, and a
+  # developer's temp root routinely accumulates thousands of them (tempfile's
+  # `.tmpXXXXXX` naming is shared by every Rust crate in the workspace, and
+  # only the small subset carrying an Agent Harbor marker is ever removed, so
+  # the non-matching majority is rescanned on every run and grows forever).
+  # At two forks per directory and ~40 ms per fork on Windows/MSYS, 6 500
+  # leftover directories turned this pre-flight pass into a ~10-minute tax on
+  # EVERY `just test-*` invocation — measured at 10 min to reclaim 3.4 MiB.
+  compgen -G "$dir/ah-recording-*.ahr" >/dev/null 2>&1
 }
 
 find_stale_dirs() {

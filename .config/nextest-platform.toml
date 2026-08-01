@@ -60,7 +60,16 @@ final-status-level = "skip"
 # terminate-after would have started killing passing tests at 60s and reporting
 # them as failures.
 slow-timeout = { period = "60s" }
-global-timeout = "90m"
+# Backstop against a wedged run, NOT a time budget. Raised 90m -> 5h to match
+# the parent workspace's posture after a0cc2c26f ("let queued suites finish
+# safely"), which removed the parent's suite-wide deadline outright because a
+# fixed wall-clock cap cancels HEALTHY tests that are merely queued behind
+# serialized resource groups — the parent leg lost 190 unrun tests and aborted a
+# passing one that way. The platform leg keeps a cap only so a genuine hang
+# cannot run forever; it is deliberately far above any real run so it can never
+# be the thing that ends a legitimate one. Per-test `slow-timeout` above is what
+# actually bounds individual tests.
+global-timeout = "5h"
 
 # JUnit XML, so `just test-results-*` can report platform failures the same way
 # it reports parent-workspace ones. Output lands in

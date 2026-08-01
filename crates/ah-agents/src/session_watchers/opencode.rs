@@ -364,10 +364,64 @@ pub struct OpenCodeSessionWatcher {
     session_id: Option<String>,
     /// Whether the watcher is currently running
     running: Arc<AtomicBool>,
-    /// Number of events already processed (used as offset tracking)
-    events_seen: Arc<AtomicU64>,
+    /// Progress counters shared with the spawned watch loop.
+    progress: WatchProgress,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
+}
+
+/// Progress a watch loop publishes back to the [`OpenCodeSessionWatcher`]
+/// handle it was spawned from.
+///
+/// Two facts travel together because they are updated together at the end of
+/// every scan pass, and callers need both: how much has been emitted, and
+/// whether there is anything left to emit right now.
+#[derive(Debug, Clone, Default)]
+struct WatchProgress {
+    /// Number of events already emitted. This is an event COUNT, not a byte
+    /// offset — see [`OpenCodeSessionWatcher::current_offset`].
+    events_seen: Arc<AtomicU64>,
+    /// Whether the most recently completed scan pass found nothing new.
+    ///
+    /// This is what backs [`SessionFileWatcher::is_caught_up`] for OpenCode,
+    /// and it exists because the trait's default byte-offset implementation
+    /// cannot work here: `events_seen` is a count, and the watched path is
+    /// either a SQLite database or a session index file whose length has no
+    /// relation to how many events have been emitted. Comparing the two never
+    /// becomes true, so a caller draining after agent exit waited out its
+    /// entire timeout on every single run before falling back. "The most
+    /// recent completed scan found nothing new" is the real signal, and it is
+    /// available within one poll interval of the agent's last write.
+    ///
+    /// Starts `false`: before any pass has completed we have no evidence that
+    /// the source has been consumed, and claiming otherwise would let a caller
+    /// stop the watcher before it had read anything.
+    caught_up: Arc<AtomicBool>,
+}
+
+impl WatchProgress {
+    fn events_seen(&self) -> u64 {
+        self.events_seen.load(Ordering::Relaxed)
+    }
+
+    fn set_events_seen(&self, count: u64) {
+        self.events_seen.store(count, Ordering::Relaxed);
+    }
+
+    fn is_caught_up(&self) -> bool {
+        self.caught_up.load(Ordering::Relaxed)
+    }
+
+    /// Record the outcome of one completed scan pass. `emitted` is how many
+    /// events that pass sent downstream.
+    ///
+    /// Call this only after a pass that actually read the source: a pass that
+    /// bailed out early (file missing, read error) has learned nothing about
+    /// whether we are caught up and must leave the flag alone rather than
+    /// claim we are.
+    fn scan_completed(&self, emitted: usize) {
+        self.caught_up.store(emitted == 0, Ordering::Relaxed);
+    }
 }
 
 impl OpenCodeSessionWatcher {
@@ -408,7 +462,7 @@ impl OpenCodeSessionWatcher {
             storage_base,
             session_id: None,
             running: Arc::new(AtomicBool::new(false)),
-            events_seen: Arc::new(AtomicU64::new(0)),
+            progress: WatchProgress::default(),
             shutdown_tx: None,
         }
     }
@@ -618,7 +672,7 @@ impl OpenCodeSessionWatcher {
         session_path: PathBuf,
         storage_base: PathBuf,
         running: Arc<AtomicBool>,
-        events_seen: Arc<AtomicU64>,
+        progress: WatchProgress,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
@@ -698,7 +752,7 @@ impl OpenCodeSessionWatcher {
             );
         }
 
-        let mut event_index = events_seen.load(Ordering::Relaxed);
+        let mut event_index = progress.events_seen();
 
         // Main polling loop
         loop {
@@ -712,6 +766,8 @@ impl OpenCodeSessionWatcher {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
+
+            let mut emitted_this_pass = 0usize;
 
             // Read all messages
             let mut messages = Vec::new();
@@ -768,13 +824,18 @@ impl OpenCodeSessionWatcher {
                             return;
                         }
                         event_index += 1;
-                        events_seen.store(event_index, Ordering::Relaxed);
+                        emitted_this_pass += 1;
+                        progress.set_events_seen(event_index);
                     }
                 }
 
                 // Mark message as seen
                 seen_messages.insert(message.id.clone());
             }
+
+            // This pass walked the whole message/part tree, so its emit count
+            // is a complete answer to "is there anything left to forward?".
+            progress.scan_completed(emitted_this_pass);
 
             tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
         }
@@ -1077,13 +1138,13 @@ impl OpenCodeSessionWatcher {
     async fn watch_loop_sqlite(
         db_path: PathBuf,
         running: Arc<AtomicBool>,
-        events_seen: Arc<AtomicU64>,
+        progress: WatchProgress,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
     ) {
         let mut seen_parts: HashSet<String> = HashSet::new();
-        let mut event_index = events_seen.load(Ordering::Relaxed);
+        let mut event_index = progress.events_seen();
         let mut first_read = true;
 
         loop {
@@ -1099,6 +1160,8 @@ impl OpenCodeSessionWatcher {
             }
 
             if !db_path.exists() {
+                // Nothing to consume yet, and nothing learned about whether we
+                // are caught up — leave the flag as it stands.
                 tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
                 continue;
             }
@@ -1112,14 +1175,19 @@ impl OpenCodeSessionWatcher {
             ) {
                 Ok(events) => {
                     first_read = false;
+                    // `read_latest_sqlite_events` returns everything not yet
+                    // seen, so an empty result means the database holds nothing
+                    // we have not already forwarded.
+                    let emitted = events.len();
                     for event in events {
                         if event_tx.send(event).await.is_err() {
                             debug!("OpenCodeSessionWatcher: SQLite event channel closed");
                             running.store(false, Ordering::Relaxed);
                             return;
                         }
-                        events_seen.store(event_index, Ordering::Relaxed);
+                        progress.set_events_seen(event_index);
                     }
+                    progress.scan_completed(emitted);
                 }
                 Err(e) => {
                     trace!(
@@ -1146,7 +1214,7 @@ impl OpenCodeSessionWatcher {
     async fn watch_loop_legacy(
         session_path: PathBuf,
         running: Arc<AtomicBool>,
-        events_seen: Arc<AtomicU64>,
+        progress: WatchProgress,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
@@ -1179,7 +1247,8 @@ impl OpenCodeSessionWatcher {
                             if start_from_end {
                                 // Just count messages to skip them
                                 messages_seen = session.messages.len();
-                                events_seen.store(messages_seen as u64, Ordering::Relaxed);
+                                progress.set_events_seen(messages_seen as u64);
+                                progress.scan_completed(0);
                                 debug!(
                                     "OpenCodeSessionWatcher: Starting from end, {} messages seen",
                                     messages_seen
@@ -1199,7 +1268,8 @@ impl OpenCodeSessionWatcher {
                                             }
                                         }
                                         messages_seen = new_count;
-                                        events_seen.store(messages_seen as u64, Ordering::Relaxed);
+                                        progress.set_events_seen(messages_seen as u64);
+                                        progress.scan_completed(new_count);
                                         debug!(
                                             "OpenCodeSessionWatcher: Initial parse emitted {} events",
                                             new_count
@@ -1282,7 +1352,8 @@ impl OpenCodeSessionWatcher {
                             }
                         }
                         messages_seen += new_event_count;
-                        events_seen.store(messages_seen as u64, Ordering::Relaxed);
+                        progress.set_events_seen(messages_seen as u64);
+                        progress.scan_completed(new_event_count);
                         debug!(
                             "OpenCodeSessionWatcher: Emitted {} new events, total seen: {}",
                             new_event_count, messages_seen
@@ -1292,6 +1363,10 @@ impl OpenCodeSessionWatcher {
                         debug!("OpenCodeSessionWatcher: Error parsing session: {}", e);
                     }
                 }
+            } else {
+                // The file is byte-identical to the last pass, so everything it
+                // holds has already been forwarded.
+                progress.scan_completed(0);
             }
 
             tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
@@ -1409,7 +1484,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         let session_path = self.session_path.clone();
         let storage_base = self.storage_base.clone();
         let running = self.running.clone();
-        let events_seen = self.events_seen.clone();
+        let progress = self.progress.clone();
 
         // Detect format: 1.2.x uses SQLite DBs; 1.1.x uses
         // storage/session/{projectID}/ses_*.json path structure.
@@ -1427,7 +1502,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                 Self::watch_loop_sqlite(
                     session_path,
                     running,
-                    events_seen,
+                    progress,
                     event_tx,
                     shutdown_rx,
                     start_from_end,
@@ -1444,7 +1519,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                     session_path,
                     storage_base,
                     running,
-                    events_seen,
+                    progress,
                     event_tx,
                     shutdown_rx,
                     start_from_end,
@@ -1460,7 +1535,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                 Self::watch_loop_legacy(
                     session_path,
                     running,
-                    events_seen,
+                    progress,
                     event_tx,
                     shutdown_rx,
                     start_from_end,
@@ -1498,8 +1573,21 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         self.running.load(Ordering::Relaxed)
     }
 
+    /// **Not a byte offset.** OpenCode's session state lives in a SQLite
+    /// database (1.2.x) or a tree of JSON files (1.1.x), neither of which the
+    /// watcher reads by seeking, so it reports how many events it has emitted
+    /// instead. Nothing may compare this against a file length — see
+    /// [`Self::is_caught_up`], which is the supported way to ask whether the
+    /// watcher has consumed everything available.
     fn current_offset(&self) -> u64 {
-        self.events_seen.load(Ordering::Relaxed)
+        self.progress.events_seen()
+    }
+
+    /// Reports whether the most recently completed scan pass found nothing new,
+    /// overriding the trait's byte-offset default, which would compare an event
+    /// count against a database file's length and therefore never be true.
+    fn is_caught_up(&self) -> bool {
+        self.progress.is_caught_up()
     }
 }
 
@@ -2023,6 +2111,67 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event.entry_type, SessionEntryType::ToolResult { .. })),
             "SQLite watcher must emit native tool evidence"
+        );
+
+        watcher.stop().await.expect("Failed to stop");
+    }
+
+    /// Regression: `is_caught_up` must be answerable for a watcher whose
+    /// progress is not a byte offset.
+    ///
+    /// The drain wait in `ah-rest-server`'s session-file watcher used to ask
+    /// `current_offset() >= file_len`. For OpenCode that compares an event
+    /// COUNT against the size of a SQLite database, which is never true, so
+    /// every OpenCode session burned the entire 10 s drain timeout after the
+    /// agent exited and then logged a bogus "timed out draining" warning. This
+    /// pins both halves of the fix: the flag becomes true once the source is
+    /// drained, and it does so on a timescale set by the poll interval rather
+    /// than by any caller's timeout.
+    #[tokio::test]
+    async fn test_sqlite_watcher_reports_caught_up_after_draining() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+
+        let mut watcher = OpenCodeSessionWatcher::new(db_path.clone());
+        assert!(
+            !watcher.is_caught_up(),
+            "a watcher that has not scanned anything yet must not claim to be caught up"
+        );
+
+        let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+        let mut events = Vec::new();
+        while events.len() < 2 {
+            let event = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("Timeout")
+                .expect("Channel closed");
+            events.push(event);
+        }
+
+        // Poll on a short interval under a generous deadline — the same shape
+        // the executor's drain wait uses. A correct watcher flips within a
+        // couple of poll intervals; the pre-fix behaviour never flips at all.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !watcher.is_caught_up() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watcher never reported itself caught up after draining the database; \
+                 events_seen={} db_len={}",
+                watcher.current_offset(),
+                std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0),
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // The reason the old check could not work: progress is a small event
+        // count while the source is a multi-kilobyte database. Asserting the
+        // inequality keeps anyone from reintroducing the comparison.
+        let db_len = std::fs::metadata(&db_path).expect("db metadata").len();
+        assert!(
+            watcher.current_offset() < db_len,
+            "this test is only meaningful while `current_offset` (an event count, \
+             {}) stays below the database length ({db_len})",
+            watcher.current_offset(),
         );
 
         watcher.stop().await.expect("Failed to stop");

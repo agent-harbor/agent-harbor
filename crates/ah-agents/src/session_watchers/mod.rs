@@ -397,6 +397,38 @@ pub trait SessionFileWatcher: Send + Sync {
 
     /// Get the current file offset (bytes read so far).
     fn current_offset(&self) -> u64;
+
+    /// Whether the watcher has consumed everything the watched source
+    /// currently holds.
+    ///
+    /// This is the signal a caller waits on when the agent process has exited
+    /// and it needs to know that the tail of the session file has been
+    /// forwarded before it stops the watcher. Waiting on it is event-driven:
+    /// poll it at a short interval under a generous deadline, and the wait
+    /// ends as soon as the watcher actually catches up.
+    ///
+    /// The default implementation is correct for every watcher whose
+    /// [`Self::current_offset`] is a **byte** offset into a single append-only
+    /// file (Claude Code, Codex, Gemini, Goose, Grok, Qwen): the watcher is
+    /// caught up once it has read as many bytes as the file holds. A missing
+    /// file counts as caught up — there is nothing left to consume — while a
+    /// `metadata` failure we cannot classify counts as *not* caught up, so the
+    /// caller keeps waiting rather than truncating the drain on a transient
+    /// error.
+    ///
+    /// Watchers whose progress is not measured in bytes of `session_path()`
+    /// **must** override this. Comparing a non-byte counter against a file
+    /// length silently never becomes true, which turns a drain wait into a
+    /// guaranteed full-timeout stall; see `OpenCodeSessionWatcher`, whose
+    /// `current_offset` counts emitted events and whose watched path is a
+    /// SQLite database.
+    fn is_caught_up(&self) -> bool {
+        match std::fs::metadata(self.session_path()) {
+            Ok(metadata) => self.current_offset() >= metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
 }
 
 /// Infer the agent type from a session file path.

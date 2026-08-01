@@ -211,7 +211,14 @@ mod imp {
     }
 
     impl ReadinessWaiter {
-        pub fn wait(self, timeout: Duration) -> Result<(), ReadinessError> {
+        /// No-op on Unix: the readiness pipe already delivers child death as
+        /// EOF, so there is nothing extra to observe. Present so callers can
+        /// arm death detection unconditionally.
+        pub fn watch_child(&mut self, _child: &std::process::Child) -> io::Result<()> {
+            Ok(())
+        }
+
+        pub fn wait(&mut self, timeout: Duration) -> Result<(), ReadinessError> {
             let fd = self.read.as_raw_fd();
             let mut remaining_ms = timeout.as_millis();
             loop {
@@ -345,11 +352,12 @@ mod imp {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, FALSE, HANDLE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FALSE, HANDLE, TRUE, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcessId, OpenEventW, SetEvent,
-        WaitForSingleObject,
+        CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetCurrentProcessId, OpenEventW,
+        SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -397,7 +405,10 @@ mod imp {
             let handle = self.handle;
             // Don't run our Drop (which would CloseHandle); the waiter owns it now.
             std::mem::forget(self);
-            ReadinessWaiter { handle }
+            ReadinessWaiter {
+                handle,
+                process: None,
+            }
         }
     }
 
@@ -410,42 +421,115 @@ mod imp {
 
     pub struct ReadinessWaiter {
         handle: HANDLE,
+        /// Our own duplicate of the spawned child's process handle, when the
+        /// launcher armed death detection via [`Self::watch_child`].
+        ///
+        /// A process handle becomes signaled when the process exits, so waiting
+        /// on it alongside the readiness event turns "the child died without
+        /// signalling" from an unobservable non-event (which could only ever be
+        /// inferred from the absence of a signal, i.e. from the timeout firing)
+        /// into a first-class wakeup. Windows has no equivalent of the Unix
+        /// pipe's EOF-on-last-writer-close, which is why this has to be an
+        /// explicit second wait object.
+        ///
+        /// We duplicate rather than borrow so the waiter's lifetime is
+        /// independent of the `Child`: dropping the `Child` closes ITS handle
+        /// and, with no handle left open, frees the PID for reuse — after
+        /// which any PID-based re-open could wait on an unrelated process.
+        process: Option<HANDLE>,
     }
 
     // SAFETY: a Windows event HANDLE is a kernel object reference valid from any
     // thread in the process; moving it across threads (e.g. into a blocking task)
-    // and waiting on it there is sound. The handle is owned solely by this struct
-    // and closed exactly once on drop.
+    // and waiting on it there is sound. The handles are owned solely by this
+    // struct and closed exactly once on drop.
     unsafe impl Send for ReadinessWaiter {}
 
     impl ReadinessWaiter {
-        pub fn wait(self, timeout: Duration) -> Result<(), ReadinessError> {
-            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-            // SAFETY: handle is a valid event handle.
-            let r = unsafe { WaitForSingleObject(self.handle, ms) };
+        /// Arm child-death detection by taking our own duplicate of `child`'s
+        /// process handle. See [`Self::process`] for why a duplicate.
+        pub fn watch_child(&mut self, child: &std::process::Child) -> io::Result<()> {
+            use std::os::windows::io::AsRawHandle;
+
+            let source = child.as_raw_handle() as HANDLE;
+            let mut duplicate: HANDLE = std::ptr::null_mut();
+            // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for
+            // both the source and target process arguments; `source` is a live
+            // process handle owned by `child`, which outlives this call;
+            // `duplicate` is a valid out-pointer.
+            let ok = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    source,
+                    GetCurrentProcess(),
+                    &mut duplicate,
+                    0,
+                    FALSE,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(previous) = self.process.replace(duplicate) {
+                // SAFETY: `previous` came from an earlier successful
+                // DuplicateHandle here and has not been closed.
+                unsafe { CloseHandle(previous) };
+            }
+            Ok(())
+        }
+
+        /// Wait on the readiness event and — when armed — the child process
+        /// handle, whichever signals first.
+        ///
+        /// Ordering matters: `WaitForMultipleObjects` with `bWaitAll = FALSE`
+        /// returns the LOWEST signaled index, so putting the event first means
+        /// a child that signalled readiness and then exited is still reported
+        /// `Ready`, never `Died`.
+        fn wait_any(&self, ms: u32) -> Result<(), ReadinessError> {
+            let Some(process) = self.process else {
+                // SAFETY: handle is a valid event handle.
+                let r = unsafe { WaitForSingleObject(self.handle, ms) };
+                return if r == WAIT_OBJECT_0 {
+                    Ok(())
+                } else if r == WAIT_TIMEOUT {
+                    Err(ReadinessError::TimedOut)
+                } else {
+                    Err(ReadinessError::Io(io::Error::last_os_error()))
+                };
+            };
+
+            let handles = [self.handle, process];
+            // SAFETY: both handles are valid waitable kernel objects and the
+            // slice length matches the count argument.
+            let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, ms) };
             if r == WAIT_OBJECT_0 {
                 Ok(())
+            } else if r == WAIT_OBJECT_0 + 1 {
+                Err(ReadinessError::Died)
             } else if r == WAIT_TIMEOUT {
-                // Note: a child that died without SetEvent also surfaces here.
                 Err(ReadinessError::TimedOut)
             } else {
                 Err(ReadinessError::Io(io::Error::last_os_error()))
             }
         }
 
+        pub fn wait(&mut self, timeout: Duration) -> Result<(), ReadinessError> {
+            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            self.wait_any(ms)
+        }
+
         pub fn probe(&self, timeout: Duration) -> super::ReadyProbe {
             use super::ReadyProbe;
             let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-            // SAFETY: handle is a valid event handle.
-            let r = unsafe { WaitForSingleObject(self.handle, ms) };
-            if r == WAIT_OBJECT_0 {
-                ReadyProbe::Ready
-            } else if r == WAIT_TIMEOUT {
-                // The Event cannot observe child death; the caller's `try_wait`
-                // on the process handle is what detects a crash on Windows.
-                ReadyProbe::Pending
-            } else {
-                ReadyProbe::Io(io::Error::last_os_error())
+            match self.wait_any(ms) {
+                Ok(()) => ReadyProbe::Ready,
+                // Only reachable once `watch_child` has armed the process
+                // handle; without it a silent death is indistinguishable from
+                // "not yet" and still surfaces as `Pending`.
+                Err(ReadinessError::Died) => ReadyProbe::Died,
+                Err(ReadinessError::TimedOut) => ReadyProbe::Pending,
+                Err(ReadinessError::Io(err)) => ReadyProbe::Io(err),
             }
         }
     }
@@ -454,6 +538,10 @@ mod imp {
         fn drop(&mut self) {
             // SAFETY: handle is a valid, still-open event handle.
             unsafe { CloseHandle(self.handle) };
+            if let Some(process) = self.process.take() {
+                // SAFETY: our own duplicate, not yet closed.
+                unsafe { CloseHandle(process) };
+            }
         }
     }
 
@@ -495,9 +583,11 @@ mod imp {
 /// Usage:
 /// 1. `let ch = ReadinessChannel::new()?;`
 /// 2. Pass `ch.token()` to the child (e.g. as an environment variable) and spawn it.
-/// 3. `let waiter = ch.into_waiter();` — call this **after** spawning so the child
+/// 3. `let mut waiter = ch.into_waiter();` — call this **after** spawning so the child
 ///    inherits the (Unix) write FD first; it drops the launcher's writer copy.
-/// 4. `waiter.wait(generous_timeout)?;`
+/// 4. `waiter.watch_child(&child)?;` — so a child that dies without signalling
+///    is reported as such on every platform rather than only on Unix.
+/// 5. `waiter.wait(generous_timeout)?;`
 pub struct ReadinessChannel(imp::ReadinessChannel);
 
 /// Launcher side: blocks until the child signals readiness, dies, or times out.
@@ -525,12 +615,52 @@ impl ReadinessChannel {
 }
 
 impl ReadinessWaiter {
-    /// Block until the child signals readiness ([`Ok`]), closes its end without
+    /// Also treat the spawned child's exit as a wakeup, so a child that dies
+    /// without signalling is reported as [`ReadinessError::Died`] the moment it
+    /// dies instead of being inferred from the backstop timeout.
+    ///
+    /// Call once, after spawning. On Unix this is a no-op — the readiness pipe
+    /// already delivers death as EOF — so it costs nothing to call
+    /// unconditionally, which is how callers should treat it. On Windows it is
+    /// the *only* way death is observable: the backend waits on an event object
+    /// that a dying child never signals, and Windows has no EOF-on-close
+    /// equivalent to infer it from.
+    ///
+    /// Skipping it on Windows is not a small loss of fidelity, it is a
+    /// pathological cost: every failed spawn then burns the caller's entire
+    /// backstop. That is what made each `ah agent record` invocation on Windows
+    /// pay the full daemon-discovery budget, because `ah daemon serve` exits
+    /// immediately there (`run_unified_server` is `#[cfg(unix)]`) and the
+    /// launcher had no way to notice.
+    ///
+    /// The waiter keeps its own duplicate of the process handle, so the caller
+    /// is free to drop the [`std::process::Child`] immediately after this
+    /// returns.
+    pub fn watch_child(&mut self, child: &std::process::Child) -> io::Result<()> {
+        self.0.watch_child(child)
+    }
+
+    /// Block until the child signals readiness ([`Ok`]), dies without
     /// signalling ([`ReadinessError::Died`]), or `timeout` elapses
     /// ([`ReadinessError::TimedOut`]). `timeout` is a backstop for a hung child —
     /// set it generously; readiness and death are delivered as events long before
     /// it would fire.
-    pub fn wait(self, timeout: Duration) -> Result<(), ReadinessError> {
+    ///
+    /// **Death detection requires [`Self::watch_child`] on Windows.** Unix
+    /// reports [`ReadinessError::Died`] unconditionally, from the pipe's EOF.
+    /// Windows reports it only when the process handle has been armed; without
+    /// that, a dead child is indistinguishable from a hung one and surfaces as
+    /// [`ReadinessError::TimedOut`] once the whole `timeout` has elapsed.
+    ///
+    /// Takes `&mut self` rather than `self` so a caller that must bound how
+    /// long it stays blocked can call this repeatedly in slices, treating
+    /// [`ReadinessError::TimedOut`] as "not yet" and re-checking its own
+    /// deadline in between. Slicing does not lose an event: both backends wait
+    /// on a level-triggered object, so a readiness signal (or, on Unix, an EOF)
+    /// that arrives during a gap between slices is observed by the next call.
+    /// The type is still single-use by construction — [`ReadinessChannel`]
+    /// hands out exactly one waiter.
+    pub fn wait(&mut self, timeout: Duration) -> Result<(), ReadinessError> {
         self.0.wait(timeout)
     }
 
@@ -548,8 +678,10 @@ impl ReadinessWaiter {
     /// gives an event-driven wake when the successor *does* signal, while the
     /// PID-file/child checks still cover the old-binary and crash cases.
     ///
-    /// On **Windows** the event cannot observe death, so a crashed child surfaces
-    /// as [`ReadyProbe::Pending`] here; the loop's `try_wait` is what detects it.
+    /// On **Windows** the event alone cannot observe death, so unless
+    /// [`Self::watch_child`] armed the process handle a crashed child surfaces
+    /// as [`ReadyProbe::Pending`] here and the loop's `try_wait` is what
+    /// detects it.
     pub fn probe(&self, timeout: Duration) -> ReadyProbe {
         self.0.probe(timeout)
     }
@@ -560,8 +692,10 @@ impl ReadinessWaiter {
 pub enum ReadyProbe {
     /// The child signalled readiness.
     Ready,
-    /// The child closed its end without signalling (Unix EOF). On Windows a
-    /// silent death is reported as [`ReadyProbe::Pending`] instead.
+    /// The child exited without signalling — observed as EOF on Unix, and on
+    /// Windows as the process handle becoming signaled once
+    /// [`ReadinessWaiter::watch_child`] has armed it. Without that arming,
+    /// Windows reports [`ReadyProbe::Pending`] instead.
     Died,
     /// Neither outcome occurred within this probe's `timeout`; call again.
     Pending,
@@ -613,7 +747,7 @@ mod tests {
             unsafe { libc::_exit(0) };
         }
         // Parent: drop our write copy, then wait. Must observe Ready.
-        let waiter = ch.into_waiter();
+        let mut waiter = ch.into_waiter();
         let res = waiter.wait(Duration::from_secs(10));
         // SAFETY: reap the child.
         let mut status = 0;
@@ -635,7 +769,7 @@ mod tests {
             drop(_notifier);
             unsafe { libc::_exit(0) };
         }
-        let waiter = ch.into_waiter();
+        let mut waiter = ch.into_waiter();
         let res = waiter.wait(Duration::from_secs(10));
         let mut status = 0;
         unsafe { libc::waitpid(pid, &mut status, 0) };
@@ -659,7 +793,7 @@ mod tests {
             let _ = notifier.notify_ready();
             unsafe { libc::_exit(0) };
         }
-        let waiter = ch.into_waiter();
+        let mut waiter = ch.into_waiter();
         // First probe with a short budget should not yet see the signal.
         assert!(
             matches!(waiter.probe(Duration::from_millis(10)), ReadyProbe::Pending),
@@ -734,7 +868,7 @@ mod tests {
         }
         // Parent: dropping our write copy still leaves the child's copy open, so
         // the read sees neither a ready byte nor EOF -> TimedOut.
-        let waiter = ch.into_waiter();
+        let mut waiter = ch.into_waiter();
         let res = waiter.wait(Duration::from_millis(150));
         // SAFETY: stop and reap the child so it doesn't linger.
         unsafe {

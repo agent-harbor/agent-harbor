@@ -2263,6 +2263,22 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             "AH_PRESERVE_NATIVE_SESSION_FILES".to_string(),
             "1".to_string(),
         ),
+        // Claude Code makes a blocking statsig/telemetry call during startup
+        // before it will answer the first prompt. Against this harness's mock
+        // LLM provider that traffic can never do anything useful, so it is
+        // dead time on every cell of a 58-version matrix — and where the
+        // endpoint hangs rather than failing fast it is documented elsewhere
+        // in this package as costing ~120 s per launch (see
+        // `src/agent_launcher.rs`, `tests/egress_request_domain_e2e.rs`,
+        // `tests/extras_live_launch.rs`). Every other long-form Claude test
+        // here already sets the kill switch, including the sibling resume
+        // matrix (`tests/resume_from_ahr_matrix.rs`); the record matrix was
+        // the one that did not. Ignored by the other agents' binaries, so it
+        // is safe to publish for the whole matrix.
+        (
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+            "1".to_string(),
+        ),
     ];
 
     // Multi-Version-Agent-Compatibility M4: when the caller pinned a

@@ -4316,7 +4316,14 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         send_daemon_session_event_best_effort(client, event, "terminal status event").await;
     }
     if let Some(client) = daemon_client.take() {
-        let _ = client.close().await;
+        // Best-effort, like every other daemon send on this path: the `.ahr`
+        // is already finalised on disk, so a failure here costs daemon-side
+        // session-list metadata, not the recording. Report it instead of
+        // discarding it — swallowing the error is what let a two-minute stall
+        // in `close()` go unnoticed.
+        if let Err(error) = client.close().await {
+            warn!(%error, "Failed to flush queued daemon session events before close");
+        }
     }
 
     info!(

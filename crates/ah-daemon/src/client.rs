@@ -57,6 +57,22 @@ pub const READY_TOKEN_ENV: &str = "AH_DAEMON_READY_TOKEN";
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// How long a single blocking readiness wait may run before it returns to the
+/// async loop in [`wait_for_readiness`].
+///
+/// This is NOT a shortening of the readiness budget: the loop keeps re-issuing
+/// slices until [`DEFAULT_DAEMON_DISCOVERY_TIMEOUT`] (or whatever deadline the
+/// caller set) is reached, and a readiness signal still wakes the wait
+/// immediately. It bounds only how long an ABANDONED wait can keep a
+/// `spawn_blocking` thread — and therefore Tokio runtime shutdown, and
+/// therefore process exit — alive after every caller has already given up.
+/// See the comment in `wait_for_readiness` for the failure this prevents.
+///
+/// 250 ms is small enough that process exit is never perceptibly delayed and
+/// large enough that a two-minute cold start costs a few hundred cheap
+/// re-arms rather than a busy loop.
+const READINESS_WAIT_SLICE: Duration = Duration::from_millis(250);
+
 /// Default budget a client waits for the daemon to become reachable (PID file
 /// written + control socket accepting).
 ///
@@ -217,11 +233,31 @@ impl Spawner for ProductionSpawner {
             env.push((READY_TOKEN_ENV.into(), ch.token().into()));
         }
 
-        crate::spawn::spawn_detached(opts.spawn_args.clone(), env)?;
+        let child = crate::spawn::spawn_detached(opts.spawn_args.clone(), env)?;
 
         // After the fork+exec the child has inherited the (Unix) write FD, so we
         // can now drop the launcher's writer copy and hand back the waiter.
-        Ok(channel.map(|ch| ch.into_waiter()))
+        let Some(channel) = channel else {
+            return Ok(None);
+        };
+        let mut waiter = channel.into_waiter();
+        // Arm death detection. On Unix the pipe's EOF already covers it and
+        // this is a no-op; on Windows it is what makes a daemon that exits
+        // during (or before) initialisation observable as `Died` immediately
+        // instead of only after the full discovery budget has elapsed. Failing
+        // to arm it is not fatal — we simply degrade to the timeout-only
+        // behaviour — so log and continue rather than failing the spawn.
+        if let Err(err) = waiter.watch_child(&child) {
+            warn!(
+                ?err,
+                "could not watch spawned daemon for exit; a daemon that dies before \
+                 signalling readiness will surface as a timeout instead of promptly"
+            );
+        }
+        // Safe to drop now: `watch_child` kept its own duplicate of the handle,
+        // and the child is detached so dropping neither kills nor waits for it.
+        drop(child);
+        Ok(Some(waiter))
     }
 }
 
@@ -498,27 +534,59 @@ fn payload_version_matches(
 /// I/O fault — where the fallback PID-file poll itself fails — surfaces as
 /// `Err`.
 async fn wait_for_readiness(
-    waiter: ReadinessWaiter,
+    mut waiter: ReadinessWaiter,
     pid_file_path: &Path,
     deadline: Instant,
 ) -> Result<ReadinessOutcome> {
-    let timeout = deadline.saturating_duration_since(Instant::now());
-    // The readiness wait is a blocking syscall (poll/read on Unix); run it off
-    // the async runtime so it cannot stall other tasks.
-    let outcome = tokio::task::spawn_blocking(move || waiter.wait(timeout))
+    let budget = deadline.saturating_duration_since(Instant::now());
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(ReadinessOutcome::TimedOut(budget));
+        }
+        // The readiness wait is a blocking syscall (poll/read on Unix,
+        // WaitForSingleObject on Windows); run it off the async runtime so it
+        // cannot stall other tasks.
+        //
+        // It is issued in SLICES rather than as one `remaining`-long call, for
+        // a reason that is invisible until something abandons this future.
+        // `spawn_blocking` work is NOT cancelled when the future awaiting it is
+        // dropped, and Tokio's runtime shutdown waits for the blocking pool to
+        // drain. So a single full-budget blocking wait outlives its caller and
+        // pins PROCESS EXIT for the whole backstop, even though every caller
+        // above already gave up. That is exactly what happened to the recorder:
+        // `send_daemon_session_event_best_effort` caps each send at 2 s, but
+        // the abandoned 120 s readiness wait underneath kept the process alive,
+        // making `ah agent record -- cmd /c "echo hello"` take 124.6 s (~0.3 s
+        // of work) whenever the daemon failed to come up — and that cost was
+        // paid by every cell of the agent version matrices.
+        //
+        // Slicing keeps the total backstop and the event-driven wake-up
+        // identical (both backends are level-triggered, so a signal arriving
+        // between slices is picked up by the next one) while capping how long
+        // an abandoned wait can hold a blocking thread at one slice.
+        let slice = remaining.min(READINESS_WAIT_SLICE);
+        let (outcome, returned) = tokio::task::spawn_blocking(move || {
+            let outcome = waiter.wait(slice);
+            (outcome, waiter)
+        })
         .await
         .context("readiness wait task panicked")?;
-    match outcome {
-        Ok(()) => Ok(ReadinessOutcome::Ready),
-        Err(ReadinessError::Died) => Ok(ReadinessOutcome::Died),
-        Err(ReadinessError::TimedOut) => Ok(ReadinessOutcome::TimedOut(timeout)),
-        Err(ReadinessError::Io(err)) => {
-            // The channel itself faulted; fall back to the PID-file poll so a
-            // healthy daemon is still discovered.
-            warn!(%err, "readiness channel error; falling back to PID-file polling");
-            wait_for_pid_file(pid_file_path, deadline)
-                .await
-                .map(|()| ReadinessOutcome::Ready)
+        waiter = returned;
+        match outcome {
+            Ok(()) => return Ok(ReadinessOutcome::Ready),
+            Err(ReadinessError::Died) => return Ok(ReadinessOutcome::Died),
+            // This slice expired, not the caller's budget. Loop and re-check
+            // the real deadline.
+            Err(ReadinessError::TimedOut) => continue,
+            Err(ReadinessError::Io(err)) => {
+                // The channel itself faulted; fall back to the PID-file poll so
+                // a healthy daemon is still discovered.
+                warn!(%err, "readiness channel error; falling back to PID-file polling");
+                return wait_for_pid_file(pid_file_path, deadline)
+                    .await
+                    .map(|()| ReadinessOutcome::Ready);
+            }
         }
     }
 }

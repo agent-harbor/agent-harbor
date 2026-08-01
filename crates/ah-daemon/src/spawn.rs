@@ -7,8 +7,19 @@ use std::ffi::{OsStr, OsString};
 
 use anyhow::{Context, Result};
 
+/// Spawn the detached child and hand back its [`std::process::Child`].
+///
+/// The handle is returned rather than dropped so the caller can arm
+/// [`ah_ipc::ReadinessWaiter::watch_child`] with it: on Windows that process
+/// handle is the only way a child that dies before signalling readiness can be
+/// observed as an event instead of as an elapsed timeout. Callers that do not
+/// need it may drop it immediately — the child is already detached, so dropping
+/// the handle neither kills nor waits for it.
 #[cfg(unix)]
-pub fn spawn_detached(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> Result<()> {
+pub fn spawn_detached(
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+) -> Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -31,12 +42,15 @@ pub fn spawn_detached(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> Re
         });
     }
 
-    let _child = cmd.spawn().context("spawning detached daemon child")?;
-    Ok(())
+    cmd.spawn().context("spawning detached daemon child")
 }
 
+/// See the Unix variant for why the [`std::process::Child`] is returned.
 #[cfg(windows)]
-pub fn spawn_detached(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> Result<()> {
+pub fn spawn_detached(
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+) -> Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -65,12 +79,14 @@ pub fn spawn_detached(args: Vec<OsString>, env: Vec<(OsString, OsString)>) -> Re
         .stderr(stderr)
         .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
 
-    let _child = cmd.spawn().context("spawning detached daemon child")?;
-    Ok(())
+    cmd.spawn().context("spawning detached daemon child")
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn spawn_detached(_args: Vec<OsString>, _env: Vec<(OsString, OsString)>) -> Result<()> {
+pub fn spawn_detached(
+    _args: Vec<OsString>,
+    _env: Vec<(OsString, OsString)>,
+) -> Result<std::process::Child> {
     anyhow::bail!("ah-daemon spawn_detached is not supported on this platform")
 }
 

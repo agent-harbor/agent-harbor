@@ -45,6 +45,32 @@ use tracing::{debug, warn};
 
 const DEFAULT_DISCONNECTED_RECORDER_GRACE: Duration = Duration::from_secs(2);
 
+/// Wall-clock bound on [`DaemonSessionClient::close`]'s final best-effort
+/// flush.
+///
+/// This is deliberately NOT `overall_timeout`
+/// (= `client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT`, 120 s). That budget belongs
+/// to daemon *discovery* at session START, where waiting two minutes for a
+/// cold daemon to become ready is the right trade because the session cannot
+/// proceed without it. `close` is the opposite situation on all three counts:
+///
+/// * the recorded process has already exited and its `.ahr` has already been
+///   finalised on disk, so nothing downstream is blocked on this flush;
+/// * every ordinary `send` is already best-effort and individually capped at
+///   2 s by the recorder (`ah-tui/src/record.rs`
+///   `send_daemon_session_event_best_effort`), so a *longer* budget here is
+///   inconsistent with how the same events were treated while the session ran;
+/// * the caller discards the result, so overrunning buys literally nothing.
+///
+/// Reusing the discovery budget made every recorded run pay ~120 s of dead
+/// time whenever the daemon was unreachable — measured on Windows as
+/// `ah agent record --task-manager-socket … -- cmd /c "echo hello"` taking
+/// 124.6 s wall-clock for ~0.3 s of work, which in turn was ~120 s of every
+/// cell of the agent version matrices. On the healthy path this constant is
+/// never reached: the loop's condition is `!pending.is_empty()`, so a
+/// reachable daemon returns immediately.
+const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Owns the shared `AhrEventWriterRegistry` and dispatches incoming
 /// `TaskManagerMessage` frames to the per-session AHR writer.
 ///
@@ -1042,6 +1068,24 @@ pub struct DaemonSessionClient {
     pending: std::collections::VecDeque<(u64, SessionEvent)>,
     stream: Option<BoxedIpcStream>,
     backoff_ms: u64,
+    /// Earliest instant at which another daemon-discovery attempt is allowed.
+    ///
+    /// `backoff_ms` alone was only ever *slept* at the top of `reconnect`,
+    /// which does not throttle anything when the expensive part is the attempt
+    /// itself rather than the gap between attempts. Daemon discovery can spawn
+    /// the daemon up to `MAX_SPAWN_ATTEMPTS` times before giving up, so an
+    /// unreachable daemon cost a full spawn storm PER QUEUED EVENT: on Windows,
+    /// where `ah daemon serve` cannot run at all (`run_unified_server` is
+    /// `#[cfg(unix)]`), one `ah agent record` of a trivial command spawned 19
+    /// doomed daemons and took 9.1 s for ~0.3 s of work — a cost paid by every
+    /// cell of the agent version matrices.
+    ///
+    /// Recording the deadline instead of sleeping on it makes the backoff
+    /// actually bound the attempt RATE: callers that come back inside the
+    /// window get an immediate, cheap error rather than another storm, and are
+    /// free to do something else with the time. Cleared on any successful
+    /// connect, so a daemon that becomes reachable is used immediately.
+    retry_not_before: Option<std::time::Instant>,
     overall_timeout: Duration,
     runner_protocol_version: u16,
 }
@@ -1069,6 +1113,7 @@ impl DaemonSessionClient {
             pending: std::collections::VecDeque::new(),
             stream: None,
             backoff_ms: 0,
+            retry_not_before: None,
             // Generous: a cold daemon start under heavy host load is CPU/IO
             // starved and can take tens of seconds, and it may even lose an
             // init race and need a respawn (both handled inside
@@ -1110,6 +1155,7 @@ impl DaemonSessionClient {
             pending: std::collections::VecDeque::new(),
             stream: None,
             backoff_ms: 0,
+            retry_not_before: None,
             overall_timeout: Duration::from_secs(5),
             runner_protocol_version: runner_protocol_version_from_env(),
         }
@@ -1175,10 +1221,22 @@ impl DaemonSessionClient {
     /// and send the opening `RegisterSession { last_event_seq:
     /// confirmed_seq }`. Returns Ok(()) when the stream is ready.
     async fn reconnect(&mut self) -> Result<()> {
-        // Apply current backoff before the next attempt.
-        if self.backoff_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(self.backoff_ms)).await;
+        // Refuse rather than sleep while inside the backoff window. See
+        // `retry_not_before`: the expensive part of a failed discovery is the
+        // attempt, so the backoff has to gate attempts, not merely space them.
+        if let Some(not_before) = self.retry_not_before {
+            let now = std::time::Instant::now();
+            if now < not_before {
+                bail!(
+                    "daemon unreachable; not retrying discovery for another {:?}",
+                    not_before.saturating_duration_since(now)
+                );
+            }
         }
+
+        // Timed so the backoff window can be scaled to what failing actually
+        // costs — see `bump_backoff`.
+        let attempt_started = std::time::Instant::now();
 
         let opts = crate::client::EnsureDaemonOptions {
             pid_file_path: self.pid_file_path.clone(),
@@ -1215,7 +1273,7 @@ impl DaemonSessionClient {
             }
         };
         if let Err(err) = result {
-            self.bump_backoff();
+            self.bump_backoff(attempt_started.elapsed());
             return Err(err);
         }
 
@@ -1231,7 +1289,7 @@ impl DaemonSessionClient {
                 }
             }
             if std::time::Instant::now() >= deadline {
-                self.bump_backoff();
+                self.bump_backoff(attempt_started.elapsed());
                 bail!(
                     "daemon did not publish task_manager_sock within {:?}",
                     self.overall_timeout
@@ -1243,7 +1301,7 @@ impl DaemonSessionClient {
         let mut stream = match ah_ipc::connect(&tm_sock).await {
             Ok(s) => s,
             Err(err) => {
-                self.bump_backoff();
+                self.bump_backoff(attempt_started.elapsed());
                 return Err(err).with_context(|| {
                     format!(
                         "connecting to daemon task_manager_sock at {}",
@@ -1259,7 +1317,7 @@ impl DaemonSessionClient {
         });
         let bytes = frame.to_length_prefixed_bytes();
         if let Err(err) = stream.write_all(&bytes).await {
-            self.bump_backoff();
+            self.bump_backoff(attempt_started.elapsed());
             return Err(err).context("sending RegisterSession handshake");
         }
         self.stream = Some(stream);
@@ -1267,7 +1325,17 @@ impl DaemonSessionClient {
         Ok(())
     }
 
-    fn bump_backoff(&mut self) {
+    /// Record a failed connect attempt and set the window before the next one.
+    ///
+    /// `attempt_cost` is how long the attempt that just failed took. The window
+    /// is never shorter than that, which is what keeps a *cheap* ladder from
+    /// being useless against an *expensive* failure: daemon discovery can spend
+    /// seconds spawning and re-spawning a daemon that cannot start, and a fixed
+    /// 100 ms first step means the very next queued event pays that cost all
+    /// over again. Backing off by at least the observed cost caps the overhead
+    /// at roughly half of elapsed time no matter how expensive failing is,
+    /// while leaving the fast-failure case on the original ladder.
+    fn bump_backoff(&mut self, attempt_cost: Duration) {
         self.backoff_ms = match self.backoff_ms {
             0 => 100,
             100 => 200,
@@ -1276,27 +1344,58 @@ impl DaemonSessionClient {
             1000 => 2000,
             _ => 5000,
         };
+        let window = Duration::from_millis(self.backoff_ms).max(attempt_cost);
+        self.retry_not_before = Some(std::time::Instant::now() + window);
     }
 
     fn reset_backoff(&mut self) {
         self.backoff_ms = 0;
+        self.retry_not_before = None;
     }
 
     /// Try to flush any queued events one final time. Drops the
     /// connection regardless of outcome.
+    ///
+    /// Bounded by [`CLOSE_FLUSH_TIMEOUT`], **not** by `overall_timeout`. See
+    /// that constant for why the two budgets must differ. The bound is applied
+    /// to each `flush_pending` call as well as to the loop, because
+    /// `flush_pending` -> `reconnect` -> `ensure_daemon_running` can itself
+    /// block for the whole daemon-discovery budget; checking the deadline only
+    /// between iterations would let a single attempt overrun it by minutes.
     pub async fn close(mut self) -> Result<()> {
-        let deadline = std::time::Instant::now() + self.overall_timeout;
+        let deadline = std::time::Instant::now() + CLOSE_FLUSH_TIMEOUT;
         let mut last_err: Option<anyhow::Error> = None;
-        while !self.pending.is_empty() && std::time::Instant::now() < deadline {
-            match self.flush_pending().await {
-                Ok(()) => {}
-                Err(err) => {
+        while !self.pending.is_empty() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            // Cancelling a `flush_pending` mid-write is safe: it pops an event
+            // off `pending` only after the write succeeded, and the daemon
+            // de-duplicates by sequence number via `RegisterRunner`'s
+            // `last_event_seq`. The worst case is one re-sent event.
+            match tokio::time::timeout(remaining, self.flush_pending()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
                     last_err = Some(err);
                 }
+                Err(_) => break,
             }
-            if !self.pending.is_empty() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            if self.pending.is_empty() {
+                continue;
             }
+            // A live backoff window means discovery failed moments ago. Waiting
+            // it out to try once more is not worth anything here: the `.ahr` is
+            // already final on disk, the caller treats this flush as
+            // best-effort, and the retry would re-run the same expensive
+            // discovery that just failed. Stop instead of spending the close
+            // budget on it. Transport-level failures (which leave
+            // `retry_not_before` unset because the daemon was reachable) still
+            // get the ordinary short retry below.
+            if self.retry_not_before.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         if let Some(mut s) = self.stream.take() {
             let _ = s.shutdown().await;
