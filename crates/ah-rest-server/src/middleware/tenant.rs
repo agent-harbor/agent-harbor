@@ -68,6 +68,14 @@ use std::sync::Arc;
 // security contract (Secure + Path=/ + no Domain).
 const HOSTED_SESSION_COOKIE: &str = "__Host-ah_hosted_session";
 const HOSTED_CSRF_HEADER: &str = "x-csrf-token";
+/// Browser-selected team. This is an untrusted routing hint: the real hosted
+/// cookie resolver re-authorizes it against live team AND organization
+/// memberships before constructing either request context.
+const SELECTED_TEAM_HEADER: &str = "x-ah-team";
+/// Native browser transports (EventSource, WebSocket, and navigation/download)
+/// cannot attach custom headers. This reserved, non-secret query parameter is
+/// therefore the query-form twin of [`SELECTED_TEAM_HEADER`].
+const SELECTED_TEAM_QUERY_PARAM: &str = "__ah_selected_team";
 
 /// Authenticated identity accompanying a resolved tenant. The tenant remains
 /// the data-isolation boundary; handlers for privileged organization actions
@@ -186,7 +194,14 @@ pub async fn tenant_middleware(
     let method_for_audit = req.method().clone();
     let client_ip = client_ip_from_request(&req);
     let auth_mode = auth_mode_from_request(&req);
-    let credentials = TenantRequestCredentials::from_request(&req);
+    // Parse the untrusted selected-team hint before resolving any credential or
+    // tenant. Native SSE / WebSocket requests carry it in the URI, while normal
+    // fetch requests use the header. Both forms enter the exact same strict
+    // parser and the real hosted-cookie path re-authorizes the result live.
+    let credentials = match TenantRequestCredentials::from_request(&req) {
+        Ok(credentials) => credentials,
+        Err(error) => return error.into_response(),
+    };
 
     // Resolve tenant based on deployment mode
     match resolve_tenant_request(
@@ -508,12 +523,13 @@ struct TenantRequestCredentials {
     auth_header: Option<String>,
     session_id: Option<String>,
     csrf: Option<String>,
+    selected_team: Option<TeamId>,
     headers: HeaderMap,
 }
 
 impl TenantRequestCredentials {
-    fn from_request(req: &Request<Body>) -> Self {
-        Self {
+    fn from_request(req: &Request<Body>) -> Result<Self, TenantError> {
+        Ok(Self {
             method: req.method().clone(),
             auth_header: req
                 .headers()
@@ -530,8 +546,9 @@ impl TenantRequestCredentials {
                 .get(HOSTED_CSRF_HEADER)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string),
+            selected_team: selected_team_hint(req.headers(), req.uri().query())?,
             headers: req.headers().clone(),
-        }
+        })
     }
 }
 
@@ -569,6 +586,7 @@ async fn resolve_tenant_from_request_credentials(
                         &credentials.headers,
                         pool,
                         credentials.csrf.as_deref(),
+                        credentials.selected_team,
                     )
                     .await
                     .map(|(team_ctx, principal)| (team_ctx, principal, None));
@@ -718,6 +736,7 @@ async fn resolve_tenant_from_real_hosted_session(
     headers: &HeaderMap,
     pool: &sqlx::AnyPool,
     csrf: Option<&str>,
+    selected_team: Option<TeamId>,
 ) -> Result<(TeamContext, AuthenticatedTenantPrincipal), TenantError> {
     use sqlx::Row;
 
@@ -731,6 +750,67 @@ async fn resolve_tenant_from_real_hosted_session(
         if csrf != session.csrf_token {
             return Err(TenantError::Forbidden("CSRF token is invalid".to_string()));
         }
+    }
+
+    // A browser-selected team is a routing hint, not an authority-bearing org /
+    // team pair. Parse it strictly, then derive the owning org and the caller's
+    // org role in one live statement. The two SECURITY DEFINER membership
+    // functions expose only this user's ACTIVE memberships in ACTIVE teams /
+    // orgs under the forced-RLS request role. Joining them on org_id makes a
+    // cross-org selection possible only when BOTH memberships are currently
+    // live, while malformed, unknown, inactive, and non-member hints fail
+    // closed instead of silently falling back to a broader/default view.
+    if let Some(team) = selected_team {
+        let rows = sqlx::query(
+            "SELECT tm.org_id, om.role AS org_role
+               FROM user_team_memberships($1) AS tm
+               JOIN user_memberships($1) AS om
+                 ON CAST(om.org_id AS TEXT) = CAST(tm.org_id AS TEXT)
+              WHERE CAST(tm.team_id AS TEXT) = $2
+              LIMIT 2",
+        )
+        .bind(&session.user.user_id)
+        .bind(team.as_str())
+        .fetch_all(pool)
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                target: "ah_audit",
+                event = "selected_team_authorization_error",
+                user_id = %session.user.user_id,
+                team_id = %team.as_str(),
+                error = %error,
+                "selected-team live authorization query failed"
+            );
+            TenantError::Forbidden("Selected team authorization is unavailable".to_string())
+        })?;
+        let row = match rows.as_slice() {
+            [row] => row,
+            [] => {
+                return Err(TenantError::Forbidden(
+                    "Selected team is not an active membership".to_string(),
+                ));
+            }
+            _ => {
+                // A team id is globally unique. Multiple bindings indicate a
+                // broken authorization invariant; never choose one arbitrarily.
+                return Err(TenantError::Forbidden(
+                    "Selected team has an ambiguous organization binding".to_string(),
+                ));
+            }
+        };
+        let org_id: String = row.get("org_id");
+        let role: String = row.get("org_role");
+        let org_id = TenantId::new(org_id).map_err(|error| {
+            TenantError::Forbidden(format!("Invalid selected-team organization: {error}"))
+        })?;
+        return Ok((
+            TeamContext::new(TenantContext::new(org_id), Some(team)),
+            AuthenticatedTenantPrincipal {
+                user_id: Some(session.user.user_id),
+                role: Some(role),
+            },
+        ));
     }
 
     // `acting_org_id` is only a UI hint, never authority. Prefer it when it is
@@ -804,6 +884,67 @@ async fn resolve_tenant_from_real_hosted_session(
             role: Some(role),
         },
     ))
+}
+
+/// Parse the selected-team hint as exactly one canonical, lower-case,
+/// hyphenated UUID. HTTP permits duplicate field lines and URI query strings
+/// permit duplicate keys; accepting the first would let intermediaries disagree
+/// about which tenant refinement was selected, so either kind of duplicate is
+/// rejected. When both transports are present they must select the same team.
+fn selected_team_hint(
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Result<Option<TeamId>, TenantError> {
+    let mut values = headers.get_all(SELECTED_TEAM_HEADER).iter();
+    let header = values.next();
+    if header.is_some() && values.next().is_some() {
+        return Err(selected_team_forbidden(
+            "header must not occur more than once",
+        ));
+    }
+    let header = header
+        .map(|value| {
+            value
+                .to_str()
+                .map_err(|_| selected_team_forbidden("header is not valid text"))
+                .and_then(parse_selected_team)
+        })
+        .transpose()?;
+
+    let mut query_values = query
+        .into_iter()
+        .flat_map(|query| url::form_urlencoded::parse(query.as_bytes()))
+        .filter_map(|(name, value)| (name == SELECTED_TEAM_QUERY_PARAM).then_some(value));
+    let query = query_values.next();
+    if query.is_some() && query_values.next().is_some() {
+        return Err(selected_team_forbidden(
+            "query parameter must not occur more than once",
+        ));
+    }
+    let query = query.as_deref().map(parse_selected_team).transpose()?;
+
+    match (header, query) {
+        (Some(header), Some(query)) if header != query => Err(selected_team_forbidden(
+            "header and query parameter conflict",
+        )),
+        (Some(team), _) | (_, Some(team)) => Ok(Some(team)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn parse_selected_team(raw: &str) -> Result<TeamId, TenantError> {
+    let parsed =
+        uuid::Uuid::parse_str(raw).map_err(|_| selected_team_forbidden("hint is malformed"))?;
+    if parsed.hyphenated().to_string() != raw {
+        return Err(selected_team_forbidden(
+            "hint must be a canonical lower-case hyphenated UUID",
+        ));
+    }
+    TeamId::new(raw).map_err(|_| selected_team_forbidden("hint is malformed"))
+}
+
+fn selected_team_forbidden(reason: &str) -> TenantError {
+    TenantError::Forbidden(format!("Selected team {reason}"))
 }
 
 fn is_state_changing_method(method: &Method) -> bool {
@@ -895,7 +1036,7 @@ mod tests {
 
         let result = resolve_tenant_context(
             config.deployment_mode,
-            TenantRequestCredentials::from_request(&req),
+            TenantRequestCredentials::from_request(&req).expect("valid request credentials"),
             config.auth_config.clone(),
             config.hosted_platform.clone(),
             config.sdk_tokens.clone(),
@@ -921,7 +1062,7 @@ mod tests {
 
         let result = resolve_tenant_context(
             config.deployment_mode,
-            TenantRequestCredentials::from_request(&req),
+            TenantRequestCredentials::from_request(&req).expect("valid request credentials"),
             config.auth_config.clone(),
             config.hosted_platform.clone(),
             config.sdk_tokens.clone(),
@@ -952,7 +1093,7 @@ mod tests {
 
         let result = resolve_tenant_context(
             config.deployment_mode,
-            TenantRequestCredentials::from_request(&req),
+            TenantRequestCredentials::from_request(&req).expect("valid request credentials"),
             config.auth_config.clone(),
             config.hosted_platform.clone(),
             config.sdk_tokens.clone(),
@@ -979,7 +1120,7 @@ mod tests {
 
         let result = resolve_tenant_context(
             config.deployment_mode,
-            TenantRequestCredentials::from_request(&req),
+            TenantRequestCredentials::from_request(&req).expect("valid request credentials"),
             config.auth_config.clone(),
             config.hosted_platform.clone(),
             config.sdk_tokens.clone(),
@@ -1013,7 +1154,7 @@ mod tests {
 
         let tenant_ctx = resolve_tenant_context(
             config.deployment_mode,
-            TenantRequestCredentials::from_request(&req),
+            TenantRequestCredentials::from_request(&req).expect("valid request credentials"),
             config.auth_config.clone(),
             config.hosted_platform.clone(),
             config.sdk_tokens.clone(),
@@ -1048,7 +1189,7 @@ mod tests {
                 .unwrap();
             let tenant_ctx = resolve_tenant_context(
                 config.deployment_mode,
-                TenantRequestCredentials::from_request(&req),
+                TenantRequestCredentials::from_request(&req).expect("valid request credentials"),
                 config.auth_config.clone(),
                 config.hosted_platform.clone(),
                 config.sdk_tokens.clone(),
@@ -1191,6 +1332,96 @@ mod tests {
             }
             _ => panic!("Expected Forbidden error"),
         }
+    }
+
+    #[test]
+    fn selected_team_header_requires_one_canonical_uuid() {
+        let canonical = "11111111-1111-4111-8111-111111111111";
+        let mut headers = HeaderMap::new();
+        headers.insert(SELECTED_TEAM_HEADER, canonical.parse().unwrap());
+        assert_eq!(
+            selected_team_hint(&headers, None)
+                .expect("canonical hint")
+                .expect("selected team")
+                .as_str(),
+            canonical
+        );
+
+        let empty = HeaderMap::new();
+        assert_eq!(
+            selected_team_hint(
+                &empty,
+                Some(&format!(
+                    "cursor=7&{SELECTED_TEAM_QUERY_PARAM}={canonical}&mode=observer"
+                )),
+            )
+            .expect("canonical query hint")
+            .expect("selected team")
+            .as_str(),
+            canonical
+        );
+        assert_eq!(
+            selected_team_hint(
+                &headers,
+                Some(&format!("{SELECTED_TEAM_QUERY_PARAM}={canonical}&cursor=8")),
+            )
+            .expect("matching header and query hint")
+            .expect("selected team")
+            .as_str(),
+            canonical
+        );
+        assert!(
+            selected_team_hint(&empty, Some("cursor=9&mode=observer"))
+                .expect("unrelated query parameters")
+                .is_none()
+        );
+
+        for malformed in [
+            "11111111111141118111111111111111",
+            "11111111-1111-4111-8111-11111111111Z",
+            "11111111-1111-4111-8111-11111111111A",
+            "",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(SELECTED_TEAM_HEADER, malformed.parse().unwrap());
+            assert!(matches!(
+                selected_team_hint(&headers, None),
+                Err(TenantError::Forbidden(_))
+            ));
+            assert!(matches!(
+                selected_team_hint(
+                    &HeaderMap::new(),
+                    Some(&format!("{SELECTED_TEAM_QUERY_PARAM}={malformed}")),
+                ),
+                Err(TenantError::Forbidden(_))
+            ));
+        }
+
+        let mut duplicated = HeaderMap::new();
+        duplicated.append(SELECTED_TEAM_HEADER, canonical.parse().unwrap());
+        duplicated.append(SELECTED_TEAM_HEADER, canonical.parse().unwrap());
+        assert!(matches!(
+            selected_team_hint(&duplicated, None),
+            Err(TenantError::Forbidden(_))
+        ));
+        assert!(matches!(
+            selected_team_hint(
+                &HeaderMap::new(),
+                Some(&format!(
+                    "{SELECTED_TEAM_QUERY_PARAM}={canonical}&{SELECTED_TEAM_QUERY_PARAM}={canonical}"
+                )),
+            ),
+            Err(TenantError::Forbidden(_))
+        ));
+
+        let other = "22222222-2222-4222-8222-222222222222";
+        assert!(matches!(
+            selected_team_hint(
+                &headers,
+                Some(&format!("{SELECTED_TEAM_QUERY_PARAM}={other}")),
+            ),
+            Err(TenantError::Forbidden(_))
+        ));
     }
 
     #[test]

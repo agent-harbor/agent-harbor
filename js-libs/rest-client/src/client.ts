@@ -298,6 +298,17 @@ export const CSRF_COOKIE_NAME = '__Host-ah_csrf';
 export const CSRF_HEADER = 'X-CSRF-Token';
 
 /**
+ * Reserved, non-secret browser routing hint used when a native transport
+ * cannot attach {@link SELECTED_TEAM_HEADER}. The server treats this exactly
+ * like the header: it parses it strictly and re-authorizes the selected team
+ * against live organization and team memberships for every request.
+ */
+export const SELECTED_TEAM_QUERY_PARAM = '__ah_selected_team';
+
+/** Browser-selected team header used by ordinary fetch requests. */
+export const SELECTED_TEAM_HEADER = 'X-AH-Team';
+
+/**
  * Reads the value of a cookie from a cookie string (defaults to
  * `document.cookie` in a browser). Returns `undefined` when the cookie is
  * absent or no cookie jar is available (e.g. SSR / Node).
@@ -832,6 +843,12 @@ export class ApiClient {
   private readonly baseUrl: string;
   private readonly headers: Record<string, string>;
   private readonly fetchFn: typeof fetch;
+  /**
+   * Browser-selected team routing hint. It is deliberately mutable because the
+   * singleton WebUI client survives route navigation. The server treats the
+   * value as untrusted and re-authorizes it against live membership.
+   */
+  private activeTeam: string | undefined;
 
   /**
    * Creates a new API client instance.
@@ -862,6 +879,42 @@ export class ApiClient {
     return this.baseUrl;
   }
 
+  /**
+   * Select the team sent on subsequent requests.
+   *
+   * This is client-side routing state only, never authorization. Keeping it on
+   * the client instance means every API surface (not just the dashboard list
+   * calls) follows the same selection after navigation.
+   */
+  setActiveTeam(teamId: string | undefined): void {
+    this.activeTeam = teamId;
+  }
+
+  /** Return the team currently propagated by this client. */
+  getActiveTeam(): string | undefined {
+    return this.activeTeam;
+  }
+
+  private activeTeamHeaders(): Record<string, string> {
+    return this.activeTeam ? { [SELECTED_TEAM_HEADER]: this.activeTeam } : {};
+  }
+
+  /**
+   * Add the selected-team routing hint to a URL without disturbing endpoint
+   * parameters (for example SSE cursors or terminal observer mode). Native
+   * EventSource, WebSocket, and browser-navigation transports cannot attach
+   * custom headers, so this is their sole selected-team propagation path.
+   */
+  private activeTeamUrl(url: string): string {
+    if (!this.activeTeam) return url;
+
+    const hashIndex = url.indexOf('#');
+    const hash = hashIndex >= 0 ? url.slice(hashIndex) : '';
+    const withoutHash = hashIndex >= 0 ? url.slice(0, hashIndex) : url;
+    const separator = withoutHash.includes('?') ? '&' : '?';
+    return `${withoutHash}${separator}${encodeURIComponent(SELECTED_TEAM_QUERY_PARAM)}=${encodeURIComponent(this.activeTeam)}${hash}`;
+  }
+
   // ===========================================================================
   // Private Helpers
   // ===========================================================================
@@ -882,6 +935,7 @@ export class ApiClient {
       headers: {
         'Content-Type': 'application/json',
         ...this.headers,
+        ...this.activeTeamHeaders(),
         ...options.headers,
       },
     });
@@ -917,6 +971,7 @@ export class ApiClient {
       ...options,
       headers: {
         ...this.headers,
+        ...this.activeTeamHeaders(),
         ...options.headers,
       },
     });
@@ -968,6 +1023,7 @@ export class ApiClient {
         'Content-Type': 'application/json',
         ...this.headers,
         ...csrfHeader,
+        ...this.activeTeamHeaders(),
         ...options.headers,
       },
     });
@@ -1021,6 +1077,8 @@ export class ApiClient {
     workspacePath?: string;
     limit?: number;
     offset?: number;
+    /** Live team sub-scope, re-verified by the server against membership. */
+    activeTeam?: string;
   }): Promise<TaskListResponse> {
     const searchParams = new URLSearchParams();
     if (params?.status) searchParams.set('status', params.status);
@@ -1030,7 +1088,9 @@ export class ApiClient {
     if (params?.offset != null) searchParams.set('offset', params.offset.toString());
 
     const query = searchParams.toString();
-    return this.request(`/tasks${query ? `?${query}` : ''}`);
+    return this.request(`/tasks${query ? `?${query}` : ''}`, {
+      headers: params?.activeTeam ? { 'X-AH-Team': params.activeTeam } : {},
+    });
   }
 
   /**
@@ -1060,6 +1120,8 @@ export class ApiClient {
     taskId?: string;
     page?: number;
     perPage?: number;
+    /** Live team sub-scope, re-verified by the server against membership. */
+    activeTeam?: string;
   }): Promise<SessionsListResponse> {
     const searchParams = new URLSearchParams();
     if (params?.status) searchParams.set('status', params.status);
@@ -1070,7 +1132,9 @@ export class ApiClient {
     if (params?.perPage) searchParams.set('perPage', params.perPage.toString());
 
     const query = searchParams.toString();
-    const response = await this.request<unknown>(`/sessions${query ? `?${query}` : ''}`);
+    const response = await this.request<unknown>(`/sessions${query ? `?${query}` : ''}`, {
+      headers: params?.activeTeam ? { 'X-AH-Team': params.activeTeam } : {},
+    });
     return normalizeSessionsListResponse(response);
   }
 
@@ -1353,7 +1417,7 @@ export class ApiClient {
    * ```
    */
   getSessionEventsUrl(id: string): string {
-    return `${this.baseUrl}/sessions/${id}/events`;
+    return this.activeTeamUrl(`${this.baseUrl}/sessions/${encodeURIComponent(id)}/events`);
   }
 
   /**
@@ -1371,15 +1435,15 @@ export class ApiClient {
     const query = opts?.observer ? '?mode=observer' : '';
     // Absolute base URL: swap http(s) -> ws(s) directly.
     if (/^https?:\/\//i.test(this.baseUrl)) {
-      return `${path.replace(/^http/i, 'ws')}${query}`;
+      return this.activeTeamUrl(`${path.replace(/^http/i, 'ws')}${query}`);
     }
     // Relative base URL (browser same-origin): resolve against the page origin.
     if (typeof window !== 'undefined' && window.location) {
       const origin = window.location.origin.replace(/^http/i, 'ws');
       const rel = path.startsWith('/') ? path : `/${path}`;
-      return `${origin}${rel}${query}`;
+      return this.activeTeamUrl(`${origin}${rel}${query}`);
     }
-    return `${path}${query}`;
+    return this.activeTeamUrl(`${path}${query}`);
   }
 
   /**
@@ -1400,7 +1464,7 @@ export class ApiClient {
       );
     }
 
-    const eventSource = new EventSource(`${this.baseUrl}/sessions/${id}/events`);
+    const eventSource = new EventSource(this.getSessionEventsUrl(id));
 
     // The Rust REST server sends all SessionEvent variants as SSE events with
     // event type "session" (see crates/ah-rest-server/src/handlers/sessions.rs).
@@ -2259,7 +2323,9 @@ export class ApiClient {
    * @returns Absolute URL to the invoice PDF
    */
   getInvoicePdfUrl(orgId: string, invoiceId: string): string {
-    return `${this.baseUrl}/orgs/${encodeURIComponent(orgId)}/invoices/${encodeURIComponent(invoiceId)}/pdf`;
+    return this.activeTeamUrl(
+      `${this.baseUrl}/orgs/${encodeURIComponent(orgId)}/invoices/${encodeURIComponent(invoiceId)}/pdf`,
+    );
   }
 
   /**
@@ -2386,7 +2452,9 @@ export class ApiClient {
     searchParams.set('startDate', params.startDate);
     searchParams.set('endDate', params.endDate);
     searchParams.set('format', params.format);
-    return `${this.baseUrl}/orgs/${encodeURIComponent(orgId)}/usage/export?${searchParams.toString()}`;
+    return this.activeTeamUrl(
+      `${this.baseUrl}/orgs/${encodeURIComponent(orgId)}/usage/export?${searchParams.toString()}`,
+    );
   }
 
   /**
@@ -2409,6 +2477,7 @@ export class ApiClient {
       credentials: 'include',
       headers: {
         ...this.headers,
+        ...this.activeTeamHeaders(),
       },
     });
 
@@ -3124,7 +3193,7 @@ export class ApiClient {
     const suffix = params.toString();
     const response = await this.fetchFn(
       `${this.baseUrl}/agentfs/blobs/${encodeURIComponent(algorithm)}/${encodeURIComponent(hash)}${suffix ? `?${suffix}` : ''}`,
-      { headers: { ...this.headers } },
+      { headers: { ...this.headers, ...this.activeTeamHeaders() } },
     );
     if (!response.ok) {
       throw await ApiClientError.fromResponse(response);
@@ -3204,7 +3273,7 @@ export class ApiClient {
 
   private async downloadAgentFsAhr(path: string): Promise<AgentFsAhrDocument> {
     const response = await this.fetchFn(`${this.baseUrl}${path}`, {
-      headers: { ...this.headers, Accept: AHR_CONTENT_TYPE },
+      headers: { ...this.headers, ...this.activeTeamHeaders(), Accept: AHR_CONTENT_TYPE },
     });
     if (!response.ok) {
       throw await ApiClientError.fromResponse(response);
@@ -3367,6 +3436,7 @@ export class ApiClient {
         method: 'POST',
         headers: {
           ...this.headers,
+          ...this.activeTeamHeaders(),
           'Content-Type': 'application/octet-stream',
         },
         body: bytes,
@@ -3391,7 +3461,7 @@ export class ApiClient {
       editor_pid: editorPid.toString(),
       path,
     });
-    const headers: Record<string, string> = { ...this.headers };
+    const headers: Record<string, string> = { ...this.headers, ...this.activeTeamHeaders() };
     if (range) {
       headers['Range'] = range;
     }
@@ -3775,7 +3845,7 @@ export class ApiClient {
     path: string,
     range?: string,
   ): Promise<AgentFsBranchFileDocument> {
-    const headers: Record<string, string> = { ...this.headers };
+    const headers: Record<string, string> = { ...this.headers, ...this.activeTeamHeaders() };
     if (range) {
       headers['Range'] = range;
     }
@@ -3895,7 +3965,7 @@ export class ApiClient {
     path: string,
     options?: { range?: string; snapshotId?: string },
   ): Promise<SessionFileDocument> {
-    const headers: Record<string, string> = { ...this.headers };
+    const headers: Record<string, string> = { ...this.headers, ...this.activeTeamHeaders() };
     if (options?.range) {
       headers['Range'] = options.range;
     }
@@ -4217,10 +4287,10 @@ export class ApiClient {
    * @returns Screenshot as a Blob
    */
   async getDesktopScreenshot(desktopSessionId: string): Promise<Blob> {
-    const response = await fetch(
-      `${(this as any).baseUrl}/desktop-sessions/${desktopSessionId}/screenshot`,
+    const response = await this.fetchFn(
+      `${this.baseUrl}/desktop-sessions/${encodeURIComponent(desktopSessionId)}/screenshot`,
       {
-        headers: (this as any).headers,
+        headers: { ...this.headers, ...this.activeTeamHeaders() },
       },
     );
     if (!response.ok) {

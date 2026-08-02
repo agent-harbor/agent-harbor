@@ -650,8 +650,8 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
     use ah_local_db::{
         BootstrapPickupStore, ConsumeJtiOutcome, CreateTaskParams, EnrollmentJtiStore,
         ExecutorGatewayStore, HostedExecutorAssignmentStore, IssuedSvidRow, IssuedSvidStore,
-        PickupRedeemOutcome, ServerNodeStore, SessionRecord, SessionStore, TaskId,
-        TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TenantContext, TenantId,
+        PickupRedeemOutcome, ServerNodeStore, SessionListFilter, SessionRecord, SessionStore,
+        TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TenantContext, TenantId,
         UpdateTaskParams,
     };
 
@@ -724,7 +724,8 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
     assert_eq!(task.id, task_id);
 
     let session_id = format!("hosted-session-{}", uniq());
-    SessionStore::new(pool, &tenant_context)
+    let sessions = SessionStore::new(pool, &tenant_context);
+    sessions
         .insert(&SessionRecord {
             id: session_id.clone(),
             task_id: Some(task_id.0.clone()),
@@ -762,6 +763,32 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
         .await
         .expect("insert hosted session on Postgres");
     assert_eq!(tasks.get_sessions(&task_id).await.unwrap().len(), 1);
+
+    // Production WebUI regression: the bounded session dashboard path uses
+    // dynamic SQL for count, filtered rows, LIMIT, and legacy-ID existence.
+    // Every statement must pass through the Any/PG placeholder adapter; a raw
+    // QueryBuilder<Any> emits `?` and makes `/api/v1/sessions` return 500.
+    let page = sessions
+        .list_filtered_prefix(
+            &SessionListFilter {
+                status: Some("queued".to_string()),
+                project_id: None,
+                task_id: Some(task_id.0.clone()),
+            },
+            Some(1),
+        )
+        .await
+        .expect("bounded production session list must execute on Postgres");
+    assert_eq!(page.total, 1);
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].id, session_id);
+    assert_eq!(
+        sessions
+            .existing_ids(&[session_id.clone(), format!("missing-session-{}", uniq())])
+            .await
+            .expect("session existence query must execute on Postgres"),
+        std::collections::HashSet::from([session_id.clone()])
+    );
 
     let launch_params = TaskLaunchParamsStore::new(pool, &tenant_context);
     launch_params

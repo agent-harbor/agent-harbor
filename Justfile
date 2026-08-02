@@ -3243,6 +3243,19 @@ test-webui-embedded-assets-release: webui-build-csr
 test-production-webui-deploy-workflow:
     @"{{root-dir}}/tests/production-webui-deploy-workflow-test"
 
+# Real hosted production-readiness browser gate: build the exact CSR bundle,
+# serve it from the production Server path over a fresh PostgreSQL database,
+# and drive it with Chromium using a real DB-backed cookie session.
+test-production-hosted-webui-browser-e2e: webui-build-csr
+    AHPR_BROWSER_E2E=1 \
+      AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+      "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+      "{{root-dir}}/scripts/run-test-suite.sh" \
+      "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c \
+      'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run \
+        -p ah-rest-server --profile single --test hosted_boot_pg \
+        rest_server_agent_execution_routes_stay_reachable --no-tests=fail'
+
 # Run all Electron GUI checks (lint, type-check)
 electron-check:
     just electron-lint

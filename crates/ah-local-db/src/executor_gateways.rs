@@ -404,6 +404,57 @@ impl<'a> ExecutorGatewayStore<'a> {
         now_unix: i64,
         requested_executor_id: Option<&str>,
     ) -> GatewayResult<Option<ExecutorGateway>> {
+        Ok(self
+            .query_active_for_team(
+                cell_id,
+                org_id,
+                team_id,
+                now_unix,
+                requested_executor_id,
+                true,
+            )
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// List every live, non-revoked executor authorized for `org_id`, without a
+    /// team refinement. Retained for org-level callers.
+    ///
+    /// This is the inventory counterpart to [`Self::active_for_tenant`]: it
+    /// returns the complete org-scoped set in executor-id order.
+    pub async fn list_active_for_tenant(
+        &self,
+        cell_id: &str,
+        org_id: &str,
+        now_unix: i64,
+    ) -> GatewayResult<Vec<ExecutorGateway>> {
+        self.list_active_for_team(cell_id, org_id, None, now_unix).await
+    }
+
+    /// List every live, non-revoked executor authorized for `org_id` and the
+    /// optional active team, using the exact same durable placement predicates
+    /// as [`Self::active_for_team`].
+    pub async fn list_active_for_team(
+        &self,
+        cell_id: &str,
+        org_id: &str,
+        team_id: Option<&str>,
+        now_unix: i64,
+    ) -> GatewayResult<Vec<ExecutorGateway>> {
+        self.query_active_for_team(cell_id, org_id, team_id, now_unix, None, false)
+            .await
+    }
+
+    async fn query_active_for_team(
+        &self,
+        cell_id: &str,
+        org_id: &str,
+        team_id: Option<&str>,
+        now_unix: i64,
+        requested_executor_id: Option<&str>,
+        limit_one: bool,
+    ) -> GatewayResult<Vec<ExecutorGateway>> {
         let now = db_now(self.pool).await?;
         // "org-enrolled OR team-enrolled-for-team OR authorized-for-team", applied
         // inside the issuance-authority EXISTS so it reads the same durable row.
@@ -414,9 +465,9 @@ impl<'a> ExecutorGatewayStore<'a> {
                             OR s.team_id = ?
                             OR EXISTS (
                                    SELECT 1
-                                     FROM executor_team_authorizations a
+                                    FROM executor_team_authorizations a
                                     WHERE a.executor_id = g.executor_id
-                                      AND a.org_id = g.org_id
+                                      AND CAST(a.org_id AS TEXT) = CAST(g.org_id AS TEXT)
                                       AND a.team_id = ?
                                )
                           )"#
@@ -428,6 +479,7 @@ impl<'a> ExecutorGatewayStore<'a> {
         } else {
             ""
         };
+        let limit_clause = if limit_one { " LIMIT 1" } else { "" };
         let sql = portable(
             self.pool,
             &format!(
@@ -443,17 +495,17 @@ impl<'a> ExecutorGatewayStore<'a> {
                    AND g.svid_serial IS NOT NULL
                    AND EXISTS (
                        SELECT 1
-                         FROM issued_svids s
+                        FROM issued_svids s
                         WHERE s.vm_id = g.executor_id
-                          AND s.tenant = g.org_id
+                          AND CAST(s.tenant AS TEXT) = CAST(g.org_id AS TEXT)
                           AND s.serial_hex = g.svid_serial
                           AND s.revoked_at IS NULL
                           AND s.expires_at > ?
                           {team_clause}
-                   )
+                 )
                    {requested_clause}
                  ORDER BY g.executor_id
-                 LIMIT 1
+                 {limit_clause}
                 "#
             ),
         )
@@ -465,7 +517,8 @@ impl<'a> ExecutorGatewayStore<'a> {
         if let Some(executor_id) = requested_executor_id {
             query = query.bind(executor_id);
         }
-        query.fetch_optional(self.pool).await?.as_ref().map(row_to_gateway).transpose()
+        let rows = query.fetch_all(self.pool).await?;
+        rows.iter().map(row_to_gateway).collect()
     }
 
     /// List the gateway entries owned by `node_id`.

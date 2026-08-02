@@ -10,7 +10,7 @@ use crate::sdk_auth::SdkAuthContext;
 use crate::state::AppState;
 use ah_core::communication::{ChannelMessage, MessageId, Urgency};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-use ah_local_db::{TaskId, TaskLaunchParamsRecord, TaskStore, TenantContext};
+use ah_local_db::{TaskId, TaskLaunchParamsRecord, TaskStore, TeamId, TenantContext};
 use ah_rest_api_contract::{
     FilterQuery, RuntimeConfig, RuntimeType, Session, SessionLinks, SessionStatus, TaskInfo,
     TaskSessionInfo, VcsInfo, WorkspaceInfo,
@@ -202,15 +202,17 @@ pub async fn spawn_sub_session(
             "sub-session prompt cannot be empty".to_string(),
         ));
     }
+    let task = task_record(&state, &tenant_ctx, &task_id).await?;
+    let owning_team = task_team_scope(&state, &tenant_ctx, &task_id).await?;
     require_tenant_parent_sessions(
         &state,
         &tenant_ctx,
         &request.parent_session_ids,
         request.continues_from.as_deref(),
+        owning_team.as_ref(),
     )
     .await?;
 
-    let task = task_record(&state, &tenant_ctx, &task_id).await?;
     let existing = task_sessions(&state, &tenant_ctx, &task_id).await?;
     let template = existing.first();
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -329,7 +331,12 @@ pub async fn spawn_sub_session(
     };
     state
         .session_store
-        .insert_session(internal, Some(task_id.clone()), Some(launch_params))
+        .insert_session_for_team(
+            internal,
+            Some(task_id.clone()),
+            Some(launch_params),
+            owning_team.as_ref(),
+        )
         .await
         .map_err(|err| ServerError::Internal(format!("failed to create sub-session: {err}")))?;
 
@@ -676,6 +683,7 @@ async fn require_tenant_parent_sessions(
     tenant_ctx: &TenantContext,
     parent_session_ids: &[String],
     continues_from: Option<&str>,
+    owning_team: Option<&TeamId>,
 ) -> ServerResult<()> {
     let mut unique_parent_ids = HashSet::new();
     for parent_session_id in parent_session_ids {
@@ -697,9 +705,9 @@ async fn require_tenant_parent_sessions(
 
     let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
     for parent_session_id in unique_parent_ids {
-        state
+        let parent_scope = state
             .session_store
-            .get_session_for_tenant(
+            .session_team_scope_for_tenant(
                 parent_session_id,
                 tenant_ctx.org_id().as_ref(),
                 allow_unscoped,
@@ -707,9 +715,24 @@ async fn require_tenant_parent_sessions(
             .await
             .map_err(|e| ServerError::Internal(format!("failed to look up parent session: {e}")))?
             .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.to_string()))?;
+        if parent_scope.as_deref() != owning_team.map(TeamId::as_str) {
+            return Err(ServerError::SessionNotFound(parent_session_id.to_string()));
+        }
     }
 
     Ok(())
+}
+
+async fn task_team_scope(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<Option<TeamId>> {
+    TaskStore::new(state.db.pool(), tenant_ctx)
+        .team_scope(&TaskId(task_id.to_string()))
+        .await
+        .map_err(|err| ServerError::Internal(format!("failed to resolve task team: {err}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))
 }
 
 fn ensure_sdk_task(sdk: &SdkAuthContext, task_id: &str) -> ServerResult<()> {
@@ -1100,6 +1123,8 @@ fn parse_urgency(value: &str) -> ServerResult<Urgency> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::DatabaseSessionStore;
+    use ah_local_db::{CreateTaskParams, models::SessionStore as DbSessionStore};
 
     #[test]
     fn memory_filename_defense_matches_sdk_spec() {
@@ -1117,5 +1142,127 @@ mod tests {
         let snippet = snippet_around("alpha beta gamma delta", 6, 4);
         assert!(snippet.contains("beta"));
         assert!(snippet.len() <= "alpha beta gamma delta".len());
+    }
+
+    #[tokio::test]
+    async fn sdk_sub_session_preserves_task_team_and_rejects_cross_team_parent() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+
+        let tenant = TenantContext::default();
+        let team_a = TeamId::new("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
+        let team_b = TeamId::new("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'SDK org', 'sdk-org', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        for (team, slug) in [(&team_a, "sdk-team-a"), (&team_b, "sdk-team-b")] {
+            sqlx::query(
+                "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, ?, ?, 'active')",
+            )
+            .bind(team.as_str())
+            .bind(tenant.org_id().as_str())
+            .bind(slug)
+            .bind(slug)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        }
+
+        let task_id = "sdk-team-a-task";
+        TaskStore::new(state.db.pool(), &tenant)
+            .with_team(Some(team_a.clone()))
+            .create(&CreateTaskParams {
+                id: Some(TaskId(task_id.to_string())),
+                prompt: "team-scoped SDK task".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .unwrap();
+        for (parent_id, team) in [
+            ("sdk-parent-team-a", &team_a),
+            ("sdk-parent-team-b", &team_b),
+        ] {
+            ah_local_db::test_insert_minimal_session_row(
+                state.db.pool(),
+                parent_id,
+                tenant.org_id().as_str(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE sessions SET team_id = ? WHERE id = ?")
+                .bind(team.as_str())
+                .bind(parent_id)
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+        }
+
+        let sdk = SdkAuthContext {
+            task_id: task_id.to_string(),
+            org_id: Some(tenant.org_id().as_str().to_string()),
+            active_team_id: Some(team_a.as_str().to_string()),
+            subject: "sdk-team-test".to_string(),
+            role: "manager".to_string(),
+        };
+        let request = |parent: &str| SpawnSubSessionRequest {
+            role: "reviewer".to_string(),
+            prompt: "review the team-owned task".to_string(),
+            agent: None,
+            parent_session_ids: vec![parent.to_string()],
+            continues_from: None,
+            compaction_prompt: None,
+            labels: HashMap::new(),
+            metadata: Value::Null,
+            timeout_minutes: None,
+        };
+
+        let error = spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk.clone()),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(request("sdk-parent-team-b")),
+        )
+        .await
+        .expect_err("a Team A task must reject a Team B parent");
+        assert!(matches!(error, ServerError::SessionNotFound(_)));
+
+        let (_, Json(created)) = spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(request("sdk-parent-team-a")),
+        )
+        .await
+        .expect("Team A SDK child creation");
+        assert_eq!(
+            DbSessionStore::team_id_for_session(state.db.pool(), &created.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(team_a.as_str()),
+            "the SDK child must inherit its task's owning team"
+        );
+        assert_eq!(
+            DbSessionStore::new(state.db.pool(), &tenant)
+                .get(&created.id)
+                .await
+                .unwrap()
+                .and_then(|record| record.task_id)
+                .as_deref(),
+            Some(task_id),
+            "the team-owned SDK child must retain its task link"
+        );
     }
 }

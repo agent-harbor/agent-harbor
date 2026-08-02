@@ -13,6 +13,9 @@
  */
 
 import { createContext, createSignal, onMount, useContext, type JSX } from 'solid-js';
+import { apiClient } from '~/lib/api';
+
+const ACTIVE_TEAM_STORAGE_KEY = 'ah.active-team';
 
 /**
  * Platform capabilities as returned by the server.
@@ -202,6 +205,14 @@ export interface PlatformUser {
    * unlimited plan. Drives the M5 Team page's seat-limit header + invite gating.
    */
   orgSeatLimit?: number | null;
+  /** Live team memberships returned by the hosted current-user endpoint. */
+  teams?: Array<{
+    org_id: string;
+    team_id: string;
+    name?: string;
+    label?: string;
+    role?: string;
+  }>;
 }
 
 export type PlatformAuthStatus = 'disabled' | 'loading' | 'authenticated' | 'unauthenticated';
@@ -232,6 +243,10 @@ interface PlatformContextValue {
   authRequired: () => boolean;
   authenticated: () => boolean;
   isPlatformAdmin: () => boolean;
+  /** The live-membership-validated team selected by this browser tab. */
+  activeTeam: () => string | undefined;
+  /** Select one of the current user's live teams. Returns false for unknown ids. */
+  selectTeam: (teamId: string) => boolean;
 }
 
 const DEFAULT_CONTEXT_VALUE: PlatformContextValue = {
@@ -243,6 +258,8 @@ const DEFAULT_CONTEXT_VALUE: PlatformContextValue = {
   authRequired: () => false,
   authenticated: () => true,
   isPlatformAdmin: () => false,
+  activeTeam: () => undefined,
+  selectTeam: () => false,
 };
 
 const PlatformContext = createContext<PlatformContextValue>(DEFAULT_CONTEXT_VALUE);
@@ -311,12 +328,51 @@ export function PlatformProvider(props: { children: JSX.Element }) {
   const [user, setUser] = createSignal<PlatformUser | null>(null);
   const [authStatus, setAuthStatus] = createSignal<PlatformAuthStatus>('disabled');
   const [sessionLoading, setSessionLoading] = createSignal(false);
+  const [activeTeam, setActiveTeam] = createSignal<string | undefined>();
+
+  const persistActiveTeam = (teamId: string | undefined) => {
+    setActiveTeam(teamId);
+    apiClient.setActiveTeam(teamId);
+    try {
+      if (teamId) {
+        sessionStorage.setItem(ACTIVE_TEAM_STORAGE_KEY, teamId);
+      } else {
+        sessionStorage.removeItem(ACTIVE_TEAM_STORAGE_KEY);
+      }
+    } catch {
+      // Storage can be unavailable in hardened/private browser contexts. The
+      // in-memory selection still persists across client-side navigation.
+    }
+  };
+
+  const selectTeam = (teamId: string): boolean => {
+    const membership = user()?.teams?.find(team => team.team_id === teamId);
+    if (!membership) return false;
+    persistActiveTeam(membership.team_id);
+    return true;
+  };
+
+  const initializeActiveTeam = (currentUser: PlatformUser | null) => {
+    const teams = [...(currentUser?.teams ?? [])].sort((a, b) =>
+      `${a.org_id}\u0000${a.team_id}`.localeCompare(`${b.org_id}\u0000${b.team_id}`),
+    );
+    let stored: string | null = null;
+    try {
+      stored = sessionStorage.getItem(ACTIVE_TEAM_STORAGE_KEY);
+    } catch {
+      // See persistActiveTeam: deterministic first-team selection remains.
+    }
+    const selected = teams.find(team => team.team_id === stored)?.team_id ?? teams[0]?.team_id;
+    persistActiveTeam(selected);
+  };
 
   onMount(async () => {
     setLoading(true);
     setSessionLoading(false);
     setUser(null);
     setAuthStatus('disabled');
+    setActiveTeam(undefined);
+    apiClient.setActiveTeam(undefined);
 
     try {
       const nextCapabilities = await fetchCapabilities();
@@ -327,6 +383,7 @@ export function PlatformProvider(props: { children: JSX.Element }) {
         setAuthStatus('loading');
 
         const currentUser = await fetchCurrentUser();
+        initializeActiveTeam(currentUser);
         setUser(currentUser);
         setAuthStatus(currentUser ? 'authenticated' : 'unauthenticated');
       }
@@ -345,6 +402,8 @@ export function PlatformProvider(props: { children: JSX.Element }) {
     authRequired: () => isHostedAuthEnabled(capabilities()),
     authenticated: () => !isHostedAuthEnabled(capabilities()) || authStatus() === 'authenticated',
     isPlatformAdmin: () => isPlatformAdminUser(user()),
+    activeTeam,
+    selectTeam,
   };
 
   return <PlatformContext.Provider value={value}>{props.children}</PlatformContext.Provider>;

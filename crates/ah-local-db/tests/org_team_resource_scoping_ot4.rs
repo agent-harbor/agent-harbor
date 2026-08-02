@@ -170,6 +170,23 @@ async fn test_resource_lists_scoped_to_active_team() {
         .await
         .unwrap();
 
+    let task_store = TaskStore::new(pool, &tenant);
+    assert_eq!(
+        task_store.team_scope(&TaskId("task-a".to_string())).await.unwrap(),
+        Some(team(TEAM_A)),
+        "child-resource creators must recover a team task's authoritative scope"
+    );
+    assert_eq!(
+        task_store.team_scope(&TaskId("task-org".to_string())).await.unwrap(),
+        Some(None),
+        "an org-level task must remain distinguishable from a missing task"
+    );
+    assert_eq!(
+        task_store.team_scope(&TaskId("task-missing".to_string())).await.unwrap(),
+        None,
+        "missing tasks must not collapse into org-level ownership"
+    );
+
     // Team A sees its own row + the org-level row, NOT team B's.
     let team_a_tasks: Vec<String> = TaskStore::new(pool, &tenant)
         .with_team(team(TEAM_A))

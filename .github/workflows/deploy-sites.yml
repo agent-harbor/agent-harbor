@@ -54,8 +54,8 @@ jobs:
     with:
       label: WebUI
       cf_project: agent-harbor-webui
-      build_command: just webui-build
-      dist_path: webui/app/dist
+      build_command: ${{ inputs.production_webui && 'just webui-build-csr' || 'just webui-build' }}
+      dist_path: ${{ inputs.production_webui && 'webui/app/dist/client' || 'webui/app/dist' }}
       deployment_branch: ${{ inputs.production_webui && 'main' || '' }}
     permissions:
       contents: read

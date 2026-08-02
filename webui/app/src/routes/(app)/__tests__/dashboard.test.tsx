@@ -9,16 +9,30 @@ import { MetaProvider } from '@solidjs/meta';
 
 const createAsyncMock = vi.hoisted(() => vi.fn());
 const taskFeedPropsMock = vi.hoisted(() => vi.fn());
+const setSearchParamsMock = vi.hoisted(() => vi.fn());
+const platformUserMock = vi.hoisted(() => vi.fn());
+const platformActiveTeamMock = vi.hoisted(() => vi.fn());
+const selectTeamMock = vi.hoisted(() => vi.fn());
+const listTasksMock = vi.hoisted(() => vi.fn());
+const listSessionsMock = vi.hoisted(() => vi.fn());
 
 vi.mock('@solidjs/router', () => ({
   createAsync: createAsyncMock,
-  useSearchParams: () => [{}],
+  useSearchParams: () => [{}, setSearchParamsMock],
+}));
+
+vi.mock('~/contexts/PlatformContext', () => ({
+  usePlatform: () => ({
+    user: platformUserMock,
+    activeTeam: platformActiveTeamMock,
+    selectTeam: selectTeamMock,
+  }),
 }));
 
 vi.mock('~/lib/api.js', () => ({
   apiClient: {
-    listTasks: vi.fn(),
-    listSessions: vi.fn(),
+    listTasks: listTasksMock,
+    listSessions: listSessionsMock,
     listDrafts: vi.fn(),
     listAgents: vi.fn(),
   },
@@ -37,7 +51,88 @@ describe('Dashboard route', () => {
   beforeEach(() => {
     createAsyncMock.mockReset();
     taskFeedPropsMock.mockReset();
+    setSearchParamsMock.mockReset();
+    platformUserMock.mockReset().mockReturnValue(null);
+    platformActiveTeamMock.mockReset().mockReturnValue(undefined);
+    selectTeamMock.mockReset().mockReturnValue(false);
+    listTasksMock.mockReset();
+    listSessionsMock.mockReset();
     createAsyncMock.mockReturnValue(() => undefined);
+  });
+
+  it('renders only live explicit teams and selects a non-default team', () => {
+    platformActiveTeamMock.mockReturnValue('11111111-1111-4111-8111-111111111111');
+    selectTeamMock.mockImplementation(teamId =>
+      ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'].includes(
+        teamId,
+      ),
+    );
+    platformUserMock.mockReturnValue({
+      id: 'user-1',
+      teams: [
+        {
+          org_id: 'org-1',
+          team_id: '11111111-1111-4111-8111-111111111111',
+          name: 'Production',
+          label: 'Agent Harbor / Production',
+          role: 'member',
+        },
+        {
+          org_id: 'org-1',
+          team_id: '22222222-2222-4222-8222-222222222222',
+          name: 'Research',
+          label: 'Agent Harbor / Research',
+          role: 'member',
+        },
+      ],
+    });
+
+    render(() => (
+      <MetaProvider>
+        <Dashboard />
+      </MetaProvider>
+    ));
+
+    expect(screen.getByTestId('team-switcher')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'All teams' })).toBeNull();
+    expect(screen.getAllByTestId('team-option')).toHaveLength(2);
+    expect(screen.getByRole('button', { name: 'Agent Harbor / Production' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    screen.getByRole('button', { name: 'Agent Harbor / Research' }).click();
+    expect(selectTeamMock).toHaveBeenCalledWith('22222222-2222-4222-8222-222222222222');
+    expect(setSearchParamsMock).toHaveBeenCalledWith({
+      team: '22222222-2222-4222-8222-222222222222',
+    });
+  });
+
+  it('passes the selected team to task and session data requests', async () => {
+    const callbacks: Array<() => Promise<unknown>> = [];
+    createAsyncMock.mockImplementation(callback => {
+      callbacks.push(callback);
+      return () => undefined;
+    });
+    platformActiveTeamMock.mockReturnValue('22222222-2222-4222-8222-222222222222');
+    listTasksMock.mockResolvedValue({ tasks: [{ id: 'task-research' }], total: 1 });
+    listSessionsMock.mockResolvedValue({ items: [{ id: 'session-research' }], total: 1 });
+
+    render(() => (
+      <MetaProvider>
+        <Dashboard />
+      </MetaProvider>
+    ));
+
+    await callbacks[0]!();
+    await callbacks[1]!();
+    expect(listTasksMock).toHaveBeenCalledWith({
+      limit: 50,
+      activeTeam: '22222222-2222-4222-8222-222222222222',
+    });
+    expect(listSessionsMock).toHaveBeenCalledWith({
+      perPage: 50,
+      activeTeam: '22222222-2222-4222-8222-222222222222',
+    });
   });
 
   afterEach(() => {

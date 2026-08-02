@@ -1535,8 +1535,16 @@ impl AcpBridgeSessionStore {
 #[async_trait]
 impl SessionStore for AcpBridgeSessionStore {
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
+        self.create_session_for_team(request, None).await
+    }
+
+    async fn create_session_for_team(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<Vec<String>> {
         // Create sessions in the underlying store
-        let session_ids = self.inner.store.create_session(request).await?;
+        let session_ids = self.inner.store.create_session_for_team(request, team).await?;
 
         // Extract workspace provisioning config from request if available
         let workspace_config = if let (Some(mode), Some(path)) =
@@ -1711,6 +1719,27 @@ impl SessionStore for AcpBridgeSessionStore {
         task_id: Option<String>,
     ) -> anyhow::Result<()> {
         self.inner.store.cache_persisted_session(session, task_id).await
+    }
+
+    async fn cache_persisted_session_for_team(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<()> {
+        self.inner.store.cache_persisted_session_for_team(session, task_id, team).await
+    }
+
+    async fn session_team_scope_for_tenant(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Option<Option<String>>> {
+        self.inner
+            .store
+            .session_team_scope_for_tenant(session_id, org_id, allow_unscoped)
+            .await
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {

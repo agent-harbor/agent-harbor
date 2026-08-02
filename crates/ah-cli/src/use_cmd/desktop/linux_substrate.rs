@@ -107,7 +107,24 @@ impl LinuxSubstrate {
     pub fn attach_local() -> Result<Self> {
         let wayland_display = std::env::var("WAYLAND_DISPLAY").ok().filter(|v| !v.is_empty());
         let x11_display = std::env::var("DISPLAY").ok().filter(|v| !v.is_empty());
+        let xdg_runtime_dir = existing_xdg_runtime_dir();
+        let dbus_session_bus_address =
+            std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().filter(|v| !v.is_empty());
 
+        Self::attach_local_from_environment(
+            wayland_display,
+            x11_display,
+            xdg_runtime_dir,
+            dbus_session_bus_address,
+        )
+    }
+
+    fn attach_local_from_environment(
+        wayland_display: Option<String>,
+        x11_display: Option<String>,
+        xdg_runtime_dir: Option<PathBuf>,
+        dbus_session_bus_address: Option<String>,
+    ) -> Result<Self> {
         if wayland_display.is_none() && x11_display.is_none() {
             anyhow::bail!(
                 "local desktop mode needs a running desktop session, but neither \
@@ -118,8 +135,6 @@ impl LinuxSubstrate {
             );
         }
 
-        let dbus_session_bus_address =
-            std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().filter(|v| !v.is_empty());
         if dbus_session_bus_address.is_none() {
             debug!(
                 "local desktop mode: DBUS_SESSION_BUS_ADDRESS is unset; AT-SPI queries \
@@ -135,6 +150,8 @@ impl LinuxSubstrate {
         Ok(Self {
             // Nothing was spawned, so nothing is torn down on drop: the
             // operator's compositor and bus outlive this process.
+            runtime_dir: None,
+            xdg_runtime_dir,
             compositor: None,
             wayland_display,
             dbus_daemon: None,
@@ -802,6 +819,45 @@ mod tests {
         );
         let _ = host_dbus.kill();
         let _ = host_dbus.wait();
+    }
+
+    #[test]
+    fn test_attach_local_preserves_host_runtime_without_owning_it() {
+        let host_runtime = tempfile::tempdir().expect("host runtime");
+        let runtime_path = host_runtime.path().to_path_buf();
+        let substrate = LinuxSubstrate::attach_local_from_environment(
+            Some("wayland-host".to_string()),
+            None,
+            Some(runtime_path.clone()),
+            Some("unix:path=/tmp/host-owned-bus".to_string()),
+        )
+        .expect("attach to local desktop");
+
+        assert!(
+            substrate.runtime_dir.is_none(),
+            "host runtime must not be owned"
+        );
+        assert_eq!(substrate.xdg_runtime_dir.as_ref(), Some(&runtime_path));
+        assert_eq!(substrate.wayland_display.as_deref(), Some("wayland-host"));
+        assert!(substrate.compositor.is_none());
+        assert!(substrate.dbus_daemon.is_none());
+
+        let mut command = Command::new("true");
+        substrate.apply_env(&mut command);
+        assert_eq!(
+            explicit_env_value(&command, "XDG_RUNTIME_DIR").as_deref(),
+            Some(runtime_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            explicit_env_value(&command, "DBUS_SESSION_BUS_ADDRESS").as_deref(),
+            Some("unix:path=/tmp/host-owned-bus")
+        );
+
+        drop(substrate);
+        assert!(
+            runtime_path.exists(),
+            "dropping a local attachment must preserve the host runtime"
+        );
     }
 
     #[test]

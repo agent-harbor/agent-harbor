@@ -128,6 +128,7 @@ async fn create_hosted_byo_session(
     task_id: &str,
     request: &CreateTaskRequest,
     agent: &AgentChoice,
+    team: Option<&ah_local_db::TeamId>,
 ) -> ServerResult<String> {
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
@@ -196,7 +197,7 @@ async fn create_hosted_byo_session(
 
     state
         .session_store
-        .cache_persisted_session(internal_session, Some(task_id.to_string()))
+        .cache_persisted_session_for_team(internal_session, Some(task_id.to_string()), team)
         .await
         .map_err(|err| {
             tracing::error!(
@@ -460,6 +461,7 @@ async fn create_executor_startup_anchor_session(
     task_id: &str,
     request: &CreateTaskRequest,
     executor_label: &str,
+    team: Option<&ah_local_db::TeamId>,
 ) -> ServerResult<Vec<String>> {
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
@@ -543,7 +545,7 @@ async fn create_executor_startup_anchor_session(
 
     state
         .session_store
-        .cache_persisted_session(internal_session, Some(task_id.to_string()))
+        .cache_persisted_session_for_team(internal_session, Some(task_id.to_string()), team)
         .await
         .map_err(|e| {
             tracing::error!(
@@ -1108,8 +1110,14 @@ pub async fn create_task(
                 let mut session_ids = Vec::new();
                 for agent in &request.agents {
                     for _ in 0..agent.count {
-                        let session_id =
-                            create_hosted_byo_session(&state, &task_id, &request, agent).await?;
+                        let session_id = create_hosted_byo_session(
+                            &state,
+                            &task_id,
+                            &request,
+                            agent,
+                            active_team.as_ref(),
+                        )
+                        .await?;
                         let model_name = agent.model.trim();
                         let model = (!model_name.is_empty() && model_name != "default")
                             .then(|| model_name.to_string());
@@ -1137,7 +1145,11 @@ pub async fn create_task(
                 session_ids
             } else {
                 // Native local mode preserves the existing polymorphic spawn path.
-                state.session_store.create_session(&request).await.map_err(|e| {
+                state
+                    .session_store
+                    .create_session_for_team(&request, active_team.as_ref())
+                    .await
+                    .map_err(|e| {
                     tracing::error!(error = %e, task_id = %task_id, "Failed to create sessions");
                     ServerError::Internal(format!("Failed to create sessions: {}", e))
                 })?
@@ -1212,6 +1224,7 @@ pub async fn create_task(
                 &task_id,
                 &startup_request,
                 "AgentHarbor",
+                active_team.as_ref(),
             )
             .await?;
             executor_startup_anchor_session_ids.extend(startup_session_ids.iter().cloned());
@@ -1434,6 +1447,7 @@ pub async fn create_task(
                 &task_id,
                 &startup_request,
                 "ManagerHarness",
+                active_team.as_ref(),
             )
             .await?;
             executor_startup_anchor_session_ids.extend(startup_session_ids.iter().cloned());

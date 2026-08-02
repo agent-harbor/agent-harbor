@@ -3,11 +3,13 @@
 
 //! Capability discovery endpoints
 
-use crate::ServerResult;
+use std::collections::HashSet;
+
 use crate::config::DeploymentMode;
 use crate::fleet_assignment::HostRegistry;
 use crate::state::AppState;
-use ah_local_db::TenantContext;
+use crate::{ServerError, ServerResult};
+use ah_local_db::{DEFAULT_CELL_ID, ExecutorGatewayStore, TeamContext, TenantContext};
 use ah_rest_api_contract::{
     AgentCapability, Executor, PaginationQuery, RuntimeCapability, RuntimeType,
 };
@@ -123,6 +125,7 @@ pub struct ExecutorsListQuery {
 /// gap).
 pub async fn list_executors(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
     State(state): State<AppState>,
     Query(query): Query<ExecutorsListQuery>,
 ) -> axum::response::Response {
@@ -155,20 +158,21 @@ pub async fn list_executors(
         page: query.page,
         per_page: query.per_page,
     };
-    match list_executors_legacy(tenant_ctx, state, pagination).await {
+    match list_executors_legacy(team_ctx, state, pagination).await {
         Ok(json) => json.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
 async fn list_executors_legacy(
-    tenant_ctx: TenantContext,
+    team_ctx: TeamContext,
     state: AppState,
     pagination: PaginationQuery,
 ) -> ServerResult<Json<ExecutorsListResponse>> {
-    let org_id = tenant_ctx.org_id().as_str();
+    let org_id = team_ctx.org_id().as_str();
+    let team_id = team_ctx.team().map(|team| team.as_str());
     let hosts = state.host_registry.get_available_hosts();
-    let all_executors: Vec<Executor> = hosts
+    let mut all_executors: Vec<Executor> = hosts
         .into_iter()
         .filter(|host| {
             state.config.deployment_mode == DeploymentMode::SingleUser
@@ -184,6 +188,55 @@ async fn list_executors_legacy(
             org_id: h.org_id.clone(),
         })
         .collect();
+
+    // Hosted BYO gateways and the public REST server are separate processes,
+    // so the REST process's in-memory host/presence registries cannot describe
+    // live operator executors. Use the same durable org/team-scoped authority as
+    // task placement: a current gateway lease bound to an active issued SVID.
+    // This makes the WebUI inventory agree with the scheduler without trusting
+    // cleartext executor claims or leaking another org/team's executor ids.
+    if state.config.deployment_mode == DeploymentMode::MultiTenant
+        && state.config.platform.enabled
+        && state.config.platform.byo_executor_enabled
+    {
+        let gateways = ExecutorGatewayStore::new(state.db.pool())
+            .list_active_for_team(
+                DEFAULT_CELL_ID,
+                org_id,
+                team_id,
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+            .map_err(|err| {
+                tracing::error!(
+                    org_id,
+                    team_id = team_id.unwrap_or("<org-level>"),
+                    error = %err,
+                    "hosted BYO executor inventory authority is unavailable"
+                );
+                ServerError::Internal(
+                    "Hosted BYO executor inventory is temporarily unavailable".to_string(),
+                )
+            })?;
+        let mut known_ids: HashSet<String> =
+            all_executors.iter().map(|executor| executor.id.clone()).collect();
+        for gateway in gateways {
+            if known_ids.insert(gateway.executor_id.clone()) {
+                all_executors.push(Executor {
+                    id: gateway.executor_id,
+                    // Gateway ownership does not yet durably persist the
+                    // Hello platform labels. Keep those display-only fields
+                    // honest instead of guessing from the REST server host.
+                    os: "unknown".to_string(),
+                    arch: "unknown".to_string(),
+                    snapshot_capabilities: vec![],
+                    health: "healthy".to_string(),
+                    overlay: None,
+                    org_id: gateway.org_id,
+                });
+            }
+        }
+    }
 
     let total = all_executors.len();
     let page = pagination.page.unwrap_or(1).max(1);

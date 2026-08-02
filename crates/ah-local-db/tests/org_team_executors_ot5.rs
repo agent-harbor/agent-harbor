@@ -238,6 +238,17 @@ async fn test_executor_selection_filters_by_org_and_team() {
         .unwrap()
         .expect("team1's executor is selectable");
     assert_eq!(sel.executor_id, "x-team1");
+    assert_eq!(
+        gateways
+            .list_active_for_team(CELL, org, Some(team1), now)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|gateway| gateway.executor_id)
+            .collect::<Vec<_>>(),
+        vec!["x-team1"],
+        "team inventory uses the same durable authority as placement",
+    );
 
     // Active team = team2 ⇒ the team1-only executor is filtered out.
     assert!(
@@ -248,6 +259,14 @@ async fn test_executor_selection_filters_by_org_and_team() {
             .is_none(),
         "a team1-only executor must not be selected for team2"
     );
+    assert!(
+        gateways
+            .list_active_for_team(CELL, org, Some(team2), now)
+            .await
+            .unwrap()
+            .is_empty(),
+        "team2 inventory must filter the team1-only executor"
+    );
 
     // Wrong org ⇒ never selected regardless of team.
     assert!(
@@ -257,6 +276,14 @@ async fn test_executor_selection_filters_by_org_and_team() {
             .unwrap()
             .is_none(),
         "org isolation: another org can never select this executor"
+    );
+    assert!(
+        gateways
+            .list_active_for_team(CELL, other_org, Some(team1), now)
+            .await
+            .unwrap()
+            .is_empty(),
+        "org isolation applies equally to inventory"
     );
 
     // Authorize x-team1 for team2 ⇒ now selectable for team2 as well.
@@ -270,6 +297,16 @@ async fn test_executor_selection_filters_by_org_and_team() {
         .unwrap()
         .expect("authorized-for-team executor becomes selectable");
     assert_eq!(sel2.executor_id, "x-team1");
+    assert_eq!(
+        gateways
+            .list_active_for_team(CELL, org, Some(team2), now)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|gateway| gateway.executor_id)
+            .collect::<Vec<_>>(),
+        vec!["x-team1"],
+    );
 
     // Org-level selection (no active team) still selects within the org.
     let org_level = gateways
@@ -278,4 +315,14 @@ async fn test_executor_selection_filters_by_org_and_team() {
         .unwrap()
         .expect("org-level selection sees the org's executor");
     assert_eq!(org_level.executor_id, "x-team1");
+    assert_eq!(
+        gateways
+            .list_active_for_tenant(CELL, org, now)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|gateway| gateway.executor_id)
+            .collect::<Vec<_>>(),
+        vec!["x-team1"],
+    );
 }

@@ -7,11 +7,17 @@ import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const getExecutorSummary = vi.hoisted(() => vi.fn());
+const setActiveTeam = vi.hoisted(() => vi.fn());
 
 vi.mock('~/lib/api', () => ({
   apiClient: {
     getExecutorSummary,
+    setActiveTeam,
   },
+}));
+
+vi.mock('~/contexts/PlatformContext', () => ({
+  usePlatform: () => ({ activeTeam: () => '11111111-1111-4111-8111-111111111111' }),
 }));
 
 import { ExecutorSummary } from './ExecutorSummary';
@@ -19,6 +25,7 @@ import { ExecutorSummary } from './ExecutorSummary';
 describe('ExecutorSummary', () => {
   beforeEach(() => {
     getExecutorSummary.mockReset();
+    setActiveTeam.mockReset();
   });
 
   afterEach(() => {
@@ -49,5 +56,6 @@ describe('ExecutorSummary', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /2\/3 executors/i })).toBeInTheDocument();
     });
+    expect(setActiveTeam).toHaveBeenCalledWith('11111111-1111-4111-8111-111111111111');
   });
 });

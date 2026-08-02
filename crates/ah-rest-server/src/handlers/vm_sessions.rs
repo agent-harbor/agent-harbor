@@ -31,7 +31,9 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-use ah_local_db::{TaskId, TaskLaunchParamsRecord, TaskStore, TenantContext, TenantId};
+use ah_local_db::{
+    TaskId, TaskLaunchParamsRecord, TaskStore, TeamContext, TeamId, TenantContext, TenantId,
+};
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -285,6 +287,7 @@ fn err(status: StatusCode, code: &str, detail: impl Into<String>) -> axum::respo
 /// alongside the broader OpenAPI refactor in a follow-up.
 pub async fn launch(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
     State(state): State<AppState>,
     Json(req): Json<VmSessionLaunchRequest>,
 ) -> axum::response::Response {
@@ -367,11 +370,24 @@ pub async fn launch(
         &state,
         tenant_ctx.org_id().as_str(),
         req.parent_session_id.as_deref(),
+        team_ctx.team(),
     )
     .await
     {
         return response;
     }
+
+    let verified_task_id = match verified_task_id_for_request(
+        &state,
+        tenant_ctx.org_id().as_str(),
+        &req,
+        team_ctx.team(),
+    )
+    .await
+    {
+        Ok(task_id) => task_id,
+        Err(response) => return response,
+    };
 
     let project_id = Some(req.project_id.clone().unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string()));
     let scope = BootstrapTokenScope {
@@ -433,7 +449,8 @@ pub async fn launch(
             SessionStatus::Provisioning,
             &[],
             VmSessionRecordMode::InsertOrUpdate,
-        ),
+        )
+        .with_creation_scope(team_ctx.team(), verified_task_id.as_deref()),
     )
     .await;
     let launch_result = state.vm_session_launcher.launch(&spec).await;
@@ -944,6 +961,8 @@ struct VmSessionRecordUpdate<'a> {
     status: SessionStatus,
     log_messages: &'a [String],
     mode: VmSessionRecordMode,
+    owning_team: Option<&'a TeamId>,
+    task_id: Option<&'a str>,
 }
 
 impl<'a> VmSessionRecordUpdate<'a> {
@@ -952,7 +971,19 @@ impl<'a> VmSessionRecordUpdate<'a> {
             status,
             log_messages,
             mode,
+            owning_team: None,
+            task_id: None,
         }
+    }
+
+    fn with_creation_scope(
+        mut self,
+        owning_team: Option<&'a TeamId>,
+        task_id: Option<&'a str>,
+    ) -> Self {
+        self.owning_team = owning_team;
+        self.task_id = task_id;
+        self
     }
 }
 
@@ -968,6 +999,8 @@ async fn record_vm_session_state(
         status,
         log_messages,
         mode,
+        owning_team,
+        task_id,
     } = update;
     let now = Utc::now();
     let timestamp = now.timestamp_millis().max(0) as u64;
@@ -1058,9 +1091,15 @@ async fn record_vm_session_state(
                 fleet_assignment: None,
             };
             let launch_params = task_launch_params_for_request(session_id, req);
-            let task_id = verified_task_id_for_request(state, org_id, req).await;
-            if let Err(err) =
-                state.session_store.insert_session(session, task_id, Some(launch_params)).await
+            if let Err(err) = state
+                .session_store
+                .insert_session_for_team(
+                    session,
+                    task_id.map(ToString::to_string),
+                    Some(launch_params),
+                    owning_team,
+                )
+                .await
             {
                 warn!(
                     session_id,
@@ -1167,6 +1206,7 @@ async fn verify_parent_session_ownership(
     state: &AppState,
     org_id: &str,
     parent_session_id: Option<&str>,
+    owning_team: Option<&TeamId>,
 ) -> Result<(), axum::response::Response> {
     let Some(parent_id) = parent_session_id.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(());
@@ -1176,7 +1216,9 @@ async fn verify_parent_session_ownership(
         crate::config::DeploymentMode::SingleUser
     );
 
-    if parent_session_ownership_visible(state, org_id, parent_id, allow_unscoped).await? {
+    if parent_session_ownership_visible(state, org_id, parent_id, allow_unscoped, owning_team)
+        .await?
+    {
         return Ok(());
     }
 
@@ -1185,7 +1227,15 @@ async fn verify_parent_session_ownership(
         let deadline = started + PARENT_SESSION_LOCAL_MATERIAL_WAIT;
         while Instant::now() < deadline {
             tokio::time::sleep(PARENT_SESSION_LOCAL_MATERIAL_POLL_INTERVAL).await;
-            if parent_session_ownership_visible(state, org_id, parent_id, allow_unscoped).await? {
+            if parent_session_ownership_visible(
+                state,
+                org_id,
+                parent_id,
+                allow_unscoped,
+                owning_team,
+            )
+            .await?
+            {
                 debug!(
                     parent_session_id = %parent_id,
                     org_id = %org_id,
@@ -1214,13 +1264,14 @@ async fn parent_session_ownership_visible(
     org_id: &str,
     parent_id: &str,
     allow_unscoped: bool,
+    owning_team: Option<&TeamId>,
 ) -> Result<bool, axum::response::Response> {
     match state
         .session_store
-        .get_session_for_tenant(parent_id, org_id, allow_unscoped)
+        .session_team_scope_for_tenant(parent_id, org_id, allow_unscoped)
         .await
     {
-        Ok(Some(_)) => Ok(true),
+        Ok(Some(parent_team)) => Ok(parent_team.as_deref() == owning_team.map(TeamId::as_str)),
         Ok(None) => {
             if allow_unscoped {
                 if let Ok(tenant_uuid) = TenantId::new(org_id) {
@@ -1266,34 +1317,54 @@ async fn verified_task_id_for_request(
     state: &AppState,
     org_id: &str,
     req: &VmSessionLaunchRequest,
-) -> Option<String> {
-    let requested = non_blank_string(&req.task_id)?;
+    owning_team: Option<&TeamId>,
+) -> Result<Option<String>, axum::response::Response> {
+    let Some(requested) = non_blank_string(&req.task_id) else {
+        return Ok(None);
+    };
     let Ok(org_id) = TenantId::new(org_id) else {
         warn!(
             task_id = %requested,
             "vm-sessions/launch: cannot verify task link because tenant id is invalid"
         );
-        return None;
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "task_lookup_failed",
+            "vm-sessions/launch could not validate the authenticated tenant",
+        ));
     };
     let tenant_ctx = TenantContext::new(org_id);
     let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
 
-    match task_store.get(&TaskId(requested.clone())).await {
-        Ok(Some(_)) => Some(requested),
+    match task_store.team_scope(&TaskId(requested.clone())).await {
+        Ok(Some(task_team)) if task_team.as_ref() == owning_team => Ok(Some(requested)),
+        Ok(Some(_)) => Err(err(
+            StatusCode::FORBIDDEN,
+            "task_forbidden",
+            "vm-sessions/launch task_id must reference a task owned by the selected team",
+        )),
         Ok(None) => {
             warn!(
                 task_id = %requested,
                 "vm-sessions/launch: requested task link does not exist"
             );
-            None
+            Err(err(
+                StatusCode::FORBIDDEN,
+                "task_forbidden",
+                "vm-sessions/launch task_id must reference a task owned by the selected team",
+            ))
         }
-        Err(err) => {
+        Err(error) => {
             warn!(
                 task_id = %requested,
-                error = %err,
+                error = %error,
                 "vm-sessions/launch: failed to verify requested task link"
             );
-            None
+            Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "task_lookup_failed",
+                format!("verify vm-sessions/launch task_id ownership: {error}"),
+            ))
         }
     }
 }
@@ -1727,6 +1798,8 @@ fn enrollment_timeout_for_request_at(
 mod tests {
     use super::*;
     use crate::executor_routing::ExecutorSessionRouter as _;
+    use crate::models::DatabaseSessionStore;
+    use ah_local_db::{CreateTaskParams, models::SessionStore as DbSessionStore};
     use std::fs;
     use std::sync::Arc;
 
@@ -1879,6 +1952,118 @@ mod tests {
         assert_eq!(choice.agent.version, "latest");
         assert_eq!(choice.model, "grok-composer-2.5-fast");
         assert_eq!(choice.display_name, None);
+    }
+
+    #[tokio::test]
+    async fn vm_session_creation_preserves_selected_team_and_task_scope() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock deps");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+
+        let tenant = TenantContext::default();
+        let team_a = TeamId::new("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
+        let team_b = TeamId::new("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'VM org', 'vm-org', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        for (team, slug) in [(&team_a, "vm-team-a"), (&team_b, "vm-team-b")] {
+            sqlx::query(
+                "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, ?, ?, 'active')",
+            )
+            .bind(team.as_str())
+            .bind(tenant.org_id().as_str())
+            .bind(slug)
+            .bind(slug)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        }
+        let task_id = "vm-team-a-task";
+        TaskStore::new(state.db.pool(), &tenant)
+            .with_team(Some(team_a.clone()))
+            .create(&CreateTaskParams {
+                id: Some(TaskId(task_id.to_string())),
+                prompt: "team-scoped VM task".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .unwrap();
+
+        let session_id = "vm-team-a-session";
+        let mut request = sample_request(Some("run in Team A"));
+        request.task_id = Some(task_id.to_string());
+        record_vm_session_state(
+            &state,
+            &request,
+            session_id,
+            tenant.org_id().as_str(),
+            Some(DEFAULT_PROJECT_ID),
+            VmSessionRecordUpdate::new(
+                SessionStatus::Provisioning,
+                &[],
+                VmSessionRecordMode::InsertOrUpdate,
+            )
+            .with_creation_scope(Some(&team_a), Some(task_id)),
+        )
+        .await;
+
+        assert_eq!(
+            DbSessionStore::team_id_for_session(state.db.pool(), session_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(team_a.as_str()),
+            "the VM session row must be stamped with the selected team"
+        );
+        assert_eq!(
+            DbSessionStore::new(state.db.pool(), &tenant)
+                .get(session_id)
+                .await
+                .unwrap()
+                .and_then(|record| record.task_id)
+                .as_deref(),
+            Some(task_id),
+            "the VM session must retain its verified same-team task link"
+        );
+        assert!(
+            parent_session_ownership_visible(
+                &state,
+                tenant.org_id().as_str(),
+                session_id,
+                false,
+                Some(&team_a),
+            )
+            .await
+            .unwrap(),
+            "the owning team must be allowed to reuse the session as a parent"
+        );
+        assert!(
+            !parent_session_ownership_visible(
+                &state,
+                tenant.org_id().as_str(),
+                session_id,
+                false,
+                Some(&team_b),
+            )
+            .await
+            .unwrap(),
+            "a same-org foreign team must not reuse the VM session as a parent"
+        );
+
+        let forbidden =
+            verified_task_id_for_request(&state, tenant.org_id().as_str(), &request, Some(&team_b))
+                .await
+                .expect_err("Team B must not attach a VM session to Team A's task");
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

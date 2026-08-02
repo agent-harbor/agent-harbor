@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiClient } from './client.js';
+import { ApiClient, SELECTED_TEAM_QUERY_PARAM } from './client.js';
 import type {
   BranchMaintenanceStatusResponse,
   StartingPointImageGcStatusResponse,
@@ -448,6 +448,87 @@ describe('ApiClient', () => {
     );
   });
 
+  it('propagates selected team through every raw fetch and native browser URL transport', async () => {
+    const team = '33333333-3333-4333-8333-333333333333';
+    const fetchMock = vi.fn(async (input: string | URL | Request, _init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/stash') && !url.includes('read-only')) {
+        return new Response(JSON.stringify({ task_id: 'task-cross-org' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('selected-team-raw-body', {
+        status: 200,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'x-ah-session-id': 'session-cross-org',
+        },
+      });
+    });
+    const client = new ApiClient({
+      baseUrl: 'https://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+    client.setActiveTeam(team);
+
+    await client.exportConversationDocument('session-cross-org', 'html');
+    await client.exportUsage('org-cross', {
+      startDate: '2026-07-01',
+      endDate: '2026-07-31',
+      format: 'csv',
+    });
+    await client.readAgentFsBlob('blake3', 'hash-cross', 'share-token');
+    await client.downloadAgentFsBranchAhr('branch-cross', { includeSnapshot: 'full' });
+    await client.downloadAgentFsSnapshotAhr('snapshot-cross', { includeSnapshot: 'slim' });
+    await client.stashSessionBuffer('session-cross-org', 41, 'src/main.rs', 'dirty');
+    await client.readStashedSessionBuffer('session-cross-org', 41, 'read-only', 'bytes=0-3');
+    await client.readAgentFsBranchFile('branch-cross', 'src/main.rs', 'bytes=0-3');
+    await client.readSessionFile('session-cross-org', 'src/main.rs', {
+      range: 'bytes=0-3',
+      snapshotId: 'snapshot-cross',
+    });
+    await client.getDesktopScreenshot('desktop/cross');
+
+    expect(fetchMock).toHaveBeenCalledTimes(10);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(new Headers(init?.headers).get('X-AH-Team')).toBe(team);
+    }
+
+    const eventsUrl = new URL(client.getSessionEventsUrl('session/cross'));
+    expect(eventsUrl.pathname).toBe('/api/v1/sessions/session%2Fcross/events');
+    expect(eventsUrl.searchParams.get(SELECTED_TEAM_QUERY_PARAM)).toBe(team);
+
+    const terminalUrl = new URL(
+      client.getSessionTerminalWsUrl('session/cross', { observer: true }),
+    );
+    expect(terminalUrl.protocol).toBe('wss:');
+    expect(terminalUrl.searchParams.get('mode')).toBe('observer');
+    expect(terminalUrl.searchParams.get(SELECTED_TEAM_QUERY_PARAM)).toBe(team);
+
+    const usageUrl = new URL(
+      client.getUsageExportUrl('org-cross', {
+        startDate: '2026-07-01',
+        endDate: '2026-07-31',
+        format: 'csv',
+      }),
+    );
+    expect(usageUrl.searchParams.get('startDate')).toBe('2026-07-01');
+    expect(usageUrl.searchParams.get('endDate')).toBe('2026-07-31');
+    expect(usageUrl.searchParams.get('format')).toBe('csv');
+    expect(usageUrl.searchParams.get(SELECTED_TEAM_QUERY_PARAM)).toBe(team);
+
+    const invoiceUrl = new URL(client.getInvoicePdfUrl('org-cross', 'invoice/cross'));
+    expect(invoiceUrl.pathname).toBe('/api/v1/orgs/org-cross/invoices/invoice%2Fcross/pdf');
+    expect(invoiceUrl.searchParams.get(SELECTED_TEAM_QUERY_PARAM)).toBe(team);
+
+    globalThis.EventSource = TestEventSource as unknown as typeof EventSource;
+    client.subscribeToSessionEvents('session/cross', vi.fn());
+    expect(
+      new URL(TestEventSource.instances[0]!.url).searchParams.get(SELECTED_TEAM_QUERY_PARAM),
+    ).toBe(team);
+  });
+
   // ===========================================================================
   // Browser cookie-session auth flow
   // ===========================================================================
@@ -460,6 +541,55 @@ describe('ApiClient', () => {
         text: async () => JSON.stringify(body),
       };
     }
+
+    it('propagates the selected team across task, session, and executor reads and returns that team data', async () => {
+      const teamA = '11111111-1111-4111-8111-111111111111';
+      const teamB = '22222222-2222-4222-8222-222222222222';
+      const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const headers = init?.headers as Record<string, string>;
+        const team = headers['X-AH-Team'];
+        const suffix = team === teamA ? 'a' : team === teamB ? 'b' : 'unscoped';
+        if (url.includes('/tasks')) {
+          return okJson({ tasks: [{ id: `task-${suffix}` }], total: 1 });
+        }
+        if (url.includes('/sessions')) {
+          return okJson({ items: [{ id: `session-${suffix}` }], total: 1 });
+        }
+        return okJson({ total: 1, available: 1, byOs: { [suffix]: { total: 1, available: 1 } } });
+      });
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+
+      client.setActiveTeam(teamA);
+      const teamATasks = await client.listTasks();
+      const teamASessions = await client.listSessions();
+      const teamAExecutors = await client.getExecutorSummary();
+      client.setActiveTeam(teamB);
+      const teamBTasks = await client.listTasks();
+      const teamBSessions = await client.listSessions();
+      const teamBExecutors = await client.getExecutorSummary();
+
+      expect(client.getActiveTeam()).toBe(teamB);
+      expect(teamATasks.tasks.map(task => task.id)).toEqual(['task-a']);
+      expect(teamASessions.items.map(session => session.id)).toEqual(['session-a']);
+      expect(teamAExecutors.byOs).toHaveProperty('a');
+      expect(teamBTasks.tasks.map(task => task.id)).toEqual(['task-b']);
+      expect(teamBSessions.items.map(session => session.id)).toEqual(['session-b']);
+      expect(teamBExecutors.byOs).toHaveProperty('b');
+      expect(
+        fetchMock.mock.calls
+          .slice(0, 3)
+          .every(([, init]) => (init?.headers as Record<string, string>)['X-AH-Team'] === teamA),
+      ).toBe(true);
+      expect(
+        fetchMock.mock.calls
+          .slice(3)
+          .every(([, init]) => (init?.headers as Record<string, string>)['X-AH-Team'] === teamB),
+      ).toBe(true);
+    });
 
     it('signinBrowser sends clientType:"browser", credentials:include, and returns only the user (no bearer)', async () => {
       const fetchMock = vi

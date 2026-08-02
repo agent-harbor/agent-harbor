@@ -13,6 +13,7 @@ import { createResource, createSignal, For, Show } from 'solid-js';
 
 import { apiClient } from '~/lib/api';
 import type { ExecutorSummaryResponse } from '~/lib/api';
+import { usePlatform } from '~/contexts/PlatformContext';
 import { ExecutorSummaryVM } from '~/viewmodel/executor-summary-vm';
 
 const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = {
@@ -21,8 +22,14 @@ const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = {
   byOs: {},
 };
 
-async function fetchExecutorSummary(): Promise<ExecutorSummaryResponse> {
+async function fetchExecutorSummary(
+  activeTeam: string | undefined,
+): Promise<ExecutorSummaryResponse> {
   try {
+    // setActiveTeam already makes this the default on the singleton client; the
+    // source argument is intentionally read so Solid refreshes the fleet badge
+    // after a team switch on any route.
+    apiClient.setActiveTeam(activeTeam);
     return await apiClient.getExecutorSummary();
   } catch (error) {
     console.error('[ExecutorSummary] Failed to fetch executor summary:', error);
@@ -31,7 +38,11 @@ async function fetchExecutorSummary(): Promise<ExecutorSummaryResponse> {
 }
 
 export const ExecutorSummary = () => {
-  const [data] = createResource<ExecutorSummaryResponse>(fetchExecutorSummary);
+  const { activeTeam } = usePlatform();
+  const [data] = createResource(
+    () => activeTeam() ?? '',
+    teamId => fetchExecutorSummary(teamId || undefined),
+  );
 
   const [open, setOpen] = createSignal(false);
 
