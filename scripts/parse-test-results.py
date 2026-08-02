@@ -30,7 +30,6 @@ Usage examples::
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -43,27 +42,19 @@ from typing import List, Optional
 # Relative to the repository root (the directory containing this script's
 # parent ``scripts/`` directory).
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-# Honor CARGO_TARGET_DIR (the devshell relocates the build directory out of the
-# worktree); fall back to the in-tree `target` when unset.
-_TARGET_DIR = (
-    Path(os.environ["CARGO_TARGET_DIR"])
-    if os.environ.get("CARGO_TARGET_DIR")
-    else _REPO_ROOT / "target"
-)
-_NEXTEST_DIR = _TARGET_DIR / "nextest"
+# Nextest stores machine-readable reports below the workspace root even when
+# Cargo build artifacts are relocated with CARGO_TARGET_DIR. See
+# https://nexte.st/docs/machine-readable/junit/#configuration.
+_NEXTEST_DIR = _REPO_ROOT / "target" / "nextest"
 
 # The commercial platform submodule is a SEPARATE Cargo workspace, so its
 # nextest artifacts land under its own target directory rather than ours. Its
 # profiles are defined in .config/nextest-platform.toml and are run by the
 # `just test-platform*` recipes. Without this, a platform test failure produced
 # no output for `just test-results-output` — the report simply was not found.
-# When CARGO_TARGET_DIR is set it applies to every cargo invocation, so both
-# workspaces share one build directory and one nextest root.
-_PLATFORM_NEXTEST_DIR = (
-    _NEXTEST_DIR
-    if os.environ.get("CARGO_TARGET_DIR")
-    else _REPO_ROOT / "platform" / "target" / "nextest"
-)
+# The report remains workspace-local even when both workspaces share an
+# external Cargo artifact directory.
+_PLATFORM_NEXTEST_DIR = _REPO_ROOT / "platform" / "target" / "nextest"
 
 # Maps every profile name we know about to the nextest directory that holds it.
 # Profile names are unique across the two workspaces by construction (the
