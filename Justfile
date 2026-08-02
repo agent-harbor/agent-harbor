@@ -1757,9 +1757,9 @@ lint-rust:
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
-    cargo clippy {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} || status=$?
+    cargo clippy --locked {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} || status=$?
     if [ -f "{{commercial-manifest}}" ]; then
-      cargo clippy --manifest-path "{{commercial-manifest}}" --workspace || status=$?
+      cargo clippy --locked --manifest-path "{{commercial-manifest}}" --workspace || status=$?
     fi
     exit $status
 

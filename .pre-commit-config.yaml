@@ -81,6 +81,15 @@ repos:
         # Exclude third-party files with header underlines that look like merge conflict markers
         exclude: ^third_party/detours-rs/
 
+      - id: verify-rust-gates-locked
+        name: verify Rust gates preserve Cargo.lock
+        entry: >-
+          bash -c 'python3 -m unittest scripts/test_check_rust_gates_locked.py &&
+          exec python3 scripts/check_rust_gates_locked.py'
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py)$
+        pass_filenames: false
+
       # ========================================================================
       # Rust linting
       # ========================================================================
@@ -102,7 +111,9 @@ repos:
             # Skip --all-features on macOS without macFUSE to avoid building FUSE dependencies
             FEATURES=""
           fi
-          exec cargo clippy --workspace $EXCLUDES --tests --all-targets $FEATURES --no-deps -- -D warnings
+          # The committed lock is cross-platform. Never let a host-specific
+          # Clippy run normalize target-only dependency edges in place.
+          exec cargo clippy --locked --workspace $EXCLUDES --tests --all-targets $FEATURES --no-deps -- -D warnings
           ' --
         language: system
         files: \.rs$
