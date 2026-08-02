@@ -370,8 +370,12 @@ pub struct TestIsolationConfig {
     /// account's home).
     pub guest_workspace: PathBuf,
     /// Cargo test selector — `Some("agentfs")` runs one crate; `None`
-    /// runs the full heavy suite (`just test-all` inside the guest).
+    /// runs the Rust workspace through `cargo nextest` inside the guest.
     pub crate_selector: Option<String>,
+    /// Additional `cargo nextest run` arguments supplied after the CLI's `--`
+    /// separator. Each element remains a distinct argv item through Just, the
+    /// harness, SSH shell quoting, and the guest process.
+    pub nextest_args: Vec<String>,
     /// JUnit XML output path inside the guest. The harness fetches this
     /// back to [`Self::host_junit_output`] after the test command
     /// returns.
@@ -405,6 +409,7 @@ impl TestIsolationConfig {
             host_workspace: host_workspace.into(),
             guest_workspace: PathBuf::from("/home/agent/agent-harbor"),
             crate_selector: None,
+            nextest_args: Vec::new(),
             guest_junit_path: PathBuf::from(
                 "/home/agent/agent-harbor/target/nextest/default/junit.xml",
             ),
@@ -422,6 +427,16 @@ impl TestIsolationConfig {
         self
     }
 
+    /// Set structured arguments for `cargo nextest run` in the guest.
+    pub fn with_nextest_args<I, S>(mut self, arguments: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.nextest_args = arguments.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Convenience builder: tighten resource caps.
     pub fn with_caps(mut self, caps: ResourceCaps) -> Self {
         self.caps = caps;
@@ -433,10 +448,10 @@ impl TestIsolationConfig {
     /// (the M34 image guarantees this), and the copied workspace supplies the
     /// shared resource-guard wrapper.
     ///
-    /// The output is intentionally a `Vec<String>` so the guest-side
-    /// SSH wrapper can pass it straight to `Command::args` without
-    /// re-shell-splitting; this also keeps the surface testable on the
-    /// host without spawning a VM.
+    /// The output is intentionally a `Vec<String>` so the guest-side SSH
+    /// wrapper can shell-encode each argv element independently instead of
+    /// joining and re-splitting caller input. This also keeps the surface
+    /// testable on the host without spawning a VM.
     pub fn guest_test_command(&self) -> Vec<String> {
         let mut cmd = vec![
             "scripts/run-test-suite.sh".to_string(),
@@ -455,6 +470,7 @@ impl TestIsolationConfig {
                 cmd.push("--workspace".to_string());
             }
         }
+        cmd.extend(self.nextest_args.iter().cloned());
         cmd
     }
 }
@@ -577,6 +593,16 @@ pub enum TestIsolationError {
         profile: &'static str,
     },
 
+    /// A caller tried to override an argument owned by the harness, supplied
+    /// an empty argv element, or combined two package-selection surfaces.
+    #[error("invalid guest nextest argument {argument:?}: {reason}")]
+    InvalidNextestArgument {
+        /// Rejected argv element.
+        argument: String,
+        /// Stable explanation suitable for CLI remediation text.
+        reason: &'static str,
+    },
+
     /// One of the [`VmLifecycleHooks`] stages returned an error.
     #[error("test-isolation stage {stage:?} failed: {source}")]
     StageFailed {
@@ -656,6 +682,8 @@ impl TestIsolationPlan {
             });
         }
 
+        validate_nextest_args(&config)?;
+
         // 3. Host workspace exists. Cheap stat call.
         if !config.host_workspace.is_dir() {
             return Err(TestIsolationError::InvalidHostWorkspace(
@@ -691,6 +719,59 @@ impl TestIsolationPlan {
             .copied()
             .unwrap_or(self.config.default_timeout)
     }
+}
+
+fn validate_nextest_args(config: &TestIsolationConfig) -> Result<(), TestIsolationError> {
+    let mut cargo_arguments = true;
+    for argument in &config.nextest_args {
+        if argument.is_empty() {
+            return Err(TestIsolationError::InvalidNextestArgument {
+                argument: argument.clone(),
+                reason: "empty argv elements are not accepted",
+            });
+        }
+        if !cargo_arguments {
+            continue;
+        }
+        if argument == "--" {
+            cargo_arguments = false;
+            continue;
+        }
+
+        let harness_owned_long = [
+            "--message-format",
+            "--message-format-version",
+            "--profile",
+            "--config-file",
+            "--tool-config-file",
+        ]
+        .iter()
+        .any(|option| argument == option || argument.starts_with(&format!("{option}=")));
+        let harness_owned_short =
+            argument == "-P" || (argument.starts_with("-P") && !argument.starts_with("--"));
+        if harness_owned_long || harness_owned_short {
+            return Err(TestIsolationError::InvalidNextestArgument {
+                argument: argument.clone(),
+                reason: "the harness owns nextest output/profile configuration so JUnit collection remains deterministic",
+            });
+        }
+
+        let package_selector = argument == "-p"
+            || (argument.starts_with("-p") && !argument.starts_with("--"))
+            || argument == "--package"
+            || argument.starts_with("--package=")
+            || argument == "--workspace"
+            || argument == "--all"
+            || argument == "--exclude"
+            || argument.starts_with("--exclude=");
+        if package_selector {
+            return Err(TestIsolationError::InvalidNextestArgument {
+                argument: argument.clone(),
+                reason: "the harness owns package selection; use the optional positional crate selector or omit it for the workspace",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Summary of a single test-isolation run, parsed from the JUnit XML
@@ -1691,7 +1772,7 @@ pub mod local_vm {
                     .await?;
                 }
 
-                let probe_script = generic_ubuntu_toolchain_probe_script(plan);
+                let probe_script = ubuntu_post_sync_preflight_script(plan);
                 self.run_ssh_checked(&probe_script, Duration::from_secs(timeout_secs + 30))
                     .await?;
                 return Ok(());
@@ -2638,6 +2719,7 @@ du -sh {guest_workspace} {guest_workspace}/target /nix/store /home/agent/.cache 
         let guest_flake_ref = flake_path_ref(&plan.config().guest_workspace);
         let toolchain_probe =
             nix_develop_command(&guest_flake_ref, devshell_source_state_probe_command());
+        let fuse_preflight = guest_fuse_preflight_script();
 
         if vm_package == AH_TEST_GUEST_PACKAGE {
             format!(
@@ -2655,6 +2737,7 @@ cd {guest_workspace}
 cargo --version >/dev/null
 cargo nextest --version >/dev/null
 just --version >/dev/null
+{fuse_preflight}
 git rev-parse --verify HEAD >/dev/null
 test "$(git rev-parse --is-shallow-repository)" = true
 git status --porcelain=v1 --untracked-files=no --ignore-submodules=none >/dev/null
@@ -2667,10 +2750,10 @@ echo AH_TEST_IN_VM_SOURCE_STATE_PREFLIGHT_OK
             format!(
                 r#"
 {ready}
-{probe}
+{post_sync_preflight}
 "#,
                 ready = ubuntu_nix_ready_script(vm_package, timeout_secs),
-                probe = generic_ubuntu_toolchain_probe_script(plan),
+                post_sync_preflight = ubuntu_post_sync_preflight_script(plan),
             )
         } else {
             format!(
@@ -2691,10 +2774,73 @@ while true; do
   sleep 5
 done
 cd {guest_workspace}
+{fuse_preflight}
 {toolchain_probe}
 "#,
             )
         }
+    }
+
+    fn guest_fuse_preflight_script() -> String {
+        guest_fuse_preflight_script_for("/dev/fuse", "/etc/fuse.conf")
+    }
+
+    fn guest_fuse_preflight_script_for(fuse_device: &str, fuse_conf: &str) -> String {
+        let fuse_device = shell_escape(fuse_device);
+        let fuse_conf = shell_escape(fuse_conf);
+        format!(
+            r#"set -euo pipefail
+fuse_failure_marker=AH_TEST_IN_VM_FUSE_PREFLIGHT_FAILED
+fuse_device={fuse_device}
+fuse_conf={fuse_conf}
+if [ "$(uname -s)" != Linux ]; then
+  echo "$fuse_failure_marker: selected real guest is not Linux" >&2
+  exit 70
+fi
+fuse_uid=$(id -u)
+if [ "$fuse_uid" -eq 0 ]; then
+  echo "$fuse_failure_marker: tests must run as the non-root SSH user" >&2
+  exit 70
+fi
+if ! command -v fusermount3 >/dev/null 2>&1; then
+  echo "$fuse_failure_marker: fuse3 userspace helper fusermount3 is missing" >&2
+  exit 70
+fi
+if [ ! -c "$fuse_device" ]; then
+  echo "$fuse_failure_marker: FUSE character device is missing: $fuse_device" >&2
+  exit 70
+fi
+if [ ! -r "$fuse_device" ] || [ ! -w "$fuse_device" ]; then
+  echo "$fuse_failure_marker: FUSE device is not readable and writable by uid $fuse_uid: $fuse_device" >&2
+  exit 70
+fi
+if ! (exec 9<>"$fuse_device") 2>/dev/null; then
+  echo "$fuse_failure_marker: non-root uid $fuse_uid cannot open $fuse_device read-write" >&2
+  exit 70
+fi
+if [ ! -r "$fuse_conf" ]; then
+  echo "$fuse_failure_marker: FUSE policy is not readable: $fuse_conf" >&2
+  exit 70
+fi
+active_fuse_directives=$(awk '
+  {{
+    trimmed = $0
+    sub(/^[[:space:]]*/, "", trimmed)
+    if (trimmed !~ /^#/ && (trimmed == "user_allow_other" || trimmed ~ /^user_allow_other[[:space:]]/)) count++
+  }}
+  END {{ print count + 0 }}
+' "$fuse_conf")
+if [ "$active_fuse_directives" -ne 1 ]; then
+  echo "$fuse_failure_marker: expected exactly one active user_allow_other directive in $fuse_conf, found $active_fuse_directives" >&2
+  exit 70
+fi
+if [ -n "${{AH_TEST_FUSE_UNAVAILABLE:-}}" ]; then
+  echo "$fuse_failure_marker: skip reason was already exported: $AH_TEST_FUSE_UNAVAILABLE" >&2
+  exit 70
+fi
+echo "AH_TEST_IN_VM_FUSE_PREFLIGHT_OK uid=$fuse_uid device=$fuse_device active_user_allow_other=$active_fuse_directives"
+"#,
+        )
     }
 
     fn ubuntu_nix_ready_script(vm_package: &str, timeout_secs: u64) -> String {
@@ -2732,12 +2878,20 @@ done
         )
     }
 
-    fn generic_ubuntu_toolchain_probe_script(plan: &TestIsolationPlan) -> String {
+    fn ubuntu_post_sync_preflight_script(plan: &TestIsolationPlan) -> String {
+        format!(
+            "{}\n{}",
+            guest_fuse_preflight_script(),
+            ubuntu_user_toolchain_probe_script(plan)
+        )
+    }
+
+    fn ubuntu_user_toolchain_probe_script(plan: &TestIsolationPlan) -> String {
         let guest_workspace = path_for_guest_shell(&plan.config().guest_workspace);
         let guest_flake_ref = flake_path_ref_for_shell(&plan.config().guest_workspace);
         let toolchain_probe =
             nix_develop_command(&guest_flake_ref, devshell_source_state_probe_command());
-        guest_root_bash_command(&format!(
+        format!(
             r#"
 set -euo pipefail
 if [ -f /etc/profile.d/nix.sh ]; then
@@ -2746,7 +2900,7 @@ fi
 cd {guest_workspace}
 {toolchain_probe}
 "#,
-        ))
+        )
     }
 
     fn devshell_source_state_probe_command() -> &'static str {
@@ -2780,6 +2934,7 @@ set -uo pipefail
 cd {guest_workspace}
 mkdir -p {junit_parent}
 export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1
+export AH_TEST_FUSE_REQUIRED=1
 {guest_command}
 "#,
             )
@@ -2796,6 +2951,7 @@ export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1
 	mkdir -p {junit_parent} || exit 1
 	export SHELL=/bin/bash
 	export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1
+	export AH_TEST_FUSE_REQUIRED=1
 	{nix_command}
 	"#,
             )
@@ -2810,6 +2966,7 @@ fi
 cd {guest_workspace}
 mkdir -p {junit_parent}
 export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1
+export AH_TEST_FUSE_REQUIRED=1
 {nix_command}
 "#,
             )
@@ -3700,6 +3857,155 @@ fi"#
             );
         }
 
+        fn fuse_preflight_with_test_commands(fuse_device: &Path, fuse_conf: &Path) -> String {
+            format!(
+                r#"uname() {{ printf '%s\n' Linux; }}
+id() {{ printf '%s\n' 1000; }}
+fusermount3() {{ :; }}
+{script}"#,
+                script = guest_fuse_preflight_script_for(
+                    &fuse_device.display().to_string(),
+                    &fuse_conf.display().to_string(),
+                )
+            )
+        }
+
+        #[test]
+        fn guest_fuse_preflight_accepts_one_active_policy_for_non_root_open() {
+            let temp = tempfile::tempdir().expect("FUSE preflight tempdir");
+            let fuse_conf = temp.path().join("fuse.conf");
+            std::fs::write(
+                &fuse_conf,
+                "# distro default\n  # user_allow_other\nmount_max = 42\nuser_allow_other\n",
+            )
+            .expect("write FUSE policy");
+            let script = fuse_preflight_with_test_commands(Path::new("/dev/null"), &fuse_conf);
+            let log = write_unique_test_log("guest-fuse-preflight-success", &script);
+            let output =
+                run_logged_test_command(&log, StdCommand::new("bash").args(["-c", &script]));
+
+            assert!(
+                output.status.success(),
+                "valid non-root FUSE contract must pass; full log: {}",
+                log.display()
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("AH_TEST_IN_VM_FUSE_PREFLIGHT_OK uid=1000"),
+                "success marker must identify the non-root uid; full log: {}",
+                log.display()
+            );
+        }
+
+        #[test]
+        fn guest_fuse_preflight_fails_closed_for_missing_device() {
+            let temp = tempfile::tempdir().expect("FUSE preflight tempdir");
+            let fuse_conf = temp.path().join("fuse.conf");
+            std::fs::write(&fuse_conf, "user_allow_other\n").expect("write FUSE policy");
+            let missing_device = temp.path().join("missing-fuse-device");
+            let script = fuse_preflight_with_test_commands(&missing_device, &fuse_conf);
+            let log = write_unique_test_log("guest-fuse-preflight-missing-device", &script);
+            let output =
+                run_logged_test_command(&log, StdCommand::new("bash").args(["-c", &script]));
+
+            assert_eq!(
+                output.status.code(),
+                Some(70),
+                "missing /dev/fuse must abort the VM run; full log: {}",
+                log.display()
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(
+                    "AH_TEST_IN_VM_FUSE_PREFLIGHT_FAILED: FUSE character device is missing"
+                ),
+                "failure must be explicit rather than a skip reason; full log: {}",
+                log.display()
+            );
+        }
+
+        #[test]
+        fn guest_fuse_preflight_fails_closed_when_non_root_open_is_denied() {
+            let temp = tempfile::tempdir().expect("FUSE preflight tempdir");
+            let fuse_conf = temp.path().join("fuse.conf");
+            std::fs::write(&fuse_conf, "user_allow_other\n").expect("write FUSE policy");
+            let script = format!(
+                "exec() {{ return 13; }}\n{}",
+                fuse_preflight_with_test_commands(Path::new("/dev/null"), &fuse_conf)
+            );
+            let log = write_unique_test_log("guest-fuse-preflight-open-denied", &script);
+            let output =
+                run_logged_test_command(&log, StdCommand::new("bash").args(["-c", &script]));
+
+            assert_eq!(
+                output.status.code(),
+                Some(70),
+                "a character device that the non-root user cannot open must abort the VM run; full log: {}",
+                log.display()
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("non-root uid 1000 cannot open /dev/null read-write"),
+                "open failure must identify the non-root usability contract; full log: {}",
+                log.display()
+            );
+        }
+
+        #[test]
+        fn guest_fuse_preflight_fails_closed_for_duplicate_policy() {
+            let temp = tempfile::tempdir().expect("FUSE preflight tempdir");
+            let fuse_conf = temp.path().join("fuse.conf");
+            std::fs::write(
+                &fuse_conf,
+                "user_allow_other\n user_allow_other # duplicate\n",
+            )
+            .expect("write duplicate FUSE policy");
+            let script = fuse_preflight_with_test_commands(Path::new("/dev/null"), &fuse_conf);
+            let log = write_unique_test_log("guest-fuse-preflight-duplicate-policy", &script);
+            let output =
+                run_logged_test_command(&log, StdCommand::new("bash").args(["-c", &script]));
+
+            assert_eq!(
+                output.status.code(),
+                Some(70),
+                "duplicate active policy must abort the VM run; full log: {}",
+                log.display()
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("expected exactly one active user_allow_other directive"),
+                "policy failure must report the exact invariant; full log: {}",
+                log.display()
+            );
+        }
+
+        #[test]
+        fn guest_fuse_preflight_refuses_an_inherited_skip_reason() {
+            let temp = tempfile::tempdir().expect("FUSE preflight tempdir");
+            let fuse_conf = temp.path().join("fuse.conf");
+            std::fs::write(&fuse_conf, "user_allow_other\n").expect("write FUSE policy");
+            let script = fuse_preflight_with_test_commands(Path::new("/dev/null"), &fuse_conf);
+            let log = write_unique_test_log("guest-fuse-preflight-skip-reason", &script);
+            let output = run_logged_test_command(
+                &log,
+                StdCommand::new("bash")
+                    .args(["-c", &script])
+                    .env("AH_TEST_FUSE_UNAVAILABLE", "forced test reason"),
+            );
+
+            assert_eq!(
+                output.status.code(),
+                Some(70),
+                "purpose-built VM must never continue with a FUSE skip reason; full log: {}",
+                log.display()
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("skip reason was already exported: forced test reason"),
+                "inherited skip reason must be surfaced as a hard failure; full log: {}",
+                log.display()
+            );
+        }
+
         #[test]
         fn enospc_output_is_fsynced_to_durable_diagnostic() {
             let ws = tempfile::tempdir().expect("workspace");
@@ -3820,7 +4126,7 @@ fi"#
         }
 
         #[test]
-        fn generic_ubuntu_toolchain_probe_runs_nix_as_guest_root() {
+        fn generic_ubuntu_toolchain_probe_keeps_workspace_mutations_owned_by_ssh_user() {
             let (_ws, plan) = test_plan_for_guest_scripts();
             let script = toolchain_wait_script(GENERIC_NIX_UBUNTU_PACKAGE, &plan, 90);
 
@@ -3829,8 +4135,9 @@ fi"#
                 "generic Ubuntu path must fail fast without passwordless sudo: {script}"
             );
             assert!(
-                script.contains("sudo -n env HOME=/root USER=root LOGNAME=root bash -lc"),
-                "generic Ubuntu path must enter a root shell for Nix: {script}"
+                !ubuntu_user_toolchain_probe_script(&plan)
+                    .contains("sudo -n env HOME=/root USER=root LOGNAME=root bash -lc"),
+                "the devshell probe must not run as root and leave .git/config or hooks unwritable to the SSH user: {script}"
             );
             assert!(
                 script.contains(
@@ -3839,14 +4146,19 @@ fi"#
                 "generic Ubuntu path must probe Nix from the same root context: {script}"
             );
             assert!(
-                script.contains("cd '\\''/home/agent/agent-harbor'\\''"),
-                "root-context Nix probe must preserve the guest workspace: {script}"
+                script.contains("cd '/home/agent/agent-harbor'"),
+                "SSH-user Nix probe must preserve the guest workspace: {script}"
             );
             assert!(
                 script.contains(
-                    "nix --extra-experimental-features '\\''nix-command flakes'\\'' develop '\\''path:/home/agent/agent-harbor#ci'\\''"
+                    "nix --extra-experimental-features 'nix-command flakes' develop 'path:/home/agent/agent-harbor#ci'"
                 ),
-                "root-context toolchain probe must use the project CI devshell: {script}"
+                "SSH-user toolchain probe must use the project CI devshell: {script}"
+            );
+            assert!(
+                ubuntu_post_sync_preflight_script(&plan)
+                    .starts_with("set -euo pipefail\nfuse_failure_marker="),
+                "the production Ubuntu post-sync probe must validate FUSE before entering the devshell"
             );
         }
 
@@ -3861,10 +4173,37 @@ fi"#
             );
             assert!(
                 script.contains(
-                    "nix --extra-experimental-features '\\''nix-command flakes'\\'' develop '\\''path:/home/agent/agent-harbor#ci'\\''"
+                    "nix --extra-experimental-features 'nix-command flakes' develop 'path:/home/agent/agent-harbor#ci'"
                 ),
                 "primed Ubuntu path must still verify the full CI devshell: {script}"
             );
+        }
+
+        #[test]
+        fn every_linux_guest_path_runs_non_root_fuse_preflight() {
+            let (_ws, plan) = test_plan_for_guest_scripts();
+
+            for vm_package in [
+                AH_TEST_GUEST_PACKAGE,
+                GENERIC_NIX_UBUNTU_PACKAGE,
+                PRIMED_NIX_UBUNTU_CI_PACKAGE,
+                "custom-linux-vm-package",
+            ] {
+                let wait_script = toolchain_wait_script(vm_package, &plan, 90);
+                assert!(
+                    wait_script.contains("AH_TEST_IN_VM_FUSE_PREFLIGHT_FAILED")
+                        && wait_script.contains("AH_TEST_IN_VM_FUSE_PREFLIGHT_OK")
+                        && wait_script.contains("fuse_uid=$(id -u)")
+                        && wait_script.contains("exec 9<>\"$fuse_device\""),
+                    "{vm_package} must fail closed unless the SSH user can open the real FUSE device: {wait_script}"
+                );
+
+                let test_script = exec_tests_script(vm_package, &plan);
+                assert!(
+                    test_script.contains("export AH_TEST_FUSE_REQUIRED=1"),
+                    "{vm_package} must prevent the shared suite wrapper from converting FUSE failures into skips: {test_script}"
+                );
+            }
         }
 
         #[test]
@@ -3883,6 +4222,10 @@ fi"#
             assert!(
                 script.contains("export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1"),
                 "Ubuntu test command must enable nextest libtest-json output: {script}"
+            );
+            assert!(
+                script.contains("export AH_TEST_FUSE_REQUIRED=1"),
+                "Ubuntu test command must turn any shared-wrapper FUSE skip into a hard failure: {script}"
             );
             assert!(
                 script.contains("export SHELL=/bin/bash"),
@@ -3922,6 +4265,10 @@ fi"#
                 "primed Ubuntu test command must enable nextest libtest-json output: {script}"
             );
             assert!(
+                script.contains("export AH_TEST_FUSE_REQUIRED=1"),
+                "primed Ubuntu test command must turn any shared-wrapper FUSE skip into a hard failure: {script}"
+            );
+            assert!(
                 script.contains("export SHELL=/bin/bash"),
                 "primed Ubuntu test command must give bash-oriented tests a bash SHELL: {script}"
             );
@@ -3943,6 +4290,10 @@ fi"#
             assert!(
                 script.contains("export NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1"),
                 "ah-test-guest command path must enable nextest libtest-json output: {script}"
+            );
+            assert!(
+                script.contains("export AH_TEST_FUSE_REQUIRED=1"),
+                "ah-test-guest command path must turn any shared-wrapper FUSE skip into a hard failure: {script}"
             );
             assert!(
                 script.contains("'scripts/run-test-suite.sh' 'cargo' 'nextest' 'run'"),
@@ -4053,6 +4404,97 @@ mod unit_tests {
         );
         assert!(cmd.windows(2).any(|w| w == ["-p", "agentfs"]));
         assert!(!cmd.iter().any(|s| s == "--workspace"));
+    }
+
+    #[test]
+    fn guest_test_command_preserves_exact_structured_nextest_argv() {
+        let ws = tmp_workspace();
+        let config = TestIsolationConfig::new(ws.path())
+            .with_crate("agentfs-fuse-host")
+            .with_nextest_args([
+                "--features",
+                "fuse",
+                "--test",
+                "target with spaces",
+                "-E",
+                "test(negative_dentry_does_not_outlive_create)",
+                "--",
+                "literal;not-shell",
+            ]);
+
+        assert_eq!(
+            config.guest_test_command(),
+            vec![
+                "scripts/run-test-suite.sh",
+                "cargo",
+                "nextest",
+                "run",
+                "--message-format",
+                "libtest-json",
+                "-p",
+                "agentfs-fuse-host",
+                "--features",
+                "fuse",
+                "--test",
+                "target with spaces",
+                "-E",
+                "test(negative_dentry_does_not_outlive_create)",
+                "--",
+                "literal;not-shell",
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_rejects_harness_owned_nextest_output_arguments() {
+        let ws = tmp_workspace();
+        for argument in ["--profile=ci", "-Pci", "--message-format-version=0.1"] {
+            let config = TestIsolationConfig::new(ws.path())
+                .with_crate("agentfs-fuse-host")
+                .with_nextest_args([argument]);
+            let error = TestIsolationPlan::validate(config)
+                .expect_err(&format!("{argument} override must fail"));
+
+            assert!(matches!(
+                error,
+                TestIsolationError::InvalidNextestArgument { argument: ref rejected, .. }
+                    if rejected == argument
+            ));
+        }
+    }
+
+    #[test]
+    fn validate_rejects_ambiguous_duplicate_package_selection() {
+        let ws = tmp_workspace();
+        for arguments in [
+            vec!["-p", "agentfs-core"],
+            vec!["--all"],
+            vec!["--exclude=agentfs-core"],
+        ] {
+            let rejected = arguments[0];
+            let config = TestIsolationConfig::new(ws.path())
+                .with_crate("agentfs-fuse-host")
+                .with_nextest_args(arguments);
+            let error = TestIsolationPlan::validate(config)
+                .expect_err(&format!("duplicate selector {rejected} must fail"));
+
+            assert!(matches!(
+                error,
+                TestIsolationError::InvalidNextestArgument { ref argument, .. }
+                    if argument == rejected
+            ));
+        }
+    }
+
+    #[test]
+    fn validate_allows_test_binary_arguments_after_nested_separator() {
+        let ws = tmp_workspace();
+        let config = TestIsolationConfig::new(ws.path())
+            .with_crate("agentfs-fuse-host")
+            .with_nextest_args(["--", "--profile", "literal-test-value"]);
+
+        TestIsolationPlan::validate(config)
+            .expect("arguments after nextest's separator belong to the test binary");
     }
 
     #[test]

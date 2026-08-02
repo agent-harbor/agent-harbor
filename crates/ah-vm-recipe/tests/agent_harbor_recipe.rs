@@ -59,8 +59,9 @@ fn repo_root() -> PathBuf {
 fn active_fuse_allow_other_directives(text: &str) -> usize {
     text.lines()
         .filter(|line| {
-            let directive = line.split_once('#').map_or(*line, |(before, _)| before);
-            directive.trim() == "user_allow_other"
+            let trimmed = line.trim();
+            !trimmed.starts_with('#')
+                && trimmed.split_whitespace().next() == Some("user_allow_other")
         })
         .count()
 }
@@ -4520,6 +4521,153 @@ fn production_devcontainer_and_ubuntu_images_normalize_fuse_allow_other() {
             log.display()
         );
     }
+}
+
+#[test]
+fn ubuntu_test_vm_fuse_policy_normalizer_is_portable_and_idempotent() {
+    let repo = repo_root();
+    let normalizer = repo.join("nix/vm-recipes/normalize-fuse-conf.sh");
+    let temp = tempfile::tempdir().expect("create FUSE policy test directory");
+    let fuse_conf = temp.path().join("fuse.conf");
+    let first_result = temp.path().join("fuse.conf.first");
+    fs::write(
+        &fuse_conf,
+        "# distro default\n  # user_allow_other\nuser_allow_other\n  user_allow_other # duplicate\nuser_allow_other invalid-extra-token\nmount_max = 42\n",
+    )
+    .expect("write representative distro fuse.conf");
+    fs::set_permissions(&fuse_conf, fs::Permissions::from_mode(0o640))
+        .expect("set representative fuse.conf mode");
+
+    let script = format!(
+        "set -euo pipefail\nsh {normalizer:?} {fuse_conf:?}\ncp -- {fuse_conf:?} {first_result:?}\nsh {normalizer:?} {fuse_conf:?}\ncmp -- {first_result:?} {fuse_conf:?}\ncat -- {fuse_conf:?}\n"
+    );
+    let output = Command::new("bash")
+        .args(["-c", &script])
+        .output()
+        .expect("execute VM FUSE policy normalizer twice");
+    let log = write_test_log("ubuntu_test_vm_fuse_policy_normalizer", &output);
+    assert!(
+        output.status.success(),
+        "VM FUSE normalizer must be byte-idempotent; full output written to {}",
+        log.display()
+    );
+
+    let normalized = fs::read_to_string(&fuse_conf).expect("read normalized fuse.conf");
+    assert_eq!(
+        active_fuse_allow_other_directives(&normalized),
+        1,
+        "VM policy must leave exactly one active directive; see {}",
+        log.display()
+    );
+    assert!(
+        normalized.contains("  # user_allow_other")
+            && normalized.contains("mount_max = 42")
+            && normalized.ends_with("user_allow_other\n")
+            && !normalized.contains("invalid-extra-token"),
+        "VM policy must preserve comments/unrelated settings and remove all active variants; see {}",
+        log.display()
+    );
+    assert_eq!(
+        fs::metadata(&fuse_conf)
+            .expect("stat normalized fuse.conf")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o640,
+        "normalization must preserve policy file permissions; see {}",
+        log.display()
+    );
+}
+
+#[test]
+fn generated_ubuntu_test_vm_cloud_init_provisions_non_root_fuse() {
+    let repo = repo_root();
+    let selector = ".#packages.x86_64-linux.ubuntu-2404-vm-with-nix-ci.cloudInitUserData";
+    let output = Command::new("nix")
+        .args(["build", "--no-link", "--print-out-paths", selector])
+        .current_dir(&repo)
+        .output()
+        .expect("build generated Ubuntu test VM cloud-init");
+    let log = write_test_log("generated_ubuntu_test_vm_cloud_init_fuse", &output);
+    assert!(
+        output.status.success(),
+        "generated cloud-init must evaluate and build; full output written to {}",
+        log.display()
+    );
+    let cloud_init_path = PathBuf::from(
+        String::from_utf8(output.stdout.clone())
+            .expect("Nix output path is UTF-8")
+            .trim(),
+    );
+    let cloud_init = fs::read_to_string(&cloud_init_path).unwrap_or_else(|error| {
+        panic!(
+            "read generated cloud-init {}: {error}; see {}",
+            cloud_init_path.display(),
+            log.display()
+        )
+    });
+    let generated: serde_yaml::Value = serde_yaml::from_str(&cloud_init).unwrap_or_else(|error| {
+        panic!(
+            "generated cloud-init is invalid YAML: {error}; see {}",
+            log.display()
+        )
+    });
+
+    let packages = generated["packages"].as_sequence().expect("cloud-init packages");
+    assert!(
+        packages.iter().any(|package| package.as_str() == Some("fuse3")),
+        "generated image must install fuse3; see {}",
+        log.display()
+    );
+    let write_files = generated["write_files"].as_sequence().expect("cloud-init write_files");
+    let file_content = |path: &str| {
+        write_files
+            .iter()
+            .find(|entry| entry["path"].as_str() == Some(path))
+            .and_then(|entry| entry["content"].as_str())
+            .unwrap_or_else(|| panic!("generated cloud-init missing {path}; see {}", log.display()))
+    };
+    assert_eq!(
+        file_content("/usr/local/sbin/ah-normalize-fuse-conf"),
+        fs::read_to_string(repo.join("nix/vm-recipes/normalize-fuse-conf.sh"))
+            .expect("read canonical VM FUSE normalizer"),
+        "cloud-init must embed the canonical normalizer byte-for-byte; see {}",
+        log.display()
+    );
+    assert_eq!(
+        file_content("/etc/modules-load.d/agent-harbor-fuse.conf"),
+        "fuse\n"
+    );
+    assert_eq!(
+        file_content("/etc/udev/rules.d/99-agent-harbor-fuse.rules"),
+        "KERNEL==\"fuse\", MODE=\"0666\"\n"
+    );
+    let runcmd = generated["runcmd"][0][2].as_str().expect("cloud-init root runcmd script");
+    for required in [
+        "/usr/local/sbin/ah-normalize-fuse-conf /etc/fuse.conf",
+        "udevadm control --reload-rules",
+        "modprobe fuse",
+        "command -v fusermount3",
+        "test -c /dev/fuse",
+        "expected exactly one active user_allow_other directive",
+    ] {
+        assert!(
+            runcmd.contains(required),
+            "generated image initialization must contain {required:?}; see {}",
+            log.display()
+        );
+    }
+
+    let recipe_source =
+        fs::read_to_string(repo.join("nix/vm-recipes/default.nix")).expect("read VM recipe source");
+    assert!(
+        recipe_source.contains("cp ${cloudInitUserData} \"$user_data\"")
+            && recipe_source
+                .contains("cloud-localds \"$out/seed.iso\" \"$user_data\" \"$meta_data\"")
+            && recipe_source.contains("cp \"$user_data\" \"$out/cloud-init/user-data\""),
+        "the tested cloud-init must be the exact seed/image input and remain inspectable in the package; see {}",
+        log.display()
+    );
 }
 
 #[test]

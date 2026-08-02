@@ -425,10 +425,55 @@ shallow superproject, working `git status`, initialized recursive submodules,
 run-specific QEMU process, SSH listener, result symlink, or runtime child
 artifact, and `virsh list --all` remained empty.
 
-This validates the isolated Git source-state path, not the complete workspace
-suite. The cached guest still reported that FUSE `user_allow_other` was not
-enabled, so FUSE-dependent AgentFS coverage remains a separate, non-capacity
-gate.
+That run validated the isolated Git source-state path, not the complete
+workspace suite. It also exposed that the then-cached Ubuntu image did not
+enable FUSE `user_allow_other`; the guest wrapper exported
+`AH_TEST_FUSE_UNAVAILABLE` and omitted the FUSE-dependent AgentFS coverage.
+
+The guest-FUSE follow-up closed that gate on 2026-08-02. The immutable Ubuntu
+test-VM recipe now installs `fuse3`, loads the kernel module, gives non-root
+users read/write access to `/dev/fuse`, and runs the checked-in idempotent
+`nix/vm-recipes/normalize-fuse-conf.sh`. That normalizer preserves unrelated
+and commented settings while reducing all active `user_allow_other` variants
+to one canonical line. The NixOS test guest continues to use
+`programs.fuse.userAllowOther = true`; generated-image tests require both paths
+to evaluate to exactly one active directive. The Ubuntu Docker recipes retain
+their existing equivalent normalizers because their supported direct-build
+contract uses directory-local Docker contexts that cannot import a helper from
+`nix/vm-recipes/`.
+
+`just test-in-vm` now treats non-root FUSE as part of every real Linux guest's
+contract. Before entering the project devshell, the SSH user must be non-root,
+resolve `fusermount3`, see a character device at `/dev/fuse`, have read/write
+permission, successfully open it read/write, and observe exactly one active
+policy directive. Failure exits the run instead of exporting a skip reason.
+The guest test wrapper additionally receives `AH_TEST_FUSE_REQUIRED=1`, so its
+general-purpose host detection cannot turn a later FUSE regression into a
+tracked skip. The optional crate selector remains positional; exact cargo
+nextest arguments are passed after `--`. Package-selection and output/profile
+overrides are rejected before VM creation because the harness owns the package
+scope and deterministic JUnit configuration. For example:
+
+```console
+just test-in-vm agentfs-fuse-host -- --features fuse \
+  --test cargo_like_concurrency_tests \
+  -E 'test(negative_dentry_does_not_outlive_create)'
+```
+
+The corrected x86_64 KVM/QEMU acceptance was run as `ah-test-2088421` through
+the production `libvirt` selector and rebuilt `ubuntu-2404-vm-with-nix-ci`
+package. Its retained diagnostic
+`target/test-in-vm/diagnostics/ah-test-2088421-2088421-1785645430925671921.log`
+records
+`AH_TEST_IN_VM_FUSE_PREFLIGHT_OK uid=1000 device=/dev/fuse active_user_allow_other=1`
+before devshell initialization. The selected test mounted AgentFS FUSE as that
+user and completed 200 negative-lookup, cross-thread create, and read-back
+iterations. Retained JUnit
+`target/test-in-vm/acceptance/guest-fuse-final-20260802T0435.junit.xml` reports the
+resource guard and real FUSE test as two passes, with zero failures, errors,
+disabled cases, or skipped cases. Teardown removed the run's mount, QEMU
+process, SSH listener on port 44119, runtime child, and result link; the
+diagnostic ends with `runtime artifacts reclaimed`.
 
 **Host-side responsiveness benchmark.** The probe used the
 `/usr/bin/time -p sh -c 'yes | head -c 100M >/dev/null'` formulation

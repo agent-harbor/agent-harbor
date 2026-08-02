@@ -99,6 +99,18 @@ ah_fuse_skip() {
   return 1
 }
 
+# Return 70 when a purpose-built caller requires FUSE but the shared detector
+# found a reason that would normally produce a tracked skip. General host
+# workflows leave AH_TEST_FUSE_REQUIRED unset and retain their existing skip
+# behavior; VM acceptance paths set it after their stricter device preflight.
+ah_require_fuse_if_requested() {
+  if [ "${AH_TEST_FUSE_REQUIRED:-0}" = "1" ] && [ -n "${AH_TEST_FUSE_UNAVAILABLE:-}" ]; then
+    echo "ERROR: AH_TEST_FUSE_REQUIRED=1 but FUSE preflight reported: ${AH_TEST_FUSE_UNAVAILABLE}" >&2
+    return 70
+  fi
+  return 0
+}
+
 # Run detection on source so `AH_TEST_FUSE_UNAVAILABLE` is populated for the
 # caller's environment immediately.
 ah_detect_fuse

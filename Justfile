@@ -872,6 +872,7 @@ test-platform-pg *args:
 # USAGE:
 #   just test-in-vm            # Rust workspace suite, inside the guest
 #   just test-in-vm agentfs    # one crate, inside the guest
+#   just test-in-vm agentfs-fuse-host -- --features fuse --test cargo_like_concurrency_tests
 #
 # OUTPUT. The harness pulls the guest's JUnit XML back to
 # `target/nextest/test-in-vm/junit.xml` — the same shape every other
@@ -885,7 +886,9 @@ test-platform-pg *args:
 
 # Run the AH test suite inside the M34 NixOS guest. Pass a crate name as
 # the first positional arg to scope the run to one crate; omit it to run
-# the workspace.
+# the workspace. Arguments after `--` are forwarded one-for-one to
+# `cargo nextest run` without shell re-parsing.
+[positional-arguments]
 test-in-vm *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -926,11 +929,12 @@ test-in-vm *args:
         --workspace "{{root-dir}}" \
         --junit "$junit_path" \
         "${backend_args[@]}" \
-        {{args}}
+        "$@"
 
 # Smoke-test the test-isolation harness with the in-memory mock backend.
 # This does not run the AH suite and must not be counted as full-suite
 # verification.
+[positional-arguments]
 test-in-vm-smoke *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -945,7 +949,7 @@ test-in-vm-smoke *args:
         --junit "$junit_path" \
         --backend mock \
         --allow-mock-smoke \
-        {{args}}
+        "$@"
 
 # Convenience aliases for the M36 verification probes — each scopes
 # `just test-in-vm` to a single, named crate (matches the M36 verification
@@ -1028,8 +1032,9 @@ prepare-dev-vm *args:
 # Validate the test-isolation plan without spawning any backend. Use
 # this to check your --vcpus / --ram-mib / --workspace combinations
 # before kicking off a real run.
+[positional-arguments]
 test-in-vm-dry-run *args:
-    cargo run -q -p ah-harness-vm --bin ah-harness-vm-test -- test-in-vm --dry-run {{args}}
+    cargo run -q -p ah-harness-vm --bin ah-harness-vm-test -- test-in-vm --dry-run "$@"
 
 # Broad compatibility alias. Prefer invoking the concrete suite target
 # directly during development (`just test-rust`, `just webui-test-all`,

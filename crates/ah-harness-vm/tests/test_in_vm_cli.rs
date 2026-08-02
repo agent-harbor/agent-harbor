@@ -67,9 +67,18 @@ where
 }
 
 fn run_just_test_in_vm_with_env(envs: &[(&str, &str)]) -> Output {
+    run_just_test_in_vm_args_with_env(std::iter::empty::<&str>(), envs)
+}
+
+fn run_just_test_in_vm_args_with_env<I, S>(args: I, envs: &[(&str, &str)]) -> Output
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let mut command = Command::new("just");
     command
         .arg("test-in-vm")
+        .args(args)
         .current_dir(workspace_root())
         // The recipe guard is intentionally before any cargo invocation. These
         // markers keep scripts/nix-env.sh from entering the flake dev shell so
@@ -382,6 +391,280 @@ fn test_in_vm_dry_run_still_succeeds_without_backend() {
         !junit.exists(),
         "dry run should not create a JUnit file at {}",
         junit.display(),
+    );
+}
+
+#[test]
+fn test_in_vm_dry_run_preserves_exact_nextest_arguments_after_separator() {
+    let ws = tempfile::tempdir().expect("workspace");
+    let output = run_harness([
+        OsStr::new("test-in-vm"),
+        OsStr::new("--workspace"),
+        ws.path().as_os_str(),
+        OsStr::new("--dry-run"),
+        OsStr::new("agentfs-fuse-host"),
+        OsStr::new("--"),
+        OsStr::new("--features"),
+        OsStr::new("fuse"),
+        OsStr::new("--test"),
+        OsStr::new("target with spaces"),
+        OsStr::new("-E"),
+        OsStr::new("test(negative_dentry_does_not_outlive_create)"),
+        OsStr::new("--help"),
+    ]);
+    let log_path = write_command_log("dry-run-nextest-argv", &output);
+
+    assert_status(&output, 0, &log_path);
+    let out = stdout(&output);
+    assert!(
+        out.contains(
+            "guest-cmd: 'scripts/run-test-suite.sh' 'cargo' 'nextest' 'run' '--message-format' 'libtest-json' '-p' 'agentfs-fuse-host' '--features' 'fuse' '--test' 'target with spaces' '-E' 'test(negative_dentry_does_not_outlive_create)' '--help'"
+        ),
+        "dry run must show every nextest argv element in order; full command log: {}",
+        log_path.display()
+    );
+}
+
+#[test]
+fn test_in_vm_rejects_empty_nextest_separator() {
+    let ws = tempfile::tempdir().expect("workspace");
+    let output = run_harness([
+        OsStr::new("test-in-vm"),
+        OsStr::new("--workspace"),
+        ws.path().as_os_str(),
+        OsStr::new("--dry-run"),
+        OsStr::new("--"),
+    ]);
+    let log_path = write_command_log("empty-nextest-separator", &output);
+
+    assert_status(&output, 2, &log_path);
+    assert!(
+        stderr(&output).contains("must be followed by at least one nextest argument"),
+        "bare separator must be rejected before any VM work; full command log: {}",
+        log_path.display()
+    );
+}
+
+#[test]
+fn test_in_vm_requires_separator_before_nextest_flags() {
+    let ws = tempfile::tempdir().expect("workspace");
+    let output = run_harness([
+        OsStr::new("test-in-vm"),
+        OsStr::new("--workspace"),
+        ws.path().as_os_str(),
+        OsStr::new("--dry-run"),
+        OsStr::new("agentfs-fuse-host"),
+        OsStr::new("--features"),
+        OsStr::new("fuse"),
+    ]);
+    let log_path = write_command_log("nextest-flag-without-separator", &output);
+
+    assert_status(&output, 2, &log_path);
+    assert!(
+        stderr(&output).contains("pass cargo-nextest arguments after `--`"),
+        "ambiguous flag must explain the structured boundary; full command log: {}",
+        log_path.display()
+    );
+}
+
+#[test]
+fn test_in_vm_rejects_conflicting_package_selectors() {
+    let ws = tempfile::tempdir().expect("workspace");
+    let output = run_harness([
+        OsStr::new("test-in-vm"),
+        OsStr::new("--workspace"),
+        ws.path().as_os_str(),
+        OsStr::new("--dry-run"),
+        OsStr::new("agentfs-fuse-host"),
+        OsStr::new("--"),
+        OsStr::new("-p"),
+        OsStr::new("agentfs-core"),
+    ]);
+    let log_path = write_command_log("conflicting-package-selectors", &output);
+
+    assert_status(&output, 3, &log_path);
+    assert!(
+        stderr(&output).contains("the harness owns package selection"),
+        "ambiguous package selection must fail validation; full command log: {}",
+        log_path.display()
+    );
+}
+
+#[test]
+fn test_in_vm_rejects_nextest_package_selector_against_implicit_workspace() {
+    let ws = tempfile::tempdir().expect("workspace");
+    let output = run_harness([
+        OsStr::new("test-in-vm"),
+        OsStr::new("--workspace"),
+        ws.path().as_os_str(),
+        OsStr::new("--dry-run"),
+        OsStr::new("--"),
+        OsStr::new("--package=agentfs-core"),
+    ]);
+    let log_path = write_command_log("package-selector-against-workspace", &output);
+
+    assert_status(&output, 3, &log_path);
+    assert!(
+        stderr(&output)
+            .contains("use the optional positional crate selector or omit it for the workspace"),
+        "implicit workspace selection must not be combined with a second package surface; full command log: {}",
+        log_path.display()
+    );
+}
+
+#[test]
+fn test_in_vm_rejects_package_and_profile_aliases_owned_by_harness() {
+    let ws = tempfile::tempdir().expect("workspace");
+    for (argument, expected) in [
+        ("--all", "the harness owns package selection"),
+        (
+            "--exclude=agentfs-core",
+            "the harness owns package selection",
+        ),
+        (
+            "-Pci",
+            "the harness owns nextest output/profile configuration",
+        ),
+        (
+            "--message-format-version=0.1",
+            "the harness owns nextest output/profile configuration",
+        ),
+    ] {
+        let output = run_harness([
+            OsStr::new("test-in-vm"),
+            OsStr::new("--workspace"),
+            ws.path().as_os_str(),
+            OsStr::new("--dry-run"),
+            OsStr::new("agentfs-fuse-host"),
+            OsStr::new("--"),
+            OsStr::new(argument),
+        ]);
+        let log_path = write_command_log(
+            &format!("owned-nextest-alias-{}", argument.replace(['-', '='], "_")),
+            &output,
+        );
+
+        assert_status(&output, 3, &log_path);
+        assert!(
+            stderr(&output).contains(expected),
+            "{argument} must not override harness-owned selection/output; full command log: {}",
+            log_path.display()
+        );
+    }
+}
+
+#[test]
+fn required_fuse_mode_turns_shared_detector_skip_reason_into_exit_70() {
+    let root = workspace_root();
+    let detector = root.join("scripts/lib/detect-fuse.sh");
+    let output = Command::new("bash")
+        .args([
+            OsStr::new("-c"),
+            OsStr::new(
+                "set -euo pipefail\n. \"$1\"\nexport AH_TEST_FUSE_REQUIRED=1\nexport AH_TEST_FUSE_UNAVAILABLE='forced unavailable reason'\nah_require_fuse_if_requested\n",
+            ),
+            OsStr::new("required-fuse-test"),
+            detector.as_os_str(),
+        ])
+        .output()
+        .expect("execute mandatory FUSE helper");
+    let log_path = write_command_log("required-fuse-exit-70", &output);
+
+    assert_status(&output, 70, &log_path);
+    assert!(
+        stderr(&output).contains(
+            "AH_TEST_FUSE_REQUIRED=1 but FUSE preflight reported: forced unavailable reason"
+        ),
+        "mandatory mode must report the underlying skip reason; full command log: {}",
+        log_path.display()
+    );
+    let wrapper = fs::read_to_string(root.join("scripts/run-test-suite.sh"))
+        .expect("read shared test wrapper");
+    assert!(
+        wrapper.contains("ah_require_fuse_if_requested || exit $?"),
+        "the production suite wrapper must invoke the executable fail-closed helper; full command log: {}",
+        log_path.display()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn just_test_in_vm_forwards_shell_metacharacters_as_literal_argv() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().expect("fake cargo directory");
+    let fake_cargo = temp.path().join("cargo");
+    let argv_log = temp.path().join("cargo-argv.bin");
+    let sentinel = temp.path().join("shell-injection-sentinel");
+    fs::write(
+        &fake_cargo,
+        "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\0' \"$@\" >\"$AH_FAKE_CARGO_ARGV_LOG\"\n",
+    )
+    .expect("write fake cargo");
+    fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755))
+        .expect("make fake cargo executable");
+    let inherited_path = std::env::var("PATH").expect("PATH");
+    let path = format!("{}:{inherited_path}", temp.path().display());
+    let payload = format!("fuse; touch {}", sentinel.display());
+    let output = run_just_test_in_vm_args_with_env(
+        [
+            "agentfs-fuse-host",
+            "--",
+            "--features",
+            payload.as_str(),
+            "--test",
+            "target with spaces",
+        ],
+        &[
+            ("AH_TEST_IN_VM_BACKEND", "libvirt"),
+            (
+                "AH_FAKE_CARGO_ARGV_LOG",
+                argv_log.to_str().expect("UTF-8 log path"),
+            ),
+            ("PATH", &path),
+        ],
+    );
+    let log_path = write_command_log("just-literal-argv", &output);
+
+    assert_status(&output, 0, &log_path);
+    assert!(
+        !sentinel.exists(),
+        "metacharacters must not execute in the Just shell; full command log: {}",
+        log_path.display()
+    );
+    let actual: Vec<String> = fs::read(&argv_log)
+        .expect("read fake cargo argv")
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+        .map(|field| String::from_utf8(field.to_vec()).expect("UTF-8 cargo argv"))
+        .collect();
+    let root = workspace_root();
+    assert_eq!(
+        actual,
+        vec![
+            "run".to_string(),
+            "-q".to_string(),
+            "-p".to_string(),
+            "ah-harness-vm".to_string(),
+            "--bin".to_string(),
+            "ah-harness-vm-test".to_string(),
+            "--".to_string(),
+            "test-in-vm".to_string(),
+            "--workspace".to_string(),
+            root.display().to_string(),
+            "--junit".to_string(),
+            root.join("target/nextest/test-in-vm/junit.xml").display().to_string(),
+            "--backend".to_string(),
+            "libvirt".to_string(),
+            "agentfs-fuse-host".to_string(),
+            "--".to_string(),
+            "--features".to_string(),
+            payload,
+            "--test".to_string(),
+            "target with spaces".to_string(),
+        ],
+        "Just must preserve exact argv boundaries; full command log: {}",
+        log_path.display()
     );
 }
 

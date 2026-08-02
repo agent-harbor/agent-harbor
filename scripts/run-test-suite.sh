@@ -356,6 +356,13 @@ probe_fuse_allow_other_linux() {
 
 probe_fuse_allow_other_linux
 
+# Purpose-built Linux guests promise real FUSE coverage. Their harness sets
+# this opt-in after independently proving that the non-root SSH user can open
+# /dev/fuse and that exactly one user_allow_other directive is active. Preserve
+# the general host wrapper's tracked-skip behavior unless that explicit guest
+# contract is present.
+ah_require_fuse_if_requested || exit $?
+
 # ── Resource limits via cgroups ───────────────────────────────────────────
 # Wrap execution in a systemd transient scope to cap memory.  Gracefully
 # falls back to running without limits when systemd-run is not available

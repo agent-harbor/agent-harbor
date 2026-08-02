@@ -543,9 +543,11 @@ fn ci_primed_ubuntu_recipe_embeds_concrete_devshell_closure_layer() {
         recipe_path.display()
     );
     assert!(
-        recipe.contains("cat > \"$user_data\" <<'EOF'")
-            && recipe.contains("sed -i \"s|@SSH_PUBLIC_KEY@|$ssh_public_key|\" \"$user_data\""),
-        "{} must quote the cloud-init user-data heredoc so guest shell substitutions do not run during the Nix build",
+        recipe.contains("cloudInitUserData = pkgs.writeText")
+            && recipe.contains("cp ${cloudInitUserData} \"$user_data\"")
+            && recipe.contains("sed -i \"s|@SSH_PUBLIC_KEY@|$ssh_public_key|\" \"$user_data\"")
+            && recipe.contains("cp \"$user_data\" \"$out/cloud-init/user-data\""),
+        "{} must render cloud-init as an immutable Nix input before substituting the SSH key, without evaluating guest shell substitutions during the image build",
         recipe_path.display()
     );
     assert!(

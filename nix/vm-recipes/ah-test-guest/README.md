@@ -17,6 +17,30 @@ that work and for the downstream `just test-in-vm` Justfile target
 See the Multi-OS-VM-Automation-Campaign milestone file in
 `reprobuild-specs/` for the full Phase-C context.
 
+## Current `test-in-vm` selection
+
+On x86_64 Linux, `just test-in-vm` defaults to the top-level
+`ubuntu-2404-vm-with-nix-ci` package from `nix/vm-recipes/default.nix`.
+That reusable Ubuntu image contains the CI devshell closure and an immutable
+cloud-init seed which installs `fuse3`, loads `/dev/fuse`, grants the non-root
+`agent` user read/write device access, and normalizes `/etc/fuse.conf` to
+exactly one active `user_allow_other` directive. The NixOS guest described
+below provides the equivalent policy through
+`programs.fuse.userAllowOther = true`.
+
+Every real Linux `test-in-vm` run checks that FUSE contract as the SSH user and
+fails before tests when it is not usable. A crate remains the optional first
+argument. Additional cargo-nextest arguments must follow `--` so their argv
+boundaries are preserved without shell evaluation. The harness rejects
+package-selection and output/profile options because it owns the package scope
+and deterministic JUnit configuration:
+
+```console
+just test-in-vm agentfs-fuse-host -- --features fuse \
+  --test cargo_like_concurrency_tests \
+  -E 'test(negative_dentry_does_not_outlive_create)'
+```
+
 ## What's inside
 
 The NixOS configuration in [`configuration.nix`](./configuration.nix)
