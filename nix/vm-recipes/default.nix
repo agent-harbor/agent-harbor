@@ -28,7 +28,11 @@
       isX86_64Linux = pkgs.stdenv.hostPlatform.system == "x86_64-linux";
       ahTestVmCpus = 8;
       ahTestVmMemoryMiB = 16384;
-      ahTestVmDiskSize = "160G";
+      # Layer-3 remains a sparse 160 GiB reusable base. The test-in-vm
+      # harness creates an owned, sparse 320 GiB per-run overlay and expands
+      # the guest filesystem before compilation.
+      ahTestVmBaseDiskSize = "160G";
+      ahTestVmRuntimeDiskMiB = 327680;
       indentGuestScript =
         text:
         lib.concatMapStringsSep "\n" (line: if line == "" then "" else "      ${line}") (
@@ -399,7 +403,7 @@
         sshPort = 2224;
         memory = ahTestVmMemoryMiB;
         cpus = ahTestVmCpus;
-        diskSize = ahTestVmDiskSize;
+        diskSize = ahTestVmBaseDiskSize;
         installNix = false;
       };
 
@@ -456,7 +460,7 @@
             chmod 644 "$out/disk.qcow2"
             ${lib.optionalString ciDevshellPrimed ''
               echo "Baking Agent Harbor CI devshell closure into disk.qcow2..."
-              qemu-img resize -f qcow2 "$out/disk.qcow2" ${ahTestVmDiskSize}
+              qemu-img resize -f qcow2 "$out/disk.qcow2" ${ahTestVmBaseDiskSize}
               root_partition="$(
                 virt-filesystems -a "$out/disk.qcow2" --filesystems --long \
                   | awk '$2 == "filesystem" && $3 == "ext4" && $4 == "cloudimg-rootfs" { print $1; exit }'
@@ -607,7 +611,7 @@
                   cat > /etc/profile.d/ah-test-guest.sh <<'PROFILE'
                   export AH_TEST_GUEST_VCPUS=${toString ahTestVmCpus}
                   export AH_TEST_GUEST_MEMORY_MIB=${toString ahTestVmMemoryMiB}
-                  export AH_TEST_GUEST_DISK_MIB=163840
+                  export AH_TEST_GUEST_DISK_MIB=${toString ahTestVmRuntimeDiskMiB}
                   export AH_TEST_RECOMMENDED_TEST_THREADS=4
                   PROFILE
                   chmod 0644 /etc/profile.d/ah-test-guest.sh

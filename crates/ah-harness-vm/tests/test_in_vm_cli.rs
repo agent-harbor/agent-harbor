@@ -31,6 +31,7 @@ where
     Command::new(harness_bin())
         .args(args)
         .env_remove("AH_TEST_IN_VM_ALLOW_MOCK")
+        .env_remove("AH_TEST_IN_VM_RUNTIME_ROOT")
         .output()
         .expect("run ah-harness-vm-test")
 }
@@ -43,6 +44,7 @@ where
     Command::new(harness_bin())
         .args(args)
         .env("AH_TEST_IN_VM_ALLOW_MOCK", "1")
+        .env_remove("AH_TEST_IN_VM_RUNTIME_ROOT")
         .output()
         .expect("run ah-harness-vm-test")
 }
@@ -56,7 +58,8 @@ where
     command
         .args(args)
         .env_remove("AH_TEST_IN_VM_ALLOW_MOCK")
-        .env_remove("AH_TEST_IN_VM_PACKAGE");
+        .env_remove("AH_TEST_IN_VM_PACKAGE")
+        .env_remove("AH_TEST_IN_VM_RUNTIME_ROOT");
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -371,9 +374,55 @@ fn test_in_vm_dry_run_still_succeeds_without_backend() {
         log_path.display(),
     );
     assert!(
+        stdout(&output).contains("disk_gib=320"),
+        "dry run must expose the bounded workstation disk default; full command log: {}",
+        log_path.display(),
+    );
+    assert!(
         !junit.exists(),
         "dry run should not create a JUnit file at {}",
         junit.display(),
+    );
+}
+
+#[test]
+fn test_in_vm_dry_run_rejects_disk_above_profile_ceiling() {
+    let ws = tempfile::tempdir().expect("workspace");
+    let output = run_harness([
+        OsStr::new("test-in-vm"),
+        OsStr::new("--workspace"),
+        ws.path().as_os_str(),
+        OsStr::new("--disk-gib"),
+        OsStr::new("321"),
+        OsStr::new("--dry-run"),
+    ]);
+    let log_path = write_command_log("disk-cap-rejection", &output);
+    assert_status(&output, 3, &log_path);
+    assert!(
+        stderr(&output).contains("disk_gib=321") && stderr(&output).contains("disk_gib=320"),
+        "cap rejection must report requested and maximum virtual sizes; full command log: {}",
+        log_path.display()
+    );
+}
+
+#[test]
+fn test_in_vm_dry_run_rejects_underprovisioned_full_suite_disk() {
+    let ws = tempfile::tempdir().expect("workspace");
+    let output = run_harness([
+        OsStr::new("test-in-vm"),
+        OsStr::new("--workspace"),
+        ws.path().as_os_str(),
+        OsStr::new("--disk-gib"),
+        OsStr::new("319"),
+        OsStr::new("--dry-run"),
+    ]);
+    let log_path = write_command_log("full-suite-disk-floor", &output);
+    assert_status(&output, 3, &log_path);
+    let err = stderr(&output);
+    assert!(
+        err.contains("full-suite") && err.contains("minimum of 320 GiB"),
+        "full-suite floor rejection must be actionable; full command log: {}",
+        log_path.display()
     );
 }
 

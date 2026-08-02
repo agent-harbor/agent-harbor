@@ -78,10 +78,11 @@ use tracing::{debug, info, warn};
 /// Hard upper bound on resources the harness will request from a VM
 /// backend, regardless of caller-supplied overrides.
 ///
-/// These mirror the defaults baked into the M34 NixOS guest image (8
-/// vCPU / 16 GiB RAM / 160 GiB disk) so the in-process validator + the
-/// guest's `/etc/profile` env vars (`AH_TEST_GUEST_VCPUS`,
-/// `AH_TEST_GUEST_RAM_GIB`, `AH_TEST_GUEST_DISK_GIB`) cannot disagree.
+/// CPU and RAM mirror the M34 base image. Disk is different by design: the
+/// reusable image remains a sparse 160 GiB layer, while each full-suite run
+/// receives a bounded 320 GiB sparse overlay. This keeps the cached layer
+/// compact without retaining the 160 GiB runtime ceiling that exhausted the
+/// guest during the 2026-08-01 clean Rust build.
 ///
 /// The M37 host-starvation guard tightens these on a per-host-class
 /// basis via the per-host parameter files (laptop / workstation /
@@ -95,7 +96,42 @@ pub const M34_MAX_VCPUS: u32 = 8;
 pub const M34_MAX_RAM_MIB: u32 = 16 * 1024;
 
 /// Maximum guest disk in gibibytes that [`ResourceCaps`] will accept.
-pub const M34_MAX_DISK_GIB: u32 = 160;
+pub const M34_MAX_DISK_GIB: u32 = 320;
+
+/// Workstation default virtual disk size for a full-suite run.
+pub const M34_DEFAULT_DISK_GIB: u32 = 320;
+
+/// Virtual size of the reusable VM image layer before a per-run overlay.
+pub const M34_BASE_IMAGE_DISK_GIB: u32 = 160;
+
+/// Smallest supported virtual disk for the complete AH test suite.
+///
+/// The former 160 GiB profile reached 100% after the clean Rust compilation,
+/// before Yarn could initialize. The 320 GiB profile is deliberately bounded
+/// and leaves enough room for the platform and WebUI phases plus diagnostics.
+pub const FULL_SUITE_MIN_DISK_GIB: u32 = 320;
+
+/// Minimum formatted root-filesystem size accepted by the in-guest preflight.
+/// Filesystem metadata means a 320 GiB block device exposes slightly less than
+/// 320 GiB through `df`.
+pub const FULL_SUITE_MIN_TOTAL_GIB: u64 = 300;
+
+/// Minimum free root-filesystem capacity before expensive compilation begins.
+pub const FULL_SUITE_MIN_FREE_GIB: u64 = 240;
+
+/// Expected physical growth of a clean full-suite qcow2 overlay.
+///
+/// The failed 160 GiB run demonstrated that the workload can consume that
+/// complete writable budget; another 64 GiB covers the platform/WebUI phases
+/// and diagnostics. This conservative envelope is intentionally lower than the
+/// virtual ceiling: qcow2 is sparse, and the host guard budgets projected
+/// writes rather than reserving the complete virtual address space.
+pub const FULL_SUITE_EXPECTED_HOST_GROWTH_GIB: u64 = 224;
+
+/// Host capacity retained after the expected qcow2 growth.
+pub const HOST_STORAGE_RESERVE_GIB: u64 = 64;
+
+const GIB: u64 = 1024 * 1024 * 1024;
 
 /// How the host's filesystem (the AH working copy on the host running
 /// the harness) is exposed to the guest VM.
@@ -107,15 +143,14 @@ pub const M34_MAX_DISK_GIB: u32 = 160;
 /// host-writable-fs refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostFsExposure {
-    /// No host filesystem visible inside the guest. Source tree is
-    /// shipped via Mutagen alpha→beta sync into the guest's
-    /// `/home/agent/agent-harbor` location. This is the only safe mode
-    /// and the only one we recommend.
+    /// No host filesystem is visible inside the guest. The legacy variant name
+    /// predates the production local-QEMU driver, which materializes a one-way
+    /// archive containing only VCS-tracked files and their current dirty
+    /// contents at `/home/agent/agent-harbor`.
     ///
-    /// The guest *can* see files originating from the host — they were
-    /// copied in — but it cannot mutate the host's copy because there
-    /// is no shared mount: Mutagen propagates beta-side edits back to
-    /// the alpha side as a separate, observable sync operation.
+    /// The guest can see the copied source but cannot mutate the host copy:
+    /// there is no shared mount and the production transfer has no guest-to-host
+    /// writeback path.
     MutagenOnly,
     /// Host directory is bind-mounted (or virtio-fs / 9p / NFS /
     /// `tart mount`'d) into the guest read-only. Some debugging
@@ -172,7 +207,7 @@ impl Default for ResourceCaps {
         Self {
             vcpus: M34_MAX_VCPUS,
             ram_mib: M34_MAX_RAM_MIB,
-            disk_gib: M34_MAX_DISK_GIB,
+            disk_gib: M34_DEFAULT_DISK_GIB,
         }
     }
 }
@@ -193,6 +228,131 @@ impl ResourceCaps {
     }
 }
 
+/// Host-side physical-storage budget for one sparse VM run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostStorageBudget {
+    /// Physical growth expected from the writable qcow2 layers.
+    pub expected_growth_bytes: u64,
+    /// Free capacity that must remain available to the host.
+    pub reserve_bytes: u64,
+}
+
+impl HostStorageBudget {
+    /// Total free bytes required before VM preparation starts.
+    pub fn required_available_bytes(self) -> u64 {
+        self.expected_growth_bytes.saturating_add(self.reserve_bytes)
+    }
+}
+
+/// Host free-space refusal returned before a VM package is built or launched.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error(
+    "insufficient host storage for sparse test VM: available={available_bytes} bytes, required={required_bytes} bytes (expected qcow2 growth={expected_growth_bytes} bytes plus host reserve={reserve_bytes} bytes)"
+)]
+pub struct HostStorageCapacityError {
+    /// Free bytes reported by the filesystem that will hold writable layers.
+    pub available_bytes: u64,
+    /// Total required bytes.
+    pub required_bytes: u64,
+    /// Expected physical qcow2 growth component.
+    pub expected_growth_bytes: u64,
+    /// Host reserve component.
+    pub reserve_bytes: u64,
+}
+
+/// Capacity thresholds checked inside the guest before compilation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestCapacityRequirement {
+    /// Minimum formatted root-filesystem size.
+    pub min_total_bytes: u64,
+    /// Minimum free bytes on the root filesystem.
+    pub min_free_bytes: u64,
+}
+
+/// In-guest capacity refusal produced by the testable boundary validator.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error(
+    "guest capacity preflight failed: total={total_bytes} bytes (minimum {min_total_bytes}), free={free_bytes} bytes (minimum {min_free_bytes})"
+)]
+pub struct GuestCapacityError {
+    /// Formatted root-filesystem bytes reported by `df`.
+    pub total_bytes: u64,
+    /// Free root-filesystem bytes reported by `df`.
+    pub free_bytes: u64,
+    /// Required formatted size.
+    pub min_total_bytes: u64,
+    /// Required free capacity.
+    pub min_free_bytes: u64,
+}
+
+/// Return the host physical-storage budget for a test-isolation config.
+///
+/// A focused package run scales the expected write budget down with its
+/// requested virtual disk. A full workspace run uses the measured workstation
+/// high-water budget while retaining a fixed host reserve.
+pub fn host_storage_budget(config: &TestIsolationConfig) -> HostStorageBudget {
+    let expected_growth_gib = if config.crate_selector.is_none() {
+        FULL_SUITE_EXPECTED_HOST_GROWTH_GIB
+    } else {
+        u64::from(config.caps.disk_gib)
+            .saturating_sub(u64::from(M34_BASE_IMAGE_DISK_GIB))
+            .clamp(16, 64)
+    };
+    HostStorageBudget {
+        expected_growth_bytes: expected_growth_gib.saturating_mul(GIB),
+        reserve_bytes: HOST_STORAGE_RESERVE_GIB.saturating_mul(GIB),
+    }
+}
+
+/// Validate host free bytes against a physical-growth budget.
+pub fn validate_host_storage_available(
+    available_bytes: u64,
+    budget: HostStorageBudget,
+) -> Result<(), HostStorageCapacityError> {
+    let required_bytes = budget.required_available_bytes();
+    if available_bytes < required_bytes {
+        return Err(HostStorageCapacityError {
+            available_bytes,
+            required_bytes,
+            expected_growth_bytes: budget.expected_growth_bytes,
+            reserve_bytes: budget.reserve_bytes,
+        });
+    }
+    Ok(())
+}
+
+/// Return the guest filesystem thresholds for a test-isolation config.
+pub fn guest_capacity_requirement(config: &TestIsolationConfig) -> GuestCapacityRequirement {
+    if config.crate_selector.is_none() {
+        GuestCapacityRequirement {
+            min_total_bytes: FULL_SUITE_MIN_TOTAL_GIB.saturating_mul(GIB),
+            min_free_bytes: FULL_SUITE_MIN_FREE_GIB.saturating_mul(GIB),
+        }
+    } else {
+        GuestCapacityRequirement {
+            min_total_bytes: 140_u64.saturating_mul(GIB),
+            min_free_bytes: 24_u64.saturating_mul(GIB),
+        }
+    }
+}
+
+/// Validate an in-guest `df` observation against the selected profile.
+pub fn validate_guest_capacity(
+    total_bytes: u64,
+    free_bytes: u64,
+    requirement: GuestCapacityRequirement,
+) -> Result<(), GuestCapacityError> {
+    if total_bytes < requirement.min_total_bytes || free_bytes < requirement.min_free_bytes {
+        return Err(GuestCapacityError {
+            total_bytes,
+            free_bytes,
+            min_total_bytes: requirement.min_total_bytes,
+            min_free_bytes: requirement.min_free_bytes,
+        });
+    }
+    Ok(())
+}
+
 /// Caller-supplied configuration for a test-isolation run.
 ///
 /// The Justfile target `just test-in-vm <crate>` constructs this from
@@ -202,8 +362,8 @@ pub struct TestIsolationConfig {
     /// Name of the cloned VM (per-invocation; the golden image stays
     /// pristine). Defaults to `ah-test-<pid>` if `None`.
     pub vm_name: Option<String>,
-    /// Path to the host's working copy of `agent-harbor`. This is the
-    /// sync alpha side. Must be a directory that exists.
+    /// Path to the host's working copy of `agent-harbor`. This is the source
+    /// root for the tracked-file archive and must be an existing directory.
     pub host_workspace: PathBuf,
     /// Path inside the guest where the workspace is materialised.
     /// Defaults to `/home/agent/agent-harbor` (the M34 image's `agent`
@@ -218,11 +378,12 @@ pub struct TestIsolationConfig {
     pub guest_junit_path: PathBuf,
     /// Host destination for the fetched JUnit XML.
     pub host_junit_output: PathBuf,
-    /// Per-run resource caps (clamped to [`M34_MAX_VCPUS`] etc.).
+    /// Per-run resource caps (validated against [`M34_MAX_VCPUS`] etc.).
     pub caps: ResourceCaps,
     /// How the host filesystem is exposed to the guest. **Set to
     /// [`HostFsExposure::MutagenOnly`] unless you know exactly what
-    /// you're doing**; the safety guard refuses
+    /// you're doing**; this legacy-named mode is the isolated source-copy
+    /// path, and the safety guard refuses
     /// [`HostFsExposure::SharedWritable`] outright.
     pub host_fs: HostFsExposure,
     /// Per-stage timeouts. Zero means "use the [`Self::default_timeout`]
@@ -236,7 +397,7 @@ pub struct TestIsolationConfig {
 }
 
 impl TestIsolationConfig {
-    /// Build a config with the safe defaults: MutagenOnly host-fs,
+    /// Build a config with the safe defaults: isolated tracked-source copy,
     /// max M34 caps, 30-minute fallback timeout, no per-stage overrides.
     pub fn new(host_workspace: impl Into<PathBuf>) -> Self {
         Self {
@@ -312,9 +473,11 @@ pub enum TestIsolationStage {
     Clone,
     /// Boot the cloned VM + wait for SSH.
     Boot,
-    /// Start Mutagen alpha→beta sync of the host workspace.
+    /// Grow the per-run root filesystem and enforce the guest-capacity floor.
+    PrepareGuest,
+    /// Materialize the isolated source snapshot in the guest.
     SyncSource,
-    /// Block until Mutagen reports a clean sync flush.
+    /// Wait for source availability and the guest toolchain.
     AwaitSyncFlush,
     /// SSH-exec the cargo nextest command inside the guest.
     ExecTests,
@@ -333,6 +496,7 @@ impl TestIsolationStage {
         TestIsolationStage::Validate,
         TestIsolationStage::Clone,
         TestIsolationStage::Boot,
+        TestIsolationStage::PrepareGuest,
         TestIsolationStage::SyncSource,
         TestIsolationStage::AwaitSyncFlush,
         TestIsolationStage::ExecTests,
@@ -347,6 +511,7 @@ impl TestIsolationStage {
             TestIsolationStage::Validate => "validate",
             TestIsolationStage::Clone => "clone-golden",
             TestIsolationStage::Boot => "boot-and-wait-ssh",
+            TestIsolationStage::PrepareGuest => "prepare-guest-capacity",
             TestIsolationStage::SyncSource => "source-sync-start",
             TestIsolationStage::AwaitSyncFlush => "source-sync-flush",
             TestIsolationStage::ExecTests => "exec-tests",
@@ -360,9 +525,9 @@ impl TestIsolationStage {
 #[derive(Debug, Error)]
 pub enum TestIsolationError {
     /// The host's workspace path does not exist or is not a directory.
-    /// We refuse to proceed because the Mutagen alpha-side path has to
-    /// be a real directory; otherwise the guest gets an empty sync and
-    /// the first cargo invocation fails in a confusing way.
+    /// We refuse to proceed because the source-copy path has to be a real
+    /// directory; otherwise the guest gets an empty workspace and the first
+    /// cargo invocation fails in a confusing way.
     #[error("host workspace path not a directory: {0}")]
     InvalidHostWorkspace(PathBuf),
 
@@ -396,6 +561,20 @@ pub enum TestIsolationError {
         req_ram_mib: u32,
         /// Disk (GiB) the caller asked for.
         req_disk_gib: u32,
+    },
+
+    /// The requested disk is below the reusable image layer or, for a full
+    /// suite, below the tested workstation profile.
+    #[error(
+        "requested disk_gib={requested_disk_gib} is below the {profile} minimum of {minimum_disk_gib} GiB"
+    )]
+    DiskProfileTooSmall {
+        /// Requested virtual disk size.
+        requested_disk_gib: u32,
+        /// Minimum accepted size for this run shape.
+        minimum_disk_gib: u32,
+        /// Human-readable profile name.
+        profile: &'static str,
     },
 
     /// One of the [`VmLifecycleHooks`] stages returned an error.
@@ -461,6 +640,19 @@ impl TestIsolationPlan {
                 req_vcpus: caps.vcpus,
                 req_ram_mib: caps.ram_mib,
                 req_disk_gib: caps.disk_gib,
+            });
+        }
+
+        let (minimum_disk_gib, profile) = if config.crate_selector.is_none() {
+            (FULL_SUITE_MIN_DISK_GIB, "full-suite")
+        } else {
+            (M34_BASE_IMAGE_DISK_GIB, "focused-run")
+        };
+        if caps.disk_gib < minimum_disk_gib {
+            return Err(TestIsolationError::DiskProfileTooSmall {
+                requested_disk_gib: caps.disk_gib,
+                minimum_disk_gib,
+                profile,
             });
         }
 
@@ -612,8 +804,21 @@ pub trait VmLifecycleHooks: Send + Sync {
         >,
     >;
 
-    /// Start the Mutagen alpha→beta sync from the host workspace to
-    /// the guest workspace path.
+    /// Expand the per-run sparse disk and fail before compilation when the
+    /// formatted root filesystem does not satisfy the selected profile.
+    fn prepare_guest<'a>(
+        &'a self,
+        plan: &'a TestIsolationPlan,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>
+                + Send
+                + 'a,
+        >,
+    >;
+
+    /// Copy the isolated source snapshot from the host workspace to the guest
+    /// workspace path.
     fn start_sync<'a>(
         &'a self,
         plan: &'a TestIsolationPlan,
@@ -625,8 +830,7 @@ pub trait VmLifecycleHooks: Send + Sync {
         >,
     >;
 
-    /// Block until Mutagen reports a clean flush — i.e. every host-side
-    /// file has been observed-stable + propagated to the guest.
+    /// Wait until the copied source and guest toolchain are ready for tests.
     fn await_sync_flush<'a>(
         &'a self,
         plan: &'a TestIsolationPlan,
@@ -735,6 +939,12 @@ pub async fn run_test_isolation<H: VmLifecycleHooks>(
                         source: e,
                     }
                 }),
+                TestIsolationStage::PrepareGuest => {
+                    hooks.prepare_guest(&plan).await.map_err(|e| TestIsolationError::StageFailed {
+                        stage: *stage,
+                        source: e,
+                    })
+                }
                 TestIsolationStage::SyncSource => {
                     hooks.start_sync(&plan).await.map_err(|e| TestIsolationError::StageFailed {
                         stage: *stage,
@@ -1021,6 +1231,27 @@ pub mod mock {
             })
         }
 
+        fn prepare_guest<'a>(
+            &'a self,
+            _plan: &'a TestIsolationPlan,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<(), Box<dyn std::error::Error + Send + Sync>>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                self.enter_stage(TestIsolationStage::PrepareGuest).await;
+                if let Some(e) = self.maybe_fail(TestIsolationStage::PrepareGuest) {
+                    Err(e)
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
         fn start_sync<'a>(
             &'a self,
             _plan: &'a TestIsolationPlan,
@@ -1035,9 +1266,8 @@ pub mod mock {
             Box::pin(async move {
                 self.enter_stage(TestIsolationStage::SyncSource).await;
                 if self.simulate_partial_write {
-                    // Pretend a partial write happened — but the mock
-                    // recovers (matching mutagen's actual behaviour of
-                    // detecting + retrying mid-sync edits).
+                    // Pretend a partial write happened and the source-transfer
+                    // implementation recovered before reporting completion.
                     tracing::debug!(
                         target: "ah_harness_vm::test_isolation::mock",
                         "simulated partial-write recovered"
@@ -1155,8 +1385,12 @@ pub mod mock {
 pub mod local_vm {
     use super::*;
     use crate::{VMConfig, VMInstance, shell_escape};
+    use fs2::FileExt;
+    use std::fs::OpenOptions;
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::sync::Mutex;
 
     const AH_TEST_GUEST_PACKAGE: &str = "ah-test-guest";
@@ -1166,6 +1400,7 @@ pub mod local_vm {
     const NIX_EXPERIMENTAL_FEATURES: &str = "nix-command flakes";
     const REMOTE_NIX_DAEMON: &str = "/nix/var/nix/profiles/default/bin/nix-daemon";
     const SSH_CONNECT_TIMEOUT_SECS: u64 = 10;
+    const COMMAND_FAILURE_EXCERPT_BYTES: usize = 16 * 1024;
 
     /// Configuration for the local QEMU-backed test-isolation lifecycle.
     ///
@@ -1245,6 +1480,9 @@ pub mod local_vm {
     pub struct LocalVmLifecycle {
         config: LocalVmLifecycleConfig,
         vm: Mutex<Option<VMInstance>>,
+        capacity_lease: Mutex<Option<HostStorageLease>>,
+        diagnostic_log: Mutex<Option<PathBuf>>,
+        last_exec_failure: Mutex<Option<GuestCommandFailure>>,
     }
 
     impl LocalVmLifecycle {
@@ -1253,6 +1491,9 @@ pub mod local_vm {
             Self {
                 config,
                 vm: Mutex::new(None),
+                capacity_lease: Mutex::new(None),
+                diagnostic_log: Mutex::new(None),
+                last_exec_failure: Mutex::new(None),
             }
         }
 
@@ -1279,7 +1520,24 @@ pub mod local_vm {
             timeout_duration: Duration,
         ) -> Result<CommandResult, Box<dyn std::error::Error + Send + Sync>> {
             let target = self.ssh_target().await?;
-            run_ssh_command(&target, script, timeout_duration).await
+            let result = run_ssh_command(&target, script, timeout_duration).await;
+            match &result {
+                Ok(result) => {
+                    self.append_diagnostic(
+                        "guest-command",
+                        &format!(
+                            "status={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                            result.status, result.stdout, result.stderr
+                        ),
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    self.append_diagnostic("guest-command-transport-error", &error.to_string())
+                        .await;
+                }
+            }
+            result
         }
 
         async fn run_ssh_checked(
@@ -1292,9 +1550,122 @@ pub mod local_vm {
                 Ok(result)
             } else {
                 Err(Box::new(std::io::Error::other(format!(
-                    "guest command failed with exit code {}: {}",
-                    result.status, result.stderr
+                    "guest command failed with exit code {}: {}; durable diagnostics: {}",
+                    result.status,
+                    result.stderr,
+                    self.diagnostic_path_for_error().await
                 ))))
+            }
+        }
+
+        async fn diagnostic_path_for_error(&self) -> String {
+            self.diagnostic_log.lock().await.as_ref().map_or_else(
+                || "not initialized".to_string(),
+                |path| path.display().to_string(),
+            )
+        }
+
+        async fn append_diagnostic(&self, label: &str, body: &str) {
+            let path = self.diagnostic_log.lock().await.clone();
+            let Some(path) = path else {
+                return;
+            };
+            let write_result = append_diagnostic_file(&path, label, body);
+            if let Err(error) = write_result {
+                warn!(
+                    target: "ah_harness_vm::test_isolation::local_vm",
+                    path = %path.display(),
+                    %error,
+                    "failed to append durable VM diagnostic"
+                );
+            }
+        }
+
+        async fn initialize_run_storage(
+            &self,
+            plan: &TestIsolationPlan,
+        ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+            let runtime_root = std::env::var_os("AH_TEST_IN_VM_RUNTIME_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| plan.config().host_workspace.join("target/test-in-vm/runtime"));
+            std::fs::create_dir_all(&runtime_root)?;
+            let diagnostics_root =
+                plan.config().host_workspace.join("target/test-in-vm/diagnostics");
+            std::fs::create_dir_all(&diagnostics_root)?;
+            let unique = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let diagnostic_path = diagnostics_root.join(format!(
+                "{}-{}-{unique}.log",
+                plan.vm_name(),
+                std::process::id()
+            ));
+            let mut diagnostic =
+                OpenOptions::new().create_new(true).write(true).open(&diagnostic_path)?;
+            *self.diagnostic_log.lock().await = Some(diagnostic_path.clone());
+
+            let lock_root = capacity_lock_root(&plan.config().host_workspace);
+            writeln!(
+                diagnostic,
+                "vm={}\nruntime_root={}\ncapacity_lock_root={}",
+                plan.vm_name(),
+                runtime_root.display(),
+                lock_root.display(),
+            )?;
+            diagnostic.sync_all()?;
+            let mut capacity_lease = match acquire_host_storage_lease(&runtime_root, &lock_root) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    writeln!(diagnostic, "capacity_lease_error={error}")?;
+                    diagnostic.sync_all()?;
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "{error}; durable diagnostics: {}",
+                        diagnostic_path.display()
+                    ))));
+                }
+            };
+            capacity_lease.record_holder(plan.vm_name(), &runtime_root)?;
+            let available_bytes = fs2::available_space(&runtime_root)?;
+            let budget = host_storage_budget(plan.config());
+            writeln!(
+                diagnostic,
+                "capacity_lock={}\ncapacity_filesystem_device={}\nrequested_disk_gib={}\navailable_bytes={}\nexpected_growth_bytes={}\nreserve_bytes={}\nrequired_available_bytes={}",
+                capacity_lease.lock_path.display(),
+                capacity_lease.filesystem_device,
+                plan.config().caps.disk_gib,
+                available_bytes,
+                budget.expected_growth_bytes,
+                budget.reserve_bytes,
+                budget.required_available_bytes(),
+            )?;
+            diagnostic.sync_all()?;
+
+            validate_host_storage_available(available_bytes, budget).map_err(|error| {
+                Box::new(std::io::Error::other(format!(
+                    "{error}; storage path: {}; free space on that filesystem or set AH_TEST_IN_VM_RUNTIME_ROOT to a filesystem with sufficient capacity; durable diagnostics: {}",
+                    runtime_root.display(),
+                    diagnostic_path.display()
+                ))) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            *self.capacity_lease.lock().await = Some(capacity_lease);
+            Ok(runtime_root)
+        }
+
+        async fn capture_capacity_diagnostics(&self, plan: &TestIsolationPlan) {
+            let script = capacity_diagnostic_script(plan);
+            match self
+                .run_ssh(
+                    &script,
+                    plan.timeout_for(TestIsolationStage::CollectResults),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(error) => {
+                    self.append_diagnostic(
+                        "capacity-diagnostic-transport-error",
+                        &error.to_string(),
+                    )
+                    .await;
+                }
             }
         }
 
@@ -1347,6 +1718,7 @@ pub mod local_vm {
             >,
         > {
             Box::pin(async move {
+                let runtime_root = self.initialize_run_storage(plan).await?;
                 let ssh_port = match self.config.ssh_port {
                     Some(port) => port,
                     None => pick_available_ssh_port()?,
@@ -1359,12 +1731,15 @@ pub mod local_vm {
                     ssh_username: self.config.ssh_username.clone(),
                     ssh_key_path: PathBuf::from(format!("result-{vm_name}/ssh-key/id_ed25519")),
                 };
-                let vm = tokio::task::spawn_blocking(move || VMInstance::new(config))
-                    .await
-                    .map_err(|e| {
-                        Box::new(std::io::Error::other(format!("VM build task failed: {e}")))
-                            as Box<dyn std::error::Error + Send + Sync>
-                    })??;
+                let disk_gib = plan.config().caps.disk_gib;
+                let vm = tokio::task::spawn_blocking(move || {
+                    VMInstance::new_ephemeral(config, &runtime_root, disk_gib)
+                })
+                .await
+                .map_err(|e| {
+                    Box::new(std::io::Error::other(format!("VM build task failed: {e}")))
+                        as Box<dyn std::error::Error + Send + Sync>
+                })??;
                 *self.vm.lock().await = Some(vm);
                 Ok(())
             })
@@ -1389,6 +1764,36 @@ pub mod local_vm {
                 })?;
                 vm.start().await?;
                 vm.wait_for_ssh(plan.timeout_for(TestIsolationStage::Boot)).await?;
+                Ok(())
+            })
+        }
+
+        fn prepare_guest<'a>(
+            &'a self,
+            plan: &'a TestIsolationPlan,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<(), Box<dyn std::error::Error + Send + Sync>>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let script = guest_capacity_preflight_script(plan);
+                let result = self
+                    .run_ssh(&script, plan.timeout_for(TestIsolationStage::PrepareGuest))
+                    .await?;
+                if result.status != 0 {
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "guest capacity preparation failed with exit code {}; stdout: {}; stderr: {}; durable diagnostics: {}",
+                        result.status,
+                        result.stdout,
+                        result.stderr,
+                        self.diagnostic_path_for_error().await
+                    )))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
                 Ok(())
             })
         }
@@ -1459,6 +1864,18 @@ pub mod local_vm {
                         "guest test command stderr"
                     );
                 }
+                if result.status != 0 {
+                    *self.last_exec_failure.lock().await =
+                        Some(GuestCommandFailure::from_result(&result));
+                    self.append_diagnostic(
+                        "test-command-failed",
+                        &format!("exit_code={}", result.status),
+                    )
+                    .await;
+                    self.capture_capacity_diagnostics(plan).await;
+                } else {
+                    *self.last_exec_failure.lock().await = None;
+                }
                 Ok(result.status)
             })
         }
@@ -1482,7 +1899,22 @@ pub mod local_vm {
                 } else {
                     format!("cat {guest_junit}")
                 };
-                let result = self.run_ssh_checked(&read_junit_command, timeout_duration).await?;
+                let result = match self.run_ssh_checked(&read_junit_command, timeout_duration).await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        self.capture_capacity_diagnostics(plan).await;
+                        let primary_failure = self.last_exec_failure.lock().await.clone();
+                        let diagnostic_path = self.diagnostic_path_for_error().await;
+                        let message = collection_failure_message(
+                            primary_failure.as_ref(),
+                            &error.to_string(),
+                            &diagnostic_path,
+                        );
+                        return Err(Box::new(std::io::Error::other(message))
+                            as Box<dyn std::error::Error + Send + Sync>);
+                    }
+                };
                 let host_path = plan.config().host_junit_output.clone();
                 if let Some(parent) = host_path.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -1505,16 +1937,31 @@ pub mod local_vm {
         > {
             Box::pin(async move {
                 let mut vm = self.vm.lock().await;
-                if let Some(vm) = vm.as_mut() {
-                    match vm.stop().await {
-                        Ok(()) | Err(crate::VMError::ProcessNotRunning) => {}
-                        Err(e) => {
-                            return Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
-                        }
+                let stop_result = if let Some(instance) = vm.as_mut() {
+                    match instance.stop().await {
+                        Ok(()) | Err(crate::VMError::ProcessNotRunning) => Ok(()),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Ok(())
+                };
+                // Drop the owned TempDir even when shutdown reported an error.
+                // VMInstance::Drop still terminates an owned child before the
+                // runtime tree is removed.
+                *vm = None;
+                // Keep the cross-process lease until after QEMU and every
+                // writable runtime artifact have been reclaimed.
+                self.capacity_lease.lock().await.take();
+                match stop_result {
+                    Ok(()) => {
+                        self.append_diagnostic("teardown", "runtime artifacts reclaimed").await;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.append_diagnostic("teardown-error", &error.to_string()).await;
+                        Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
                     }
                 }
-                *vm = None;
-                Ok(())
             })
         }
     }
@@ -1531,6 +1978,152 @@ pub mod local_vm {
         status: i32,
         stdout: String,
         stderr: String,
+    }
+
+    #[derive(Clone, Debug)]
+    struct GuestCommandFailure {
+        status: i32,
+        output_excerpt: String,
+    }
+
+    impl GuestCommandFailure {
+        fn from_result(result: &CommandResult) -> Self {
+            let output = if result.stderr.trim().is_empty() {
+                &result.stdout
+            } else {
+                &result.stderr
+            };
+            Self {
+                status: result.status,
+                output_excerpt: tail_excerpt(output, COMMAND_FAILURE_EXCERPT_BYTES),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct HostStorageLease {
+        file: std::fs::File,
+        lock_path: PathBuf,
+        filesystem_device: u64,
+    }
+
+    impl HostStorageLease {
+        fn record_holder(&mut self, vm_name: &str, runtime_root: &Path) -> std::io::Result<()> {
+            self.file.set_len(0)?;
+            self.file.seek(SeekFrom::Start(0))?;
+            writeln!(
+                self.file,
+                "pid={}\nvm={}\nruntime_root={}",
+                std::process::id(),
+                vm_name,
+                runtime_root.display()
+            )?;
+            self.file.sync_all()
+        }
+    }
+
+    fn capacity_lock_root(host_workspace: &Path) -> PathBuf {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|path| !path.is_empty() && Path::new(path).is_absolute())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|path| !path.is_empty() && Path::new(path).is_absolute())
+                    .map(|home| PathBuf::from(home).join(".cache"))
+            })
+            .unwrap_or_else(|| host_workspace.join("target/test-in-vm"))
+            .join("agent-harbor/test-in-vm-capacity-locks")
+    }
+
+    #[cfg(unix)]
+    fn filesystem_device_id(path: &Path) -> std::io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+
+        Ok(std::fs::metadata(path)?.dev())
+    }
+
+    #[cfg(not(unix))]
+    fn filesystem_device_id(_path: &Path) -> std::io::Result<u64> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "the local QEMU capacity lease requires a Unix filesystem identity",
+        ))
+    }
+
+    fn acquire_host_storage_lease(
+        runtime_root: &Path,
+        lock_root: &Path,
+    ) -> std::io::Result<HostStorageLease> {
+        let filesystem_device = filesystem_device_id(runtime_root)?;
+        std::fs::create_dir_all(lock_root)?;
+        let lock_path = lock_root.join(format!("device-{filesystem_device}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+
+        if let Err(error) = file.try_lock_exclusive() {
+            let mut holder = String::new();
+            let _ = (&file).take(4096).read_to_string(&mut holder);
+            let holder = holder.trim();
+            let holder = if holder.is_empty() {
+                "holder metadata unavailable"
+            } else {
+                holder
+            };
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "another test-in-vm run already holds the host-capacity lease for filesystem device {filesystem_device}; lock: {}; {holder}",
+                    lock_path.display()
+                ),
+            ));
+        }
+
+        Ok(HostStorageLease {
+            file,
+            lock_path,
+            filesystem_device,
+        })
+    }
+
+    fn tail_excerpt(value: &str, maximum_bytes: usize) -> String {
+        if value.len() <= maximum_bytes {
+            return value.trim().to_string();
+        }
+        let mut start = value.len() - maximum_bytes;
+        while !value.is_char_boundary(start) {
+            start += 1;
+        }
+        format!(
+            "[truncated to final {maximum_bytes} bytes]\n{}",
+            value[start..].trim()
+        )
+    }
+
+    fn collection_failure_message(
+        primary_failure: Option<&GuestCommandFailure>,
+        collection_error: &str,
+        diagnostic_path: &str,
+    ) -> String {
+        if let Some(failure) = primary_failure {
+            format!(
+                "guest test command failed first with exit code {}: {}; JUnit collection then failed: {collection_error}; durable diagnostics: {diagnostic_path}",
+                failure.status, failure.output_excerpt
+            )
+        } else {
+            format!(
+                "guest JUnit collection failed: {collection_error}; durable diagnostics: {diagnostic_path}"
+            )
+        }
+    }
+
+    fn append_diagnostic_file(path: &Path, label: &str, body: &str) -> std::io::Result<()> {
+        let mut file = OpenOptions::new().append(true).open(path)?;
+        writeln!(file, "\n=== {label} ===\n{body}")?;
+        file.sync_data()
     }
 
     fn ssh_base_args(target: &SshTarget) -> Vec<String> {
@@ -1695,7 +2288,9 @@ pub mod local_vm {
         let archive_command = git_tracked_archive_command(host_workspace);
         let destination = path_for_guest_shell(guest_workspace);
         let remote = shell_escape(&format!("{}@localhost", target.username));
-        let remote_extract = shell_escape(&format!("tar -C {destination} -xf -"));
+        let remote_extract = shell_escape(&format!(
+            "tar -C {destination} --no-same-owner --no-overwrite-dir -xf -"
+        ));
         let key_path = shell_escape(&target.key_path.display().to_string());
 
         format!(
@@ -1730,6 +2325,8 @@ while IFS= read -r -d '' tracked_path; do
 done | \
 tar -C {host_workspace} \
   --null \
+  --verbatim-files-from \
+  --no-recursion \
   --files-from - \
   -cf -"#
         )
@@ -1751,6 +2348,128 @@ tar -C {host_workspace} \
 
     fn should_copy_host_devshell_closure(vm_package: &str) -> bool {
         vm_package == GENERIC_NIX_UBUNTU_PACKAGE
+    }
+
+    fn guest_capacity_preflight_script(plan: &TestIsolationPlan) -> String {
+        let requirement = guest_capacity_requirement(plan.config());
+        let requested_bytes = u64::from(plan.config().caps.disk_gib).saturating_mul(GIB);
+        format!(
+            r#"
+set -euo pipefail
+failure_marker=AH_TEST_IN_VM_CAPACITY_PREFLIGHT_FAILED
+for required_tool in findmnt lsblk blockdev df; do
+  if ! command -v "$required_tool" >/dev/null 2>&1; then
+    echo "$failure_marker: required tool missing: $required_tool" >&2
+    exit 78
+  fi
+done
+if ! sudo -n true >/dev/null 2>&1; then
+  echo "$failure_marker: passwordless sudo is required to grow the per-run root filesystem" >&2
+  exit 126
+fi
+
+root_source=$(findmnt -n -o SOURCE /)
+root_device=$(readlink -f "$root_source")
+root_fstype=$(findmnt -n -o FSTYPE /)
+if [ ! -b "$root_device" ]; then
+  echo "$failure_marker: root source is not a block device: $root_source -> $root_device" >&2
+  exit 78
+fi
+parent_name=$(lsblk -nro PKNAME "$root_device" | head -n 1)
+part_number=$(lsblk -nro PARTN "$root_device" | head -n 1)
+if [ -z "$parent_name" ] || [ -z "$part_number" ]; then
+  echo "$failure_marker: cannot identify parent disk/partition for $root_device" >&2
+  lsblk -b -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS >&2 || true
+  exit 78
+fi
+parent_device=/dev/$parent_name
+disk_bytes=$(sudo -n blockdev --getsize64 "$parent_device")
+partition_bytes=$(sudo -n blockdev --getsize64 "$root_device")
+requested_bytes={requested_bytes}
+one_gib={GIB}
+if [ "$disk_bytes" -lt $((requested_bytes - one_gib)) ]; then
+  echo "$failure_marker: block device has $disk_bytes bytes, requested approximately $requested_bytes" >&2
+  exit 78
+fi
+if [ $((disk_bytes - partition_bytes)) -gt "$one_gib" ]; then
+  if ! command -v growpart >/dev/null 2>&1; then
+    echo "$failure_marker: growpart is required to expand $root_device to the sparse runtime disk" >&2
+    exit 78
+  fi
+  if ! grow_output=$(sudo -n growpart "$parent_device" "$part_number" 2>&1); then
+    case "$grow_output" in
+      NOCHANGE:*) printf '%s\n' "$grow_output" ;;
+      *)
+        echo "$failure_marker: growpart failed for $parent_device partition $part_number" >&2
+        printf '%s\n' "$grow_output" >&2
+        exit 78
+        ;;
+    esac
+  fi
+fi
+
+case "$root_fstype" in
+  ext2|ext3|ext4)
+    if ! command -v resize2fs >/dev/null 2>&1; then
+      echo "$failure_marker: resize2fs is required for $root_fstype" >&2
+      exit 78
+    fi
+    sudo -n resize2fs "$root_device"
+    ;;
+  xfs)
+    if ! command -v xfs_growfs >/dev/null 2>&1; then
+      echo "$failure_marker: xfs_growfs is required for $root_fstype" >&2
+      exit 78
+    fi
+    sudo -n xfs_growfs /
+    ;;
+  btrfs)
+    if ! command -v btrfs >/dev/null 2>&1; then
+      echo "$failure_marker: btrfs is required for $root_fstype" >&2
+      exit 78
+    fi
+    sudo -n btrfs filesystem resize max /
+    ;;
+  *)
+    echo "$failure_marker: unsupported root filesystem for deterministic growth: $root_fstype" >&2
+    exit 78
+    ;;
+esac
+
+read -r total_bytes free_bytes < <(df -B1 --output=size,avail / | awk 'NR == 2 {{ print $1, $2 }}')
+min_total_bytes={min_total_bytes}
+min_free_bytes={min_free_bytes}
+if [ -z "${{total_bytes:-}}" ] || [ -z "${{free_bytes:-}}" ]; then
+  echo "$failure_marker: df did not return numeric total/free capacity" >&2
+  exit 78
+fi
+if [ "$total_bytes" -lt "$min_total_bytes" ] || [ "$free_bytes" -lt "$min_free_bytes" ]; then
+  echo "$failure_marker: total=$total_bytes minimum_total=$min_total_bytes free=$free_bytes minimum_free=$min_free_bytes" >&2
+  df -h / >&2 || true
+  df -i / >&2 || true
+  lsblk -b -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS >&2 || true
+  exit 78
+fi
+echo "AH_TEST_IN_VM_CAPACITY_PREFLIGHT_OK requested_bytes=$requested_bytes total_bytes=$total_bytes free_bytes=$free_bytes"
+"#,
+            min_total_bytes = requirement.min_total_bytes,
+            min_free_bytes = requirement.min_free_bytes,
+        )
+    }
+
+    fn capacity_diagnostic_script(plan: &TestIsolationPlan) -> String {
+        let guest_workspace = path_for_guest_shell(&plan.config().guest_workspace);
+        format!(
+            r#"
+set +e
+echo AH_TEST_IN_VM_CAPACITY_DIAGNOSTICS
+date -Iseconds
+df -h /
+df -i /
+lsblk -b -o NAME,TYPE,SIZE,FSTYPE,FSAVAIL,MOUNTPOINTS
+du -sh {guest_workspace} {guest_workspace}/target /nix/store /home/agent/.cache 2>&1
+"#,
+        )
     }
 
     fn toolchain_wait_script(
@@ -2059,6 +2778,8 @@ fi"#
             );
             assert!(
                 script.contains("--null")
+                    && script.contains("--verbatim-files-from")
+                    && script.contains("--no-recursion")
                     && script.contains("--files-from -")
                     && script.contains("while IFS= read -r -d '' tracked_path")
                     && script.contains("printf '%s\\0' \"$tracked_path\"")
@@ -2069,11 +2790,19 @@ fi"#
                 !script.contains("-cf - .") && !script.contains("--exclude=./target"),
                 "copy script must not tar the whole host workspace with ad-hoc excludes: {script}"
             );
+            assert!(
+                script.contains("--no-same-owner --no-overwrite-dir -xf -"),
+                "guest extraction must not restore host ownership or replace its fresh destination directory: {script}"
+            );
         }
 
+        #[cfg(unix)]
         #[test]
         fn git_tracked_archive_omits_untracked_outputs_and_deleted_files() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
             let ws = tempfile::tempdir().expect("workspace");
+            let log_path = ws.path().join("tracked-archive-regression.log");
             assert!(
                 std::process::Command::new("git")
                     .arg("init")
@@ -2087,47 +2816,480 @@ fi"#
             std::fs::create_dir_all(ws.path().join("src")).expect("src dir");
             std::fs::write(ws.path().join("src/lib.rs"), "pub fn tracked() {}\n")
                 .expect("tracked source");
+            std::fs::write(ws.path().join("src/run.sh"), "#!/bin/sh\nexit 0\n")
+                .expect("tracked executable");
+            std::fs::write(
+                ws.path().join("src/line\nbreak.rs"),
+                "pub fn newline_name() {}\n",
+            )
+            .expect("newline-named source");
+            std::fs::write(ws.path().join("-leading-option"), "tracked leading dash\n")
+                .expect("leading-dash source");
             std::fs::write(ws.path().join("deleted.rs"), "pub fn removed() {}\n")
                 .expect("deleted source");
+            let outside = ws.path().join("outside-sentinel");
+            std::fs::write(&outside, "outside remains unchanged\n").expect("outside sentinel");
+            symlink(&outside, ws.path().join("escape-link")).expect("tracked symlink");
+            std::fs::write(ws.path().join(".gitignore"), "target/\nignored-cache/\n")
+                .expect("gitignore");
             std::fs::create_dir_all(ws.path().join("target")).expect("target dir");
-            std::fs::write(ws.path().join("target/build-output"), "large artifact\n")
-                .expect("untracked build output");
+            let ignored_build = std::fs::File::create(ws.path().join("target/build-output"))
+                .expect("ignored build output");
+            ignored_build
+                .set_len(8 * GIB)
+                .expect("create sparse 8 GiB ignored build sentinel");
+            std::fs::create_dir_all(ws.path().join("ignored-cache")).expect("ignored cache dir");
+            let ignored_cache = std::fs::File::create(ws.path().join("ignored-cache/cache.bin"))
+                .expect("ignored cache sentinel");
+            ignored_cache
+                .set_len(8 * GIB)
+                .expect("create sparse 8 GiB ignored cache sentinel");
+            let untracked = std::fs::File::create(ws.path().join("untracked-root.bin"))
+                .expect("untracked root sentinel");
+            untracked.set_len(8 * GIB).expect("create sparse 8 GiB untracked sentinel");
             assert!(
                 std::process::Command::new("git")
                     .arg("-C")
                     .arg(ws.path())
-                    .args(["add", "src/lib.rs", "deleted.rs"])
+                    .arg("add")
+                    .arg("--")
+                    .args([
+                        ".gitignore",
+                        "src/lib.rs",
+                        "src/run.sh",
+                        "src/line\nbreak.rs",
+                        "-leading-option",
+                        "deleted.rs",
+                        "escape-link",
+                    ])
                     .output()
                     .expect("git add")
                     .status
                     .success(),
                 "test requires git add to succeed"
             );
+            std::fs::write(ws.path().join("src/lib.rs"), "pub fn dirty_tracked() {}\n")
+                .expect("dirty tracked source");
+            std::fs::set_permissions(
+                ws.path().join("src/run.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("dirty executable mode");
             std::fs::remove_file(ws.path().join("deleted.rs")).expect("delete tracked file");
 
             let archive_command = git_tracked_archive_command(ws.path());
-            let output = std::process::Command::new("bash")
+            let archive_path = ws.path().join("workspace.tar");
+            let archive_output = std::process::Command::new("bash")
                 .arg("-lc")
-                .arg(format!("{archive_command} 2>/dev/null | tar -tf -"))
+                .arg(format!(
+                    "{archive_command} > {}",
+                    shell_escape(&archive_path.display().to_string()),
+                ))
                 .output()
-                .expect("list archive");
+                .expect("create tracked archive");
+            let extracted = ws.path().join("extracted");
+            std::fs::create_dir(&extracted).expect("extraction root");
+            let extract_output = std::process::Command::new("tar")
+                .arg("-C")
+                .arg(&extracted)
+                .args(["--no-same-owner", "--no-overwrite-dir", "-xf"])
+                .arg(&archive_path)
+                .output()
+                .expect("extract tracked archive");
+            let listing_output = std::process::Command::new("tar")
+                .arg("-tf")
+                .arg(&archive_path)
+                .output()
+                .expect("list tracked archive");
+            let archive_len =
+                std::fs::metadata(&archive_path).map(|metadata| metadata.len()).unwrap_or(0);
+            std::fs::write(
+                &log_path,
+                format!(
+                    "archive_status={:?}\nextract_status={:?}\nlist_status={:?}\narchive_bytes={archive_len}\n--- archive stderr ---\n{}\n--- extract stderr ---\n{}\n--- listing ---\n{}",
+                    archive_output.status.code(),
+                    extract_output.status.code(),
+                    listing_output.status.code(),
+                    String::from_utf8_lossy(&archive_output.stderr),
+                    String::from_utf8_lossy(&extract_output.stderr),
+                    String::from_utf8_lossy(&listing_output.stdout),
+                ),
+            )
+            .expect("write unique regression log");
             assert!(
-                output.status.success(),
-                "tracked archive listing failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                archive_output.status.success()
+                    && extract_output.status.success()
+                    && listing_output.status.success(),
+                "tracked archive create/extract/list failed; full log: {} ({} bytes)",
+                log_path.display(),
+                std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
             );
-            let listing = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                listing.lines().any(|line| line == "src/lib.rs"),
-                "tracked source must be archived; listing was:\n{listing}"
+            assert_eq!(
+                std::fs::read_to_string(extracted.join("src/lib.rs")).expect("dirty source"),
+                "pub fn dirty_tracked() {}\n",
+                "archive must contain current dirty tracked bytes; full log: {}",
+                log_path.display()
             );
             assert!(
-                !listing.lines().any(|line| line == "target/build-output"),
-                "untracked build outputs must not be archived; listing was:\n{listing}"
+                extracted.join("src/line\nbreak.rs").is_file()
+                    && extracted.join("-leading-option").is_file(),
+                "NUL-delimited transfer must preserve newline and leading-dash names; full log: {}",
+                log_path.display()
+            );
+            assert_eq!(
+                std::fs::metadata(extracted.join("src/run.sh"))
+                    .expect("executable metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "dirty executable mode must survive transfer; full log: {}",
+                log_path.display()
             );
             assert!(
-                !listing.lines().any(|line| line == "deleted.rs"),
-                "deleted tracked files must not be recreated in the guest; listing was:\n{listing}"
+                std::fs::symlink_metadata(extracted.join("escape-link"))
+                    .expect("symlink metadata")
+                    .file_type()
+                    .is_symlink()
+                    && std::fs::read_link(extracted.join("escape-link")).expect("symlink target")
+                        == outside,
+                "tracked symlink must remain a symlink instead of dereferencing host content; full log: {}",
+                log_path.display()
+            );
+            assert_eq!(
+                std::fs::read_to_string(&outside).expect("outside sentinel after extraction"),
+                "outside remains unchanged\n",
+                "archive extraction must not write through a tracked symlink; full log: {}",
+                log_path.display()
+            );
+            assert!(
+                !extracted.join("target/build-output").exists(),
+                "ignored build outputs must not be archived; full log: {}",
+                log_path.display()
+            );
+            assert!(
+                !extracted.join("ignored-cache/cache.bin").exists()
+                    && !extracted.join("untracked-root.bin").exists()
+                    && !extracted.join(".git").exists(),
+                "huge ignored and untracked sentinels must not be archived; full log: {}",
+                log_path.display()
+            );
+            assert!(
+                !extracted.join("deleted.rs").exists(),
+                "deleted tracked files must not be recreated in the guest; full log: {}",
+                log_path.display()
+            );
+            assert!(
+                archive_len < 1024 * 1024,
+                "tracked archive unexpectedly expanded sparse sentinels: {archive_len} bytes; full log: {}",
+                log_path.display()
+            );
+        }
+
+        #[test]
+        fn git_tracked_archive_recurses_initialized_platform_submodule_without_metadata() {
+            let root = tempfile::tempdir().expect("test root");
+            let workspace = root.path().join("workspace");
+            let platform_origin = root.path().join("platform-origin");
+            let extracted = root.path().join("extracted");
+            let archive_path = root.path().join("workspace.tar");
+            let log_path = root.path().join("tracked-submodule-regression.log");
+            std::fs::create_dir(&workspace).expect("workspace directory");
+            std::fs::create_dir(&platform_origin).expect("platform origin directory");
+            std::fs::create_dir(&extracted).expect("extraction directory");
+
+            let mut command_log = String::new();
+            let mut run = |label: &str, command: &mut std::process::Command| {
+                let output = command.output().unwrap_or_else(|error| {
+                    panic!("run {label}: {error}; full log: {}", log_path.display())
+                });
+                use std::fmt::Write as _;
+                writeln!(
+                    command_log,
+                    "=== {label} ===\nstatus={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+                .expect("append command log");
+                std::fs::write(&log_path, &command_log).expect("persist command log");
+                assert!(
+                    output.status.success(),
+                    "{label} failed; full log: {} ({} bytes)",
+                    log_path.display(),
+                    std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+                );
+                output
+            };
+
+            run(
+                "platform git init",
+                std::process::Command::new("git").arg("init").arg(&platform_origin),
+            );
+            run(
+                "platform user name",
+                std::process::Command::new("git").arg("-C").arg(&platform_origin).args([
+                    "config",
+                    "user.name",
+                    "AH Capacity Test",
+                ]),
+            );
+            run(
+                "platform user email",
+                std::process::Command::new("git").arg("-C").arg(&platform_origin).args([
+                    "config",
+                    "user.email",
+                    "capacity-test@example.invalid",
+                ]),
+            );
+            std::fs::write(
+                platform_origin.join("Cargo.toml"),
+                "[workspace]\nmembers = []\n",
+            )
+            .expect("platform manifest");
+            std::fs::write(platform_origin.join("tracked-delete"), "remove me\n")
+                .expect("platform tracked deletion");
+            std::fs::write(platform_origin.join(".gitignore"), "target/\n")
+                .expect("platform gitignore");
+            run(
+                "platform git add",
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&platform_origin)
+                    .args(["add", "."]),
+            );
+            run(
+                "platform git commit",
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&platform_origin)
+                    .args(["commit", "-m", "fixture"]),
+            );
+
+            run(
+                "workspace git init",
+                std::process::Command::new("git").arg("init").arg(&workspace),
+            );
+            run(
+                "workspace submodule add",
+                std::process::Command::new("git")
+                    .args(["-c", "protocol.file.allow=always", "-C"])
+                    .arg(&workspace)
+                    .args(["submodule", "add"])
+                    .arg(&platform_origin)
+                    .arg("platform"),
+            );
+
+            std::fs::write(
+                workspace.join("platform/Cargo.toml"),
+                "[workspace]\nmembers = [\"dirty-member\"]\n",
+            )
+            .expect("dirty platform manifest");
+            std::fs::remove_file(workspace.join("platform/tracked-delete"))
+                .expect("dirty platform deletion");
+            std::fs::create_dir(workspace.join("platform/target")).expect("platform target");
+            std::fs::File::create(workspace.join("platform/target/ignored-build"))
+                .expect("platform ignored sentinel")
+                .set_len(8 * GIB)
+                .expect("size platform ignored sentinel");
+            std::fs::write(workspace.join("platform/untracked"), "must not transfer\n")
+                .expect("platform untracked file");
+
+            let manifest = run(
+                "recursive tracked manifest",
+                std::process::Command::new("git").arg("-C").arg(&workspace).args([
+                    "ls-files",
+                    "--cached",
+                    "--recurse-submodules",
+                ]),
+            );
+            let archive_command = git_tracked_archive_command(&workspace);
+            run(
+                "tracked archive",
+                std::process::Command::new("bash").arg("-lc").arg(format!(
+                    "{archive_command} > {}",
+                    shell_escape(&archive_path.display().to_string())
+                )),
+            );
+            run(
+                "archive extraction",
+                std::process::Command::new("tar")
+                    .arg("-C")
+                    .arg(&extracted)
+                    .args(["--no-same-owner", "--no-overwrite-dir", "-xf"])
+                    .arg(&archive_path),
+            );
+
+            let manifest = String::from_utf8_lossy(&manifest.stdout);
+            assert!(
+                manifest.lines().any(|path| path == "platform/Cargo.toml")
+                    && !manifest.lines().any(|path| path.contains("/target/")),
+                "recursive manifest must include platform sources and exclude target; full log: {}",
+                log_path.display()
+            );
+            assert_eq!(
+                std::fs::read_to_string(extracted.join("platform/Cargo.toml"))
+                    .expect("extracted dirty platform manifest"),
+                "[workspace]\nmembers = [\"dirty-member\"]\n",
+                "current dirty platform bytes must transfer; full log: {}",
+                log_path.display()
+            );
+            assert!(
+                extracted.join(".gitmodules").is_file()
+                    && !extracted.join("platform/tracked-delete").exists()
+                    && !extracted.join("platform/target").exists()
+                    && !extracted.join("platform/untracked").exists()
+                    && !extracted.join("platform/.git").exists()
+                    && !extracted.join(".git").exists(),
+                "platform source must be available without Git metadata, ignored outputs, untracked files, or deleted files; full log: {}",
+                log_path.display()
+            );
+            assert!(
+                std::fs::metadata(&archive_path).expect("archive metadata").len() < 1024 * 1024,
+                "ignored sparse platform output must not inflate archive; full log: {}",
+                log_path.display()
+            );
+        }
+
+        #[test]
+        fn host_capacity_lease_serializes_projected_growth_per_filesystem() {
+            let root = tempfile::tempdir().expect("test root");
+            let runtime_a = root.path().join("runtime-a");
+            let runtime_b = root.path().join("runtime-b");
+            let lock_root = root.path().join("locks");
+            let log_path = root.path().join("capacity-lease-regression.log");
+            std::fs::create_dir(&runtime_a).expect("runtime A");
+            std::fs::create_dir(&runtime_b).expect("runtime B");
+
+            let mut first = acquire_host_storage_lease(&runtime_a, &lock_root)
+                .expect("first run acquires capacity lease");
+            first
+                .record_holder("first-capacity-run", &runtime_a)
+                .expect("record first holder");
+            let contention = acquire_host_storage_lease(&runtime_b, &lock_root)
+                .expect_err("second run on the same filesystem must fail closed");
+            std::fs::write(
+                &log_path,
+                format!(
+                    "first_lock={}\nfirst_device={}\ncontention={contention}\n",
+                    first.lock_path.display(),
+                    first.filesystem_device,
+                ),
+            )
+            .expect("write unique capacity-lease log");
+            assert!(
+                contention.to_string().contains("another test-in-vm run")
+                    && contention.to_string().contains("first-capacity-run")
+                    && contention.to_string().contains(&first.filesystem_device.to_string()),
+                "contention error must identify the holder and protected filesystem; full log: {}",
+                log_path.display()
+            );
+
+            let first_lock_path = first.lock_path.clone();
+            drop(first);
+            let second = acquire_host_storage_lease(&runtime_b, &lock_root)
+                .expect("lease release must permit the next run");
+            assert_eq!(
+                second.lock_path,
+                first_lock_path,
+                "different runtime directories on one filesystem must share a lock; full log: {}",
+                log_path.display()
+            );
+        }
+
+        #[test]
+        fn full_suite_guest_preflight_enforces_growth_and_capacity_boundaries() {
+            let ws = tempfile::tempdir().expect("workspace");
+            let plan = TestIsolationPlan::validate(TestIsolationConfig::new(ws.path()))
+                .expect("default full-suite plan");
+            let script = guest_capacity_preflight_script(&plan);
+            let log_path = ws.path().join("guest-capacity-preflight.log");
+            let syntax = std::process::Command::new("bash")
+                .args(["-n", "-c", &script])
+                .output()
+                .expect("parse preflight with bash");
+            std::fs::write(
+                &log_path,
+                format!(
+                    "status={:?}\n--- script ---\n{script}\n--- stderr ---\n{}",
+                    syntax.status.code(),
+                    String::from_utf8_lossy(&syntax.stderr)
+                ),
+            )
+            .expect("write unique preflight log");
+            let requirement = guest_capacity_requirement(plan.config());
+            assert!(
+                syntax.status.success(),
+                "generated guest preflight must be valid bash; full log: {}",
+                log_path.display()
+            );
+            assert!(
+                script.contains("AH_TEST_IN_VM_CAPACITY_PREFLIGHT_FAILED")
+                    && script.contains("AH_TEST_IN_VM_CAPACITY_PREFLIGHT_OK")
+                    && script.contains("growpart")
+                    && script.contains("NOCHANGE:*")
+                    && script.contains("growpart failed")
+                    && script.contains("resize2fs")
+                    && script.contains("xfs_growfs is required")
+                    && script.contains("btrfs is required")
+                    && script.contains(&format!("min_total_bytes={}", requirement.min_total_bytes))
+                    && script.contains(&format!("min_free_bytes={}", requirement.min_free_bytes)),
+                "preflight must grow and then enforce exact total/free floors; full log: {}",
+                log_path.display()
+            );
+            assert!(
+                script.contains("exit 78") && script.contains("df -h / >&2"),
+                "preflight must fail hard with capacity diagnostics; full log: {}",
+                log_path.display()
+            );
+        }
+
+        #[test]
+        fn enospc_output_is_fsynced_to_durable_diagnostic() {
+            let ws = tempfile::tempdir().expect("workspace");
+            let log_path = ws.path().join("enospc-preservation.log");
+            let command_result = CommandResult {
+                status: 134,
+                stdout: String::new(),
+                stderr: "yarn: ENOSPC: no space left on device".to_string(),
+            };
+            let primary_failure = GuestCommandFailure::from_result(&command_result);
+            let surfaced = collection_failure_message(
+                Some(&primary_failure),
+                "guest JUnit file does not exist",
+                &log_path.display().to_string(),
+            );
+            std::fs::write(&log_path, "run=capacity-regression\n").expect("create log");
+            append_diagnostic_file(&log_path, "test-command-failed", &surfaced)
+                .expect("append and fsync ENOSPC output");
+            let persisted = std::fs::read_to_string(&log_path).expect("read durable log");
+            assert!(
+                persisted.contains("failed first with exit code 134")
+                    && persisted.contains("ENOSPC")
+                    && persisted.contains("no space left on device")
+                    && persisted.find("ENOSPC") < persisted.find("JUnit collection then failed"),
+                "the original storage failure must survive cleanup in {}; content was:\n{}",
+                log_path.display(),
+                persisted
+            );
+        }
+
+        #[test]
+        fn capacity_diagnostic_script_avoids_temp_dependent_processing() {
+            let ws = tempfile::tempdir().expect("workspace");
+            let plan = TestIsolationPlan::validate(TestIsolationConfig::new(ws.path()))
+                .expect("default full-suite plan");
+            let script = capacity_diagnostic_script(&plan);
+            let log_path = ws.path().join("capacity-diagnostic-script.log");
+            std::fs::write(&log_path, &script).expect("write unique diagnostics log");
+            assert!(
+                script.contains("df -h /")
+                    && script.contains("df -i /")
+                    && script.contains("lsblk -b")
+                    && script.contains("du -sh")
+                    && !script.contains("sort"),
+                "ENOSPC diagnostics must use streaming, low-allocation commands; full log: {}",
+                log_path.display()
             );
         }
 
@@ -2522,6 +3684,43 @@ mod unit_tests {
         let calls = hooks.recorder.calls.lock().unwrap().clone();
         assert!(calls.contains(&TestIsolationStage::Boot));
         assert!(calls.contains(&TestIsolationStage::Teardown));
+    }
+
+    #[tokio::test]
+    async fn orchestrator_preserves_guest_preparation_failure_and_runs_teardown() {
+        let ws = tmp_workspace();
+        let log_path = ws.path().join("prepare-failure-teardown.log");
+        let plan = TestIsolationPlan::validate(TestIsolationConfig::new(ws.path())).unwrap();
+        let mut hooks = mock::MockLifecycle::passing();
+        hooks.fail_at = Some(TestIsolationStage::PrepareGuest);
+        let error = run_test_isolation(plan, &hooks)
+            .await
+            .expect_err("preparation failure must abort the run");
+        let calls = hooks.recorder.calls.lock().unwrap().clone();
+        std::fs::write(&log_path, format!("error={error}\ncalls={calls:?}\n"))
+            .expect("write unique preparation-failure log");
+        assert!(
+            matches!(
+                error,
+                TestIsolationError::StageFailed {
+                    stage: TestIsolationStage::PrepareGuest,
+                    ..
+                }
+            ),
+            "preparation must remain the primary error; full log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            calls.last(),
+            Some(&TestIsolationStage::Teardown),
+            "teardown must run after guest preparation fails; full log: {}",
+            log_path.display()
+        );
+        assert!(
+            !calls.contains(&TestIsolationStage::SyncSource),
+            "source transfer and compilation must not start after failed capacity preparation; full log: {}",
+            log_path.display()
+        );
     }
 
     #[tokio::test]

@@ -45,19 +45,30 @@ provisions:
 - A locked, key-only `agent` account with passwordless sudo and a
   cloud-init NoCloud seed for first-boot SSH key injection.
 
-Resource caps baked in by default (declared as constants in
-`configuration.nix` and as builder-argument defaults in `default.nix`):
+Resource profile used by `just test-in-vm` (declared in
+`configuration.nix`, the builder, and `ah-harness-vm`):
 
-| Resource | Default | Rationale                                                                                 |
-| -------- | ------- | ----------------------------------------------------------------------------------------- |
-| vCPUs    | 8       | half of a 16-core M-series host                                                           |
-| RAM      | 16 GiB  | observed cargo LTO peak ≈ 12 GiB + headroom                                               |
-| Disk     | 160 GiB | cargo `target/` ≈ 40 GiB, `/nix/store` and devshell closure growth, test artifacts, slack |
+| Resource | Default | Rationale                                                                                             |
+| -------- | ------- | ----------------------------------------------------------------------------------------------------- |
+| vCPUs    | 8       | half of a 16-core M-series host                                                                       |
+| RAM      | 16 GiB  | observed cargo LTO peak ≈ 12 GiB + headroom                                                           |
+| Disk     | 320 GiB | sparse runtime overlay; preflight requires at least 300 GiB total and 240 GiB free before compilation |
 
-These are _measurement defaults_ sized to let M33 observe true peaks
-without throttling. M37 (the host-starvation guard milestone) will tune
-them downwards once the M33 profile lands in
-`agent-harbor/specs/Public/AH-Test-Resource-Profile.md`.
+The reusable image remains a sparse **160 GiB base layer**. The harness creates
+an owned 320 GiB qcow2 overlay for each full-suite run, checks the host for the
+expected 224 GiB of physical growth plus a 64 GiB reserve, grows the root
+filesystem, and deletes the complete runtime tree during teardown. A
+cross-process lease keyed by the writable host filesystem prevents concurrent
+runs from each claiming the same reserve. The larger virtual size therefore
+does not preallocate 320 GiB on the host. The old fixed 160 GiB runtime reached
+100% after a clean Rust build on 2026-08-01, before Yarn initialization or
+WebUI work began.
+
+The 2026-08-02 x86_64 libvirt rerun measured 308.9 GiB formatted and 265.8 GiB
+free at preflight. A clean guest-local `target/` then grew to 106.7 GiB while
+149.9 GiB remained free, clearing the former capacity limit. The run was stopped
+after that evidence because the independently tracked source-provisioning path
+did not include Git metadata; it is not a claim that the full suite passed.
 
 ## Building the image
 

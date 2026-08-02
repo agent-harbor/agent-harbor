@@ -35,10 +35,10 @@ new offenders before they land. It serves three downstream readers:
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Host platform                | macOS 26 / Apple Silicon (Darwin arm64).                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Guest image                  | **In production:** `nixos-ah-test-guest` (M34, `agent-harbor/nix/vm-recipes/ah-test-guest/`) booted under **Tart-Linux-ARM** on the macOS host. **2026-06-01 measurement pass (this doc's numbers):** `ghcr.io/cirruslabs/ubuntu:latest` Tart guest (Ubuntu 24.04.4 LTS aarch64, kernel 6.17) with the AH devshell installed inline because the M34 NixOS QCOW2 cannot be realised on the macOS host (see "Triage path actually used" below). |
-| Guest CPU / RAM / disk       | 8 vCPU / 16 GiB RAM / 160 GiB disk (matches the current VM session default; Tart disk is resized from the 20 GiB base via `tart set --disk-size 160`).                                                                                                                                                                                                                                                                                        |
+| Guest CPU / RAM / disk       | The 2026-06-01 measurements used 8 vCPU / 16 GiB RAM / 160 GiB disk. Current production full-suite runs use a **320 GiB bounded sparse runtime disk** over the reusable 160 GiB image layer; see the 2026-08-01/02 correction below.                                                                                                                                                                                                          |
 | Host headroom during the run | host kept idle: editor, browser, mail clients closed; host activity monitor sampled by the harness driving the VM.                                                                                                                                                                                                                                                                                                                            |
 | Test command                 | Per-target `cargo test -p <crate> -- --test-threads=N` driven over SSH from the host. Workspace-wide `just test-all` is NOT invoked even inside the guest during this pass — the goal is to instrument individual offender targets, not produce a workspace-wide JUnit run. The workspace-wide run is the next phase, after the M34 image lands and the offenders have all been cross-checked individually.                                   |
-| Source sync                  | `rsync -aHx` over SSH from host → guest, source-only (excludes `target/`, `node_modules/`, `.git/`, `.mitmproxy/`, `electron-app/`, `nix-out/`, `manual-tests/`, `resources/`, `.opencode/`, `tmp/`, `logs/`, `test-runs/`). 5.06 GB synced in 20s. Production runs use `ah-mutagen-sync` (M24); rsync is sufficient for a measurement-only pass where the source is not edited between runs.                                                 |
+| Source sync                  | The 2026-06-01 historical pass used source-only `rsync`. Current production `test-in-vm` runs stream a NUL-delimited archive built exclusively from `git ls-files --cached --recurse-submodules`, preserving tracked dirty contents and the initialized `platform/` submodule while excluding every ignored/untracked path, including host `target/`.                                                                                         |
 
 The host's role is only to drive the Tart lifecycle and collect the
 guest-side instrumentation output. No `cargo nextest` invocation runs
@@ -172,7 +172,7 @@ FDs / tmp entries after a 5-second settle.
 ## Recommended per-target `--test-threads` caps
 
 The recommendations below assume the M34 guest sizing (8 vCPU /
-16 GiB RAM / 160 GiB disk). Operators running on bigger or smaller
+16 GiB RAM / 320 GiB sparse runtime disk). Operators running on bigger or smaller
 guests should scale linearly with vCPU count.
 
 | Target / group                                   | Recommended cap                                                                         | Source of recommendation                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -255,7 +255,7 @@ PR; pinning it per-host means the AH `ah-vm` binary picks the right
 ceiling automatically based on the active host profile.
 
 The M35 [`TestIsolationPlan::validate`] code enforces the M34
-hardcoded ceiling (8 vCPU / 16 GiB / 160 GiB) as an _upper bound_; the
+hardcoded ceiling (8 vCPU / 16 GiB / 320 GiB) as an _upper bound_; the
 per-host params files can request _less_ but never more. The validator
 rejects, never silently clamps, so an operator running against a
 laptop profile gets a clear error if they ask for workstation-class
@@ -280,11 +280,11 @@ The campaign explicitly covers three host classes. Numbers are
 conservative — the goal is "guest can be busy without host pain", not
 "guest gets every cycle it asks for".
 
-| Host class                  | Reference hardware                                                        | vCPUs assigned to guest                                                                                          | RAM assigned to guest        | Disk allowance            | Notes                                                                                                                                                                                                                                                                                                                                                       |
-| --------------------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ---------------------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Laptop**                  | Apple M1/M2/M3 MacBook Air or Pro 13", 8 GiB host RAM, 8-10 host CPUs     | **2 vCPU**                                                                                                       | **4 GiB RAM**                | **40 GiB**                | Aggressive cut: half the host CPU and _less than half_ the host RAM. Electron-app + AgentFS suites will be _slower_ than reference but the host stays responsive. Recommend `just test-in-vm <crate>` (single-crate scope) rather than full suite on this class.                                                                                            |
-| **Workstation** (reference) | Apple M2 Pro / M3 Pro / Linux Threadripper, 32 GiB host RAM, 16 host CPUs | **8 vCPU** (M34 default)                                                                                         | **16 GiB RAM** (M34 default) | **160 GiB** (M34 default) | The campaign's reference host. Full suite under `just test-in-vm` completes without host-side reports of stalls in informal trials.                                                                                                                                                                                                                         |
-| **Server / CI runner**      | Linux dual-socket 64-128 core Xeon/EPYC, ≥ 128 GiB host RAM               | **16 vCPU** (override caps with `M34_MAX_VCPUS=16` via the per-host params file once measured under server load) | **32 GiB RAM**               | **200 GiB**               | The M34 ceiling can be lifted _only_ via the per-host params file on this class. The validator's hard ceiling lives in `crates/ah-harness-vm/src/test_isolation.rs::M34_MAX_*`; bumping it requires (a) updating those constants, (b) running the synthetic-load probe (below) under the new cap, and (c) documenting the new measurements in this section. |
+| Host class                  | Reference hardware                                                        | vCPUs assigned to guest                                  | RAM assigned to guest        | Disk allowance                          | Notes                                                                                                                                                                                                                 |
+| --------------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------- | ---------------------------- | --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Laptop**                  | Apple M1/M2/M3 MacBook Air or Pro 13", 8 GiB host RAM, 8-10 host CPUs     | **2 vCPU**                                               | **4 GiB RAM**                | **160 GiB sparse base/runtime minimum** | Full-suite mode is refused on this class; use `just test-in-vm <crate>`. Sparse allocation avoids preallocating the virtual size, while the focused-run host budget remains smaller than the workstation budget.      |
+| **Workstation** (reference) | Apple M2 Pro / M3 Pro / Linux Threadripper, 32 GiB host RAM, 16 host CPUs | **8 vCPU** (M34 default)                                 | **16 GiB RAM** (M34 default) | **320 GiB** (M34 default and ceiling)   | Full-suite profile. In-guest preflight requires ≥ 300 GiB formatted total and ≥ 240 GiB free. Host preflight requires the expected 224 GiB physical qcow2 growth plus a 64 GiB reserve, not 320 GiB of preallocation. |
+| **Server / CI runner**      | Linux dual-socket 64-128 core Xeon/EPYC, ≥ 128 GiB host RAM               | **16 vCPU** (after a separately measured CPU-cap change) | **32 GiB RAM**               | **320 GiB**                             | Disk remains at the measured bounded ceiling. CPU/RAM ceilings may be lifted only with the synthetic-load evidence described below.                                                                                   |
 
 Operators tuning a host that doesn't match any of the above use the
 following rule of thumb:
@@ -295,9 +295,10 @@ following rule of thumb:
 - **RAM = host_ram / 2**, capped at 16 GiB. AgentFS concurrency
   stress tests + electron-app browser processes are the binding
   constraints; 16 GiB has shown to be enough for the reference profile.
-- **Disk = 4× cargo-target-size + 20 GiB for /nix/store**. The M34
-  defaults assume `cargo target/ ≈ 40 GiB`; adjust proportionally if
-  your fork has heavier dependencies.
+- **Disk = the bounded 320 GiB workstation profile for a full suite.** Do not
+  infer the requirement from an accumulated host `target/`: isolated source
+  provisioning excludes ignored and untracked artifacts. Focused runs may use
+  the 160 GiB base minimum.
 
 ### Host-starvation guard probe
 
@@ -330,7 +331,7 @@ measurement.
 
 ### 2026-06-02 measurement pass — Tart Ubuntu guest under stress-ng
 
-Per-host params files (workstation profile: 8 vCPU / 16 GiB / 160 GiB)
+Per-host params files (historical workstation profile: 8 vCPU / 16 GiB / 160 GiB)
 were exercised end-to-end on a 2026-06-02 measurement pass against the
 `ah-test-runner` Tart Ubuntu 24.04 ARM guest preserved from the M33
 bring-up. The original guest was sized at 8 vCPU / 16 GiB / 80 GiB to
@@ -338,7 +339,60 @@ validate the "smaller host" failure mode; VM-backed `ah review` sessions
 later reproduced that 80 GiB is not enough for cold package-scoped
 nextest builds because the test harness builds broad helper binaries
 before the package run.
-Use the 160 GiB profile for current development and review sessions.
+That 160 GiB profile is retained only as the reusable base image layer.
+
+### 2026-08-01/02 libvirt full-suite capacity correction
+
+`AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm` reproduced a hard capacity
+failure on the x86_64 CI-primed Ubuntu recipe: the clean Rust workspace build
+filled the 160 GiB root filesystem to 100%, then Yarn initialization repeatedly
+failed with `ENOSPC`. No tests or JUnit document were produced.
+
+The provisioning path was audited before changing capacity. It streams only
+the current bytes of paths returned by
+`git ls-files -z --cached --recurse-submodules`; the production manifest had
+9,848 tracked paths, including 331 initialized `platform/` submodule paths and
+zero `target/` paths. An automated regression creates 24 GiB of sparse
+ignored/untracked sentinels and proves none enter the transfer archive. The
+host's accumulated build outputs therefore did not explain the guest failure.
+
+The corrected workstation profile is:
+
+- 320 GiB virtual disk, enforced as both the full-suite default and ceiling;
+- reusable 160 GiB sparse image plus an owned per-run sparse qcow2 overlay;
+- host preflight: 224 GiB expected physical growth + 64 GiB retained reserve;
+- one fail-closed cross-process capacity lease per writable host filesystem, so
+  concurrent runs cannot independently spend the same projected growth budget;
+- guest preflight, before source compilation: at least 300 GiB formatted total
+  and 240 GiB free;
+- durable host-side command/capacity logs that survive runtime-tree teardown;
+- unconditional QEMU and runtime-storage reclamation on preparation failure,
+  test failure, cancellation, and normal completion.
+
+The host guard deliberately does not require 320 GiB free solely because that
+is the virtual maximum. qcow2 remains sparse; the 224 GiB growth envelope is
+the failed run's demonstrated 160 GiB writable demand plus 64 GiB for the
+remaining platform/WebUI phases and diagnostics, followed by a separate 64 GiB
+host reserve.
+
+The 2026-08-02 x86_64 libvirt validation measured the new path directly. The
+320 GiB block device exposed 331,712,798,720 bytes of formatted root filesystem;
+the preflight observed 285,445,529,600 bytes free and passed. Source arrived as
+a 204 MiB tracked-only workspace with no pre-existing `target/`. During the
+clean Rust build, guest `target/` reached 114,572,591,104 bytes while the root
+still had 160,990,842,880 bytes free. That combination would exceed the former
+160 GiB guest once the roughly 46 GiB base-system use is included, so it clears
+the reproduced capacity failure with substantial remaining space. After
+cancellation, QEMU and the runtime tree were gone and host free space returned
+from 765,521,428,480 to 764,925,444,096 bytes (the small delta includes guest
+Nix-cache activity and concurrent-pool noise).
+
+This was intentionally not reported as a complete suite pass. The tracked
+source path omitted Git metadata, and the devshell's `setup-git-spell` hook
+reported `fatal: not a git repository`. That source-provisioning issue is a
+separate follow-up. All 331 recursively tracked `platform/` files were present
+with zero manifest differences. FUSE `user_allow_other` also remains a separate,
+non-capacity gate.
 
 **Host-side responsiveness benchmark.** The probe used the
 `/usr/bin/time -p sh -c 'yes | head -c 100M >/dev/null'` formulation

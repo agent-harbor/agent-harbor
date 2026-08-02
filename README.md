@@ -254,7 +254,9 @@ How it works:
    mounted writable in the guest. This is the campaign-central safety
    contract — see `crates/ah-harness-vm/src/test_isolation.rs`.
 3. The harness respects the M34 resource caps (8 vCPU / 16 GiB RAM /
-   160 GiB disk by default) and the M37 per-host-class tightenings;
+   bounded 320 GiB sparse runtime disk by default, backed by a reusable
+   160 GiB image layer), holds one capacity lease per writable host
+   filesystem, and applies the M37 per-host-class tightenings;
    see `specs/Public/AH-Test-Resource-Profile.md` for the per-host
    knobs.
 4. The full-suite `just test-in-vm` recipe fails closed unless a real

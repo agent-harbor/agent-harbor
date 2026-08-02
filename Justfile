@@ -855,12 +855,19 @@ test-platform-pg *args:
 # collectively exhaust host resources to the point of unresponsiveness.
 #
 # THE FIX. Run the suite inside a guest VM. The `just test-in-vm` target
-# wraps the M35 test-isolation harness (start a VM recipe → copy source
-# over SSH without a writable host mount → exec inside guest → pull JUnit
-# XML back → tear down). On Linux, AH_TEST_IN_VM_BACKEND=libvirt uses the
+# wraps the M35 test-isolation harness (start a VM recipe → stream only
+# VCS-tracked source and tracked dirty contents over SSH → grow and preflight
+# an owned sparse runtime disk → exec inside guest → pull JUnit XML back →
+# tear down). Ignored/untracked host outputs such as target/ never enter the
+# guest. On Linux, AH_TEST_IN_VM_BACKEND=libvirt uses the
 # local QEMU `bin/run-vm` recipe path; AH_TEST_IN_VM_PACKAGE can override
 # the default package (`ah-test-guest` on aarch64 Linux,
 # `ubuntu-2404-vm-with-nix-ci` on x86_64 Linux).
+# Full-suite runs use a bounded 320 GiB virtual overlay and check expected
+# physical growth plus host reserve before launch. A cross-process lease keyed
+# by the writable filesystem prevents concurrent runs from both spending that
+# reserve. AH_TEST_IN_VM_RUNTIME_ROOT can move the owned writable layers to
+# another host filesystem.
 #
 # USAGE:
 #   just test-in-vm            # Rust workspace suite, inside the guest

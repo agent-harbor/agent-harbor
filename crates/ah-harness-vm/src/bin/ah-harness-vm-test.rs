@@ -49,7 +49,7 @@ OPTIONS:
     --junit <PATH>       Host destination for guest JUnit XML
     --vcpus <N>          Override vCPU cap (must be <= M34 ceiling)
     --ram-mib <N>        Override RAM cap in MiB
-    --disk-gib <N>       Override disk cap in GiB
+    --disk-gib <N>       Virtual disk GiB (full suite: measured default/min/max 320)
     --backend <NAME>     Backend to use: 'mock' | 'tart' | 'libvirt'
     --vm-package <NAME>  Nix flake VM package for --backend libvirt
     --allow-mock-smoke   Permit --backend mock as a harness smoke test only
@@ -63,6 +63,9 @@ SAFETY:
     This binary REFUSES to run if the configured HostFsExposure is SharedWritable.
     See M35's safety contract — the campaign exists specifically to prevent the
     host from being touched by the AH test suite.
+    Writable qcow2 layers live under <workspace>/target/test-in-vm/runtime by
+    default. Set AH_TEST_IN_VM_RUNTIME_ROOT to place them on another filesystem;
+    the host expected-growth + reserve check runs there before VM preparation.
 ";
 
 fn main() -> ExitCode {
@@ -107,8 +110,8 @@ fn main() -> ExitCode {
         parsed.ram_mib.unwrap_or(config.caps.ram_mib),
         parsed.disk_gib.unwrap_or(config.caps.disk_gib),
     );
-    // Force MutagenOnly host-fs exposure at the binary surface — the
-    // CLI has no flag to opt into writable host shares. The library
+    // Force the legacy-named MutagenOnly isolated-copy mode at the binary
+    // surface. The CLI has no flag to opt into writable host shares. The library
     // exposes the variant so explicit programmatic use (e.g. an
     // operator running a one-off debug session through code, with the
     // safety guard explicitly disabled at the type level) can request
