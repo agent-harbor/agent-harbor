@@ -387,12 +387,48 @@ cancellation, QEMU and the runtime tree were gone and host free space returned
 from 765,521,428,480 to 764,925,444,096 bytes (the small delta includes guest
 Nix-cache activity and concurrent-pool noise).
 
-This was intentionally not reported as a complete suite pass. The tracked
-source path omitted Git metadata, and the devshell's `setup-git-spell` hook
-reported `fatal: not a git repository`. That source-provisioning issue is a
-separate follow-up. All 331 recursively tracked `platform/` files were present
-with zero manifest differences. FUSE `user_allow_other` also remains a separate,
-non-capacity gate.
+The source-provisioning follow-up passed a separate x86_64 KVM/QEMU acceptance
+run on 2026-08-02 through the CLI's `libvirt` backend selector, which currently
+names the local foreground-QEMU adapter. The host now constructs fresh detached
+shallow Git repositories for the superproject and every initialized recursive
+submodule, retaining the exact HEAD/index/gitlink object closure and tracked
+dirty worktree state while excluding source Git configuration, remotes,
+credentials, hooks, alternates, untracked files, ignored files, and host build
+outputs. The guest receives that checkout through a deterministic tar stream,
+validates it in a same-filesystem staging directory, and installs it with a
+no-clobber atomic rename. Source reads use descriptor-relative traversal and
+fail closed on symlinked parents or concurrent identity changes; guest
+installation requires a canonical non-symlink parent and never replaces an
+existing path.
+
+The source-state builder currently requires a Unix host and initialized
+submodules, with recursive submodule nesting capped at 32 levels. It rejects
+unmerged or sparse indexes, assume-unchanged, skip-worktree, file-monitor
+validity bits, intent-to-add, unsupported index modes, hard-linked tracked
+files, and tracked devices/FIFOs rather than silently flattening state it
+cannot reproduce.
+Tracked symlink text is preserved exactly, including dangling or relative
+targets, but a symlink can never serve as a parent traversed while copying.
+The pack is bounded to each required shallow-boundary commit's tree closure
+plus index blobs; unrelated refs and history are not included. There is no
+artificial byte cap below the size of that required tracked object closure.
+
+`AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm ah-domain-types` (run
+`ah-test-2909901`) passed all 170 selected tests with zero failures or skips.
+The generated snapshot contained three repositories, 9,853 tracked entries,
+9,851 materialized entries, 42,851,446 bytes of fresh Git metadata, and
+41,648,048 pack file bytes at superproject HEAD
+`eb6b9d5ea8ae9ce4409e78c6e71c38717e0ca21a`. The guest preflight confirmed the
+shallow superproject, working `git status`, initialized recursive submodules,
+`platform/Cargo.toml` metadata, and Nix devshell initialization past
+`setup-git-spell` (`AH_TEST_IN_VM_SOURCE_STATE_PREFLIGHT_OK`). Teardown left no
+run-specific QEMU process, SSH listener, result symlink, or runtime child
+artifact, and `virsh list --all` remained empty.
+
+This validates the isolated Git source-state path, not the complete workspace
+suite. The cached guest still reported that FUSE `user_allow_other` was not
+enabled, so FUSE-dependent AgentFS coverage remains a separate, non-capacity
+gate.
 
 **Host-side responsiveness benchmark.** The probe used the
 `/usr/bin/time -p sh -c 'yes | head -c 100M >/dev/null'` formulation

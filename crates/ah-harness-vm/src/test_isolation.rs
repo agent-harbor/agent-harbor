@@ -1384,7 +1384,7 @@ pub mod mock {
 /// Local QEMU-backed lifecycle adapter for `AH_TEST_IN_VM_BACKEND=libvirt`.
 pub mod local_vm {
     use super::*;
-    use crate::{VMConfig, VMInstance, shell_escape};
+    use crate::{VMConfig, VMInstance, build_isolated_git_snapshot, shell_escape};
     use fs2::FileExt;
     use std::fs::OpenOptions;
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -2248,27 +2248,75 @@ pub mod local_vm {
         guest_workspace: &Path,
         timeout_duration: Duration,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let destination = path_for_guest_shell(guest_workspace);
-        let prepare = format!("set -euo pipefail; rm -rf {destination}; mkdir -p {destination}");
+        let snapshot_host_workspace = host_workspace.to_path_buf();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            build_isolated_git_snapshot(snapshot_host_workspace)
+        })
+        .await
+        .map_err(|error| {
+            Box::new(std::io::Error::other(format!(
+                "isolated Git source-state builder panicked: {error}"
+            ))) as Box<dyn std::error::Error + Send + Sync>
+        })?
+        .map_err(|error| {
+            Box::new(std::io::Error::other(format!(
+                "building isolated Git source state failed: {error:#}"
+            ))) as Box<dyn std::error::Error + Send + Sync>
+        })?;
+        let baseline_head = snapshot
+            .repositories()
+            .iter()
+            .find(|repository| repository.relative_path.as_os_str().is_empty())
+            .map(|repository| repository.head_oid.as_str())
+            .ok_or_else(|| {
+                Box::new(std::io::Error::other(
+                    "isolated source snapshot has no superproject repository record",
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+        info!(
+            format_version = snapshot.stats().format_version,
+            repositories = snapshot.stats().repository_count,
+            tracked_entries = snapshot.stats().tracked_entry_count,
+            materialized_entries = snapshot.stats().materialized_entry_count,
+            git_metadata_bytes = snapshot.stats().git_metadata_bytes,
+            pack_bytes = snapshot.stats().pack_bytes,
+            baseline_head,
+            "prepared isolated Git source-state snapshot"
+        );
+
+        let destination_parent = guest_workspace.parent().ok_or_else(|| {
+            Box::new(std::io::Error::other(format!(
+                "guest workspace has no parent: {}",
+                guest_workspace.display()
+            ))) as Box<dyn std::error::Error + Send + Sync>
+        })?;
+        let destination_parent = path_for_guest_shell(destination_parent);
+        let prepare = format!(
+            "set -euo pipefail; command -v realpath >/dev/null; test -d {destination_parent}; test ! -L {destination_parent}; test \"$(realpath -e -- {destination_parent})\" = {destination_parent}"
+        );
         let prepare_result = run_ssh_command(target, &prepare, timeout_duration).await?;
         if prepare_result.status != 0 {
             return Err(Box::new(std::io::Error::other(format!(
-                "failed to prepare guest workspace: {}",
+                "failed to prepare guest workspace parent: {}",
                 prepare_result.stderr
             ))));
         }
 
-        let copy_script = workspace_copy_script(target, host_workspace, guest_workspace);
-        let output = tokio::time::timeout(
-            timeout_duration,
-            Command::new("bash").arg("-lc").arg(copy_script).output(),
-        )
-        .await
-        .map_err(|_| {
-            Box::new(std::io::Error::other(format!(
-                "workspace copy timed out after {timeout_duration:?}"
-            ))) as Box<dyn std::error::Error + Send + Sync>
-        })??;
+        let copy_script = workspace_copy_script(
+            target,
+            snapshot.workspace_path(),
+            guest_workspace,
+            baseline_head,
+        )?;
+        let mut copy_command = Command::new("bash");
+        copy_command.kill_on_drop(true).arg("-lc").arg(copy_script);
+        let output = tokio::time::timeout(timeout_duration, copy_command.output()).await.map_err(
+            |_| {
+                Box::new(std::io::Error::other(format!(
+                    "workspace copy timed out after {timeout_duration:?}"
+                ))) as Box<dyn std::error::Error + Send + Sync>
+            },
+        )??;
 
         if !output.status.success() {
             return Err(Box::new(std::io::Error::other(format!(
@@ -2282,21 +2330,39 @@ pub mod local_vm {
 
     fn workspace_copy_script(
         target: &SshTarget,
-        host_workspace: &Path,
+        generated_workspace: &Path,
         guest_workspace: &Path,
-    ) -> String {
-        let archive_command = git_tracked_archive_command(host_workspace);
-        let destination = path_for_guest_shell(guest_workspace);
+        baseline_head: &str,
+    ) -> std::io::Result<String> {
+        validate_guest_workspace_path(guest_workspace)?;
+        if !matches!(baseline_head.len(), 40 | 64)
+            || !baseline_head
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "source-state baseline HEAD must be a canonical SHA-1 or SHA-256 object ID",
+            ));
+        }
+        let generated_workspace = generated_workspace.to_str().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "generated source-state path is not valid UTF-8 for the transfer shell",
+            )
+        })?;
+        let generated_workspace = shell_escape(generated_workspace);
         let remote = shell_escape(&format!("{}@localhost", target.username));
-        let remote_extract = shell_escape(&format!(
-            "tar -C {destination} --no-same-owner --no-overwrite-dir -xf -"
+        let remote_extract = shell_escape(&guest_source_state_install_script(
+            guest_workspace,
+            baseline_head,
         ));
         let key_path = shell_escape(&target.key_path.display().to_string());
 
-        format!(
+        Ok(format!(
             r#"
 set -euo pipefail
-{archive_command} | \
+tar -C {generated_workspace} --sort=name --format=posix --pax-option=delete=atime,delete=ctime --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - . | \
 ssh -p {port} \
   -o StrictHostKeyChecking=no \
   -o UserKnownHostsFile=/dev/null \
@@ -2307,29 +2373,120 @@ ssh -p {port} \
   {remote_extract}
 "#,
             port = target.port,
+        ))
+    }
+
+    fn guest_source_state_install_script(destination: &Path, baseline_head: &str) -> String {
+        let destination_path = path_for_guest_shell(destination);
+        let destination_parent =
+            path_for_guest_shell(destination.parent().expect("validated guest workspace parent"));
+        let destination_name = shell_escape(
+            destination
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .expect("validated UTF-8 guest workspace basename"),
+        );
+        let baseline_head = shell_escape(baseline_head);
+        format!(
+            r#"set -euo pipefail
+destination={destination_path}
+destination_parent={destination_parent}
+destination_name={destination_name}
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_CEILING_DIRECTORIES GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+git_safe() {{
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_PROTOCOL_FROM_USER=0 \
+    command git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never "$@"
+}}
+test -d "$destination_parent"
+test ! -L "$destination_parent"
+test "$(realpath -e -- "$destination_parent")" = "$destination_parent"
+staging=$(mktemp -d "$destination_parent/.${{destination_name}}.source-state.XXXXXX")
+cleanup() {{
+  if [[ -n "$staging" && ( -e "$staging" || -L "$staging" ) ]]; then
+    rm -rf -- "$staging"
+  fi
+}}
+trap cleanup EXIT HUP INT TERM
+if [[ -e "$destination" || -L "$destination" ]]; then
+  echo "refusing to replace existing guest workspace: $destination" >&2
+  exit 1
+fi
+tar -C "$staging" --no-same-owner --no-same-permissions --no-overwrite-dir --keep-directory-symlink --delay-directory-restore -xf -
+test "$(git_safe -C "$staging" rev-parse --verify HEAD)" = {baseline_head}
+test "$(git_safe -C "$staging" rev-parse --is-shallow-repository)" = true
+git_safe -C "$staging" status --porcelain=v1 --untracked-files=no --ignore-submodules=none >/dev/null
+submodule_status=$(git_safe -C "$staging" submodule status --recursive)
+while IFS= read -r submodule_line; do
+  case "$submodule_line" in
+    -*) echo "uninitialized submodule in transferred source state: $submodule_line" >&2; exit 1 ;;
+    U*) echo "conflicted submodule in transferred source state: $submodule_line" >&2; exit 1 ;;
+  esac
+done <<< "$submodule_status"
+git_safe -C "$staging" submodule foreach --quiet --recursive 'test "$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_PROTOCOL_FROM_USER=0 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.allow=never rev-parse --is-shallow-repository)" = true'
+sync -f "$staging"
+mv -T --no-clobber -- "$staging" "$destination"
+if [[ -e "$staging" || -L "$staging" ]]; then
+  echo "atomic guest workspace install did not move staging into place" >&2
+  exit 1
+fi
+staging=
+test "$(git_safe -C "$destination" rev-parse --verify HEAD)" = {baseline_head}
+sync -f "$destination_parent"
+trap - EXIT HUP INT TERM
+echo AH_TEST_IN_VM_SOURCE_STATE_TRANSFER_OK head={baseline_head}"#
         )
     }
 
-    fn git_tracked_archive_command(host_workspace: &Path) -> String {
+    // Retained only for the focused regression that proves the predecessor's
+    // tracked-byte archive excluded ignored and untracked sparse files. The
+    // production transfer now archives a checkout produced by
+    // `build_isolated_git_snapshot`, which has stronger Git-state invariants.
+    #[cfg(test)]
+    fn legacy_git_tracked_archive_command(host_workspace: &Path) -> String {
         let host_workspace = shell_escape(&host_workspace.display().to_string());
         format!(
-            r#"if ! git -C {host_workspace} rev-parse --show-toplevel >/dev/null 2>&1; then
-  echo "host workspace is not a Git worktree: {host_workspace}" >&2
-  exit 125
-fi
-git -C {host_workspace} ls-files -z --cached --recurse-submodules | \
+            r#"git -C {host_workspace} ls-files -z --cached --recurse-submodules | \
 while IFS= read -r -d '' tracked_path; do
   if [[ -e {host_workspace}/"$tracked_path" || -L {host_workspace}/"$tracked_path" ]]; then
     printf '%s\0' "$tracked_path"
   fi
-done | \
-tar -C {host_workspace} \
-  --null \
-  --verbatim-files-from \
-  --no-recursion \
-  --files-from - \
-  -cf -"#
+done | tar -C {host_workspace} --null --verbatim-files-from --no-recursion --files-from - -cf -"#
         )
+    }
+
+    fn validate_guest_workspace_path(path: &Path) -> std::io::Result<()> {
+        if !path.is_absolute() || path.parent().is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "guest workspace must be an absolute path with a parent: {}",
+                    path.display()
+                ),
+            ));
+        }
+        let mut saw_root = false;
+        for component in path.components() {
+            match component {
+                std::path::Component::RootDir if !saw_root => saw_root = true,
+                std::path::Component::Normal(value) if saw_root && value.to_str().is_some() => {}
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "guest workspace has an unsafe path component: {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        if path.file_name().and_then(std::ffi::OsStr::to_str).is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("guest workspace needs a UTF-8 basename: {}", path.display()),
+            ));
+        }
+        Ok(())
     }
 
     fn pick_available_ssh_port() -> std::io::Result<u16> {
@@ -2479,10 +2636,8 @@ du -sh {guest_workspace} {guest_workspace}/target /nix/store /home/agent/.cache 
     ) -> String {
         let guest_workspace = path_for_guest_shell(&plan.config().guest_workspace);
         let guest_flake_ref = flake_path_ref(&plan.config().guest_workspace);
-        let toolchain_probe = nix_develop_command(
-            &guest_flake_ref,
-            "sh -lc 'cargo --version >/dev/null && cargo nextest --version >/dev/null && just --version >/dev/null'",
-        );
+        let toolchain_probe =
+            nix_develop_command(&guest_flake_ref, devshell_source_state_probe_command());
 
         if vm_package == AH_TEST_GUEST_PACKAGE {
             format!(
@@ -2500,6 +2655,12 @@ cd {guest_workspace}
 cargo --version >/dev/null
 cargo nextest --version >/dev/null
 just --version >/dev/null
+git rev-parse --verify HEAD >/dev/null
+test "$(git rev-parse --is-shallow-repository)" = true
+git status --porcelain=v1 --untracked-files=no --ignore-submodules=none >/dev/null
+git submodule status --recursive >/dev/null
+cargo metadata --no-deps --format-version 1 --manifest-path platform/Cargo.toml >/dev/null
+echo AH_TEST_IN_VM_SOURCE_STATE_PREFLIGHT_OK
 "#,
             )
         } else if is_ubuntu_nix_vm_package(vm_package) {
@@ -2574,10 +2735,8 @@ done
     fn generic_ubuntu_toolchain_probe_script(plan: &TestIsolationPlan) -> String {
         let guest_workspace = path_for_guest_shell(&plan.config().guest_workspace);
         let guest_flake_ref = flake_path_ref_for_shell(&plan.config().guest_workspace);
-        let toolchain_probe = nix_develop_command(
-            &guest_flake_ref,
-            "sh -lc 'cargo --version >/dev/null && cargo nextest --version >/dev/null && just --version >/dev/null'",
-        );
+        let toolchain_probe =
+            nix_develop_command(&guest_flake_ref, devshell_source_state_probe_command());
         guest_root_bash_command(&format!(
             r#"
 set -euo pipefail
@@ -2588,6 +2747,19 @@ cd {guest_workspace}
 {toolchain_probe}
 "#,
         ))
+    }
+
+    fn devshell_source_state_probe_command() -> &'static str {
+        r#"sh -lc 'set -euo pipefail
+cargo --version >/dev/null
+cargo nextest --version >/dev/null
+just --version >/dev/null
+git rev-parse --verify HEAD >/dev/null
+test "$(git rev-parse --is-shallow-repository)" = true
+git status --porcelain=v1 --untracked-files=no --ignore-submodules=none >/dev/null
+git submodule status --recursive >/dev/null
+cargo metadata --no-deps --format-version 1 --manifest-path platform/Cargo.toml >/dev/null
+echo AH_TEST_IN_VM_SOURCE_STATE_PREFLIGHT_OK'"#
     }
 
     fn exec_tests_script(vm_package: &str, plan: &TestIsolationPlan) -> String {
@@ -2693,6 +2865,93 @@ fi"#
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::process::Command as StdCommand;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TEST_LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+        struct LocalVmTestLog {
+            path: PathBuf,
+        }
+
+        impl std::ops::Deref for LocalVmTestLog {
+            type Target = Path;
+
+            fn deref(&self) -> &Self::Target {
+                &self.path
+            }
+        }
+
+        impl AsRef<Path> for LocalVmTestLog {
+            fn as_ref(&self) -> &Path {
+                &self.path
+            }
+        }
+
+        impl Drop for LocalVmTestLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let bytes =
+                        std::fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "local VM test failed; full log: {} ({bytes} bytes)",
+                        self.path.display()
+                    );
+                }
+            }
+        }
+
+        fn write_unique_test_log(name: &str, contents: &str) -> LocalVmTestLog {
+            let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/logs");
+            std::fs::create_dir_all(&directory).expect("create local VM test log directory");
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock after Unix epoch")
+                .as_nanos();
+            let sequence = TEST_LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = directory.join(format!(
+                "{name}-{}-{nanos}-{sequence}.log",
+                std::process::id()
+            ));
+            let mut log =
+                OpenOptions::new().create_new(true).write(true).open(&path).unwrap_or_else(
+                    |error| panic!("create unique test log {}: {error}", path.display()),
+                );
+            log.write_all(contents.as_bytes())
+                .unwrap_or_else(|error| panic!("write test log {}: {error}", path.display()));
+            log.sync_all()
+                .unwrap_or_else(|error| panic!("sync test log {}: {error}", path.display()));
+            LocalVmTestLog { path }
+        }
+
+        fn run_logged_test_command(
+            log_path: &Path,
+            command: &mut StdCommand,
+        ) -> std::process::Output {
+            let description = format!("{command:?}");
+            let output = command.output().unwrap_or_else(|error| {
+                panic!(
+                    "start {description}: {error}; full log: {}",
+                    log_path.display()
+                )
+            });
+            let mut log = OpenOptions::new()
+                .append(true)
+                .open(log_path)
+                .unwrap_or_else(|error| panic!("append test log {}: {error}", log_path.display()));
+            writeln!(
+                log,
+                "\n$ {description}\nstatus={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .unwrap_or_else(|error| panic!("write test log {}: {error}", log_path.display()));
+            log.sync_all()
+                .unwrap_or_else(|error| panic!("sync test log {}: {error}", log_path.display()));
+            output
+        }
 
         #[test]
         fn default_package_matches_supported_linux_arches() {
@@ -2758,7 +3017,7 @@ fi"#
         }
 
         #[test]
-        fn workspace_copy_script_uses_git_tracked_archive_with_submodules() {
+        fn workspace_copy_script_transfers_only_generated_isolated_checkout() {
             let target = SshTarget {
                 port: 4022,
                 username: "agent".to_string(),
@@ -2766,33 +3025,230 @@ fi"#
             };
             let script = workspace_copy_script(
                 &target,
-                Path::new("/tmp/agent harbor"),
+                Path::new("/tmp/generated source state"),
                 Path::new("/home/agent/agent-harbor"),
-            );
+                "0123456789012345678901234567890123456789",
+            )
+            .expect("valid transfer script");
+            let log_path = write_unique_test_log("source-state-transfer-script", &script);
+            let log_bytes =
+                std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
 
             assert!(
-                script.contains(
-                    "git -C '/tmp/agent harbor' ls-files -z --cached --recurse-submodules"
+                script.contains("tar -C '/tmp/generated source state' --sort=name")
+                    && !script.contains("git ls-files")
+                    && !script.contains("/tmp/agent harbor"),
+                "copy script must archive only the prevalidated generated checkout; full log: {} ({log_bytes} bytes)",
+                log_path.display()
+            );
+            assert!(
+                script.contains("mktemp -d")
+                    && script.contains("--delay-directory-restore")
+                    && script.contains("rev-parse --is-shallow-repository")
+                    && script.contains("submodule status --recursive")
+                    && script.contains("uninitialized submodule in transferred source state")
+                    && script.contains("conflicted submodule in transferred source state")
+                    && script.contains("AH_TEST_IN_VM_SOURCE_STATE_TRANSFER_OK"),
+                "guest extraction must stage and validate Git identity before installation; full log: {} ({log_bytes} bytes)",
+                log_path.display()
+            );
+            assert!(
+                script.contains("--no-same-owner")
+                    && script.contains("--no-overwrite-dir")
+                    && script.contains("--keep-directory-symlink")
+                    && script.contains("refusing to replace existing guest workspace")
+                    && script.contains("mv -T --no-clobber -- \"$staging\" \"$destination\"")
+                    && script.contains("atomic guest workspace install did not move staging")
+                    && script.contains("git_safe -C \"$destination\" rev-parse --verify HEAD")
+                    && !script.contains("rm -rf -- \"$destination\""),
+                "guest extraction must preserve any existing checkout and atomically install only the validated checkout; full log: {} ({log_bytes} bytes)",
+                log_path.display()
+            );
+            assert!(
+                workspace_copy_script(
+                    &target,
+                    Path::new("/tmp/generated"),
+                    Path::new("../../host-escape"),
+                    "0123456789012345678901234567890123456789",
+                )
+                .is_err()
+                    && workspace_copy_script(
+                        &target,
+                        Path::new("/tmp/generated"),
+                        Path::new("/home/agent/workspace"),
+                        "ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD",
+                    )
+                    .is_err(),
+                "unsafe guest paths and non-canonical object IDs must be rejected; full log: {} ({log_bytes} bytes)",
+                log_path.display()
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn guest_source_state_install_is_atomic_and_preserves_existing_destinations() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let fixture = tempfile::Builder::new()
+                .prefix("ah-guest-source-install-")
+                .tempdir()
+                .expect("create guest install fixture");
+            let log_path = write_unique_test_log("source-state-install", "guest install test");
+            let source = fixture.path().join("source");
+            std::fs::create_dir(&source).expect("create source repository");
+
+            let mut init = StdCommand::new("git");
+            init.args(["init", "--quiet", "--initial-branch=main"]).arg(&source);
+            let init_output = run_logged_test_command(&log_path, &mut init);
+            assert!(
+                init_output.status.success(),
+                "git init failed; full log: {}",
+                log_path.display()
+            );
+            for (key, value) in [
+                ("user.name", "AH transfer test"),
+                ("user.email", "transfer@example.invalid"),
+            ] {
+                let mut config = StdCommand::new("git");
+                config.arg("-C").arg(&source).args(["config", key, value]);
+                assert!(
+                    run_logged_test_command(&log_path, &mut config).status.success(),
+                    "git config failed; full log: {}",
+                    log_path.display()
+                );
+            }
+            std::fs::write(source.join("tracked.bin"), b"tracked\0bytes\xff")
+                .expect("write tracked binary");
+            let mut add = StdCommand::new("git");
+            add.arg("-C").arg(&source).args(["add", "tracked.bin"]);
+            assert!(
+                run_logged_test_command(&log_path, &mut add).status.success(),
+                "git add failed; full log: {}",
+                log_path.display()
+            );
+            let mut commit = StdCommand::new("git");
+            commit.arg("-C").arg(&source).args(["commit", "--quiet", "-m", "baseline"]);
+            assert!(
+                run_logged_test_command(&log_path, &mut commit).status.success(),
+                "git commit failed; full log: {}",
+                log_path.display()
+            );
+            let mut rev_parse = StdCommand::new("git");
+            rev_parse.arg("-C").arg(&source).args(["rev-parse", "HEAD"]);
+            let head_output = run_logged_test_command(&log_path, &mut rev_parse);
+            assert!(
+                head_output.status.success(),
+                "git rev-parse failed; full log: {}",
+                log_path.display()
+            );
+            let head = String::from_utf8(head_output.stdout)
+                .expect("UTF-8 test HEAD")
+                .trim()
+                .to_string();
+
+            let snapshot = build_isolated_git_snapshot(&source).unwrap_or_else(|error| {
+                panic!(
+                    "build isolated transfer fixture: {error:#}; full log: {}",
+                    log_path.display()
+                )
+            });
+            let destination_parent = fixture.path().join("guest-home");
+            std::fs::create_dir(&destination_parent).expect("create destination parent");
+            let destination = destination_parent.join("workspace");
+            let install_script = guest_source_state_install_script(&destination, &head);
+            let pipeline = format!(
+                "set -o pipefail; tar -C {} --sort=name --format=posix --pax-option=delete=atime,delete=ctime --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - . | bash -lc {}",
+                shell_escape(&snapshot.workspace_path().display().to_string()),
+                shell_escape(&install_script),
+            );
+            let hostile_marker = fixture.path().join("hostile-hook-ran");
+            let hostile_hooks = fixture.path().join("hostile-hooks");
+            std::fs::create_dir(&hostile_hooks).expect("create hostile hook directory");
+            std::fs::write(
+                hostile_hooks.join("post-checkout"),
+                format!("#!/bin/sh\ntouch {}\n", hostile_marker.display()),
+            )
+            .expect("write hostile hook");
+            std::fs::set_permissions(
+                hostile_hooks.join("post-checkout"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .expect("make hostile hook executable");
+            let hostile_fsmonitor = fixture.path().join("hostile-fsmonitor");
+            std::fs::write(
+                &hostile_fsmonitor,
+                format!("#!/bin/sh\ntouch {}\nexit 1\n", hostile_marker.display()),
+            )
+            .expect("write hostile fsmonitor");
+            std::fs::set_permissions(&hostile_fsmonitor, std::fs::Permissions::from_mode(0o700))
+                .expect("make hostile fsmonitor executable");
+            let hostile_config = fixture.path().join("hostile.gitconfig");
+            std::fs::write(
+                &hostile_config,
+                format!(
+                    "[core]\n\thooksPath = {}\n\tfsmonitor = {}\n",
+                    hostile_hooks.display(),
+                    hostile_fsmonitor.display()
                 ),
-                "copy script must source files from Git, including submodules: {script}"
+            )
+            .expect("write hostile global config");
+            let mut install = StdCommand::new("bash");
+            install
+                .args(["-lc", &pipeline])
+                .env("GIT_CONFIG_GLOBAL", &hostile_config)
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "core.fsmonitor")
+                .env("GIT_CONFIG_VALUE_0", &hostile_fsmonitor);
+            let install_output = run_logged_test_command(&log_path, &mut install);
+            assert!(
+                install_output.status.success()
+                    && install_output
+                        .stdout
+                        .windows(b"AH_TEST_IN_VM_SOURCE_STATE_TRANSFER_OK".len())
+                        .any(|window| window == b"AH_TEST_IN_VM_SOURCE_STATE_TRANSFER_OK"),
+                "source-state installation failed; full log: {}",
+                log_path.display()
+            );
+            assert_eq!(
+                std::fs::read(destination.join("tracked.bin")).expect("read installed bytes"),
+                b"tracked\0bytes\xff"
             );
             assert!(
-                script.contains("--null")
-                    && script.contains("--verbatim-files-from")
-                    && script.contains("--no-recursion")
-                    && script.contains("--files-from -")
-                    && script.contains("while IFS= read -r -d '' tracked_path")
-                    && script.contains("printf '%s\\0' \"$tracked_path\"")
-                    && !script.contains("--ignore-failed-read"),
-                "copy script must discard deleted entries before feeding Git's NUL-delimited tracked file list into portable tar: {script}"
+                !hostile_marker.exists(),
+                "guest Git validation inherited hostile configuration; full log: {}",
+                log_path.display()
             );
-            assert!(
-                !script.contains("-cf - .") && !script.contains("--exclude=./target"),
-                "copy script must not tar the whole host workspace with ad-hoc excludes: {script}"
+
+            let blocked = destination_parent.join("blocked");
+            std::fs::create_dir(&blocked).expect("create pre-existing destination");
+            std::fs::write(blocked.join("sentinel"), b"preserve me")
+                .expect("write destination sentinel");
+            let blocked_script = guest_source_state_install_script(&blocked, &head);
+            let blocked_pipeline = format!(
+                "set -o pipefail; tar -C {} -cf - . | bash -lc {}",
+                shell_escape(&snapshot.workspace_path().display().to_string()),
+                shell_escape(&blocked_script),
             );
+            let mut blocked_install = StdCommand::new("bash");
+            blocked_install.args(["-lc", &blocked_pipeline]);
+            let blocked_output = run_logged_test_command(&log_path, &mut blocked_install);
             assert!(
-                script.contains("--no-same-owner --no-overwrite-dir -xf -"),
-                "guest extraction must not restore host ownership or replace its fresh destination directory: {script}"
+                !blocked_output.status.success(),
+                "pre-existing destination was accepted; full log: {}",
+                log_path.display()
+            );
+            assert_eq!(
+                std::fs::read(blocked.join("sentinel")).expect("read preserved sentinel"),
+                b"preserve me"
+            );
+            let staging_prefix = ".blocked.source-state.";
+            assert!(
+                std::fs::read_dir(&destination_parent)
+                    .expect("read destination parent")
+                    .filter_map(Result::ok)
+                    .all(|entry| !entry.file_name().to_string_lossy().starts_with(staging_prefix)),
+                "failed installation leaked a staging directory; full log: {}",
+                log_path.display()
             );
         }
 
@@ -2877,7 +3333,7 @@ fi"#
             .expect("dirty executable mode");
             std::fs::remove_file(ws.path().join("deleted.rs")).expect("delete tracked file");
 
-            let archive_command = git_tracked_archive_command(ws.path());
+            let archive_command = legacy_git_tracked_archive_command(ws.path());
             let archive_path = ws.path().join("workspace.tar");
             let archive_output = std::process::Command::new("bash")
                 .arg("-lc")
@@ -3103,7 +3559,7 @@ fi"#
                     "--recurse-submodules",
                 ]),
             );
-            let archive_command = git_tracked_archive_command(&workspace);
+            let archive_command = legacy_git_tracked_archive_command(&workspace);
             run(
                 "tracked archive",
                 std::process::Command::new("bash").arg("-lc").arg(format!(

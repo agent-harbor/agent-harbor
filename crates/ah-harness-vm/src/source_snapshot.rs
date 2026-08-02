@@ -1,0 +1,2940 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Bounded, isolated Git source-state snapshots for VM test runs.
+//!
+//! The production `test-in-vm` path must not expose a host checkout to a guest
+//! and must not copy the host's Git administration directory. This module
+//! creates a fresh checkout containing only:
+//!
+//! - the current `HEAD` commit and the trees/blobs needed to inspect it;
+//! - objects referenced by the current index;
+//! - current bytes for paths that remain tracked in the index; and
+//! - equivalent fresh shallow repositories for every tracked submodule.
+//!
+//! Repository configuration, remotes, credentials, hooks, alternates, reflogs,
+//! and worktree administration paths are deliberately not copied. The generated
+//! checkout is self-contained and can be archived into an isolated VM without
+//! retaining any dependency on the host object store.
+
+use anyhow::{Context, Result, bail, ensure};
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use tempfile::TempDir;
+
+#[cfg(unix)]
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd};
+
+const SOURCE_SNAPSHOT_FORMAT_VERSION: u32 = 1;
+const MAX_SUBMODULE_DEPTH: usize = 32;
+const MAX_SYMLINK_TARGET_BYTES: usize = 1024 * 1024;
+const ALLOWED_INDEX_MODES: &[&str] = &["100644", "100755", "120000", "160000"];
+const ALLOWED_TREE_MODES: &[&str] = &["040000", "100644", "100755", "120000", "160000"];
+
+/// Aggregate measurements for one generated source-state snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IsolatedGitSnapshotStats {
+    /// Snapshot format version used to materialize the checkout.
+    pub format_version: u32,
+    /// Number of fresh Git repositories, including the superproject.
+    pub repository_count: usize,
+    /// Number of stage-zero index entries across all repositories.
+    pub tracked_entry_count: usize,
+    /// Number of tracked regular files or symlinks present in the generated
+    /// working trees. Tracked deletions are intentionally not counted here.
+    pub materialized_entry_count: usize,
+    /// Total bytes occupied by generated `.git` directories.
+    pub git_metadata_bytes: u64,
+    /// Bytes occupied by generated packfiles under `.git/objects/pack`.
+    pub pack_bytes: u64,
+}
+
+/// Measurements and identity for one repository in a generated snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotRepositoryStats {
+    /// Repository path relative to the snapshot superproject. An empty path is
+    /// the superproject itself.
+    pub relative_path: PathBuf,
+    /// Exact host worktree `HEAD` copied into the generated repository.
+    pub head_oid: String,
+    /// Object format used by the repository (`sha1` or `sha256`).
+    pub object_format: String,
+    /// Number of stage-zero entries rebuilt in this repository's index.
+    pub tracked_entry_count: usize,
+    /// Number of current tracked worktree entries materialized for this
+    /// repository.
+    pub materialized_entry_count: usize,
+    /// Total size of this repository's fresh `.git` directory.
+    pub git_metadata_bytes: u64,
+    /// Packfile bytes retained by this repository.
+    pub pack_bytes: u64,
+}
+
+/// An owned, temporary, self-contained Git checkout ready for VM transfer.
+///
+/// The checkout remains available until this value is dropped. Callers should
+/// archive [`Self::workspace_path`] rather than the temporary parent directory.
+#[derive(Debug)]
+pub struct IsolatedGitSnapshot {
+    root: TempDir,
+    workspace_path: PathBuf,
+    stats: IsolatedGitSnapshotStats,
+    repositories: Vec<SnapshotRepositoryStats>,
+}
+
+impl IsolatedGitSnapshot {
+    /// Return the generated superproject working-tree path.
+    #[must_use]
+    pub fn workspace_path(&self) -> &Path {
+        &self.workspace_path
+    }
+
+    /// Return aggregate source-state measurements.
+    #[must_use]
+    pub fn stats(&self) -> &IsolatedGitSnapshotStats {
+        &self.stats
+    }
+
+    /// Return per-repository identity and size measurements.
+    #[must_use]
+    pub fn repositories(&self) -> &[SnapshotRepositoryStats] {
+        &self.repositories
+    }
+
+    /// Return the temporary root that owns the generated checkout.
+    ///
+    /// This is primarily useful for durable diagnostics. It must not be sent to
+    /// the guest because it also contains transient pack-generation scratch
+    /// space.
+    #[must_use]
+    pub fn temporary_root(&self) -> &Path {
+        self.root.path()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct IndexEntry {
+    mode: String,
+    oid: String,
+    path: PathBuf,
+}
+
+impl IndexEntry {
+    fn is_gitlink(&self) -> bool {
+        self.mode == "160000"
+    }
+}
+
+#[derive(Debug)]
+struct RepositorySource {
+    host_path: PathBuf,
+    relative_path: PathBuf,
+    head_oid: String,
+    object_format: String,
+    index_bytes: Vec<u8>,
+    entries: Vec<IndexEntry>,
+    boundary_commits: BTreeSet<String>,
+    core_filemode: bool,
+    core_ignorecase: bool,
+    core_symlinks: bool,
+    root_identity: FileIdentity,
+    safe_fsmonitor_hook: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+enum OpenedTrackedPath {
+    Missing,
+    Directory(FileIdentity),
+    Regular { file: File, metadata: fs::Metadata },
+    Symlink(PathBuf),
+}
+
+/// Build a bounded, self-contained shallow Git checkout from a host worktree.
+///
+/// The host path must be the root of a Git worktree. All stage-zero tracked
+/// state is preserved, including staged versus unstaged bytes, modes, symlinks,
+/// binary contents, and deletions. Unmerged indexes, special index flags,
+/// uninitialized gitlinks, unsupported filesystem objects, and unsafe paths are
+/// rejected rather than flattened or silently omitted.
+///
+/// Untracked and ignored paths are never copied. Hard-linked tracked files and
+/// tracked special files are rejected because their external identity cannot
+/// be reproduced safely. Source traversal is descriptor-relative, and the
+/// function revalidates repository, index, and worktree identity before
+/// returning. It does not mutate the source repository or copy source `.git`
+/// data.
+pub fn build_isolated_git_snapshot(
+    host_workspace: impl AsRef<Path>,
+) -> Result<IsolatedGitSnapshot> {
+    #[cfg(not(unix))]
+    {
+        let _ = host_workspace;
+        bail!("isolated Git source snapshots currently require a Unix host");
+    }
+
+    #[cfg(unix)]
+    {
+        build_isolated_git_snapshot_unix(host_workspace.as_ref())
+    }
+}
+
+#[cfg(unix)]
+fn build_isolated_git_snapshot_unix(host_workspace: &Path) -> Result<IsolatedGitSnapshot> {
+    let host_workspace = host_workspace
+        .canonicalize()
+        .with_context(|| format!("canonicalizing host workspace {}", host_workspace.display()))?;
+    ensure_repository_root(&host_workspace)?;
+    let host_root_identity = repository_root_identity(&host_workspace)?;
+
+    let root = tempfile::Builder::new()
+        .prefix("ah-test-in-vm-source-state-")
+        .tempdir()
+        .context("creating isolated source-state staging directory")?;
+    let workspace_path = root.path().join("workspace");
+    fs::create_dir(&workspace_path).context("creating generated superproject directory")?;
+    let empty_template = root.path().join("empty-git-template");
+    fs::create_dir(&empty_template).context("creating empty Git template directory")?;
+    let pack_root = root.path().join("pack-scratch");
+    fs::create_dir(&pack_root).context("creating pack scratch directory")?;
+    let safe_fsmonitor_hook = root.path().join("safe-fsmonitor-hook");
+    create_safe_fsmonitor_hook(&safe_fsmonitor_hook)?;
+
+    let mut seen_repositories = HashSet::new();
+    let mut repositories = Vec::new();
+    materialize_repository(
+        &host_workspace,
+        Path::new(""),
+        &workspace_path,
+        &empty_template,
+        &pack_root,
+        &safe_fsmonitor_hook,
+        BTreeSet::new(),
+        0,
+        Some(host_root_identity),
+        &mut seen_repositories,
+        &mut repositories,
+    )?;
+
+    validate_recursive_submodules(&workspace_path)?;
+    audit_generated_metadata(&workspace_path, &repositories)?;
+
+    let stats = IsolatedGitSnapshotStats {
+        format_version: SOURCE_SNAPSHOT_FORMAT_VERSION,
+        repository_count: repositories.len(),
+        tracked_entry_count: repositories.iter().map(|repo| repo.tracked_entry_count).sum(),
+        materialized_entry_count: repositories
+            .iter()
+            .map(|repo| repo.materialized_entry_count)
+            .sum(),
+        git_metadata_bytes: repositories.iter().map(|repo| repo.git_metadata_bytes).sum(),
+        pack_bytes: repositories.iter().map(|repo| repo.pack_bytes).sum(),
+    };
+
+    Ok(IsolatedGitSnapshot {
+        root,
+        workspace_path,
+        stats,
+        repositories,
+    })
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn materialize_repository(
+    host_path: &Path,
+    relative_path: &Path,
+    generated_workspace: &Path,
+    empty_template: &Path,
+    pack_root: &Path,
+    safe_fsmonitor_hook: &Path,
+    mut required_commits: BTreeSet<String>,
+    depth: usize,
+    expected_root_identity: Option<FileIdentity>,
+    seen_repositories: &mut HashSet<PathBuf>,
+    repositories: &mut Vec<SnapshotRepositoryStats>,
+) -> Result<()> {
+    ensure!(
+        depth <= MAX_SUBMODULE_DEPTH,
+        "submodule nesting exceeds the maximum depth of {MAX_SUBMODULE_DEPTH}: {}",
+        relative_path.display()
+    );
+    let host_path = host_path
+        .canonicalize()
+        .with_context(|| format!("canonicalizing repository {}", host_path.display()))?;
+    ensure_repository_root(&host_path)?;
+    if let Some(expected) = expected_root_identity {
+        ensure!(
+            repository_root_identity(&host_path)? == expected,
+            "tracked submodule root changed before snapshotting {}",
+            host_path.display()
+        );
+    }
+    ensure!(
+        seen_repositories.insert(host_path.clone()),
+        "recursive or duplicate submodule repository detected at {}",
+        host_path.display()
+    );
+
+    let source = inspect_repository(
+        &host_path,
+        relative_path,
+        &mut required_commits,
+        safe_fsmonitor_hook,
+    )?;
+    let generated_path = generated_workspace.join(relative_path);
+    fs::create_dir_all(&generated_path).with_context(|| {
+        format!(
+            "creating generated repository directory {}",
+            generated_path.display()
+        )
+    })?;
+
+    initialize_generated_repository(&source, &generated_path, empty_template, pack_root)?;
+    let materialized_entry_count = materialize_current_tracked_bytes(&source, &generated_path)?;
+
+    let mut child_specs = Vec::new();
+    for entry in source.entries.iter().filter(|entry| entry.is_gitlink()) {
+        let child_host_path = source.host_path.join(&entry.path);
+        let OpenedTrackedPath::Directory(child_identity) = open_tracked_path(&source, &entry.path)?
+        else {
+            bail!(
+                "tracked submodule {} is not an initialized real directory at {}",
+                entry.path.display(),
+                child_host_path.display()
+            );
+        };
+        let child_relative_path = source.relative_path.join(&entry.path);
+        validate_repo_relative_path(&child_relative_path).with_context(|| {
+            format!(
+                "validating recursive submodule path {}",
+                child_relative_path.display()
+            )
+        })?;
+
+        let mut child_required = BTreeSet::from([entry.oid.clone()]);
+        for boundary_commit in &source.boundary_commits {
+            if let Some(boundary_oid) =
+                commit_gitlink_oid(&source.host_path, boundary_commit, &entry.path)?
+            {
+                child_required.insert(boundary_oid);
+            }
+        }
+        child_specs.push((
+            child_host_path,
+            child_relative_path,
+            child_required,
+            child_identity,
+        ));
+    }
+
+    for (child_host_path, child_relative_path, child_required, child_identity) in child_specs {
+        materialize_repository(
+            &child_host_path,
+            &child_relative_path,
+            generated_workspace,
+            empty_template,
+            pack_root,
+            safe_fsmonitor_hook,
+            child_required,
+            depth + 1,
+            Some(child_identity),
+            seen_repositories,
+            repositories,
+        )?;
+    }
+
+    assert_source_repository_unchanged(&source)?;
+    assert_materialized_worktree_matches(&source, &generated_path)?;
+    assert_tracked_status_matches(&source.host_path, &generated_path, relative_path)?;
+    validate_generated_repository(&source, &generated_path)?;
+
+    let git_dir = generated_path.join(".git");
+    let git_metadata_bytes = directory_size(&git_dir)?;
+    let pack_bytes = directory_size(&git_dir.join("objects/pack"))?;
+    repositories.push(SnapshotRepositoryStats {
+        relative_path: relative_path.to_path_buf(),
+        head_oid: source.head_oid,
+        object_format: source.object_format,
+        tracked_entry_count: source.entries.len(),
+        materialized_entry_count,
+        git_metadata_bytes,
+        pack_bytes,
+    });
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn inspect_repository(
+    host_path: &Path,
+    relative_path: &Path,
+    required_commits: &mut BTreeSet<String>,
+    safe_fsmonitor_hook: &Path,
+) -> Result<RepositorySource> {
+    let root_identity = repository_root_identity(host_path)?;
+    let object_format = git_stdout_text(host_path, &["rev-parse", "--show-object-format"])?;
+    ensure!(
+        matches!(object_format.as_str(), "sha1" | "sha256"),
+        "unsupported Git object format {object_format:?} in {}",
+        host_path.display()
+    );
+    let head_oid = git_stdout_text(host_path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    validate_oid(&head_oid, &object_format)?;
+    required_commits.insert(head_oid.clone());
+
+    let index_bytes = git_output(host_path, &["ls-files", "--stage", "-z"])?.stdout;
+    let entries = parse_index_entries(&index_bytes, &object_format).with_context(|| {
+        format!(
+            "parsing index entries for repository {}",
+            relative_path.display()
+        )
+    })?;
+    validate_index_flags(host_path, &entries, safe_fsmonitor_hook)?;
+
+    let core_filemode = git_config_bool(host_path, "core.filemode", true)?;
+    let core_ignorecase = git_config_bool(host_path, "core.ignorecase", false)?;
+    let core_symlinks = git_config_bool(host_path, "core.symlinks", true)?;
+    ensure!(
+        repository_root_identity(host_path)? == root_identity,
+        "repository root changed while inspecting {}",
+        host_path.display()
+    );
+
+    Ok(RepositorySource {
+        host_path: host_path.to_path_buf(),
+        relative_path: relative_path.to_path_buf(),
+        head_oid,
+        object_format,
+        index_bytes,
+        entries,
+        boundary_commits: required_commits.clone(),
+        core_filemode,
+        core_ignorecase,
+        core_symlinks,
+        root_identity,
+        safe_fsmonitor_hook: safe_fsmonitor_hook.to_path_buf(),
+    })
+}
+
+#[cfg(unix)]
+fn initialize_generated_repository(
+    source: &RepositorySource,
+    generated_path: &Path,
+    empty_template: &Path,
+    pack_root: &Path,
+) -> Result<()> {
+    let mut init = sanitized_git_command();
+    init.arg("init")
+        .arg("--quiet")
+        .arg(format!("--object-format={}", source.object_format))
+        .arg(format!("--template={}", empty_template.display()))
+        .arg(generated_path);
+    run_checked(init, "initializing fresh generated Git repository")?;
+
+    set_local_config(generated_path, "core.logAllRefUpdates", "false")?;
+    set_local_config(
+        generated_path,
+        "core.filemode",
+        if source.core_filemode {
+            "true"
+        } else {
+            "false"
+        },
+    )?;
+    set_local_config(
+        generated_path,
+        "core.ignorecase",
+        if source.core_ignorecase {
+            "true"
+        } else {
+            "false"
+        },
+    )?;
+    set_local_config(
+        generated_path,
+        "core.symlinks",
+        if source.core_symlinks {
+            "true"
+        } else {
+            "false"
+        },
+    )?;
+    if source.entries.iter().any(IndexEntry::is_gitlink) {
+        // Git treats a present nested worktree as deinitialized unless its
+        // project path is active. A pathspec avoids copying source URLs or
+        // submodule names while enabling every gitlink declared by the
+        // generated tracked `.gitmodules` file.
+        set_local_config(generated_path, "submodule.active", ".")?;
+    }
+
+    let object_ids = collect_snapshot_object_ids(source)?;
+    let pack_path = pack_root.join(format!(
+        "repo-{}.pack",
+        unique_pack_name(&source.relative_path)
+    ));
+    create_minimal_pack(&source.host_path, &object_ids, &pack_path)?;
+    import_pack(generated_path, &pack_path)?;
+    fs::remove_file(&pack_path)
+        .with_context(|| format!("removing transient pack {}", pack_path.display()))?;
+
+    // A detached HEAD carries the exact source commit without leaking a host
+    // branch name or creating any generated refs/reflogs.
+    git_output_os(
+        generated_path,
+        &[
+            OsString::from("update-ref"),
+            OsString::from("--no-deref"),
+            OsString::from("HEAD"),
+            source.head_oid.clone().into(),
+        ],
+        None,
+    )?;
+
+    let shallow_path = generated_path.join(".git/shallow");
+    let mut shallow = File::create(&shallow_path)
+        .with_context(|| format!("creating shallow boundary {}", shallow_path.display()))?;
+    for oid in &source.boundary_commits {
+        writeln!(shallow, "{oid}").context("writing shallow boundary")?;
+    }
+    shallow.sync_all().context("syncing shallow boundary")?;
+
+    git_output(generated_path, &["read-tree", "--empty"])?;
+    git_output_os(
+        generated_path,
+        &[
+            OsString::from("update-index"),
+            OsString::from("-z"),
+            OsString::from("--index-info"),
+        ],
+        Some(&source.index_bytes),
+    )?;
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn collect_snapshot_object_ids(source: &RepositorySource) -> Result<BTreeSet<String>> {
+    let mut object_ids = BTreeSet::new();
+    for commit_oid in &source.boundary_commits {
+        validate_oid(commit_oid, &source.object_format)?;
+        let object_type = git_stdout_text(&source.host_path, &["cat-file", "-t", commit_oid])?;
+        ensure!(
+            object_type == "commit",
+            "required shallow boundary {commit_oid} in {} is {object_type}, not a commit",
+            source.host_path.display()
+        );
+        object_ids.insert(commit_oid.clone());
+        let tree_expr = format!("{commit_oid}^{{tree}}");
+        let root_tree = git_stdout_text(&source.host_path, &["rev-parse", "--verify", &tree_expr])?;
+        validate_oid(&root_tree, &source.object_format)?;
+        object_ids.insert(root_tree);
+
+        let tree_output = git_output_os(
+            &source.host_path,
+            &[
+                OsString::from("ls-tree"),
+                OsString::from("-r"),
+                OsString::from("-t"),
+                OsString::from("-z"),
+                commit_oid.into(),
+            ],
+            None,
+        )?;
+        validate_nul_stream(&tree_output.stdout, "git ls-tree")?;
+        for record in split_nul(&tree_output.stdout) {
+            let entry = parse_tree_entry(record, &source.object_format)?;
+            validate_repo_relative_path(&entry.path)?;
+            if entry.mode != "160000" {
+                object_ids.insert(entry.oid);
+            }
+        }
+    }
+
+    for entry in &source.entries {
+        if entry.is_gitlink() {
+            continue;
+        }
+        let object_type = git_stdout_text(&source.host_path, &["cat-file", "-t", &entry.oid])?;
+        ensure!(
+            object_type == "blob",
+            "index object {} for {} is {object_type}, not a blob",
+            entry.oid,
+            entry.path.display()
+        );
+        object_ids.insert(entry.oid.clone());
+    }
+
+    Ok(object_ids)
+}
+
+#[cfg(unix)]
+fn create_minimal_pack(host_repo: &Path, object_ids: &BTreeSet<String>, path: &Path) -> Result<()> {
+    ensure!(
+        !object_ids.is_empty(),
+        "refusing to create an empty source-state pack"
+    );
+    let pack_file = File::create(path)
+        .with_context(|| format!("creating source-state pack {}", path.display()))?;
+    let mut command = git_command(host_repo);
+    command
+        .args([
+            "pack-objects",
+            "--stdout",
+            "--compression=9",
+            "--delta-base-offset",
+            // Reusing the host's packed representation would make the
+            // snapshot depend on whether an object happens to be loose or on
+            // the host's previous repack choices.
+            "--no-reuse-delta",
+            "--no-reuse-object",
+            "--threads=1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(pack_file))
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().context("starting Git pack-objects")?;
+    {
+        let mut stdin = child.stdin.take().context("opening pack-objects stdin")?;
+        for oid in object_ids {
+            writeln!(stdin, "{oid}").context("writing object id to pack-objects")?;
+        }
+    }
+    let output = child.wait_with_output().context("waiting for Git pack-objects")?;
+    ensure!(
+        output.status.success(),
+        "Git pack-objects failed for {}: {}",
+        host_repo.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn import_pack(generated_repo: &Path, pack_path: &Path) -> Result<()> {
+    let pack_file = File::open(pack_path)
+        .with_context(|| format!("opening generated pack {}", pack_path.display()))?;
+    let mut command = git_command(generated_repo);
+    command.args(["index-pack", "--stdin"]).stdin(Stdio::from(pack_file));
+    run_checked(command, "importing minimal source-state pack")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn materialize_current_tracked_bytes(
+    source: &RepositorySource,
+    generated_path: &Path,
+) -> Result<usize> {
+    let mut materialized = 0;
+    for entry in source.entries.iter().filter(|entry| !entry.is_gitlink()) {
+        validate_repo_relative_path(&entry.path)?;
+        let destination = generated_path.join(&entry.path);
+        match open_tracked_path(source, &entry.path)? {
+            OpenedTrackedPath::Missing | OpenedTrackedPath::Directory(_) => continue,
+            OpenedTrackedPath::Symlink(target) => {
+                create_tracked_parent(&destination)?;
+                symlink(&target, &destination).with_context(|| {
+                    format!(
+                        "creating tracked symlink {} -> {}",
+                        destination.display(),
+                        target.display()
+                    )
+                })?;
+            }
+            OpenedTrackedPath::Regular { file, metadata } => {
+                create_tracked_parent(&destination)?;
+                copy_open_regular_file(file, &destination, &metadata).with_context(|| {
+                    format!(
+                        "copying tracked source file {}",
+                        source.host_path.join(&entry.path).display()
+                    )
+                })?;
+            }
+        }
+        materialized += 1;
+    }
+    Ok(materialized)
+}
+
+#[cfg(unix)]
+fn create_tracked_parent(destination: &Path) -> Result<()> {
+    let parent = destination.parent().context("tracked path has no parent")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("creating tracked destination parent {}", parent.display()))
+}
+
+#[cfg(unix)]
+fn copy_open_regular_file(
+    mut input: File,
+    destination: &Path,
+    expected_metadata: &fs::Metadata,
+) -> Result<()> {
+    ensure!(
+        expected_metadata.is_file() && expected_metadata.nlink() == 1,
+        "tracked source is not an isolated regular file"
+    );
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .with_context(|| format!("creating tracked snapshot file {}", destination.display()))?;
+    std::io::copy(&mut input, &mut output)
+        .with_context(|| format!("copying tracked file into {}", destination.display()))?;
+    output
+        .sync_all()
+        .with_context(|| format!("syncing tracked snapshot file {}", destination.display()))?;
+    let final_metadata =
+        input.metadata().context("reading tracked source metadata after copying")?;
+    ensure!(
+        stable_file_metadata(expected_metadata, &final_metadata),
+        "tracked source changed while snapshotting"
+    );
+    let executable = final_metadata.permissions().mode() & 0o111 != 0;
+    fs::set_permissions(
+        destination,
+        fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
+    )
+    .with_context(|| format!("setting tracked file mode {}", destination.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn stable_file_metadata(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    before.is_file()
+        && after.is_file()
+        && before.dev() == after.dev()
+        && before.ino() == after.ino()
+        && before.nlink() == 1
+        && after.nlink() == 1
+        && before.len() == after.len()
+        && before.mtime() == after.mtime()
+        && before.mtime_nsec() == after.mtime_nsec()
+        && before.ctime() == after.ctime()
+        && before.ctime_nsec() == after.ctime_nsec()
+        && before.permissions().mode() == after.permissions().mode()
+}
+
+#[cfg(unix)]
+fn assert_materialized_worktree_matches(
+    source: &RepositorySource,
+    generated_path: &Path,
+) -> Result<()> {
+    for entry in source.entries.iter().filter(|entry| !entry.is_gitlink()) {
+        let destination = generated_path.join(&entry.path);
+        match open_tracked_path(source, &entry.path)? {
+            OpenedTrackedPath::Missing | OpenedTrackedPath::Directory(_) => ensure!(
+                fs::symlink_metadata(&destination).is_err(),
+                "tracked deletion was materialized in generated repository: {}",
+                entry.path.display()
+            ),
+            OpenedTrackedPath::Symlink(target) => {
+                let generated_target = fs::read_link(&destination).with_context(|| {
+                    format!(
+                        "reading generated tracked symlink {}",
+                        destination.display()
+                    )
+                })?;
+                ensure!(
+                    generated_target == target,
+                    "tracked symlink target changed while snapshotting {}",
+                    entry.path.display()
+                );
+            }
+            OpenedTrackedPath::Regular { mut file, metadata } => {
+                let generated_metadata = fs::symlink_metadata(&destination).with_context(|| {
+                    format!("reading generated tracked file {}", destination.display())
+                })?;
+                ensure!(
+                    generated_metadata.is_file() && !generated_metadata.file_type().is_symlink(),
+                    "generated tracked path changed type: {}",
+                    entry.path.display()
+                );
+                ensure!(
+                    (metadata.permissions().mode() & 0o111 != 0)
+                        == (generated_metadata.permissions().mode() & 0o111 != 0),
+                    "tracked executable mode changed while snapshotting {}",
+                    entry.path.display()
+                );
+                let mut generated_file = File::open(&destination).with_context(|| {
+                    format!("opening generated tracked file {}", destination.display())
+                })?;
+                ensure!(
+                    streams_equal(&mut file, &mut generated_file)?,
+                    "tracked file bytes changed while snapshotting {}",
+                    entry.path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn streams_equal(left: &mut File, right: &mut File) -> Result<bool> {
+    let mut left_buffer = [0_u8; 64 * 1024];
+    let mut right_buffer = [0_u8; 64 * 1024];
+    loop {
+        let left_len = left.read(&mut left_buffer).context("reading source stream")?;
+        let right_len = right.read(&mut right_buffer).context("reading generated stream")?;
+        if left_len != right_len || left_buffer[..left_len] != right_buffer[..right_len] {
+            return Ok(false);
+        }
+        if left_len == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_tracked_path(source: &RepositorySource, relative_path: &Path) -> Result<OpenedTrackedPath> {
+    validate_repo_relative_path(relative_path)?;
+    let root = open_directory_without_following(&source.host_path).with_context(|| {
+        format!(
+            "opening repository root without following symlinks {}",
+            source.host_path.display()
+        )
+    })?;
+    ensure!(
+        metadata_identity(&root.metadata().context("reading opened repository root")?)
+            == source.root_identity,
+        "repository root changed while snapshotting {}",
+        source.host_path.display()
+    );
+
+    let components = relative_path.components().collect::<Vec<_>>();
+    let mut parent = root;
+    for component in &components[..components.len() - 1] {
+        let Component::Normal(name) = component else {
+            bail!(
+                "unsafe tracked path component in {}",
+                relative_path.display()
+            );
+        };
+        let Some(metadata) = metadata_at(&parent, name)? else {
+            return Ok(OpenedTrackedPath::Missing);
+        };
+        if is_symlink_mode(metadata.st_mode) {
+            bail!(
+                "tracked source parent is a symlink: {}",
+                relative_path.display()
+            );
+        }
+        if !is_directory_mode(metadata.st_mode) {
+            return Ok(OpenedTrackedPath::Missing);
+        }
+        let next = open_directory_at(&parent, name).with_context(|| {
+            format!(
+                "opening tracked source parent without following symlinks {}",
+                relative_path.display()
+            )
+        })?;
+        ensure!(
+            metadata_identity(&next.metadata().context("reading tracked parent metadata")?)
+                == raw_stat_identity(&metadata),
+            "tracked source parent changed while snapshotting {}",
+            relative_path.display()
+        );
+        parent = next;
+    }
+
+    let Component::Normal(name) = components.last().context("tracked path has no basename")? else {
+        bail!(
+            "unsafe tracked path component in {}",
+            relative_path.display()
+        );
+    };
+    let Some(metadata) = metadata_at(&parent, name)? else {
+        return Ok(OpenedTrackedPath::Missing);
+    };
+    if is_directory_mode(metadata.st_mode) {
+        return Ok(OpenedTrackedPath::Directory(raw_stat_identity(&metadata)));
+    }
+    if is_symlink_mode(metadata.st_mode) {
+        let target = read_link_at(&parent, name)?;
+        let after = metadata_at(&parent, name)?.context("tracked symlink disappeared")?;
+        ensure!(
+            is_symlink_mode(after.st_mode)
+                && raw_stat_identity(&metadata) == raw_stat_identity(&after),
+            "tracked symlink changed while snapshotting {}",
+            relative_path.display()
+        );
+        return Ok(OpenedTrackedPath::Symlink(target));
+    }
+    ensure!(
+        is_regular_mode(metadata.st_mode),
+        "tracked path {} has unsupported filesystem type",
+        source.host_path.join(relative_path).display()
+    );
+    ensure!(
+        metadata.st_nlink == 1,
+        "tracked source is hard-linked and cannot be isolated safely: {}",
+        source.host_path.join(relative_path).display()
+    );
+    let file = open_regular_at(&parent, name).with_context(|| {
+        format!(
+            "opening tracked file without symlink traversal {}",
+            source.host_path.join(relative_path).display()
+        )
+    })?;
+    let opened_metadata = file.metadata().context("reading opened tracked file metadata")?;
+    ensure!(
+        opened_metadata.is_file()
+            && metadata_identity(&opened_metadata) == raw_stat_identity(&metadata)
+            && opened_metadata.nlink() == 1,
+        "tracked source changed type or identity while snapshotting: {}",
+        source.host_path.join(relative_path).display()
+    );
+    Ok(OpenedTrackedPath::Regular {
+        file,
+        metadata: opened_metadata,
+    })
+}
+
+#[cfg(unix)]
+fn open_directory_without_following(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn open_directory_at(parent: &File, name: &OsStr) -> std::io::Result<File> {
+    open_at(
+        parent,
+        name,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )
+}
+
+#[cfg(unix)]
+fn open_regular_at(parent: &File, name: &OsStr) -> std::io::Result<File> {
+    open_at(
+        parent,
+        name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+    )
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn open_at(parent: &File, name: &OsStr, flags: libc::c_int) -> std::io::Result<File> {
+    let name = c_path_component(name)?;
+    // SAFETY: `name` is NUL-terminated, `parent` remains open for the call, and
+    // a successful descriptor is immediately owned by `File`.
+    let descriptor = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a new owned descriptor.
+    Ok(unsafe { File::from_raw_fd(descriptor) })
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn metadata_at(parent: &File, name: &OsStr) -> Result<Option<libc::stat>> {
+    let name = c_path_component(name)?;
+    // SAFETY: a zeroed `stat` is a valid output buffer and all pointers remain
+    // live for the duration of `fstatat`.
+    let mut metadata = unsafe { std::mem::zeroed::<libc::stat>() };
+    // SAFETY: `parent` and `name` are valid, and the output points to `metadata`.
+    let result = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &mut metadata,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result == 0 {
+        return Ok(Some(metadata));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Ok(None)
+    } else {
+        Err(error).context("reading tracked path metadata without following symlinks")
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn read_link_at(parent: &File, name: &OsStr) -> Result<PathBuf> {
+    let name = c_path_component(name)?;
+    let mut capacity = 256_usize;
+    loop {
+        ensure!(
+            capacity <= MAX_SYMLINK_TARGET_BYTES,
+            "tracked symlink target exceeds {MAX_SYMLINK_TARGET_BYTES} bytes"
+        );
+        let mut buffer = vec![0_u8; capacity];
+        // SAFETY: the destination buffer is writable for `capacity` bytes and
+        // `readlinkat` does not append a terminator.
+        let length = unsafe {
+            libc::readlinkat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        if length < 0 {
+            return Err(std::io::Error::last_os_error()).context("reading tracked symlink target");
+        }
+        let length = usize::try_from(length).context("negative symlink target length")?;
+        if length < buffer.len() {
+            buffer.truncate(length);
+            return Ok(PathBuf::from(OsString::from_vec(buffer)));
+        }
+        capacity = capacity.checked_mul(2).context("tracked symlink target size overflow")?;
+    }
+}
+
+#[cfg(unix)]
+fn c_path_component(name: &OsStr) -> std::io::Result<CString> {
+    CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "filesystem path component contains NUL",
+        )
+    })
+}
+
+#[cfg(unix)]
+fn is_directory_mode(mode: libc::mode_t) -> bool {
+    mode & libc::S_IFMT == libc::S_IFDIR
+}
+
+#[cfg(unix)]
+fn is_regular_mode(mode: libc::mode_t) -> bool {
+    mode & libc::S_IFMT == libc::S_IFREG
+}
+
+#[cfg(unix)]
+fn is_symlink_mode(mode: libc::mode_t) -> bool {
+    mode & libc::S_IFMT == libc::S_IFLNK
+}
+
+#[cfg(unix)]
+fn metadata_identity(metadata: &fs::Metadata) -> FileIdentity {
+    FileIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn raw_stat_identity(metadata: &libc::stat) -> FileIdentity {
+    FileIdentity {
+        device: metadata.st_dev as u64,
+        inode: metadata.st_ino as u64,
+    }
+}
+
+#[cfg(unix)]
+fn repository_root_identity(path: &Path) -> Result<FileIdentity> {
+    let root = open_directory_without_following(path)
+        .with_context(|| format!("opening repository root {}", path.display()))?;
+    Ok(metadata_identity(&root.metadata().with_context(|| {
+        format!("reading repository root {}", path.display())
+    })?))
+}
+
+#[cfg(unix)]
+fn validate_generated_repository(source: &RepositorySource, generated_path: &Path) -> Result<()> {
+    let generated_head = git_stdout_text(generated_path, &["rev-parse", "--verify", "HEAD"])?;
+    ensure!(
+        generated_head == source.head_oid,
+        "generated HEAD mismatch for {}: expected {}, got {}",
+        source.relative_path.display(),
+        source.head_oid,
+        generated_head
+    );
+    let is_shallow = git_stdout_text(generated_path, &["rev-parse", "--is-shallow-repository"])?;
+    ensure!(
+        is_shallow == "true",
+        "generated repository is not shallow: {}",
+        source.relative_path.display()
+    );
+    git_output(generated_path, &["log", "-1", "--format=%H"])?;
+    let generated_index = git_output(generated_path, &["ls-files", "--stage", "-z"])?.stdout;
+    ensure!(
+        generated_index == source.index_bytes,
+        "generated index differs from captured index for {}",
+        source.relative_path.display()
+    );
+    git_output(generated_path, &["fsck", "--full", "--no-reflogs"])?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_source_repository_unchanged(source: &RepositorySource) -> Result<()> {
+    ensure!(
+        repository_root_identity(&source.host_path)? == source.root_identity,
+        "repository root changed while snapshotting {}",
+        source.host_path.display()
+    );
+    ensure!(
+        git_stdout_text(&source.host_path, &["rev-parse", "--show-object-format"])?
+            == source.object_format,
+        "repository object format changed while snapshotting {}",
+        source.host_path.display()
+    );
+    ensure!(
+        git_stdout_text(
+            &source.host_path,
+            &["rev-parse", "--verify", "HEAD^{commit}"]
+        )? == source.head_oid,
+        "repository HEAD changed while snapshotting {}",
+        source.host_path.display()
+    );
+    let current_index = git_output(&source.host_path, &["ls-files", "--stage", "-z"])?.stdout;
+    ensure!(
+        current_index == source.index_bytes,
+        "repository index changed while snapshotting {}",
+        source.host_path.display()
+    );
+    validate_index_flags(
+        &source.host_path,
+        &source.entries,
+        &source.safe_fsmonitor_hook,
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_tracked_status_matches(
+    host: &Path,
+    generated: &Path,
+    relative_path: &Path,
+) -> Result<()> {
+    let args = [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=no",
+        // Each initialized submodule is verified recursively. Ignoring its
+        // worktree here prevents deliberately excluded untracked-only child
+        // content from changing the parent comparison.
+        "--ignore-submodules=dirty",
+    ];
+    let host_status = git_output(host, &args)?.stdout;
+    let generated_status = git_output(generated, &args)?.stdout;
+    ensure!(
+        host_status == generated_status,
+        "tracked Git status mismatch for {}\nhost: {}\ngenerated: {}",
+        if relative_path.as_os_str().is_empty() {
+            "<superproject>".to_string()
+        } else {
+            relative_path.display().to_string()
+        },
+        display_nul_records(&host_status),
+        display_nul_records(&generated_status)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_recursive_submodules(workspace: &Path) -> Result<()> {
+    let output = git_output(
+        workspace,
+        &[
+            "-c",
+            "protocol.file.allow=never",
+            "submodule",
+            "status",
+            "--recursive",
+        ],
+    )?;
+    for line in output.stdout.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+        ensure!(
+            !matches!(line.first(), Some(b'-') | Some(b'U')),
+            "generated submodule is uninitialized or conflicted: {}",
+            String::from_utf8_lossy(line)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn audit_generated_metadata(
+    workspace: &Path,
+    repositories: &[SnapshotRepositoryStats],
+) -> Result<()> {
+    for repository in repositories {
+        let git_dir = workspace.join(&repository.relative_path).join(".git");
+        ensure!(
+            git_dir.is_dir(),
+            "generated Git directory missing: {}",
+            git_dir.display()
+        );
+        ensure!(
+            !git_dir.join("objects/info/alternates").exists(),
+            "generated repository retained an object alternate: {}",
+            repository.relative_path.display()
+        );
+        let hooks_dir = git_dir.join("hooks");
+        if hooks_dir.exists() {
+            ensure!(
+                fs::read_dir(&hooks_dir)
+                    .with_context(|| format!(
+                        "reading generated hooks directory {}",
+                        hooks_dir.display()
+                    ))?
+                    .next()
+                    .is_none(),
+                "generated repository retained hook files: {}",
+                repository.relative_path.display()
+            );
+        }
+        let repository_path = workspace.join(&repository.relative_path);
+        let config_keys = git_output(
+            &repository_path,
+            &["config", "--local", "--name-only", "--list", "-z"],
+        )?;
+        for key in split_nul(&config_keys.stdout) {
+            let key = std::str::from_utf8(key).context("generated Git config key is not UTF-8")?;
+            ensure!(
+                matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "core.repositoryformatversion"
+                        | "core.filemode"
+                        | "core.bare"
+                        | "core.logallrefupdates"
+                        | "core.ignorecase"
+                        | "core.symlinks"
+                        | "submodule.active"
+                        | "extensions.objectformat"
+                ),
+                "generated Git config contains forbidden key {key:?} for {}",
+                repository.relative_path.display()
+            );
+        }
+        let refs = git_output(&repository_path, &["for-each-ref", "--format=%(refname)"])?;
+        ensure!(
+            refs.stdout.is_empty(),
+            "generated repository retained refs for {}: {}",
+            repository.relative_path.display(),
+            String::from_utf8_lossy(&refs.stdout)
+        );
+    }
+    Ok(())
+}
+
+fn ensure_repository_root(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_dir(),
+        "repository path is not a directory: {}",
+        path.display()
+    );
+    let inside = git_stdout_text(path, &["rev-parse", "--is-inside-work-tree"])?;
+    ensure!(
+        inside == "true",
+        "path is not a Git worktree: {}",
+        path.display()
+    );
+    let prefix = git_output(path, &["rev-parse", "--show-prefix"])?.stdout;
+    ensure!(
+        prefix.is_empty() || prefix == b"\n",
+        "path must be the Git worktree root, not a nested directory: {}",
+        path.display()
+    );
+    let reported_root = PathBuf::from(git_stdout_text(
+        path,
+        &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+    )?)
+    .canonicalize()
+    .with_context(|| format!("canonicalizing reported Git root for {}", path.display()))?;
+    ensure!(
+        reported_root == path.canonicalize()?,
+        "Git worktree root does not match requested repository path: requested {}, reported {}",
+        path.display(),
+        reported_root.display()
+    );
+    Ok(())
+}
+
+fn git_config_bool(repo: &Path, key: &str, default: bool) -> Result<bool> {
+    let mut command = git_command(repo);
+    command.args(["config", "--bool", "--get", key]);
+    let output = command
+        .output()
+        .with_context(|| format!("reading Git config {key} in {}", repo.display()))?;
+    if output.status.success() {
+        match output_text(output, "reading Git boolean config")?.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            value => bail!("Git config {key} has non-boolean value {value:?}"),
+        }
+    } else if output.status.code() == Some(1) {
+        Ok(default)
+    } else {
+        bail!(
+            "reading Git config {key} failed in {}: {}",
+            repo.display(),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+}
+
+fn set_local_config(repo: &Path, key: &str, value: &str) -> Result<()> {
+    git_output(repo, &["config", "--local", key, value])?;
+    Ok(())
+}
+
+fn commit_gitlink_oid(repo: &Path, commit_oid: &str, path: &Path) -> Result<Option<String>> {
+    let output = git_output_os(
+        repo,
+        &[
+            OsString::from("ls-tree"),
+            OsString::from("-z"),
+            OsString::from(commit_oid),
+            OsString::from("--"),
+            path.as_os_str().to_owned(),
+        ],
+        None,
+    )?;
+    validate_nul_stream(&output.stdout, "git ls-tree")?;
+    let mut records = split_nul(&output.stdout);
+    let Some(record) = records.next() else {
+        return Ok(None);
+    };
+    ensure!(
+        records.next().is_none(),
+        "multiple entries returned for {} in boundary commit {commit_oid}",
+        path.display(),
+    );
+    let object_format = git_stdout_text(repo, &["rev-parse", "--show-object-format"])?;
+    let entry = parse_tree_entry(record, &object_format)?;
+    if entry.mode == "160000" {
+        Ok(Some(entry.oid))
+    } else {
+        Ok(None)
+    }
+}
+
+fn validate_index_flags(
+    repo: &Path,
+    entries: &[IndexEntry],
+    safe_fsmonitor_hook: &Path,
+) -> Result<()> {
+    validate_index_flag_inventory(repo, entries, "-v", "assume-unchanged/skip-worktree", None)?;
+    validate_index_flag_inventory(
+        repo,
+        entries,
+        "-f",
+        "fsmonitor-valid",
+        Some(safe_fsmonitor_hook),
+    )?;
+    let resolve_undo = git_output(repo, &["ls-files", "--resolve-undo", "-z"])?.stdout;
+    validate_nul_stream(&resolve_undo, "git ls-files --resolve-undo")?;
+    ensure!(
+        resolve_undo.is_empty(),
+        "resolve-undo index state is unsupported; commit or clear conflict-resolution metadata before VM transfer"
+    );
+    let diff_args = [
+        "diff",
+        "--cached",
+        "--raw",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+    ];
+    let mut visible_args = diff_args.to_vec();
+    visible_args.push("--ita-visible-in-index");
+    let mut invisible_args = diff_args.to_vec();
+    invisible_args.push("--ita-invisible-in-index");
+    ensure!(
+        git_output(repo, &visible_args)?.stdout == git_output(repo, &invisible_args)?.stdout,
+        "intent-to-add index state is unsupported; fully add or reset those paths before VM transfer"
+    );
+    Ok(())
+}
+
+fn validate_index_flag_inventory(
+    repo: &Path,
+    entries: &[IndexEntry],
+    flag: &str,
+    unsupported_state: &str,
+    safe_fsmonitor_hook: Option<&Path>,
+) -> Result<()> {
+    let output = if let Some(hook) = safe_fsmonitor_hook {
+        git_output_with_safe_fsmonitor(repo, &["ls-files", flag, "-z"], hook)?
+    } else {
+        git_output(repo, &["ls-files", flag, "-z"])?
+    };
+    validate_nul_stream(&output.stdout, &format!("git ls-files {flag}"))?;
+    let mut flagged_paths = BTreeSet::new();
+    for record in split_nul(&output.stdout) {
+        ensure!(
+            record.len() >= 3 && record[1] == b' ',
+            "malformed git ls-files -v record"
+        );
+        ensure!(
+            record[0] == b'H',
+            "unsupported {unsupported_state} index flag tag {:?} for {}; clear special index state before VM transfer",
+            record[0] as char,
+            bytes_to_path(&record[2..])?.display()
+        );
+        flagged_paths.insert(bytes_to_path(&record[2..])?);
+    }
+    let entry_paths = entries.iter().map(|entry| entry.path.clone()).collect::<BTreeSet<_>>();
+    ensure!(
+        flagged_paths == entry_paths,
+        "index path inventory differs between stage and {flag} flag plumbing in {}",
+        repo.display(),
+    );
+    Ok(())
+}
+
+fn parse_index_entries(bytes: &[u8], object_format: &str) -> Result<Vec<IndexEntry>> {
+    validate_nul_stream(bytes, "git ls-files --stage")?;
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for record in split_nul(bytes) {
+        let tab = record
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .context("index record has no path separator")?;
+        let header = std::str::from_utf8(&record[..tab]).context("index header is not UTF-8")?;
+        let fields = header.split(' ').collect::<Vec<_>>();
+        ensure!(fields.len() == 3, "malformed index header {header:?}");
+        let mode = fields[0];
+        let oid = fields[1];
+        let stage = fields[2];
+        ensure!(
+            ALLOWED_INDEX_MODES.contains(&mode),
+            "unsupported index mode {mode:?}"
+        );
+        ensure!(
+            stage == "0",
+            "unmerged index entry at stage {stage} is unsupported"
+        );
+        validate_oid(oid, object_format)?;
+        let path = bytes_to_path(&record[tab + 1..])?;
+        validate_repo_relative_path(&path)?;
+        ensure!(
+            seen.insert(path.clone()),
+            "duplicate index path {}",
+            path.display()
+        );
+        entries.push(IndexEntry {
+            mode: mode.to_string(),
+            oid: oid.to_string(),
+            path,
+        });
+    }
+    Ok(entries)
+}
+
+fn parse_tree_entry(record: &[u8], object_format: &str) -> Result<IndexEntry> {
+    let tab = record
+        .iter()
+        .position(|byte| *byte == b'\t')
+        .context("tree record has no path separator")?;
+    let header = std::str::from_utf8(&record[..tab]).context("tree header is not UTF-8")?;
+    let fields = header.split(' ').collect::<Vec<_>>();
+    ensure!(fields.len() == 3, "malformed tree header {header:?}");
+    ensure!(
+        ALLOWED_TREE_MODES.contains(&fields[0]),
+        "unsupported tree mode {:?}",
+        fields[0]
+    );
+    let expected_type = match fields[0] {
+        "040000" => "tree",
+        "160000" => "commit",
+        _ => "blob",
+    };
+    ensure!(
+        fields[1] == expected_type,
+        "tree mode {} has object type {:?}, expected {expected_type:?}",
+        fields[0],
+        fields[1]
+    );
+    validate_oid(fields[2], object_format)?;
+    Ok(IndexEntry {
+        mode: fields[0].to_string(),
+        oid: fields[2].to_string(),
+        path: bytes_to_path(&record[tab + 1..])?,
+    })
+}
+
+fn validate_oid(oid: &str, object_format: &str) -> Result<()> {
+    let expected_len = match object_format {
+        "sha1" => 40,
+        "sha256" => 64,
+        other => bail!("unsupported object format {other:?}"),
+    };
+    ensure!(
+        oid.len() == expected_len
+            && oid.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "invalid {object_format} object id {oid:?}"
+    );
+    ensure!(
+        oid.bytes().any(|byte| byte != b'0'),
+        "invalid all-zero {object_format} object id"
+    );
+    Ok(())
+}
+
+fn validate_repo_relative_path(path: &Path) -> Result<()> {
+    ensure!(
+        !path.as_os_str().is_empty(),
+        "empty repository path is not allowed"
+    );
+    ensure!(
+        !path.is_absolute(),
+        "absolute repository path is not allowed: {}",
+        path.display()
+    );
+    for component in path.components() {
+        let Component::Normal(component) = component else {
+            bail!("unsafe repository path component in {}", path.display());
+        };
+        let bytes = os_str_bytes(component);
+        ensure!(!bytes.is_empty(), "empty repository path component");
+        ensure!(
+            !bytes.eq_ignore_ascii_case(b".git") && !bytes.eq_ignore_ascii_case(b".repo"),
+            "reserved metadata path component in {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn directory_size(path: &Path) -> Result<u64> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut total = 0_u64;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let metadata = fs::symlink_metadata(&current)
+            .with_context(|| format!("reading snapshot metadata {}", current.display()))?;
+        if metadata.is_file() {
+            total = total.checked_add(metadata.len()).context("snapshot metadata size overflow")?;
+        } else if metadata.is_dir() {
+            for entry in fs::read_dir(&current)
+                .with_context(|| format!("reading snapshot directory {}", current.display()))?
+            {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn unique_pack_name(relative_path: &Path) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in os_str_bytes(relative_path.as_os_str()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn display_nul_records(bytes: &[u8]) -> String {
+    split_nul(bytes)
+        .map(|record| format!("{:?}", String::from_utf8_lossy(record)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn validate_nul_stream(bytes: &[u8], operation: &str) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        bytes.last() == Some(&0),
+        "{operation} returned a non-NUL-terminated record stream"
+    );
+    ensure!(
+        bytes.first() != Some(&0) && !bytes.windows(2).any(|pair| pair == [0, 0]),
+        "{operation} returned an empty record"
+    );
+    Ok(())
+}
+
+fn split_nul(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes.split(|byte| *byte == 0).filter(|record| !record.is_empty())
+}
+
+#[cfg(unix)]
+fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf> {
+    ensure!(!bytes.contains(&0), "path contains NUL byte");
+    Ok(PathBuf::from(OsString::from_vec(bytes.to_vec())))
+}
+
+#[cfg(not(unix))]
+fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf> {
+    Ok(PathBuf::from(
+        std::str::from_utf8(bytes).context("non-UTF-8 Git paths require a Unix host")?,
+    ))
+}
+
+#[cfg(unix)]
+fn create_safe_fsmonitor_hook(path: &Path) -> Result<()> {
+    let mut hook = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(path)
+        .with_context(|| format!("creating isolated fsmonitor hook {}", path.display()))?;
+    hook.write_all(b"#!/bin/sh\nset -eu\ntest \"$1\" = 2\nprintf '%s\\0' \"$2\"\n")
+        .context("writing isolated fsmonitor hook")?;
+    hook.sync_all().context("syncing isolated fsmonitor hook")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn os_str_bytes(value: &OsStr) -> &[u8] {
+    value.as_bytes()
+}
+
+#[cfg(not(unix))]
+fn os_str_bytes(value: &OsStr) -> &[u8] {
+    value.to_str().unwrap_or("").as_bytes()
+}
+
+fn git_stdout_text(repo: &Path, args: &[&str]) -> Result<String> {
+    output_text(git_output(repo, args)?, "reading Git command output")
+}
+
+fn output_text(output: Output, operation: &str) -> Result<String> {
+    let mut stdout = String::from_utf8(output.stdout)
+        .with_context(|| format!("{operation} returned non-UTF-8 output"))?;
+    while stdout.ends_with(['\n', '\r']) {
+        stdout.pop();
+    }
+    Ok(stdout)
+}
+
+fn git_output(repo: &Path, args: &[&str]) -> Result<Output> {
+    let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+    git_output_os(repo, &args, None)
+}
+
+fn git_output_with_safe_fsmonitor(
+    repo: &Path,
+    args: &[&str],
+    safe_fsmonitor_hook: &Path,
+) -> Result<Output> {
+    let mut command = git_command(repo);
+    command
+        .env("GIT_CONFIG_COUNT", "4")
+        .env("GIT_CONFIG_KEY_1", "core.fsmonitor")
+        .env("GIT_CONFIG_VALUE_1", safe_fsmonitor_hook)
+        .env("GIT_CONFIG_KEY_3", "core.fsmonitorHookVersion")
+        .env("GIT_CONFIG_VALUE_3", "2")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    run_checked(command, "reading Git index flags with isolated fsmonitor")
+}
+
+fn git_output_os(repo: &Path, args: &[OsString], input: Option<&[u8]>) -> Result<Output> {
+    let mut command = git_command(repo);
+    command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let command_description = format!("{command:?}");
+    let mut child = command.spawn().with_context(|| format!("starting {command_description}"))?;
+    if let Some(input) = input {
+        child
+            .stdin
+            .take()
+            .context("opening Git command stdin")?
+            .write_all(input)
+            .context("writing Git command stdin")?;
+    }
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("waiting for {command_description}"))?;
+    ensure!(
+        output.status.success(),
+        "Git command failed ({command_description}): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
+}
+
+fn git_command(repo: &Path) -> Command {
+    let mut command = sanitized_git_command();
+    command.arg("-C").arg(repo);
+    command
+}
+
+fn sanitized_git_command() -> Command {
+    let mut command = Command::new("git");
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_device())
+        .env("GIT_CONFIG_SYSTEM", null_device())
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_PROTOCOL_FROM_USER", "0")
+        .env("GIT_CONFIG_COUNT", "3")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", null_device())
+        .env("GIT_CONFIG_KEY_1", "core.fsmonitor")
+        .env("GIT_CONFIG_VALUE_1", "false")
+        .env("GIT_CONFIG_KEY_2", "protocol.allow")
+        .env("GIT_CONFIG_VALUE_2", "never")
+        .env("LC_ALL", "C")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_CEILING_DIRECTORIES");
+    command
+}
+
+fn run_checked(mut command: Command, operation: &str) -> Result<Output> {
+    let description = format!("{command:?}");
+    let output = command
+        .output()
+        .with_context(|| format!("{operation}: starting {description}"))?;
+    ensure!(
+        output.status.success(),
+        "{operation} failed ({description}): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
+}
+
+fn null_device() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_LOG_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    struct TestLog {
+        path: PathBuf,
+        file: File,
+    }
+
+    impl TestLog {
+        fn create(test_name: &str) -> Self {
+            let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/logs");
+            fs::create_dir_all(&directory).expect("create source snapshot test log directory");
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock after Unix epoch")
+                .as_nanos();
+            let sequence = TEST_LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = directory.join(format!(
+                "source-snapshot-{test_name}-{}-{nanos}-{sequence}.log",
+                std::process::id()
+            ));
+            let file = OpenOptions::new().create_new(true).write(true).open(&path).unwrap_or_else(
+                |error| panic!("create unique test log {}: {error}", path.display()),
+            );
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<[u8]>) {
+            self.file
+                .write_all(message.as_ref())
+                .unwrap_or_else(|error| panic!("write test log {}: {error}", self.path.display()));
+            self.file
+                .write_all(b"\n")
+                .unwrap_or_else(|error| panic!("write test log {}: {error}", self.path.display()));
+            self.file
+                .flush()
+                .unwrap_or_else(|error| panic!("flush test log {}: {error}", self.path.display()));
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = self.file.flush();
+                let bytes = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "source snapshot test failed; full log: {} ({bytes} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    fn run_logged_command(log: &mut TestLog, mut command: Command, operation: &str) -> Output {
+        command
+            .env("GIT_AUTHOR_NAME", "AH Source Snapshot Test")
+            .env("GIT_AUTHOR_EMAIL", "source-snapshot@example.invalid")
+            .env("GIT_COMMITTER_NAME", "AH Source Snapshot Test")
+            .env("GIT_COMMITTER_EMAIL", "source-snapshot@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2001-02-03T04:05:06Z")
+            .env("GIT_COMMITTER_DATE", "2001-02-03T04:05:06Z");
+        let description = format!("{command:?}");
+        let output = command.output().unwrap_or_else(|error| {
+            panic!(
+                "{operation}: start {description}: {error}; full log: {}",
+                log.path().display()
+            )
+        });
+        log.record(format!(
+            "$ {description}\noperation={operation}\nstatus={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        assert!(
+            output.status.success(),
+            "{operation} failed with {}; full log: {} ({} bytes)",
+            output.status,
+            log.path().display(),
+            fs::metadata(log.path()).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+        output
+    }
+
+    fn run_git(log: &mut TestLog, repo: &Path, args: &[&str]) -> Output {
+        let mut command = sanitized_git_command();
+        command.arg("-C").arg(repo).args(args);
+        run_logged_command(log, command, "Git command")
+    }
+
+    fn run_git_expect_failure(log: &mut TestLog, repo: &Path, args: &[&str]) -> Output {
+        let mut command = sanitized_git_command();
+        command.arg("-C").arg(repo).args(args);
+        let description = format!("{command:?}");
+        let output = command.output().unwrap_or_else(|error| {
+            panic!(
+                "start expected-failure Git command {description}: {error}; full log: {}",
+                log.path().display()
+            )
+        });
+        log.record(format!(
+            "$ {description}\nexpected=failure\nstatus={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        assert!(
+            !output.status.success(),
+            "Git command unexpectedly succeeded; full log: {}",
+            log.path().display()
+        );
+        output
+    }
+
+    fn git_text(log: &mut TestLog, repo: &Path, args: &[&str]) -> String {
+        output_text(run_git(log, repo, args), "test Git command").unwrap_or_else(|error| {
+            panic!(
+                "decode Git output: {error}; full log: {}",
+                log.path().display()
+            )
+        })
+    }
+
+    fn init_test_repository(log: &mut TestLog, path: &Path, object_format: &str) {
+        fs::create_dir_all(path).expect("create test repository directory");
+        let empty_template = path.parent().expect("repository parent").join(format!(
+            ".empty-template-{}",
+            path.file_name().expect("repository basename").to_string_lossy()
+        ));
+        fs::create_dir_all(&empty_template).expect("create empty test Git template");
+        let mut command = sanitized_git_command();
+        command
+            .arg("init")
+            .arg("--quiet")
+            .arg("--initial-branch=main")
+            .arg(format!("--object-format={object_format}"))
+            .arg(format!("--template={}", empty_template.display()))
+            .arg(path);
+        run_logged_command(log, command, "initialize test repository");
+        run_git(
+            log,
+            path,
+            &["config", "user.name", "AH Source Snapshot Test"],
+        );
+        run_git(
+            log,
+            path,
+            &["config", "user.email", "source-snapshot@example.invalid"],
+        );
+    }
+
+    fn commit_all(log: &mut TestLog, repo: &Path, message: &str) -> String {
+        run_git(log, repo, &["add", "-A"]);
+        run_git(log, repo, &["commit", "--quiet", "-m", message]);
+        git_text(log, repo, &["rev-parse", "HEAD"])
+    }
+
+    #[cfg(unix)]
+    fn recursive_file_inventory(root: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
+        let mut inventory = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            let mut entries = fs::read_dir(&directory)
+                .unwrap_or_else(|error| {
+                    panic!("read inventory directory {}: {error}", directory.display())
+                })
+                .collect::<std::io::Result<Vec<_>>>()
+                .expect("collect inventory directory");
+            entries.sort_by_key(std::fs::DirEntry::file_name);
+            for entry in entries.into_iter().rev() {
+                let path = entry.path();
+                let metadata = fs::symlink_metadata(&path).expect("read inventory metadata");
+                let relative =
+                    path.strip_prefix(root).expect("inventory path under root").to_path_buf();
+                if metadata.is_dir() {
+                    pending.push(path);
+                } else if metadata.file_type().is_symlink() {
+                    inventory.push((
+                        relative,
+                        metadata.permissions().mode() & 0o777,
+                        os_str_bytes(
+                            fs::read_link(&path).expect("read inventory symlink").as_os_str(),
+                        )
+                        .to_vec(),
+                    ));
+                } else {
+                    inventory.push((
+                        relative,
+                        metadata.permissions().mode() & 0o777,
+                        fs::read(&path).expect("read inventory file"),
+                    ));
+                }
+            }
+        }
+        inventory.sort_by(|left, right| left.0.cmp(&right.0));
+        inventory
+    }
+
+    #[test]
+    fn rejects_archive_and_git_administration_paths() {
+        let mut log = TestLog::create("rejects-unsafe-paths");
+        for path in [
+            "../escape",
+            "/absolute",
+            ".git/config",
+            "nested/.GiT/hooks/post-checkout",
+            ".repo/manifest.xml",
+            "nested/../../escape",
+        ] {
+            assert!(
+                validate_repo_relative_path(Path::new(path)).is_err(),
+                "unsafe path should be rejected: {path:?}; full log: {}",
+                log.path().display()
+            );
+            log.record(format!("rejected unsafe path {path:?}"));
+        }
+        assert!(validate_repo_relative_path(Path::new("safe/newline\nname")).is_ok());
+        assert!(validate_repo_relative_path(Path::new("safe/-leading-dash")).is_ok());
+        assert!(validate_oid("ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD", "sha1").is_err());
+        assert!(validate_oid(&"0".repeat(40), "sha1").is_err());
+        assert!(
+            parse_index_entries(
+                b"100644 0123456789012345678901234567890123456789 0\tunterminated",
+                "sha1"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_index_entries(
+                b"100644 0123456789012345678901234567890123456789 0\tvalid\0\0",
+                "sha1"
+            )
+            .is_err(),
+            "a trailing empty record must be rejected; full log: {}",
+            log.path().display()
+        );
+        assert!(
+            parse_index_entries(
+                b"100644 0123456789012345678901234567890123456789 2\tconflicted\0",
+                "sha1"
+            )
+            .is_err(),
+            "an unmerged index stage must be rejected; full log: {}",
+            log.path().display()
+        );
+        log.record(
+            "accepted safe newline/leading-dash paths and rejected uppercase OID/malformed NUL streams",
+        );
+    }
+
+    #[test]
+    fn parses_nul_delimited_index_paths_without_line_splitting() {
+        let mut log = TestLog::create("parses-nul-index");
+        let oid = "0123456789012345678901234567890123456789";
+        let input = format!("100644 {oid} 0\tline\nname\0100755 {oid} 0\t-leading\0");
+        let entries = parse_index_entries(input.as_bytes(), "sha1").expect("parse index");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, Path::new("line\nname"));
+        assert_eq!(entries[1].path, Path::new("-leading"));
+        #[cfg(unix)]
+        {
+            let mut non_utf8 = format!("100644 {oid} 0\tnon-utf8-").into_bytes();
+            non_utf8.extend_from_slice(b"\xff\0");
+            let entries = parse_index_entries(&non_utf8, "sha1").expect("parse non-UTF-8 path");
+            assert_eq!(os_str_bytes(entries[0].path.as_os_str()), b"non-utf8-\xff");
+        }
+        log.record(format!("parsed entries: {entries:?}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_special_index_flags_hard_links_and_fifos() {
+        let mut log = TestLog::create("rejects-special-source-state");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-rejections-")
+            .tempdir()
+            .expect("create rejection fixture");
+        let workspace = fixture.path().join("workspace");
+        init_test_repository(&mut log, &workspace, "sha1");
+        fs::write(workspace.join("tracked.txt"), b"tracked baseline\n")
+            .expect("write tracked baseline");
+        commit_all(&mut log, &workspace, "baseline");
+
+        for (set_flag, clear_flag) in [
+            ("--assume-unchanged", "--no-assume-unchanged"),
+            ("--skip-worktree", "--no-skip-worktree"),
+        ] {
+            run_git(
+                &mut log,
+                &workspace,
+                &["update-index", set_flag, "tracked.txt"],
+            );
+            let error = build_isolated_git_snapshot(&workspace)
+                .expect_err("special index state must fail closed");
+            log.record(format!("{set_flag} rejection: {error:#}"));
+            assert!(
+                error.to_string().contains("assume-unchanged/skip-worktree"),
+                "unexpected {set_flag} error: {error:#}; full log: {}",
+                log.path().display()
+            );
+            run_git(
+                &mut log,
+                &workspace,
+                &["update-index", clear_flag, "tracked.txt"],
+            );
+        }
+
+        let test_fsmonitor = fixture.path().join("test-fsmonitor-hook");
+        create_safe_fsmonitor_hook(&test_fsmonitor).expect("create test fsmonitor hook");
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "config",
+                "core.fsmonitor",
+                test_fsmonitor.to_str().expect("UTF-8 fsmonitor path"),
+            ],
+        );
+        let mut enable_fsmonitor = Command::new("git");
+        enable_fsmonitor.arg("-C").arg(&workspace).args([
+            "update-index",
+            "--fsmonitor",
+            "--fsmonitor-valid",
+            "tracked.txt",
+        ]);
+        run_logged_command(
+            &mut log,
+            enable_fsmonitor,
+            "mark index entry fsmonitor-valid",
+        );
+        let fsmonitor_error = build_isolated_git_snapshot(&workspace)
+            .expect_err("fsmonitor-valid index state must fail closed");
+        log.record(format!("fsmonitor-valid rejection: {fsmonitor_error:#}"));
+        assert!(
+            fsmonitor_error.to_string().contains("fsmonitor-valid"),
+            "unexpected fsmonitor-valid error: {fsmonitor_error:#}; full log: {}",
+            log.path().display()
+        );
+        let mut disable_fsmonitor = Command::new("git");
+        disable_fsmonitor.arg("-C").arg(&workspace).args([
+            "update-index",
+            "--no-fsmonitor-valid",
+            "--no-fsmonitor",
+            "tracked.txt",
+        ]);
+        run_logged_command(
+            &mut log,
+            disable_fsmonitor,
+            "clear fsmonitor-valid index state",
+        );
+
+        fs::write(workspace.join("intent.txt"), b"intent-to-add bytes\n")
+            .expect("write intent-to-add path");
+        run_git(
+            &mut log,
+            &workspace,
+            &["add", "--intent-to-add", "--", "intent.txt"],
+        );
+        let intent_error = build_isolated_git_snapshot(&workspace)
+            .expect_err("intent-to-add index state must fail closed");
+        log.record(format!("intent-to-add rejection: {intent_error:#}"));
+        assert!(
+            intent_error.to_string().contains("intent-to-add"),
+            "unexpected intent-to-add error: {intent_error:#}; full log: {}",
+            log.path().display()
+        );
+        run_git(&mut log, &workspace, &["reset", "--", "intent.txt"]);
+        fs::remove_file(workspace.join("intent.txt")).expect("remove intent-to-add path");
+
+        let outside = fixture.path().join("outside-secret");
+        fs::write(&outside, b"outside hard-linked bytes").expect("write outside hardlink source");
+        fs::remove_file(workspace.join("tracked.txt")).expect("remove tracked path for hardlink");
+        fs::hard_link(&outside, workspace.join("tracked.txt")).expect("create tracked hardlink");
+        let hardlink_error = build_isolated_git_snapshot(&workspace)
+            .expect_err("hard-linked tracked input must fail closed");
+        log.record(format!("hardlink rejection: {hardlink_error:#}"));
+        assert!(
+            hardlink_error.to_string().contains("hard-linked"),
+            "unexpected hardlink error: {hardlink_error:#}; full log: {}",
+            log.path().display()
+        );
+
+        fs::remove_file(workspace.join("tracked.txt")).expect("remove tracked hardlink");
+        let mut mkfifo = Command::new("mkfifo");
+        mkfifo.arg(workspace.join("tracked.txt"));
+        run_logged_command(&mut log, mkfifo, "create tracked FIFO");
+        let fifo_error = build_isolated_git_snapshot(&workspace)
+            .expect_err("tracked FIFO must fail closed without blocking");
+        log.record(format!("FIFO rejection: {fifo_error:#}"));
+        assert!(
+            fifo_error.to_string().contains("unsupported filesystem type"),
+            "unexpected FIFO error: {fifo_error:#}; full log: {}",
+            log.path().display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_unmerged_and_resolve_undo_index_state() {
+        let mut log = TestLog::create("rejects-conflict-index-state");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-conflict-index-")
+            .tempdir()
+            .expect("create conflict fixture");
+        let workspace = fixture.path().join("workspace");
+        init_test_repository(&mut log, &workspace, "sha1");
+        fs::write(workspace.join("conflict.txt"), b"baseline\n").expect("write conflict baseline");
+        commit_all(&mut log, &workspace, "baseline");
+        run_git(&mut log, &workspace, &["checkout", "-q", "-b", "other"]);
+        fs::write(workspace.join("conflict.txt"), b"other\n").expect("write other branch");
+        commit_all(&mut log, &workspace, "other change");
+        run_git(&mut log, &workspace, &["checkout", "-q", "main"]);
+        fs::write(workspace.join("conflict.txt"), b"main\n").expect("write main branch");
+        commit_all(&mut log, &workspace, "main change");
+        run_git_expect_failure(&mut log, &workspace, &["merge", "--no-edit", "other"]);
+
+        let unmerged_error = build_isolated_git_snapshot(&workspace)
+            .expect_err("an unmerged index must fail closed");
+        log.record(format!("unmerged rejection: {unmerged_error:#}"));
+        assert!(
+            format!("{unmerged_error:#}").contains("unmerged index entry"),
+            "unexpected unmerged error: {unmerged_error:#}; full log: {}",
+            log.path().display()
+        );
+
+        fs::write(workspace.join("conflict.txt"), b"resolved\n").expect("write resolution");
+        run_git(&mut log, &workspace, &["add", "conflict.txt"]);
+        let resolve_undo = run_git(&mut log, &workspace, &["ls-files", "--resolve-undo", "-z"]);
+        assert!(
+            !resolve_undo.stdout.is_empty(),
+            "fixture did not retain resolve-undo metadata; full log: {}",
+            log.path().display()
+        );
+        let resolve_undo_error = build_isolated_git_snapshot(&workspace)
+            .expect_err("resolve-undo metadata must fail closed");
+        log.record(format!("resolve-undo rejection: {resolve_undo_error:#}"));
+        assert!(
+            format!("{resolve_undo_error:#}").contains("resolve-undo"),
+            "unexpected resolve-undo error: {resolve_undo_error:#}; full log: {}",
+            log.path().display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn excludes_untracked_only_submodule_state_without_losing_initialized_gitlinks() {
+        let mut log = TestLog::create("untracked-only-submodule");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-untracked-submodule-")
+            .tempdir()
+            .expect("create untracked submodule fixture");
+        let child_origin = fixture.path().join("child-origin");
+        let workspace = fixture.path().join("workspace");
+
+        init_test_repository(&mut log, &child_origin, "sha1");
+        fs::write(child_origin.join("tracked.txt"), b"child tracked\n")
+            .expect("write child tracked file");
+        let child_head = commit_all(&mut log, &child_origin, "child baseline");
+
+        init_test_repository(&mut log, &workspace, "sha1");
+        fs::write(workspace.join("root.txt"), b"root tracked\n").expect("write root tracked file");
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                "--",
+                child_origin.to_str().expect("UTF-8 fixture path"),
+                "child",
+            ],
+        );
+        let root_head = commit_all(&mut log, &workspace, "root baseline");
+        fs::write(
+            workspace.join("child/untracked-secret"),
+            b"must remain on host",
+        )
+        .expect("write child untracked secret");
+
+        let snapshot = build_isolated_git_snapshot(&workspace).unwrap_or_else(|error| {
+            panic!(
+                "build untracked-only submodule snapshot: {error:#}; full log: {}",
+                log.path().display()
+            )
+        });
+        let generated = snapshot.workspace_path();
+        assert_eq!(
+            git_text(&mut log, generated, &["rev-parse", "HEAD"]),
+            root_head
+        );
+        assert_eq!(
+            git_text(&mut log, &generated.join("child"), &["rev-parse", "HEAD"]),
+            child_head
+        );
+        assert!(
+            !generated.join("child/untracked-secret").exists(),
+            "untracked child content crossed isolation boundary; full log: {}",
+            log.path().display()
+        );
+        let submodule_status =
+            run_git(&mut log, generated, &["submodule", "status", "--recursive"]);
+        assert!(
+            submodule_status.stdout.first() == Some(&b' ')
+                && submodule_status
+                    .stdout
+                    .windows(child_head.len())
+                    .any(|window| window == child_head.as_bytes()),
+            "initialized gitlink identity was not retained; full log: {}",
+            log.path().display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builds_deterministic_recursive_snapshot_without_host_metadata_or_untracked_files() {
+        let mut log = TestLog::create("recursive-real-git");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-real-git-")
+            .tempdir()
+            .expect("create real Git fixture");
+        let leaf_origin = fixture.path().join("leaf-origin");
+        let platform_origin = fixture.path().join("platform-origin");
+        let workspace = fixture.path().join("workspace");
+
+        init_test_repository(&mut log, &leaf_origin, "sha1");
+        fs::write(leaf_origin.join("leaf.bin"), b"leaf baseline\0bytes")
+            .expect("write leaf baseline");
+        fs::write(leaf_origin.join("removed-leaf.txt"), b"remove me")
+            .expect("write leaf deletion baseline");
+        let leaf_a = commit_all(&mut log, &leaf_origin, "leaf A");
+
+        init_test_repository(&mut log, &platform_origin, "sha1");
+        fs::write(platform_origin.join("platform.txt"), b"platform A\n")
+            .expect("write platform baseline");
+        run_git(
+            &mut log,
+            &platform_origin,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                "--",
+                leaf_origin.to_str().expect("UTF-8 fixture path"),
+                "deps/leaf",
+            ],
+        );
+        run_git(
+            &mut log,
+            &platform_origin,
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "submodule.deps/leaf.url",
+                "https://example.invalid/leaf.git",
+            ],
+        );
+        let platform_a = commit_all(&mut log, &platform_origin, "platform A");
+
+        init_test_repository(&mut log, &workspace, "sha1");
+        fs::create_dir_all(workspace.join("nested")).expect("create tracked nested directory");
+        fs::write(workspace.join("nested/file.txt"), b"nested baseline\n")
+            .expect("write tracked nested file");
+        fs::write(workspace.join("binary.dat"), b"root baseline\0bytes")
+            .expect("write root binary baseline");
+        fs::write(workspace.join("script.sh"), b"#!/bin/sh\nexit 0\n").expect("write root script");
+        fs::write(
+            workspace.join("worktree-executable.sh"),
+            b"#!/bin/sh\nexit 0\n",
+        )
+        .expect("write worktree executable baseline");
+        fs::write(workspace.join("staged.txt"), b"root baseline\n").expect("write staged baseline");
+        fs::write(workspace.join("removed-root.txt"), b"remove me")
+            .expect("write root deletion baseline");
+        fs::create_dir_all(workspace.join("removed-tree/deep"))
+            .expect("create tracked deletion tree");
+        fs::write(
+            workspace.join("removed-tree/deep/file.txt"),
+            b"remove nested tree",
+        )
+        .expect("write tracked nested deletion baseline");
+        fs::write(workspace.join("line\nname"), b"newline path\n").expect("write newline path");
+        fs::write(workspace.join("-leading"), b"leading dash path\n")
+            .expect("write leading-dash path");
+        fs::write(workspace.join(".gitignore"), b"target/\nignored/\n")
+            .expect("write root ignore file");
+        symlink("nested/file.txt", workspace.join("tracked-link")).expect("create tracked symlink");
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                "--",
+                platform_origin.to_str().expect("UTF-8 fixture path"),
+                "platform",
+            ],
+        );
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "submodule.platform.url",
+                "https://example.invalid/platform.git",
+            ],
+        );
+        run_git(
+            &mut log,
+            &workspace.join("platform"),
+            &[
+                "config",
+                "submodule.deps/leaf.url",
+                leaf_origin.to_str().expect("UTF-8 fixture path"),
+            ],
+        );
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "--recursive",
+            ],
+        );
+        let root_head = commit_all(&mut log, &workspace, "root A");
+        fs::write(
+            workspace.join("host-history-secret"),
+            b"must not enter bounded pack",
+        )
+        .expect("write unrelated history secret");
+        let unrelated_history_commit = commit_all(&mut log, &workspace, "unrelated history");
+        run_git(&mut log, &workspace, &["reset", "--hard", &root_head]);
+
+        let platform = workspace.join("platform");
+        let leaf = platform.join("deps/leaf");
+        run_git(
+            &mut log,
+            &platform,
+            &["config", "user.name", "AH Source Snapshot Test"],
+        );
+        run_git(
+            &mut log,
+            &platform,
+            &["config", "user.email", "source-snapshot@example.invalid"],
+        );
+        run_git(
+            &mut log,
+            &leaf,
+            &["config", "user.name", "AH Source Snapshot Test"],
+        );
+        run_git(
+            &mut log,
+            &leaf,
+            &["config", "user.email", "source-snapshot@example.invalid"],
+        );
+
+        fs::write(leaf.join("leaf.bin"), b"leaf B\0bytes").expect("write leaf B");
+        let leaf_b = commit_all(&mut log, &leaf, "leaf B");
+        run_git(&mut log, &platform, &["add", "deps/leaf"]);
+        fs::write(platform.join("platform.txt"), b"platform B\n").expect("write platform B");
+        let platform_b = commit_all(&mut log, &platform, "platform B");
+        run_git(&mut log, &workspace, &["add", "platform"]);
+
+        fs::write(leaf.join("leaf.bin"), b"leaf C\0bytes").expect("write leaf C");
+        let leaf_c = commit_all(&mut log, &leaf, "leaf C");
+        fs::write(platform.join("platform.txt"), b"platform C\n").expect("write platform C");
+        run_git(&mut log, &platform, &["add", "platform.txt"]);
+        run_git(
+            &mut log,
+            &platform,
+            &["commit", "--quiet", "-m", "platform C"],
+        );
+        let platform_c = git_text(&mut log, &platform, &["rev-parse", "HEAD"]);
+
+        fs::write(workspace.join("staged.txt"), b"staged index bytes\0")
+            .expect("write staged root bytes");
+        run_git(&mut log, &workspace, &["add", "staged.txt"]);
+        fs::write(
+            workspace.join("staged.txt"),
+            b"current worktree bytes\0after stage",
+        )
+        .expect("write unstaged root bytes");
+        fs::write(workspace.join("binary.dat"), b"dirty root\0binary\xff")
+            .expect("write dirty root binary");
+        fs::set_permissions(
+            workspace.join("script.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .expect("stage executable mode");
+        run_git(&mut log, &workspace, &["add", "script.sh"]);
+        fs::set_permissions(
+            workspace.join("script.sh"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .expect("restore dirty non-executable mode");
+        fs::set_permissions(
+            workspace.join("worktree-executable.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .expect("make tracked worktree file executable without staging");
+        fs::remove_file(workspace.join("tracked-link")).expect("replace tracked symlink");
+        symlink("../outside-target", workspace.join("tracked-link"))
+            .expect("create dirty escaping symlink target");
+        fs::remove_file(workspace.join("removed-root.txt")).expect("delete root tracked file");
+        fs::remove_dir_all(workspace.join("removed-tree")).expect("delete tracked directory tree");
+        fs::write(platform.join("platform.txt"), b"dirty platform bytes\n")
+            .expect("write dirty platform bytes");
+        fs::write(leaf.join("leaf.bin"), b"dirty leaf\0binary\xfe")
+            .expect("write dirty leaf bytes");
+        fs::remove_file(leaf.join("removed-leaf.txt")).expect("delete leaf tracked file");
+
+        fs::create_dir_all(workspace.join("target")).expect("create ignored target");
+        fs::write(
+            workspace.join("target/host-build-secret"),
+            b"must not cross",
+        )
+        .expect("write ignored build secret");
+        fs::write(workspace.join("untracked-root-secret"), b"must not cross")
+            .expect("write root untracked secret");
+        fs::write(
+            platform.join("untracked-platform-secret"),
+            b"must not cross",
+        )
+        .expect("write platform untracked secret");
+        fs::write(leaf.join("untracked-leaf-secret"), b"must not cross")
+            .expect("write leaf untracked secret");
+
+        run_git(
+            &mut log,
+            &workspace,
+            &["branch", "-m", "sensitive/root-branch"],
+        );
+        let secret_config = fixture.path().join("host-secret.gitconfig");
+        fs::write(
+            &secret_config,
+            b"[credential]\n\thelper = !false\n[http]\n\textraHeader = Authorization: Bearer host-secret\n",
+        )
+        .expect("write host-only included config");
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://host-user:host-token@example.invalid/private.git",
+            ],
+        );
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "config",
+                "credential.helper",
+                "!false host-credential-helper",
+            ],
+        );
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "config",
+                "include.path",
+                secret_config.to_str().expect("UTF-8 config path"),
+            ],
+        );
+        let hostile_hook = fixture.path().join("host-fsmonitor-hook");
+        fs::write(
+            &hostile_hook,
+            format!(
+                "#!/bin/sh\ntouch {}\nexit 1\n",
+                fixture.path().join("fsmonitor-ran").display()
+            ),
+        )
+        .expect("write hostile fsmonitor hook");
+        fs::set_permissions(&hostile_hook, fs::Permissions::from_mode(0o755))
+            .expect("make hostile hook executable");
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "config",
+                "core.fsmonitor",
+                hostile_hook.to_str().expect("UTF-8 hook path"),
+            ],
+        );
+        fs::create_dir_all(workspace.join(".git/hooks")).expect("create source hooks directory");
+        fs::write(
+            workspace.join(".git/hooks/post-checkout"),
+            b"#!/bin/sh\nexit 99\n",
+        )
+        .expect("write source-only hook");
+        let alternate_repo = fixture.path().join("alternate");
+        init_test_repository(&mut log, &alternate_repo, "sha1");
+        fs::write(alternate_repo.join("alternate.txt"), b"alternate object")
+            .expect("write alternate object");
+        commit_all(&mut log, &alternate_repo, "alternate");
+        fs::create_dir_all(workspace.join(".git/objects/info"))
+            .expect("create source alternates directory");
+        fs::write(
+            workspace.join(".git/objects/info/alternates"),
+            format!("{}\n", alternate_repo.join(".git/objects").display()),
+        )
+        .expect("write source alternate");
+
+        let root_head_platform = git_text(&mut log, &workspace, &["rev-parse", "HEAD:platform"]);
+        let root_index_platform = git_text(&mut log, &workspace, &["rev-parse", ":platform"]);
+        let platform_head_leaf = git_text(&mut log, &platform, &["rev-parse", "HEAD:deps/leaf"]);
+        let platform_index_leaf = git_text(&mut log, &platform, &["rev-parse", ":deps/leaf"]);
+        assert_eq!(root_head_platform, platform_a, "root HEAD fixture gitlink");
+        assert_eq!(
+            root_index_platform, platform_b,
+            "root index fixture gitlink"
+        );
+        assert_eq!(platform_head_leaf, leaf_b, "platform HEAD fixture gitlink");
+        assert_eq!(
+            platform_index_leaf, leaf_b,
+            "platform index fixture gitlink"
+        );
+        assert_ne!(
+            platform_c, platform_b,
+            "platform worktree HEAD must diverge from root index"
+        );
+        assert_ne!(
+            leaf_c, leaf_b,
+            "leaf worktree HEAD must diverge from platform index"
+        );
+
+        let first = build_isolated_git_snapshot(&workspace).unwrap_or_else(|error| {
+            panic!(
+                "build first isolated snapshot: {error:#}; full log: {}",
+                log.path().display()
+            )
+        });
+        // The transfer is a function of repository state, not the host object
+        // store's current loose/packed representation. Repack every level
+        // between builds so the byte-for-byte comparison enforces that
+        // boundary with real recursive repositories.
+        for repo in [&workspace, &platform, &leaf] {
+            run_git(&mut log, repo, &["repack", "-ad"]);
+        }
+        let second = build_isolated_git_snapshot(&workspace).unwrap_or_else(|error| {
+            panic!(
+                "build second isolated snapshot: {error:#}; full log: {}",
+                log.path().display()
+            )
+        });
+        log.record(format!(
+            "first stats: {:?}\nrepositories: {:#?}",
+            first.stats(),
+            first.repositories()
+        ));
+
+        assert_eq!(
+            first.stats().repository_count,
+            3,
+            "full log: {}",
+            log.path().display()
+        );
+        assert_eq!(
+            first.stats(),
+            second.stats(),
+            "snapshot stats must be deterministic; full log: {}",
+            log.path().display()
+        );
+        assert_eq!(
+            recursive_file_inventory(first.workspace_path()),
+            recursive_file_inventory(second.workspace_path()),
+            "snapshot bytes and modes must be deterministic; full log: {}",
+            log.path().display()
+        );
+
+        let generated = first.workspace_path();
+        let generated_platform = generated.join("platform");
+        let generated_leaf = generated_platform.join("deps/leaf");
+        assert_eq!(
+            git_text(&mut log, generated, &["rev-parse", "HEAD"]),
+            root_head
+        );
+        assert_eq!(
+            git_text(
+                &mut log,
+                generated_platform.as_path(),
+                &["rev-parse", "HEAD"]
+            ),
+            platform_c
+        );
+        assert_eq!(
+            git_text(&mut log, generated_leaf.as_path(), &["rev-parse", "HEAD"]),
+            leaf_c
+        );
+        for (source, generated_repo, head) in [
+            (workspace.as_path(), generated, root_head.as_str()),
+            (
+                platform.as_path(),
+                generated_platform.as_path(),
+                platform_c.as_str(),
+            ),
+            (leaf.as_path(), generated_leaf.as_path(), leaf_c.as_str()),
+        ] {
+            assert_eq!(
+                git_text(&mut log, generated_repo, &["rev-parse", "HEAD"]),
+                head
+            );
+            assert_eq!(
+                git_text(
+                    &mut log,
+                    generated_repo,
+                    &["rev-parse", "--is-shallow-repository"]
+                ),
+                "true"
+            );
+            let symbolic = {
+                let mut command = sanitized_git_command();
+                command.arg("-C").arg(generated_repo).args(["symbolic-ref", "--quiet", "HEAD"]);
+                let output = command.output().expect("query detached HEAD");
+                log.record(format!(
+                    "detached HEAD query for {}: {:?}",
+                    generated_repo.display(),
+                    output.status
+                ));
+                output
+            };
+            assert_eq!(
+                symbolic.status.code(),
+                Some(1),
+                "generated HEAD must be detached; full log: {}",
+                log.path().display()
+            );
+            let status_args = [
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=no",
+                "--ignore-submodules=none",
+            ];
+            assert_eq!(
+                run_git(&mut log, generated_repo, &status_args).stdout,
+                run_git(&mut log, source, &status_args).stdout,
+                "tracked status differs for {}; full log: {}",
+                source.display(),
+                log.path().display()
+            );
+            assert!(
+                run_git(
+                    &mut log,
+                    generated_repo,
+                    &["fsck", "--full", "--no-reflogs"]
+                )
+                .status
+                .success()
+            );
+            assert!(
+                run_git(
+                    &mut log,
+                    generated_repo,
+                    &["for-each-ref", "--format=%(refname)"]
+                )
+                .stdout
+                .is_empty()
+            );
+        }
+
+        assert_eq!(
+            git_text(&mut log, generated, &["rev-parse", "HEAD:platform"]),
+            platform_a
+        );
+        assert_eq!(
+            git_text(&mut log, generated, &["rev-parse", ":platform"]),
+            platform_b
+        );
+        assert_eq!(
+            git_text(
+                &mut log,
+                &generated_platform,
+                &["rev-parse", "HEAD:deps/leaf"]
+            ),
+            leaf_b
+        );
+        assert_eq!(
+            git_text(&mut log, &generated_platform, &["rev-parse", ":deps/leaf"]),
+            leaf_b
+        );
+        for (repo, oid) in [
+            (generated_platform.as_path(), platform_a.as_str()),
+            (generated_platform.as_path(), platform_b.as_str()),
+            (generated_platform.as_path(), platform_c.as_str()),
+            (generated_leaf.as_path(), leaf_a.as_str()),
+            (generated_leaf.as_path(), leaf_b.as_str()),
+            (generated_leaf.as_path(), leaf_c.as_str()),
+        ] {
+            let expression = format!("{oid}^{{commit}}");
+            run_git(&mut log, repo, &["cat-file", "-e", &expression]);
+        }
+        run_git_expect_failure(
+            &mut log,
+            generated,
+            &[
+                "cat-file",
+                "-e",
+                &format!("{unrelated_history_commit}^{{commit}}"),
+            ],
+        );
+        run_git(&mut log, generated, &["submodule", "status", "--recursive"]);
+
+        assert_eq!(
+            fs::read(generated.join("staged.txt")).expect("generated current bytes"),
+            b"current worktree bytes\0after stage"
+        );
+        assert_eq!(
+            run_git(&mut log, generated, &["show", ":staged.txt"]).stdout,
+            b"staged index bytes\0"
+        );
+        assert_eq!(
+            fs::read(generated.join("binary.dat")).expect("generated binary"),
+            b"dirty root\0binary\xff"
+        );
+        assert!(!generated.join("removed-root.txt").exists());
+        assert!(!generated.join("removed-tree").exists());
+        assert_eq!(
+            fs::read(generated.join("line\nname")).expect("generated newline path"),
+            b"newline path\n"
+        );
+        assert_eq!(
+            fs::read(generated.join("-leading")).expect("generated leading-dash path"),
+            b"leading dash path\n"
+        );
+        assert_eq!(
+            fs::read_link(generated.join("tracked-link")).expect("generated symlink"),
+            Path::new("../outside-target")
+        );
+        assert_eq!(
+            fs::metadata(generated.join("script.sh"))
+                .expect("generated script metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert!(
+            git_text(&mut log, generated, &["ls-files", "--stage", "script.sh"])
+                .starts_with("100755 ")
+        );
+        assert_eq!(
+            fs::metadata(generated.join("worktree-executable.sh"))
+                .expect("generated unstaged executable metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert!(
+            git_text(
+                &mut log,
+                generated,
+                &["ls-files", "--stage", "worktree-executable.sh"]
+            )
+            .starts_with("100644 ")
+        );
+        assert_eq!(
+            run_git(&mut log, generated, &["show", ":tracked-link"]).stdout,
+            b"nested/file.txt"
+        );
+        assert_eq!(
+            fs::read(generated_platform.join("platform.txt")).expect("generated platform bytes"),
+            b"dirty platform bytes\n"
+        );
+        assert_eq!(
+            fs::read(generated_leaf.join("leaf.bin")).expect("generated leaf bytes"),
+            b"dirty leaf\0binary\xfe"
+        );
+        assert!(!generated_leaf.join("removed-leaf.txt").exists());
+        for forbidden in [
+            generated.join("target/host-build-secret"),
+            generated.join("untracked-root-secret"),
+            generated_platform.join("untracked-platform-secret"),
+            generated_leaf.join("untracked-leaf-secret"),
+        ] {
+            assert!(
+                !forbidden.exists(),
+                "untracked or ignored path crossed: {}; full log: {}",
+                forbidden.display(),
+                log.path().display()
+            );
+        }
+        assert!(
+            !fixture.path().join("fsmonitor-ran").exists(),
+            "source fsmonitor hook executed; full log: {}",
+            log.path().display()
+        );
+        let fixture_path = fixture.path().to_string_lossy();
+        for repository in first.repositories() {
+            let git_dir = generated.join(&repository.relative_path).join(".git");
+            assert!(
+                git_dir.is_dir(),
+                "fresh metadata must be a directory; full log: {}",
+                log.path().display()
+            );
+            assert!(!git_dir.join("objects/info/alternates").exists());
+            assert!(
+                fs::read_dir(git_dir.join("hooks"))
+                    .map(|mut entries| entries.next().is_none())
+                    .unwrap_or(true)
+            );
+            let config = fs::read_to_string(git_dir.join("config")).expect("generated config");
+            for secret in [
+                "host-token",
+                "credential",
+                "remote ",
+                "host-fsmonitor",
+                "include",
+                "url =",
+                "sensitive/root-branch",
+                fixture_path.as_ref(),
+            ] {
+                assert!(
+                    !config.to_ascii_lowercase().contains(secret),
+                    "generated config leaked {secret:?}; full log: {}",
+                    log.path().display()
+                );
+            }
+        }
+
+        let sha256_repo = fixture.path().join("sha256-workspace");
+        init_test_repository(&mut log, &sha256_repo, "sha256");
+        fs::write(sha256_repo.join("sha256.txt"), b"sha256 source state\n")
+            .expect("write sha256 file");
+        let sha256_head = commit_all(&mut log, &sha256_repo, "sha256 root");
+        let sha256_snapshot = build_isolated_git_snapshot(&sha256_repo).unwrap_or_else(|error| {
+            panic!(
+                "build SHA-256 snapshot: {error:#}; full log: {}",
+                log.path().display()
+            )
+        });
+        assert_eq!(sha256_head.len(), 64);
+        assert_eq!(sha256_snapshot.repositories()[0].object_format, "sha256");
+        assert_eq!(
+            git_text(
+                &mut log,
+                sha256_snapshot.workspace_path(),
+                &["rev-parse", "HEAD"]
+            ),
+            sha256_head
+        );
+
+        let saved_nested = fixture.path().join("saved-nested");
+        fs::rename(workspace.join("nested"), &saved_nested).expect("move tracked parent directory");
+        symlink(fixture.path(), workspace.join("nested"))
+            .expect("replace tracked parent with symlink");
+        let parent_escape_error = build_isolated_git_snapshot(&workspace)
+            .expect_err("symlinked tracked parent must fail");
+        log.record(format!("tracked parent rejection: {parent_escape_error:#}"));
+        assert!(
+            parent_escape_error.to_string().contains("is a symlink"),
+            "unexpected parent escape error: {parent_escape_error:#}; full log: {}",
+            log.path().display()
+        );
+        fs::remove_file(workspace.join("nested")).expect("remove parent escape symlink");
+        fs::rename(&saved_nested, workspace.join("nested"))
+            .expect("restore tracked parent directory");
+
+        fs::remove_dir_all(&platform).expect("remove initialized platform fixture");
+        symlink(&platform_origin, &platform).expect("replace submodule worktree with symlink");
+        let submodule_escape_error =
+            build_isolated_git_snapshot(&workspace).expect_err("symlinked submodule must fail");
+        log.record(format!("submodule rejection: {submodule_escape_error:#}"));
+        assert!(
+            submodule_escape_error.to_string().contains("initialized real directory"),
+            "unexpected submodule escape error: {submodule_escape_error:#}; full log: {}",
+            log.path().display()
+        );
+
+        fs::remove_dir_all(fixture.path())
+            .expect("remove every source repository and object store");
+        run_git(&mut log, generated, &["fsck", "--full", "--no-reflogs"]);
+        assert_eq!(
+            run_git(&mut log, generated, &["show", ":staged.txt"]).stdout,
+            b"staged index bytes\0",
+            "generated snapshot retained a source-object dependency; full log: {}",
+            log.path().display()
+        );
+        run_git(&mut log, generated, &["submodule", "status", "--recursive"]);
+
+        log.record("all recursive isolated source-state assertions passed");
+    }
+}

@@ -129,11 +129,17 @@
 
 #[cfg(not(windows))]
 pub mod darwin;
+pub mod source_snapshot;
 pub mod test_isolation;
 pub mod windows;
 
 // Re-export EnrollmentRecord for convenience in tests
 pub use ah_followerd::EnrollmentRecord;
+
+pub use source_snapshot::{
+    IsolatedGitSnapshot, IsolatedGitSnapshotStats, SnapshotRepositoryStats,
+    build_isolated_git_snapshot,
+};
 
 // Re-export the test-isolation surface for the `ah-harness-vm` binary
 // + downstream `just test-in-vm` consumers (M35 + M36).
