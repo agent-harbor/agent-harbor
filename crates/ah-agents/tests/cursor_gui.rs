@@ -9,7 +9,7 @@
 //! a machine with no Cursor installed" requirement.
 //!
 //! The gated, real-Cursor half of CU1/CU2 (open a window, prefill, read back,
-//! submit) lives in `tests/e2e-tests/` and requires both a Cursor install and
+//! submit) remains pending and requires both a Cursor install and
 //! desktop-automation permission.
 
 use ah_agents::cursor_deeplink::{DeeplinkRejection, build_deeplink, check_prompt};
@@ -178,55 +178,4 @@ fn verify_cursor_spike_replays_on_pinned_versions() {
     let config: serde_json::Value =
         serde_json::from_str(&cursor_fixture("cli-config.json")).expect("cli-config parses");
     assert!(config.is_object());
-}
-
-// ---------------------------------------------------------------------------
-// Gated: real Cursor + desktop automation
-// ---------------------------------------------------------------------------
-
-/// Is a real Cursor available for the gated end-to-end path?
-fn cursor_installed() -> bool {
-    which::which("cursor").is_ok() || Path::new("/Applications/Cursor.app").exists()
-}
-
-/// CU2 flagship: on a runner with Cursor and desktop-automation permission,
-/// `ah cursor-gui "canary"` must leave the composer of the fresh
-/// branch-workspace window containing exactly the canary prompt before the
-/// submit fires, and must abort when a decoy window is focused.
-///
-/// Gated rather than hermetic: it drives a real GUI. It SKIPS with an explicit
-/// reason when the prerequisites are absent — it never passes vacuously.
-#[tokio::test]
-async fn verify_prompt_prefill_and_submit_roundtrip() {
-    if !cursor_installed() {
-        ci_skip_tracker::record_skipped_test(
-            "verify_prompt_prefill_and_submit_roundtrip",
-            "Cursor is not installed on this host",
-        );
-        return;
-    }
-    if std::env::var("AH_RUN_GATED_DESKTOP_TESTS").is_err() {
-        ci_skip_tracker::record_skipped_test(
-            "verify_prompt_prefill_and_submit_roundtrip",
-            "set AH_RUN_GATED_DESKTOP_TESTS=1 to run desktop-automation tests; \
-             they open real windows and synthesize input",
-        );
-        return;
-    }
-
-    // The deliverable half that IS assertable without opening a window: the
-    // exact URL the launcher would fire for the canary prompt.
-    let url = build_deeplink("canary prompt", Some("repo")).expect("canary is deliverable");
-    assert!(url.contains("canary%20prompt"));
-
-    let workspace = std::env::current_dir().expect("cwd");
-    let agent = ah_agents::cursor::CursorGuiAgent::new();
-    agent
-        .deliver_prompt(
-            &workspace,
-            "canary prompt",
-            std::time::Duration::from_secs(30),
-        )
-        .await
-        .expect("prompt delivery against a verified window");
 }

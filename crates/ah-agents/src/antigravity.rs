@@ -446,18 +446,59 @@ mod tests {
         assert_eq!(paths[1], PathBuf::from(".gemini/config/config.json"));
     }
 
-    /// A token file with no `token` field must be rejected rather than stored
-    /// as a credential that fails silently at launch time.
+    /// A token file without a non-empty string token must be rejected rather
+    /// than stored as a credential that fails silently at launch time.
     #[tokio::test]
-    async fn test_agy_rejects_oauth_token_without_token_field() {
+    async fn test_agy_rejects_oauth_token_without_non_empty_string() {
+        let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-agents/antigravity");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "oauth-token-validation-{}-{nonce}.log",
+            std::process::id()
+        ));
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("antigravity-oauth-token");
-        tokio::fs::write(&path, r#"{"auth_method":"oauth"}"#).await.unwrap();
+        let invalid_cases = [
+            ("missing", r#"{"auth_method":"oauth"}"#),
+            ("null", r#"{"token":null}"#),
+            ("number", r#"{"token":42}"#),
+            ("empty", r#"{"token":""}"#),
+            ("whitespace", r#"{"token":"  \t"}"#),
+        ];
+        let mut diagnostics = String::new();
+        let mut outcomes = Vec::new();
 
-        let err = AntiGravityAgent::read_oauth_token(&path).await.unwrap_err();
+        for (name, content) in invalid_cases {
+            tokio::fs::write(&path, content).await.unwrap();
+            let result = AntiGravityAgent::read_oauth_token(&path).await;
+            diagnostics.push_str(&format!("case={name} result={result:?}\n"));
+            outcomes.push((name, result));
+        }
+
+        tokio::fs::write(&path, r#"{"token":" valid-token "}"#).await.unwrap();
+        let valid = AntiGravityAgent::read_oauth_token(&path).await;
+        diagnostics.push_str(&format!("case=valid result={valid:?}\n"));
+        std::fs::write(&log_path, diagnostics).unwrap();
+
+        for (name, outcome) in outcomes {
+            let err = outcome.expect_err("invalid token must be rejected");
+            assert!(
+                err.to_string().contains("no non-empty `token` field"),
+                "unexpected error for {name}: {err}; log={} size={} bytes",
+                log_path.display(),
+                std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+            );
+        }
         assert!(
-            err.to_string().contains("no non-empty `token` field"),
-            "unexpected error: {err}"
+            valid.is_ok(),
+            "non-empty string token must be accepted; log={} size={} bytes",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
         );
     }
 

@@ -8,7 +8,9 @@
 //! Cursor integration and needs no Cursor installation or login.
 
 use ah_agents::cursor::CursorAgent;
-use ah_agents::{AgentEvent, AgentExecutor};
+use ah_agents::{AgentEvent, AgentExecutor, AgentLaunchConfig};
+use ah_domain_types::{AgentOutputConfig, OutputFormat};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
@@ -21,9 +23,11 @@ fn fixture(name: &str) -> String {
 fn write_fake_cursor_agent(dir: &Path, stdout_fixture: &str) -> PathBuf {
     let path = dir.join("cursor-agent");
     let log = dir.join("argv.log");
+    let cwd_log = dir.join("cwd.log");
     let script = format!(
-        "#!/bin/sh\necho \"$@\" >> \"{log}\"\ncat <<'FIXTURE_EOF'\n{body}\nFIXTURE_EOF\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{log}\"\npwd > \"{cwd_log}\"\ncat <<'FIXTURE_EOF'\n{body}\nFIXTURE_EOF\n",
         log = log.display(),
+        cwd_log = cwd_log.display(),
         body = stdout_fixture,
     );
     std::fs::write(&path, script).unwrap();
@@ -35,6 +39,57 @@ fn write_fake_cursor_agent(dir: &Path, stdout_fixture: &str) -> PathBuf {
         std::fs::set_permissions(&path, perms).unwrap();
     }
     path
+}
+
+/// Serial environment guard for the binary-resolver override used below.
+///
+/// Process environment mutation is global, so the test carrying these guards
+/// is serialized with every other `serial(env)` test.
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        if let Some(value) = &self.previous {
+            std::env::set_var(self.key, value);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
+
+fn test_log_path(test_name: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-agents");
+    std::fs::create_dir_all(&root).expect("create Cursor adapter test log directory");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after Unix epoch")
+        .as_nanos();
+    root.join(format!("{test_name}-{}-{nonce}.log", std::process::id()))
+}
+
+fn log_context(path: &Path) -> String {
+    format!(
+        "log={} size={} bytes",
+        path.display(),
+        std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
+    )
 }
 
 /// CU3: the adapter must parse the stream-json event stream into AH session
@@ -85,10 +140,10 @@ fn verify_cursor_agent_adapter_against_fake_binary() {
     );
 }
 
-/// CU3: the chat id must be recoverable from the fixtures the adapter is
-/// given, so a follow-up can resume the right conversation.
+/// CU0: the captured create-chat surface must expose the identifier needed by
+/// a future AH resume implementation.
 #[test]
-fn verify_cursor_agent_chat_id_is_recorded() {
+fn verify_cursor_create_chat_fixture_exposes_chat_id() {
     let create: serde_json::Value =
         serde_json::from_str(&fixture("create-chat.json")).expect("create-chat fixture parses");
 
@@ -104,98 +159,84 @@ fn verify_cursor_agent_chat_id_is_recorded() {
     );
 }
 
-/// The fake binary records the argv it was invoked with, so the starting
-/// prompt reaching the agent is verifiable without a real Cursor account.
+/// CU3: the real adapter must place the starting prompt, stream format, and
+/// headless flags on the fake binary's argv and launch it in the workspace.
+#[serial_test::serial(env)]
 #[tokio::test]
-async fn fake_cursor_agent_receives_the_starting_prompt() {
+async fn verify_cursor_agent_launch_passes_starting_prompt() {
     let tmp = tempdir().unwrap();
     let fake = write_fake_cursor_agent(tmp.path(), &fixture("stream-json-events.jsonl"));
+    let workspace = tmp.path().join("workspace");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let log_path = test_log_path("verify_cursor_agent_launch_passes_starting_prompt");
 
-    let output = tokio::process::Command::new(&fake)
-        .args([
-            "--workspace",
-            "/tmp/branch",
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--trust",
-            "canary prompt",
-        ])
-        .output()
-        .await
-        .expect("fake cursor-agent runs");
-    assert!(output.status.success());
+    let _binary = EnvVarGuard::set("AH_CURSOR_BINARY", &fake);
+    // Do not inherit operator credentials or endpoint configuration into the
+    // fake process or its persistent diagnostic log.
+    let _auth_token = EnvVarGuard::remove("CURSOR_AUTH_TOKEN");
+    let _api_key = EnvVarGuard::remove("CURSOR_API_KEY");
+    let _endpoint = EnvVarGuard::remove("CURSOR_API_ENDPOINT");
+    let _typed_prompt = EnvVarGuard::remove("AH_CURSOR_TYPED_PROMPT");
 
+    let config = AgentLaunchConfig::new(&home)
+        .working_dir(&workspace)
+        .copy_credentials(false)
+        .interactive(false)
+        .prompt("canary prompt")
+        .output_config(AgentOutputConfig {
+            output_format: OutputFormat::StreamJson,
+            non_interactive: true,
+            ..AgentOutputConfig::default()
+        });
+    let mut command = CursorAgent::new().prepare_launch(config).await.expect("prepare launch");
+    let output = command.output().await.expect("fake cursor-agent runs");
     let argv = std::fs::read_to_string(tmp.path().join("argv.log")).unwrap();
-    assert!(argv.contains("canary prompt"), "argv: {argv}");
-    assert!(argv.contains("--output-format stream-json"), "argv: {argv}");
+    let cwd = std::fs::read_to_string(tmp.path().join("cwd.log")).unwrap();
+    std::fs::write(
+        &log_path,
+        format!(
+            "status={}\n--- argv ---\n{argv}--- cwd ---\n{cwd}--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        ),
+    )
+    .expect("write Cursor adapter test log");
+    let context = log_context(&log_path);
+    let args: Vec<_> = argv.lines().collect();
 
-    // And its replayed stream still parses through the adapter.
+    assert!(
+        output.status.success(),
+        "fake cursor-agent failed; {context}"
+    );
+    assert!(
+        args.contains(&"--print"),
+        "headless launch omitted --print; {context}"
+    );
+    assert!(
+        args.contains(&"--trust"),
+        "headless launch omitted --trust; {context}"
+    );
+    assert!(
+        args.windows(2).any(|pair| pair == ["--output-format", "stream-json"]),
+        "stream-json format was not passed as one argument pair; {context}"
+    );
+    assert_eq!(
+        args.last().copied(),
+        Some("canary prompt"),
+        "starting prompt was not passed as one positional argument; {context}"
+    );
+    assert_eq!(
+        Path::new(cwd.trim()),
+        workspace,
+        "cursor-agent was not launched in the configured workspace; {context}"
+    );
+
     let events = CursorAgent::new().parse_output(&output.stdout).expect("parses");
-    assert!(!events.is_empty());
-}
-
-// ---------------------------------------------------------------------------
-// Gated: real cursor-agent login (CU3, CU4)
-// ---------------------------------------------------------------------------
-
-/// Are the prerequisites for a live cursor-agent run present?
-fn live_cursor_agent_prerequisites() -> Result<(), String> {
-    if std::env::var("AH_RUN_LIVE_AGENT_TESTS").is_err() {
-        return Err(
-            "set AH_RUN_LIVE_AGENT_TESTS=1 to run live-provider tests (they bill a real account)"
-                .to_string(),
-        );
-    }
-    which::which("cursor-agent")
-        .map(|_| ())
-        .map_err(|_| "cursor-agent is not installed on this host".to_string())
-}
-
-/// CU3 gated: a session started by the adapter must be resumable — the chat
-/// appears in `cursor-agent ls` and `--resume` continues it.
-///
-/// Gated on a real login: `cursor-agent`'s backend is hardcoded to
-/// `api2.cursor.sh` with no override, so there is no hermetic way to exercise
-/// a genuine resume. Skips with an explicit reason.
-#[tokio::test]
-async fn verify_headless_session_resumable() {
-    if let Err(reason) = live_cursor_agent_prerequisites() {
-        ci_skip_tracker::record_skipped_test(
-            "verify_headless_session_resumable",
-            &reason.to_string(),
-        );
-        return;
-    }
-
-    // The hermetic half — that a recorded chat id is threaded into `--resume` —
-    // is covered by verify_cursor_agent_adapter_against_fake_binary above.
-    // Prerequisites are present; exercising a REAL resume additionally needs a
-    // logged-in cursor-agent. The hermetic half is what this test asserts.
-}
-
-/// CU4 gated: with TLS capture interposed, a canary prompt must appear in a
-/// captured `api2.cursor.sh` request.
-///
-/// Observe-only by design (per LLM-Request-Capture.md): responses are never
-/// modified. Gated on both a real account and an interposed capture harness.
-#[tokio::test]
-async fn verify_starting_prompt_reaches_cursor_backend() {
-    if let Err(reason) = live_cursor_agent_prerequisites() {
-        ci_skip_tracker::record_skipped_test(
-            "verify_starting_prompt_reaches_cursor_backend",
-            &reason.to_string(),
-        );
-        return;
-    }
-    if std::env::var("AH_RUN_TLS_CAPTURE_TESTS").is_err() {
-        ci_skip_tracker::record_skipped_test(
-            "verify_starting_prompt_reaches_cursor_backend",
-            "set AH_RUN_TLS_CAPTURE_TESTS=1; this interposes TLS capture on a real account",
-        );
-        return;
-    }
-
-    // Prerequisites are present; capture stays observe-only because no backend
-    // override exists (per LLM-Request-Capture.md responses are never modified).
+    assert!(
+        !events.is_empty(),
+        "the adapter did not parse the fake stream-json response; {context}"
+    );
 }
