@@ -98,8 +98,10 @@ fn armed_waiter_reports_child_death_promptly() {
 #[tokio::test]
 async fn ensure_daemon_running_fails_fast_when_the_daemon_cannot_start() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut opts =
-        EnsureDaemonOptions::new(dir.path().join("server.pid"), dir.path().join("control.sock"));
+    let mut opts = EnsureDaemonOptions::new(
+        dir.path().join("server.pid"),
+        dir.path().join("control.sock"),
+    );
     opts.spawn_args = immediately_exiting_child();
     opts.overall_timeout = GENEROUS_BACKSTOP;
 

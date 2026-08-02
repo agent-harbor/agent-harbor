@@ -5229,8 +5229,7 @@ impl TaskExecutor {
                 let drain_deadline =
                     tokio::time::Instant::now() + NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT;
                 loop {
-                    let all_caught_up =
-                        watchers.iter().all(|(_, watcher)| watcher.is_caught_up());
+                    let all_caught_up = watchers.iter().all(|(_, watcher)| watcher.is_caught_up());
                     if all_caught_up || tokio::time::Instant::now() >= drain_deadline {
                         if !all_caught_up {
                             warn!(
