@@ -20,11 +20,38 @@
 #![cfg(unix)]
 
 use std::ffi::OsString;
-use std::time::Duration;
+use std::process::{Child, ExitStatus};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ah_daemon::client::{EnsureDaemonOptions, READY_TOKEN_ENV, ensure_daemon_running};
 use ah_daemon::spawn::spawn_detached;
 use ah_ipc::{ReadinessChannel, ReadinessError};
+
+const CHILD_EXIT_BUDGET: Duration = Duration::from_secs(10);
+
+fn reap_fixture_child(child: &mut Child) -> ExitStatus {
+    let deadline = Instant::now() + CHILD_EXIT_BUDGET;
+    loop {
+        if let Some(status) = child.try_wait().expect("poll readiness fixture child") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let pid = child.id();
+            child
+                .kill()
+                .unwrap_or_else(|err| panic!("kill stuck readiness fixture child {pid}: {err}"));
+            let status = child
+                .wait()
+                .unwrap_or_else(|err| panic!("reap killed readiness fixture child {pid}: {err}"));
+            panic!(
+                "readiness fixture child {pid} did not exit within {CHILD_EXIT_BUDGET:?}; \
+                 killed and reaped with {status}"
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
 
 fn base_env_with_token(token: &str) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
@@ -45,13 +72,18 @@ fn ready_byte_is_delivered_through_spawn_detached() {
     let script = "sleep 0.2; printf x >&$AH_DAEMON_READY_TOKEN";
     let args: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), script.into()];
 
-    spawn_detached(args, env).expect("spawn detached readiness child");
+    let mut child = spawn_detached(args, env).expect("spawn detached readiness child");
 
-    let waiter = ch.into_waiter();
+    let mut waiter = ch.into_waiter();
     let res = waiter.wait(Duration::from_secs(10));
+    let status = reap_fixture_child(&mut child);
     assert!(
         res.is_ok(),
-        "expected Ready across spawn_detached, got {res:?}"
+        "expected Ready across spawn_detached, got {res:?}; child exited with {status}"
+    );
+    assert!(
+        status.success(),
+        "readiness-signalling child must exit successfully, got {status}"
     );
 }
 
@@ -65,13 +97,20 @@ fn child_exit_without_signal_is_detected_as_died() {
     // closed on exit, so the launcher must observe EOF -> `Died` (not a timeout).
     let args: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), "exit 0".into()];
 
-    spawn_detached(args, env).expect("spawn detached readiness child");
+    let mut child = spawn_detached(args, env).expect("spawn detached readiness child");
 
-    let waiter = ch.into_waiter();
+    let mut waiter = ch.into_waiter();
     let res = waiter.wait(Duration::from_secs(10));
+    let status = reap_fixture_child(&mut child);
     assert!(
         matches!(res, Err(ReadinessError::Died)),
-        "expected Died when the child exits without signalling, got {res:?}"
+        "expected Died when the child exits without signalling, got {res:?}; child exited with \
+         {status}"
+    );
+    assert!(
+        status.success(),
+        "no-signal fixture must exit normally so Died is caused only by readiness EOF, got \
+         {status}"
     );
 }
 

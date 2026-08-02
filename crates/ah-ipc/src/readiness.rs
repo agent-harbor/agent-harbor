@@ -796,7 +796,7 @@ mod tests {
             let _ = notifier.notify_ready();
             unsafe { libc::_exit(0) };
         }
-        let mut waiter = ch.into_waiter();
+        let waiter = ch.into_waiter();
         // First probe with a short budget should not yet see the signal.
         assert!(
             matches!(waiter.probe(Duration::from_millis(10)), ReadyProbe::Pending),
