@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Implement M0 (grant-type invariant) — enforce full/fail-closed shielding + un-degraded monitoring after config merge for third-party grants.
-  :last_updated: 2026-07-08
+  :last_updated: 2026-08-01
   :current_milestone: M0
   :executive_summary: Planned: third-party grant full/fail-closed invariant, cross-class snapshot/data ordering, tool-use context propagation, snapshot quiescence, audit-sink fail-closed + signing-key lifecycle.
   :END:
@@ -20,6 +20,49 @@
   correlation is bound to an explicit context-propagation contract; snapshots wait
   for quiescence rather than a fixed grace period; and the audit sink becomes a
   fail-closed dependency with a component signing-key lifecycle.
+
+* Implemented Security Invariants
+
+  - [X] Native session-file ingestion is scoped by declared canonical cwd,
+    native creation time and session ID from one complete metadata record,
+    pre-spawn baseline, and an exclusive
+    =(native-root, agent, workspace)= lease. Missing ownership metadata fails
+    closed; same-home/same-workspace concurrency is rejected before spawn while
+    isolated homes remain independent. Baseline ordinary-session paths,
+    symlinked files, replaced roots/shared stores, source replacements, and a
+    second discovered session identity are rejected; a shared store may admit
+    only a newly created non-baseline row, and the lease remains held through
+    event forwarding. Discovery depth/count, ownership metadata bytes, and
+    shared-store rows are bounded and fail closed; watcher-to-recorder and
+    recorder-to-REST queues apply bounded backpressure.
+  - [X] Recorders routed through =AH_REMOTE_COMMAND_EXEC_SOCKET= never start a
+    host native-session watcher. Guest event upload remains authoritative and
+    the host AHR retains orchestration/monitoring metadata.
+  - [X] Deterministic regressions cover concurrent foreign Claude files, shared
+    versus isolated home leases, different-workspace concurrency, ambient
+    native homes, root/path aliases, malformed metadata and timestamp bounds,
+    and a mock remote command-exec launch that mutates a matching host Claude
+    file without admitting its payload to AHR or preparing host discovery. The
+    recorder forwards only already-proven events to the REST/WebUI transport,
+    retains the existing bounded REST projection while keeping full local AHR
+    fusion payloads, and derives Grok creation time only from its production
+    UUIDv7 session identity. Guest upload retains its bounded session-event
+    transport.
+  - [X] Stable OpenCode and Goose SQLite enrichment selects exactly one
+    launch-matching session row and pins its ID in local recording and guest
+    replay; the resulting proven events feed REST monitoring without independent
+    server-side discovery. Pre-launch row IDs are baselined and remain
+    ineligible after mutation; malformed baseline stores and
+    same-workspace-ambiguous stores fail closed while PTY and AH orchestration
+    recording remain available. Passthrough finalization requests watcher
+    shutdown and waits for bounded catch-up/channel closure before the final AHR
+    fusion flush, including delayed post-exit native events.
+  - [X] AntiGravity native recording and VM/container replay use the shared
+    recorder pipeline. A transcript is eligible only when its conversation UUID,
+    initial prompt and creation time uniquely correlate with a bounded
+    =history.jsonl= row declaring the canonical launch workspace; malformed,
+    ambiguous, oversized, replaced, wrong-workspace and time-mismatched pairs
+    fail closed. The REST server does not retain a separate AntiGravity scanner.
 
 * Milestones
 

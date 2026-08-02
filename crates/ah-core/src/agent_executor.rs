@@ -235,6 +235,40 @@ fn insert_outer_recorder_metadata_args(args: &mut Vec<String>, env_vars: &[(Stri
     }
 }
 
+/// Native-session location overrides that the outer recorder must see as
+/// explicit child configuration. Passing only these non-secret paths through
+/// `--env` lets the recorder distinguish task-scoped homes from unrelated
+/// ambient agent state without exposing arbitrary launch credentials in argv.
+fn insert_outer_recorder_native_home_args(args: &mut Vec<String>, env_vars: &[(String, String)]) {
+    const NATIVE_HOME_ENV_KEYS: &[&str] = &[
+        "AH_HOME",
+        "HOME",
+        "USERPROFILE",
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "XDG_DATA_HOME",
+        "GROK_HOME",
+        "GEMINI_DIR",
+    ];
+
+    let mut native_home_args = Vec::new();
+    for key in NATIVE_HOME_ENV_KEYS {
+        if let Some(value) = env_vars.iter().rev().find_map(|(name, value)| {
+            (name == key && !value.trim().is_empty()).then(|| value.clone())
+        }) {
+            native_home_args.push("--env".to_string());
+            native_home_args.push(format!("{key}={value}"));
+        }
+    }
+    if native_home_args.is_empty() {
+        return;
+    }
+
+    if let Some(separator) = args.iter().position(|arg| arg == "--") {
+        args.splice(separator..separator, native_home_args);
+    }
+}
+
 fn recording_path_from_agent_env(
     env_vars: &[(String, String)],
     session_id: &str,
@@ -641,7 +675,18 @@ impl AgentExecutor {
                 "record".to_string(),
                 "--session-id".to_string(),
                 session_id.to_string(),
+                "--agent-software".to_string(),
+                agent_type.to_string(),
             ];
+
+            // Native-session ownership is established by the outer recorder,
+            // which must know both the agent format and the exact workspace it
+            // launched. The inner command's `--cwd` is not visible after the
+            // `--` separator when the recorder prepares its pre-spawn proof.
+            if let Some(cwd) = cwd {
+                cmd_parts.push("--repo".to_string());
+                cmd_parts.push(cwd.to_string_lossy().to_string());
+            }
 
             // When session_socket_path is provided, use passthrough mode to forward
             // events directly to the session socket instead of rendering them in a TUI.
@@ -852,6 +897,7 @@ impl AgentExecutor {
             if !env_vars.is_empty() {
                 if params.record() {
                     insert_outer_recorder_metadata_args(&mut agent_args, env_vars);
+                    insert_outer_recorder_native_home_args(&mut agent_args, env_vars);
                 }
 
                 // Add environment variables as agent flags
@@ -1145,6 +1191,7 @@ impl AgentExecutor {
                     );
                 }
             }
+            insert_outer_recorder_native_home_args(&mut command_args, &env_vars);
 
             info!("Executing command: {}", command_args.join(" "));
 
@@ -1680,6 +1727,18 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--passthrough"));
         assert_arg_count(&args, "--session-socket", 1);
         assert_arg_count(&args, "--task-manager-socket", 1);
+        let separator = args.iter().position(|arg| arg == "--").expect("record separator");
+        let recorder_args = &args[..separator];
+        assert!(
+            recorder_args.windows(2).any(|pair| pair == ["--agent-software", "opencode"]),
+            "outer recorder must receive the native session format; args={args:?}"
+        );
+        assert!(
+            recorder_args.windows(2).any(|pair| {
+                pair[0] == "--repo" && pair[1].as_str() == temp.path().to_string_lossy().as_ref()
+            }),
+            "outer recorder must receive the canonical launch workspace; args={args:?}"
+        );
         assert!(
             args.windows(2).any(|w| w[0] == "--session-socket"
                 && w[1].as_str() == session_socket.to_string_lossy().as_ref()),
@@ -2009,6 +2068,12 @@ mod tests {
                     "  remote-ssh  ".to_string(),
                 ),
                 ("AGENT_ONLY_ENV".to_string(), "agent-value".to_string()),
+                ("CODEX_HOME".to_string(), "/task/codex-home".to_string()),
+                ("GEMINI_DIR".to_string(), "/task/gemini-home".to_string()),
+                (
+                    "OPENAI_API_KEY".to_string(),
+                    "must-not-enter-argv".to_string(),
+                ),
             ])
             .build()
             .expect("task launch params");
@@ -2044,6 +2109,18 @@ mod tests {
         assert!(
             outer.windows(2).any(|w| w == ["--workspace-provider", "remote-ssh"]),
             "workspace provider metadata should be trimmed and passed to the outer recorder; args={args:?}"
+        );
+        assert!(
+            outer.windows(2).any(|w| w == ["--env", "CODEX_HOME=/task/codex-home"]),
+            "task-scoped native home must be explicit to the outer recorder; args={args:?}"
+        );
+        assert!(
+            outer.windows(2).any(|w| w == ["--env", "GEMINI_DIR=/task/gemini-home"]),
+            "AntiGravity's task-scoped native home must be explicit to the outer recorder; args={args:?}"
+        );
+        assert!(
+            !outer.iter().any(|arg| arg.contains("must-not-enter-argv")),
+            "credential values must not be copied into outer recorder argv; args={args:?}"
         );
         assert!(
             inner.windows(2).any(|w| w[0] == "--agent-flags"

@@ -10,77 +10,157 @@
 //! the pipeline `specs/Public/AHR-Event-Fusion.md` describes (source #4, the
 //! session file watcher).
 //!
-//! Unlike the REST executor's watcher wiring
-//! (`crates/ah-rest-server/src/executor.rs`), which assumes the AH-managed
-//! devcontainer home layout (`$AH_HOME/.agent-harbor/agents/<name>/…`), the
-//! recorder discovers the session file from the **child agent's own
+//! The recorder discovers the session file from the **child agent's own
 //! environment** — the `--env KEY=VALUE` overrides the recorder applies to the
-//! PTY child. So we honour each agent's native config-home variable
-//! (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, …) first, then a plain `HOME`-based native
-//! layout, then the AH-managed layout as a final fallback. All candidate roots
-//! are polled, so whichever layout the launcher chose is found.
+//! PTY child. Explicit agent homes (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, …) and an
+//! explicit child `HOME`/`XDG_DATA_HOME` are honoured. Otherwise discovery is
+//! restricted to the AH-managed agent home; the recorder never scans the
+//! caller's ambient native-agent home as a fallback.
 //!
 //! [`SessionFileEvent`]: crate::session_watchers::SessionFileEvent
 
 use std::collections::{HashMap, HashSet};
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
+use std::io::{self, BufRead as _, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ah_core::observed_events::AgentType;
+use fs2::FileExt as _;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::session_watchers::{
-    ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
-    OpenCodeSessionWatcher, SessionFileEvent, SessionFileWatcher,
+    AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher, GooseSessionWatcher,
+    GrokSessionWatcher, OpenCodeSessionWatcher, SessionFileEvent, SessionFileWatcher,
 };
 
 /// Poll interval while waiting for the agent's native session file to appear.
 const DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
-/// Files present before the recorded child starts, with enough identity to
-/// distinguish untouched history from a resumed session that begins changing.
+/// Maximum time to let a watcher consume source data flushed at child exit.
+const WATCHER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Delay before accepting a caught-up signal after child exit. This guarantees
+/// that polling watchers complete at least one post-exit scan instead of
+/// reusing a stale caught-up result from immediately before the final write.
+const WATCHER_DRAIN_MINIMUM: Duration = Duration::from_millis(500);
+
+/// Maximum accepted native/host clock skew. A future timestamp must not be an
+/// unbounded ownership bypass, while modest clock correction and coarse native
+/// timestamp formats remain usable.
+const MAX_FUTURE_CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
+
+/// Maximum difference between AntiGravity's transcript entry timestamp and its
+/// correlated prompt-history timestamp. They are written by separate parts of
+/// the CLI and are normally less than a second apart.
+const ANTIGRAVITY_HISTORY_MATCH_SKEW: Duration = Duration::from_secs(5);
+
+/// Bounds for native-home discovery and ownership metadata parsing. Native
+/// homes are agent-controlled input, so recursive or unbounded scans must not
+/// be able to exhaust the recorder before its child starts.
+const NATIVE_SESSION_SCAN_ENTRY_LIMIT: usize = 100_000;
+const NATIVE_SESSION_SCAN_DEPTH_LIMIT: usize = 64;
+const NATIVE_SESSION_METADATA_BYTE_LIMIT: u64 = 1024 * 1024;
+const NATIVE_SESSION_SHARED_STORE_ROW_LIMIT: usize = 100_000;
+
+/// Maximum number of native tool-output characters retained in the REST/WebUI
+/// event projection. The AHR fusion path keeps the complete native payload.
+pub const NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS: usize = 16 * 1024;
+
+/// Files present before the recorded child starts.
 ///
 /// A recorder must not start one persistent watcher per historical session.
 /// Large Codex homes can contain thousands of rollout files; opening all of
 /// them exhausts the recorder's descriptor limit and takes down unrelated IPC
-/// listeners. Only files absent from this baseline, or files whose state later
-/// changes, can belong to the current recording.
+/// listeners. A changed or replaced baseline path remains ineligible because
+/// mutation does not prove that the recorded child owns it.
 #[derive(Clone, Debug, Default)]
-pub struct NativeSessionWatchBaseline {
-    files: HashMap<PathBuf, NativeSessionFileState>,
+struct NativeSessionWatchBaseline {
+    files: HashSet<PathBuf>,
+    /// Filesystem objects already present before launch. Tracking identity in
+    /// addition to path prevents a pre-spawn source from becoming eligible by
+    /// being renamed within the watched root after the child starts.
+    identities: HashSet<NativeSessionFileIdentity>,
+    /// Identity and session IDs already present in a shared SQLite store.
+    /// Missing identity or session IDs means the pre-spawn store could not be
+    /// proved stable, so that path remains ineligible for the entire launch.
+    shared_stores: HashMap<PathBuf, NativeSessionSharedStoreBaseline>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct NativeSessionFileState {
-    len: u64,
-    modified: Option<std::time::SystemTime>,
+#[derive(Clone, Debug, Default)]
+struct NativeSessionSharedStoreBaseline {
     identity: NativeSessionFileIdentity,
+    session_ids: Option<HashSet<String>>,
 }
 
-/// Filesystem-assigned identity of a session file, used *only* for equality:
-/// an inequality means the path now names a different byte stream (log
+/// Pre-spawn proof that native session-file discovery is scoped to one launch.
+///
+/// The held advisory locks prevent two local recorders from observing the same
+/// agent home and workspace concurrently. Distinct isolated agent homes remain
+/// independent, including when they launch against the same workspace.
+#[derive(Debug)]
+pub struct NativeSessionWatchPlan {
+    roots: Vec<PathBuf>,
+    root_identities: HashMap<PathBuf, NativeSessionFileIdentity>,
+    baseline: NativeSessionWatchBaseline,
+    expected_cwd: PathBuf,
+    launch_started_at: SystemTime,
+    ownership_locks: Arc<Vec<File>>,
+}
+
+/// Filesystem-assigned identity of a session source or watched root. An
+/// inequality means the path now names a different filesystem object (log
 /// rotation / atomic replace) rather than an appended-to one. `len` and
 /// `modified` are deliberately kept out of it — a rotation can reproduce both.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 struct NativeSessionFileIdentity {
     primary: u64,
     secondary: u64,
 }
 
-impl NativeSessionFileState {
-    /// The path is required in addition to the metadata because the Windows
-    /// identity can only be obtained from an open handle (see
-    /// [`native_session_file_identity`]).
-    fn from_path_and_metadata(path: &Path, metadata: &Metadata) -> Self {
-        Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            identity: native_session_file_identity(path, metadata),
-        }
+/// Immutable proof that one native source belonged to a launch when selected.
+///
+/// The filesystem identity is intentionally private. Callers can pin the
+/// declared session ID and revalidate the complete proof before forwarding an
+/// event, but cannot accidentally compare only path text or timestamps.
+#[derive(Clone, Debug)]
+struct NativeSessionSourceProof {
+    session_id: String,
+    identity: NativeSessionFileIdentity,
+}
+
+impl NativeSessionSourceProof {
+    /// Stable native session identifier selected for this source.
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Revalidate file identity plus launch ownership metadata.
+    fn still_matches(
+        &self,
+        path: &Path,
+        agent: &AgentType,
+        expected_cwd: &Path,
+        launch_started_at: SystemTime,
+    ) -> bool {
+        native_session_source_still_matches(
+            path,
+            agent,
+            expected_cwd,
+            launch_started_at,
+            &self.session_id,
+            self.identity,
+        )
+    }
+}
+
+impl NativeSessionFileIdentity {
+    fn is_available(self) -> bool {
+        self != Self::default()
     }
 }
 
@@ -118,8 +198,9 @@ fn native_session_file_identity(_path: &Path, metadata: &Metadata) -> NativeSess
 /// mode (read | write | delete) is kept so the observed agent can still rotate
 /// or delete the file while we look at it.
 ///
-/// On any failure we fall back to a zeroed identity, which reproduces the
-/// previous `unwrap_or_default()` behaviour exactly.
+/// On failure this returns a zeroed identity. Recorder discovery treats that
+/// sentinel as unavailable and fails closed rather than forwarding from a path
+/// whose replacement cannot be detected.
 #[cfg(windows)]
 fn native_session_file_identity(path: &Path, _metadata: &Metadata) -> NativeSessionFileIdentity {
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -165,25 +246,6 @@ fn native_session_file_identity(_path: &Path, metadata: &Metadata) -> NativeSess
     }
 }
 
-fn minimum_forwarded_offset(
-    agent: &AgentType,
-    previous: &NativeSessionFileState,
-    current: &NativeSessionFileState,
-) -> u64 {
-    // OpenCode's SQLite and multi-file watchers expose a logical event index,
-    // not a byte position in the database/session metadata file. Comparing that
-    // index with Metadata::len() would suppress every event from a resumed
-    // store. Its watcher performs its own seen-event tracking, so retain that
-    // native cursor domain. The append-only JSONL watchers use byte offsets.
-    if matches!(agent, AgentType::OpenCode) || current.identity != previous.identity {
-        0
-    } else if current.len >= previous.len {
-        previous.len
-    } else {
-        0
-    }
-}
-
 /// Whether the recorder knows how to watch a native session file for this agent.
 pub fn agent_has_recorder_session_watcher(agent: &AgentType) -> bool {
     matches!(
@@ -193,6 +255,7 @@ pub fn agent_has_recorder_session_watcher(agent: &AgentType) -> bool {
             | AgentType::Goose
             | AgentType::OpenCode
             | AgentType::Grok
+            | AgentType::AntiGravity
     )
 }
 
@@ -207,24 +270,40 @@ fn env_lookup(env: &[(String, String)], key: &str) -> Option<String> {
         .filter(|v| !v.trim().is_empty())
 }
 
-fn home_dir(env: &[(String, String)]) -> Option<PathBuf> {
-    env_lookup(env, "HOME")
-        .or_else(|| env_lookup(env, "USERPROFILE"))
+/// Read only an explicit child environment override. Unlike [`env_lookup`],
+/// this never falls back to the recorder process's ambient environment.
+fn child_env_lookup(env: &[(String, String)], key: &str) -> Option<String> {
+    env.iter()
+        .rev()
+        .find(|(candidate, _)| candidate == key)
+        .map(|(_, value)| value.clone())
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn explicit_child_home(env: &[(String, String)]) -> Option<PathBuf> {
+    child_env_lookup(env, "HOME")
+        .or_else(|| child_env_lookup(env, "USERPROFILE"))
         .map(PathBuf::from)
 }
 
-/// AH-managed native home (`$AH_HOME|$HOME/.agent-harbor/agents/<name>`), matching
-/// the REST executor's `native_agent_home_dir`.
+/// AH-managed native home (`$AH_HOME|$HOME/.agent-harbor/agents/<name>`).
 fn ah_managed_native_home(agent: &AgentType, env: &[(String, String)]) -> Option<PathBuf> {
     let base = env_lookup(env, "AH_HOME")
         .map(PathBuf::from)
-        .or_else(|| home_dir(env).map(|home| home.join(".agent-harbor")))?;
+        .or_else(|| std::env::var_os("AH_HOME").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .map(|home| home.join(".agent-harbor"))
+        })?;
     let name = match agent {
         AgentType::ClaudeCode => "claude",
         AgentType::Codex => "codex",
         AgentType::Goose => "goose",
         AgentType::OpenCode => "opencode",
         AgentType::Grok => "grok",
+        AgentType::AntiGravity => "agy",
         _ => return None,
     };
     Some(base.join("agents").join(name))
@@ -232,7 +311,7 @@ fn ah_managed_native_home(agent: &AgentType, env: &[(String, String)]) -> Option
 
 /// All candidate native session-file watch roots for `agent`, derived from the
 /// child agent's environment. Ordered by preference; duplicates removed.
-pub fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Vec<PathBuf> {
+fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut push = |p: Option<PathBuf>| {
         if let Some(p) = p {
@@ -245,53 +324,79 @@ pub fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -
     match agent {
         AgentType::Codex => {
             // Native: `$CODEX_HOME/sessions` (CODEX_HOME defaults to `$HOME/.codex`).
-            let codex_home = env_lookup(env, "CODEX_HOME")
-                .map(PathBuf::from)
-                .or_else(|| home_dir(env).map(|h| h.join(".codex")));
-            push(codex_home.map(|h| h.join("sessions")));
-            push(ah_managed_native_home(agent, env).map(|h| h.join(".codex").join("sessions")));
+            if let Some(codex_home) = child_env_lookup(env, "CODEX_HOME").map(PathBuf::from) {
+                push(Some(codex_home.join("sessions")));
+            } else if let Some(home) = explicit_child_home(env) {
+                push(Some(home.join(".codex").join("sessions")));
+            } else {
+                push(ah_managed_native_home(agent, env).map(|h| h.join(".codex").join("sessions")));
+            }
         }
         AgentType::ClaudeCode => {
-            let claude_home = env_lookup(env, "CLAUDE_CONFIG_DIR")
-                .map(PathBuf::from)
-                .or_else(|| home_dir(env).map(|h| h.join(".claude")));
-            push(claude_home.map(|h| h.join("projects")));
-            push(ah_managed_native_home(agent, env).map(|h| h.join(".claude").join("projects")));
+            if let Some(claude_home) = child_env_lookup(env, "CLAUDE_CONFIG_DIR").map(PathBuf::from)
+            {
+                push(Some(claude_home.join("projects")));
+            } else if let Some(home) = explicit_child_home(env) {
+                push(Some(home.join(".claude").join("projects")));
+            } else {
+                push(
+                    ah_managed_native_home(agent, env).map(|h| h.join(".claude").join("projects")),
+                );
+            }
         }
         AgentType::Goose => {
-            push(
-                home_dir(env)
-                    .map(|h| h.join(".local").join("share").join("goose").join("sessions")),
-            );
-            push(
-                ah_managed_native_home(agent, env)
-                    .map(|h| h.join(".local").join("share").join("goose").join("sessions")),
-            );
+            if let Some(data_home) = child_env_lookup(env, "XDG_DATA_HOME").map(PathBuf::from) {
+                push(Some(data_home.join("goose").join("sessions")));
+            } else if let Some(home) = explicit_child_home(env) {
+                push(Some(home.join(".local/share/goose/sessions")));
+            } else {
+                push(
+                    ah_managed_native_home(agent, env)
+                        .map(|h| h.join(".local/share/goose/sessions")),
+                );
+            }
         }
         AgentType::OpenCode => {
-            push(home_dir(env).map(|h| h.join(".local").join("share").join("opencode")));
-            push(
-                ah_managed_native_home(agent, env)
-                    .map(|h| h.join(".local").join("share").join("opencode")),
-            );
+            if let Some(data_home) = child_env_lookup(env, "XDG_DATA_HOME").map(PathBuf::from) {
+                push(Some(data_home.join("opencode")));
+            } else if let Some(home) = explicit_child_home(env) {
+                push(Some(home.join(".local/share/opencode")));
+            } else {
+                push(ah_managed_native_home(agent, env).map(|h| h.join(".local/share/opencode")));
+            }
         }
         AgentType::Grok => {
-            push(home_dir(env).map(|h| h.join(".grok").join("sessions")));
-            push(ah_managed_native_home(agent, env).map(|h| h.join(".grok").join("sessions")));
+            if let Some(grok_home) = child_env_lookup(env, "GROK_HOME").map(PathBuf::from) {
+                push(Some(grok_home.join("sessions")));
+            } else if let Some(home) = explicit_child_home(env) {
+                push(Some(home.join(".grok").join("sessions")));
+            } else {
+                push(ah_managed_native_home(agent, env).map(|h| h.join(".grok").join("sessions")));
+            }
+        }
+        AgentType::AntiGravity => {
+            if let Some(gemini_dir) = child_env_lookup(env, "GEMINI_DIR").map(PathBuf::from) {
+                push(Some(gemini_dir.join("antigravity-cli").join("brain")));
+            } else if let Some(home) = explicit_child_home(env) {
+                push(Some(home.join(".gemini/antigravity-cli/brain")));
+            } else {
+                push(
+                    ah_managed_native_home(agent, env)
+                        .map(|h| h.join(".gemini/antigravity-cli/brain")),
+                );
+            }
         }
         _ => {}
     }
     roots
 }
 
-/// Does `path` look like a native session file for `agent`? Mirrors the REST
-/// executor's `is_native_session_file`.
+/// Does `path` look like a native session file for `agent`?
 fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
     let path_str = path.to_string_lossy().replace('\\', "/");
     match agent {
-        AgentType::ClaudeCode | AgentType::Goose => {
-            path.extension().is_some_and(|ext| ext == "jsonl")
-        }
+        AgentType::ClaudeCode => path.extension().is_some_and(|ext| ext == "jsonl"),
+        AgentType::Goose => path.extension().is_some_and(|ext| ext == "jsonl" || ext == "db"),
         AgentType::Codex => {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 return false;
@@ -305,94 +410,994 @@ fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
                     && path_str.contains("/storage/session/"))
         }
         AgentType::Grok => path.file_name().is_some_and(|name| name == "chat_history.jsonl"),
+        AgentType::AntiGravity => {
+            path.file_name().is_some_and(|name| name == "transcript.jsonl")
+                && path.parent().and_then(Path::file_name).is_some_and(|name| name == "logs")
+                && path
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == ".system_generated")
+        }
         _ => false,
     }
 }
 
-fn collect_native_session_files(root: &Path, agent: &AgentType, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if metadata.is_dir() {
-            collect_native_session_files(&path, agent, out);
-        } else if is_native_session_file(&path, agent) {
-            out.push(path);
+fn collect_native_session_files(
+    root: &Path,
+    agent: &AgentType,
+    out: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let mut directories = vec![(root.to_path_buf(), 0_usize)];
+    let mut scanned_entries = 0_usize;
+    while let Some((directory, depth)) = directories.pop() {
+        if depth > NATIVE_SESSION_SCAN_DEPTH_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "native session root {} exceeds the maximum scan depth of {}",
+                    root.display(),
+                    NATIVE_SESSION_SCAN_DEPTH_LIMIT
+                ),
+            ));
+        }
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            scanned_entries = scanned_entries.saturating_add(1);
+            if scanned_entries > NATIVE_SESSION_SCAN_ENTRY_LIMIT {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "native session root {} exceeds the maximum scan size of {} entries",
+                        root.display(),
+                        NATIVE_SESSION_SCAN_ENTRY_LIMIT
+                    ),
+                ));
+            }
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            // A native root can contain user-controlled history. Never follow a
+            // symlink out of the leased root and mistake the target for a session
+            // owned by this launch.
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                directories.push((path, depth.saturating_add(1)));
+            } else if file_type.is_file() && is_native_session_file(&path, agent) {
+                out.push(path);
+            }
         }
     }
+    Ok(())
 }
 
-/// Capture the native session files that predate a recorded child launch.
-///
-/// Callers capture this before spawning the child and pass it back to
-/// [`spawn_recorder_session_watcher_from_baseline`]. Discovery then opens only
-/// files created or changed by the current recording.
-pub fn capture_native_session_watch_baseline(
+fn capture_native_session_watch_baseline(
     agent: &AgentType,
-    env: &[(String, String)],
-) -> NativeSessionWatchBaseline {
+    roots: &[PathBuf],
+) -> io::Result<NativeSessionWatchBaseline> {
     let mut found = Vec::new();
-    for root in native_session_watch_roots(agent, env) {
-        collect_native_session_files(&root, agent, &mut found);
+    for root in roots {
+        collect_native_session_files(root, agent, &mut found)?;
     }
-    let files = found
-        .into_iter()
+    let shared_stores = found
+        .iter()
+        .filter(|path| is_shared_sqlite_store(path, agent))
+        .map(|path| (path.clone(), capture_shared_store_baseline(path, agent)))
+        .collect();
+    let identities = found
+        .iter()
         .filter_map(|path| {
-            let metadata = std::fs::metadata(&path).ok()?;
-            let state = NativeSessionFileState::from_path_and_metadata(&path, &metadata);
-            Some((path, state))
+            let metadata = std::fs::symlink_metadata(path).ok()?;
+            let identity = native_session_file_identity(path, &metadata);
+            identity.is_available().then_some(identity)
         })
         .collect();
-    NativeSessionWatchBaseline { files }
+    let files = found.into_iter().collect();
+    Ok(NativeSessionWatchBaseline {
+        files,
+        identities,
+        shared_stores,
+    })
 }
 
-fn make_watcher(agent: &AgentType, path: PathBuf) -> Option<Box<dyn SessionFileWatcher>> {
+fn capture_shared_store_baseline(
+    path: &Path,
+    agent: &AgentType,
+) -> NativeSessionSharedStoreBaseline {
+    let Some((before, before_metadata)) = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| metadata.file_type().is_file())
+        .map(|metadata| (native_session_file_identity(path, &metadata), metadata))
+    else {
+        return NativeSessionSharedStoreBaseline::default();
+    };
+    if !before.is_available() {
+        return NativeSessionSharedStoreBaseline::default();
+    }
+
+    let session_ids = declared_shared_sqlite_sessions(path, agent)
+        .map(|sessions| sessions.into_iter().filter_map(|metadata| metadata.session_id).collect());
+    let Some(after_metadata) = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| metadata.file_type().is_file())
+    else {
+        return NativeSessionSharedStoreBaseline::default();
+    };
+    let after = native_session_file_identity(path, &after_metadata);
+    if before != after
+        || before_metadata.len() != after_metadata.len()
+        || before_metadata.modified().ok() != after_metadata.modified().ok()
+    {
+        return NativeSessionSharedStoreBaseline::default();
+    }
+
+    NativeSessionSharedStoreBaseline {
+        identity: before,
+        session_ids,
+    }
+}
+
+fn canonical_workspace(path: &Path) -> io::Result<PathBuf> {
+    path.canonicalize().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "canonicalize native-session workspace {}: {error}",
+                path.display()
+            ),
+        )
+    })
+}
+
+fn ownership_lock_path(root: &Path, agent: &AgentType, expected_cwd: &Path) -> PathBuf {
+    let mut digest = Sha256::new();
+    digest.update(format!("{agent:?}\0").as_bytes());
+    digest.update(expected_cwd.as_os_str().as_encoded_bytes());
+    let digest = format!("{:x}", digest.finalize());
+    root.join(format!(".ah-recorder-workspace-{}.lock", &digest[..24]))
+}
+
+fn open_ownership_lock(path: &Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn native_session_root_identity(path: &Path) -> io::Result<NativeSessionFileIdentity> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("native session root {} is not a directory", path.display()),
+        ));
+    }
+    let identity = native_session_file_identity(path, &metadata);
+    if !identity.is_available() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "native session root identity is unavailable for {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(identity)
+}
+
+/// Prepare fail-closed native session discovery before spawning a local child.
+///
+/// A successful plan proves four things used by discovery: the canonical
+/// workspace, a pre-spawn time boundary, the exact native roots derived from
+/// the child's environment, and exclusive ownership of each `(root,
+/// workspace)` pair. If another recorder already owns a shared native home for
+/// the same workspace this returns [`io::ErrorKind::WouldBlock`]; callers must
+/// not launch with native ingestion enabled in that ambiguous state.
+pub fn prepare_recorder_session_watcher(
+    agent: &AgentType,
+    env: &[(String, String)],
+    expected_cwd: &Path,
+) -> io::Result<NativeSessionWatchPlan> {
+    let expected_cwd = canonical_workspace(expected_cwd)?;
+    let requested_roots = native_session_watch_roots(agent, env);
+    if requested_roots.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no native session roots are available for {agent:?}"),
+        ));
+    }
+
+    let mut roots = Vec::with_capacity(requested_roots.len());
+    for requested_root in requested_roots {
+        std::fs::create_dir_all(&requested_root).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "create native session root {}: {error}",
+                    requested_root.display()
+                ),
+            )
+        })?;
+        let root = requested_root.canonicalize().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "canonicalize native session root {}: {error}",
+                    requested_root.display()
+                ),
+            )
+        })?;
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+
+    let mut ownership_locks = Vec::with_capacity(roots.len());
+    let mut root_identities = HashMap::with_capacity(roots.len());
+    for root in &roots {
+        let identity_before_lock = native_session_root_identity(root)?;
+        let lock_path = ownership_lock_path(root, agent, &expected_cwd);
+        let lock = open_ownership_lock(&lock_path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "open native session ownership lock {}: {error}",
+                    lock_path.display()
+                ),
+            )
+        })?;
+        lock.try_lock_exclusive().map_err(|error| {
+            let kind = if error.kind() == io::ErrorKind::WouldBlock {
+                io::ErrorKind::WouldBlock
+            } else {
+                error.kind()
+            };
+            io::Error::new(
+                kind,
+                format!(
+                    "native session home {} is already being recorded for workspace {}: {error}",
+                    root.display(),
+                    expected_cwd.display()
+                ),
+            )
+        })?;
+        let identity_after_lock = native_session_root_identity(root)?;
+        if identity_before_lock != identity_after_lock {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "native session root {} changed while acquiring its ownership lease",
+                    root.display()
+                ),
+            ));
+        }
+        root_identities.insert(root.clone(), identity_after_lock);
+        ownership_locks.push(lock);
+    }
+
+    let baseline = capture_native_session_watch_baseline(agent, &roots)?;
+    Ok(NativeSessionWatchPlan {
+        roots,
+        root_identities,
+        baseline,
+        expected_cwd,
+        launch_started_at: SystemTime::now(),
+        ownership_locks: Arc::new(ownership_locks),
+    })
+}
+
+/// Workspace and start metadata declared by a native agent session file.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct NativeSessionFileMetadata {
+    /// Stable native session identifier declared by the session header.
+    pub session_id: Option<String>,
+    /// Workspace declared by the native session.
+    pub cwd: Option<PathBuf>,
+    /// Native session creation time.
+    pub session_started_at: Option<SystemTime>,
+}
+
+fn timestamp_from_unix_number(value: &serde_json::Value) -> Option<SystemTime> {
+    let number = value.as_f64()?;
+    if !number.is_finite() || number.is_sign_negative() {
+        return None;
+    }
+    // Contemporary Unix milliseconds are greater than 10^11; values below
+    // that are seconds (Goose uses fractional Unix seconds).
+    let seconds = if number >= 100_000_000_000.0 {
+        number / 1_000.0
+    } else {
+        number
+    };
+    let duration = Duration::try_from_secs_f64(seconds).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(duration)
+}
+
+fn timestamp_from_json_value(value: &serde_json::Value) -> Option<SystemTime> {
+    if let Some(text) = value.as_str() {
+        let parsed = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+        let millis = parsed.timestamp_millis();
+        let millis = u64::try_from(millis).ok()?;
+        return SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(millis));
+    }
+    timestamp_from_unix_number(value)
+}
+
+fn json_path<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a serde_json::Value> {
+    path.iter().try_fold(value, |current, key| current.get(*key))
+}
+
+fn declared_json_cwd(value: &serde_json::Value) -> Option<PathBuf> {
+    [
+        &["payload", "meta", "cwd"][..],
+        &["payload", "cwd"][..],
+        &["cwd"][..],
+        &["working_dir"][..],
+        &["directory"][..],
+        &["metadata", "cwd"][..],
+    ]
+    .into_iter()
+    .find_map(|path| json_path(value, path).and_then(serde_json::Value::as_str))
+    .filter(|cwd| !cwd.trim().is_empty())
+    .map(PathBuf::from)
+}
+
+fn declared_json_timestamp(value: &serde_json::Value) -> Option<SystemTime> {
+    [
+        &["payload", "meta", "timestamp"][..],
+        &["payload", "timestamp"][..],
+        &["timestamp"][..],
+        &["created"][..],
+        &["created_at"][..],
+        &["time", "created"][..],
+    ]
+    .into_iter()
+    .find_map(|path| json_path(value, path).and_then(timestamp_from_json_value))
+}
+
+fn declared_json_session_id(value: &serde_json::Value, agent: &AgentType) -> Option<String> {
+    let paths: &[&[&str]] = match agent {
+        AgentType::Codex => {
+            if value.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
+                return None;
+            }
+            &[&["payload", "meta", "id"], &["payload", "id"]]
+        }
+        AgentType::ClaudeCode => &[&["sessionId"], &["session_id"]],
+        AgentType::Goose => &[&["session_id"], &["sessionId"]],
+        _ => return None,
+    };
+    paths
+        .iter()
+        .find_map(|path| json_path(value, path).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|session_id| !session_id.is_empty())
+        .map(str::to_owned)
+}
+
+fn declared_jsonl_metadata(path: &Path, agent: &AgentType) -> NativeSessionFileMetadata {
+    const METADATA_SCAN_LINE_LIMIT: usize = 32;
+
+    let Ok(file) = File::open(path) else {
+        return NativeSessionFileMetadata::default();
+    };
+    for line in std::io::BufReader::new(file)
+        .take(NATIVE_SESSION_METADATA_BYTE_LIMIT)
+        .lines()
+        .take(METADATA_SCAN_LINE_LIMIT)
+        .map_while(Result::ok)
+    {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        // Ownership fields must come from one complete native record. Combining
+        // a cwd from a partial old line with a fresh timestamp or session ID
+        // appended later would turn a malformed pre-existing file into proof.
+        let metadata = NativeSessionFileMetadata {
+            session_id: declared_json_session_id(&value, agent),
+            cwd: declared_json_cwd(&value),
+            session_started_at: declared_json_timestamp(&value),
+        };
+        if metadata.session_id.is_some()
+            && metadata.cwd.is_some()
+            && metadata.session_started_at.is_some()
+        {
+            return metadata;
+        }
+    }
+    NativeSessionFileMetadata::default()
+}
+
+fn antigravity_user_request(content: &str) -> Option<&str> {
+    let (_, body) = content.split_once("<USER_REQUEST>")?;
+    let (request, _) = body.split_once("</USER_REQUEST>")?;
+    let request = request.trim();
+    (!request.is_empty()).then_some(request)
+}
+
+fn antigravity_session_identity(path: &Path) -> Option<(String, PathBuf)> {
+    if path.file_name()?.to_str()? != "transcript.jsonl" {
+        return None;
+    }
+    let logs = path.parent()?;
+    if logs.file_name()?.to_str()? != "logs" {
+        return None;
+    }
+    let generated = logs.parent()?;
+    if generated.file_name()?.to_str()? != ".system_generated" {
+        return None;
+    }
+    let conversation = generated.parent()?;
+    let session_id = conversation.file_name()?.to_str()?.trim();
+    let parsed = uuid::Uuid::parse_str(session_id).ok()?;
+    if parsed.get_version() != Some(uuid::Version::Random) {
+        return None;
+    }
+    let brain = conversation.parent()?;
+    if brain.file_name()?.to_str()? != "brain" {
+        return None;
+    }
+    let state_dir = brain.parent()?;
+    Some((session_id.to_owned(), state_dir.join("history.jsonl")))
+}
+
+fn antigravity_transcript_prompt(path: &Path) -> Option<(String, SystemTime)> {
+    const TRANSCRIPT_METADATA_LINE_LIMIT: usize = 128;
+
+    let file = File::open(path).ok()?;
+    for line in std::io::BufReader::new(file)
+        .take(NATIVE_SESSION_METADATA_BYTE_LIMIT)
+        .lines()
+        .take(TRANSCRIPT_METADATA_LINE_LIMIT)
+    {
+        let value = serde_json::from_str::<serde_json::Value>(&line.ok()?).ok()?;
+        if value.get("type").and_then(serde_json::Value::as_str) != Some("USER_INPUT") {
+            continue;
+        }
+        let request = value
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .and_then(antigravity_user_request)?;
+        let started_at = value.get("created_at").and_then(timestamp_from_json_value)?;
+        return Some((request.to_owned(), started_at));
+    }
+    None
+}
+
+fn system_times_within(left: SystemTime, right: SystemTime, tolerance: Duration) -> bool {
+    left.duration_since(right)
+        .or_else(|_| right.duration_since(left))
+        .is_ok_and(|difference| difference <= tolerance)
+}
+
+/// Build AntiGravity ownership candidates by correlating its transcript mirror
+/// with the prompt history record that carries the workspace. Neither file is
+/// sufficient alone: transcript paths carry the conversation UUID and entries
+/// carry creation time, while `history.jsonl` carries prompt text and cwd.
+fn declared_antigravity_sessions(path: &Path) -> Option<Vec<NativeSessionFileMetadata>> {
+    let (session_id, history_path) = antigravity_session_identity(path)?;
+    let (request, transcript_started_at) = antigravity_transcript_prompt(path)?;
+
+    let before = std::fs::symlink_metadata(&history_path).ok()?;
+    if !before.file_type().is_file() {
+        return None;
+    }
+    let before_identity = native_session_file_identity(&history_path, &before);
+    if !before_identity.is_available() {
+        return None;
+    }
+
+    let mut history = File::open(&history_path).ok()?;
+    let opened = history.metadata().ok()?;
+    if native_session_file_identity(&history_path, &opened) != before_identity {
+        return None;
+    }
+
+    // History is append-only. Inspect only its bounded tail, discarding the
+    // first partial line when the file is larger than the byte budget.
+    let start = before.len().saturating_sub(NATIVE_SESSION_METADATA_BYTE_LIMIT);
+    history.seek(SeekFrom::Start(start)).ok()?;
+    let mut reader = std::io::BufReader::new(history.take(NATIVE_SESSION_METADATA_BYTE_LIMIT));
+    if start > 0 {
+        let mut partial = String::new();
+        reader.read_line(&mut partial).ok()?;
+    }
+
+    let mut candidates = Vec::new();
+    let mut rows = 0_usize;
+    for line in reader.lines() {
+        rows = rows.saturating_add(1);
+        if rows > NATIVE_SESSION_SHARED_STORE_ROW_LIMIT {
+            return None;
+        }
+        let value = serde_json::from_str::<serde_json::Value>(&line.ok()?).ok()?;
+        if value.get("display").and_then(serde_json::Value::as_str) != Some(request.as_str()) {
+            continue;
+        }
+        let history_started_at = value.get("timestamp").and_then(timestamp_from_json_value)?;
+        if !system_times_within(
+            transcript_started_at,
+            history_started_at,
+            ANTIGRAVITY_HISTORY_MATCH_SKEW,
+        ) {
+            continue;
+        }
+        let cwd = value
+            .get("workspace")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|workspace| !workspace.is_empty())?;
+        candidates.push(NativeSessionFileMetadata {
+            session_id: Some(session_id.clone()),
+            cwd: Some(PathBuf::from(cwd)),
+            session_started_at: Some(transcript_started_at),
+        });
+    }
+
+    let after = std::fs::symlink_metadata(&history_path).ok()?;
+    if !after.file_type().is_file()
+        || native_session_file_identity(&history_path, &after) != before_identity
+        || after.len() < before.len()
+    {
+        return None;
+    }
+    Some(candidates)
+}
+
+fn declared_opencode_metadata(path: &Path) -> NativeSessionFileMetadata {
+    if path.extension().is_none_or(|extension| extension != "json") {
+        // Stable OpenCode's SQLite file contains many sessions and cannot be
+        // attributed without launch context. Row selection is performed by
+        // `native_session_file_matching_metadata`, which can compare cwd/time
+        // and require one stable session ID; this context-free API fails closed.
+        return NativeSessionFileMetadata::default();
+    }
+    let Ok(file) = File::open(path) else {
+        return NativeSessionFileMetadata::default();
+    };
+    let mut contents = Vec::new();
+    let mut limited = file.take(NATIVE_SESSION_METADATA_BYTE_LIMIT.saturating_add(1));
+    if limited.read_to_end(&mut contents).is_err()
+        || contents.len() as u64 > NATIVE_SESSION_METADATA_BYTE_LIMIT
+    {
+        return NativeSessionFileMetadata::default();
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&contents) else {
+        return NativeSessionFileMetadata::default();
+    };
+    NativeSessionFileMetadata {
+        session_id: value
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|session_id| !session_id.is_empty())
+            .map(str::to_owned),
+        cwd: declared_json_cwd(&value),
+        session_started_at: declared_json_timestamp(&value),
+    }
+}
+
+fn is_opencode_sqlite_store(path: &Path, agent: &AgentType) -> bool {
+    matches!(agent, AgentType::OpenCode) && path.extension().is_some_and(|ext| ext == "db")
+}
+
+fn is_goose_sqlite_store(path: &Path, agent: &AgentType) -> bool {
+    matches!(agent, AgentType::Goose) && path.extension().is_some_and(|ext| ext == "db")
+}
+
+fn is_shared_sqlite_store(path: &Path, agent: &AgentType) -> bool {
+    is_opencode_sqlite_store(path, agent) || is_goose_sqlite_store(path, agent)
+}
+
+fn declared_shared_sqlite_sessions(
+    path: &Path,
+    agent: &AgentType,
+) -> Option<Vec<NativeSessionFileMetadata>> {
+    if is_opencode_sqlite_store(path, agent) {
+        declared_opencode_sqlite_sessions(path)
+    } else if is_goose_sqlite_store(path, agent) {
+        declared_goose_sqlite_sessions(path)
+    } else {
+        None
+    }
+}
+
+fn declared_opencode_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFileMetadata>> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let mut statement = conn.prepare("SELECT id, directory, time_created FROM session").ok()?;
+    let mut rows = statement.query([]).ok()?;
+    let mut sessions = Vec::new();
+    while let Some(row) = rows.next().ok()? {
+        let session_id = row.get::<_, String>(0).ok()?;
+        let cwd = row.get::<_, String>(1).ok()?;
+        let created_ms = row.get::<_, i64>(2).ok()?;
+        let created_ms = u64::try_from(created_ms).ok()?;
+        sessions.push(NativeSessionFileMetadata {
+            session_id: Some(session_id),
+            cwd: Some(PathBuf::from(cwd)),
+            session_started_at: SystemTime::UNIX_EPOCH
+                .checked_add(Duration::from_millis(created_ms)),
+        });
+        if sessions.len() > NATIVE_SESSION_SHARED_STORE_ROW_LIMIT {
+            return None;
+        }
+    }
+    Some(sessions)
+}
+
+fn declared_goose_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFileMetadata>> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let mut statement = conn
+        .prepare(
+            "SELECT id, working_dir, \
+             CAST(strftime('%s', created_at) AS INTEGER) * 1000 \
+             FROM sessions",
+        )
+        .ok()?;
+    let mut rows = statement.query([]).ok()?;
+    let mut sessions = Vec::new();
+    while let Some(row) = rows.next().ok()? {
+        let session_id = row.get::<_, String>(0).ok()?;
+        let cwd = row.get::<_, String>(1).ok()?;
+        let created_ms = row.get::<_, i64>(2).ok()?;
+        let created_ms = u64::try_from(created_ms).ok()?;
+        sessions.push(NativeSessionFileMetadata {
+            session_id: Some(session_id),
+            cwd: Some(PathBuf::from(cwd)),
+            session_started_at: SystemTime::UNIX_EPOCH
+                .checked_add(Duration::from_millis(created_ms)),
+        });
+        if sessions.len() > NATIVE_SESSION_SHARED_STORE_ROW_LIMIT {
+            return None;
+        }
+    }
+    Some(sessions)
+}
+
+fn percent_decode_path_segment(value: &str) -> Option<PathBuf> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let pair = bytes.get(index + 1..index + 3)?;
+            let pair = std::str::from_utf8(pair).ok()?;
+            decoded.push(u8::from_str_radix(pair, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok().map(PathBuf::from)
+}
+
+fn declared_grok_metadata(path: &Path) -> NativeSessionFileMetadata {
+    let encoded_cwd = path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    let session_id = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|session_id| !session_id.is_empty())
+        .map(str::to_owned);
+    // Grok uses UUIDv7 session directories. UUIDv7 embeds the creation time,
+    // so it is launch ownership metadata rather than a mutable filesystem
+    // timestamp. Non-UUID and non-time UUID paths cannot prove when their
+    // session began and therefore fail closed.
+    let session_started_at = session_id
+        .as_deref()
+        .and_then(|session_id| uuid::Uuid::parse_str(session_id).ok())
+        .filter(|session_id| session_id.get_version() == Some(uuid::Version::SortRand))
+        .and_then(|session_id| session_id.get_timestamp())
+        .and_then(|timestamp| {
+            let (seconds, nanos) = timestamp.to_unix();
+            SystemTime::UNIX_EPOCH
+                .checked_add(Duration::from_secs(seconds))?
+                .checked_add(Duration::from_nanos(u64::from(nanos)))
+        });
+    NativeSessionFileMetadata {
+        session_id,
+        cwd: encoded_cwd.and_then(percent_decode_path_segment),
+        session_started_at,
+    }
+}
+
+/// Read the ownership metadata a native session declares.
+fn native_session_file_declared_metadata(
+    path: &Path,
+    agent: &AgentType,
+) -> NativeSessionFileMetadata {
+    match agent {
+        AgentType::OpenCode => declared_opencode_metadata(path),
+        AgentType::Grok => declared_grok_metadata(path),
+        AgentType::ClaudeCode | AgentType::Codex | AgentType::Goose => {
+            declared_jsonl_metadata(path, agent)
+        }
+        _ => NativeSessionFileMetadata::default(),
+    }
+}
+
+/// Compare a native file's declared ownership with a recorder launch.
+///
+/// Missing workspace or creation metadata rejects the file. The two-second
+/// lower tolerance accommodates native formats that store Unix seconds rather
+/// than sub-second timestamps. Future skew is bounded separately; the
+/// pre-spawn baseline and exclusive workspace lease remain independent required
+/// boundaries.
+pub fn native_session_file_matching_metadata(
+    path: &Path,
+    agent: &AgentType,
+    expected_cwd: &Path,
+    launch_started_at: SystemTime,
+) -> Option<NativeSessionFileMetadata> {
+    let Ok(file_metadata) = std::fs::symlink_metadata(path) else {
+        return None;
+    };
+    if !file_metadata.file_type().is_file() {
+        return None;
+    }
+
+    let candidates = if matches!(agent, AgentType::AntiGravity) {
+        declared_antigravity_sessions(path)?
+    } else if is_shared_sqlite_store(path, agent) {
+        declared_shared_sqlite_sessions(path, agent)?
+    } else {
+        vec![native_session_file_declared_metadata(path, agent)]
+    };
+    let mut matching = candidates.into_iter().filter(|metadata| {
+        let (Some(session_id), Some(declared_cwd), Some(session_started_at)) = (
+            metadata.session_id.as_deref(),
+            metadata.cwd.as_deref(),
+            metadata.session_started_at,
+        ) else {
+            return false;
+        };
+        if session_id.trim().is_empty() || !native_session_cwd_matches(declared_cwd, expected_cwd) {
+            return false;
+        }
+        let lower_bound_matches = session_started_at
+            .checked_add(Duration::from_secs(2))
+            .is_some_and(|latest_acceptable| latest_acceptable >= launch_started_at);
+        let upper_bound_matches = launch_started_at
+            .checked_add(MAX_FUTURE_CLOCK_SKEW)
+            .is_some_and(|latest_acceptable| session_started_at <= latest_acceptable);
+        lower_bound_matches && upper_bound_matches
+    });
+    let matched = matching.next()?;
+    matching.next().is_none().then_some(matched)
+}
+
+/// Return whether exactly one native session satisfies the launch boundary.
+pub fn native_session_file_matches_launch_filters(
+    path: &Path,
+    agent: &AgentType,
+    expected_cwd: &Path,
+    launch_started_at: SystemTime,
+) -> bool {
+    native_session_file_matching_metadata(path, agent, expected_cwd, launch_started_at).is_some()
+}
+
+/// Project an ownership-proven native event onto the bounded REST/WebUI
+/// contract used by local and guest recorders.
+///
+/// Ownership must be established before calling this routine. It deliberately
+/// preserves the historical REST representation: assistant text is a compact
+/// log entry and tool output is character-bounded, while the independent AHR
+/// fusion projection may retain the complete native event.
+pub fn native_session_file_event_to_api_event(
+    event: &SessionFileEvent,
+) -> Option<ah_rest_api_contract::SessionEvent> {
+    use crate::session_watchers::SessionEntryType;
+    use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus};
+
+    let ts = event.detected_at.timestamp_millis() as u64;
+    match &event.entry_type {
+        SessionEntryType::UserMessage { content } => Some(SessionEvent::user_input(
+            content.clone(),
+            "text",
+            None,
+            Some("native-session".into()),
+            ts,
+        )),
+        SessionEntryType::ToolUse {
+            tool_name,
+            tool_id,
+            args,
+        } => Some(SessionEvent::tool_use(
+            tool_name.clone(),
+            args.to_string(),
+            tool_id.clone().unwrap_or_else(|| event.event_id.clone()),
+            SessionToolStatus::Started,
+            ts,
+        )),
+        SessionEntryType::ToolResult {
+            tool_id,
+            content,
+            is_error,
+        } => {
+            let (tool_name, execution_id) = split_native_tool_result_id(tool_id);
+            let status = if *is_error {
+                SessionToolStatus::Failed
+            } else {
+                SessionToolStatus::Completed
+            };
+            Some(SessionEvent::tool_result(
+                tool_name,
+                truncate_native_session_tool_output(content),
+                execution_id,
+                status,
+                ts,
+            ))
+        }
+        SessionEntryType::AgentMessage {
+            content,
+            is_thinking,
+        } => {
+            if content.trim().is_empty() {
+                return None;
+            }
+            let prefix = if *is_thinking {
+                "[session-file:thinking]"
+            } else {
+                "[session-file:agent]"
+            };
+            Some(SessionEvent::log(
+                SessionLogLevel::Info,
+                format!("{prefix} {}", truncate_native_session_text(content, 200)),
+                None,
+                ts,
+            ))
+        }
+        SessionEntryType::SessionHeader { .. } | SessionEntryType::Unknown { .. } => None,
+    }
+}
+
+fn split_native_tool_result_id(tool_id: &str) -> (String, String) {
+    if let Some((tool_name, execution_id)) = tool_id.split_once(':') {
+        if !tool_name.is_empty() && !execution_id.is_empty() {
+            return (tool_name.to_owned(), execution_id.to_owned());
+        }
+    }
+    ("unknown".to_owned(), tool_id.to_owned())
+}
+
+fn truncate_native_session_text(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
+fn truncate_native_session_tool_output(value: &str) -> String {
+    let mut chars = value.chars();
+    let truncated: String = chars.by_ref().take(NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!(
+            "{truncated}\n\n[... truncated native session tool output to {NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS} characters ...]"
+        )
+    } else {
+        truncated
+    }
+}
+
+/// Establish a pinned source proof for one launch-owned native session.
+fn native_session_file_source_proof(
+    path: &Path,
+    agent: &AgentType,
+    expected_cwd: &Path,
+    launch_started_at: SystemTime,
+) -> Option<NativeSessionSourceProof> {
+    let file_metadata = std::fs::symlink_metadata(path).ok()?;
+    if !file_metadata.file_type().is_file() {
+        return None;
+    }
+    let identity = native_session_file_identity(path, &file_metadata);
+    if !identity.is_available() {
+        return None;
+    }
+    let metadata =
+        native_session_file_matching_metadata(path, agent, expected_cwd, launch_started_at)?;
+    Some(NativeSessionSourceProof {
+        session_id: metadata.session_id?,
+        identity,
+    })
+}
+
+/// Compare native and expected workspaces without treating failed
+/// canonicalization as equality.
+fn native_session_cwd_matches(declared_cwd: &Path, expected_cwd: &Path) -> bool {
+    match (declared_cwd.canonicalize(), expected_cwd.canonicalize()) {
+        (Ok(declared), Ok(expected)) => declared == expected,
+        _ => false,
+    }
+}
+
+fn native_session_source_still_matches(
+    path: &Path,
+    agent: &AgentType,
+    expected_cwd: &Path,
+    launch_started_at: SystemTime,
+    expected_session_id: &str,
+    expected_identity: NativeSessionFileIdentity,
+) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.file_type().is_file()
+        || !expected_identity.is_available()
+        || native_session_file_identity(path, &metadata) != expected_identity
+    {
+        return false;
+    }
+    let Some(declared) =
+        native_session_file_matching_metadata(path, agent, expected_cwd, launch_started_at)
+    else {
+        return false;
+    };
+    declared.session_id.as_deref() == Some(expected_session_id)
+}
+
+fn make_watcher(
+    agent: &AgentType,
+    path: PathBuf,
+    session_id: &str,
+) -> Option<Box<dyn SessionFileWatcher>> {
     Some(match agent {
         AgentType::ClaudeCode => Box::new(ClaudeCodeSessionWatcher::new(path)),
         AgentType::Codex => Box::new(CodexSessionWatcher::new(path)),
+        AgentType::Goose if path.extension().is_some_and(|ext| ext == "db") => {
+            Box::new(GooseSessionWatcher::new_pinned(path, session_id.to_owned()))
+        }
         AgentType::Goose => Box::new(GooseSessionWatcher::new(path)),
-        AgentType::OpenCode => Box::new(OpenCodeSessionWatcher::new(path)),
+        AgentType::OpenCode => Box::new(OpenCodeSessionWatcher::new_pinned(
+            path,
+            session_id.to_owned(),
+        )),
         AgentType::Grok => Box::new(GrokSessionWatcher::new(path)),
+        AgentType::AntiGravity => Box::new(AntiGravitySessionWatcher::new(path)),
         _ => return None,
     })
 }
 
-/// Spawn a background task that discovers the agent's native session file(s)
-/// under its watch roots, starts the per-agent [`SessionFileWatcher`], and
-/// forwards every parsed [`SessionFileEvent`] onto the returned channel until
-/// `stop` is set.
+/// Spawn a background task that discovers native session files proven to belong
+/// to the prepared local launch and forwards parsed events until `stop` is set.
 ///
 /// The returned receiver is drained by the recorder's main loop, which feeds
 /// each event into the [`EventFusionBuffer`] via
 /// `RecordingSession::feed_session_event`.
 ///
-/// Returns `None` when the agent has no native session-file watcher.
+/// Returns `None` when the agent has no native session-file watcher. There is
+/// deliberately no unscoped entry point: changed-after-baseline alone is not
+/// evidence that a file belongs to this launch.
 pub fn spawn_recorder_session_watcher(
     agent: AgentType,
-    env: Vec<(String, String)>,
-    stop: Arc<AtomicBool>,
-) -> Option<mpsc::Receiver<SessionFileEvent>> {
-    // Preserve the original public API contract: callers that do not opt into
-    // launch-time isolation receive every event already present in discovered
-    // session files. Recorder launchers that need to exclude historical files
-    // capture a pre-spawn baseline explicitly and use the companion function.
-    spawn_recorder_session_watcher_from_baseline(
-        agent,
-        env,
-        NativeSessionWatchBaseline::default(),
-        stop,
-    )
-}
-
-/// Spawn recorder-side ingestion using a baseline captured before child launch.
-pub fn spawn_recorder_session_watcher_from_baseline(
-    agent: AgentType,
-    env: Vec<(String, String)>,
-    baseline: NativeSessionWatchBaseline,
+    plan: NativeSessionWatchPlan,
     stop: Arc<AtomicBool>,
 ) -> Option<mpsc::Receiver<SessionFileEvent>> {
     if !agent_has_recorder_session_watcher(&agent) {
@@ -400,60 +1405,161 @@ pub fn spawn_recorder_session_watcher_from_baseline(
     }
     let (tx, rx) = mpsc::channel(512);
     tokio::spawn(async move {
-        run_watch_loop(agent, env, baseline, stop, tx).await;
+        run_watch_loop(agent, plan, stop, tx).await;
     });
     Some(rx)
 }
 
 async fn run_watch_loop(
     agent: AgentType,
-    env: Vec<(String, String)>,
-    baseline: NativeSessionWatchBaseline,
+    plan: NativeSessionWatchPlan,
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<SessionFileEvent>,
 ) {
-    let roots = native_session_watch_roots(&agent, &env);
-    if roots.is_empty() {
-        debug!(?agent, "recorder session watcher: no candidate watch roots");
-        return;
-    }
     debug!(
         ?agent,
-        roots = ?roots,
+        roots = ?plan.roots,
+        expected_cwd = %plan.expected_cwd.display(),
         "recorder session watcher: polling for native session file"
     );
 
-    let mut watched_files: HashSet<PathBuf> = HashSet::new();
+    let mut watched_sources: HashMap<PathBuf, NativeSessionSourceProof> = HashMap::new();
+    let mut pinned_session_id: Option<String> = None;
+    let fail_closed = Arc::new(AtomicBool::new(false));
+    let mut forwarders = Vec::new();
 
-    loop {
-        if stop.load(Ordering::Relaxed) || tx.is_closed() {
+    'discovery: loop {
+        if tx.is_closed() || fail_closed.load(Ordering::Relaxed) {
             break;
         }
+        let drain_requested = stop.load(Ordering::Relaxed);
 
         let mut found: Vec<PathBuf> = Vec::new();
-        for root in &roots {
+        for root in &plan.roots {
+            let root_matches = plan.root_identities.get(root).is_some_and(|expected| {
+                native_session_root_identity(root).ok().as_ref() == Some(expected)
+            });
+            if !root_matches {
+                warn!(
+                    ?agent,
+                    root = %root.display(),
+                    "recorder session watcher: native session root identity changed; failing closed"
+                );
+                fail_closed.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                break 'discovery;
+            }
             if root.exists() {
-                collect_native_session_files(root, &agent, &mut found);
+                if let Err(error) = collect_native_session_files(root, &agent, &mut found) {
+                    warn!(
+                        ?agent,
+                        root = %root.display(),
+                        %error,
+                        "recorder session watcher: native session scan failed; failing closed"
+                    );
+                    fail_closed.store(true, Ordering::Relaxed);
+                    stop.store(true, Ordering::Relaxed);
+                    break 'discovery;
+                }
             }
         }
         found.sort();
 
+        // Revalidate already-selected sources on every discovery pass. Shared
+        // SQLite stores can gain another launch-valid row without changing path
+        // or filesystem identity; continuing to trust the originally pinned row
+        // would leave the overall launch ownership ambiguous.
+        for (session_file, source_proof) in &watched_sources {
+            if !source_proof.still_matches(
+                session_file,
+                &agent,
+                &plan.expected_cwd,
+                plan.launch_started_at,
+            ) {
+                warn!(
+                    ?agent,
+                    session_file = %session_file.display(),
+                    pinned_session_id = source_proof.session_id(),
+                    "recorder session watcher: pinned source ownership became ambiguous; failing closed"
+                );
+                fail_closed.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                break 'discovery;
+            }
+        }
+
+        let mut candidates = Vec::new();
         for session_file in found {
-            if watched_files.contains(&session_file) {
+            if watched_sources.contains_key(&session_file) {
                 continue;
             }
-            let Ok(metadata) = std::fs::metadata(&session_file) else {
+            // A pre-spawn file can be appended by an unrelated or resumed
+            // process. Without a native session ID supplied by the launcher,
+            // that mutation cannot prove ownership, so local discovery accepts
+            // only files absent from the pre-spawn baseline.
+            let baseline_shared_store = plan.baseline.shared_stores.get(&session_file);
+            if plan.baseline.files.contains(&session_file) && baseline_shared_store.is_none() {
+                continue;
+            }
+            let Some(source_proof) = native_session_file_source_proof(
+                &session_file,
+                &agent,
+                &plan.expected_cwd,
+                plan.launch_started_at,
+            ) else {
                 continue;
             };
-            let current = NativeSessionFileState::from_path_and_metadata(&session_file, &metadata);
-            let minimum_offset = match baseline.files.get(&session_file) {
-                None => 0,
-                Some(previous) if previous != &current => {
-                    minimum_forwarded_offset(&agent, previous, &current)
+            let session_id = source_proof.session_id().to_owned();
+            if baseline_shared_store.is_none()
+                && plan.baseline.identities.contains(&source_proof.identity)
+            {
+                continue;
+            }
+            if let Some(baseline) = baseline_shared_store {
+                if !baseline.identity.is_available()
+                    || baseline.identity != source_proof.identity
+                    || baseline
+                        .session_ids
+                        .as_ref()
+                        .is_none_or(|session_ids| session_ids.contains(&session_id))
+                {
+                    continue;
                 }
-                Some(_) => continue,
-            };
-            let Some(mut watcher) = make_watcher(&agent, session_file.clone()) else {
+            }
+            candidates.push((session_file, session_id, source_proof));
+        }
+
+        let candidate_ids = candidates
+            .iter()
+            .map(|(_, session_id, _)| session_id.clone())
+            .collect::<HashSet<_>>();
+        if let Some(pinned) = pinned_session_id.as_deref() {
+            if candidate_ids.iter().any(|candidate| candidate != pinned) {
+                warn!(
+                    ?agent,
+                    pinned_session_id = pinned,
+                    candidate_session_ids = ?candidate_ids,
+                    "recorder session watcher: a second launch-valid native session appeared; failing closed"
+                );
+                fail_closed.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+        } else if candidate_ids.len() > 1 {
+            warn!(
+                ?agent,
+                candidate_session_ids = ?candidate_ids,
+                "recorder session watcher: native session ownership is ambiguous; waiting without forwarding"
+            );
+            if drain_requested {
+                break;
+            }
+            tokio::time::sleep(DISCOVERY_POLL_INTERVAL).await;
+            continue;
+        }
+
+        for (session_file, session_id, source_proof) in candidates {
+            let Some(mut watcher) = make_watcher(&agent, session_file.clone(), &session_id) else {
                 continue;
             };
             info!(
@@ -476,32 +1582,95 @@ async fn run_watch_loop(
                     continue;
                 }
             };
-            watched_files.insert(session_file);
+            pinned_session_id.get_or_insert_with(|| session_id.clone());
+            let session_file_for_forwarder = session_file.clone();
+            watched_sources.insert(session_file, source_proof.clone());
             let tx = tx.clone();
             let stop = stop.clone();
-            tokio::spawn(async move {
-                forward_events(watcher, rx, tx, stop, minimum_offset).await;
-            });
+            let ownership_locks = Arc::clone(&plan.ownership_locks);
+            let fail_closed = Arc::clone(&fail_closed);
+            let agent_for_forwarder = agent.clone();
+            let expected_cwd = plan.expected_cwd.clone();
+            let launch_started_at = plan.launch_started_at;
+            forwarders.push(tokio::spawn(async move {
+                forward_events(
+                    watcher,
+                    rx,
+                    tx,
+                    NativeSessionForwardContext {
+                        stop,
+                        session_file: session_file_for_forwarder,
+                        agent: agent_for_forwarder,
+                        expected_cwd,
+                        launch_started_at,
+                        source_proof,
+                        ownership_locks,
+                        fail_closed,
+                    },
+                )
+                .await;
+            }));
         }
 
+        // The recorded child has exited. The scan above is deliberately still
+        // performed once so a file created between the previous poll and exit
+        // is discovered, then each watcher drains its post-exit source state.
+        if drain_requested {
+            break;
+        }
         tokio::time::sleep(DISCOVERY_POLL_INTERVAL).await;
     }
+
+    for forwarder in forwarders {
+        if let Err(error) = forwarder.await {
+            warn!(?agent, %error, "recorder session watcher forwarder task failed");
+        }
+    }
+}
+
+struct NativeSessionForwardContext {
+    stop: Arc<AtomicBool>,
+    session_file: PathBuf,
+    agent: AgentType,
+    expected_cwd: PathBuf,
+    launch_started_at: SystemTime,
+    source_proof: NativeSessionSourceProof,
+    ownership_locks: Arc<Vec<File>>,
+    fail_closed: Arc<AtomicBool>,
 }
 
 async fn forward_events(
     mut watcher: Box<dyn SessionFileWatcher>,
     mut rx: mpsc::Receiver<SessionFileEvent>,
     tx: mpsc::Sender<SessionFileEvent>,
-    stop: Arc<AtomicBool>,
-    minimum_offset: u64,
+    context: NativeSessionForwardContext,
 ) {
+    let mut drain_started_at = None;
     loop {
         tokio::select! {
             event = rx.recv() => {
                 match event {
                     Some(ev) => {
-                        if ev.file_offset < minimum_offset {
-                            continue;
+                        if context.fail_closed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if !context.source_proof.still_matches(
+                            &context.session_file,
+                            &context.agent,
+                            &context.expected_cwd,
+                            context.launch_started_at,
+                        ) {
+                            warn!(
+                                agent = ?context.agent,
+                                session_file = %context.session_file.display(),
+                                "recorder session watcher: source ownership changed; stopping forwarder"
+                            );
+                            context.fail_closed.store(true, Ordering::Relaxed);
+                            context.stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        if context.fail_closed.load(Ordering::Relaxed) {
+                            break;
                         }
                         if tx.send(ev).await.is_err() {
                             break;
@@ -510,13 +1679,30 @@ async fn forward_events(
                     None => break,
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                if stop.load(Ordering::Relaxed) || tx.is_closed() {
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if context.fail_closed.load(Ordering::Relaxed) || tx.is_closed() {
                     break;
+                }
+                if context.stop.load(Ordering::Relaxed) {
+                    let started = *drain_started_at.get_or_insert_with(tokio::time::Instant::now);
+                    let elapsed = started.elapsed();
+                    if elapsed >= WATCHER_DRAIN_MINIMUM && watcher.is_caught_up() {
+                        break;
+                    }
+                    if elapsed >= WATCHER_DRAIN_TIMEOUT {
+                        warn!(
+                            agent = ?context.agent,
+                            session_file = %context.session_file.display(),
+                            "recorder session watcher timed out draining native source"
+                        );
+                        break;
+                    }
                 }
             }
         }
     }
+    // Keep the exclusive source leases alive until the watcher is stopped.
+    let _ownership_locks = &context.ownership_locks;
     let _ = watcher.stop().await;
 }
 
@@ -597,6 +1783,54 @@ mod tests {
             + "\n"
     }
 
+    fn codex_session(cwd: &Path, content: &str) -> String {
+        serde_json::json!({
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "type": "session_meta",
+            "payload": {
+                "id": uuid::Uuid::new_v4().to_string(),
+                "cwd": cwd,
+                "originator": "recorder-isolation-test"
+            }
+        })
+        .to_string()
+            + "\n"
+            + &codex_user_message(content)
+    }
+
+    fn codex_metadata(cwd: &Path, session_id: &str, timestamp: SystemTime) -> String {
+        serde_json::json!({
+            "timestamp": chrono::DateTime::<chrono::Utc>::from(timestamp).to_rfc3339(),
+            "type": "session_meta",
+            "payload": {
+                "meta": {
+                    "id": session_id,
+                    "cwd": cwd,
+                    "originator": "recorder-isolation-test"
+                }
+            }
+        })
+        .to_string()
+            + "\n"
+    }
+
+    fn claude_user_message(cwd: &Path, content: &str) -> String {
+        serde_json::json!({
+            "parentUuid": null,
+            "isSidechain": false,
+            "userType": "external",
+            "cwd": cwd,
+            "sessionId": uuid::Uuid::new_v4().to_string(),
+            "version": "test",
+            "type": "user",
+            "message": { "role": "user", "content": content },
+            "uuid": uuid::Uuid::new_v4().to_string(),
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        })
+        .to_string()
+            + "\n"
+    }
+
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
@@ -612,12 +1846,39 @@ mod tests {
     }
 
     #[test]
-    fn codex_watch_root_falls_back_to_home() {
+    fn codex_watch_root_honors_explicit_child_home() -> Result<()> {
+        let log = RecorderIngestTestLog::new("codex-watch-root-explicit-child-home")?;
         let roots = native_session_watch_roots(&AgentType::Codex, &env(&[("HOME", "/home/u")]));
-        assert!(
+        log.append(format!("roots={roots:?}"))?;
+        anyhow::ensure!(
             roots.contains(&PathBuf::from("/home/u/.codex/sessions")),
-            "roots={roots:?}"
+            "explicit child HOME was ignored: roots={roots:?}; {}",
+            log.failure_hint()
         );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn default_roots_exclude_ambient_native_home() -> Result<()> {
+        let log = RecorderIngestTestLog::new("default-roots-exclude-ambient-native-home")?;
+        let roots = native_session_watch_roots(
+            &AgentType::ClaudeCode,
+            &env(&[
+                ("AH_HOME", "/ah-managed"),
+                // Suppress any inherited developer override so this root
+                // assertion is deterministic on every workstation.
+                ("CLAUDE_CONFIG_DIR", ""),
+            ]),
+        );
+        log.append(format!("roots={roots:?}"))?;
+        anyhow::ensure!(
+            roots == vec![PathBuf::from("/ah-managed/agents/claude/.claude/projects")],
+            "default discovery escaped the AH-managed home: {roots:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
     }
 
     #[test]
@@ -630,6 +1891,141 @@ mod tests {
             roots.contains(&PathBuf::from("/cfg/.claude/projects")),
             "roots={roots:?}"
         );
+    }
+
+    #[test]
+    fn antigravity_watch_root_and_file_classification_are_production_scoped() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-watch-root-and-classification")?;
+        let roots = native_session_watch_roots(
+            &AgentType::AntiGravity,
+            &env(&[("GEMINI_DIR", "/isolated/.gemini")]),
+        );
+        let expected = PathBuf::from("/isolated/.gemini/antigravity-cli/brain");
+        let transcript = expected
+            .join("550e8400-e29b-41d4-a716-446655440000")
+            .join(".system_generated/logs/transcript.jsonl");
+        let misplaced = expected.join("transcript.jsonl");
+        log.append(format!(
+            "roots={roots:?} transcript={} misplaced={}",
+            transcript.display(),
+            misplaced.display()
+        ))?;
+
+        anyhow::ensure!(
+            roots == vec![expected],
+            "AntiGravity discovery did not honor GEMINI_DIR: {roots:?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            agent_has_recorder_session_watcher(&AgentType::AntiGravity),
+            "AntiGravity was not registered with the shared recorder watcher; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            is_native_session_file(&transcript, &AgentType::AntiGravity),
+            "production AntiGravity transcript was not recognized; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            !is_native_session_file(&misplaced, &AgentType::AntiGravity),
+            "a transcript outside the production directory shape was accepted; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_ownership_requires_unique_prompt_history_correlation() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-ownership-correlation")?;
+        let temp = tempfile::tempdir().context("create AntiGravity ownership fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).context("create AntiGravity workspace")?;
+        let state = temp.path().join("home/.gemini/antigravity-cli");
+        let session_id = "550e8400-e29b-41d4-a716-446655440000";
+        let transcript = state
+            .join("brain")
+            .join(session_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(transcript.parent().context("transcript parent")?)
+            .context("create AntiGravity transcript directory")?;
+
+        let launch_started_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let transcript_started_at = launch_started_at + Duration::from_millis(500);
+        let history_started_at = transcript_started_at + Duration::from_millis(600);
+        let prompt = "secure AntiGravity prompt";
+        let transcript_line = serde_json::json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::DateTime::<chrono::Utc>::from(transcript_started_at)
+                .to_rfc3339(),
+            "content": format!(
+                "<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>"
+            ),
+        })
+        .to_string();
+        std::fs::write(&transcript, format!("{transcript_line}\n"))
+            .context("write AntiGravity transcript")?;
+
+        let history_timestamp = history_started_at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .context("history timestamp before epoch")?
+            .as_millis() as u64;
+        let history_line = serde_json::json!({
+            "display": prompt,
+            "timestamp": history_timestamp,
+            "workspace": workspace.display().to_string(),
+        })
+        .to_string();
+        let history = state.join("history.jsonl");
+        std::fs::write(&history, format!("{history_line}\n"))
+            .context("write AntiGravity history")?;
+
+        let metadata = native_session_file_matching_metadata(
+            &transcript,
+            &AgentType::AntiGravity,
+            &workspace,
+            launch_started_at,
+        );
+        log.append(format!("single_match={metadata:?}"))?;
+        anyhow::ensure!(
+            metadata.as_ref().and_then(|value| value.session_id.as_deref()) == Some(session_id),
+            "correlated AntiGravity transcript was not accepted: {metadata:?}; {}",
+            log.failure_hint()
+        );
+
+        std::fs::write(&history, format!("{history_line}\n{history_line}\n"))
+            .context("write ambiguous AntiGravity history")?;
+        let ambiguous = native_session_file_matching_metadata(
+            &transcript,
+            &AgentType::AntiGravity,
+            &workspace,
+            launch_started_at,
+        );
+        log.append(format!("ambiguous={ambiguous:?}"))?;
+        anyhow::ensure!(
+            ambiguous.is_none(),
+            "duplicate AntiGravity ownership records did not fail closed: {ambiguous:?}; {}",
+            log.failure_hint()
+        );
+
+        std::fs::write(&history, "{malformed}\n").context("write malformed history")?;
+        let malformed = native_session_file_matching_metadata(
+            &transcript,
+            &AgentType::AntiGravity,
+            &workspace,
+            launch_started_at,
+        );
+        log.append(format!("malformed={malformed:?}"))?;
+        anyhow::ensure!(
+            malformed.is_none(),
+            "malformed AntiGravity history did not fail closed: {malformed:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
     }
 
     #[test]
@@ -646,10 +2042,98 @@ mod tests {
             Path::new("/x/projects/-w/sess.jsonl"),
             &AgentType::ClaudeCode
         ));
+        assert!(is_native_session_file(
+            Path::new("/x/opencode.db"),
+            &AgentType::OpenCode
+        ));
         assert!(!is_native_session_file(
             Path::new("/x/notes.txt"),
             &AgentType::Codex
         ));
+    }
+
+    #[test]
+    fn native_discovery_and_metadata_reads_are_resource_bounded() -> Result<()> {
+        use std::io::Write as _;
+
+        let log = RecorderIngestTestLog::new("native-discovery-resource-bounds")?;
+        let temp = tempfile::TempDir::new().context("create resource-bound fixture")?;
+        let root = temp.path().join("sessions");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&root).context("create bounded scan root")?;
+        std::fs::create_dir_all(&workspace).context("create bounded scan workspace")?;
+
+        let mut nested = root.clone();
+        for index in 0..=NATIVE_SESSION_SCAN_DEPTH_LIMIT {
+            nested.push(format!("level-{index}"));
+            std::fs::create_dir(&nested).context("create over-depth native directory")?;
+        }
+        let scan_error = collect_native_session_files(&root, &AgentType::Codex, &mut Vec::new())
+            .expect_err("over-depth native tree must fail closed");
+        anyhow::ensure!(
+            scan_error.kind() == io::ErrorKind::InvalidData,
+            "over-depth scan returned the wrong error: {scan_error}; {}",
+            log.failure_hint()
+        );
+
+        let rollout = temp.path().join("rollout-oversized-metadata.jsonl");
+        let mut file = File::create(&rollout).context("create oversized metadata fixture")?;
+        file.write_all(&vec![b'x'; NATIVE_SESSION_METADATA_BYTE_LIMIT as usize])?;
+        file.write_all(b"\n")?;
+        file.write_all(codex_metadata(&workspace, "late-valid-id", SystemTime::now()).as_bytes())?;
+        file.sync_all()?;
+        let metadata = native_session_file_matching_metadata(
+            &rollout,
+            &AgentType::Codex,
+            &workspace,
+            SystemTime::now(),
+        );
+        log.append(format!("scan_error={scan_error} metadata={metadata:?}"))?;
+        anyhow::ensure!(
+            metadata.is_none(),
+            "ownership metadata beyond the byte limit was accepted; {}",
+            log.failure_hint()
+        );
+
+        let opencode_created_ms = chrono::Utc::now().timestamp_millis();
+        let valid_opencode_metadata = temp.path().join("valid-opencode-session.json");
+        let valid_opencode_payload = serde_json::json!({
+            "id": "valid-opencode-id",
+            "directory": workspace.display().to_string(),
+            "time": {"created": opencode_created_ms},
+        });
+        std::fs::write(
+            &valid_opencode_metadata,
+            serde_json::to_vec(&valid_opencode_payload)?,
+        )
+        .context("write valid OpenCode metadata fixture")?;
+        let valid_declared = declared_opencode_metadata(&valid_opencode_metadata);
+        anyhow::ensure!(
+            valid_declared.session_id.as_deref() == Some("valid-opencode-id")
+                && valid_declared.cwd.as_deref() == Some(workspace.as_path())
+                && valid_declared.session_started_at.is_some(),
+            "bounded OpenCode ownership metadata was not preserved: {valid_declared:?}; {}",
+            log.failure_hint()
+        );
+
+        let opencode_metadata = temp.path().join("oversized-opencode-session.json");
+        let opencode_payload = serde_json::json!({
+            "id": "oversized-opencode-id",
+            "directory": workspace.display().to_string(),
+            "time": {"created": opencode_created_ms},
+            "padding": "x".repeat(NATIVE_SESSION_METADATA_BYTE_LIMIT as usize),
+        });
+        std::fs::write(&opencode_metadata, serde_json::to_vec(&opencode_payload)?)
+            .context("write oversized OpenCode metadata fixture")?;
+        let declared = declared_opencode_metadata(&opencode_metadata);
+        log.append(format!("opencode_metadata={declared:?}"))?;
+        anyhow::ensure!(
+            declared == NativeSessionFileMetadata::default(),
+            "oversized OpenCode ownership metadata was accepted; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
     }
 
     #[test]
@@ -658,91 +2142,466 @@ mod tests {
         assert!(agent_has_recorder_session_watcher(&AgentType::Codex));
     }
 
-    /// The original watcher entry point is intentionally history-aware. Only
-    /// recorder launchers that capture a pre-spawn baseline may exclude files
-    /// that already exist when the watcher starts.
-    #[tokio::test]
-    async fn legacy_watcher_replays_existing_session_file() -> Result<()> {
-        let log = RecorderIngestTestLog::new("legacy-watcher-replays-existing-session-file")?;
-        let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
-        let codex_home = temp.path().join(".codex");
-        let sessions = codex_home.join("sessions/2026/07/29");
-        std::fs::create_dir_all(&sessions).context("create Codex sessions directory")?;
-        let session_path = sessions.join("rollout-existing.jsonl");
-        std::fs::write(&session_path, codex_user_message("existing recording"))
-            .with_context(|| format!("write existing rollout {}", session_path.display()))?;
-        let watcher_env = env(&[
-            (
-                "CODEX_HOME",
-                codex_home.to_str().context("UTF-8 Codex home")?,
-            ),
-            ("HOME", temp.path().to_str().context("UTF-8 test home")?),
-        ]);
-        log.append(format!("existing_session={}", session_path.display()))?;
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut events =
-            spawn_recorder_session_watcher(AgentType::Codex, watcher_env, stop.clone())
-                .context("Codex recorder watcher unavailable")?;
-        let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
-            .await
-            .with_context(|| format!("wait for existing rollout event; {}", log.failure_hint()))?
-            .with_context(|| format!("recorder watcher closed; {}", log.failure_hint()))?;
-        log.append(format!(
-            "event_offset={} event={:?}",
-            event.file_offset, event.entry_type
-        ))?;
+    #[test]
+    fn native_api_projection_truncates_agent_messages_on_char_boundaries() -> Result<()> {
+        let log = RecorderIngestTestLog::new(
+            "native-api-projection-truncates-agent-messages-on-char-boundaries",
+        )?;
+        let event = SessionFileEvent::new(
+            "utf8-agent-message".to_owned(),
+            SessionEntryType::AgentMessage {
+                content: "é".repeat(201),
+                is_thinking: false,
+            },
+            0,
+            AgentType::ClaudeCode,
+        );
+        let projected = native_session_file_event_to_api_event(&event)
+            .context("agent message should have a REST projection")?;
+        let ah_rest_api_contract::SessionEvent::Log(projected) = projected else {
+            anyhow::bail!(
+                "agent message projected to the wrong event type; {}",
+                log.failure_hint()
+            );
+        };
+        let rendered = String::from_utf8(projected.message).with_context(|| {
+            format!(
+                "truncation split a UTF-8 code point; {}",
+                log.failure_hint()
+            )
+        })?;
+        log.append(format!("rendered_chars={}", rendered.chars().count()))?;
         anyhow::ensure!(
-            matches!(
-                &event.entry_type,
-                SessionEntryType::UserMessage { content } if content == "existing recording"
-            ),
-            "legacy watcher did not replay the existing rollout: {:?}; {}",
-            event.entry_type,
+            rendered == format!("[session-file:agent] {}...", "é".repeat(200)),
+            "agent projection did not preserve the 200-character bound; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Stable OpenCode stores every live session in one database. Discovery
+    /// must select exactly one launch-owned row and pin its ID; another matching
+    /// row makes the store ambiguous and therefore ineligible.
+    #[test]
+    fn opencode_sqlite_discovery_pins_one_launch_owned_session() -> Result<()> {
+        let log = RecorderIngestTestLog::new("opencode-sqlite-discovery-pins-one-session")?;
+        let temp = tempfile::TempDir::new().context("create OpenCode fixture")?;
+        let workspace = temp.path().join("workspace");
+        let foreign_workspace = temp.path().join("foreign-workspace");
+        std::fs::create_dir_all(&workspace).context("create OpenCode workspace")?;
+        std::fs::create_dir_all(&foreign_workspace).context("create foreign workspace")?;
+        let database = temp.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&database).context("create OpenCode database")?;
+        conn.execute_batch(
+            "CREATE TABLE session (\
+                id TEXT PRIMARY KEY, directory TEXT NOT NULL, time_created INTEGER NOT NULL\
+             );",
+        )
+        .context("create OpenCode session table")?;
+        let launch_started_at = SystemTime::now();
+        let created_ms = chrono::Utc::now().timestamp_millis() + 30_000;
+        conn.execute(
+            "INSERT INTO session (id, directory, time_created) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["ses_target", workspace.display().to_string(), created_ms],
+        )
+        .context("insert target OpenCode session")?;
+        conn.execute(
+            "INSERT INTO session (id, directory, time_created) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                "ses_foreign",
+                foreign_workspace.display().to_string(),
+                created_ms
+            ],
+        )
+        .context("insert foreign OpenCode session")?;
+
+        let metadata = native_session_file_matching_metadata(
+            &database,
+            &AgentType::OpenCode,
+            &workspace,
+            launch_started_at,
+        );
+        anyhow::ensure!(
+            metadata.as_ref().and_then(|metadata| metadata.session_id.as_deref())
+                == Some("ses_target"),
+            "one matching OpenCode row was not pinned: {metadata:?}; {}",
             log.failure_hint()
         );
 
+        conn.execute(
+            "INSERT INTO session (id, directory, time_created) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                "ses_same_workspace_concurrent",
+                workspace.display().to_string(),
+                created_ms
+            ],
+        )
+        .context("insert concurrent same-workspace OpenCode session")?;
+        let ambiguous = native_session_file_matching_metadata(
+            &database,
+            &AgentType::OpenCode,
+            &workspace,
+            launch_started_at,
+        );
+        let malformed = temp.path().join("malformed.db");
+        std::fs::write(&malformed, b"not sqlite").context("write malformed OpenCode database")?;
+        let malformed = native_session_file_matching_metadata(
+            &malformed,
+            &AgentType::OpenCode,
+            &workspace,
+            launch_started_at,
+        );
+        log.append(format!(
+            "pinned={metadata:?} ambiguous={ambiguous:?} malformed={malformed:?}"
+        ))?;
+        anyhow::ensure!(
+            ambiguous.is_none() && malformed.is_none(),
+            "ambiguous or malformed OpenCode state did not fail closed; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn opencode_sqlite_baseline_rejects_preexisting_row_but_accepts_new_session() -> Result<()>
+    {
+        let log = RecorderIngestTestLog::new("opencode-sqlite-row-baseline")?;
+        let temp = tempfile::TempDir::new().context("create OpenCode baseline fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create OpenCode workspace")?;
+        let data_home = temp.path().join("data");
+        let root = data_home.join("opencode");
+        std::fs::create_dir_all(&root).context("create OpenCode data root")?;
+        let database = root.join("opencode.db");
+        let conn = rusqlite::Connection::open(&database).context("create OpenCode database")?;
+        conn.execute_batch(
+            "CREATE TABLE session (\
+                id TEXT PRIMARY KEY, directory TEXT NOT NULL, \
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL\
+             );\
+             CREATE TABLE message (\
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, \
+                time_created INTEGER NOT NULL\
+             );\
+             CREATE TABLE part (\
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+                data TEXT NOT NULL, time_created INTEGER NOT NULL\
+             );",
+        )
+        .context("create OpenCode schema")?;
+
+        let created_ms = chrono::Utc::now().timestamp_millis() + 30_000;
+        let insert_session =
+            |conn: &rusqlite::Connection, id: &str, sentinel: &str| -> Result<()> {
+                let message_id = format!("msg_{id}");
+                let part_id = format!("prt_{id}");
+                conn.execute(
+                    "INSERT INTO session (id, directory, time_created, time_updated) \
+                 VALUES (?1, ?2, ?3, ?3)",
+                    rusqlite::params![id, workspace.display().to_string(), created_ms],
+                )?;
+                conn.execute(
+                "INSERT INTO message (id, session_id, data, time_created) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    message_id,
+                    id,
+                    serde_json::json!({"role": "user"}).to_string(),
+                    created_ms
+                ],
+            )?;
+                conn.execute(
+                    "INSERT INTO part (id, session_id, message_id, data, time_created) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        part_id,
+                        id,
+                        message_id,
+                        serde_json::json!({"id": part_id, "type": "text", "text": sentinel})
+                            .to_string(),
+                        created_ms
+                    ],
+                )?;
+                Ok(())
+            };
+        insert_session(&conn, "ses_preexisting", "PREEXISTING_SQLITE_SENTINEL")?;
+
+        let watcher_env = env(&[(
+            "XDG_DATA_HOME",
+            data_home.to_str().context("UTF-8 data home")?,
+        )]);
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::OpenCode, &watcher_env, &workspace)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::OpenCode, plan, stop.clone())
+            .context("OpenCode recorder watcher unavailable")?;
+
+        anyhow::ensure!(
+            tokio::time::timeout(Duration::from_millis(500), events.recv()).await.is_err(),
+            "pre-existing shared-store row was replayed; {}",
+            log.failure_hint()
+        );
+        conn.execute_batch("DELETE FROM part; DELETE FROM message; DELETE FROM session;")
+            .context("remove pre-existing OpenCode row")?;
+        insert_session(&conn, "ses_current", "CURRENT_SQLITE_SENTINEL")?;
+
+        let event = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = events.recv().await {
+                if event
+                    .raw_json
+                    .as_deref()
+                    .is_some_and(|raw| raw.contains("CURRENT_SQLITE_SENTINEL"))
+                {
+                    return Some(event);
+                }
+            }
+            None
+        })
+        .await
+        .with_context(|| format!("wait for current OpenCode row; {}", log.failure_hint()))?
+        .with_context(|| format!("OpenCode watcher closed; {}", log.failure_hint()))?;
+        log.append(format!("accepted={:?}", event.entry_type))?;
+        anyhow::ensure!(
+            !event
+                .raw_json
+                .as_deref()
+                .is_some_and(|raw| raw.contains("PREEXISTING_SQLITE_SENTINEL")),
+            "pre-existing SQLite payload crossed the row baseline; {}",
+            log.failure_hint()
+        );
         stop.store(true, Ordering::Relaxed);
         drop(events);
         log.append("result=ok")?;
         Ok(())
     }
 
-    /// OpenCode watcher offsets are logical event indices. They must never be
-    /// compared with the byte length of its SQLite or metadata file.
-    #[test]
-    fn opencode_baseline_preserves_native_event_offset_domain() -> Result<()> {
-        let log =
-            RecorderIngestTestLog::new("opencode-baseline-preserves-native-event-offset-domain")?;
-        let previous = NativeSessionFileState {
-            len: 64 * 1024,
-            modified: None,
-            identity: NativeSessionFileIdentity {
-                primary: 1,
-                secondary: 1,
-            },
+    /// A shared store that was unambiguous at discovery can become ambiguous
+    /// later. The recorder must stop all forwarding as soon as a second
+    /// launch-valid same-workspace identity appears.
+    #[tokio::test]
+    async fn watched_opencode_store_fails_closed_on_late_identity_ambiguity() -> Result<()> {
+        let log = RecorderIngestTestLog::new("opencode-late-identity-ambiguity")?;
+        let temp = tempfile::TempDir::new().context("create OpenCode ambiguity fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create OpenCode workspace")?;
+        let data_home = temp.path().join("data");
+        let root = data_home.join("opencode");
+        std::fs::create_dir_all(&root).context("create OpenCode data root")?;
+        let database = root.join("opencode.db");
+        let conn = rusqlite::Connection::open(&database).context("create OpenCode database")?;
+        conn.execute_batch(
+            "CREATE TABLE session (\
+                id TEXT PRIMARY KEY, directory TEXT NOT NULL, \
+                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL\
+             );\
+             CREATE TABLE message (\
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, \
+                time_created INTEGER NOT NULL\
+             );\
+             CREATE TABLE part (\
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+                data TEXT NOT NULL, time_created INTEGER NOT NULL\
+             );",
+        )
+        .context("create OpenCode schema")?;
+
+        let watcher_env = env(&[(
+            "XDG_DATA_HOME",
+            data_home.to_str().context("UTF-8 data home")?,
+        )]);
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::OpenCode, &watcher_env, &workspace)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events =
+            spawn_recorder_session_watcher(AgentType::OpenCode, plan, Arc::clone(&stop))
+                .context("OpenCode recorder watcher unavailable")?;
+        let created_ms = chrono::Utc::now().timestamp_millis() + 30_000;
+
+        let insert_session = |id: &str| -> Result<()> {
+            conn.execute(
+                "INSERT INTO session (id, directory, time_created, time_updated) \
+                 VALUES (?1, ?2, ?3, ?3)",
+                rusqlite::params![id, workspace.display().to_string(), created_ms],
+            )?;
+            Ok(())
         };
-        let current = NativeSessionFileState {
-            len: 72 * 1024,
-            modified: None,
-            identity: previous.identity,
+        let insert_event = |session_id: &str, suffix: &str, sentinel: &str| -> Result<()> {
+            let message_id = format!("msg_{suffix}");
+            let part_id = format!("prt_{suffix}");
+            conn.execute(
+                "INSERT INTO message (id, session_id, data, time_created) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    message_id,
+                    session_id,
+                    serde_json::json!({"role": "user"}).to_string(),
+                    created_ms
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO part (id, session_id, message_id, data, time_created) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    part_id,
+                    session_id,
+                    message_id,
+                    serde_json::json!({"id": part_id, "type": "text", "text": sentinel})
+                        .to_string(),
+                    created_ms
+                ],
+            )?;
+            Ok(())
         };
-        let opencode_offset = minimum_forwarded_offset(&AgentType::OpenCode, &previous, &current);
-        let codex_offset = minimum_forwarded_offset(&AgentType::Codex, &previous, &current);
+
+        insert_session("ses_target")?;
+        insert_event("ses_target", "initial", "INITIAL_TARGET_SENTINEL")?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = events.recv().await {
+                if event
+                    .raw_json
+                    .as_deref()
+                    .is_some_and(|raw| raw.contains("INITIAL_TARGET_SENTINEL"))
+                {
+                    return Some(event);
+                }
+            }
+            None
+        })
+        .await
+        .with_context(|| format!("wait for initial target event; {}", log.failure_hint()))?
+        .with_context(|| format!("watcher closed before target event; {}", log.failure_hint()))?;
+
+        insert_session("ses_same_workspace_concurrent")?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "late shared-store ambiguity did not fail closed; {}",
+                log.failure_hint()
+            )
+        })?;
+
+        insert_event("ses_target", "after_ambiguity", "POST_AMBIGUITY_SENTINEL")?;
+        let leaked = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = events.recv().await {
+                if event
+                    .raw_json
+                    .as_deref()
+                    .is_some_and(|raw| raw.contains("POST_AMBIGUITY_SENTINEL"))
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "watcher did not close after ambiguity; {}",
+                log.failure_hint()
+            )
+        })?;
+        anyhow::ensure!(
+            !leaked,
+            "event crossed the fail-closed identity boundary; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaced_shared_sqlite_store_cannot_inherit_pre_spawn_trust() -> Result<()> {
+        let log = RecorderIngestTestLog::new("replaced-shared-sqlite-store-is-rejected")?;
+        let temp = tempfile::TempDir::new().context("create SQLite replacement fixture")?;
+        let workspace = temp.path().join("workspace");
+        let data_home = temp.path().join("data");
+        let root = data_home.join("opencode");
+        std::fs::create_dir_all(&workspace).context("create replacement workspace")?;
+        std::fs::create_dir_all(&root).context("create OpenCode data root")?;
+        let database = root.join("opencode.db");
+
+        let initialize = |path: &Path, session_id: &str, sentinel: &str| -> Result<()> {
+            let conn = rusqlite::Connection::open(path)
+                .with_context(|| format!("create OpenCode database {}", path.display()))?;
+            conn.execute_batch(
+                "CREATE TABLE session (\
+                    id TEXT PRIMARY KEY, directory TEXT NOT NULL, \
+                    time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL\
+                 );\
+                 CREATE TABLE message (\
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, \
+                    time_created INTEGER NOT NULL\
+                 );\
+                 CREATE TABLE part (\
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+                    data TEXT NOT NULL, time_created INTEGER NOT NULL\
+                 );",
+            )?;
+            let created_ms = chrono::Utc::now().timestamp_millis() + 30_000;
+            let message_id = format!("msg_{session_id}");
+            let part_id = format!("prt_{session_id}");
+            conn.execute(
+                "INSERT INTO session (id, directory, time_created, time_updated) \
+                 VALUES (?1, ?2, ?3, ?3)",
+                rusqlite::params![session_id, workspace.display().to_string(), created_ms],
+            )?;
+            conn.execute(
+                "INSERT INTO message (id, session_id, data, time_created) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    message_id,
+                    session_id,
+                    serde_json::json!({"role": "user"}).to_string(),
+                    created_ms
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO part (id, session_id, message_id, data, time_created) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    part_id,
+                    session_id,
+                    message_id,
+                    serde_json::json!({"id": part_id, "type": "text", "text": sentinel})
+                        .to_string(),
+                    created_ms
+                ],
+            )?;
+            Ok(())
+        };
+
+        initialize(&database, "ses_preexisting", "PREEXISTING_STORE")?;
+        let watcher_env = env(&[(
+            "XDG_DATA_HOME",
+            data_home.to_str().context("UTF-8 data home")?,
+        )]);
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::OpenCode, &watcher_env, &workspace)?;
+        let displaced = root.join("opencode.pre-spawn.db");
+        std::fs::rename(&database, &displaced).context("displace pre-spawn database")?;
+        initialize(&database, "ses_replacement", "REPLACEMENT_STORE_SENTINEL")?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::OpenCode, plan, stop.clone())
+            .context("OpenCode recorder watcher unavailable")?;
+        let received = tokio::time::timeout(Duration::from_millis(900), events.recv()).await;
         log.append(format!(
-            "previous_len={} current_len={} opencode_offset={} codex_offset={}",
-            previous.len, current.len, opencode_offset, codex_offset
+            "database={} displaced={} received={received:?}",
+            database.display(),
+            displaced.display()
         ))?;
         anyhow::ensure!(
-            opencode_offset == 0,
-            "OpenCode logical event index was filtered by file byte length: {opencode_offset}; {}",
+            !matches!(received, Ok(Some(_))),
+            "a replacement SQLite store inherited baseline trust; {}",
             log.failure_hint()
         );
-        anyhow::ensure!(
-            codex_offset == previous.len,
-            "Codex append-only byte cursor lost its baseline: {codex_offset}; {}",
-            log.failure_hint()
-        );
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
         log.append("result=ok")?;
         Ok(())
     }
@@ -771,7 +2630,7 @@ mod tests {
         let identity = |path: &Path| -> Result<NativeSessionFileIdentity> {
             let metadata =
                 std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-            Ok(NativeSessionFileState::from_path_and_metadata(path, &metadata).identity)
+            Ok(native_session_file_identity(path, &metadata))
         };
 
         let first = identity(&first_path)?;
@@ -802,36 +2661,70 @@ mod tests {
         Ok(())
     }
 
-    /// Atomic replacement is a new byte stream even when the path and length
-    /// resemble a baseline file. Its events must be forwarded from byte zero.
+    /// Atomic replacement is a new byte stream even when its metadata claims
+    /// the same workspace and a launch-adjacent timestamp. A running forwarder
+    /// must stop rather than cross into the replacement session.
     #[test]
-    fn replaced_codex_rollout_restarts_forwarding_at_zero() -> Result<()> {
-        let log = RecorderIngestTestLog::new("replaced-codex-rollout-restarts-forwarding-at-zero")?;
+    fn replaced_codex_rollout_invalidates_pinned_source() -> Result<()> {
+        let log = RecorderIngestTestLog::new("replaced-codex-rollout-invalidates-pinned-source")?;
         let temp = tempfile::TempDir::new().context("create replacement fixture directory")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create replacement workspace")?;
         let baseline_path = temp.path().join("rollout.jsonl");
         let replacement_path = temp.path().join("replacement.jsonl");
-        std::fs::write(&baseline_path, vec![b'a'; 4096]).context("write baseline rollout")?;
-        std::fs::write(&replacement_path, vec![b'b'; 8192]).context("write replacement rollout")?;
-        let previous = NativeSessionFileState::from_path_and_metadata(
+        let launch_started_at = SystemTime::now();
+        std::fs::write(&baseline_path, codex_session(&workspace, "target"))
+            .context("write baseline rollout")?;
+        let expected_metadata =
+            native_session_file_declared_metadata(&baseline_path, &AgentType::Codex);
+        let expected_session_id = expected_metadata.session_id.context("target session ID")?;
+        let previous = native_session_file_identity(
             &baseline_path,
             &std::fs::metadata(&baseline_path).context("baseline metadata")?,
         );
-        let replacement = NativeSessionFileState::from_path_and_metadata(
+        anyhow::ensure!(
+            native_session_source_still_matches(
+                &baseline_path,
+                &AgentType::Codex,
+                &workspace,
+                launch_started_at,
+                &expected_session_id,
+                previous,
+            ),
+            "valid source did not satisfy its initial proof; {}",
+            log.failure_hint()
+        );
+
+        std::fs::write(
             &replacement_path,
-            &std::fs::metadata(&replacement_path).context("replacement metadata")?,
+            codex_session(&workspace, "foreign replacement"),
+        )
+        .context("write replacement rollout")?;
+        std::fs::remove_file(&baseline_path).context("remove original rollout")?;
+        std::fs::rename(&replacement_path, &baseline_path).context("replace rollout path")?;
+        let replacement = native_session_file_identity(
+            &baseline_path,
+            &std::fs::metadata(&baseline_path).context("replacement metadata")?,
         );
         anyhow::ensure!(
-            previous.identity != replacement.identity,
+            previous != replacement,
             "fixture files unexpectedly share identity; {}",
             log.failure_hint()
         );
-        let offset = minimum_forwarded_offset(&AgentType::Codex, &previous, &replacement);
+        let accepted = native_session_source_still_matches(
+            &baseline_path,
+            &AgentType::Codex,
+            &workspace,
+            launch_started_at,
+            &expected_session_id,
+            previous,
+        );
         log.append(format!(
-            "previous={previous:?} replacement={replacement:?} offset={offset}"
+            "previous={previous:?} replacement={replacement:?} accepted={accepted}"
         ))?;
         anyhow::ensure!(
-            offset == 0,
-            "replacement inherited stale baseline offset {offset}; {}",
+            !accepted,
+            "replacement inherited the original source proof; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;
@@ -839,8 +2732,8 @@ mod tests {
     }
 
     /// A recorder must not replay or retain one open descriptor per historical
-    /// Codex rollout. Only a file created or changed after the pre-spawn baseline
-    /// belongs to the recorded child.
+    /// Codex rollout. Mutation after the baseline is not ownership proof, even
+    /// when the old header has a launch-adjacent timestamp.
     #[tokio::test]
     async fn codex_baseline_ignores_historical_rollouts_and_bounds_descriptors() -> Result<()> {
         const HISTORICAL_FILES: usize = 256;
@@ -851,12 +2744,20 @@ mod tests {
         let codex_home = temp.path().join(".codex");
         let sessions = codex_home.join("sessions/2026/07/29");
         std::fs::create_dir_all(&sessions).context("create isolated Codex sessions directory")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create expected workspace")?;
 
         for index in 0..HISTORICAL_FILES {
             let path = sessions.join(format!("rollout-{index:04}-historical.jsonl"));
-            std::fs::write(&path, codex_user_message("historical recording"))
+            std::fs::write(&path, codex_session(&workspace, "historical recording"))
                 .with_context(|| format!("write historical rollout {}", path.display()))?;
         }
+        let preexisting_path = sessions.join("rollout-preexisting-current-metadata.jsonl");
+        std::fs::write(
+            &preexisting_path,
+            codex_session(&workspace, "preexisting initial payload"),
+        )
+        .context("write launch-adjacent pre-existing rollout")?;
         let watcher_env = env(&[
             (
                 "CODEX_HOME",
@@ -864,36 +2765,52 @@ mod tests {
             ),
             ("HOME", temp.path().to_str().context("UTF-8 test home")?),
         ]);
-        let baseline = capture_native_session_watch_baseline(&AgentType::Codex, &watcher_env);
+        let plan = prepare_recorder_session_watcher(&AgentType::Codex, &watcher_env, &workspace)?;
         log.append(format!(
             "sessions={} historical_files={} baseline_files={}",
             sessions.display(),
             HISTORICAL_FILES,
-            baseline.files.len()
+            plan.baseline.files.len()
         ))?;
         anyhow::ensure!(
-            baseline.files.len() == HISTORICAL_FILES,
-            "pre-spawn baseline missed historical rollouts: expected {HISTORICAL_FILES}, got {}; {}",
-            baseline.files.len(),
+            plan.baseline.files.len() == HISTORICAL_FILES + 1,
+            "pre-spawn baseline missed historical rollouts: expected {}, got {}; {}",
+            HISTORICAL_FILES + 1,
+            plan.baseline.files.len(),
             log.failure_hint()
         );
 
         let stop = Arc::new(AtomicBool::new(false));
-        let mut events = spawn_recorder_session_watcher_from_baseline(
-            AgentType::Codex,
-            watcher_env,
-            baseline,
-            stop.clone(),
-        )
-        .context("Codex recorder watcher unavailable")?;
+        let mut events = spawn_recorder_session_watcher(AgentType::Codex, plan, stop.clone())
+            .context("Codex recorder watcher unavailable")?;
+        use std::io::Write as _;
+        let mut preexisting = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&preexisting_path)
+            .context("open pre-existing rollout for mutation")?;
+        preexisting
+            .write_all(codex_user_message("PREEXISTING_MUTATION").as_bytes())
+            .context("mutate pre-existing rollout after launch")?;
+        preexisting.sync_all().context("sync pre-existing mutation")?;
+        drop(preexisting);
         let current_path = sessions.join("rollout-zzzz-current.jsonl");
-        std::fs::write(&current_path, codex_user_message("current recording"))
-            .with_context(|| format!("write current rollout {}", current_path.display()))?;
+        std::fs::write(
+            &current_path,
+            codex_session(&workspace, "current recording"),
+        )
+        .with_context(|| format!("write current rollout {}", current_path.display()))?;
 
-        let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
-            .await
-            .with_context(|| format!("wait for current rollout event; {}", log.failure_hint()))?
-            .with_context(|| format!("recorder watcher closed; {}", log.failure_hint()))?;
+        let event = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event.entry_type, SessionEntryType::UserMessage { .. }) {
+                    return Some(event);
+                }
+            }
+            None
+        })
+        .await
+        .with_context(|| format!("wait for current rollout event; {}", log.failure_hint()))?
+        .with_context(|| format!("recorder watcher closed; {}", log.failure_hint()))?;
         log.append(format!(
             "first_event_offset={} first_event={:?}",
             event.file_offset, event.entry_type
@@ -903,7 +2820,7 @@ mod tests {
                 &event.entry_type,
                 SessionEntryType::UserMessage { content } if content == "current recording"
             ),
-            "historical rollout was replayed before the current recording: {:?}; {}",
+            "historical or pre-existing rollout was replayed before the current recording: {:?}; {}",
             event.entry_type,
             log.failure_hint()
         );
@@ -937,6 +2854,556 @@ mod tests {
                 log.failure_hint()
             )
         })??;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Regression for the production cross-session leak: a foreign Claude
+    /// session may be created and appended concurrently under the same native
+    /// home, but its declared workspace is not the recorder's workspace and no
+    /// payload from it may cross the watcher channel.
+    #[tokio::test]
+    async fn claude_concurrent_foreign_workspace_never_enters_target_stream() -> Result<()> {
+        let log = RecorderIngestTestLog::new(
+            "claude-concurrent-foreign-workspace-never-enters-target-stream",
+        )?;
+        let temp = tempfile::TempDir::new().context("create isolated Claude home")?;
+        let target_workspace = temp.path().join("target-workspace");
+        let foreign_workspace = temp.path().join("foreign-workspace");
+        std::fs::create_dir_all(&target_workspace).context("create target workspace")?;
+        std::fs::create_dir_all(&foreign_workspace).context("create foreign workspace")?;
+        let claude_config = temp.path().join("claude-config");
+        let projects = claude_config.join("projects");
+        let target_dir = projects.join("target");
+        let foreign_dir = projects.join("foreign");
+        std::fs::create_dir_all(&target_dir).context("create target project directory")?;
+        std::fs::create_dir_all(&foreign_dir).context("create foreign project directory")?;
+        let watcher_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            claude_config.to_str().context("UTF-8 Claude config path")?,
+        )]);
+        let plan = prepare_recorder_session_watcher(
+            &AgentType::ClaudeCode,
+            &watcher_env,
+            &target_workspace,
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+            .context("Claude recorder watcher unavailable")?;
+
+        let target_path = target_dir.join("target-session.jsonl");
+        let foreign_path = foreign_dir.join("foreign-session.jsonl");
+        std::fs::write(
+            &target_path,
+            claude_user_message(&target_workspace, "TARGET_PAYLOAD"),
+        )
+        .context("write target Claude session")?;
+        std::fs::write(
+            &foreign_path,
+            claude_user_message(&foreign_workspace, "FOREIGN_PAYLOAD_INITIAL"),
+        )
+        .context("write foreign Claude session")?;
+
+        let target_event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .with_context(|| format!("wait for target event; {}", log.failure_hint()))?
+            .with_context(|| {
+                format!("watcher closed before target event; {}", log.failure_hint())
+            })?;
+        anyhow::ensure!(
+            matches!(
+                &target_event.entry_type,
+                SessionEntryType::UserMessage { content } if content == "TARGET_PAYLOAD"
+            ),
+            "first accepted event was not the target payload: {:?}; {}",
+            target_event.entry_type,
+            log.failure_hint()
+        );
+
+        use std::io::Write as _;
+        let mut foreign = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&foreign_path)
+            .context("open foreign Claude session for concurrent append")?;
+        foreign
+            .write_all(
+                claude_user_message(&foreign_workspace, "FOREIGN_PAYLOAD_MUTATED").as_bytes(),
+            )
+            .context("append foreign Claude payload")?;
+        foreign.sync_all().context("sync foreign Claude payload")?;
+
+        let mut accepted_after_mutation = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+                Ok(Some(event)) => accepted_after_mutation.push(event),
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        log.append(format!(
+            "target={} foreign={} accepted_after_mutation={accepted_after_mutation:?}",
+            target_path.display(),
+            foreign_path.display()
+        ))?;
+        anyhow::ensure!(
+            accepted_after_mutation.iter().all(|event| {
+                !event.raw_json.as_deref().is_some_and(|raw| raw.contains("FOREIGN_PAYLOAD"))
+            }),
+            "foreign Claude payload crossed the target recorder boundary: {accepted_after_mutation:?}; {}",
+            log.failure_hint()
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn claude_same_workspace_session_ids_are_ambiguous_and_emit_nothing() -> Result<()> {
+        let log = RecorderIngestTestLog::new("claude-same-workspace-session-id-ambiguity")?;
+        let temp = tempfile::TempDir::new().context("create same-workspace Claude fixture")?;
+        let workspace = temp.path().join("workspace");
+        let claude_config = temp.path().join("claude-config");
+        let project = claude_config.join("projects/target");
+        std::fs::create_dir_all(&workspace).context("create target workspace")?;
+        std::fs::create_dir_all(&project).context("create Claude project")?;
+        let watcher_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            claude_config.to_str().context("UTF-8 Claude config path")?,
+        )]);
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+            .context("Claude recorder watcher unavailable")?;
+
+        let first = project.join("first.jsonl");
+        let second = project.join("second.jsonl");
+        std::fs::write(&first, claude_user_message(&workspace, "FIRST_SAME_CWD"))?;
+        std::fs::write(&second, claude_user_message(&workspace, "SECOND_SAME_CWD"))?;
+        let received = tokio::time::timeout(Duration::from_millis(750), events.recv()).await;
+        log.append(format!(
+            "first={} second={} received={received:?}",
+            first.display(),
+            second.display()
+        ))?;
+        anyhow::ensure!(
+            received.is_err(),
+            "ambiguous same-workspace native sessions emitted an event; {}",
+            log.failure_hint()
+        );
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn same_workspace_shared_home_is_exclusive_but_isolated_homes_are_independent() -> Result<()> {
+        let log = RecorderIngestTestLog::new(
+            "same-workspace-shared-home-is-exclusive-but-isolated-homes-are-independent",
+        )?;
+        let temp = tempfile::TempDir::new().context("create ownership fixture")?;
+        let workspace = temp.path().join("workspace");
+        let other_workspace = temp.path().join("other-workspace");
+        std::fs::create_dir_all(&workspace).context("create ownership workspace")?;
+        std::fs::create_dir_all(&other_workspace).context("create other ownership workspace")?;
+        let first_home = temp.path().join("claude-first");
+        let second_home = temp.path().join("claude-second");
+        let first_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            first_home.to_str().context("UTF-8 first home")?,
+        )]);
+        let second_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            second_home.to_str().context("UTF-8 second home")?,
+        )]);
+
+        let first =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &first_env, &workspace)?;
+        let different_workspace =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &first_env, &other_workspace)?;
+        let conflict =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &first_env, &workspace)
+                .expect_err("same home and workspace must not admit a concurrent watcher");
+        anyhow::ensure!(
+            conflict.kind() == io::ErrorKind::WouldBlock,
+            "concurrent shared-home error was not WouldBlock: {conflict}; {}",
+            log.failure_hint()
+        );
+        let isolated =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &second_env, &workspace)?;
+        log.append(format!(
+            "shared_root={:?} different_workspace_root={:?} isolated_root={:?} conflict={conflict}",
+            first.roots, different_workspace.roots, isolated.roots
+        ))?;
+        drop((first, different_workspace, isolated));
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_roots_share_one_lease_and_session_symlinks_are_rejected() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let log = RecorderIngestTestLog::new(
+            "canonical-roots-share-one-lease-and-session-symlinks-are-rejected",
+        )?;
+        let temp = tempfile::TempDir::new().context("create symlink ownership fixture")?;
+        let workspace = temp.path().join("workspace");
+        let real_home = temp.path().join("real-claude-home");
+        let alias_home = temp.path().join("alias-claude-home");
+        std::fs::create_dir_all(&workspace).context("create symlink test workspace")?;
+        std::fs::create_dir_all(&real_home).context("create real Claude home")?;
+        symlink(&real_home, &alias_home).context("create Claude home alias")?;
+        let real_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            real_home.to_str().context("UTF-8 real Claude home")?,
+        )]);
+        let alias_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            alias_home.to_str().context("UTF-8 alias Claude home")?,
+        )]);
+
+        let plan = prepare_recorder_session_watcher(&AgentType::ClaudeCode, &real_env, &workspace)?;
+        let conflict =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &alias_env, &workspace)
+                .expect_err("a root alias must not create an independent ownership lease");
+        anyhow::ensure!(
+            conflict.kind() == io::ErrorKind::WouldBlock,
+            "root alias did not contend on the canonical lease: {conflict}; {}",
+            log.failure_hint()
+        );
+
+        let outside = temp.path().join("outside-session.jsonl");
+        std::fs::write(
+            &outside,
+            claude_user_message(&workspace, "SYMLINK_SENTINEL"),
+        )
+        .context("write outside Claude session")?;
+        let linked = plan.roots[0].join("linked-session.jsonl");
+        symlink(&outside, &linked).context("link foreign session into watched root")?;
+        let mut found = Vec::new();
+        collect_native_session_files(&plan.roots[0], &AgentType::ClaudeCode, &mut found)
+            .context("scan canonical Claude root")?;
+        let accepted = native_session_file_matches_launch_filters(
+            &linked,
+            &AgentType::ClaudeCode,
+            &workspace,
+            SystemTime::now(),
+        );
+        log.append(format!(
+            "canonical_root={} conflict={conflict} found={found:?} linked_accepted={accepted}",
+            plan.roots[0].display()
+        ))?;
+        anyhow::ensure!(
+            !found.contains(&linked) && !accepted,
+            "session symlink escaped the canonical watch root; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_native_root_stops_discovery_before_forwarding() -> Result<()> {
+        let log = RecorderIngestTestLog::new("replaced-native-root-stops-discovery")?;
+        let temp = tempfile::TempDir::new().context("create root replacement fixture")?;
+        let workspace = temp.path().join("workspace");
+        let claude_config = temp.path().join("claude-config");
+        std::fs::create_dir_all(&workspace).context("create root replacement workspace")?;
+        let watcher_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            claude_config.to_str().context("UTF-8 Claude config")?,
+        )]);
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?;
+        let root = plan.roots[0].clone();
+        let displaced = temp.path().join("displaced-projects-root");
+        std::fs::rename(&root, &displaced).context("displace leased native root")?;
+        std::fs::create_dir_all(root.join("target")).context("create replacement native root")?;
+        std::fs::write(
+            root.join("target/replacement-session.jsonl"),
+            claude_user_message(&workspace, "REPLACEMENT_ROOT_SENTINEL"),
+        )
+        .context("write replacement-root Claude session")?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+            .context("Claude recorder watcher unavailable")?;
+        let received = tokio::time::timeout(Duration::from_millis(900), events.recv()).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !stop.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "watcher did not reject replaced root; {}",
+                log.failure_hint()
+            )
+        })?;
+        log.append(format!(
+            "root={} displaced={} received={received:?} stop={}",
+            root.display(),
+            displaced.display(),
+            stop.load(Ordering::Relaxed)
+        ))?;
+        anyhow::ensure!(
+            !matches!(received, Ok(Some(_))),
+            "a replacement native root emitted an event; {}",
+            log.failure_hint()
+        );
+        drop(events);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_request_performs_final_discovery_and_drains_events() -> Result<()> {
+        let log = RecorderIngestTestLog::new("stop-request-final-discovery-and-drain")?;
+        let temp = tempfile::TempDir::new().context("create final-drain fixture")?;
+        let workspace = temp.path().join("workspace");
+        let claude_config = temp.path().join("claude-config");
+        std::fs::create_dir_all(&workspace).context("create final-drain workspace")?;
+        let watcher_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            claude_config.to_str().context("UTF-8 Claude config")?,
+        )]);
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?;
+        let session_path = plan.roots[0].join("final-session.jsonl");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events =
+            spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, Arc::clone(&stop))
+                .context("Claude recorder watcher unavailable")?;
+
+        std::fs::write(
+            &session_path,
+            format!(
+                "{}{}",
+                claude_user_message(&workspace, "FINAL_DRAIN_FIRST"),
+                claude_user_message(&workspace, "FINAL_DRAIN_SECOND")
+            ),
+        )
+        .context("write final Claude transcript")?;
+        // Request shutdown immediately, before the 150 ms discovery poll can
+        // observe the source. The watcher must still scan once and drain it.
+        stop.store(true, Ordering::Relaxed);
+
+        let mut payloads = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = events.recv().await {
+                payloads.push(format!("{:?}", event.entry_type));
+            }
+        })
+        .await
+        .with_context(|| format!("final drain did not close; {}", log.failure_hint()))?;
+        let rendered = payloads.join("\n");
+        log.append(format!("events={rendered}"))?;
+        anyhow::ensure!(
+            rendered.contains("FINAL_DRAIN_FIRST") && rendered.contains("FINAL_DRAIN_SECOND"),
+            "final discovery lost post-exit native events; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn ownership_filter_handles_time_bounds_partial_metadata_and_aliases() -> Result<()> {
+        let log = RecorderIngestTestLog::new(
+            "ownership-filter-handles-time-bounds-partial-metadata-and-aliases",
+        )?;
+        let temp = tempfile::TempDir::new().context("create ownership metadata fixture")?;
+        let expected = temp.path().join("expected");
+        let foreign = temp.path().join("foreign");
+        let missing_workspace = temp.path().join("missing-workspace");
+        std::fs::create_dir_all(&expected).context("create expected workspace")?;
+        std::fs::create_dir_all(&foreign).context("create foreign workspace")?;
+        std::fs::create_dir_all(expected.join("alias-segment"))
+            .context("create workspace path-alias segment")?;
+        anyhow::ensure!(
+            !native_session_cwd_matches(&missing_workspace, &missing_workspace),
+            "textually equal but non-canonical workspaces were accepted; {}",
+            log.failure_hint()
+        );
+        let cutoff = SystemTime::now();
+        let missing = temp.path().join("missing.jsonl");
+        let missing_session_id = temp.path().join("missing-session-id.jsonl");
+        let split_partial = temp.path().join("split-partial.jsonl");
+        let stale = temp.path().join("stale.jsonl");
+        let wrong_workspace = temp.path().join("foreign.jsonl");
+        let near_past = temp.path().join("near-past.jsonl");
+        let bounded_future = temp.path().join("bounded-future.jsonl");
+        let aliased_workspace = temp.path().join("aliased-workspace.jsonl");
+        let unbounded_future = temp.path().join("unbounded-future.jsonl");
+        let overflowing = temp.path().join("overflowing.jsonl");
+        std::fs::write(&missing, codex_user_message("metadata absent"))?;
+        std::fs::write(
+            &missing_session_id,
+            serde_json::json!({
+                "timestamp": chrono::DateTime::<chrono::Utc>::from(cutoff).to_rfc3339(),
+                "type": "session_meta",
+                "payload": { "cwd": expected }
+            })
+            .to_string()
+                + "\n",
+        )?;
+        std::fs::write(
+            &split_partial,
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "id": "split", "cwd": expected }
+            })
+            .to_string()
+                + "\n"
+                + &serde_json::json!({
+                    "timestamp": chrono::DateTime::<chrono::Utc>::from(cutoff).to_rfc3339(),
+                    "type": "response_item"
+                })
+                .to_string()
+                + "\n",
+        )?;
+        std::fs::write(
+            &stale,
+            codex_metadata(
+                &expected,
+                "stale",
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1_577_836_800),
+            ),
+        )?;
+        std::fs::write(&wrong_workspace, codex_session(&foreign, "foreign"))?;
+        std::fs::write(
+            &near_past,
+            codex_metadata(
+                &expected,
+                "near-past",
+                cutoff.checked_sub(Duration::from_secs(1)).context("near-past timestamp")?,
+            ),
+        )?;
+        std::fs::write(
+            &bounded_future,
+            codex_metadata(
+                &expected,
+                "bounded-future",
+                cutoff.checked_add(Duration::from_secs(4 * 60)).context("future timestamp")?,
+            ),
+        )?;
+        std::fs::write(
+            &aliased_workspace,
+            codex_metadata(
+                &expected.join("alias-segment").join(".."),
+                "aliased-workspace",
+                cutoff,
+            ),
+        )?;
+        std::fs::write(
+            &unbounded_future,
+            codex_metadata(
+                &expected,
+                "unbounded-future",
+                cutoff.checked_add(Duration::from_secs(6 * 60)).context("future timestamp")?,
+            ),
+        )?;
+        std::fs::write(
+            &overflowing,
+            format!(
+                "{{\"timestamp\":1e300,\"type\":\"session_meta\",\"payload\":{{\"id\":\"overflow\",\"cwd\":{}}}}}\n",
+                serde_json::to_string(&expected)?
+            ),
+        )?;
+        let cases = [
+            (&missing, false),
+            (&missing_session_id, false),
+            (&split_partial, false),
+            (&stale, false),
+            (&wrong_workspace, false),
+            (&near_past, true),
+            (&bounded_future, true),
+            (&aliased_workspace, true),
+            (&unbounded_future, false),
+            (&overflowing, false),
+        ];
+        for (path, expected_result) in cases {
+            let actual = native_session_file_matches_launch_filters(
+                path,
+                &AgentType::Codex,
+                &expected,
+                cutoff,
+            );
+            log.append(format!("path={} accepted={actual}", path.display()))?;
+            anyhow::ensure!(
+                actual == expected_result,
+                "ownership filter unexpectedly accepted {}: {actual}; {}",
+                path.display(),
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grok_uuid_v7_path_proves_session_time_without_filesystem_timestamps() -> Result<()> {
+        let log = RecorderIngestTestLog::new("grok-uuid-v7-path-proves-session-time")?;
+        let temp = tempfile::TempDir::new().context("create Grok ownership fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create Grok workspace")?;
+        let cutoff = SystemTime::now();
+        let encoded_cwd = workspace.display().to_string().replace('/', "%2F");
+        let valid = temp
+            .path()
+            .join(&encoded_cwd)
+            .join(uuid::Uuid::now_v7().to_string())
+            .join("chat_history.jsonl");
+        std::fs::create_dir_all(valid.parent().context("valid Grok parent")?)?;
+        std::fs::write(&valid, "{}\n")?;
+        let invalid = temp
+            .path()
+            .join(encoded_cwd)
+            .join("not-a-time-bearing-session-id")
+            .join("chat_history.jsonl");
+        std::fs::create_dir_all(invalid.parent().context("invalid Grok parent")?)?;
+        std::fs::write(&invalid, "{}\n")?;
+        let wrong_uuid_version = invalid
+            .parent()
+            .and_then(Path::parent)
+            .context("encoded Grok cwd parent")?
+            .join("f47ac10b-58cc-11cf-a447-001122334455")
+            .join("chat_history.jsonl");
+        std::fs::create_dir_all(wrong_uuid_version.parent().context("wrong-version Grok parent")?)?;
+        std::fs::write(&wrong_uuid_version, "{}\n")?;
+
+        let valid_metadata =
+            native_session_file_matching_metadata(&valid, &AgentType::Grok, &workspace, cutoff);
+        let invalid_metadata =
+            native_session_file_matching_metadata(&invalid, &AgentType::Grok, &workspace, cutoff);
+        let wrong_version_metadata = native_session_file_matching_metadata(
+            &wrong_uuid_version,
+            &AgentType::Grok,
+            &workspace,
+            cutoff,
+        );
+        log.append(format!(
+            "valid={valid_metadata:?} invalid={invalid_metadata:?} wrong_version={wrong_version_metadata:?}"
+        ))?;
+        anyhow::ensure!(
+            valid_metadata.is_some(),
+            "a production UUIDv7 Grok session was not attributable; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            invalid_metadata.is_none() && wrong_version_metadata.is_none(),
+            "a Grok path without a production UUIDv7 session ID was accepted; {}",
+            log.failure_hint()
+        );
         log.append("result=ok")?;
         Ok(())
     }

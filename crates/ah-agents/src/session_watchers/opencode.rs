@@ -437,6 +437,21 @@ impl OpenCodeSessionWatcher {
     /// The file does not need to exist when the watcher is created. The
     /// watcher will wait for the file to be created if it doesn't exist.
     pub fn new(session_path: PathBuf) -> Self {
+        Self::new_with_session_id(session_path, None)
+    }
+
+    /// Create a watcher pinned to one session in a shared SQLite store.
+    ///
+    /// OpenCode's stable format keeps all sessions in `opencode.db`. Callers
+    /// that have established launch ownership must pass the proven session ID
+    /// so polling cannot switch to a concurrently updated session. The ID is
+    /// also harmless for the older per-session formats, which derive their
+    /// identity from the session file itself.
+    pub fn new_pinned(session_path: PathBuf, session_id: String) -> Self {
+        Self::new_with_session_id(session_path, Some(session_id))
+    }
+
+    fn new_with_session_id(session_path: PathBuf, session_id: Option<String>) -> Self {
         // Derive the storage base from the session path. OpenCode 1.1.x uses
         // .../storage/session/{projectID}/ses_*.json, while 1.2.x stores events
         // in .../opencode/*.db. SQLite paths do not use `storage_base`.
@@ -460,7 +475,7 @@ impl OpenCodeSessionWatcher {
         Self {
             session_path,
             storage_base,
-            session_id: None,
+            session_id,
             running: Arc::new(AtomicBool::new(false)),
             progress: WatchProgress::default(),
             shutdown_tx: None,
@@ -1036,6 +1051,7 @@ impl OpenCodeSessionWatcher {
 
     fn read_latest_sqlite_events(
         db_path: &Path,
+        pinned_session_id: Option<&str>,
         seen_parts: &mut HashSet<String>,
         start_from_end: bool,
         event_index: &mut u64,
@@ -1043,14 +1059,17 @@ impl OpenCodeSessionWatcher {
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
-        let session_id = match conn.query_row(
-            "SELECT id FROM session ORDER BY time_updated DESC, time_created DESC, id DESC LIMIT 1",
-            [],
-            |row| row.get::<_, String>(0),
-        ) {
-            Ok(session_id) => session_id,
-            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Vec::new()),
-            Err(e) => return Err(SessionWatcherError::Io(std::io::Error::other(e))),
+        let session_id = match pinned_session_id {
+            Some(session_id) => session_id.to_owned(),
+            None => match conn.query_row(
+                "SELECT id FROM session ORDER BY time_updated DESC, time_created DESC, id DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(session_id) => session_id,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Vec::new()),
+                Err(e) => return Err(SessionWatcherError::Io(std::io::Error::other(e))),
+            },
         };
 
         let mut message_stmt = conn
@@ -1137,6 +1156,7 @@ impl OpenCodeSessionWatcher {
 
     async fn watch_loop_sqlite(
         db_path: PathBuf,
+        pinned_session_id: Option<String>,
         running: Arc<AtomicBool>,
         progress: WatchProgress,
         event_tx: mpsc::Sender<SessionFileEvent>,
@@ -1169,6 +1189,7 @@ impl OpenCodeSessionWatcher {
             let skip_existing = start_from_end && first_read;
             match Self::read_latest_sqlite_events(
                 &db_path,
+                pinned_session_id.as_deref(),
                 &mut seen_parts,
                 skip_existing,
                 &mut event_index,
@@ -1483,6 +1504,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
 
         let session_path = self.session_path.clone();
         let storage_base = self.storage_base.clone();
+        let session_id = self.session_id.clone();
         let running = self.running.clone();
         let progress = self.progress.clone();
 
@@ -1501,6 +1523,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
             tokio::spawn(async move {
                 Self::watch_loop_sqlite(
                     session_path,
+                    session_id,
                     running,
                     progress,
                     event_tx,
@@ -2175,6 +2198,78 @@ mod tests {
         );
 
         watcher.stop().await.expect("Failed to stop");
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_watcher_pins_session_across_concurrent_updates() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        let conn = Connection::open(&db_path).expect("open sqlite db for foreign session");
+        conn.execute(
+            "INSERT INTO session (id, time_created, time_updated) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["ses_foreign", 100_i64, 100_i64],
+        )
+        .expect("insert newer foreign session");
+        conn.execute(
+            "INSERT INTO message (id, session_id, data, time_created) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                "msg_foreign",
+                "ses_foreign",
+                serde_json::json!({"role": "user"}).to_string(),
+                100_i64
+            ],
+        )
+        .expect("insert foreign message");
+        conn.execute(
+            "INSERT INTO part (id, session_id, message_id, data, time_created) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "prt_foreign",
+                "ses_foreign",
+                "msg_foreign",
+                serde_json::json!({
+                    "id": "prt_foreign",
+                    "type": "text",
+                    "text": "FOREIGN_SQLITE_SENTINEL"
+                })
+                .to_string(),
+                100_i64
+            ],
+        )
+        .expect("insert foreign part");
+        drop(conn);
+
+        let mut watcher = OpenCodeSessionWatcher::new_pinned(db_path, "ses_sqlite".to_string());
+        let mut rx = watcher.start(false).await.expect("start pinned watcher");
+        let mut events = Vec::new();
+        while events.len() < 2 {
+            events.push(
+                timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("pinned watcher timeout")
+                    .expect("pinned watcher channel closed"),
+            );
+        }
+        write_test_log(
+            "test_sqlite_watcher_pins_session_across_concurrent_updates",
+            &format!("events={events:#?}"),
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.entry_type,
+                SessionEntryType::UserMessage { content }
+                    if content == "Create a helper module"
+            )),
+            "pinned watcher lost its target session: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| !event
+                .raw_json
+                .as_deref()
+                .is_some_and(|raw| raw.contains("FOREIGN_SQLITE_SENTINEL"))),
+            "pinned watcher switched to the newer foreign session: {events:?}"
+        );
+
+        watcher.stop().await.expect("stop pinned watcher");
     }
 
     #[test]
