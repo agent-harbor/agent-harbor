@@ -39,7 +39,7 @@ planWorkflow.addArgument('goal', 'Goal description');
 
 const args = planWorkflow.parse(process.argv);
 
-let forwardedArgs = [];
+const forwardedArgs = [];
 if (args.fromSpec) forwardedArgs.push(`--from-spec=${args.fromSpec}`);
 if (args.fromFeatures) forwardedArgs.push(`--from-features=${args.fromFeatures}`);
 if (args.output) forwardedArgs.push(`--output=${args.output}`);
@@ -54,8 +54,12 @@ if (args.allowLogin) forwardedArgs.push(`--allow-login`);
 if (args.browserProfile) forwardedArgs.push(`--browser-profile=${args.browserProfile}`);
 if (args.timeout) forwardedArgs.push(`--timeout=${args.timeout}`);
 if (args.parallelTracks) forwardedArgs.push(`--parallel-tracks`);
-if (args.tracks && args.tracks.length > 0) {
-  args.tracks.forEach((t: string) => forwardedArgs.push(`--tracks=${t}`));
+if (args.tracks) {
+  if (Array.isArray(args.tracks)) {
+    args.tracks.forEach((t: string) => forwardedArgs.push(`--tracks=${t}`));
+  } else {
+    forwardedArgs.push(`--tracks=${args.tracks}`);
+  }
 }
 if (args.stream) forwardedArgs.push(`--stream`);
 if (args.noStream) forwardedArgs.push(`--no-stream`);
@@ -78,7 +82,7 @@ if (args.goal) {
   // If it's an array of positional args, join them.
   // In commander, defined arguments are passed directly. Wait, I should just take `process.argv.slice(2)` and grab trailing strings.
   // Actually, commander gives `args.goal`.
-  let goal = Array.isArray(args.goal) ? args.goal.join(' ') : args.goal;
+  const goal = Array.isArray(args.goal) ? args.goal.join(' ') : args.goal;
   forwardedArgs.push(`"${goal.replace(/"/g, '\\"')}"`);
 }
 
