@@ -1967,10 +1967,10 @@ fn merge_session_event_sources(
     ahr_events: Vec<SessionEvent>,
 ) -> Vec<SessionEvent> {
     if sql_events.is_empty() {
-        return ahr_events;
+        return chronologically_sorted_session_events(ahr_events);
     }
     if ahr_events.is_empty() {
-        return sql_events;
+        return chronologically_sorted_session_events(sql_events);
     }
 
     let mut sql_status_counts = status_counts(&sql_events);
@@ -1997,7 +1997,15 @@ fn merge_session_event_sources(
         }
         merged.push(event);
     }
-    merged
+    chronologically_sorted_session_events(merged)
+}
+
+fn chronologically_sorted_session_events(mut events: Vec<SessionEvent>) -> Vec<SessionEvent> {
+    // `sort_by_key` is stable, so events with identical timestamps retain their
+    // durable source order while mixed SQL/AHR history satisfies the REST
+    // contract's timestamp ordering requirement.
+    events.sort_by_key(SessionEvent::timestamp);
+    events
 }
 
 fn status_counts(events: &[SessionEvent]) -> Vec<(SessionStatus, usize)> {
@@ -9527,6 +9535,36 @@ mod tests {
         assert!(
             merged.contains(&running) && merged.contains(&uploaded),
             "merged event set must preserve both status and uploaded activity; log={}; merged={merged:?}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn mixed_sql_and_ahr_events_are_replayed_in_timestamp_order() {
+        let log_path = create_test_log("mixed-sql-and-ahr-events-timestamp-order");
+        let running = SessionEvent::status(SessionStatus::Running, 1_700_000_002_000);
+        let earlier_upload = SessionEvent::log(
+            SessionLogLevel::Info,
+            "uploaded before the durable status".to_string(),
+            None,
+            1_700_000_001_000,
+        );
+        let completed = SessionEvent::status(SessionStatus::Completed, 1_700_000_003_000);
+
+        let merged = merge_session_event_sources(
+            vec![running.clone()],
+            vec![earlier_upload.clone(), completed.clone()],
+        );
+
+        assert_eq!(
+            merged,
+            vec![earlier_upload, running, completed],
+            "mixed durable sources must replay in stable timestamp order; log={}",
+            log_path.display()
+        );
+        assert!(
+            merged.windows(2).all(|window| window[0].timestamp() <= window[1].timestamp()),
+            "mixed durable history contains a timestamp inversion; log={}; merged={merged:?}",
             log_path.display()
         );
     }
