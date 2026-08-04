@@ -1045,9 +1045,9 @@ fn qwen_adapts_across_sizes() {
 // structured-question recognizer that detects a faithfully-rendered question
 // frame (Codex/Claude/Gemini, and the Gemini-lineage Qwen), OR it is honestly
 // marked as having NO native-TUI structured-question surface (Grok/OpenCode ask
-// over a tool result, Goose via a schema-form elicitation, Copilot/Cursor/Amp
-// via an approval gate only) — in which case `recognize` returns `None`. No
-// agent is silently skipped and none is faked.
+// over a tool result, Goose via a schema-form elicitation, and
+// Copilot/Cursor/Amp/AntiGravity via an approval gate only) — in which case a
+// structured choice is not fabricated. No agent is silently skipped.
 // ---------------------------------------------------------------------------
 
 /// The native-TUI recognizer verdict for one agent (M13, full supported set).
@@ -1124,6 +1124,12 @@ fn test_native_tui_recognizer_per_supported_agent() {
         ),
         (
             QuestionAgent::Amp,
+            ApprovalPromptOnly,
+            codex_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::AntiGravity,
             ApprovalPromptOnly,
             codex_frame,
             confirm_frame,

@@ -238,8 +238,8 @@ pub const MODES: &[AgentModeDescriptor] = &[
             transports: &[QuestionTransport::Native, QuestionTransport::Acp],
         },
     },
-    // ---- Copilot / Cursor / Amp: single default mode, approval-gate consent
-    // surface, NO structured question tool.
+    // ---- Copilot / Cursor / Amp / AntiGravity: single default mode,
+    // approval-gate consent surface, NO structured question tool.
     AgentModeDescriptor {
         agent: QuestionAgent::Copilot,
         versions: VersionScope::Any,
@@ -268,6 +268,19 @@ pub const MODES: &[AgentModeDescriptor] = &[
     },
     AgentModeDescriptor {
         agent: QuestionAgent::Amp,
+        versions: VersionScope::Any,
+        mode_id: DEFAULT_MODE,
+        native_name: "default",
+        entry: None,
+        facets: ModeFacets {
+            question_available: false,
+            tools: &[],
+            approval: ApprovalBehavior::PromptsForApproval,
+            transports: &[QuestionTransport::Native],
+        },
+    },
+    AgentModeDescriptor {
+        agent: QuestionAgent::AntiGravity,
         versions: VersionScope::Any,
         mode_id: DEFAULT_MODE,
         native_name: "default",
