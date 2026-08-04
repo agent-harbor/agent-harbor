@@ -43,7 +43,6 @@ use async_trait::async_trait;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use tokio::process::Command;
 use tracing::{debug, info};
 
 /// Credential paths for OpenCode.
@@ -408,7 +407,7 @@ impl AgentExecutor for OpenCode {
         debug!("Detecting OpenCode version");
 
         let output =
-            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {
@@ -464,7 +463,7 @@ impl AgentExecutor for OpenCode {
             self.install_snapshot_plugin(&config.working_dir, &full_snapshot_cmd).await?;
         }
 
-        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
         let non_interactive = config.output_config.non_interactive || !config.interactive;
 
@@ -739,6 +738,7 @@ impl AgentExecutor for OpenCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::process::Command;
     use ah_domain_types::{AgentOutputConfig, AgentUiStyle, OutputFormat};
     use tempfile::TempDir;
 

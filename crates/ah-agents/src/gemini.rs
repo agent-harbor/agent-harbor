@@ -597,7 +597,7 @@ impl AgentExecutor for GeminiAgent {
         debug!("Detecting Gemini CLI version");
 
         let output =
-            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {
@@ -689,10 +689,18 @@ impl AgentExecutor for GeminiAgent {
         // In host-home mode config.home_dir is the caller's real HOME.
         let auth_type = self.get_auth_type(&config.home_dir).await?;
 
-        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
         if using_custom_home {
             cmd.env("HOME", &config.home_dir);
+            // Gemini CLI is a Node program, and Node's `os.homedir()` reads
+            // USERPROFILE on Windows — HOME alone leaves it reading the real
+            // user's `%USERPROFILE%\.gemini\settings.json` instead of the
+            // isolated one `setup_onboarding_skip` just wrote, so it aborts with
+            // "Invalid auth method selected" (and leaks state into the developer's
+            // home). Every other agent launcher here already publishes both; this
+            // one did not. Mirrors `QwenAgent::prepare_launch`.
+            cmd.env("USERPROFILE", &config.home_dir);
         }
 
         if !config.interactive {
@@ -943,7 +951,7 @@ impl CredentialAcquirer for GeminiAgent {
         // browser when this selected type has no valid cached credentials.
         self.setup_onboarding_skip(home_dir, home_dir, Some("oauth-personal")).await?;
 
-        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
         cmd.env("HOME", home_dir);
         cmd.env("USERPROFILE", home_dir);
         cmd.current_dir(home_dir);
@@ -2297,6 +2305,51 @@ mod tests {
         assert_eq!(
             envs.get("GEMINI_CLI_TRUST_WORKSPACE").map(String::as_str),
             Some("true")
+        );
+    }
+
+    /// REGRESSION: an isolated HOME must be published to the Gemini child under
+    /// BOTH `HOME` and `USERPROFILE`. Gemini CLI is a Node program and Node's
+    /// `os.homedir()` reads `USERPROFILE` on Windows, so publishing only `HOME`
+    /// left it reading the developer's real `~/.gemini/settings.json` and dying
+    /// with "Invalid auth method selected" — which is how every per-version
+    /// gemini record-matrix cell failed on Windows.
+    #[tokio::test]
+    async fn test_prepare_launch_isolates_home_under_both_windows_and_unix_vars() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .working_dir(temp_dir.path())
+            .prompt("test prompt")
+            .interactive(false);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let envs: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|value| {
+                    (
+                        key.to_string_lossy().to_string(),
+                        value.to_string_lossy().to_string(),
+                    )
+                })
+            })
+            .collect();
+
+        let expected = home_dir.to_string_lossy().to_string();
+        assert_eq!(
+            envs.get("HOME").map(String::as_str),
+            Some(expected.as_str()),
+            "isolated HOME must be published to the gemini child"
+        );
+        assert_eq!(
+            envs.get("USERPROFILE").map(String::as_str),
+            Some(expected.as_str()),
+            "isolated HOME must ALSO be published as USERPROFILE — Node's \
+             os.homedir() reads USERPROFILE on Windows"
         );
     }
 

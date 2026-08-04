@@ -2982,10 +2982,33 @@ async fn run_native_tui_question_latest_for_install(
 
     let agent = agent_type_for_slug(agent_slug);
     let install_path = PathBuf::from(install_dir);
-    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+    let launch = acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install(
         &install_path,
         agent.binary_name(),
     )?;
+    // This arm pins the build by PATH-prepending the resolved binary's PARENT
+    // directory (`NativeTuiHarness::agent_binary_override`), because the
+    // recorder re-resolves the agent by NAME inside `sh -c`. That channel can
+    // carry a directory but not an argument prefix, so a node-wrapped npm
+    // install (`node <js-entry>`) cannot be expressed here: PATH-prepending
+    // node's own directory would pin the wrong program entirely. Fail loudly
+    // rather than silently dropping `prefix_args` and pinning nothing.
+    //
+    // Unreachable today: this arm is Unix-only (PTY) and every Unix install
+    // layout resolves to a native binary — the npm shim-only layout is the
+    // Windows DIY sync. If a Unix npm install ever appears, teach the harness
+    // to pin by directory (`node_modules/.bin`, where npm's shim IS a real
+    // executable script on Unix) instead of relaxing this check.
+    if launch.is_node_wrapped() {
+        anyhow::bail!(
+            "native-TUI latest-version matrix cannot pin {agent_slug} {version}: {} resolved to a \
+             node-wrapped npm install ({}), and the recorder pins builds by PATH-prepending a \
+             single binary's directory, which cannot express an argument prefix",
+            install_path.display(),
+            launch.describe(),
+        );
+    }
+    let binary = launch.program.clone();
     info!(
         agent_slug,
         version,

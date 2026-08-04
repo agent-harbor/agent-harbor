@@ -42,7 +42,7 @@
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
-use acp_client_runs_scenario::version_matrix::agent_archive_dir_for;
+use acp_client_runs_scenario::version_matrix::{ResolvedAgentLaunch, agent_archive_dir_for};
 use ah_agents::session_watchers::{GrokSessionWatcher, SessionEntryType, SessionFileEvent};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
@@ -2036,15 +2036,20 @@ struct AgreementTestConfig {
     api_style: LlmApiStyle,
     /// Agent type for the proxy's --agent-type flag.
     proxy_agent_type: AgentType,
-    /// Multi-Version-Agent-Compatibility M4: absolute path to a specific
-    /// agent CLI binary. When `Some`, it is published to the spawned
-    /// agent's environment via `AH_CLAUDE_BINARY` / `AH_CODEX_BINARY` so
+    /// Multi-Version-Agent-Compatibility M4: how to launch a specific agent
+    /// CLI build. When `Some`, its
+    /// [`ResolvedAgentLaunch::single_program_path`] is published to the spawned
+    /// agent's environment via `AH_CLAUDE_BINARY` / `AH_CODEX_BINARY` / … so
     /// `resolve_preferred_binary` picks this version regardless of PATH
     /// ordering. `None` reverts to whatever `which::which` resolves — the
     /// pre-M4 default and the current fallback path when neither
     /// `AH_INSTALLED_CLAUDE_CODE_VERSIONS` nor
     /// `AH_INSTALLED_CODEX_VERSIONS` is populated by the DIY / Nix shell.
-    agent_binary_path: Option<PathBuf>,
+    ///
+    /// NOTE: this arm pins the build through a product ENV VAR rather than
+    /// spawning the agent itself, so it is the one launch channel that cannot
+    /// carry a node-wrap's argument prefix — see `single_program_path`.
+    agent_launch: Option<ResolvedAgentLaunch>,
     /// M4: absolute path to `agent-requests/<tool>/<version>/`, the
     /// recorded scenario baseline the running agent build is expected to
     /// agree with. Verified for existence (specifically `tools.json`)
@@ -2078,7 +2083,7 @@ impl AgreementTestConfig {
             agreement_basis: AgreementBasis::NativeFile,
             api_style,
             proxy_agent_type,
-            agent_binary_path: None,
+            agent_launch: None,
             agent_archive_dir: None,
             agent_version: None,
         }
@@ -2116,13 +2121,13 @@ impl AgreementTestConfig {
 /// 9. Compare user messages
 async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<()> {
     init_tracing();
-    match (&config.agent_version, &config.agent_binary_path) {
-        (Some(ver), Some(bin)) => {
+    match (&config.agent_version, &config.agent_launch) {
+        (Some(ver), Some(launch)) => {
             tracing::info!(
                 "Test: session_file_ahr_agreement_{} (agent version {}, binary {})",
                 config.name,
                 ver,
-                bin.display(),
+                launch.describe(),
             );
         }
         _ => {
@@ -2289,7 +2294,15 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     // PATH ordering (which may still point at the pinned "current" shim)
     // does not decide which claude / codex build the matrix cell runs
     // against.
-    if let Some(binary_path) = config.agent_binary_path.as_deref() {
+    //
+    // The env var carries ONE program path and no argument prefix, so an npm
+    // install (gemini / qwen / copilot on the DIY Windows sync) is pinned via
+    // `single_program_path()` — the `node_modules/.bin/<tool>` launcher shim —
+    // rather than the exact `node <js-entry>` node-wrap the direct-spawn arms
+    // use. See `ResolvedAgentLaunch::single_program_path` for why and for the
+    // multi-line-argument limitation that comes with the shim.
+    if let Some(launch) = config.agent_launch.as_ref() {
+        let binary_path = launch.single_program_path();
         let override_var = match config.software {
             AgentSoftware::Claude => Some("AH_CLAUDE_BINARY"),
             AgentSoftware::Codex => Some("AH_CODEX_BINARY"),
@@ -2313,7 +2326,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             );
         } else {
             tracing::warn!(
-                "[{}] M4: agent_binary_path is set but software {:?} has no binary-override env var",
+                "[{}] M4: agent_launch is set but software {:?} has no binary-override env var",
                 config.name,
                 config.software,
             );
@@ -2883,12 +2896,26 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             }
         }
         AgentSoftware::Goose => {
-            // Goose (1.2x+): $AH_HOME/agents/goose/.local/share/goose/sessions/sessions.db
-            // (a SQLite session store; the reverse-engineered JSONL format is
-            // obsolete for current releases). The agreement harness sets
-            // AH_PRESERVE_NATIVE_SESSION_FILES so `goose run` persists the store
-            // rather than passing `--no-session`.
-            let goose_sessions = native_home_dir.join(".local/share/goose/sessions");
+            // Goose (1.2x+) keeps a SQLite session store (the reverse-engineered
+            // JSONL format is obsolete for current releases). The agreement
+            // harness sets AH_PRESERVE_NATIVE_SESSION_FILES so `goose run`
+            // persists the store rather than passing `--no-session`.
+            //
+            // The store's location is PLATFORM-SPECIFIC because goose resolves
+            // its data dir through `etcetera`:
+            //   * unix:    <home>/.local/share/goose/sessions/sessions.db (XDG)
+            //   * windows: <home>/AppData/Roaming/Block/goose/data/sessions/
+            //              sessions.db (the WINDOWS strategy, which ignores
+            //              XDG_DATA_HOME entirely)
+            // Same layout the resume arm pins via `goose_sessions_db_path` in
+            // tests/resume_from_ahr_matrix.rs; `GooseAgent::prepare_launch`
+            // redirects APPDATA/LOCALAPPDATA into the isolated home so the store
+            // lands there instead of in the invoking user's real profile.
+            let goose_sessions = if cfg!(windows) {
+                native_home_dir.join("AppData/Roaming/Block/goose/data/sessions")
+            } else {
+                native_home_dir.join(".local/share/goose/sessions")
+            };
             let db_files = find_files_with_suffix(&goose_sessions, "sessions.db");
             tracing::info!(
                 "[{}] Found {} Goose sessions.db file(s) under {}",
@@ -4717,76 +4744,21 @@ fn workspace_root() -> PathBuf {
 }
 
 #[allow(dead_code)]
-/// Locate the agent CLI inside an install directory published by
-/// `AH_INSTALLED_*_VERSIONS`. On Windows the DIY sync currently stores
-/// the raw release archive contents (e.g. `claude.exe` or
-/// `codex-x86_64-pc-windows-msvc.exe`); on POSIX / Nix the shape is
-/// typically `<dir>/bin/<name>`. We try the well-known layouts in order
-/// and finally scan for a triple-suffixed binary before giving up.
-fn resolve_agent_binary_in_install(install_dir: &Path, tool: &str) -> Result<PathBuf> {
-    let ext_variants: &[&str] = if cfg!(windows) {
-        &[".exe", ""]
-    } else {
-        &["", ".exe"]
-    };
-
-    let mut tried: Vec<PathBuf> = Vec::new();
-    let mut probe = |candidate: PathBuf| -> Option<PathBuf> {
-        if candidate.exists() && candidate.is_file() {
-            Some(candidate)
-        } else {
-            tried.push(candidate);
-            None
-        }
-    };
-
-    for ext in ext_variants {
-        if let Some(hit) = probe(install_dir.join(format!("{tool}{ext}"))) {
-            return Ok(hit);
-        }
-        if let Some(hit) = probe(install_dir.join("bin").join(format!("{tool}{ext}"))) {
-            return Ok(hit);
-        }
-    }
-
-    // Codex Windows raw archive layout: `codex-<target-triple>.exe` (e.g.
-    // `codex-x86_64-pc-windows-msvc.exe`). Match any file with the tool as
-    // a `codex-` / `claude-` prefix and a well-formed target-triple suffix,
-    // so we skip sibling helpers (`codex-command-runner`,
-    // `codex-windows-sandbox-setup`) that also share the prefix but lack
-    // the architecture leader.
-    if let Ok(entries) = std::fs::read_dir(install_dir) {
-        let prefix = format!("{tool}-");
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let stem = name.strip_suffix(".exe").unwrap_or(name);
-            if !stem.starts_with(&prefix) {
-                continue;
-            }
-            let suffix = &stem[prefix.len()..];
-            // A real target triple starts with an architecture token. This
-            // list mirrors the architectures the upstream codex release
-            // pipeline actually publishes; extend when a new one appears.
-            let looks_like_triple = ["x86_64-", "aarch64-", "arm64-", "i686-", "riscv64-"]
-                .iter()
-                .any(|arch_prefix| suffix.starts_with(arch_prefix));
-            if !looks_like_triple {
-                continue;
-            }
-            if path.is_file() {
-                return Ok(path);
-            }
-        }
-    }
-
-    anyhow::bail!(
-        "no {tool} binary found under {}. Tried: {:?}",
-        install_dir.display(),
-        tried,
-    );
+/// Resolve how to launch the agent CLI inside an install directory published by
+/// `AH_INSTALLED_*_VERSIONS`, delegating to the ONE shared resolver
+/// ([`acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install`])
+/// that every version-matrix arm uses.
+///
+/// This file used to carry a private native-only copy of that resolver. It
+/// silently fell behind the shared one and therefore could not see the DIY-sync
+/// Windows layouts the shared resolver already handled — `goose-package/` and
+/// the npm installs (gemini / qwen / copilot), whose install dir holds no
+/// executable at all, only `package.json` + `node_modules/`. That duplication
+/// cost 63 matrix cells (copilot 23, qwen 21, gemini 11, goose 8) an
+/// "no <tool> binary found under …" hard failure. Do not re-introduce a local
+/// probe here: extend the shared resolver instead.
+fn resolve_agent_launch_in_install(install_dir: &Path, tool: &str) -> Result<ResolvedAgentLaunch> {
+    acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install(install_dir, tool)
 }
 
 /// Change-point archive resolution tests (Multi-Version-Agent-Compatibility).
@@ -4984,7 +4956,7 @@ mod change_point_resolution_tests {
 #[allow(dead_code)]
 async fn run_claude_code_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = resolve_agent_binary_in_install(&install_path, "claude")?;
+    let launch = resolve_agent_launch_in_install(&install_path, "claude")?;
     let archive_dir = agent_archive_dir_for("claude-code", version);
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "claude_code",
@@ -4993,7 +4965,7 @@ async fn run_claude_code_agreement_for_install(version: &str, install_dir: &str)
         agreement_basis: AgreementBasis::NativeFile,
         api_style: LlmApiStyle::Anthropic,
         proxy_agent_type: AgentType::ClaudeCode,
-        agent_binary_path: Some(binary),
+        agent_launch: Some(launch),
         agent_archive_dir: Some(archive_dir),
         agent_version: Some(version.to_string()),
     })
@@ -5003,7 +4975,7 @@ async fn run_claude_code_agreement_for_install(version: &str, install_dir: &str)
 #[allow(dead_code)]
 async fn run_codex_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = resolve_agent_binary_in_install(&install_path, "codex")?;
+    let launch = resolve_agent_launch_in_install(&install_path, "codex")?;
     let archive_dir = agent_archive_dir_for("codex", version);
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "codex",
@@ -5012,7 +4984,7 @@ async fn run_codex_agreement_for_install(version: &str, install_dir: &str) -> Re
         agreement_basis: AgreementBasis::NativeFile,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Codex,
-        agent_binary_path: Some(binary),
+        agent_launch: Some(launch),
         agent_archive_dir: Some(archive_dir),
         agent_version: Some(version.to_string()),
     })
@@ -5041,7 +5013,7 @@ async fn run_claude_code_agreement_via_which(env_var: &str) -> Result<()> {
         agreement_basis: AgreementBasis::NativeFile,
         api_style: LlmApiStyle::Anthropic,
         proxy_agent_type: AgentType::ClaudeCode,
-        agent_binary_path: None,
+        agent_launch: None,
         agent_archive_dir: None,
         agent_version: None,
     })
@@ -5070,7 +5042,7 @@ async fn run_codex_agreement_via_which(env_var: &str) -> Result<()> {
         agreement_basis: AgreementBasis::NativeFile,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Codex,
-        agent_binary_path: None,
+        agent_launch: None,
         agent_archive_dir: None,
         agent_version: None,
     })
@@ -5100,7 +5072,7 @@ mod session_file_agreement_codex {
 #[allow(dead_code)]
 async fn run_opencode_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = resolve_agent_binary_in_install(&install_path, "opencode")?;
+    let launch = resolve_agent_launch_in_install(&install_path, "opencode")?;
     let archive_dir = agent_archive_dir_for("opencode", version);
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "opencode",
@@ -5109,7 +5081,7 @@ async fn run_opencode_agreement_for_install(version: &str, install_dir: &str) ->
         agreement_basis: AgreementBasis::NativeFile,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::OpenCode,
-        agent_binary_path: Some(binary),
+        agent_launch: Some(launch),
         agent_archive_dir: Some(archive_dir),
         agent_version: Some(version.to_string()),
     })
@@ -5156,7 +5128,7 @@ mod session_file_agreement_opencode {
 #[allow(dead_code)]
 async fn run_goose_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = resolve_agent_binary_in_install(&install_path, "goose")?;
+    let launch = resolve_agent_launch_in_install(&install_path, "goose")?;
     let archive_dir = agent_archive_dir_for("goose", version);
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "goose",
@@ -5165,7 +5137,7 @@ async fn run_goose_agreement_for_install(version: &str, install_dir: &str) -> Re
         agreement_basis: AgreementBasis::NativeFile,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Goose,
-        agent_binary_path: Some(binary),
+        agent_launch: Some(launch),
         agent_archive_dir: Some(archive_dir),
         agent_version: Some(version.to_string()),
     })
@@ -5215,7 +5187,7 @@ mod session_file_agreement_goose {
 #[allow(dead_code)]
 async fn run_gemini_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = resolve_agent_binary_in_install(&install_path, "gemini")?;
+    let launch = resolve_agent_launch_in_install(&install_path, "gemini")?;
     let archive_dir = agent_archive_dir_for("gemini", version);
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "gemini",
@@ -5224,7 +5196,7 @@ async fn run_gemini_agreement_for_install(version: &str, install_dir: &str) -> R
         agreement_basis: AgreementBasis::ScenarioExpectation,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Gemini,
-        agent_binary_path: Some(binary),
+        agent_launch: Some(launch),
         agent_archive_dir: Some(archive_dir),
         agent_version: Some(version.to_string()),
     })
@@ -5253,7 +5225,7 @@ async fn run_gemini_agreement_via_which(env_var: &str) -> Result<()> {
         agreement_basis: AgreementBasis::ScenarioExpectation,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Gemini,
-        agent_binary_path: None,
+        agent_launch: None,
         agent_archive_dir: None,
         agent_version: None,
     })
@@ -5280,7 +5252,7 @@ mod session_file_agreement_gemini {
 #[allow(dead_code)]
 async fn run_qwen_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = resolve_agent_binary_in_install(&install_path, "qwen")?;
+    let launch = resolve_agent_launch_in_install(&install_path, "qwen")?;
     let archive_dir = agent_archive_dir_for("qwen", version);
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "qwen",
@@ -5289,7 +5261,7 @@ async fn run_qwen_agreement_for_install(version: &str, install_dir: &str) -> Res
         agreement_basis: AgreementBasis::ScenarioExpectation,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Qwen,
-        agent_binary_path: Some(binary),
+        agent_launch: Some(launch),
         agent_archive_dir: Some(archive_dir),
         agent_version: Some(version.to_string()),
     })
@@ -5318,7 +5290,7 @@ async fn run_qwen_agreement_via_which(env_var: &str) -> Result<()> {
         agreement_basis: AgreementBasis::ScenarioExpectation,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Qwen,
-        agent_binary_path: None,
+        agent_launch: None,
         agent_archive_dir: None,
         agent_version: None,
     })
@@ -5347,7 +5319,7 @@ mod session_file_agreement_qwen {
 #[allow(dead_code)]
 async fn run_copilot_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = resolve_agent_binary_in_install(&install_path, "copilot")?;
+    let launch = resolve_agent_launch_in_install(&install_path, "copilot")?;
     let archive_dir = agent_archive_dir_for("copilot", version);
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "copilot",
@@ -5356,7 +5328,7 @@ async fn run_copilot_agreement_for_install(version: &str, install_dir: &str) -> 
         agreement_basis: AgreementBasis::ScenarioExpectation,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Copilot,
-        agent_binary_path: Some(binary),
+        agent_launch: Some(launch),
         agent_archive_dir: Some(archive_dir),
         agent_version: Some(version.to_string()),
     })
@@ -5385,7 +5357,7 @@ async fn run_copilot_agreement_via_which(env_var: &str) -> Result<()> {
         agreement_basis: AgreementBasis::ScenarioExpectation,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Copilot,
-        agent_binary_path: None,
+        agent_launch: None,
         agent_archive_dir: None,
         agent_version: None,
     })
@@ -5411,7 +5383,7 @@ mod session_file_agreement_copilot {
 #[allow(dead_code)]
 async fn run_amp_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = resolve_agent_binary_in_install(&install_path, "amp")?;
+    let launch = resolve_agent_launch_in_install(&install_path, "amp")?;
     let archive_dir = agent_archive_dir_for("amp", version);
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "amp",
@@ -5420,7 +5392,7 @@ async fn run_amp_agreement_for_install(version: &str, install_dir: &str) -> Resu
         agreement_basis: AgreementBasis::ScenarioExpectation,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Amp,
-        agent_binary_path: Some(binary),
+        agent_launch: Some(launch),
         agent_archive_dir: Some(archive_dir),
         agent_version: Some(version.to_string()),
     })
@@ -5449,7 +5421,7 @@ async fn run_amp_agreement_via_which(env_var: &str) -> Result<()> {
         agreement_basis: AgreementBasis::ScenarioExpectation,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Amp,
-        agent_binary_path: None,
+        agent_launch: None,
         agent_archive_dir: None,
         agent_version: None,
     })
@@ -5487,7 +5459,7 @@ mod session_file_agreement_amp {
 #[allow(dead_code)]
 async fn run_cursor_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = resolve_agent_binary_in_install(&install_path, "cursor-agent")?;
+    let launch = resolve_agent_launch_in_install(&install_path, "cursor-agent")?;
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "cursor",
         scenario: "cursor_cli_all_events.yaml",
@@ -5495,7 +5467,7 @@ async fn run_cursor_agreement_for_install(version: &str, install_dir: &str) -> R
         agreement_basis: AgreementBasis::ScenarioExpectation,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Cursor,
-        agent_binary_path: Some(binary),
+        agent_launch: Some(launch),
         // Cursor is EXEMPT from the request-archive coverage gate (client-side
         // tool schema; no wire-logged tools request). No archive to locate.
         agent_archive_dir: None,
@@ -5526,7 +5498,7 @@ async fn run_cursor_agreement_via_which(env_var: &str) -> Result<()> {
         agreement_basis: AgreementBasis::ScenarioExpectation,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Cursor,
-        agent_binary_path: None,
+        agent_launch: None,
         agent_archive_dir: None,
         agent_version: None,
     })
@@ -5554,7 +5526,7 @@ mod session_file_agreement_cursor {
 #[allow(dead_code)]
 async fn run_grok_agreement_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = resolve_agent_binary_in_install(&install_path, "grok")?;
+    let launch = resolve_agent_launch_in_install(&install_path, "grok")?;
     let archive_dir = agent_archive_dir_for("grok", version);
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "grok",
@@ -5563,7 +5535,7 @@ async fn run_grok_agreement_for_install(version: &str, install_dir: &str) -> Res
         agreement_basis: AgreementBasis::NativeFile,
         api_style: LlmApiStyle::OpenAi,
         proxy_agent_type: AgentType::Grok,
-        agent_binary_path: Some(binary),
+        agent_launch: Some(launch),
         agent_archive_dir: Some(archive_dir),
         agent_version: Some(version.to_string()),
     })

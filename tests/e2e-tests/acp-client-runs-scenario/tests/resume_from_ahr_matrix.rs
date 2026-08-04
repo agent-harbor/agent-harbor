@@ -2275,7 +2275,12 @@ async fn run_resume_from_ahr_claude_code_via_which(env_var: &str) -> Result<()> 
 
     assert_agent_binary("claude");
     let binary = which::which("claude").context("claude binary not on PATH")?;
-    run_resume_from_ahr_claude_code_impl(binary, None, None).await
+    run_resume_from_ahr_claude_code_impl(
+        acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch::native(binary),
+        None,
+        None,
+    )
+    .await
 }
 
 /// Locate the Codex CLI resolved via `which::which`.
@@ -2293,7 +2298,12 @@ async fn run_resume_from_ahr_codex_via_which(env_var: &str) -> Result<()> {
 
     assert_agent_binary("codex");
     let binary = which::which("codex").context("codex binary not on PATH")?;
-    run_resume_from_ahr_codex_impl(binary, None, None).await
+    run_resume_from_ahr_codex_impl(
+        acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch::native(binary),
+        None,
+        None,
+    )
+    .await
 }
 
 /// Multi-Version-Agent-Compatibility M7 per-install entry point for Claude
@@ -2307,7 +2317,7 @@ async fn run_resume_from_ahr_claude_code_for_install(
     install_dir: &str,
 ) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+    let launch = acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install(
         &install_path,
         "claude",
     )?;
@@ -2315,33 +2325,35 @@ async fn run_resume_from_ahr_claude_code_for_install(
         "claude-code",
         version,
     )?;
-    run_resume_from_ahr_claude_code_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+    run_resume_from_ahr_claude_code_impl(launch, Some(version.to_string()), Some(archive_dir)).await
 }
 
 /// Multi-Version-Agent-Compatibility M7 per-install entry point for Codex.
 #[allow(dead_code)]
 async fn run_resume_from_ahr_codex_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+    let launch = acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install(
         &install_path,
         "codex",
     )?;
     let archive_dir =
         acp_client_runs_scenario::version_matrix::require_agent_archive_dir("codex", version)?;
-    run_resume_from_ahr_codex_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+    run_resume_from_ahr_codex_impl(launch, Some(version.to_string()), Some(archive_dir)).await
 }
 
 /// Level 3 test body: record a session via AHR, generate a Claude Code
 /// native session file, resume Claude Code from it, and verify the first
 /// LLM request contains conversation history from the original recording.
 ///
-/// The `binary` is the Claude Code CLI to spawn — resolved either from a
+/// The `launch` is how to spawn the Claude Code CLI — resolved either from a
 /// per-version install dir (M7 matrix path) or via `which::which` (the
-/// `fallback` sub-test). `version` and `archive_dir` are `Some` on the
-/// matrix path and `None` on the fallback path — they only influence
-/// logging.
+/// `fallback` sub-test). Always spawn it as `launch.program` PLUS
+/// `launch.prefix_args`: dropping the prefix silently breaks npm-installed
+/// agents, whose only launch form is `node <js-entry>`. `version` and
+/// `archive_dir` are `Some` on the matrix path and `None` on the fallback
+/// path — they only influence logging.
 async fn run_resume_from_ahr_claude_code_impl(
-    binary: PathBuf,
+    launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
     version: Option<String>,
     archive_dir: Option<PathBuf>,
 ) -> Result<()> {
@@ -2352,14 +2364,14 @@ async fn run_resume_from_ahr_claude_code_impl(
             tracing::info!(
                 "Test: resume_from_ahr_claude_code (version {}, binary {}, archive {})",
                 ver,
-                binary.display(),
+                launch.describe(),
                 dir.display(),
             );
         }
         _ => {
             tracing::info!(
                 "Test: resume_from_ahr_claude_code (fallback — no per-version binary pinned; binary {})",
-                binary.display(),
+                launch.describe(),
             );
         }
     }
@@ -2465,7 +2477,8 @@ async fn run_resume_from_ahr_claude_code_impl(
 
     // Spawn the resolved Claude binary (per-version install or `which::which`
     // fallback, depending on which caller reached us).
-    let mut cmd = tokio::process::Command::new(&binary);
+    let mut cmd = tokio::process::Command::new(&launch.program);
+    cmd.args(&launch.prefix_args);
     cmd.arg("--resume")
         .arg(&resume_session_id)
         .arg("--print")
@@ -2488,7 +2501,7 @@ async fn run_resume_from_ahr_claude_code_impl(
 
     tracing::info!(
         "Launching: {} --resume {} --print ...",
-        binary.display(),
+        launch.describe(),
         resume_session_id
     );
 
@@ -2561,7 +2574,7 @@ async fn run_resume_from_ahr_claude_code_impl(
 /// rollout session file, resume Codex from it, and verify the first LLM
 /// request contains conversation history from the original recording.
 async fn run_resume_from_ahr_codex_impl(
-    binary: PathBuf,
+    launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
     version: Option<String>,
     archive_dir: Option<PathBuf>,
 ) -> Result<()> {
@@ -2572,14 +2585,14 @@ async fn run_resume_from_ahr_codex_impl(
             tracing::info!(
                 "Test: resume_from_ahr_codex (version {}, binary {}, archive {})",
                 ver,
-                binary.display(),
+                launch.describe(),
                 dir.display(),
             );
         }
         _ => {
             tracing::info!(
                 "Test: resume_from_ahr_codex (fallback — no per-version binary pinned; binary {})",
-                binary.display(),
+                launch.describe(),
             );
         }
     }
@@ -2696,7 +2709,8 @@ async fn run_resume_from_ahr_codex_impl(
     // the native rollout file and sends a continuation prompt to the model.
     // Spawn the resolved Codex binary (per-version install or `which::which`
     // fallback, depending on which caller reached us).
-    let mut cmd = tokio::process::Command::new(&binary);
+    let mut cmd = tokio::process::Command::new(&launch.program);
+    cmd.args(&launch.prefix_args);
     cmd.arg("-c")
         .arg(format!("openai_base_url=\"{}\"", base_url))
         .arg("-c")
@@ -2738,7 +2752,7 @@ async fn run_resume_from_ahr_codex_impl(
 
     tracing::info!(
         "Launching: {} exec resume {} ...",
-        binary.display(),
+        launch.describe(),
         resume_session_id
     );
 
@@ -2979,7 +2993,12 @@ async fn run_resume_from_ahr_goose_via_which(env_var: &str) -> Result<()> {
 
     assert_agent_binary("goose");
     let binary = which::which("goose").context("goose binary not on PATH")?;
-    run_resume_from_ahr_goose_impl(binary, None, None).await
+    run_resume_from_ahr_goose_impl(
+        acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch::native(binary),
+        None,
+        None,
+    )
+    .await
 }
 
 /// SW1 per-install entry point for Goose. Resolves the versioned binary and
@@ -2987,13 +3006,13 @@ async fn run_resume_from_ahr_goose_via_which(env_var: &str) -> Result<()> {
 #[allow(dead_code)]
 async fn run_resume_from_ahr_goose_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+    let launch = acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install(
         &install_path,
         "goose",
     )?;
     let archive_dir =
         acp_client_runs_scenario::version_matrix::require_agent_archive_dir("goose", version)?;
-    run_resume_from_ahr_goose_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+    run_resume_from_ahr_goose_impl(launch, Some(version.to_string()), Some(archive_dir)).await
 }
 
 /// Level 3 test body (SW1): record a session via AHR, synthesize a native goose
@@ -3001,7 +3020,7 @@ async fn run_resume_from_ahr_goose_for_install(version: &str, install_dir: &str)
 /// from it, and verify the first LLM request contains the original conversation
 /// history.
 async fn run_resume_from_ahr_goose_impl(
-    binary: PathBuf,
+    launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
     version: Option<String>,
     archive_dir: Option<PathBuf>,
 ) -> Result<()> {
@@ -3011,12 +3030,12 @@ async fn run_resume_from_ahr_goose_impl(
         (Some(ver), Some(dir)) => tracing::info!(
             "Test: resume_from_ahr_goose (version {}, binary {}, archive {})",
             ver,
-            binary.display(),
+            launch.describe(),
             dir.display(),
         ),
         _ => tracing::info!(
             "Test: resume_from_ahr_goose (fallback — no per-version binary pinned; binary {})",
-            binary.display(),
+            launch.describe(),
         ),
     }
 
@@ -3109,7 +3128,8 @@ async fn run_resume_from_ahr_goose_impl(
     std::fs::create_dir_all(&xdg_config)?;
     std::fs::create_dir_all(&xdg_state)?;
 
-    let mut cmd = tokio::process::Command::new(&binary);
+    let mut cmd = tokio::process::Command::new(&launch.program);
+    cmd.args(&launch.prefix_args);
     cmd.arg("run")
         .arg("--resume")
         .arg("--session-id")
@@ -3150,7 +3170,7 @@ async fn run_resume_from_ahr_goose_impl(
 
     tracing::info!(
         "Launching: {} run --resume --session-id {} ...",
-        binary.display(),
+        launch.describe(),
         resume_session_id
     );
 
@@ -3324,7 +3344,7 @@ fn assert_opencode_db_contains_required_history(db_path: &Path) {
 /// 1.17.x) persists to SQLite but with version-specific migration bookkeeping
 /// (`__drizzle_migrations` vs a `migration` table) and auxiliary tables, so the
 /// only robust way to obtain a resumable schema is to let the binary create it.
-async fn build_opencode_schema_template(binary: &Path) -> Result<Vec<u8>> {
+async fn build_opencode_schema_template(launch: &acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch) -> Result<Vec<u8>> {
     let dir = tempfile::tempdir()?;
     let home = dir.path().join("home");
     let data = home.join(".local/share");
@@ -3339,7 +3359,8 @@ async fn build_opencode_schema_template(binary: &Path) -> Result<Vec<u8>> {
     // without ever completing a request. opencode does NOT exit promptly on a
     // failed connection (it retries), so we poll for the migrated database and
     // then terminate the process rather than waiting for it to exit.
-    let mut cmd = tokio::process::Command::new(binary);
+    let mut cmd = tokio::process::Command::new(&launch.program);
+    cmd.args(&launch.prefix_args);
     cmd.arg("run")
         .arg("-m")
         .arg("openai/gpt-4")
@@ -3428,7 +3449,12 @@ async fn run_resume_from_ahr_opencode_via_which(env_var: &str) -> Result<()> {
 
     assert_agent_binary("opencode");
     let binary = which::which("opencode").context("opencode binary not on PATH")?;
-    run_resume_from_ahr_opencode_impl(binary, None, None).await
+    run_resume_from_ahr_opencode_impl(
+        acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch::native(binary),
+        None,
+        None,
+    )
+    .await
 }
 
 /// SW2 per-install entry point for OpenCode. Resolves the versioned binary and
@@ -3436,13 +3462,13 @@ async fn run_resume_from_ahr_opencode_via_which(env_var: &str) -> Result<()> {
 #[allow(dead_code)]
 async fn run_resume_from_ahr_opencode_for_install(version: &str, install_dir: &str) -> Result<()> {
     let install_path = PathBuf::from(install_dir);
-    let binary = acp_client_runs_scenario::version_matrix::resolve_agent_binary_in_install(
+    let launch = acp_client_runs_scenario::version_matrix::resolve_agent_launch_in_install(
         &install_path,
         "opencode",
     )?;
     let archive_dir =
         acp_client_runs_scenario::version_matrix::require_agent_archive_dir("opencode", version)?;
-    run_resume_from_ahr_opencode_impl(binary, Some(version.to_string()), Some(archive_dir)).await
+    run_resume_from_ahr_opencode_impl(launch, Some(version.to_string()), Some(archive_dir)).await
 }
 
 /// Level 3 test body (SW2): record a session via AHR, synthesize a native
@@ -3450,7 +3476,7 @@ async fn run_resume_from_ahr_opencode_for_install(version: &str, install_dir: &s
 /// off the exact installed binary), resume the real opencode binary from it, and
 /// verify the first LLM request contains the original conversation history.
 async fn run_resume_from_ahr_opencode_impl(
-    binary: PathBuf,
+    launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
     version: Option<String>,
     archive_dir: Option<PathBuf>,
 ) -> Result<()> {
@@ -3460,12 +3486,12 @@ async fn run_resume_from_ahr_opencode_impl(
         (Some(ver), Some(dir)) => tracing::info!(
             "Test: resume_from_ahr_opencode (version {}, binary {}, archive {})",
             ver,
-            binary.display(),
+            launch.describe(),
             dir.display(),
         ),
         _ => tracing::info!(
             "Test: resume_from_ahr_opencode (fallback — no per-version binary pinned; binary {})",
-            binary.display(),
+            launch.describe(),
         ),
     }
 
@@ -3478,7 +3504,7 @@ async fn run_resume_from_ahr_opencode_impl(
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
     // Phase 2a: obtain a version-exact schema template from the real binary.
-    let template_bytes = build_opencode_schema_template(&binary).await?;
+    let template_bytes = build_opencode_schema_template(&launch).await?;
     tracing::info!(
         "Built opencode schema template ({} bytes) from the pinned binary",
         template_bytes.len()
@@ -3579,14 +3605,15 @@ async fn run_resume_from_ahr_opencode_impl(
     writeln!(
         opencode_log,
         "binary={}\nsession={}\nproject={}\nconfig={}\nproxy={base_host}",
-        binary.display(),
+        launch.describe(),
         resume_session_id,
         project_dir.display(),
         opencode_config.display(),
     )?;
     opencode_log.flush()?;
 
-    let mut cmd = tokio::process::Command::new(&binary);
+    let mut cmd = tokio::process::Command::new(&launch.program);
+    cmd.args(&launch.prefix_args);
     cmd.arg("run")
         .arg("--session")
         .arg(&resume_session_id)
@@ -3627,7 +3654,7 @@ async fn run_resume_from_ahr_opencode_impl(
 
     tracing::info!(
         "Launching: {} run --session {} ...",
-        binary.display(),
+        launch.describe(),
         resume_session_id
     );
 

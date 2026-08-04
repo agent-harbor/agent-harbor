@@ -867,7 +867,7 @@ impl CodexAgent {
 
     #[allow(dead_code)] // Retained for potential future use when rollout hooks are re-enabled
     async fn supports_rollout_hook(&self, needs_exec: bool) -> bool {
-        let mut cmd = Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
         if needs_exec {
             cmd.arg("exec");
         }
@@ -1219,7 +1219,7 @@ impl CredentialAcquirer for CodexAgent {
         })?;
 
         // Run `codex login` which handles the OAuth/device auth flow
-        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
         cmd.arg("login");
 
         // Set HOME to the isolated temp directory so auth.json is written there
@@ -1311,7 +1311,7 @@ impl AgentExecutor for CodexAgent {
         debug!("Detecting Codex CLI version");
 
         let output =
-            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {
@@ -1375,7 +1375,7 @@ impl AgentExecutor for CodexAgent {
             explicit_codex_home().unwrap_or_else(|| config.home_dir.join(".codex"))
         };
 
-        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
         // Configure MCP servers if provided. Written into the finalized
         // CODEX_HOME (above) so Extra-contributed servers surface to Codex.

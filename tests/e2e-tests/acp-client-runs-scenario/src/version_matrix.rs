@@ -9,8 +9,9 @@
 //! `AH_INSTALLED_CODEX_VERSIONS`. Both arms need the same three helpers:
 //!
 //! * `workspace_root()` — locate the repo root at test time.
-//! * `resolve_agent_binary_in_install(install_dir, tool)` — find the
-//!   versioned CLI binary under a per-version install dir.
+//! * `resolve_agent_launch_in_install(install_dir, tool)` — find how to LAUNCH
+//!   the versioned CLI under a per-version install dir (native binary, or an
+//!   npm install node-wrapped as `node <js-entry>`).
 //! * `agent_archive_dir_for(tool_slug, version)` — resolve the installed
 //!   version to its recorded schema change-point archive.
 //! * `assert_agent_archive_recorded(tool_slug, version, archive_dir)` — bail
@@ -37,25 +38,6 @@ pub fn workspace_root() -> PathBuf {
         .find(|candidate| candidate.join("Cargo.lock").exists())
         .map(Path::to_path_buf)
         .unwrap_or(manifest_dir)
-}
-
-/// Locate the agent CLI inside an install directory published by
-/// `AH_INSTALLED_*_VERSIONS`. On Windows the DIY sync currently stores the
-/// raw release archive contents (e.g. `claude.exe` or
-/// `codex-x86_64-pc-windows-msvc.exe`); on POSIX / Nix the shape is
-/// typically `<dir>/bin/<name>`. We try the well-known layouts in order and
-/// finally scan for a triple-suffixed binary before giving up.
-pub fn resolve_agent_binary_in_install(install_dir: &Path, tool: &str) -> Result<PathBuf> {
-    let mut tried: Vec<PathBuf> = Vec::new();
-    if let Some(hit) = probe_native_binary(install_dir, tool, &mut tried) {
-        return Ok(hit);
-    }
-
-    anyhow::bail!(
-        "no {tool} binary found under {}. Tried: {:?}",
-        install_dir.display(),
-        tried,
-    );
 }
 
 /// Probe the well-known native-executable layouts for `tool` under
@@ -156,6 +138,10 @@ pub struct ResolvedAgentLaunch {
     /// Arguments inserted before the agent's own args (the JS entry, for a
     /// node-wrap; empty for a native binary).
     pub prefix_args: Vec<OsString>,
+    /// The package's own JS entry for an npm install (the same path
+    /// `prefix_args` node-wraps), or `None` for a native binary. Only consumed
+    /// by [`Self::single_program_path`].
+    js_entry: Option<PathBuf>,
 }
 
 impl ResolvedAgentLaunch {
@@ -164,7 +150,40 @@ impl ResolvedAgentLaunch {
         Self {
             program,
             prefix_args: Vec::new(),
+            js_entry: None,
         }
+    }
+
+    /// `true` when this launch needs an argument prefix, i.e. it is an npm
+    /// node-wrap rather than a directly spawnable native binary. Callers whose
+    /// launch channel cannot carry an argument prefix must branch on this
+    /// rather than silently dropping [`Self::prefix_args`].
+    pub fn is_node_wrapped(&self) -> bool {
+        !self.prefix_args.is_empty()
+    }
+
+    /// A SINGLE spawnable path, for launch channels that can only carry one
+    /// program and no argument prefix.
+    ///
+    /// The one such channel in this repo is the product's `AH_<TOOL>_BINARY`
+    /// override: `ah_agents::binary_resolver::resolve_preferred_binary` reads
+    /// the env var into a bare `String` that each agent feeds straight into
+    /// `Command::new`, so there is nowhere to put the node-wrap's JS entry. The
+    /// per-version record matrix (`tests/session_file_ahr_agreement.rs`) pins
+    /// its agent build through exactly that env var.
+    ///
+    /// For an npm install this is the package's JS ENTRY, not the
+    /// `node_modules/.bin/<tool>` launcher shim. The product node-wraps a `.js`
+    /// override itself (`ah_agents::binary_resolver::agent_command`), so this
+    /// stays byte-equivalent to the node-wrap the direct-spawn arms use.
+    /// Pinning the `.cmd` shim instead would be actively broken on Windows:
+    /// Rust's post-CVE-2024-24576 batch-file spawn path rejects any argument
+    /// containing CR or LF with
+    /// `InvalidInput("batch file arguments are invalid")`, and agent prompts
+    /// (e.g. every YAML folded scalar in `scenarios/session_format/`) end in a
+    /// newline — verified empirically against `node_modules/.bin/qwen.cmd`.
+    pub fn single_program_path(&self) -> &Path {
+        self.js_entry.as_deref().unwrap_or(&self.program)
     }
 
     /// A human-readable form for logging (`node <js>` or `<binary>`).
@@ -183,13 +202,21 @@ impl ResolvedAgentLaunch {
     }
 }
 
-/// Resolve how to LAUNCH the agent CLI inside an install directory, handling
-/// both native-executable layouts and npm installs whose only entry points are
-/// non-spawnable launcher shims.
+/// Resolve how to LAUNCH the agent CLI inside an install directory published by
+/// `AH_INSTALLED_*_VERSIONS`, handling both native-executable layouts and npm
+/// installs whose only entry points are non-spawnable launcher shims.
 ///
-/// A native binary (claude, codex, goose, opencode, grok) resolves exactly as
-/// [`resolve_agent_binary_in_install`]. An npm install (gemini, qwen) whose top
-/// level only holds `package.json` + `node_modules/` node-wraps to
+/// THE single agent-CLI resolver for the version matrices — every call site
+/// (record arm, resume arm, native-TUI arm) must go through it so that no arm
+/// can regress to a native-only probe and lose the npm installs. On Windows the
+/// DIY sync stores the raw release archive contents (e.g. `claude.exe`,
+/// `codex-x86_64-pc-windows-msvc.exe`, `goose-package/goose.exe`); on POSIX /
+/// Nix the shape is typically `<dir>/bin/<name>`; gemini, qwen and copilot are
+/// npm installs (`package.json` + `node_modules/`) whose top level holds no
+/// executable at all.
+///
+/// A native binary (claude, codex, goose, opencode, grok) resolves to itself
+/// with an empty argument prefix. An npm install resolves to
 /// `node <package-bin-js>`; see [`ResolvedAgentLaunch`].
 pub fn resolve_agent_launch_in_install(
     install_dir: &Path,
@@ -206,7 +233,8 @@ pub fn resolve_agent_launch_in_install(
     if let Some(js_entry) = resolve_npm_bin_js(install_dir, tool)? {
         return Ok(ResolvedAgentLaunch {
             program: PathBuf::from("node"),
-            prefix_args: vec![js_entry.into_os_string()],
+            prefix_args: vec![js_entry.clone().into_os_string()],
+            js_entry: Some(js_entry),
         });
     }
 

@@ -52,7 +52,7 @@ use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::fs;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tracing::{debug, info};
 
 /// Credential paths for Amp Code agent.
@@ -406,7 +406,7 @@ impl AgentExecutor for AmpAgent {
         debug!("Detecting Amp CLI version");
 
         let output =
-            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {
@@ -488,7 +488,7 @@ impl AgentExecutor for AmpAgent {
             shell_cmd.env("AMP_BINARY", &self.binary_path);
             shell_cmd
         } else {
-            tokio::process::Command::new(&self.binary_path)
+            crate::binary_resolver::agent_command(&self.binary_path)
         };
 
         // For non-shell-wrapper mode, add --execute and prompt as arguments

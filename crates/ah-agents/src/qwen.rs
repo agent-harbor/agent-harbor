@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tracing::{debug, info, warn};
 
 pub struct QwenAgent {
@@ -182,7 +182,7 @@ impl AgentExecutor for QwenAgent {
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         let output =
-            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {
@@ -213,7 +213,7 @@ impl AgentExecutor for QwenAgent {
 
         self.prepare_session_home(&config).await?;
 
-        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
         cmd.env("HOME", &config.home_dir);
         cmd.env("USERPROFILE", &config.home_dir);

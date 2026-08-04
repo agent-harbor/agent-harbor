@@ -350,7 +350,7 @@ impl AgentExecutor for GooseAgent {
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         let output =
-            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {
@@ -393,12 +393,29 @@ impl AgentExecutor for GooseAgent {
         let provider = Self::provider(&config, has_openai_config);
         let model = Self::model(&config, provider.as_deref());
 
-        let mut cmd = Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
         cmd.env("HOME", &config.home_dir);
         cmd.env("USERPROFILE", &config.home_dir);
         cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
         cmd.env("XDG_DATA_HOME", config.home_dir.join(".local/share"));
         cmd.env("XDG_STATE_HOME", config.home_dir.join(".local/state"));
+        // On Windows goose resolves its config/data/state dirs through the
+        // `etcetera` WINDOWS strategy, which reads APPDATA / LOCALAPPDATA and
+        // IGNORES the XDG_* vars set above. Without these two the isolated home
+        // is a no-op for goose: it writes its session store to the invoking
+        // user's real `%APPDATA%\Block\goose\data\sessions\sessions.db`,
+        // contaminating (and being contaminated by) whatever is already there.
+        // The resume matrix already had to redirect these by hand — see
+        // `goose_sessions_db_path` in tests/e2e-tests/acp-client-runs-scenario/
+        // tests/resume_from_ahr_matrix.rs — which is the layout this mirrors.
+        #[cfg(windows)]
+        {
+            cmd.env("APPDATA", config.home_dir.join("AppData").join("Roaming"));
+            cmd.env(
+                "LOCALAPPDATA",
+                config.home_dir.join("AppData").join("Local"),
+            );
+        }
         cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
         cmd.env("GOOSE_WORKING_DIR", &config.working_dir);
         cmd.env(
@@ -692,6 +709,45 @@ mod tests {
         assert!(home.path().join(".config/goose").is_dir());
         assert!(home.path().join(".local/share/goose/sessions").is_dir());
         assert!(home.path().join(".local/state/goose/logs").is_dir());
+    }
+
+    /// REGRESSION (Windows): goose resolves its config/data/state dirs through
+    /// `etcetera`'s WINDOWS strategy, which reads APPDATA / LOCALAPPDATA and
+    /// ignores the XDG_* vars. Publishing only XDG_* made the isolated home a
+    /// no-op for goose: it wrote `sessions.db` into the invoking user's real
+    /// `%APPDATA%\Block\goose\data\sessions\`, contaminating the developer's
+    /// store and leaving the per-version record matrix unable to find any
+    /// native session file.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_goose_prepare_launch_isolates_windows_appdata() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GooseAgent::new();
+
+        let cmd = agent.prepare_launch(test_config(home.path(), work.path())).await.unwrap();
+        let envs: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|value| {
+                    (
+                        key.to_string_lossy().to_string(),
+                        value.to_string_lossy().to_string(),
+                    )
+                })
+            })
+            .collect();
+
+        assert_eq!(
+            envs.get("APPDATA").map(String::as_str),
+            Some(home.path().join("AppData").join("Roaming").to_str().unwrap()),
+            "goose's Windows data dir must be redirected into the isolated home"
+        );
+        assert_eq!(
+            envs.get("LOCALAPPDATA").map(String::as_str),
+            Some(home.path().join("AppData").join("Local").to_str().unwrap()),
+        );
     }
 
     #[tokio::test]

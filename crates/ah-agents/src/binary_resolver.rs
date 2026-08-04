@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use tokio::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResolvedBinarySource {
@@ -97,6 +98,110 @@ pub(crate) fn resolve_preferred_binary(
         path: binary_name.to_string(),
         source: ResolvedBinarySource::Fallback,
     }
+}
+
+/// Build the `Command` that launches a resolved agent CLI, node-wrapping npm
+/// JavaScript entry points.
+///
+/// EVERY agent in this crate must spawn (and version-probe) its CLI through
+/// this helper instead of `Command::new(&self.binary_path)`, because several
+/// agent CLIs ship ONLY as npm packages — gemini (`@google/gemini-cli`), qwen
+/// (`@qwen-code/qwen-code`), copilot (`@github/copilot`), and claude-code when
+/// installed via `npm i -g` — and an npm package has no native executable on
+/// Windows. All npm links there are launcher shims under `node_modules/.bin/`:
+/// an extension-less `#!/bin/sh` script plus `.cmd` / `.ps1` wrappers.
+///
+/// Spawning the `.cmd` wrapper is NOT a viable substitute. Rust's fix for
+/// CVE-2024-24576 ("BatBadBut") routes `.bat`/`.cmd` programs through
+/// `cmd.exe` with strict quoting, and rejects any argument containing CR or LF
+/// with `InvalidInput("batch file arguments are invalid")`. Agent prompts
+/// routinely contain newlines, so every such launch fails at spawn time with
+/// `Failed to spawn agent process: batch file arguments are invalid`.
+/// See https://blog.rust-lang.org/2024/04/09/cve-2024-24576.html.
+///
+/// We therefore run `node <js-entry>` — exactly what the shim itself execs —
+/// which has no argument restrictions. Non-npm paths are returned untouched, so
+/// native agents (codex, goose, opencode, grok, cursor) are unaffected.
+pub(crate) fn agent_command(binary_path: &str) -> Command {
+    match node_wrap_target(Path::new(binary_path)) {
+        Some(js_entry) => {
+            let mut cmd = Command::new("node");
+            cmd.arg(js_entry);
+            cmd
+        }
+        None => Command::new(binary_path),
+    }
+}
+
+/// The JavaScript entry `node` should run for `binary_path`, or `None` when the
+/// path is a normal native executable that must be spawned directly.
+///
+/// Recognizes two shapes:
+///
+/// 1. The JS entry itself (`.js` / `.mjs` / `.cjs`) — what the version matrix
+///    pins through `AH_<TOOL>_BINARY`, and what a user gets by pointing the
+///    override at `node_modules/<pkg>/<bin>` directly.
+/// 2. An npm launcher shim under a `node_modules/.bin/` directory — what
+///    `which::which` resolves to on a machine with an npm-installed agent. The
+///    shim (`.cmd`, `.ps1`, or the extension-less `sh` script) always names its
+///    JS target as a quoted path relative to the shim's own directory
+///    (`"%dp0%\..\<pkg>\<entry>.js"` / `"$basedir/../<pkg>/<entry>.js"`), so we
+///    read it back out and verify the file exists before trusting it.
+///
+/// Anything we cannot positively resolve falls through to `None`, i.e. the
+/// previous behaviour of spawning the path as-is — never a hard failure.
+fn node_wrap_target(binary_path: &Path) -> Option<PathBuf> {
+    let extension = binary_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    if matches!(extension.as_str(), "js" | "mjs" | "cjs") {
+        return binary_path.is_file().then(|| binary_path.to_path_buf());
+    }
+
+    // Only shims npm itself generated live in a `node_modules/.bin` directory;
+    // requiring that ancestry keeps us from parsing unrelated batch files.
+    let shim_dir = binary_path.parent()?;
+    if shim_dir.file_name()? != ".bin"
+        || shim_dir.parent()?.file_name()? != std::ffi::OsStr::new("node_modules")
+    {
+        return None;
+    }
+    if !matches!(extension.as_str(), "cmd" | "bat" | "ps1" | "") {
+        return None;
+    }
+
+    let shim = std::fs::read_to_string(binary_path).ok()?;
+    js_target_in_npm_shim(&shim, shim_dir)
+}
+
+/// Extract the JS entry an npm launcher shim execs, resolved against the shim's
+/// own directory. Returns `None` unless the resolved file actually exists, so a
+/// shim shape we do not understand degrades to "spawn the path as-is".
+fn js_target_in_npm_shim(shim: &str, shim_dir: &Path) -> Option<PathBuf> {
+    for quoted in shim.split('"').skip(1).step_by(2) {
+        let lowered = quoted.to_ascii_lowercase();
+        if !(lowered.ends_with(".js") || lowered.ends_with(".mjs") || lowered.ends_with(".cjs")) {
+            continue;
+        }
+        // Both shim flavours anchor the entry at the shim's own directory:
+        // cmd.exe expands `%dp0%` to it (with a trailing separator), the `sh`
+        // shim assigns it to `$basedir`.
+        let relative = quoted
+            .trim_start_matches("%dp0%")
+            .trim_start_matches("$basedir")
+            .trim_start_matches(['\\', '/']);
+        if relative.is_empty() {
+            continue;
+        }
+        let candidate = shim_dir.join(relative.replace('\\', "/"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn resolve_latest_codex_on_path(binary_name: &str) -> Option<String> {
@@ -513,5 +618,114 @@ mod tests {
             "expected Path source; log: {}",
             format_log_hint(&log_path, &mut log)
         );
+    }
+
+
+    /// Build a throwaway npm install layout: the package's real JS entry plus
+    /// the launcher shims npm links into `node_modules/.bin/`. Mirrors the
+    /// gemini / qwen / copilot install layouts the version matrix pins.
+    fn write_npm_install(root: &Path, tool: &str, package: &str, entry: &str) -> PathBuf {
+        let pkg_dir = package.split('/').fold(root.join("node_modules"), |acc, p| acc.join(p));
+        std::fs::create_dir_all(&pkg_dir).expect("create package dir");
+        let js_entry = pkg_dir.join(entry);
+        std::fs::write(&js_entry, "#!/usr/bin/env node\n").expect("write js entry");
+
+        let bin_dir = root.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin_dir).expect("create .bin");
+        // The exec lines npm's `cmd-shim` emits, verbatim.
+        let cmd_shim = format!(
+            r#"@ECHO off
+GOTO start
+:find_dp0
+SET dp0=%~dp0
+EXIT /b
+:start
+SETLOCAL
+CALL :find_dp0
+
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\{pkg}\{entry}" %*
+"#,
+            pkg = package.replace('/', "\\"),
+        );
+        std::fs::write(bin_dir.join(format!("{tool}.cmd")), cmd_shim).expect("write cmd shim");
+        let sh_shim = format!(
+            r#"#!/bin/sh
+basedir=$(dirname "$0")
+exec node  "$basedir/../{package}/{entry}" "$@"
+"#
+        );
+        std::fs::write(bin_dir.join(tool), sh_shim).expect("write sh shim");
+        js_entry
+    }
+
+    /// A `.js` entry (what the version matrix pins through `AH_<TOOL>_BINARY`)
+    /// must be node-wrapped rather than spawned directly — nothing can exec a
+    /// bare `.js`.
+    #[test]
+    fn node_wraps_a_javascript_entry_point() {
+        let dir = TempDir::new().expect("tempdir");
+        let js_entry =
+            write_npm_install(dir.path(), "qwen", "@qwen-code/qwen-code", "cli-entry.js");
+
+        let resolved = node_wrap_target(&js_entry).expect("js entry must node-wrap");
+        assert_eq!(resolved, js_entry);
+    }
+
+    /// REGRESSION: an npm launcher shim — what `which::which("qwen")` resolves
+    /// to on Windows — must resolve to the package's JS entry. Spawning the
+    /// `.cmd` instead makes every prompt containing a newline die at spawn with
+    /// `InvalidInput("batch file arguments are invalid")` (Rust's
+    /// CVE-2024-24576 mitigation), which is exactly how the per-version qwen /
+    /// gemini / copilot agreement cells failed.
+    #[test]
+    fn node_wraps_npm_launcher_shims() {
+        let dir = TempDir::new().expect("tempdir");
+        let js_entry =
+            write_npm_install(dir.path(), "qwen", "@qwen-code/qwen-code", "cli-entry.js");
+        let bin_dir = dir.path().join("node_modules").join(".bin");
+
+        for shim in ["qwen.cmd", "qwen"] {
+            let resolved = node_wrap_target(&bin_dir.join(shim))
+                .unwrap_or_else(|| panic!("{shim} must node-wrap"));
+            assert_eq!(
+                std::fs::canonicalize(&resolved).expect("canonicalize resolved"),
+                std::fs::canonicalize(&js_entry).expect("canonicalize entry"),
+                "{shim} must resolve to the package JS entry",
+            );
+        }
+    }
+
+    /// Native agent binaries (codex, goose, opencode, grok, cursor) must be
+    /// spawned untouched — the node-wrap is strictly an npm-layout affordance.
+    #[test]
+    fn native_binaries_are_not_node_wrapped() {
+        let dir = TempDir::new().expect("tempdir");
+        let native = dir.path().join(if cfg!(windows) { "codex.exe" } else { "codex" });
+        std::fs::write(&native, "binary").expect("write native stub");
+        assert!(node_wrap_target(&native).is_none());
+
+        // A batch file that is NOT an npm shim must also be left alone: we only
+        // parse files npm itself generated under `node_modules/.bin/`.
+        let stray = dir.path().join("helper.cmd");
+        std::fs::write(&stray, "@echo off\r\nnode \"whatever.js\"\r\n").expect("write stray");
+        assert!(node_wrap_target(&stray).is_none());
+    }
+
+    /// A shim shape we cannot parse (or whose target is missing) must degrade to
+    /// "spawn the path as-is", never to a hard failure or a bogus node target.
+    #[test]
+    fn unparseable_shim_falls_through_to_the_raw_path() {
+        let dir = TempDir::new().expect("tempdir");
+        let bin_dir = dir.path().join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin_dir).expect("create .bin");
+
+        let mystery = bin_dir.join("mystery.cmd");
+        std::fs::write(&mystery, "@echo off\r\nrem nothing quoted here\r\n").expect("write shim");
+        assert!(node_wrap_target(&mystery).is_none());
+
+        let dangling = bin_dir.join("dangling.cmd");
+        std::fs::write(&dangling, "\"%dp0%\\..\\gone\\missing.js\" %*\r\n")
+            .expect("write dangling shim");
+        assert!(node_wrap_target(&dangling).is_none());
     }
 }

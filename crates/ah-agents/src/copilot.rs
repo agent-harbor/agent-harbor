@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tracing::{debug, info, warn};
 
 pub struct CopilotAgent {
@@ -344,7 +344,7 @@ impl AgentExecutor for CopilotAgent {
         debug!("Detecting GitHub Copilot CLI version");
 
         let output =
-            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {
@@ -409,7 +409,7 @@ impl AgentExecutor for CopilotAgent {
             self.setup_onboarding_skip(&config.home_dir, &config.working_dir).await?;
         }
 
-        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
         cmd.env("HOME", &config.home_dir);
 
@@ -774,6 +774,7 @@ impl AgentExecutor for CopilotAgent {
 
 #[cfg(test)]
 mod tests {
+    use tokio::process::Command;
     use ah_domain_types::AgentOutputConfig;
 
     use super::*;

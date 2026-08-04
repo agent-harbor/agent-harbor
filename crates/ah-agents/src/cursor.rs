@@ -655,7 +655,7 @@ impl AgentExecutor for CursorAgent {
         debug!("Detecting Cursor CLI version");
 
         let output =
-            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {
@@ -704,7 +704,7 @@ impl AgentExecutor for CursorAgent {
             self.setup_auth_config(&config.home_dir, config.api_key.as_deref()).await?;
         }
 
-        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
         // Set custom HOME/XDG only for isolated-home launches. Host-home
         // launches should use Cursor's native credentials/config unchanged.
@@ -1045,7 +1045,7 @@ impl CredentialAcquirer for CursorAgent {
         })?;
 
         // Launch Cursor IDE - user will sign in through the UI
-        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
         // Use --user-data-dir to isolate Cursor's data to the temp directory
         cmd.arg("--user-data-dir");

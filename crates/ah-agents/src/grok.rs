@@ -541,7 +541,7 @@ impl AgentExecutor for GrokAgent {
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         let output =
-            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {
@@ -571,7 +571,7 @@ impl AgentExecutor for GrokAgent {
         let non_interactive = config.output_config.non_interactive || !config.interactive;
         let acp_stdio = Self::uses_acp_stdio(&config);
 
-        let mut cmd = Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
         Self::apply_common_env(&mut cmd, &config, &grok_home);
 
         if acp_stdio {
@@ -775,7 +775,7 @@ impl CredentialAcquirer for GrokAgent {
         })?;
         Self::write_minimal_config(&grok_home).await?;
 
-        let mut cmd = Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
         cmd.arg("login");
         cmd.env("HOME", home_dir);
         cmd.env("USERPROFILE", home_dir);

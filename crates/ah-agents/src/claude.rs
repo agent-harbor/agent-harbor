@@ -1321,7 +1321,7 @@ impl AgentExecutor for ClaudeAgent {
         debug!("Detecting Claude Code version");
 
         let output =
-            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {
@@ -1450,7 +1450,7 @@ impl AgentExecutor for ClaudeAgent {
             prepare_session_claude_home(&config.home_dir, should_copy_credentials).await?;
         }
 
-        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
         // Set custom HOME directory only for isolated-home launches. In
         // host-home mode Claude should use its native credentials/config.
@@ -1917,7 +1917,7 @@ impl CredentialAcquirer for ClaudeAgent {
 
         // Launch Claude Code directly - it will prompt for authentication if not logged in
         // We don't use prepare_launch here because it validates credentials exist
-        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
         // Set HOME to the isolated temp directory so credentials are written there
         cmd.env("HOME", home_dir);
