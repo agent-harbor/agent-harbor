@@ -1855,7 +1855,18 @@ mod tests {
 
         write_test_file(&mut log, &tracked, "tracked after\n");
         let future_mtime = SystemTime::now() + Duration::from_secs(60 * 60);
-        File::open(&tracked)
+        // `set_times` lowers to `SetFileTime` on Windows, which requires the
+        // handle to carry FILE_WRITE_ATTRIBUTES; a read-only handle from
+        // `File::open` is refused with ERROR_ACCESS_DENIED. `futimens(2)`
+        // accepts a read-only descriptor, which is why opening read-only was
+        // fine on unix and this only ever failed here. Ask for write access on
+        // both platforms — it is equally valid on unix and keeps one code path.
+        // Same root cause as the `FlushFileBuffers` fix in
+        // `ah-vm/src/orchestrator.rs::sync_staged_artifact` (5e1fb2a8b).
+        File::options()
+            .read(true)
+            .write(true)
+            .open(&tracked)
             .expect("open tracked file for timestamp update")
             .set_times(std::fs::FileTimes::new().set_modified(future_mtime))
             .expect("set future tracked-file mtime");
