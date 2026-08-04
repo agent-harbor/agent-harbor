@@ -51,7 +51,7 @@ use axum::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
     },
     http::{
-        HeaderMap, HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, Method, StatusCode,
         header::{CONTENT_DISPOSITION, CONTENT_TYPE},
     },
     response::sse::{Event, KeepAlive, Sse},
@@ -159,6 +159,48 @@ fn org_level_session_role_allowed(principal: &AuthenticatedTenantPrincipal) -> b
     }
 }
 
+/// Extract the one capability token accepted by a share-aware session route.
+///
+/// The selected-team middleware runs before handlers. A cross-tenant grantee
+/// therefore cannot be authorized against the caller's [`TenantContext`]; the
+/// token-bearing handlers intentionally resolve the owning tenant from the
+/// grant instead. Keep that exception constrained to the exact read surfaces
+/// that repeat the same token validation and redaction decision downstream.
+fn session_share_capability_token(
+    method: &Method,
+    matched_path: &str,
+    query: Option<&str>,
+) -> Option<String> {
+    let share_aware = matches!(
+        (method, matched_path),
+        (
+            &Method::GET | &Method::HEAD,
+            "/api/v1/sessions/:id/diff"
+                | "/api/v1/sessions/:id/diff/*path"
+                | "/api/v1/sessions/:id/files"
+                | "/api/v1/sessions/:id/files/content/*path"
+                | "/api/v1/sessions/:id/conversation"
+                | "/api/v1/sessions/:id/recording/moments",
+        ) | (&Method::POST, "/api/v1/sessions/:id/recording/seek")
+    );
+    if !share_aware {
+        return None;
+    }
+
+    let mut tokens = query
+        .into_iter()
+        .flat_map(|query| url::form_urlencoded::parse(query.as_bytes()))
+        .filter_map(|(key, value)| (key == "st").then_some(value.into_owned()));
+    let token = tokens.next()?;
+    // Do not let the boundary and handler choose different values from an
+    // ambiguous query. Falling through preserves the caller-owned check and
+    // cannot widen access.
+    if tokens.next().is_some() {
+        return None;
+    }
+    Some(token)
+}
+
 /// Enforce the selected-team ownership contract before any session handler.
 ///
 /// This lives at the HTTP boundary rather than in selected handlers so native
@@ -204,6 +246,27 @@ pub(crate) async fn session_team_scope_middleware(
         Ok(None) => return next.run(req).await,
         Err(error) => return error.into_response(),
     };
+
+    if let Some(token) =
+        session_share_capability_token(req.method(), matched_path.as_str(), req.uri().query())
+    {
+        let grant_tenant =
+            match crate::handlers::sharing::resolve_share_view_policy(&state, &session_id, &token)
+                .await
+            {
+                Ok((grant_tenant, _policy)) => grant_tenant,
+                Err(error) => return error.into_response(),
+            };
+        // Validate that the token's persisted owning tenant still owns the
+        // addressed session before handing off. The handler repeats this check
+        // while deriving its redaction policy, keeping the authorization valid
+        // across any intervening state change.
+        if let Err(error) = require_tenant_session(&state, &grant_tenant, &session_id).await {
+            return error.into_response();
+        }
+        return next.run(req).await;
+    }
+
     let Some(tenant_ctx) = req.extensions().get::<TenantContext>().cloned() else {
         return ServerError::Internal(
             "TenantContext is unavailable for session authorization".to_string(),
@@ -9116,6 +9179,51 @@ mod tests {
         assert!(
             org_level_session_role_allowed(&AuthenticatedTenantPrincipal::default()),
             "single-user/API-key/SDK contexts preserve explicit org-level behavior"
+        );
+        std::fs::remove_file(log).expect("remove passing test log");
+    }
+
+    #[test]
+    fn session_share_capability_boundary_is_exact_and_unambiguous() {
+        let log = create_test_log("session-share-capability-boundary");
+        for (method, path) in [
+            (Method::GET, "/api/v1/sessions/:id/diff"),
+            (Method::HEAD, "/api/v1/sessions/:id/diff/*path"),
+            (Method::GET, "/api/v1/sessions/:id/files"),
+            (Method::GET, "/api/v1/sessions/:id/files/content/*path"),
+            (Method::GET, "/api/v1/sessions/:id/conversation"),
+            (Method::GET, "/api/v1/sessions/:id/recording/moments"),
+            (Method::POST, "/api/v1/sessions/:id/recording/seek"),
+        ] {
+            assert_eq!(
+                session_share_capability_token(&method, path, Some("st=grant%2Dtoken")).as_deref(),
+                Some("grant-token"),
+                "method={method} path={path}"
+            );
+        }
+
+        for (method, path) in [
+            (Method::GET, "/api/v1/sessions/:id"),
+            (Method::GET, "/api/v1/sessions/:id/files/*path"),
+            (Method::GET, "/api/v1/sessions/:id/recording/history"),
+            (Method::GET, "/api/v1/sessions/:id/terminal"),
+            (Method::POST, "/api/v1/sessions/:id/diff"),
+            (Method::GET, "/api/v1/sessions/:id/recording/seek"),
+        ] {
+            assert_eq!(
+                session_share_capability_token(&method, path, Some("st=grant-token")),
+                None,
+                "method={method} path={path}"
+            );
+        }
+        assert_eq!(
+            session_share_capability_token(
+                &Method::GET,
+                "/api/v1/sessions/:id/conversation",
+                Some("st=first&st=second")
+            ),
+            None,
+            "ambiguous tokens must not bypass caller-owned authorization"
         );
         std::fs::remove_file(log).expect("remove passing test log");
     }

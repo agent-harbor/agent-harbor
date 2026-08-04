@@ -625,7 +625,7 @@ async fn resolve_tenant_from_request_credentials(
             .map_err(|error| TenantError::Forbidden(error.to_string()))?,
         )
     } else {
-        claims.roles.iter().find(|role| !role.is_empty()).cloned()
+        jwt_principal_role(&claims.roles)
     };
 
     // OT2: resolve the active team. The signed `active_team_id` claim is only a
@@ -649,6 +649,21 @@ async fn resolve_tenant_from_request_credentials(
         },
         Some(claims),
     ))
+}
+
+/// Project an unordered JWT role set onto the legacy single-role principal.
+///
+/// Canonical organization authority must win regardless of claim order. This
+/// keeps a compatibility role such as `user` from masking a signed `owner` or
+/// `operator` role while preserving the first nonempty role for installations
+/// that use project-specific role names.
+fn jwt_principal_role(roles: &[String]) -> Option<String> {
+    for preferred in ["owner", "operator", "platform_admin", "admin"] {
+        if roles.iter().any(|role| role == preferred) {
+            return Some(preferred.to_string());
+        }
+    }
+    roles.iter().find(|role| !role.trim().is_empty()).cloned()
 }
 
 /// Resolve the active team from a `hint` (a signed `active_team_id` claim or an
@@ -1286,6 +1301,30 @@ mod tests {
             tenant_ctx.org_id().as_str(),
             "123e4567-e89b-12d3-a456-426614174000"
         );
+    }
+
+    #[test]
+    fn jwt_principal_role_prefers_canonical_authority_independent_of_claim_order() {
+        let roles =
+            |values: &[&str]| values.iter().map(|value| (*value).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            jwt_principal_role(&roles(&["user", "operator"])).as_deref(),
+            Some("operator")
+        );
+        assert_eq!(
+            jwt_principal_role(&roles(&["operator", "user"])).as_deref(),
+            Some("operator")
+        );
+        assert_eq!(
+            jwt_principal_role(&roles(&["viewer", "owner", "operator"])).as_deref(),
+            Some("owner")
+        );
+        assert_eq!(
+            jwt_principal_role(&roles(&["project-reviewer", "viewer"])).as_deref(),
+            Some("project-reviewer")
+        );
+        assert_eq!(jwt_principal_role(&roles(&["", "  "])), None);
     }
 
     #[test]
