@@ -823,8 +823,7 @@ mod tests {
 
     #[test]
     fn test_attach_local_preserves_host_runtime_without_owning_it() {
-        let log_path =
-            test_log_path("test_attach_local_preserves_host_runtime_without_owning_it");
+        let log_path = test_log_path("test_attach_local_preserves_host_runtime_without_owning_it");
         let host_runtime = tempfile::tempdir().expect("host runtime");
         let runtime_path = host_runtime.path().to_path_buf();
         let sentinel = runtime_path.join("host-sentinel");
