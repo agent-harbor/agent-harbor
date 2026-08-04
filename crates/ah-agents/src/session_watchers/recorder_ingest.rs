@@ -130,6 +130,7 @@ struct NativeSessionFileIdentity {
 #[derive(Clone, Debug)]
 struct NativeSessionSourceProof {
     session_id: String,
+    parent_session_id: Option<String>,
     identity: NativeSessionFileIdentity,
 }
 
@@ -153,6 +154,7 @@ impl NativeSessionSourceProof {
             expected_cwd,
             launch_started_at,
             &self.session_id,
+            self.parent_session_id.as_deref(),
             self.identity,
         )
     }
@@ -309,11 +311,33 @@ fn ah_managed_native_home(agent: &AgentType, env: &[(String, String)]) -> Option
     Some(base.join("agents").join(name))
 }
 
+/// AH-managed native home selected by an explicit child `AH_HOME` override.
+///
+/// A recorder often launches an `ah <agent>` wrapper rather than the native
+/// binary directly. In that shape the wrapper deliberately ignores the
+/// recorder child's generic `HOME` for native state and provisions the agent
+/// below `AH_HOME/agents/<name>`. Treat only an explicit override as an
+/// additional root here; falling back to the recorder's ambient `AH_HOME`
+/// alongside an explicit child `HOME` would escape the launch boundary.
+fn explicit_ah_managed_native_home(agent: &AgentType, env: &[(String, String)]) -> Option<PathBuf> {
+    let base = child_env_lookup(env, "AH_HOME").map(PathBuf::from)?;
+    let name = match agent {
+        AgentType::ClaudeCode => "claude",
+        AgentType::Codex => "codex",
+        AgentType::Goose => "goose",
+        AgentType::OpenCode => "opencode",
+        AgentType::Grok => "grok",
+        AgentType::AntiGravity => "agy",
+        _ => return None,
+    };
+    Some(base.join("agents").join(name))
+}
+
 /// All candidate native session-file watch roots for `agent`, derived from the
 /// child agent's environment. Ordered by preference; duplicates removed.
 fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    let mut push = |p: Option<PathBuf>| {
+    let push = |roots: &mut Vec<PathBuf>, p: Option<PathBuf>| {
         if let Some(p) = p {
             if !roots.contains(&p) {
                 roots.push(p);
@@ -325,32 +349,55 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
         AgentType::Codex => {
             // Native: `$CODEX_HOME/sessions` (CODEX_HOME defaults to `$HOME/.codex`).
             if let Some(codex_home) = child_env_lookup(env, "CODEX_HOME").map(PathBuf::from) {
-                push(Some(codex_home.join("sessions")));
+                push(&mut roots, Some(codex_home.join("sessions")));
             } else if let Some(home) = explicit_child_home(env) {
-                push(Some(home.join(".codex").join("sessions")));
-            } else {
-                push(ah_managed_native_home(agent, env).map(|h| h.join(".codex").join("sessions")));
+                push(&mut roots, Some(home.join(".codex").join("sessions")));
+            }
+            push(
+                &mut roots,
+                explicit_ah_managed_native_home(agent, env)
+                    .map(|h| h.join(".codex").join("sessions")),
+            );
+            if roots.is_empty() {
+                push(
+                    &mut roots,
+                    ah_managed_native_home(agent, env).map(|h| h.join(".codex").join("sessions")),
+                );
             }
         }
         AgentType::ClaudeCode => {
             if let Some(claude_home) = child_env_lookup(env, "CLAUDE_CONFIG_DIR").map(PathBuf::from)
             {
-                push(Some(claude_home.join("projects")));
+                push(&mut roots, Some(claude_home.join("projects")));
             } else if let Some(home) = explicit_child_home(env) {
-                push(Some(home.join(".claude").join("projects")));
-            } else {
+                push(&mut roots, Some(home.join(".claude").join("projects")));
+            }
+            push(
+                &mut roots,
+                explicit_ah_managed_native_home(agent, env)
+                    .map(|h| h.join(".claude").join("projects")),
+            );
+            if roots.is_empty() {
                 push(
+                    &mut roots,
                     ah_managed_native_home(agent, env).map(|h| h.join(".claude").join("projects")),
                 );
             }
         }
         AgentType::Goose => {
             if let Some(data_home) = child_env_lookup(env, "XDG_DATA_HOME").map(PathBuf::from) {
-                push(Some(data_home.join("goose").join("sessions")));
+                push(&mut roots, Some(data_home.join("goose").join("sessions")));
             } else if let Some(home) = explicit_child_home(env) {
-                push(Some(home.join(".local/share/goose/sessions")));
-            } else {
+                push(&mut roots, Some(home.join(".local/share/goose/sessions")));
+            }
+            push(
+                &mut roots,
+                explicit_ah_managed_native_home(agent, env)
+                    .map(|h| h.join(".local/share/goose/sessions")),
+            );
+            if roots.is_empty() {
                 push(
+                    &mut roots,
                     ah_managed_native_home(agent, env)
                         .map(|h| h.join(".local/share/goose/sessions")),
                 );
@@ -358,29 +405,57 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
         }
         AgentType::OpenCode => {
             if let Some(data_home) = child_env_lookup(env, "XDG_DATA_HOME").map(PathBuf::from) {
-                push(Some(data_home.join("opencode")));
+                push(&mut roots, Some(data_home.join("opencode")));
             } else if let Some(home) = explicit_child_home(env) {
-                push(Some(home.join(".local/share/opencode")));
-            } else {
-                push(ah_managed_native_home(agent, env).map(|h| h.join(".local/share/opencode")));
+                push(&mut roots, Some(home.join(".local/share/opencode")));
+            }
+            push(
+                &mut roots,
+                explicit_ah_managed_native_home(agent, env)
+                    .map(|h| h.join(".local/share/opencode")),
+            );
+            if roots.is_empty() {
+                push(
+                    &mut roots,
+                    ah_managed_native_home(agent, env).map(|h| h.join(".local/share/opencode")),
+                );
             }
         }
         AgentType::Grok => {
             if let Some(grok_home) = child_env_lookup(env, "GROK_HOME").map(PathBuf::from) {
-                push(Some(grok_home.join("sessions")));
+                push(&mut roots, Some(grok_home.join("sessions")));
             } else if let Some(home) = explicit_child_home(env) {
-                push(Some(home.join(".grok").join("sessions")));
-            } else {
-                push(ah_managed_native_home(agent, env).map(|h| h.join(".grok").join("sessions")));
+                push(&mut roots, Some(home.join(".grok").join("sessions")));
+            }
+            push(
+                &mut roots,
+                explicit_ah_managed_native_home(agent, env)
+                    .map(|h| h.join(".grok").join("sessions")),
+            );
+            if roots.is_empty() {
+                push(
+                    &mut roots,
+                    ah_managed_native_home(agent, env).map(|h| h.join(".grok").join("sessions")),
+                );
             }
         }
         AgentType::AntiGravity => {
             if let Some(gemini_dir) = child_env_lookup(env, "GEMINI_DIR").map(PathBuf::from) {
-                push(Some(gemini_dir.join("antigravity-cli").join("brain")));
-            } else if let Some(home) = explicit_child_home(env) {
-                push(Some(home.join(".gemini/antigravity-cli/brain")));
-            } else {
                 push(
+                    &mut roots,
+                    Some(gemini_dir.join("antigravity-cli").join("brain")),
+                );
+            } else if let Some(home) = explicit_child_home(env) {
+                push(&mut roots, Some(home.join(".gemini/antigravity-cli/brain")));
+            }
+            push(
+                &mut roots,
+                explicit_ah_managed_native_home(agent, env)
+                    .map(|h| h.join(".gemini/antigravity-cli/brain")),
+            );
+            if roots.is_empty() {
+                push(
+                    &mut roots,
                     ah_managed_native_home(agent, env)
                         .map(|h| h.join(".gemini/antigravity-cli/brain")),
                 );
@@ -701,6 +776,10 @@ pub struct NativeSessionFileMetadata {
     pub cwd: Option<PathBuf>,
     /// Native session creation time.
     pub session_started_at: Option<SystemTime>,
+    /// Parent native session for a delegated sub-agent transcript.
+    pub parent_session_id: Option<String>,
+    /// Whether the native record declares this transcript as a sub-agent.
+    pub is_subagent: bool,
 }
 
 fn timestamp_from_unix_number(value: &serde_json::Value) -> Option<SystemTime> {
@@ -781,6 +860,30 @@ fn declared_json_session_id(value: &serde_json::Value, agent: &AgentType) -> Opt
         .map(str::to_owned)
 }
 
+fn declared_json_lineage(value: &serde_json::Value, agent: &AgentType) -> (bool, Option<String>) {
+    match agent {
+        AgentType::ClaudeCode => (
+            value.get("isSidechain").and_then(serde_json::Value::as_bool) == Some(true),
+            None,
+        ),
+        AgentType::Codex => {
+            let source = json_path(value, &["payload", "meta", "source"])
+                .or_else(|| json_path(value, &["payload", "source"]));
+            let is_subagent = source.and_then(|source| source.get("subagent")).is_some();
+            let parent_session_id = source
+                .and_then(|source| {
+                    json_path(source, &["subagent", "thread_spawn", "parent_thread_id"])
+                })
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|session_id| !session_id.is_empty())
+                .map(str::to_owned);
+            (is_subagent, parent_session_id)
+        }
+        _ => (false, None),
+    }
+}
+
 fn declared_jsonl_metadata(path: &Path, agent: &AgentType) -> NativeSessionFileMetadata {
     const METADATA_SCAN_LINE_LIMIT: usize = 32;
 
@@ -799,10 +902,13 @@ fn declared_jsonl_metadata(path: &Path, agent: &AgentType) -> NativeSessionFileM
         // Ownership fields must come from one complete native record. Combining
         // a cwd from a partial old line with a fresh timestamp or session ID
         // appended later would turn a malformed pre-existing file into proof.
+        let (is_subagent, parent_session_id) = declared_json_lineage(&value, agent);
         let metadata = NativeSessionFileMetadata {
             session_id: declared_json_session_id(&value, agent),
             cwd: declared_json_cwd(&value),
             session_started_at: declared_json_timestamp(&value),
+            parent_session_id,
+            is_subagent,
         };
         if metadata.session_id.is_some()
             && metadata.cwd.is_some()
@@ -937,6 +1043,8 @@ fn declared_antigravity_sessions(path: &Path) -> Option<Vec<NativeSessionFileMet
             session_id: Some(session_id.clone()),
             cwd: Some(PathBuf::from(cwd)),
             session_started_at: Some(transcript_started_at),
+            parent_session_id: None,
+            is_subagent: false,
         });
     }
 
@@ -980,6 +1088,8 @@ fn declared_opencode_metadata(path: &Path) -> NativeSessionFileMetadata {
             .map(str::to_owned),
         cwd: declared_json_cwd(&value),
         session_started_at: declared_json_timestamp(&value),
+        parent_session_id: None,
+        is_subagent: false,
     }
 }
 
@@ -1029,6 +1139,8 @@ fn declared_opencode_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFil
             cwd: Some(PathBuf::from(cwd)),
             session_started_at: SystemTime::UNIX_EPOCH
                 .checked_add(Duration::from_millis(created_ms)),
+            parent_session_id: None,
+            is_subagent: false,
         });
         if sessions.len() > NATIVE_SESSION_SHARED_STORE_ROW_LIMIT {
             return None;
@@ -1064,6 +1176,8 @@ fn declared_goose_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFileMe
             cwd: Some(PathBuf::from(cwd)),
             session_started_at: SystemTime::UNIX_EPOCH
                 .checked_add(Duration::from_millis(created_ms)),
+            parent_session_id: None,
+            is_subagent: false,
         });
         if sessions.len() > NATIVE_SESSION_SHARED_STORE_ROW_LIMIT {
             return None;
@@ -1122,7 +1236,29 @@ fn declared_grok_metadata(path: &Path) -> NativeSessionFileMetadata {
         session_id,
         cwd: encoded_cwd.and_then(percent_decode_path_segment),
         session_started_at,
+        parent_session_id: None,
+        is_subagent: false,
     }
+}
+
+/// Resolve Claude's canonical sidechain path back to its owning main session.
+///
+/// Claude writes delegated transcripts as
+/// `<main-session-id>/subagents/agent-<id>.jsonl` next to
+/// `<main-session-id>.jsonl`. The entries repeat the main `sessionId`, so the
+/// path plus `isSidechain=true` is the independent lineage proof that keeps an
+/// arbitrary same-workspace JSONL file from joining the recording family.
+fn claude_sidechain_parent_session_id(path: &Path, session_id: &str) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    if !name.starts_with("agent-") || !name.ends_with(".jsonl") {
+        return None;
+    }
+    let subagents = path.parent()?;
+    if subagents.file_name()?.to_str()? != "subagents" {
+        return None;
+    }
+    let parent = subagents.parent()?.file_name()?.to_str()?.trim();
+    (parent == session_id).then(|| parent.to_owned())
 }
 
 /// Read the ownership metadata a native session declares.
@@ -1130,14 +1266,21 @@ fn native_session_file_declared_metadata(
     path: &Path,
     agent: &AgentType,
 ) -> NativeSessionFileMetadata {
-    match agent {
+    let mut metadata = match agent {
         AgentType::OpenCode => declared_opencode_metadata(path),
         AgentType::Grok => declared_grok_metadata(path),
         AgentType::ClaudeCode | AgentType::Codex | AgentType::Goose => {
             declared_jsonl_metadata(path, agent)
         }
         _ => NativeSessionFileMetadata::default(),
+    };
+    if *agent == AgentType::ClaudeCode && metadata.is_subagent {
+        metadata.parent_session_id = metadata
+            .session_id
+            .as_deref()
+            .and_then(|session_id| claude_sidechain_parent_session_id(path, session_id));
     }
+    metadata
 }
 
 /// Compare a native file's declared ownership with a recorder launch.
@@ -1176,6 +1319,19 @@ pub fn native_session_file_matching_metadata(
             return false;
         };
         if session_id.trim().is_empty() || !native_session_cwd_matches(declared_cwd, expected_cwd) {
+            return false;
+        }
+        if metadata.is_subagent != metadata.parent_session_id.is_some() {
+            return false;
+        }
+        if metadata
+            .parent_session_id
+            .as_deref()
+            .is_some_and(|parent| parent.trim().is_empty())
+        {
+            return false;
+        }
+        if *agent == AgentType::Codex && metadata.parent_session_id.as_deref() == Some(session_id) {
             return false;
         }
         let lower_bound_matches = session_started_at
@@ -1325,6 +1481,7 @@ fn native_session_file_source_proof(
         native_session_file_matching_metadata(path, agent, expected_cwd, launch_started_at)?;
     Some(NativeSessionSourceProof {
         session_id: metadata.session_id?,
+        parent_session_id: metadata.parent_session_id,
         identity,
     })
 }
@@ -1344,6 +1501,7 @@ fn native_session_source_still_matches(
     expected_cwd: &Path,
     launch_started_at: SystemTime,
     expected_session_id: &str,
+    expected_parent_session_id: Option<&str>,
     expected_identity: NativeSessionFileIdentity,
 ) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
@@ -1361,6 +1519,7 @@ fn native_session_source_still_matches(
         return false;
     };
     declared.session_id.as_deref() == Some(expected_session_id)
+        && declared.parent_session_id.as_deref() == expected_parent_session_id
 }
 
 fn make_watcher(
@@ -1529,36 +1688,85 @@ async fn run_watch_loop(
             candidates.push((session_file, session_id, source_proof));
         }
 
-        let candidate_ids = candidates
+        let candidate_lineage = candidates
             .iter()
-            .map(|(_, session_id, _)| session_id.clone())
+            .map(|(_, session_id, proof)| (session_id.clone(), proof.parent_session_id.clone()))
+            .collect::<Vec<_>>();
+        let mut selected = Vec::new();
+        let mut remaining = candidates;
+        let mut accepted_session_ids = watched_sources
+            .values()
+            .map(|proof| proof.session_id.clone())
             .collect::<HashSet<_>>();
+
         if let Some(pinned) = pinned_session_id.as_deref() {
-            if candidate_ids.iter().any(|candidate| candidate != pinned) {
+            // A new lineage root is a second independent native session even
+            // when it copies the pinned session ID. Only an ownership-proven
+            // child whose declared parent is already in the accepted family
+            // may add another source file after pinning.
+            if remaining.iter().any(|(_, _, proof)| proof.parent_session_id.is_none()) {
                 warn!(
                     ?agent,
                     pinned_session_id = pinned,
-                    candidate_session_ids = ?candidate_ids,
+                    candidate_lineage = ?candidate_lineage,
                     "recorder session watcher: a second launch-valid native session appeared; failing closed"
                 );
                 fail_closed.store(true, Ordering::Relaxed);
                 stop.store(true, Ordering::Relaxed);
                 break;
             }
-        } else if candidate_ids.len() > 1 {
-            warn!(
-                ?agent,
-                candidate_session_ids = ?candidate_ids,
-                "recorder session watcher: native session ownership is ambiguous; waiting without forwarding"
-            );
-            if drain_requested {
-                break;
+        } else if !remaining.is_empty() {
+            let root_indices = remaining
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, _, proof))| {
+                    proof.parent_session_id.is_none().then_some(index)
+                })
+                .collect::<Vec<_>>();
+            if root_indices.len() != 1 {
+                warn!(
+                    ?agent,
+                    candidate_lineage = ?candidate_lineage,
+                    "recorder session watcher: native session ownership is ambiguous; waiting without forwarding"
+                );
+                if drain_requested {
+                    break;
+                }
+                tokio::time::sleep(DISCOVERY_POLL_INTERVAL).await;
+                continue;
             }
-            tokio::time::sleep(DISCOVERY_POLL_INTERVAL).await;
-            continue;
+            let root = remaining.remove(root_indices[0]);
+            accepted_session_ids.insert(root.1.clone());
+            selected.push(root);
         }
 
-        for (session_file, session_id, source_proof) in candidates {
+        // Resolve descendants in lineage order. A grandchild can appear in the
+        // same scan as its parent, so repeat until no additional candidate is
+        // connected to the accepted family. Unresolved children remain
+        // unobserved and can be reconsidered on the next bounded scan.
+        loop {
+            let Some(index) = remaining.iter().position(|(_, _, proof)| {
+                proof
+                    .parent_session_id
+                    .as_ref()
+                    .is_some_and(|parent| accepted_session_ids.contains(parent))
+            }) else {
+                break;
+            };
+            let child = remaining.remove(index);
+            accepted_session_ids.insert(child.1.clone());
+            selected.push(child);
+        }
+
+        for (session_file, session_id, source_proof) in selected {
+            if source_proof.parent_session_id.as_ref().is_some_and(|parent| {
+                !watched_sources.values().any(|proof| &proof.session_id == parent)
+                    && pinned_session_id.as_ref() != Some(parent)
+            }) {
+                // The parent watcher failed to start. Do not allow a child to
+                // become the family root merely because it was preselected.
+                continue;
+            }
             let Some(mut watcher) = make_watcher(&agent, session_file.clone(), &session_id) else {
                 continue;
             };
@@ -1784,13 +1992,36 @@ mod tests {
     }
 
     fn codex_session(cwd: &Path, content: &str) -> String {
+        codex_session_with_lineage(cwd, &uuid::Uuid::new_v4().to_string(), None, content)
+    }
+
+    fn codex_session_with_lineage(
+        cwd: &Path,
+        session_id: &str,
+        parent_session_id: Option<&str>,
+        content: &str,
+    ) -> String {
+        let source = parent_session_id.map_or_else(
+            || serde_json::Value::String("exec".to_owned()),
+            |parent| {
+                serde_json::json!({
+                    "subagent": {
+                        "thread_spawn": {
+                            "parent_thread_id": parent,
+                            "depth": 1
+                        }
+                    }
+                })
+            },
+        );
         serde_json::json!({
             "timestamp": chrono::Utc::now().to_rfc3339(),
             "type": "session_meta",
             "payload": {
-                "id": uuid::Uuid::new_v4().to_string(),
+                "id": session_id,
                 "cwd": cwd,
-                "originator": "recorder-isolation-test"
+                "originator": "recorder-isolation-test",
+                "source": source
             }
         })
         .to_string()
@@ -1815,17 +2046,34 @@ mod tests {
     }
 
     fn claude_user_message(cwd: &Path, content: &str) -> String {
+        claude_user_message_with_lineage(
+            cwd,
+            &uuid::Uuid::new_v4().to_string(),
+            false,
+            None,
+            content,
+        )
+    }
+
+    fn claude_user_message_with_lineage(
+        cwd: &Path,
+        session_id: &str,
+        is_sidechain: bool,
+        agent_id: Option<&str>,
+        content: &str,
+    ) -> String {
         serde_json::json!({
             "parentUuid": null,
-            "isSidechain": false,
+            "isSidechain": is_sidechain,
             "userType": "external",
             "cwd": cwd,
-            "sessionId": uuid::Uuid::new_v4().to_string(),
+            "sessionId": session_id,
             "version": "test",
             "type": "user",
             "message": { "role": "user", "content": content },
             "uuid": uuid::Uuid::new_v4().to_string(),
             "timestamp": chrono::Utc::now().to_rfc3339(),
+            "agentId": agent_id,
         })
         .to_string()
             + "\n"
@@ -1855,6 +2103,70 @@ mod tests {
             "explicit child HOME was ignored: roots={roots:?}; {}",
             log.failure_hint()
         );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn wrapper_environment_adds_explicit_ah_managed_native_roots() -> Result<()> {
+        let log = RecorderIngestTestLog::new("wrapper-environment-ah-managed-native-roots")?;
+        let wrapper_env = env(&[
+            ("AH_HOME", "/launch/ah-home"),
+            ("HOME", "/launch/child-home"),
+            ("XDG_DATA_HOME", "/launch/child-home/.local/share"),
+        ]);
+        let cases = [
+            (
+                AgentType::ClaudeCode,
+                "/launch/child-home/.claude/projects",
+                "/launch/ah-home/agents/claude/.claude/projects",
+            ),
+            (
+                AgentType::Codex,
+                "/launch/child-home/.codex/sessions",
+                "/launch/ah-home/agents/codex/.codex/sessions",
+            ),
+            (
+                AgentType::Goose,
+                "/launch/child-home/.local/share/goose/sessions",
+                "/launch/ah-home/agents/goose/.local/share/goose/sessions",
+            ),
+            (
+                AgentType::OpenCode,
+                "/launch/child-home/.local/share/opencode",
+                "/launch/ah-home/agents/opencode/.local/share/opencode",
+            ),
+            (
+                AgentType::Grok,
+                "/launch/child-home/.grok/sessions",
+                "/launch/ah-home/agents/grok/.grok/sessions",
+            ),
+            (
+                AgentType::AntiGravity,
+                "/launch/child-home/.gemini/antigravity-cli/brain",
+                "/launch/ah-home/agents/agy/.gemini/antigravity-cli/brain",
+            ),
+        ];
+
+        for (agent, direct_root, managed_root) in cases {
+            let roots = native_session_watch_roots(&agent, &wrapper_env);
+            log.append(format!("agent={agent:?} roots={roots:?}"))?;
+            anyhow::ensure!(
+                roots.contains(&PathBuf::from(direct_root)),
+                "{agent:?} lost the explicit direct-child root {direct_root}: {roots:?}; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                roots.contains(&PathBuf::from(managed_root)),
+                "{agent:?} omitted the explicit AH-managed root {managed_root}: {roots:?}; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                roots.len() == 2,
+                "{agent:?} escaped the two explicit launch roots: {roots:?}; {}",
+                log.failure_hint()
+            );
+        }
         log.append("result=ok")?;
         Ok(())
     }
@@ -2689,6 +3001,7 @@ mod tests {
                 &workspace,
                 launch_started_at,
                 &expected_session_id,
+                None,
                 previous,
             ),
             "valid source did not satisfy its initial proof; {}",
@@ -2717,6 +3030,7 @@ mod tests {
             &workspace,
             launch_started_at,
             &expected_session_id,
+            None,
             previous,
         );
         log.append(format!(
@@ -2854,6 +3168,206 @@ mod tests {
                 log.failure_hint()
             )
         })??;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Production `ah codex` launches receive both a generic child `HOME` and
+    /// an explicit `AH_HOME`; the wrapper writes rollouts below the latter.
+    /// A delegated rollout has its own thread ID and must join the pinned
+    /// recording only through Codex's declared `parent_thread_id` lineage.
+    #[tokio::test]
+    async fn codex_wrapper_home_records_lineage_bound_subagents() -> Result<()> {
+        let log = RecorderIngestTestLog::new("codex-wrapper-home-lineage-subagents")?;
+        let temp = tempfile::TempDir::new().context("create Codex wrapper-home fixture")?;
+        let workspace = temp.path().join("workspace");
+        let ah_home = temp.path().join("ah-home");
+        let child_home = temp.path().join("home");
+        std::fs::create_dir_all(&workspace).context("create Codex workspace")?;
+        let watcher_env = env(&[
+            ("AH_HOME", ah_home.to_str().context("UTF-8 AH_HOME")?),
+            ("HOME", child_home.to_str().context("UTF-8 child HOME")?),
+        ]);
+        let plan = prepare_recorder_session_watcher(&AgentType::Codex, &watcher_env, &workspace)?;
+        let managed_root = ah_home.join("agents/codex/.codex/sessions/2026/08/05");
+        std::fs::create_dir_all(&managed_root).context("create managed Codex date directory")?;
+        let root_id = uuid::Uuid::new_v4().to_string();
+        let child_id = uuid::Uuid::new_v4().to_string();
+        let root_path = managed_root.join(format!("rollout-root-{root_id}.jsonl"));
+        let child_path = managed_root.join(format!("rollout-child-{child_id}.jsonl"));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::Codex, plan, stop.clone())
+            .context("Codex recorder watcher unavailable")?;
+        std::fs::write(
+            &root_path,
+            codex_session_with_lineage(&workspace, &root_id, None, "CODEX_ROOT_BEFORE"),
+        )
+        .context("write Codex root rollout")?;
+
+        let first = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = events.recv().await {
+                if let SessionEntryType::UserMessage { content } = event.entry_type {
+                    return Some(content);
+                }
+            }
+            None
+        })
+        .await
+        .with_context(|| format!("wait for Codex root event; {}", log.failure_hint()))?
+        .with_context(|| {
+            format!(
+                "Codex watcher closed before root event; {}",
+                log.failure_hint()
+            )
+        })?;
+        anyhow::ensure!(
+            first == "CODEX_ROOT_BEFORE",
+            "unexpected first Codex payload {first:?}; {}",
+            log.failure_hint()
+        );
+
+        std::fs::write(
+            &child_path,
+            codex_session_with_lineage(&workspace, &child_id, Some(&root_id), "CODEX_CHILD"),
+        )
+        .context("write Codex child rollout")?;
+        use std::io::Write as _;
+        let mut root = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&root_path)
+            .context("open Codex root rollout for append")?;
+        root.write_all(codex_user_message("CODEX_ROOT_AFTER").as_bytes())
+            .context("append Codex root payload")?;
+        root.sync_all().context("sync Codex root append")?;
+
+        let mut remaining =
+            HashSet::from(["CODEX_CHILD".to_owned(), "CODEX_ROOT_AFTER".to_owned()]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !remaining.is_empty() {
+                let Some(event) = events.recv().await else {
+                    break;
+                };
+                if let SessionEntryType::UserMessage { content } = event.entry_type {
+                    remaining.remove(&content);
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("wait for Codex family events; {}", log.failure_hint()))?;
+        log.append(format!(
+            "root={} child={} remaining={remaining:?}",
+            root_path.display(),
+            child_path.display()
+        ))?;
+        anyhow::ensure!(
+            remaining.is_empty(),
+            "Codex family recording lost lineage-bound events {remaining:?}; {}",
+            log.failure_hint()
+        );
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Claude sidechains share the main session ID but live in a canonical
+    /// nested path. Both sources can be present before the first discovery
+    /// poll, as happens for short delegated turns, and must be drained without
+    /// admitting an arbitrary second same-workspace transcript.
+    #[tokio::test]
+    async fn claude_wrapper_home_records_canonical_sidechain_family() -> Result<()> {
+        let log = RecorderIngestTestLog::new("claude-wrapper-home-canonical-sidechain-family")?;
+        let temp = tempfile::TempDir::new().context("create Claude wrapper-home fixture")?;
+        let workspace = temp.path().join("workspace");
+        let ah_home = temp.path().join("ah-home");
+        let child_home = temp.path().join("home");
+        std::fs::create_dir_all(&workspace).context("create Claude workspace")?;
+        let watcher_env = env(&[
+            ("AH_HOME", ah_home.to_str().context("UTF-8 AH_HOME")?),
+            ("HOME", child_home.to_str().context("UTF-8 child HOME")?),
+        ]);
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?;
+        let project = ah_home.join("agents/claude/.claude/projects/encoded-workspace");
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let main_path = project.join(format!("{session_id}.jsonl"));
+        let sidechain_dir = project.join(&session_id).join("subagents");
+        let sidechain_path = sidechain_dir.join("agent-reviewer.jsonl");
+        std::fs::create_dir_all(&sidechain_dir).context("create Claude sidechain directory")?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+            .context("Claude recorder watcher unavailable")?;
+        std::fs::write(
+            &main_path,
+            claude_user_message_with_lineage(
+                &workspace,
+                &session_id,
+                false,
+                None,
+                "CLAUDE_ROOT_BEFORE",
+            ),
+        )
+        .context("write Claude main transcript")?;
+        std::fs::write(
+            &sidechain_path,
+            claude_user_message_with_lineage(
+                &workspace,
+                &session_id,
+                true,
+                Some("reviewer"),
+                "CLAUDE_SIDECHAIN",
+            ),
+        )
+        .context("write Claude sidechain transcript")?;
+        use std::io::Write as _;
+        let mut main = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&main_path)
+            .context("open Claude main transcript for append")?;
+        main.write_all(
+            claude_user_message_with_lineage(
+                &workspace,
+                &session_id,
+                false,
+                None,
+                "CLAUDE_ROOT_AFTER",
+            )
+            .as_bytes(),
+        )
+        .context("append Claude main payload")?;
+        main.sync_all().context("sync Claude main append")?;
+
+        let mut remaining = HashSet::from([
+            "CLAUDE_ROOT_BEFORE".to_owned(),
+            "CLAUDE_SIDECHAIN".to_owned(),
+            "CLAUDE_ROOT_AFTER".to_owned(),
+        ]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !remaining.is_empty() {
+                let Some(event) = events.recv().await else {
+                    break;
+                };
+                if let SessionEntryType::UserMessage { content } = event.entry_type {
+                    remaining.remove(&content);
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("wait for Claude family events; {}", log.failure_hint()))?;
+        log.append(format!(
+            "main={} sidechain={} remaining={remaining:?}",
+            main_path.display(),
+            sidechain_path.display()
+        ))?;
+        anyhow::ensure!(
+            remaining.is_empty(),
+            "Claude family recording lost canonical sidechain events {remaining:?}; {}",
+            log.failure_hint()
+        );
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
         log.append("result=ok")?;
         Ok(())
     }
