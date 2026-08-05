@@ -20,10 +20,16 @@
 //!   the three required host classes (laptop, workstation, server).
 
 use ah_harness_vm::test_isolation::{
-    HostFsExposure, M34_MAX_DISK_GIB, M34_MAX_RAM_MIB, M34_MAX_VCPUS, ResourceCaps,
-    TestIsolationConfig, TestIsolationError, TestIsolationPlan,
+    FULL_SUITE_EXPECTED_HOST_GROWTH_GIB, FULL_SUITE_MIN_DISK_GIB, FULL_SUITE_MIN_FREE_GIB,
+    FULL_SUITE_MIN_TOTAL_GIB, GuestCapacityRequirement, HostFsExposure, HostStorageBudget,
+    M34_BASE_IMAGE_DISK_GIB, M34_DEFAULT_DISK_GIB, M34_MAX_DISK_GIB, M34_MAX_RAM_MIB,
+    M34_MAX_VCPUS, ResourceCaps, TestIsolationConfig, TestIsolationError, TestIsolationPlan,
+    guest_capacity_requirement, host_storage_budget, validate_guest_capacity,
+    validate_host_storage_available,
 };
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -52,23 +58,34 @@ fn assert_block_contains(block: &str, needle: &str, context: &Path) {
     );
 }
 
+fn write_capacity_log(test_name: &str, body: &str) -> PathBuf {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = workspace_root().join("target/test-logs/ah-harness-vm-capacity");
+    fs::create_dir_all(&root).expect("create capacity log root");
+    let path = root.join(format!("{test_name}-{}-{unique}.log", std::process::id()));
+    fs::write(&path, body).expect("write unique capacity log");
+    path
+}
+
 /// Per-host-class cap profiles, mirrored from
 /// `specs/Public/AH-Test-Resource-Profile.md`'s "Per-host-class cap
 /// defaults" table. The library-level enforcement contract is that
 /// every profile sits at or below the M34 ceiling.
 fn host_class_profiles() -> Vec<(&'static str, ResourceCaps)> {
     vec![
-        ("laptop", ResourceCaps::new(2, 4 * 1024, 40)),
+        (
+            "laptop-focused",
+            ResourceCaps::new(2, 4 * 1024, M34_BASE_IMAGE_DISK_GIB),
+        ),
         (
             "workstation",
             ResourceCaps::new(M34_MAX_VCPUS, M34_MAX_RAM_MIB, M34_MAX_DISK_GIB),
         ),
-        // The "server" profile *can* exceed the M34 ceiling but only
-        // after the operator bumps M34_MAX_* per the doc. The library
-        // contract — which this test enforces — is that the
-        // hard-coded ceiling is the upper bound for the in-tree
-        // validator. The server profile here therefore matches the
-        // current ceiling; bumping M34_MAX_* is a separate code change.
+        // The server disk profile stays at the measured bounded ceiling.
+        // CPU/RAM may be raised only in a separately measured change.
         (
             "server",
             ResourceCaps::new(M34_MAX_VCPUS, M34_MAX_RAM_MIB, M34_MAX_DISK_GIB),
@@ -98,11 +115,14 @@ fn e2e_resource_caps_enforced_under_synthetic_load() {
 
     // (1) Every documented per-host-class profile must validate.
     for (label, caps) in host_class_profiles() {
-        let config = TestIsolationConfig {
+        let mut config = TestIsolationConfig {
             caps: caps.clone(),
             host_fs: HostFsExposure::MutagenOnly,
             ..TestIsolationConfig::new(ws.path())
         };
+        if label == "laptop-focused" {
+            config.crate_selector = Some("ah-harness-vm".to_string());
+        }
         let plan = TestIsolationPlan::validate(config)
             .unwrap_or_else(|e| panic!("host-class {label:?} profile must validate, got {e}"));
         assert!(plan.config().caps.vcpus <= M34_MAX_VCPUS);
@@ -142,6 +162,179 @@ fn e2e_resource_caps_enforced_under_synthetic_load() {
         err,
         TestIsolationError::ResourceCapsExceeded { .. }
     ));
+}
+
+#[test]
+fn workstation_disk_default_and_ceiling_propagate_without_clamping() {
+    let ws = tempfile::tempdir().expect("tmpdir");
+    let config = TestIsolationConfig::new(ws.path());
+    let log_path = write_capacity_log(
+        "default-propagation",
+        &format!(
+            "default={} minimum={} ceiling={}\n",
+            config.caps.disk_gib, FULL_SUITE_MIN_DISK_GIB, M34_MAX_DISK_GIB
+        ),
+    );
+    assert_eq!(
+        config.caps.disk_gib,
+        M34_DEFAULT_DISK_GIB,
+        "default must propagate to the workstation profile; full log: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        M34_DEFAULT_DISK_GIB,
+        320,
+        "full log: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        FULL_SUITE_MIN_DISK_GIB,
+        320,
+        "full log: {}",
+        log_path.display()
+    );
+    assert_eq!(M34_MAX_DISK_GIB, 320, "full log: {}", log_path.display());
+
+    let below = TestIsolationConfig {
+        caps: ResourceCaps::new(M34_MAX_VCPUS, M34_MAX_RAM_MIB, 319),
+        ..TestIsolationConfig::new(ws.path())
+    };
+    assert!(
+        matches!(
+            TestIsolationPlan::validate(below),
+            Err(TestIsolationError::DiskProfileTooSmall { .. })
+        ),
+        "a full-suite request below the measured profile must fail; full log: {}",
+        log_path.display()
+    );
+
+    let above = TestIsolationConfig {
+        caps: ResourceCaps::new(M34_MAX_VCPUS, M34_MAX_RAM_MIB, 321),
+        ..TestIsolationConfig::new(ws.path())
+    };
+    assert!(
+        matches!(
+            TestIsolationPlan::validate(above),
+            Err(TestIsolationError::ResourceCapsExceeded { .. })
+        ),
+        "a request above the bounded ceiling must fail; full log: {}",
+        log_path.display()
+    );
+}
+
+#[test]
+fn host_free_space_guard_accepts_exact_boundary_and_rejects_one_byte_less() {
+    let gib = 1024_u64 * 1024 * 1024;
+    let budget = HostStorageBudget {
+        expected_growth_bytes: FULL_SUITE_EXPECTED_HOST_GROWTH_GIB * gib,
+        reserve_bytes: 64 * gib,
+    };
+    let required = budget.required_available_bytes();
+    let log_path = write_capacity_log(
+        "host-free-space-boundary",
+        &format!(
+            "expected_growth={} reserve={} required={}\n",
+            budget.expected_growth_bytes, budget.reserve_bytes, required
+        ),
+    );
+    validate_host_storage_available(required, budget).unwrap_or_else(|error| {
+        panic!(
+            "exact host boundary must pass: {error}; full log: {}",
+            log_path.display()
+        )
+    });
+    let error = validate_host_storage_available(required - 1, budget)
+        .expect_err("one byte below the host budget must fail");
+    assert_eq!(
+        error.required_bytes,
+        required,
+        "full log: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        error.available_bytes,
+        required - 1,
+        "full log: {}",
+        log_path.display()
+    );
+}
+
+#[test]
+fn guest_preflight_accepts_exact_boundaries_and_rejects_each_shortfall() {
+    let gib = 1024_u64 * 1024 * 1024;
+    let requirement = GuestCapacityRequirement {
+        min_total_bytes: FULL_SUITE_MIN_TOTAL_GIB * gib,
+        min_free_bytes: FULL_SUITE_MIN_FREE_GIB * gib,
+    };
+    let log_path = write_capacity_log(
+        "guest-preflight-boundary",
+        &format!(
+            "minimum_total={} minimum_free={}\n",
+            requirement.min_total_bytes, requirement.min_free_bytes
+        ),
+    );
+    validate_guest_capacity(
+        requirement.min_total_bytes,
+        requirement.min_free_bytes,
+        requirement,
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "exact guest boundary must pass: {error}; full log: {}",
+            log_path.display()
+        )
+    });
+    assert!(
+        validate_guest_capacity(
+            requirement.min_total_bytes - 1,
+            requirement.min_free_bytes,
+            requirement,
+        )
+        .is_err(),
+        "total-capacity shortfall must fail; full log: {}",
+        log_path.display()
+    );
+    assert!(
+        validate_guest_capacity(
+            requirement.min_total_bytes,
+            requirement.min_free_bytes - 1,
+            requirement,
+        )
+        .is_err(),
+        "free-capacity shortfall must fail; full log: {}",
+        log_path.display()
+    );
+}
+
+#[test]
+fn full_suite_budget_uses_expected_physical_growth_not_virtual_maximum() {
+    let ws = tempfile::tempdir().expect("tmpdir");
+    let config = TestIsolationConfig::new(ws.path());
+    let budget = host_storage_budget(&config);
+    let guest = guest_capacity_requirement(&config);
+    let virtual_bytes = u64::from(config.caps.disk_gib) * 1024 * 1024 * 1024;
+    let log_path = write_capacity_log(
+        "physical-growth-budget",
+        &format!(
+            "virtual={} expected_growth={} reserve={} guest_total={} guest_free={}\n",
+            virtual_bytes,
+            budget.expected_growth_bytes,
+            budget.reserve_bytes,
+            guest.min_total_bytes,
+            guest.min_free_bytes
+        ),
+    );
+    assert!(
+        budget.expected_growth_bytes < virtual_bytes,
+        "sparse qcow2 guard must not require physical free space equal to the virtual maximum; full log: {}",
+        log_path.display()
+    );
+    assert_eq!(
+        budget.expected_growth_bytes,
+        FULL_SUITE_EXPECTED_HOST_GROWTH_GIB * 1024 * 1024 * 1024,
+        "full log: {}",
+        log_path.display()
+    );
 }
 
 /// M37 verification: `verify_resource_caps_documented_per_host_class`.
@@ -259,7 +452,7 @@ fn ubuntu_with_nix_recipe_matches_test_vm_resource_profile() {
 
     assert_block_contains(block, "memory = ahTestVmMemoryMiB;", &recipe_path);
     assert_block_contains(block, "cpus = ahTestVmCpus;", &recipe_path);
-    assert_block_contains(block, "diskSize = ahTestVmDiskSize;", &recipe_path);
+    assert_block_contains(block, "diskSize = ahTestVmBaseDiskSize;", &recipe_path);
     assert_block_contains(block, "installNix = false;", &recipe_path);
 
     assert!(
@@ -273,8 +466,14 @@ fn ubuntu_with_nix_recipe_matches_test_vm_resource_profile() {
         recipe_path.display()
     );
     assert!(
-        recipe.contains("ahTestVmDiskSize = \"160G\";"),
-        "{} must keep enough guest disk for the full AH devshell and test artifacts",
+        recipe.contains("export AH_TEST_GUEST_DISK_MIB=${toString ahTestVmRuntimeDiskMiB}"),
+        "{} must publish the runtime overlay size rather than the reusable base size",
+        recipe_path.display()
+    );
+    assert!(
+        recipe.contains("ahTestVmBaseDiskSize = \"160G\";")
+            && recipe.contains("ahTestVmRuntimeDiskMiB = 327680;"),
+        "{} must keep the sparse base layer distinct from the bounded 320 GiB runtime profile",
         recipe_path.display()
     );
     assert!(
@@ -327,7 +526,7 @@ fn ci_primed_ubuntu_recipe_embeds_concrete_devshell_closure_layer() {
             && recipe.contains("pkgs.libguestfs-with-appliance")
             && recipe.contains("pkgs.qemu_kvm")
             && recipe.contains("cp ${ubuntu-2404-vm-with-nix-base}/disk.qcow2 \"$out/disk.qcow2\"")
-            && recipe.contains("qemu-img resize -f qcow2 \"$out/disk.qcow2\" ${ahTestVmDiskSize}")
+            && recipe.contains("qemu-img resize -f qcow2 \"$out/disk.qcow2\" ${ahTestVmBaseDiskSize}")
             && recipe.contains("$4 == \"cloudimg-rootfs\"")
             && recipe.contains("virt-filesystems -a \"$out/disk.qcow2\" --filesystems --long")
             && recipe.contains("part-expand-gpt $root_device")
@@ -344,9 +543,11 @@ fn ci_primed_ubuntu_recipe_embeds_concrete_devshell_closure_layer() {
         recipe_path.display()
     );
     assert!(
-        recipe.contains("cat > \"$user_data\" <<'EOF'")
-            && recipe.contains("sed -i \"s|@SSH_PUBLIC_KEY@|$ssh_public_key|\" \"$user_data\""),
-        "{} must quote the cloud-init user-data heredoc so guest shell substitutions do not run during the Nix build",
+        recipe.contains("cloudInitUserData = pkgs.writeText")
+            && recipe.contains("cp ${cloudInitUserData} \"$user_data\"")
+            && recipe.contains("sed -i \"s|@SSH_PUBLIC_KEY@|$ssh_public_key|\" \"$user_data\"")
+            && recipe.contains("cp \"$user_data\" \"$out/cloud-init/user-data\""),
+        "{} must render cloud-init as an immutable Nix input before substituting the SSH key, without evaluating guest shell substitutions during the image build",
         recipe_path.display()
     );
     assert!(
@@ -429,16 +630,33 @@ fn ah_test_guest_recipe_matches_test_vm_disk_profile() {
         .join("README.md");
     let readme = std::fs::read_to_string(&readme_path)
         .unwrap_or_else(|e| panic!("read {}: {}", readme_path.display(), e));
+    let configuration_path = workspace_root()
+        .join("nix")
+        .join("vm-recipes")
+        .join("ah-test-guest")
+        .join("configuration.nix");
+    let configuration = std::fs::read_to_string(&configuration_path)
+        .unwrap_or_else(|e| panic!("read {}: {}", configuration_path.display(), e));
 
     assert!(
         recipe.contains("diskSizeMiB ? 163840"),
-        "{} must default the aarch64 AH test guest disk to the current 160 GiB profile",
+        "{} must retain the reusable 160 GiB sparse base layer",
         recipe_path.display()
     );
     assert!(
-        recipe.contains("export AH_TEST_GUEST_DISK_MIB=163840"),
-        "{} must expose the same disk profile inside the guest",
+        recipe.contains("export AH_TEST_GUEST_DISK_MIB=327680"),
+        "{} must expose the bounded 320 GiB runtime profile inside the guest",
         recipe_path.display()
+    );
+    assert!(
+        configuration.contains("defaultDiskSizeMiB = 163840;")
+            && configuration.contains("defaultRuntimeDiskSizeMiB = 327680;")
+            && configuration
+                .contains("AH_TEST_GUEST_DISK_MIB = toString defaultRuntimeDiskSizeMiB;")
+            && configuration.contains("base_disk_mib_default: ${toString defaultDiskSizeMiB}")
+            && configuration.contains("disk_mib_default: ${toString defaultRuntimeDiskSizeMiB}"),
+        "{} must keep reusable image size separate from the runtime overlay profile",
+        configuration_path.display()
     );
     assert!(
         recipe.contains("cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=")
@@ -451,8 +669,11 @@ fn ah_test_guest_recipe_matches_test_vm_disk_profile() {
         recipe_path.display()
     );
     assert!(
-        readme.contains("| Disk     | 160 GiB"),
-        "{} must document the current disk profile",
+        readme.contains("| Disk     | 320 GiB")
+            && readme.contains("160 GiB base layer")
+            && readme.contains("224 GiB")
+            && readme.contains("64 GiB reserve"),
+        "{} must document virtual size, sparse base, expected growth, and host reserve",
         readme_path.display()
     );
 }

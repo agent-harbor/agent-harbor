@@ -261,7 +261,20 @@ fn live_e2e_session_runs_in_new_vm() {
         p.to_string_lossy().into_owned()
     });
 
-    let ah_bin = format!("{}/target/debug/ah", workspace);
+    // Honor CARGO_TARGET_DIR (relative values resolve against the workspace
+    // root) so a relocated build directory is still found.
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let path = std::path::PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                std::path::Path::new(&workspace).join(path)
+            }
+        }
+        None => std::path::Path::new(&workspace).join("target"),
+    };
+    let ah_bin = target_dir.join("debug").join("ah").to_string_lossy().into_owned();
     assert!(
         std::path::Path::new(&ah_bin).exists(),
         "target/debug/ah missing; run `cargo build -p ah-cli --bin ah` first ({})",

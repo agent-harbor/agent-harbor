@@ -1,2 +1,10 @@
 # Pinned Python toolchain dependencies for Windows DIY environment.
 # Keep this file hash-locked (pip --require-hashes).
+
+# PyYAML — imported by scripts/check_rust_gates_locked.py, which backs the
+# `verify-rust-gates-locked` prek hook. That hook is `language: system`, so it
+# runs against this toolchain's interpreter rather than a prek-managed venv;
+# without this pin the hook died with `ModuleNotFoundError: No module named
+# 'yaml'` on Windows and the gate could never pass here.
+# Wheel for the pinned PYTHON_VERSION (cp312, win_amd64).
+pyyaml==6.0.3 --hash=sha256:5fcd34e47f6e0b794d17de1b4ff496c00986e1c83f7ab2fb8fcfe9616ff7477b

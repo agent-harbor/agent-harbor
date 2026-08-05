@@ -27,7 +27,10 @@ use ah_domain_types::{
     AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild, OperatingSystem,
 };
 use ah_fs_snapshots::GitProvider;
-use ah_local_db::DEFAULT_TENANT_ID;
+use ah_local_db::{
+    DEFAULT_CELL_ID, DEFAULT_TENANT_ID, ExecutorGatewayStore, IssuedSvidRow, IssuedSvidStore,
+    ServerNodeStore,
+};
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_rest_api_contract::{
     ContextFile, ContextFileSource, CreateTaskRequest, FleetConfig, LogEntry, OutputConfig,
@@ -38,6 +41,7 @@ use ah_rest_server::{
     DeploymentMode, Server, ServerConfig,
     agentfs_snapshots::CreateAgentFsBranch,
     ahr_events::{AhrEventWriterRegistry, events_ahr_path},
+    config::PlatformConfig,
     fleet_assignment::AvailableHost,
     mock_dependencies::MockServerDependencies,
     mock_dependencies::RealAgentDependencies,
@@ -355,7 +359,11 @@ fn create_jwt_token_with_claims(
         aud: audience.map(String::from),
         org_id: org_id.map(String::from),
         project_id: None,
-        roles: vec!["user".to_string()],
+        // Existing tenant-isolation fixtures create explicit org-level
+        // (`team_id NULL`) resources. The org/team contract reserves those for
+        // organization operators; use that canonical role rather than the old
+        // non-modelled `user` label.
+        roles: vec!["operator".to_string()],
     };
 
     encode(
@@ -5150,6 +5158,107 @@ async fn test_executor_inventory_is_scoped_to_authenticated_tenant() {
     handle.abort();
 }
 
+#[tokio::test]
+#[serial(api_test)]
+async fn test_executor_inventory_includes_org_scoped_live_byo_gateway() {
+    let mut log = TestLog::new("live-byo-gateway-inventory");
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        enable_cors: true,
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: true,
+            byo_executor_enabled: true,
+            ..PlatformConfig::default()
+        },
+        ..Default::default()
+    };
+
+    let (base_url, handle, state) = spawn_server_with_state(config).await;
+    let org_a = "11111111-1111-1111-1111-111111111111";
+    let org_b = "22222222-2222-2222-2222-222222222222";
+    let now = chrono::Utc::now().timestamp();
+    let nodes = ServerNodeStore::new(state.db.pool());
+    let gateways = ExecutorGatewayStore::new(state.db.pool());
+    let svids = IssuedSvidStore::new(state.db.pool());
+
+    for (executor_id, gateway_id, org_id, serial) in [
+        ("byo-org-a", "gateway-a", org_a, "a1"),
+        ("byo-org-b", "gateway-b", org_b, "b1"),
+    ] {
+        nodes
+            .register(gateway_id, "test", &format!("internal-{gateway_id}"))
+            .await
+            .expect("register gateway node");
+        svids
+            .record_issued(&IssuedSvidRow {
+                serial_hex: serial.to_string(),
+                tenant: org_id.to_string(),
+                team_id: None,
+                project: None,
+                vm_id: executor_id.to_string(),
+                spiffe_id: format!("spiffe://example.test/ah/executor/{executor_id}"),
+                issued_at: now - 1,
+                expires_at: now + 3_600,
+                revoked_at: None,
+            })
+            .await
+            .expect("record active executor SVID");
+        gateways
+            .claim_authorized(
+                DEFAULT_CELL_ID,
+                executor_id,
+                gateway_id,
+                300,
+                org_id,
+                serial,
+            )
+            .await
+            .expect("claim authorized executor gateway");
+    }
+
+    let response = Client::new()
+        .get(format!("{base_url}/api/v1/executors"))
+        .bearer_auth(create_jwt_token(Some(org_a)))
+        .send()
+        .await
+        .expect("list org A executors");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: serde_json::Value = response.json().await.expect("executor inventory json");
+    log.record(serde_json::to_string_pretty(&body).expect("serialize inventory log"));
+
+    let items = body["items"].as_array().expect("executor items");
+    let org_a_executor = items
+        .iter()
+        .find(|executor| executor["id"] == "byo-org-a")
+        .unwrap_or_else(|| panic!("live org A BYO executor missing from inventory: {body}"));
+    assert_eq!(org_a_executor["health"], "healthy");
+    assert_eq!(org_a_executor["tenantId"], org_a);
+    assert!(
+        items.iter().all(|executor| executor["id"] != "byo-org-b"),
+        "org B durable gateway must not leak into org A inventory: {body}"
+    );
+
+    let summary_response = Client::new()
+        .get(format!("{base_url}/api/v1/executors/summary"))
+        .bearer_auth(create_jwt_token(Some(org_a)))
+        .send()
+        .await
+        .expect("summarize org A executors");
+    assert_eq!(summary_response.status().as_u16(), 200);
+    let summary: serde_json::Value = summary_response.json().await.expect("executor summary json");
+    assert_eq!(
+        summary["total"], 1,
+        "only org A's durable gateway is counted"
+    );
+    assert_eq!(summary["available"], 1);
+    assert_eq!(summary["byOs"]["unknown"]["total"], 1);
+    assert_eq!(summary["byOs"]["unknown"]["available"], 1);
+
+    handle.abort();
+}
+
 /// Verifies that task creation cannot assign an executor owned by another tenant.
 ///
 /// The task creation endpoint is the authorization boundary that feeds the fleet
@@ -5484,7 +5593,7 @@ async fn test_cross_tenant_api_fuzzing() {
             aud: None,
             org_id: Some(malicious_tenant.to_string()),
             project_id: None,
-            roles: vec!["user".to_string()],
+            roles: vec!["operator".to_string()],
         };
 
         let malicious_token = encode(

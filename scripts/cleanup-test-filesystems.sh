@@ -7,6 +7,7 @@ set -euo pipefail
 # Source shared configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
 source "$SCRIPT_DIR/lib/zfs-test-cleanup.sh"
 
@@ -227,7 +228,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   # (with force fallback), hdiutil detach (using the saved device path),
   # backing-image deletion, and mount-point directory cleanup as a single
   # idempotent step. See `crates/ah-cli/src/system.rs::unmount_fskit`.
-  AH_BIN="$REPO_ROOT/target/debug/ah"
+  AH_BIN="$TARGET_ROOT/debug/ah"
 
   if [ -x "$AH_BIN" ]; then
     "$AH_BIN" system unmount-fskit \

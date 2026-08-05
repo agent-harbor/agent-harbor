@@ -58,13 +58,15 @@ let
   #     around 12 GB during link-time codegen with nextest's default
   #     concurrency.  16 GB leaves a 4 GB headroom for the OS + FUSE caches +
   #     the synced source tree.
-  #   - 160 GB disk: cargo target/ for the full AH workspace lands around
-  #     40 GB; Nix /nix/store with the AH devshell closures adds another 20 GB;
-  #     leave headroom for browser/electron closures, test artefacts, mutagen
-  #     state, and agentfs scratch.
+  #   - 160 GB reusable image: shared Layer-2/3 content remains compact.
+  #   - 320 GB runtime disk: the 2026-08-01 clean x86_64 run exhausted the old
+  #     160 GiB profile after Rust compilation and before Yarn initialization.
+  #     The host harness supplies this as a sparse, bounded per-run overlay and
+  #     verifies at least 300 GiB total / 240 GiB free before compilation.
   defaultVcpus = 8;
   defaultMemoryMiB = 16384;
   defaultDiskSizeMiB = 163840;
+  defaultRuntimeDiskSizeMiB = 327680;
 
 in
 {
@@ -338,7 +340,7 @@ in
   environment.variables = {
     AH_TEST_GUEST_VCPUS = toString defaultVcpus;
     AH_TEST_GUEST_MEMORY_MIB = toString defaultMemoryMiB;
-    AH_TEST_GUEST_DISK_MIB = toString defaultDiskSizeMiB;
+    AH_TEST_GUEST_DISK_MIB = toString defaultRuntimeDiskSizeMiB;
     # Pinned recommendation for `cargo nextest` until M33 refines per-target
     # caps.  The conservative starting point is half the vCPU count to leave
     # headroom for linker forks + FUSE worker threads.
@@ -357,6 +359,7 @@ in
     arch: aarch64-linux
     vcpus_default: ${toString defaultVcpus}
     memory_mib_default: ${toString defaultMemoryMiB}
-    disk_mib_default: ${toString defaultDiskSizeMiB}
+    base_disk_mib_default: ${toString defaultDiskSizeMiB}
+    disk_mib_default: ${toString defaultRuntimeDiskSizeMiB}
   '';
 }

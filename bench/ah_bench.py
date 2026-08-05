@@ -57,6 +57,7 @@ from analyze import (  # noqa: E402
 )
 
 REPO_ROOT = BENCH_DIR.parent
+TARGET_DIR = Path(os.environ["CARGO_TARGET_DIR"]) if os.environ.get("CARGO_TARGET_DIR") else (REPO_ROOT / "target")
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -245,7 +246,7 @@ def find_binary(name: str, override: str | None = None) -> Path | None:
 
     exe_suffix = ".exe" if IS_WINDOWS else ""
     for profile in ("release", "debug"):
-        candidate = REPO_ROOT / "target" / profile / f"{name}{exe_suffix}"
+        candidate = TARGET_DIR / profile / f"{name}{exe_suffix}"
         if candidate.exists() and os.access(str(candidate), os.X_OK):
             return candidate.resolve()
 
@@ -1057,7 +1058,7 @@ def run_vanilla(
         # daemon we actually started for the bench.
         env = os.environ.copy()
         if "AH_FS_SNAPSHOTS_DAEMON_SOCKET" not in env:
-            ah_binary = Path(__file__).resolve().parent.parent / "target" / "release" / "ah"
+            ah_binary = TARGET_DIR / "release" / "ah"
             socket = _find_daemon_socket(ah_binary)
             if socket:
                 env["AH_FS_SNAPSHOTS_DAEMON_SOCKET"] = socket

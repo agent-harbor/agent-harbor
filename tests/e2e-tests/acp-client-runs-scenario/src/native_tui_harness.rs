@@ -1841,6 +1841,20 @@ impl NativeTuiHarness {
                      (build_agent_command_string), not the bare structured builder"
                 );
             }
+            AgentType::AntiGravity => {
+                // `agy` exposes no base-URL or API-key override: the binary
+                // contains no AGY_API_BASE_URL / AGY_API_KEY (its only AGY_*
+                // name is AGY_BUSINESS_PAYGO_TIER), and no --api-base-url flag.
+                // Like Cursor above, it can therefore only reach the mock
+                // provider through the recorder two-hop's transparent
+                // request-capture connect-redirect, not through the bare
+                // structured builder.
+                anyhow::bail!(
+                    "AntiGravity native TUI must be launched via the recorder two-hop \
+                     (build_agent_command_string), not the bare structured builder: \
+                     agy has no endpoint-override environment or flag"
+                );
+            }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
                 anyhow::bail!("MockAgent does not support native TUI mode");
@@ -2446,6 +2460,27 @@ impl NativeTuiHarness {
                     ah = esc(ah_bin.to_string_lossy().into_owned()),
                 ))
             }
+            AgentType::AntiGravity => {
+                // Mirrors the Cursor arm: agy has no endpoint override, so the
+                // mock provider is reached through `ah agent start`'s
+                // transparent request-capture connect-redirect. GEMINI_DIR (the
+                // only relocation knob agy honours) points its state at the
+                // per-test working dir so runs stay isolated.
+                let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
+                    .context("resolve workspace ah binary for agy native-TUI launch")?;
+                let esc = |s: String| shell_escape::escape(s.into()).into_owned();
+
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                let gemini_dir = self.working_dir.join(".gemini");
+                Ok(format!(
+                    "GEMINI_DIR={} HOME={} USERPROFILE={} {} agent start --agent agy \
+                     --working-copy in-place --home-isolation isolated",
+                    esc(gemini_dir.to_string_lossy().into_owned()),
+                    esc(home_str.clone()),
+                    esc(home_str),
+                    esc(ah_bin.to_string_lossy().into_owned()),
+                ))
+            }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support native TUI mode")
             }
@@ -2903,6 +2938,7 @@ impl NativeTuiHarness {
                 // non-fatal under native-TUI auto-answer).
                 file_name.ends_with(".jsonl") || file_name.ends_with(".json")
             }
+            AgentType::AntiGravity => file_name == "transcript.jsonl",
             AgentType::MockAgent => false,
         }
     }
@@ -3020,6 +3056,7 @@ impl NativeTuiHarness {
                 // native-TUI auto-answer.
                 self.working_dir.join(".cursor")
             }
+            AgentType::AntiGravity => PathBuf::from(&home).join(".antigravity/sessions"),
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");
             }

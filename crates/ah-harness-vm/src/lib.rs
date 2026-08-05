@@ -129,11 +129,17 @@
 
 #[cfg(not(windows))]
 pub mod darwin;
+pub mod source_snapshot;
 pub mod test_isolation;
 pub mod windows;
 
 // Re-export EnrollmentRecord for convenience in tests
 pub use ah_followerd::EnrollmentRecord;
+
+pub use source_snapshot::{
+    IsolatedGitSnapshot, IsolatedGitSnapshotStats, SnapshotRepositoryStats,
+    build_isolated_git_snapshot,
+};
 
 // Re-export the test-isolation surface for the `ah-harness-vm` binary
 // + downstream `just test-in-vm` consumers (M35 + M36).
@@ -195,6 +201,10 @@ pub enum VMError {
     /// Failed to start the VM process.
     #[error("VM start failed: {0}")]
     StartFailed(String),
+
+    /// Failed to construct the sparse, per-run writable VM layer.
+    #[error("VM runtime disk preparation failed: {0}")]
+    RuntimeDiskPreparationFailed(String),
 
     /// Timeout waiting for SSH to become available.
     #[error("SSH connection timeout after {0:?}")]
@@ -288,6 +298,10 @@ pub struct VMInstance {
 
     /// Task draining QEMU stderr so the guest cannot block on a full pipe.
     stderr_task: Option<JoinHandle<()>>,
+
+    /// Owned per-run VM tree. Dropping it removes the sparse overlay, copied
+    /// launcher, seed, and SSH keys after QEMU has been reaped.
+    runtime_dir: Option<tempfile::TempDir>,
 }
 
 impl VMInstance {
@@ -359,6 +373,48 @@ impl VMInstance {
             process: None,
             qemu_pid: None,
             stderr_task: None,
+            runtime_dir: None,
+        })
+    }
+
+    /// Build a VM package and create an owned sparse disk overlay for one run.
+    ///
+    /// Unlike [`Self::new`], this constructor never leaves a `result-*`
+    /// symlink in the workspace. The package remains immutable in the Nix
+    /// store, while a temporary runtime tree contains a qcow2 overlay with the
+    /// requested virtual size. The tree is removed automatically after QEMU is
+    /// reaped, including preparation-error and cancellation paths.
+    pub fn new_ephemeral(
+        mut config: VMConfig,
+        runtime_root: &Path,
+        disk_gib: u32,
+    ) -> Result<Self, VMError> {
+        info!(
+            vm = %config.name,
+            disk_gib,
+            runtime_root = %runtime_root.display(),
+            "creating ephemeral VM instance"
+        );
+
+        let runtime_dir = create_ephemeral_runtime_dir(runtime_root, &config.name)?;
+        let package_link = runtime_dir.path().join("base-package");
+        let package_path = build_vm_package_at_link(&config.vm_package, &package_link)?;
+        populate_ephemeral_vm_tree(
+            runtime_dir.path(),
+            &package_path,
+            disk_gib,
+            Path::new("qemu-img"),
+        )?;
+        let vm_result_path = runtime_dir.path().to_path_buf();
+        config.ssh_key_path = vm_result_path.join("ssh-key/id_ed25519");
+
+        Ok(Self {
+            config,
+            vm_result_path,
+            process: None,
+            qemu_pid: None,
+            stderr_task: None,
+            runtime_dir: Some(runtime_dir),
         })
     }
 
@@ -455,6 +511,12 @@ impl VMInstance {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(runtime_dir) = &self.runtime_dir {
+            // QEMU's `-snapshot` layer is allocated below TMPDIR. Keeping it
+            // beside the owned explicit overlay makes host-capacity checks
+            // authoritative and lets TempDir reclaim every storage artifact.
+            command.env("TMPDIR", runtime_dir.path().join("qemu-tmp"));
+        }
 
         let mut child = command.spawn().map_err(|err| {
             VMError::StartFailed(format!(
@@ -1133,6 +1195,175 @@ impl Drop for VMInstance {
     }
 }
 
+fn build_vm_package_at_link(vm_package: &str, out_link: &Path) -> Result<PathBuf, VMError> {
+    let output = std::process::Command::new("nix")
+        .args(["build", &format!(".#{}", vm_package), "-o"])
+        .arg(out_link)
+        .output()
+        .context("Failed to execute nix build command")?;
+    if !output.status.success() {
+        return Err(VMError::BuildFailed(format!(
+            "nix build .#{} failed: {}",
+            vm_package,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+
+    let package_path = std::fs::canonicalize(out_link).map_err(|error| {
+        VMError::RuntimeDiskPreparationFailed(format!(
+            "resolve Nix output link {}: {error}",
+            out_link.display()
+        ))
+    })?;
+    if package_path.is_dir() {
+        Ok(package_path)
+    } else {
+        Err(VMError::RuntimeDiskPreparationFailed(format!(
+            "Nix output is not a VM package directory: {}",
+            package_path.display()
+        )))
+    }
+}
+
+fn create_ephemeral_runtime_dir(
+    runtime_root: &Path,
+    vm_name: &str,
+) -> Result<tempfile::TempDir, VMError> {
+    std::fs::create_dir_all(runtime_root).map_err(|error| {
+        VMError::RuntimeDiskPreparationFailed(format!(
+            "create runtime root {}: {error}",
+            runtime_root.display()
+        ))
+    })?;
+
+    let prefix = format!(
+        "{}-",
+        vm_name
+            .chars()
+            .map(
+                |ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '_'
+                }
+            )
+            .collect::<String>()
+    );
+    tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempdir_in(runtime_root)
+        .map_err(|error| {
+            VMError::RuntimeDiskPreparationFailed(format!(
+                "create owned runtime directory in {}: {error}",
+                runtime_root.display()
+            ))
+        })
+}
+
+#[cfg(test)]
+// Called only from `#[cfg(target_os = "linux")]` tests, so it is genuinely
+// dead on every other platform's lib AND test build. Gate it to match its
+// callers rather than silencing the lint.
+#[cfg(target_os = "linux")]
+fn stage_ephemeral_vm_tree(
+    package_path: &Path,
+    runtime_root: &Path,
+    vm_name: &str,
+    disk_gib: u32,
+    qemu_img: &Path,
+) -> Result<tempfile::TempDir, VMError> {
+    let runtime_dir = create_ephemeral_runtime_dir(runtime_root, vm_name)?;
+    populate_ephemeral_vm_tree(runtime_dir.path(), package_path, disk_gib, qemu_img)?;
+    Ok(runtime_dir)
+}
+
+fn populate_ephemeral_vm_tree(
+    runtime_path: &Path,
+    package_path: &Path,
+    disk_gib: u32,
+    qemu_img: &Path,
+) -> Result<(), VMError> {
+    if disk_gib == 0 {
+        return Err(VMError::RuntimeDiskPreparationFailed(
+            "virtual disk size must be greater than zero".to_string(),
+        ));
+    }
+
+    std::fs::create_dir_all(runtime_path.join("bin"))?;
+    std::fs::create_dir_all(runtime_path.join("ssh-key"))?;
+    std::fs::create_dir_all(runtime_path.join("qemu-tmp"))?;
+
+    for (source, destination) in [
+        (
+            package_path.join("bin/run-vm"),
+            runtime_path.join("bin/run-vm"),
+        ),
+        (package_path.join("seed.iso"), runtime_path.join("seed.iso")),
+        (
+            package_path.join("ssh-key/id_ed25519"),
+            runtime_path.join("ssh-key/id_ed25519"),
+        ),
+        (
+            package_path.join("ssh-key/id_ed25519.pub"),
+            runtime_path.join("ssh-key/id_ed25519.pub"),
+        ),
+    ] {
+        std::fs::copy(&source, &destination).map_err(|error| {
+            VMError::RuntimeDiskPreparationFailed(format!(
+                "copy {} to {}: {error}",
+                source.display(),
+                destination.display()
+            ))
+        })?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let private_key = runtime_path.join("ssh-key/id_ed25519");
+        std::fs::set_permissions(&private_key, std::fs::Permissions::from_mode(0o600)).map_err(
+            |error| {
+                VMError::RuntimeDiskPreparationFailed(format!(
+                    "secure copied SSH private key {}: {error}",
+                    private_key.display()
+                ))
+            },
+        )?;
+    }
+
+    let base_disk = package_path.join("disk.qcow2");
+    let runtime_disk = runtime_path.join("disk.qcow2");
+    if !base_disk.is_file() {
+        return Err(VMError::RuntimeDiskPreparationFailed(format!(
+            "VM package has no base disk at {}",
+            base_disk.display()
+        )));
+    }
+    let output = std::process::Command::new(qemu_img)
+        .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
+        .arg(&base_disk)
+        .arg(&runtime_disk)
+        .arg(format!("{disk_gib}G"))
+        .output()
+        .map_err(|error| {
+            VMError::RuntimeDiskPreparationFailed(format!(
+                "execute {}: {error}",
+                qemu_img.display()
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(VMError::RuntimeDiskPreparationFailed(format!(
+            "{} failed while creating {} GiB sparse overlay: {}",
+            qemu_img.display(),
+            disk_gib,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+
+    Ok(())
+}
+
 fn qemu_start_failed_due_to_hostfwd_port_conflict(message: &str) -> bool {
     message.contains("hostfwd=") && message.contains("Could not set up host forwarding rule")
 }
@@ -1804,6 +2035,7 @@ mod tests {
                 process: None,
                 qemu_pid: None,
                 stderr_task: None,
+                runtime_dir: None,
             };
             vm.start().await.unwrap_or_else(|err| {
                 panic!(
@@ -1853,6 +2085,7 @@ mod tests {
                 process: None,
                 qemu_pid: None,
                 stderr_task: None,
+                runtime_dir: None,
             };
             let error = failed_vm
                 .start_with_script(&failure_script)
@@ -2039,6 +2272,7 @@ mod tests {
             // Model stale/reused PID state: Drop must trust only the owned Child.
             qemu_pid: Some(sentinel_pid),
             stderr_task: None,
+            runtime_dir: None,
         };
 
         append_lifecycle_test_log_at(
@@ -2191,6 +2425,172 @@ mod tests {
             "QEMU startup can be delayed by full-suite CPU and KVM contention; \
              the harness must wait long enough to observe the forwarding port \
              before failing"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn make_ephemeral_vm_test_package(root: &Path) -> PathBuf {
+        let package = root.join("package");
+        fs::create_dir_all(package.join("bin")).expect("create package bin");
+        fs::create_dir_all(package.join("ssh-key")).expect("create package key dir");
+        fs::write(package.join("bin/run-vm"), "#!/bin/sh\nexit 0\n").expect("write launcher");
+        fs::set_permissions(
+            package.join("bin/run-vm"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod launcher");
+        fs::write(package.join("seed.iso"), b"seed").expect("write seed");
+        fs::write(package.join("ssh-key/id_ed25519"), b"private").expect("write key");
+        fs::set_permissions(
+            package.join("ssh-key/id_ed25519"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .expect("model read-only Nix-store key mode");
+        fs::write(package.join("ssh-key/id_ed25519.pub"), b"public").expect("write pubkey");
+        let output = std::process::Command::new("qemu-img")
+            .args(["create", "-q", "-f", "qcow2"])
+            .arg(package.join("disk.qcow2"))
+            .arg("160G")
+            .output()
+            .expect("qemu-img creates test base");
+        assert!(
+            output.status.success(),
+            "qemu-img base creation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        package
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ephemeral_vm_disk_is_sparse_bounded_and_owned() {
+        let test_root = tempfile::tempdir().expect("test root");
+        let package = make_ephemeral_vm_test_package(test_root.path());
+        let runtime_root = test_root.path().join("runtime");
+        fs::create_dir(&runtime_root).expect("runtime root");
+        let unrelated = runtime_root.join("unrelated-state");
+        fs::write(&unrelated, "preserve me\n").expect("unrelated runtime-root state");
+        let log_path = test_root.path().join("ephemeral-sparse.log");
+
+        let runtime = stage_ephemeral_vm_tree(
+            &package,
+            &runtime_root,
+            "capacity-regression",
+            320,
+            Path::new("qemu-img"),
+        )
+        .expect("stage sparse runtime tree");
+        let disk = runtime.path().join("disk.qcow2");
+        let output = std::process::Command::new("qemu-img")
+            .args(["info", "--output=json"])
+            .arg(&disk)
+            .output()
+            .expect("inspect runtime overlay");
+        fs::write(
+            &log_path,
+            format!(
+                "status={:?}\nfile_len={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                output.status.code(),
+                fs::metadata(&disk).map(|metadata| metadata.len()).unwrap_or(0),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+        .expect("write unique sparse-overlay log");
+        assert!(
+            output.status.success(),
+            "qemu-img info failed; full log: {}",
+            log_path.display()
+        );
+        let info: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("parse qemu-img JSON");
+        assert_eq!(
+            info["virtual-size"].as_u64(),
+            Some(320 * 1024 * 1024 * 1024),
+            "runtime virtual size must match the bounded workstation profile; full log: {}",
+            log_path.display()
+        );
+        let base_disk = package.join("disk.qcow2");
+        assert_eq!(
+            info["full-backing-filename"].as_str(),
+            Some(base_disk.to_str().expect("UTF-8 test path")),
+            "runtime overlay must retain the immutable package disk as its backing layer; full log: {}",
+            log_path.display()
+        );
+        assert!(
+            info["actual-size"].as_u64().is_some_and(|size| size < 16 * 1024 * 1024),
+            "qemu-img must report a physically sparse new overlay; full log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            fs::metadata(runtime.path().join("ssh-key/id_ed25519"))
+                .expect("copied private-key metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "the copied Nix-store key must satisfy OpenSSH's strict mode check; full log: {}",
+            log_path.display()
+        );
+        let runtime_path = runtime.path().to_path_buf();
+        drop(runtime);
+        assert!(
+            !runtime_path.exists(),
+            "dropping the owner must reclaim the complete runtime tree; full log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            fs::read_to_string(&unrelated).expect("unrelated state survives cleanup"),
+            "preserve me\n",
+            "cleanup must remove only the owned per-run directory; full log: {}",
+            log_path.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ephemeral_vm_preparation_failure_reclaims_partial_runtime_tree() {
+        let test_root = tempfile::tempdir().expect("test root");
+        let package = make_ephemeral_vm_test_package(test_root.path());
+        let runtime_root = test_root.path().join("runtime");
+        let failing_qemu_img = test_root.path().join("qemu-img-fail");
+        let log_path = test_root.path().join("ephemeral-preparation-failure.log");
+        fs::write(
+            &failing_qemu_img,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 23\n",
+                shell_escape(&log_path.display().to_string())
+            ),
+        )
+        .expect("write failing qemu-img");
+        fs::set_permissions(&failing_qemu_img, fs::Permissions::from_mode(0o755))
+            .expect("chmod failing qemu-img");
+
+        let error = stage_ephemeral_vm_tree(
+            &package,
+            &runtime_root,
+            "capacity-failure",
+            320,
+            &failing_qemu_img,
+        )
+        .expect_err("qemu-img failure must abort preparation");
+        let residual_entries =
+            fs::read_dir(&runtime_root).expect("runtime root remains inspectable").count();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut log| writeln!(log, "error={error}\nresidual_entries={residual_entries}"))
+            .expect("append failure result to unique log");
+        assert!(
+            matches!(error, VMError::RuntimeDiskPreparationFailed(_)),
+            "preparation must preserve the qemu-img error; full log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            residual_entries,
+            0,
+            "partial runtime trees must be reclaimed after preparation failure; full log: {}",
+            log_path.display()
         );
     }
 

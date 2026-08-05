@@ -2980,6 +2980,11 @@ fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
             extra_args: &[],
             max_default_concurrent: None,
         },
+        AgentSoftware::Cursor => LauncherCommand {
+            subcommand: "cursor",
+            extra_args: &[],
+            max_default_concurrent: None,
+        },
         AgentSoftware::Goose => LauncherCommand {
             subcommand: "goose",
             extra_args: &[],
@@ -2987,6 +2992,16 @@ fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
         },
         AgentSoftware::Grok => LauncherCommand {
             subcommand: "grok",
+            extra_args: &[],
+            max_default_concurrent: None,
+        },
+        AgentSoftware::AntiGravity => LauncherCommand {
+            subcommand: "agy",
+            extra_args: &[],
+            max_default_concurrent: None,
+        },
+        AgentSoftware::Antigravity => LauncherCommand {
+            subcommand: "antigravity",
             extra_args: &[],
             max_default_concurrent: None,
         },

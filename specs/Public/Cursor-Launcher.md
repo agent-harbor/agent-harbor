@@ -187,42 +187,35 @@ flags/output are unversioned private surfaces observed on Cursor
 versions, centralize touchpoints in the discovery/launcher module, and
 keep fixtures + a drift-detection spike script.
 
-## Open questions
+## Open Questions and Verdicts
 
-1. **`workspace=` routing reliability.** Routing matches by
-   **basename** — multiple AH branch workspaces can share a basename
-   (same repo, different branches), and no-match falls back to the
-   current window silently. Can windows be disambiguated (full path?
-   `deeplink.routeToWorkspaceName` semantics), or must AH always rely
-   on focus-verification + fresh-window ordering?
-2. **`--user-data-dir` instances vs deeplinks.** OS-level `cursor://`
-   opens route to the default registered instance. Does passing the
-   deeplink URL as a CLI argument (`cursor --user-data-dir <dir>
-'cursor://…'`) deliver it to that isolated instance?
-3. **`--chat` window semantics.** Which workspace does the standalone
-   chat window bind to, and can it serve as the AH session surface?
-4. **Headless ↔ GUI session sharing.** Does a `cursor-agent`-created
-   chat appear in the GUI's session list on the same machine/account
-   (and vice versa — is a GUI chat visible to `cursor-agent ls`)?
-   Where are chats stored?
-5. **Content-filter false positives.** How should the launcher
-   pre-check prompts against the filter (mirror the patterns? always
-   read back the composer?) and which fallback is default?
-6. **Submit keybinding.** Enter vs Cmd/Ctrl+Enter for the composer
-   depends on settings/mode; the automation must resolve it per
-   configuration or use the accessibility action instead of a raw
-   keystroke.
-7. **`api2.cursor.sh` wire.** Protocol (Connect/gRPC-web?) and
-   whether a minimal mock is feasible enough to unlock hermetic
-   end-to-end tests.
-8. **`cursor agent` subcommand parity.** The `cursor` launcher also
-   exposes an `agent` subcommand — same engine as the standalone
-   `cursor-agent` binary? Which should AH pin?
-9. **Windows/Linux.** Launcher paths, deeplink registration, and
-   accessibility-tree shape per platform.
-10. **cursor-agent sandbox interplay.** How `--sandbox` and
-    `cli-config.json` permissions compose with AH's own sandboxing
-    (`ah agent sandbox`) without double-wrapping.
+1. **`workspace=` routing reliability.**
+   - **Verdict**: Basename routing is only an optimization. Multiple AH branch workspaces can share the same basename, and no-match silently falls back to the current window. AH must always rely on focus-verification + fresh-window ordering.
+2. **`--user-data-dir` instances vs deeplinks.**
+   - **Verdict**: OS-level URL registration routes `cursor://` to the default registered instance. Passing the URL as a CLI argument to a custom `--user-data-dir` instance is ignored or errors out, so isolated-instance mode is unavailable for GUI prompt delivery. Focus-verification on the default instance window is used instead.
+3. **`--chat` window semantics.**
+   - **Verdict**: Standalone `--chat` window lacks workspace filesystem binding and title-based path verification, so it cannot serve as the branch session surface.
+4. **Headless ↔ GUI session sharing.**
+   - **Verdict**: Headless chats created by `cursor-agent` are stored in `~/.cursor/agent-cli-state.json` and are not visible in the GUI sidebar (which uses state.vscdb). They are separate storage backends. Interactive pickup is supported via `cursor-agent resume` or opening the same workspace folder in the GUI (though chat history resides only in the headless CLI / terminal PTY).
+5. **Content-filter false positives.**
+   - **Verdict**: Prompt content filtering in Cursor's deeplink handler blocks any `.env` boundary matches (e.g. `.env`, `.env.example`, `.env.local`) and several exfiltration patterns (`cat ... id_rsa`, etc.). The builder pre-checks these and falls back to typing the prompt via desktop-automation.
+6. **Submit keybinding.**
+   - **Verdict**: Submit action should prefer the accessibility action (`AXPress` / `AXPerformAction`) on the verified composer element. Keystroke (`Enter` or `Cmd+Enter`) serves as a secondary fallback.
+7. **`api2.cursor.sh` wire.**
+   - **Verdict**: Protocol is proprietary gRPC-web/Connect. Interposing with a mock server is infeasible without decoding it, so hermetic CI uses contract tests and fake `cursor-agent` replays.
+8. **`cursor agent` subcommand parity.**
+   - **Verdict**: The `cursor` launcher's `agent` subcommand delegates to the same bundled agent runtime. However, the standalone `cursor-agent` binary provided by Nix is the preferred stable integration touchpoint.
+9. **Windows/Linux.**
+   - **Verdict**: Handlers are registered via registry keys (Windows) or desktop files (Linux). Window titles expose the workspace basename or full path for accessibility tree querying.
+10. **cursor-agent sandbox interplay.**
+    - **Verdict**: Cursor's internal sandbox is disabled via `sandbox.mode = disabled` in `cli-config.json` to prevent nested wrapper issues, relying on AH's native sandboxing/AgentFS layer instead.
+11. **Skills feasibility.**
+    - **Verdict**: Cursor's skills root (`~/.cursor/skills-cursor/`) holds compiled extension pieces and SQLite/vscdb stores that are proprietary and closed-format. Direct modification is infeasible. Instead, skills translation writes prompts and system instructions to the workspace's `.cursorrules` and `.cursor/rules/` directory, which Cursor automatically and natively loads.
+
+## Pinned Versions
+
+- **Cursor App (GUI)**: `3.11.19` (macOS)
+- **Cursor Agent (CLI)**: `2026.06.19-20-24-33-653a7fb` (Nix store)
 
 ## References
 

@@ -24,6 +24,8 @@
 
 set -euo pipefail
 
+TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
+
 # Print usage and exit
 usage() {
   cat <<EOF
@@ -100,7 +102,7 @@ get_file_size() {
 
 # Collect binary size metrics
 collect_binaries() {
-  local binary_dir="${BINARY_DIR:-target/release}"
+  local binary_dir="${BINARY_DIR:-$TARGET_ROOT/release}"
   local is_first="true"
 
   echo "["

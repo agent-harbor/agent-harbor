@@ -29,6 +29,7 @@ export PATH="/usr/local/bin:$PATH"
 
 SHARE="${AH_PROJECT_SOURCE_ROOT:-/Volumes/My Shared Files/${AH_HOST_SHARE_TAG:-host-ah}}"
 REPO_DIR="${AH_PROJECT_BUILD_ROOT:-$HOME/agent-harbor}"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$SHARE/target}"
 
 echo "==> [SC5 bootstrap] starting on $(hostname) as $(id -un)" >&2
 
@@ -68,7 +69,7 @@ ah --version >&2
 # `target/debug/ah` makes the host's local build the source of truth
 # for the in-VM daemon, so a `cargo build -p ah-cli && ah vm rebuild`
 # cycle reliably rolls the in-VM binary forward.
-HOST_AH="$SHARE/target/debug/ah"
+HOST_AH="$TARGET_ROOT/debug/ah"
 if [[ -x "$HOST_AH" ]]; then
   BAKED_AH_VER="$(ah --version 2>/dev/null || echo unknown)"
   echo ">>> SC19: installing host build of ah from $HOST_AH (baked was: $BAKED_AH_VER)" >&2
@@ -177,7 +178,7 @@ else
   echo ">>> SC19: MITM CA already baked at /usr/local/share/ah-mitm/" >&2
 fi
 
-HOST_SHIM="$SHARE/target/release/libah_command_trace_shim.dylib"
+HOST_SHIM="$TARGET_ROOT/release/libah_command_trace_shim.dylib"
 if [[ -f "$HOST_SHIM" ]]; then
   echo ">>> SC19: installing trace shim from $HOST_SHIM" >&2
   sudo install -m 0644 "$HOST_SHIM" /usr/local/lib/ah-trace-shim.dylib

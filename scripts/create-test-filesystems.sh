@@ -6,6 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
 # Populates AH_TEST_FUSE_UNAVAILABLE when FUSE can't be used on this host so the
 # FUSE/AgentFS mount section below is skipped instead of building a FUSE host
@@ -234,7 +235,7 @@ else
   cargo build -p agentfs-fuse-host --features fuse --manifest-path "$WORKSPACE_ROOT/Cargo.toml"
   FUSE_HOST=""
   for profile in debug release; do
-    candidate="$WORKSPACE_ROOT/target/$profile/agentfs-fuse-host"
+    candidate="$TARGET_ROOT/$profile/agentfs-fuse-host"
     if [ -x "$candidate" ]; then
       FUSE_HOST="$candidate"
       break
@@ -363,7 +364,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     # production code understands (image creation w/ marker, attach + mount,
     # BumpAllocator backstore configuration). The shell only orchestrates;
     # all FSKit-format details live behind `ah system <subcommand>`.
-    AH_BIN="$REPO_ROOT/target/debug/ah"
+    AH_BIN="$TARGET_ROOT/debug/ah"
 
     # --- FSKit InMemory mount ---------------------------------------------
     # Allocate a UNIQUE per-mount path so a leaked phantom livefsd registration
@@ -432,7 +433,7 @@ if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
     echo "Or download manually from https://winfsp.dev"
     echo "Skipping WinFsp setup."
   else
-    WINFSP_HOST="$REPO_ROOT/target/debug/agentfs-winfsp-host.exe"
+    WINFSP_HOST="$TARGET_ROOT/debug/agentfs-winfsp-host.exe"
 
     # Stop any running AgentFS host first — the running process locks the
     # exe so cargo cannot overwrite it during a rebuild.

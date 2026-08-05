@@ -123,6 +123,15 @@ AGENTS: dict[str, AgentSpec] = {
         ca_envs=("curl",),
         redirector="native",
     ),
+    "agy": AgentSpec(
+        name="agy",
+        binaries=("agy",),
+        ah_command="agy",
+        default_host="antigravity.googleapis.com",
+        ca_support="AntiGravity Rust runtime; SSL_CERT_FILE/CURL_CA_BUNDLE are expected.",
+        ca_envs=("curl",),
+        redirector="native",
+    ),
 }
 
 AGENT_SPECS = AGENTS
@@ -193,6 +202,11 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def target_dir() -> Path:
+    override = os.environ.get("CARGO_TARGET_DIR")
+    return Path(override) if override else (repo_root() / "target")
+
+
 def timestamp() -> str:
     return time.strftime("%Y-%m-%dT%H_%M_%S")
 
@@ -235,11 +249,11 @@ def which_ah() -> str:
     if override:
         return override
 
-    root = repo_root()
+    target = target_dir()
     found = find_file(
         [
-            root / "target" / "debug" / "ah",
-            root / "target" / "release" / "ah",
+            target / "debug" / "ah",
+            target / "release" / "ah",
         ]
     )
     if found:
@@ -455,11 +469,11 @@ def find_llm_api_proxy() -> str:
     override = env_first("LLM_API_PROXY", "AH_LLM_API_PROXY_BIN")
     if override:
         return override
-    root = repo_root()
+    target = target_dir()
     found = find_file(
         [
-            root / "target" / "debug" / "llm-api-proxy",
-            root / "target" / "release" / "llm-api-proxy",
+            target / "debug" / "llm-api-proxy",
+            target / "release" / "llm-api-proxy",
         ]
     )
     if found:
@@ -485,12 +499,12 @@ def find_shim(required: bool = True) -> Path | None:
     if override:
         return Path(override)
 
-    root = repo_root()
+    target = target_dir()
     suffix = shim_suffix()
     candidates: list[Path] = []
     for directory in [
-        root / "target" / "debug" / "deps",
-        root / "target" / "release" / "deps",
+        target / "debug" / "deps",
+        target / "release" / "deps",
     ]:
         if directory.is_dir():
             candidates.extend(

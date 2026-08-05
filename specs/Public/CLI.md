@@ -4508,7 +4508,7 @@ ah agent sandbox \
   --overlay ~/.cargo \
   --mount-rw D:/persistent-build-out \
   --blacklist ~/Documents/secrets \
-  -- bash -c "cargo build && cp -r target/release/* /d/persistent-build-out/"
+  -- bash -c "cargo build && cp -r \"\${CARGO_TARGET_DIR:-target}\"/release/* /d/persistent-build-out/"
 ```
 
 TODO: Verify that these align with everything described in [Sandbox-Profiles.md](Sandbox-Profiles.md)
@@ -6685,9 +6685,37 @@ SUPPORTED AGENTS
   ah goose       Goose
   ah grok        Grok Build
   ah amp         Sourcegraph Amp
-  ah cursor      Cursor CLI
+  ah cursor      Cursor CLI (alias: ah cursor-agent, ah cursor-cli)
   ah opencode    OpenCode
   ah qwen        Qwen Code
+  ah agy         AntiGravity CLI
+
+GUI-CLASS AGENTS
+  ah cursor-gui    Cursor, the desktop editor
+  ah antigravity   Antigravity, the desktop agent manager
+
+  These drive an application the operator can see, rather than a child
+  process, and so deviate from the launchers above:
+
+  * Sandboxing is UNSUPPORTED, not merely disabled — there is no child
+    process to wrap. `--no-sandbox` is implied and `--sandbox-type` errors.
+  * The session binds to a NEW window, verified through the accessibility
+    tree (`ah desktop`) before any prompt is delivered. A pre-existing
+    window on another workspace can never receive the session.
+  * `--non-interactive` is unsupported: both launchers require a running
+    desktop session.
+  * Session recording is limited to what the application exposes; there is
+    no PTY to capture.
+
+  `ah cursor-gui` delivers the prompt through Cursor's deeplink, which by
+  design only PRE-FILLS the composer and never submits. The submit is
+  performed by desktop automation. Prompts the deeplink handler rejects
+  silently (any `.env` mention, several exfiltration patterns, and a ~10 kB
+  URL cap) are detected up front and typed instead.
+
+  `ah antigravity` creates a conversation through the application's local
+  `agentapi`, scoped to a dedicated per-branch project so it can never land
+  in a pre-existing project's context.
 
 ARGUMENTS
   PROMPT              Task prompt (optional in interactive mode, required with --non-interactive)
@@ -6902,7 +6930,7 @@ OPTIONS
   --accessibility         Run the accessibility reviewer.
   --agent <TYPE>          Agent software for reviews (default: claude)
                            Supported direct launchers include claude, codex,
-                           copilot, gemini, opencode, qwen, cursor, goose, amp,
+                           copilot, gemini, opencode, qwen, cursor, antigravity, goose, amp,
                            and supported cloud variants. ACP is not supported.
   --model <MODEL>         Model override
   --account <NAME>        Credential account for the selected agent launcher

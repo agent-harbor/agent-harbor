@@ -153,6 +153,9 @@ pub struct TestFilesystemCapabilities {
     /// Whether Grok Build CLI binary is available.
     pub grok_available: bool,
 
+    /// Whether AntiGravity CLI binary is available.
+    pub antigravity_available: bool,
+
     /// Whether the LLM API Proxy binary is available.
     ///
     /// Required for running real agents with mocked LLM responses.
@@ -400,6 +403,8 @@ impl TestFilesystemCapabilities {
             Self::check_binary_available(AgentType::ClaudeCode.binary_name());
         let goose_available = Self::check_binary_available(AgentType::Goose.binary_name());
         let grok_available = Self::check_binary_available(AgentType::Grok.binary_name());
+        let antigravity_available =
+            Self::check_binary_available(AgentType::AntiGravity.binary_name());
         let llm_proxy_available = Self::check_binary_available("llm-api-proxy");
 
         // Add agent status messages
@@ -409,6 +414,7 @@ impl TestFilesystemCapabilities {
             ("ClaudeCode", claude_code_available),
             ("Goose", goose_available),
             ("Grok", grok_available),
+            ("AntiGravity", antigravity_available),
         ]
         .iter()
         .filter(|(_, available)| *available)
@@ -445,6 +451,7 @@ impl TestFilesystemCapabilities {
             claude_code_available,
             goose_available,
             grok_available,
+            antigravity_available,
             llm_proxy_available,
             status_messages,
         };
@@ -1182,6 +1189,9 @@ impl TestFilesystemCapabilities {
             if self.grok_available {
                 agents.push(AgentType::Grok);
             }
+            if self.antigravity_available {
+                agents.push(AgentType::AntiGravity);
+            }
         }
 
         agents
@@ -1202,7 +1212,8 @@ impl TestFilesystemCapabilities {
                 || self.codex_available
                 || self.claude_code_available
                 || self.goose_available
-                || self.grok_available)
+                || self.grok_available
+                || self.antigravity_available)
     }
 
     /// Check if a specific agent type is available.
@@ -1224,6 +1235,7 @@ impl TestFilesystemCapabilities {
             AgentType::Amp => self.llm_proxy_available && which::which("amp").is_ok(),
             // No cached probe field for Cursor; check the binary directly.
             AgentType::Cursor => self.llm_proxy_available && which::which("cursor-agent").is_ok(),
+            AgentType::AntiGravity => self.llm_proxy_available && self.antigravity_available,
         }
     }
 
@@ -1690,6 +1702,7 @@ mod tests {
             claude_code_available: false,
             goose_available: false,
             grok_available: false,
+            antigravity_available: false,
             llm_proxy_available: false,
             status_messages: Vec::new(),
         };
@@ -1734,6 +1747,7 @@ mod tests {
             claude_code_available: false,
             goose_available: false,
             grok_available: false,
+            antigravity_available: false,
             llm_proxy_available: false,
             status_messages: Vec::new(),
         };
@@ -1769,6 +1783,7 @@ mod tests {
             claude_code_available: false,
             goose_available: false,
             grok_available: false,
+            antigravity_available: false,
             llm_proxy_available: false,
             status_messages: Vec::new(),
         };

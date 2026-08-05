@@ -42,14 +42,14 @@ const HELP: &str = "\
 ah-harness-vm-test — drive the M35 test-isolation harness
 
 USAGE:
-    ah-harness-vm-test test-in-vm [OPTIONS] [CRATE]
+    ah-harness-vm-test test-in-vm [OPTIONS] [CRATE] [-- NEXTEST_ARGS...]
 
 OPTIONS:
     --workspace <PATH>   Host AH workspace path (default: current dir)
     --junit <PATH>       Host destination for guest JUnit XML
     --vcpus <N>          Override vCPU cap (must be <= M34 ceiling)
     --ram-mib <N>        Override RAM cap in MiB
-    --disk-gib <N>       Override disk cap in GiB
+    --disk-gib <N>       Virtual disk GiB (full suite: measured default/min/max 320)
     --backend <NAME>     Backend to use: 'mock' | 'tart' | 'libvirt'
     --vm-package <NAME>  Nix flake VM package for --backend libvirt
     --allow-mock-smoke   Permit --backend mock as a harness smoke test only
@@ -58,11 +58,16 @@ OPTIONS:
 
 ARGS:
     [CRATE]              Single-crate selector (e.g. 'agentfs'); omit to run --workspace
+    [NEXTEST_ARGS...]     Structured cargo-nextest argv after `--` (e.g. --features fuse)
+                         Package selection and output/profile overrides are rejected
 
 SAFETY:
     This binary REFUSES to run if the configured HostFsExposure is SharedWritable.
     See M35's safety contract — the campaign exists specifically to prevent the
     host from being touched by the AH test suite.
+    Writable qcow2 layers live under <workspace>/target/test-in-vm/runtime by
+    default. Set AH_TEST_IN_VM_RUNTIME_ROOT to place them on another filesystem;
+    the host expected-growth + reserve check runs there before VM preparation.
 ";
 
 fn main() -> ExitCode {
@@ -76,7 +81,9 @@ fn main() -> ExitCode {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+    let harness_args_end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    if args.is_empty() || args[..harness_args_end].iter().any(|arg| arg == "--help" || arg == "-h")
+    {
         eprintln!("{HELP}");
         return ExitCode::SUCCESS;
     }
@@ -102,13 +109,14 @@ fn main() -> ExitCode {
         config.host_junit_output = junit;
     }
     config.crate_selector = parsed.crate_selector;
+    config.nextest_args = parsed.nextest_args;
     config.caps = ResourceCaps::new(
         parsed.vcpus.unwrap_or(config.caps.vcpus),
         parsed.ram_mib.unwrap_or(config.caps.ram_mib),
         parsed.disk_gib.unwrap_or(config.caps.disk_gib),
     );
-    // Force MutagenOnly host-fs exposure at the binary surface — the
-    // CLI has no flag to opt into writable host shares. The library
+    // Force the legacy-named MutagenOnly isolated-copy mode at the binary
+    // surface. The CLI has no flag to opt into writable host shares. The library
     // exposes the variant so explicit programmatic use (e.g. an
     // operator running a one-off debug session through code, with the
     // safety guard explicitly disabled at the type level) can request
@@ -280,6 +288,7 @@ struct ParsedArgs {
     workspace: PathBuf,
     junit_output: Option<PathBuf>,
     crate_selector: Option<String>,
+    nextest_args: Vec<String>,
     vcpus: Option<u32>,
     ram_mib: Option<u32>,
     disk_gib: Option<u32>,
@@ -300,10 +309,20 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut allow_mock_smoke = false;
     let mut dry_run = false;
     let mut crate_selector: Option<String> = None;
+    let mut nextest_args = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--" => {
+                nextest_args.extend(args[i + 1..].iter().cloned());
+                if nextest_args.is_empty() {
+                    return Err(
+                        "`--` must be followed by at least one nextest argument".to_string()
+                    );
+                }
+                break;
+            }
             "--workspace" => {
                 i += 1;
                 workspace = Some(PathBuf::from(
@@ -356,7 +375,14 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
                 dry_run = true;
             }
             other if other.starts_with("--") => {
-                return Err(format!("unknown flag: {other}"));
+                return Err(format!(
+                    "unknown harness flag: {other}; pass cargo-nextest arguments after `--`"
+                ));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown harness flag: {other}; pass cargo-nextest arguments after `--`"
+                ));
             }
             other => {
                 if crate_selector.is_some() {
@@ -376,6 +402,7 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
         workspace,
         junit_output: junit,
         crate_selector,
+        nextest_args,
         vcpus,
         ram_mib,
         disk_gib,
@@ -413,13 +440,7 @@ fn print_outcome(outcome: &ah_harness_vm::test_isolation::TestIsolationOutcome) 
 fn shell_join(parts: &[String]) -> String {
     parts
         .iter()
-        .map(|p| {
-            if p.contains(' ') || p.contains('\'') {
-                format!("'{}'", p.replace('\'', "'\\''"))
-            } else {
-                p.clone()
-            }
-        })
+        .map(|part| format!("'{}'", part.replace('\'', "'\\''")))
         .collect::<Vec<_>>()
         .join(" ")
 }

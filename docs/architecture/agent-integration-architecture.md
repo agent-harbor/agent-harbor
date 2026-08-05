@@ -47,6 +47,7 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 - Goose
 - OpenCode
 - Grok Build (`grok agent stdio`)
+- `agy` / AntiGravity
 - Any external agent with an ACP adapter
 
 **Advantages:**
@@ -106,6 +107,7 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 - Gemini CLI
 - Cursor CLI
 - Grok Build
+- `agy` / AntiGravity
 - And others...
 
 **Challenges:**
@@ -124,6 +126,7 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 | Goose       | ACP                    | Yes                | `goose acp`        | JSONL session watcher remains available for native-session agreement |
 | OpenCode    | ACP                    | Yes                | `opencode acp`     | Multi-file session store and output matcher support native harnesses |
 | Grok Build  | ACP first              | Yes                | `grok agent stdio` | Native TUI uses Grok output matcher and `chat_history.jsonl` watcher |
+| AntiGravity | Native TUI / ACP       | Yes                | `agy acp`          | GUI-based agent with local language_server backing                   |
 
 ## Event Capture Pipeline (Native TUI Mode)
 
@@ -143,6 +146,7 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 │  │   goose.rs       - GooseOutputMatcher                            │  │
 │  │   opencode.rs    - OpenCodeOutputMatcher                         │  │
 │  │   grok.rs        - GrokOutputMatcher                              │  │
+│  │   agy.rs         - AntiGravityOutputMatcher                      │  │
 │  └──────────────────────────────────────────────────────────────────┘  │
 │                                                                         │
 │  ┌──────────────────────────────────────────────────────────────────┐  │
@@ -153,6 +157,7 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 │  │   goose.rs       - GooseSessionWatcher                           │  │
 │  │   opencode.rs    - OpenCodeSessionWatcher                        │  │
 │  │   grok.rs        - GrokSessionWatcher                             │  │
+│  │   agy.rs         - AntiGravitySessionWatcher                     │  │
 │  └──────────────────────────────────────────────────────────────────┘  │
 │                                                                         │
 │  ┌──────────────────────────────────────────────────────────────────┐  │
@@ -232,6 +237,7 @@ Events are received via the channel returned by `start()`, not by calling a `nex
 | Goose       | `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl`              |
 | OpenCode    | OpenCode data directory session JSON files                         |
 | Grok Build  | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
+| AntiGravity | `~/.antigravity/sessions/<session-id>.jsonl`                       |
 
 ### Event Types (SessionEntryType)
 

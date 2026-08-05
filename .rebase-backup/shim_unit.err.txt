@@ -1,0 +1,73 @@
+info: experimental features enabled: setup-scripts
+   Compiling serde_core v1.0.228
+   Compiling serde v1.0.228
+   Compiling smallvec v1.15.1
+   Compiling regex-syntax v0.8.11
+   Compiling either v1.16.0
+   Compiling ahash v0.8.12
+   Compiling windows-sys v0.61.2
+   Compiling getrandom v0.3.4
+   Compiling syn v2.0.117
+   Compiling windows-sys v0.60.2
+   Compiling tempfile v3.27.0
+   Compiling agentfs-interpose-shim v0.4.0 (D:\ah\dev\agent-harbor\crates\agentfs-interpose-shim)
+   Compiling blake3 v1.8.5
+   Compiling itertools v0.13.0
+   Compiling parking_lot_core v0.9.12
+   Compiling parking_lot v0.12.5
+   Compiling regex-automata v0.4.14
+   Compiling anstyle-wincon v3.0.11
+   Compiling anstyle-query v1.1.5
+   Compiling socket2 v0.6.4
+   Compiling mio v1.2.1
+   Compiling anstream v1.0.0
+   Compiling serde_json v1.0.150
+   Compiling ruint v1.18.0
+   Compiling const-hex v1.19.1
+   Compiling uuid v1.23.3
+   Compiling clap_builder v4.6.0
+   Compiling matchers v0.2.0
+   Compiling darling_core v0.20.11
+   Compiling serde_derive v1.0.228
+   Compiling derive_more-impl v2.1.1
+   Compiling tracing-attributes v0.1.31
+   Compiling thiserror-impl v1.0.69
+   Compiling clap_derive v4.6.1
+   Compiling tokio-macros v2.7.0
+   Compiling ctor v0.2.9
+   Compiling stackable-hooks v0.4.0 (D:\ah\dev\agent-harbor\crates\stackable-hooks)
+   Compiling thiserror v1.0.69
+   Compiling tracing v0.1.44
+   Compiling darling_macro v0.20.11
+   Compiling clap v4.6.1
+   Compiling darling v0.20.11
+   Compiling ethereum_ssz_derive v0.8.3
+   Compiling derive_more v2.1.1
+   Compiling bytes v1.11.1
+   Compiling hashbrown v0.15.5
+   Compiling tracing-serde v0.2.0
+   Compiling tracing-subscriber v0.3.23
+   Compiling tokio v1.52.3
+   Compiling alloy-primitives v0.8.26
+   Compiling lru v0.12.5
+   Compiling ah-logging v0.4.0 (D:\ah\dev\agent-harbor\crates\ah-logging)
+   Compiling ethereum_serde_utils v0.7.0
+   Compiling ethereum_ssz v0.8.3
+   Compiling agentfs-proto v0.4.0 (D:\ah\dev\agent-harbor\crates\agentfs-proto)
+   Compiling ah-ipc v0.4.0 (D:\ah\dev\agent-harbor\crates\ah-ipc)
+   Compiling agentfs-core v0.4.0 (D:\ah\dev\agent-harbor\crates\agentfs-core)
+   Compiling agentfs-daemon v0.4.0 (D:\ah\dev\agent-harbor\crates\agentfs-daemon)
+   Compiling agentfs-client v0.4.0 (D:\ah\dev\agent-harbor\crates\agentfs-client)
+    Finished `test` profile [unoptimized] target(s) in 10.90s
+────────────
+ Nextest run ID af6fbeec-aa2e-470a-a1f2-29a0a6b35dc0 with nextest profile: default
+    Starting 185 tests across 1 binary
+       SETUP [      1/1] resource-guard: bash scripts/check-test-resource-guard.sh
+  SETUP FAIL [   0.023s] resource-guard: bash scripts/check-test-resource-guard.sh
+
+    (script failed with exit code 1)
+
+  Cancelling due to setup script failure: 
+────────────
+     Summary [   0.028s] 0/185 tests run: 0 passed, 0 skipped
+error: setup script failed

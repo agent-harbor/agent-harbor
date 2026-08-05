@@ -28,8 +28,9 @@ def main():
     # Find the project root to locate the ah binary
     script_dir = Path(__file__).parent
     project_root = script_dir.parent.parent  # Go up to project root
+    target_dir = Path(os.environ["CARGO_TARGET_DIR"]) if os.environ.get("CARGO_TARGET_DIR") else (project_root / "target")
     ah_name = "ah.exe" if sys.platform == "win32" else "ah"
-    ah_binary = project_root / "target" / "debug" / ah_name
+    ah_binary = target_dir / "debug" / ah_name
 
     if not ah_binary.exists():
         print(f"Error: AH binary not found at {ah_binary}")

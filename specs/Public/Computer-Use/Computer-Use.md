@@ -211,6 +211,11 @@ ah desktop tree [--app <name>] [--max-depth <n>]
 ah desktop find --role button --name "Save"
 ah desktop element <path>
 
+# Window identity (for window-isolation verification by GUI-class launchers).
+# Titles alone are ambiguous when two branches share a directory basename, so
+# the window's document URL is reported alongside.
+ah desktop windows [--app <name>] [--focused] [--workspace <path>] [--json]
+
 # Actions
 ah desktop action <path> click
 ah desktop type "Hello, world"
@@ -396,6 +401,45 @@ The system defines two execution modes:
 
 - **`current_user`**: Automation runs in the currently logged-in interactive desktop of the target account.
 - **`isolated_executor_session`**: Automation runs in a dedicated agent-owned desktop session on a managed executor or managed local host.
+
+#### Selecting the execution mode
+
+The backend is chosen by `AH_DESKTOP_SESSION_BACKEND`:
+
+| Value   | Backend                         | Behaviour                                                                                                                                                      |
+| ------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| unset   | `real` (Linux), `local` (macOS) | Linux bootstraps a nested sway compositor and private AT-SPI bus; macOS attaches to the login session, since it admits no second GUI session for the same user |
+| `local` | `local`                         | Attach to the desktop the operator is already logged into (`current_user` mode)                                                                                |
+| `mock`  | `mock`                          | Fixture tree; no desktop required                                                                                                                              |
+
+`local` is deliberately opt-in on Linux, and it is announced when a session
+starts. Automation in this mode moves the operator's real cursor, types into
+whatever currently holds focus, and reads the real accessibility tree — there
+is no isolation between the agent and the human at the keyboard. Use it when
+driving an application the operator needs to watch, or on a host where standing
+up a nested session is not worthwhile. Prefer `real` everywhere else.
+
+Local mode fails rather than silently falling back: if no session is reachable
+(neither `WAYLAND_DISPLAY` nor `DISPLAY` set on Linux, or the Accessibility
+grant missing on macOS), the error names the missing prerequisite. A caller
+that asked for the local desktop and silently got a headless nested session
+would "succeed" while automating a screen nobody is looking at.
+
+#### macOS specifics
+
+macOS routes accessibility through `AXUIElement` and input through `CGEvent`,
+both of which require the calling binary to hold the **Accessibility** grant
+(System Settings → Privacy & Security → Accessibility). When it is missing the
+OS does not report an error — it returns empty trees and silently discards
+input — so `ah desktop` checks the grant up front and fails with an actionable
+message. `ah desktop doctor --request-permissions` raises the system prompt.
+
+When running from a terminal the grant attaches to the terminal application,
+not to `ah`.
+
+AX roles and actions are translated into the AT-SPI vocabulary used throughout
+this document (`AXButton` → `push button`, `AXPress` → `click`), so scripts and
+assertions are portable across platforms.
 
 ### Capability Model and Session Contract
 

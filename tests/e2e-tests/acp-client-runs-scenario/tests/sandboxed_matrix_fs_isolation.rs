@@ -82,6 +82,17 @@ fn require_grok_matrix_prerequisites() {
     );
 }
 
+fn require_antigravity_matrix_prerequisites() {
+    assert!(
+        which::which("agy").is_ok(),
+        "agy must be on PATH for AntiGravity filesystem-isolation matrix coverage"
+    );
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy must be on PATH for AntiGravity filesystem-isolation matrix coverage"
+    );
+}
+
 /// Initialize tracing for tests
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
@@ -782,6 +793,56 @@ async fn test_grok_write_isolation_via_rest_api() {
     assert!(
         results.has_fs_isolation(),
         "Grok git_worktree cell must verify write isolation: {}",
+        results.detailed_report()
+    );
+}
+
+/// Covers the AntiGravity real-agent cell in the filesystem-isolation REST API matrix.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_antigravity_write_isolation_via_rest_api() {
+    init_tracing();
+    require_antigravity_matrix_prerequisites();
+
+    let caps = TestFilesystemCapabilities::detect();
+    assert!(
+        caps.git_ready,
+        "git worktree support is required for AntiGravity filesystem-isolation matrix coverage"
+    );
+
+    let scenario_path = scenarios_dir().join("fs_verification/write_marker_real.yaml");
+    assert!(
+        scenario_path.exists(),
+        "Scenario file not found at {}",
+        scenario_path.display()
+    );
+
+    let config = SandboxedMatrixConfig {
+        agents: vec![AgentType::AntiGravity],
+        working_copy_modes: vec!["git_worktree".to_string()],
+        sandbox_profiles: vec![SandboxProfile::Disabled],
+        timeout: Duration::from_secs(180),
+        execution_modes: vec![ExecutionMode::RestApi],
+        snapshot_preference: Vec::new(),
+        log_dir: Some(repo_root().join("target/m13-antigravity-matrix-logs/fs-isolation")),
+    };
+
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("AntiGravity filesystem-isolation REST matrix infrastructure should not fail");
+
+    info!("{}", results.detailed_report());
+
+    assert_eq!(results.cells.len(), 1);
+    assert_eq!(
+        results.skipped_count(),
+        0,
+        "AntiGravity cell must not be skipped"
+    );
+    assert_eq!(results.failed_count(), 0, "{}", results.detailed_report());
+    assert_eq!(results.passed_count(), 1, "{}", results.detailed_report());
+    assert!(
+        results.has_fs_isolation(),
+        "AntiGravity git_worktree cell must verify write isolation: {}",
         results.detailed_report()
     );
 }

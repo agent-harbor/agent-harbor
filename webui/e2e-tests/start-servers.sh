@@ -4,6 +4,8 @@
 
 set -euo pipefail
 
+TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
+
 PLAYWRIGHT_CLI="../../node_modules/playwright/cli.js"
 
 # Cleanup function for graceful exit
@@ -66,7 +68,7 @@ sleep 2
 echo "Starting Rust mock REST API server (dynamic port)..."
 # Go up to repo root (from webui/e2e-tests -> repo root is ../..)
 cd ../..
-target/debug/mock_server \
+"$TARGET_ROOT/debug/mock_server" \
   --bind 127.0.0.1:0 \
   --cors \
   --log-level info \

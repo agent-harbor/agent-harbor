@@ -709,15 +709,15 @@ impl Drop for TestOrchestrator {
 /// using the `ClientSideConnection` from the agent-client-protocol SDK.
 pub struct AcpConnection {
     // Placeholder for now - will implement full connection in next steps
-    _stdin: tokio::process::ChildStdin,
-    _stdout: tokio::process::ChildStdout,
+    _stdin: crate::agent_handle::AgentStdin,
+    _stdout: crate::agent_handle::AgentStdout,
 }
 
 impl AcpConnection {
     /// Create a new ACP connection from stdin/stdout streams
     async fn new(
-        stdin: tokio::process::ChildStdin,
-        stdout: tokio::process::ChildStdout,
+        stdin: crate::agent_handle::AgentStdin,
+        stdout: crate::agent_handle::AgentStdout,
     ) -> Result<Self> {
         // TODO: Wrap with ClientSideConnection from agent-client-protocol
         // For now, just store the streams

@@ -27,10 +27,13 @@ fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     let sbx_helper = if args.sbx_helper_path.starts_with("../../") {
-        // Convert relative path to absolute path based on current executable location
+        // Default (unset) path: resolve sbx-helper as a sibling of this
+        // orchestrator. Both are built into the same `<target>/debug`
+        // directory, so this is correct even when CARGO_TARGET_DIR relocates
+        // the build output out of the worktree.
         let exe_path = std::env::current_exe()?;
         let exe_dir = exe_path.parent().unwrap();
-        exe_dir.join("../../target/debug/sbx-helper").to_string_lossy().to_string()
+        exe_dir.join("sbx-helper").to_string_lossy().to_string()
     } else {
         args.sbx_helper_path
     };

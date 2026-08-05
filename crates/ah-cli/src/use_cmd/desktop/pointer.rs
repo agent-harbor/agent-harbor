@@ -356,21 +356,68 @@ pub(crate) fn build_click_with_modifiers_payload(
     })
 }
 
+/// Emit a success result for a local-session pointer action.
+#[cfg(target_os = "macos")]
+fn report_local_pointer_ok(command: &str, json: bool, summary: &str) -> Result<()> {
+    use ah_domain_types::desktop_protocol::DesktopResult;
+
+    if json {
+        let result = DesktopResult {
+            session_id: "local".to_string(),
+            command: command.to_string(),
+            success: true,
+            data: Some(serde_json::json!({ "summary": summary })),
+            error: None,
+        };
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("{summary}");
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
 
 impl ClickArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
-            let _ = &self;
-            anyhow::bail!("desktop_click is only implemented for Linux in this milestone");
+            let button = match self.button {
+                MouseButton::Right => "right",
+                // Middle-click and synthetic double-click have no CGEvent
+                // equivalent in this provider yet; refuse rather than
+                // silently sending a plain left click.
+                MouseButton::Middle | MouseButton::Double => {
+                    anyhow::bail!(
+                        "the local macOS pointer provider supports left and right clicks; \
+                         `{:?}` is not implemented",
+                        self.button
+                    )
+                }
+                MouseButton::Left => "left",
+            };
+            super::provider::click_at(self.x, self.y, button).await?;
+            report_local_pointer_ok(
+                "desktop_click",
+                self.json,
+                &format!("clicked {button} at ({}, {})", self.x, self.y),
+            )
         }
 
         #[cfg(target_os = "linux")]
         {
             self.run_linux().await
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = &self;
+            anyhow::bail!(
+                "desktop automation is implemented for Linux and macOS; \
+                 this platform has no accessibility provider"
+            )
         }
     }
 
@@ -600,15 +647,40 @@ fn run_swaymsg(socket: &std::path::Path, args: &[&str]) -> Result<()> {
 
 impl ScrollArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
-            let _ = &self;
-            anyhow::bail!("desktop_scroll is only implemented for Linux in this milestone");
+            // CGEvent scroll deltas are positive-up; the CLI's Down/Right
+            // directions are positive-down, so invert.
+            let delta = match self.direction {
+                ScrollDirection::Up => self.amount,
+                ScrollDirection::Down => -self.amount,
+                ScrollDirection::Left | ScrollDirection::Right => anyhow::bail!(
+                    "the local macOS pointer provider implements vertical scrolling only"
+                ),
+            };
+            super::provider::scroll_at(self.x, self.y, delta as i32).await?;
+            report_local_pointer_ok(
+                "desktop_scroll",
+                self.json,
+                &format!(
+                    "scrolled {:?} by {} at ({}, {})",
+                    self.direction, self.amount, self.x, self.y
+                ),
+            )
         }
 
         #[cfg(target_os = "linux")]
         {
             self.run_linux().await
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = &self;
+            anyhow::bail!(
+                "desktop automation is implemented for Linux and macOS; \
+                 this platform has no accessibility provider"
+            )
         }
     }
 
@@ -701,15 +773,30 @@ impl ScrollArgs {
 
 impl DragArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
-            let _ = &self;
-            anyhow::bail!("desktop_drag is only implemented for Linux in this milestone");
+            let from = parse_coordinate_pair(&self.from)?;
+            let to = parse_coordinate_pair(&self.to)?;
+            super::provider::drag(from, to).await?;
+            report_local_pointer_ok(
+                "desktop_drag",
+                self.json,
+                &format!("dragged {:?} -> {:?}", from, to),
+            )
         }
 
         #[cfg(target_os = "linux")]
         {
             self.run_linux().await
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = &self;
+            anyhow::bail!(
+                "desktop automation is implemented for Linux and macOS; \
+                 this platform has no accessibility provider"
+            )
         }
     }
 

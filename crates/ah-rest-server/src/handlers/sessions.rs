@@ -22,6 +22,7 @@ use crate::error::ServerError;
 use crate::handlers::agentfs::{require_agentfs_branch_access, require_agentfs_snapshot_access};
 use crate::handlers::file_content::raw_file_response;
 use crate::handlers::tasks::validate_workspace_path;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::models::{InternalSession, sort_sessions_newest_first};
 use crate::state::AppState;
 use ah_core::AgentType as CoreAgentType;
@@ -45,7 +46,8 @@ use axum::{
     Extension, Json,
     body::Body,
     extract::{
-        Path, Query, State,
+        MatchedPath, Path, Query, RawPathParams, State,
+        rejection::{MatchedPathRejection, RawPathParamsRejection},
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
     },
     http::{
@@ -82,6 +84,207 @@ const LEGACY_RECORDING_SCAN_MULTIPLIER: usize = 4;
 const LEGACY_RECORDING_SCAN_MIN: usize = 100;
 const LEGACY_RECORDING_SCAN_MAX: usize = 1_000;
 const ACTIVE_LEGACY_RECORDING_SCAN_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+const ORDINARY_SESSION_ROUTE: &str = "/api/v1/sessions/:id";
+
+/// Whether Axum matched an ordinary owner/API session resource.
+///
+/// This deliberately classifies the router's canonical route pattern, not the
+/// raw URI. Share-capability surfaces (`/shared/:session_id` and `/s/:id`) have
+/// different matched patterns and continue to perform their own grant plus
+/// live-membership authorization.
+fn is_ordinary_session_route(matched_path: &str) -> bool {
+    // The active sandbox-diff and stash editor routes accept either a task id
+    // or a session id and perform their own tenant + AgentFS authorization in
+    // `resolve_editor_scope`. Treating their `:id` capture as unconditionally
+    // session-owned would reject the supported task-id form before its handler.
+    // Sandbox-retarget is a separate historical exclusion: its handler ignores
+    // the id, state, and request and always returns 410 Gone without acting on
+    // a resource. An ordinary-session lookup must not replace that retirement
+    // response with resource-dependent behavior.
+    if matches!(
+        matched_path,
+        "/api/v1/sessions/:id/sandbox-retarget"
+            | "/api/v1/sessions/:id/sandbox-diff"
+            | "/api/v1/sessions/:id/stash"
+    ) {
+        return false;
+    }
+
+    let Some(tail) = matched_path.strip_prefix(ORDINARY_SESSION_ROUTE) else {
+        return false;
+    };
+    tail.is_empty() || tail.starts_with('/')
+}
+
+/// Read the `id` capture that Axum already percent-decoded for `Path<String>`.
+///
+/// Security middleware must never parse `Request::uri().path()` independently:
+/// Axum route matching retains encoded bytes while handler `Path` extraction
+/// decodes one layer. Using [`RawPathParams`] here makes the authorization key
+/// byte-for-byte identical to the value the downstream handler receives. The
+/// extractor also owns invalid-UTF-8 rejection, avoiding a second decoder with
+/// subtly different edge cases.
+fn decoded_session_route_id<'a>(
+    matched_path: &str,
+    path_params: &'a RawPathParams,
+) -> Result<Option<&'a str>, ServerError> {
+    if !is_ordinary_session_route(matched_path) {
+        return Ok(None);
+    }
+
+    let mut ids = path_params.iter().filter_map(|(key, value)| (key == "id").then_some(value));
+    let Some(id) = ids.next() else {
+        return Err(ServerError::Internal(
+            "Matched session route is missing its decoded id capture".to_string(),
+        ));
+    };
+    if id.is_empty() || ids.next().is_some() {
+        return Err(ServerError::Internal(
+            "Matched session route has an invalid decoded id capture".to_string(),
+        ));
+    }
+    Ok(Some(id))
+}
+
+fn org_level_session_role_allowed(principal: &AuthenticatedTenantPrincipal) -> bool {
+    match principal.role.as_deref() {
+        // Organizations-and-Teams: an unassigned resource is the explicit
+        // org-operator surface, not a fallback that any team member can read.
+        Some("owner" | "operator") => true,
+        Some(_) => false,
+        // Single-user, API-key and SDK-token deployments have no commercial org
+        // role. Preserve their pre-team org-level behavior.
+        None => true,
+    }
+}
+
+/// Enforce the selected-team ownership contract before any session handler.
+///
+/// This lives at the HTTP boundary rather than in selected handlers so native
+/// EventSource, terminal WebSocket upgrades, raw/download responses and future
+/// `/sessions/:id/...` resources cannot accidentally bypass the same check.
+pub(crate) async fn session_team_scope_middleware(
+    State(state): State<AppState>,
+    matched_path: Result<MatchedPath, MatchedPathRejection>,
+    path_params: Result<RawPathParams, RawPathParamsRejection>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let matched_path = match matched_path {
+        Ok(matched_path) => matched_path,
+        Err(error) => {
+            // A router fallback has no handler that can resolve a session id, so
+            // it is safe to preserve Axum's canonical not-found response. If a
+            // URI that looks like an ordinary session resource ever reaches a
+            // real route without MatchedPath, fail closed instead of reviving
+            // raw-path parsing as a fallback authorization mechanism.
+            if req.uri().path().starts_with("/api/v1/sessions/") {
+                tracing::error!(error = %error, "session route is missing Axum matched-path metadata");
+                return ServerError::Internal(
+                    "Session route authorization metadata is unavailable".to_string(),
+                )
+                .into_response();
+            }
+            return next.run(req).await;
+        }
+    };
+    if !is_ordinary_session_route(matched_path.as_str()) {
+        return next.run(req).await;
+    }
+    let path_params = match path_params {
+        Ok(path_params) => path_params,
+        // Match the downstream `Path` extractor's canonical 400 rejection for a
+        // capture that cannot be decoded as UTF-8. No handler is allowed to see
+        // a value the ownership gate could not decode.
+        Err(error) => return error.into_response(),
+    };
+    let session_id = match decoded_session_route_id(matched_path.as_str(), &path_params) {
+        Ok(Some(session_id)) => session_id.to_string(),
+        Ok(None) => return next.run(req).await,
+        Err(error) => return error.into_response(),
+    };
+    let Some(tenant_ctx) = req.extensions().get::<TenantContext>().cloned() else {
+        return ServerError::Internal(
+            "TenantContext is unavailable for session authorization".to_string(),
+        )
+        .into_response();
+    };
+    let Some(team_ctx) = req.extensions().get::<ah_local_db::TeamContext>().cloned() else {
+        return ServerError::Internal(
+            "TeamContext is unavailable for session authorization".to_string(),
+        )
+        .into_response();
+    };
+    if team_ctx.tenant() != &tenant_ctx {
+        return ServerError::Internal(
+            "TenantContext and TeamContext disagree during session authorization".to_string(),
+        )
+        .into_response();
+    }
+    let principal = req
+        .extensions()
+        .get::<AuthenticatedTenantPrincipal>()
+        .cloned()
+        .unwrap_or_default();
+
+    let scope = match state
+        .session_store
+        .session_team_scope_for_tenant(
+            &session_id,
+            tenant_ctx.org_id().as_str(),
+            allow_unscoped_sessions(&state),
+        )
+        .await
+    {
+        Ok(scope) => scope,
+        Err(error) => {
+            tracing::error!(
+                session_id,
+                error = %error,
+                "failed to resolve session team ownership"
+            );
+            return ServerError::Internal(
+                "Session ownership authorization is unavailable".to_string(),
+            )
+            .into_response();
+        }
+    };
+
+    let authorized = match scope {
+        // A missing ordinary resource ends here. Allowing the handler to repeat
+        // the lookup would create a TOCTOU window: a differently-owned session
+        // could appear under the same id after this check and then be resolved by
+        // the org-only handler lookup. Single-user legacy recordings are the one
+        // explicit non-row representation and are verified before proceeding.
+        None if allow_unscoped_sessions(&state) => {
+            match legacy_session_material_exists(&state, &tenant_ctx, &session_id).await {
+                Ok(exists) => exists,
+                Err(error) => return error.into_response(),
+            }
+        }
+        None => false,
+        Some(Some(owning_team)) => {
+            team_ctx.team().is_some_and(|selected| selected.as_str() == owning_team)
+        }
+        Some(None) => org_level_session_role_allowed(&principal),
+    };
+    if !authorized {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "session_selected_team_mismatch",
+            session_id,
+            org_id = %tenant_ctx.org_id().as_str(),
+            selected_team = team_ctx.team().map(|team| team.as_str()).unwrap_or("<org-level>"),
+            "selected team does not own requested session"
+        );
+        // Fail as not-found so a caller cannot use team selection to enumerate
+        // session ids belonging to another team in the same organization.
+        return ServerError::SessionNotFound(session_id).into_response();
+    }
+
+    next.run(req).await
+}
 
 fn snapshot_reference(snapshot: &SnapshotMetadata) -> SnapshotReference {
     SnapshotReference {
@@ -2555,7 +2758,11 @@ pub async fn create_session(
     };
     state
         .session_store
-        .cache_persisted_session(internal_session, task_id.clone())
+        .cache_persisted_session_for_team(
+            internal_session,
+            task_id.clone(),
+            team_ctx.team(),
+        )
         .await
         .map_err(|e| {
             tracing::error!(error = %e, session_id = %session_id, "Failed to cache persisted session");
@@ -3029,6 +3236,25 @@ async fn create_session_branch_from_request(
     use ah_local_db::models::SessionStore as DbSessionStore;
 
     let parent = require_tenant_session(state, tenant_ctx, parent_session_id).await?;
+    let parent_team = state
+        .session_store
+        .session_team_scope_for_tenant(
+            parent_session_id,
+            tenant_ctx.org_id().as_str(),
+            allow_unscoped_sessions(state),
+        )
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("failed to resolve parent session team: {error}"))
+        })?
+        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.to_string()))?
+        .map(ah_local_db::TeamId::new)
+        .transpose()
+        .map_err(|error| {
+            ServerError::Internal(format!(
+                "parent session has invalid team ownership: {error}"
+            ))
+        })?;
 
     let snapshot = resolve_branch_snapshot(state, tenant_ctx, parent_session_id, &request).await?;
     let child_session_id = uuid::Uuid::new_v4().to_string();
@@ -3157,7 +3383,12 @@ async fn create_session_branch_from_request(
 
     state
         .session_store
-        .insert_session(child_internal, parent_record.task_id, Some(launch_params))
+        .insert_session_for_team(
+            child_internal,
+            parent_record.task_id,
+            Some(launch_params),
+            parent_team.as_ref(),
+        )
         .await
         .map_err(|err| {
             ServerError::Internal(format!("failed to persist branched session: {err}"))
@@ -8597,6 +8828,10 @@ fn header_value(value: &str) -> Result<HeaderValue, ServerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::DatabaseSessionStore;
+    use ah_local_db::models::SessionStore as DbSessionStore;
+    use axum::{Router, body::to_bytes, http::Request, middleware::from_fn, routing::any};
+    use tower::ServiceExt;
 
     fn create_test_log(test_name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -8606,6 +8841,275 @@ mod tests {
         std::fs::write(&path, format!("starting {test_name}\n"))
             .expect("test log should be created");
         path
+    }
+
+    async fn echo_decoded_session_route_id(
+        matched_path: Result<MatchedPath, MatchedPathRejection>,
+        path_params: Result<RawPathParams, RawPathParamsRejection>,
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> Response {
+        let Ok(matched_path) = matched_path else {
+            return next.run(req).await;
+        };
+        if !is_ordinary_session_route(matched_path.as_str()) {
+            return next.run(req).await;
+        }
+        let path_params = match path_params {
+            Ok(path_params) => path_params,
+            Err(error) => return error.into_response(),
+        };
+        match decoded_session_route_id(matched_path.as_str(), &path_params) {
+            Ok(Some(session_id)) => session_id.to_string().into_response(),
+            Ok(None) => next.run(req).await,
+            Err(error) => error.into_response(),
+        }
+    }
+
+    fn decoded_session_test_router() -> Router {
+        Router::new()
+            .route(
+                "/api/v1/sessions/:id",
+                any(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/api/v1/sessions/:id/files/content/*path",
+                any(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/api/v1/sessions/:id/events",
+                any(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/api/v1/sessions/:id/terminal",
+                any(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/api/v1/sessions/:id/conversation",
+                any(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/api/v1/sessions/:id/recording/history",
+                any(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/api/v1/shared/:session_id",
+                any(|| async { StatusCode::NO_CONTENT }),
+            )
+            .layer(from_fn(echo_decoded_session_route_id))
+    }
+
+    #[tokio::test]
+    async fn branched_session_inherits_parent_team_scope() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+
+        let tenant = TenantContext::default();
+        let team = ah_local_db::TeamId::new("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Branch org', 'branch-org', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, 'Branch team', 'branch-team', 'active')",
+        )
+        .bind(team.as_str())
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("scope.txt"), "owned by Team A\n").unwrap();
+        let parent_id = "team-a-branch-parent";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            parent_id,
+            tenant.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET team_id = ?, workspace_path = ? WHERE id = ?")
+            .bind(team.as_str())
+            .bind(workspace.path().to_string_lossy().as_ref())
+            .bind(parent_id)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let snapshot = state
+            .agentfs_snapshots
+            .create_snapshot(CreateAgentFsSnapshot {
+                workspace_path: workspace.path().to_string_lossy().to_string(),
+                session_id: Some(parent_id.to_string()),
+                branch_id: None,
+                name: Some("team-a-branch-point".to_string()),
+                org_id: Some(tenant.org_id().as_str().to_string()),
+            })
+            .unwrap();
+
+        let child = create_session_branch_from_request(
+            &state,
+            &tenant,
+            parent_id,
+            SessionBranchRequest {
+                snapshot_id: Some(snapshot.id),
+                moment_id: None,
+                name: Some("team-a-child".to_string()),
+                injected_message: None,
+            },
+        )
+        .await
+        .expect("branch a team-owned parent");
+        assert_eq!(
+            DbSessionStore::team_id_for_session(state.db.pool(), &child.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(team.as_str()),
+            "a branch child must inherit its parent's authoritative team"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_team_scope_path_inventory_uses_axum_decoded_capture() {
+        let log = create_test_log("session-team-scope-path-inventory");
+        for matched_path in [
+            "/api/v1/sessions/:id",
+            "/api/v1/sessions/:id/files/content/*path",
+            "/api/v1/sessions/:id/events",
+            "/api/v1/sessions/:id/terminal",
+            "/api/v1/sessions/:id/conversation",
+            "/api/v1/sessions/:id/recording/history",
+        ] {
+            assert!(
+                is_ordinary_session_route(matched_path),
+                "matched_path={matched_path}"
+            );
+        }
+        // These are the two active task-or-session editor routes. Their
+        // handlers retain resolve_editor_scope plus tenant/AgentFS ownership.
+        for matched_path in [
+            "/api/v1/sessions/:id/sandbox-diff",
+            "/api/v1/sessions/:id/stash",
+        ] {
+            assert!(
+                !is_ordinary_session_route(matched_path),
+                "active editor route must resolve its task-or-session scope: {matched_path}"
+            );
+        }
+
+        // The third editor-route exclusion is retired, not an active scoped
+        // resource action. It remains a constant 410 Gone route whose handler
+        // ignores id, state, and request.
+        assert!(!is_ordinary_session_route(
+            "/api/v1/sessions/:id/sandbox-retarget"
+        ));
+
+        for matched_path in [
+            "/api/v1/sessions",
+            "/api/v1/shared/:session_id",
+            "/shared/:session_id",
+            "/s/:id",
+            "/api/v1/sessions-extra/:id",
+        ] {
+            assert!(
+                !is_ordinary_session_route(matched_path),
+                "matched_path={matched_path}"
+            );
+        }
+
+        // Drive real Axum routing and RawPathParams extraction. The response is
+        // the exact decoded `id` the authorization helper receives, not a value
+        // decoded by this test. Axum decodes one layer, preserves query fields,
+        // and allows an encoded slash to remain inside one route capture.
+        for (uri, expected_id) in [
+            ("/api/v1/sessions/session%2Dalpha", "session-alpha"),
+            ("/api/v1/sessions/%73ession-alpha", "session-alpha"),
+            ("/api/v1/sessions/session%2Ealpha", "session.alpha"),
+            ("/api/v1/sessions/session%2Falpha", "session/alpha"),
+            (
+                "/api/v1/sessions/session%2Dalpha/events?from=7&ignored=value",
+                "session-alpha",
+            ),
+            (
+                "/api/v1/sessions/session%2Dalpha/terminal?mode=observer",
+                "session-alpha",
+            ),
+            // Exactly one decode: a double encoding is the literal `%2D`, not
+            // an alias for a hyphenated resource.
+            ("/api/v1/sessions/session%252Dalpha", "session%2Dalpha"),
+            // http/percent-encoding treats an incomplete escape as literal
+            // text. Both middleware and handler therefore receive the same
+            // literal id and cannot disagree about its ownership.
+            ("/api/v1/sessions/session%ZZalpha", "session%ZZalpha"),
+        ] {
+            let response = decoded_session_test_router()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .expect("decoded-session test request");
+            assert_eq!(response.status(), StatusCode::OK, "uri={uri}");
+            let body =
+                to_bytes(response.into_body(), 1024).await.expect("decoded-session test body");
+            assert_eq!(body.as_ref(), expected_id.as_bytes(), "uri={uri}");
+        }
+
+        let invalid_utf8 = decoded_session_test_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/sessions/session%FFalpha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("invalid UTF-8 test request");
+        assert_eq!(invalid_utf8.status(), StatusCode::BAD_REQUEST);
+
+        // Share routes are intentionally outside the ordinary ownership gate.
+        let shared = decoded_session_test_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/shared/session%2Dalpha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("shared route request");
+        assert_eq!(shared.status(), StatusCode::NO_CONTENT);
+        std::fs::remove_file(log).expect("remove passing test log");
+    }
+
+    #[test]
+    fn org_level_session_scope_is_operator_only_when_hosted_role_is_present() {
+        let log = create_test_log("org-level-session-role-policy");
+        for role in ["owner", "operator"] {
+            assert!(org_level_session_role_allowed(
+                &AuthenticatedTenantPrincipal {
+                    user_id: Some("user".to_string()),
+                    role: Some(role.to_string()),
+                }
+            ));
+        }
+        for role in ["billing_admin", "viewer", "member", "unknown"] {
+            assert!(!org_level_session_role_allowed(
+                &AuthenticatedTenantPrincipal {
+                    user_id: Some("user".to_string()),
+                    role: Some(role.to_string()),
+                }
+            ));
+        }
+        assert!(
+            org_level_session_role_allowed(&AuthenticatedTenantPrincipal::default()),
+            "single-user/API-key/SDK contexts preserve explicit org-level behavior"
+        );
+        std::fs::remove_file(log).expect("remove passing test log");
     }
 
     #[test]

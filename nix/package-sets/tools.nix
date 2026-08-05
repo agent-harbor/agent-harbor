@@ -848,6 +848,15 @@
         exit 1
       '';
 
+      agy-install-note = pkgs.writeShellScriptBin "agy-install-note" ''
+        cat >&2 <<'EOF'
+        AntiGravity CLI (`agy`) is not packaged in this nixpkgs pin.
+        Install AntiGravity CLI into your user profile so `agy --version` works
+        before running AntiGravity launcher or health checks.
+        EOF
+        exit 1
+      '';
+
       # ─────────────────────────────────────────────────────────────────────
       # Rolling multi-version compatibility (Multi-Version-Agent-Compatibility
       # M3). Version lists mirror DIY_CLAUDE_CODE_VERSIONS /
@@ -1034,7 +1043,9 @@
             pkgs.codex-acp
           ]
           ++ lib.optional (grok-build != null) grok-build
-          ++ lib.optional (grok-build == null) grok-install-note;
+          ++ lib.optional (grok-build == null) grok-install-note
+          ++ lib.optional (pkgs ? agy) pkgs.agy
+          ++ lib.optional (!(pkgs ? agy)) agy-install-note;
 
         # AI-powered coding assistants and related tools
         # Prefer nixpkgs packages so flake input bumps reuse the official binary

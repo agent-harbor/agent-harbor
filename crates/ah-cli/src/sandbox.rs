@@ -6235,11 +6235,25 @@ mod tests {
 
         // Build path to the ah binary
         let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
-        let binary_path = if cargo_manifest_dir.contains("/crates/") {
-            std::path::Path::new(&cargo_manifest_dir).join("../../target/debug/ah")
+        let workspace_root = if cargo_manifest_dir.contains("/crates/") {
+            std::path::PathBuf::from(&cargo_manifest_dir).join("../..")
         } else {
-            std::path::Path::new(&cargo_manifest_dir).join("target/debug/ah")
+            std::path::PathBuf::from(&cargo_manifest_dir)
         };
+        // Honor CARGO_TARGET_DIR (relative paths resolve against the workspace
+        // root); fall back to `<workspace>/target`.
+        let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+            Some(dir) => {
+                let path = std::path::PathBuf::from(dir);
+                if path.is_absolute() {
+                    path
+                } else {
+                    workspace_root.join(path)
+                }
+            }
+            None => workspace_root.join("target"),
+        };
+        let binary_path = target_dir.join("debug/ah");
         if !binary_path.exists() {
             skip_void!("ah binary not built; run: cargo build -p ah-cli");
         }

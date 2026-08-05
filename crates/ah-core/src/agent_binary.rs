@@ -33,12 +33,14 @@ impl AgentBinary {
             AgentSoftware::Goose => ("goose", None),
             AgentSoftware::Grok => ("grok", None),
             AgentSoftware::Amp => ("amp", None),
+            AgentSoftware::AntiGravity => ("agy", Some("AH_AGY_BINARY")),
             AgentSoftware::Acp => ("acp-agent", None),
-            // Cloud agents don't have local binaries - they run via browser automation
             AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
             | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => return None,
+            | AgentSoftware::CloudJules
+            | AgentSoftware::Antigravity
+            | AgentSoftware::Cursor => return None,
         };
 
         let path = resolve_agent_binary_path(binary_name, override_env_var)?;
@@ -108,11 +110,14 @@ impl AgentBinary {
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
+            AgentSoftware::AntiGravity => "agy",
+            AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp",
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
             AgentSoftware::CloudCursor => "cloud-cursor",
             AgentSoftware::CloudJules => "cloud-jules",
+            AgentSoftware::Cursor => "cursor",
         }
     }
 }

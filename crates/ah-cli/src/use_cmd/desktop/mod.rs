@@ -14,10 +14,12 @@ pub mod lifecycle;
 pub mod linux_substrate;
 pub mod login_session_cmd;
 pub mod login_surface_registry;
+pub mod macos_substrate;
 pub mod mcp_server;
 pub mod mcp_tools;
 pub mod ocr;
 pub mod pointer;
+pub mod provider;
 pub mod rustdesk_provider;
 pub mod script_runner;
 pub mod session;
@@ -26,6 +28,7 @@ pub mod speech;
 pub mod tree;
 pub mod wayvnc_provider;
 pub mod webdriver;
+pub mod windows;
 
 use clap::{Args, Subcommand};
 
@@ -43,6 +46,9 @@ pub enum DesktopCommands {
     Doctor(doctor::DoctorArgs),
     /// Query the accessibility tree via Appium WebDriver
     Tree(tree::TreeArgs),
+    /// List top-level windows with their workspace identity (title, document,
+    /// focus), for window-isolation verification by GUI-class launchers
+    Windows(windows::WindowsArgs),
     /// Find elements matching role, name, or state filters
     Find(elements::FindElementsArgs),
     /// Get details about a specific element by path

@@ -1,4 +1,4 @@
-2897
+2901
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -25,6 +25,7 @@ AUTOCONFIRM
 AUTOINCREMENT
 AVCOL
 AVHW
+AXUI
 Acme
 Aion
 Akihiro
@@ -410,6 +411,7 @@ Orbstack
 Organisation
 PASSCRED
 PAYG
+PAYGO
 PEERCRED
 PERFMON
 PGBACKREST
@@ -1049,6 +1051,7 @@ ctest
 ctrlkey
 ctxsw
 ctypes
+cursorrules
 customise
 cutover
 daddr
@@ -2490,6 +2493,7 @@ substate
 substituters
 substreams
 subtest
+subtrajectory
 subuid
 subvol
 subvolume

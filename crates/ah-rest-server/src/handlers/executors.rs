@@ -27,7 +27,7 @@ use crate::error::{ServerError, ServerResult};
 use crate::fleet_assignment::{AvailableHost, HostRegistry, MockHostRegistry, assign_fleet};
 use crate::state::AppState;
 use ah_domain_types::OperatingSystem;
-use ah_local_db::TenantContext;
+use ah_local_db::{DEFAULT_CELL_ID, ExecutorGatewayStore, TeamContext, TenantContext};
 use ah_rest_api_contract::{
     ExecutorSummaryResponse, FleetAvailabilityCheckRequest, FleetAvailabilityCheckResponse,
     FleetAvailabilityQuery, FleetAvailabilityResponse, OsAvailability, OsExecutorCount,
@@ -333,6 +333,7 @@ pub async fn check_fleet_availability(
 )]
 pub async fn get_executor_summary(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
     State(state): State<AppState>,
 ) -> ServerResult<Json<ExecutorSummaryResponse>> {
     let all_hosts = all_hosts_for_request(&state, &tenant_ctx);
@@ -354,6 +355,53 @@ pub async fn get_executor_summary(
         });
         entry.total += 1;
         if host.available {
+            entry.available += 1;
+        }
+    }
+
+    // A hosted REST replica does not own the long-lived QUIC connections, so
+    // its in-memory host registry cannot describe operator-supplied executors.
+    // Fold in the same durable, live-SVID gateway authority used by placement
+    // and the full inventory endpoint. Unknown OS is deliberate: gateway
+    // ownership does not yet persist the executor's display-only Hello labels.
+    if state.config.deployment_mode == DeploymentMode::MultiTenant
+        && state.config.platform.enabled
+        && state.config.platform.byo_executor_enabled
+    {
+        let org_id = team_ctx.org_id().as_str();
+        let team_id = team_ctx.team().map(|team| team.as_str());
+        let gateways = ExecutorGatewayStore::new(state.db.pool())
+            .list_active_for_team(
+                DEFAULT_CELL_ID,
+                org_id,
+                team_id,
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    org_id,
+                    team_id = team_id.unwrap_or("<org-level>"),
+                    error = %error,
+                    "hosted BYO executor summary authority is unavailable"
+                );
+                ServerError::Internal(
+                    "Hosted BYO executor summary is temporarily unavailable".to_string(),
+                )
+            })?;
+        let registry_ids: std::collections::HashSet<&str> =
+            all_hosts.iter().map(|host| host.name.as_str()).collect();
+        for gateway in gateways {
+            if registry_ids.contains(gateway.executor_id.as_str()) {
+                continue;
+            }
+            total += 1;
+            available += 1;
+            let entry = by_os.entry("unknown".to_string()).or_insert(OsExecutorCount {
+                total: 0,
+                available: 0,
+            });
+            entry.total += 1;
             entry.available += 1;
         }
     }

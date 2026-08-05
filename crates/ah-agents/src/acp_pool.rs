@@ -582,7 +582,10 @@ mod tests {
             .to_path_buf();
 
         // Path to the mock-agent binary (built by cargo)
-        let mock_agent_binary = workspace_root.join("target").join("debug").join("mock-agent");
+        let mock_agent_binary = std::env::var("CARGO_BIN_EXE_mock-agent")
+            .or_else(|_| std::env::var("CARGO_BIN_EXE_mock_agent"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| workspace_root.join("target").join("debug").join("mock-agent"));
 
         // Path to a minimal test scenario
         let scenario_path = workspace_root

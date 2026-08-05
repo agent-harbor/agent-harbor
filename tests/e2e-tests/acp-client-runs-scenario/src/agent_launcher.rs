@@ -140,6 +140,7 @@ impl AgentLauncher {
             AgentType::Goose,
             AgentType::Grok,
             AgentType::MockAgent,
+            AgentType::AntiGravity,
         ] {
             if self.is_agent_available(agent_type) {
                 debug!("Detected available agent: {:?}", agent_type);
@@ -216,6 +217,7 @@ impl AgentLauncher {
                 "Cursor is only driven through its native TUI in this harness (RA-Cursor), \
                  not the ACP launcher"
             ),
+            AgentType::AntiGravity => self.spawn_antigravity_agent(proxy_port, session_id).await,
             AgentType::MockAgent => {
                 anyhow::bail!(
                     "MockAgent requires scenario path. Use spawn_mock_agent() instead of spawn_agent()"
@@ -655,6 +657,11 @@ impl AgentLauncher {
             AgentType::Cursor => {
                 anyhow::bail!("Cursor is native-TUI only in this harness; no ACP resume")
             }
+            AgentType::AntiGravity => {
+                anyhow::bail!(
+                    "AntiGravity resume mode is not yet implemented in test launcher (M10)"
+                )
+            }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support resume mode")
             }
@@ -865,7 +872,6 @@ impl AgentLauncher {
         // Spawn the agent
         AgentHandle::spawn(cmd, config_path).await
     }
-
     /// Spawn Grok Build CLI in ACP resume mode.
     ///
     /// Grok resumes by UUID and discovers the session under
@@ -1059,6 +1065,87 @@ fn url_encode_absolute_path(path: &Path) -> String {
         .collect()
 }
 
+impl AgentLauncher {
+    /// Spawn AntiGravity agent with configuration
+    async fn spawn_antigravity_agent(
+        &self,
+        proxy_port: u16,
+        session_id: &str,
+    ) -> Result<AgentHandle> {
+        let base_url = format!("http://localhost:{}/v1", proxy_port);
+        let api_key = format!("test-session-{}", session_id);
+
+        debug!(
+            "Spawning AntiGravity with AGY_API_BASE_URL={}, AGY_API_KEY={}",
+            base_url, api_key
+        );
+
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::AntiGravity)?);
+
+        cmd.arg("--dangerously-skip-permissions");
+
+        for arg in AgentType::AntiGravity.acp_args() {
+            cmd.arg(arg);
+        }
+
+        let agy_home = self.working_dir.join(".antigravity");
+        std::fs::create_dir_all(&agy_home)
+            .with_context(|| format!("creating ANTIGRAVITY_HOME at {}", agy_home.display()))?;
+
+        // Write minimal config.toml to avoid prompts or non-automated behavior
+        let config_file_path = agy_home.join("config.toml");
+        std::fs::write(
+            &config_file_path,
+            "[ui]\npermission_mode = \"always-approve\"\n",
+        )?;
+
+        let gemini_cache_dir = self.working_dir.join(".gemini/antigravity-cli/cache");
+        std::fs::create_dir_all(&gemini_cache_dir).with_context(|| {
+            format!(
+                "creating gemini cache dir at {}",
+                gemini_cache_dir.display()
+            )
+        })?;
+
+        let onboarding_json = r#"{
+  "consumerOnboardingComplete": true,
+  "enterpriseOnboardingComplete": false,
+  "onboardingComplete": true
+}"#;
+        std::fs::write(gemini_cache_dir.join("onboarding.json"), onboarding_json).with_context(
+            || format!("writing onboarding.json at {}", gemini_cache_dir.display()),
+        )?;
+
+        let gemini_cli_dir = self.working_dir.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&gemini_cli_dir)
+            .with_context(|| format!("creating gemini cli dir at {}", gemini_cli_dir.display()))?;
+
+        let settings_json = format!(
+            r#"{{"enableTelemetry":false,"model":"Gemini 3.5 Flash (Medium)","trustedWorkspaces":[{:?}]}}"#,
+            self.working_dir.to_string_lossy()
+        );
+        std::fs::write(gemini_cli_dir.join("settings.json"), settings_json)
+            .with_context(|| format!("writing settings.json at {}", gemini_cli_dir.display()))?;
+
+        cmd.env("AGY_API_BASE_URL", &base_url);
+        cmd.env("AGY_API_KEY", &api_key);
+        cmd.env("ANTIGRAVITY_HOME", &agy_home);
+        cmd.env("GEMINI_DIR", self.working_dir.join(".gemini"));
+        cmd.env("HOME", &self.working_dir);
+        cmd.env("USERPROFILE", &self.working_dir);
+        cmd.env("AGY_NON_INTERACTIVE", "1");
+        cmd.env("AGY_SKIP_ONBOARDING", "1");
+        cmd.env("AGY_TELEMETRY_ENABLED", "0");
+        cmd.current_dir(&self.working_dir);
+
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let placeholder_config = self.working_dir.join(format!("antigravity-{}.env", session_id));
+
+        AgentHandle::spawn(cmd, placeholder_config).await
+    }
+}
+
 /// Minimum claude CLI version that emits the
 /// `system/session_state_changed: idle` event required by
 /// claude-agent-acp 0.26.0+'s prompt loop to return.
@@ -1169,6 +1256,7 @@ pub fn host_incompatibility_env_var(agent_type: AgentType) -> Option<&'static st
     match agent_type {
         AgentType::OpenCode => Some("AH_TEST_OPENCODE_INCOMPATIBLE"),
         AgentType::Grok => Some("AH_TEST_GROK_INCOMPATIBLE"),
+        AgentType::AntiGravity => Some("AH_TEST_ANTIGRAVITY_INCOMPATIBLE"),
         _ => None,
     }
 }
@@ -1179,6 +1267,7 @@ pub fn matrix_tracked_skip_env_vars(agent_type: AgentType) -> &'static [&'static
     match agent_type {
         AgentType::OpenCode => &["AH_TEST_OPENCODE_INCOMPATIBLE"],
         AgentType::Grok => &["AH_TEST_GROK_INCOMPATIBLE"],
+        AgentType::AntiGravity => &["AH_TEST_ANTIGRAVITY_INCOMPATIBLE"],
         _ => &[],
     }
 }
@@ -1335,6 +1424,7 @@ mod tests {
             AgentType::Goose,
             AgentType::Grok,
             AgentType::MockAgent,
+            AgentType::AntiGravity,
         ] {
             let _available = launcher.is_agent_available(agent_type);
             // Don't assert - just verify the check doesn't panic

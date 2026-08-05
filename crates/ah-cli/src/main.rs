@@ -246,8 +246,12 @@ async fn run() -> Result<()> {
         | Some(Commands::GrokAgent(_))
         | Some(Commands::AmpAgent(_))
         | Some(Commands::Cursor(_))
+        | Some(Commands::CursorAgent(_))
+        | Some(Commands::CursorGui(_))
+        | Some(Commands::AntigravityGui(_))
         | Some(Commands::OpencodeAgent(_))
         | Some(Commands::QwenAgent(_))
+        | Some(Commands::AgyAgent(_))
         | Some(Commands::Code(_))
         | Some(Commands::Implement(_)) => true,
         _ => false,
@@ -665,6 +669,9 @@ async fn run() -> Result<()> {
             ah_cli::use_cmd::desktop::DesktopCommands::Tree(ref tree_args) => {
                 tree_args.clone().run().await
             }
+            ah_cli::use_cmd::desktop::DesktopCommands::Windows(ref windows_args) => {
+                windows_args.clone().run().await
+            }
             ah_cli::use_cmd::desktop::DesktopCommands::Find(ref args) => args.clone().run().await,
             ah_cli::use_cmd::desktop::DesktopCommands::Element(ref args) => {
                 args.clone().run().await
@@ -744,8 +751,12 @@ async fn run() -> Result<()> {
         Some(Commands::GrokAgent(args)) => args.run().await,
         Some(Commands::AmpAgent(args)) => args.run().await,
         Some(Commands::Cursor(args)) => args.run().await,
+        Some(Commands::CursorAgent(args)) => args.run().await,
+        Some(Commands::CursorGui(args)) => args.run().await,
+        Some(Commands::AntigravityGui(args)) => args.run().await,
         Some(Commands::OpencodeAgent(args)) => args.run().await,
         Some(Commands::QwenAgent(args)) => args.run().await,
+        Some(Commands::AgyAgent(args)) => args.run().await,
 
         // Workflow commands
         Some(Commands::Code(args)) => args.run().await,

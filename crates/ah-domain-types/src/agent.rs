@@ -29,12 +29,18 @@ pub enum AgentSoftware {
     Qwen,
     /// Cursor CLI agent
     CursorCli,
+    /// Cursor GUI agent
+    Cursor,
     /// Goose agent
     Goose,
     /// xAI Grok Build CLI agent
     Grok,
     /// Sourcegraph Amp Code agent
     Amp,
+    /// AntiGravity CLI agent
+    AntiGravity,
+    /// Antigravity GUI launcher agent
+    Antigravity,
     /// ACP client (bridges to external ACP agents)
     Acp,
     /// Cloud-based Codex (via browser automation)
@@ -98,9 +104,12 @@ impl AgentSoftware {
             AgentSoftware::Opencode => "opencode",
             AgentSoftware::Qwen => "qwen",
             AgentSoftware::CursorCli => "cursor-cli",
+            AgentSoftware::Cursor => "cursor-gui",
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
+            AgentSoftware::AntiGravity => "agy",
+            AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp",
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
@@ -119,8 +128,10 @@ impl AgentSoftware {
             AgentSoftware::Codex
                 | AgentSoftware::Claude
                 | AgentSoftware::CursorCli
+                | AgentSoftware::Cursor
                 | AgentSoftware::Gemini
                 | AgentSoftware::Grok
+                | AgentSoftware::AntiGravity
         )
     }
 
@@ -130,8 +141,10 @@ impl AgentSoftware {
             AgentSoftware::Codex,
             AgentSoftware::Claude,
             AgentSoftware::CursorCli,
+            AgentSoftware::Cursor,
             AgentSoftware::Gemini,
             AgentSoftware::Grok,
+            AgentSoftware::AntiGravity,
         ]
     }
 
@@ -147,9 +160,12 @@ impl AgentSoftware {
             AgentSoftware::Opencode => "opencode-local",
             AgentSoftware::Qwen => "qwen", // Placeholder - no ACP support yet
             AgentSoftware::CursorCli => "cursor-cli",
+            AgentSoftware::Cursor => "cursor-gui",
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
-            AgentSoftware::Amp => "amp",        // Amp CLI binary
+            AgentSoftware::Amp => "amp",         // Amp CLI binary
+            AgentSoftware::AntiGravity => "agy", // AntiGravity CLI binary
+            AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp-client", // Generic ACP client
             AgentSoftware::CloudCodex => "cloud-codex-adapter",
             AgentSoftware::CloudCopilot => "cloud-copilot-adapter",
@@ -172,12 +188,16 @@ impl AgentSoftware {
             AgentSoftware::Gemini => &[], // Placeholder
             AgentSoftware::Qwen => &[],  // Placeholder
             AgentSoftware::CursorCli => &[], // Placeholder
+            AgentSoftware::Cursor => &[], // Placeholder
             AgentSoftware::Amp => &[],   // Amp uses --execute for non-interactive mode
-            AgentSoftware::Acp => &["stdio"], // Generic ACP mode
-            AgentSoftware::CloudCodex => &[], // Cloud adapters launch directly in ACP mode
+            // agy has no ACP mode; see supports_acp().
+            AgentSoftware::AntiGravity => &[],
+            AgentSoftware::Antigravity => &[],
+            AgentSoftware::Acp => &["stdio"],   // Generic ACP mode
+            AgentSoftware::CloudCodex => &[],   // Cloud adapters launch directly in ACP mode
             AgentSoftware::CloudCopilot => &[], // Cloud adapters launch directly in ACP mode
-            AgentSoftware::CloudCursor => &[], // Cloud adapters launch directly in ACP mode
-            AgentSoftware::CloudJules => &[], // Cloud adapters launch directly in ACP mode
+            AgentSoftware::CloudCursor => &[],  // Cloud adapters launch directly in ACP mode
+            AgentSoftware::CloudJules => &[],   // Cloud adapters launch directly in ACP mode
         }
     }
 
@@ -197,8 +217,11 @@ impl AgentSoftware {
                 | AgentSoftware::Grok
                 | AgentSoftware::Amp
                 | AgentSoftware::CursorCli
+                | AgentSoftware::Cursor
                 | AgentSoftware::Opencode
                 | AgentSoftware::Qwen
+                | AgentSoftware::AntiGravity
+                | AgentSoftware::Antigravity
         )
     }
 
@@ -231,9 +254,12 @@ impl AgentSoftware {
             AgentSoftware::Opencode => "opencode",
             AgentSoftware::Qwen => "qwen",
             AgentSoftware::CursorCli => "cursor-cli",
+            AgentSoftware::Cursor => "cursor-gui",
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
+            AgentSoftware::AntiGravity => "agy",
+            AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp",
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
@@ -264,9 +290,12 @@ impl AgentSoftware {
             AgentSoftware::Opencode => "OpenCode",
             AgentSoftware::Qwen => "Qwen",
             AgentSoftware::CursorCli => "Cursor CLI",
+            AgentSoftware::Cursor => "Cursor GUI",
             AgentSoftware::Goose => "Goose",
             AgentSoftware::Grok => "Grok Build",
             AgentSoftware::Amp => "Amp Code",
+            AgentSoftware::AntiGravity => "AntiGravity CLI",
+            AgentSoftware::Antigravity => "Antigravity",
             AgentSoftware::Acp => "ACP Client",
             AgentSoftware::CloudCodex => "Cloud Codex",
             AgentSoftware::CloudCopilot => "Cloud Copilot",
@@ -291,9 +320,12 @@ impl AgentSoftware {
             | AgentSoftware::Opencode
             | AgentSoftware::Qwen
             | AgentSoftware::CursorCli
+            | AgentSoftware::Cursor
             | AgentSoftware::Goose
             | AgentSoftware::Grok
             | AgentSoftware::Amp
+            | AgentSoftware::AntiGravity
+            | AgentSoftware::Antigravity
             | AgentSoftware::Acp
             | AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
@@ -313,10 +345,15 @@ impl AgentSoftware {
             "gemini" | "geminicli" | "googlegemini" => Some(AgentSoftware::Gemini),
             "opencode" | "opencodelocal" => Some(AgentSoftware::Opencode),
             "qwen" | "qwencode" => Some(AgentSoftware::Qwen),
-            "cursor" | "cursorcli" => Some(AgentSoftware::CursorCli),
+            "cursor" | "cursorcli" | "cursoragent" => Some(AgentSoftware::CursorCli),
+            "cursorgui" | "cursorapp" => Some(AgentSoftware::Cursor),
             "goose" => Some(AgentSoftware::Goose),
             "grok" | "grokbuild" => Some(AgentSoftware::Grok),
             "amp" | "ampcode" => Some(AgentSoftware::Amp),
+            "agy" | "agycli" | "antigravitycli" => Some(AgentSoftware::AntiGravity),
+            "antigravity" | "antigravitygui" | "antigravitylauncher" => {
+                Some(AgentSoftware::Antigravity)
+            }
             "acp" | "acpclient" => Some(AgentSoftware::Acp),
             "cloudcodex" => Some(AgentSoftware::CloudCodex),
             "cloudcopilot" => Some(AgentSoftware::CloudCopilot),
@@ -336,9 +373,12 @@ impl AgentSoftware {
             AgentSoftware::Opencode,
             AgentSoftware::Qwen,
             AgentSoftware::CursorCli,
+            AgentSoftware::Cursor,
             AgentSoftware::Goose,
             AgentSoftware::Grok,
             AgentSoftware::Amp,
+            AgentSoftware::AntiGravity,
+            AgentSoftware::Antigravity,
             AgentSoftware::Acp,
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
@@ -351,7 +391,12 @@ impl AgentSoftware {
     pub fn supports_resume(&self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::Grok
+            Self::Claude
+                | Self::Codex
+                | Self::Opencode
+                | Self::Goose
+                | Self::Grok
+                | Self::AntiGravity
         )
     }
 
@@ -359,7 +404,7 @@ impl AgentSoftware {
     pub fn supports_sub_agents(&self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Codex | Self::Opencode | Self::Goose
+            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::AntiGravity
         )
     }
 
@@ -388,7 +433,9 @@ impl AgentSoftware {
     /// tool calls to ensure compatibility with all agents.
     pub fn interrupted_subagent_resume_behavior(&self) -> InterruptedSubAgentResumeBehavior {
         match self {
-            Self::Claude | Self::Goose => InterruptedSubAgentResumeBehavior::DropDanglingCall,
+            Self::Claude | Self::Goose | Self::AntiGravity => {
+                InterruptedSubAgentResumeBehavior::DropDanglingCall
+            }
             Self::Codex => InterruptedSubAgentResumeBehavior::SynthesizeAbortedResult,
             Self::Opencode => InterruptedSubAgentResumeBehavior::SessionCorrupts,
             _ => InterruptedSubAgentResumeBehavior::NotApplicable,
@@ -399,7 +446,12 @@ impl AgentSoftware {
     pub fn has_session_writer(&self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::Grok
+            Self::Claude
+                | Self::Codex
+                | Self::Opencode
+                | Self::Goose
+                | Self::Grok
+                | Self::AntiGravity
         )
     }
 
@@ -417,7 +469,7 @@ impl AgentSoftware {
     pub fn has_session_watcher(&self) -> bool {
         matches!(
             self,
-            Self::Claude | Self::Codex | Self::Opencode | Self::Goose
+            Self::Claude | Self::Codex | Self::Opencode | Self::Goose | Self::AntiGravity
         )
     }
 
@@ -511,7 +563,20 @@ impl AgentSoftware {
                 source_available: false,
                 requires_fixed_version_impersonation: true,
                 verified_version: "Cursor Agent 2026.04.08-a41fba1",
-                last_verified: "2026-05-20",
+                last_verified: "2026-07-13",
+            },
+            Self::Cursor => CredentialSwitchingCapability {
+                preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                subscription_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                fallback_strategy: None,
+                proxy_auth_scheme: ProxyCredentialAuthScheme::CursorBearer,
+                billing_model: CredentialBillingModel::SubscriptionPreferred,
+                subscription_protocol: SubscriptionCredentialProtocol::FixedVersionCursorBearer,
+                reload_behavior: CredentialReloadBehavior::CachedForProcess,
+                source_available: false,
+                requires_fixed_version_impersonation: true,
+                verified_version: "Cursor 3.11.19",
+                last_verified: "2026-07-17",
             },
             Self::Copilot => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
@@ -540,6 +605,24 @@ impl AgentSoftware {
                 verified_version: "unclassified",
                 last_verified: "2026-05-20",
             },
+            Self::AntiGravity | Self::Antigravity => CredentialSwitchingCapability {
+                preferred_strategy: CredentialSwitchStrategy::ProxySideAuth,
+                subscription_strategy: CredentialSwitchStrategy::FailClosed,
+                fallback_strategy: None,
+                proxy_auth_scheme: ProxyCredentialAuthScheme::ProviderNativeApiKey,
+                billing_model: CredentialBillingModel::MeteredApiKey,
+                subscription_protocol: SubscriptionCredentialProtocol::NotApplicable,
+                reload_behavior: CredentialReloadBehavior::CachedForProcess,
+                source_available: true,
+                requires_fixed_version_impersonation: false,
+                verified_version: match self {
+                    Self::AntiGravity => "AntiGravity CLI 1.0.0",
+                    Self::Antigravity => "Antigravity 2.3.0",
+                    _ => unreachable!(),
+                },
+                last_verified: "2026-07-17",
+            },
+
             Self::Acp
             | Self::CloudCodex
             | Self::CloudCopilot
@@ -627,6 +710,17 @@ impl AgentSoftware {
                 verified_version: "Cursor Agent 2026.04.08-a41fba1",
                 last_verified: "2026-07-13",
             },
+            Self::Cursor => ExtraTranslationCapability {
+                skills: ExtraPieceSupport::Supported {
+                    native_surface: ".cursor/skills/<name>/SKILL.md",
+                },
+                mcp: ExtraPieceSupport::Supported {
+                    native_surface: ".cursor/mcp.json",
+                },
+                plugins: ExtraPieceSupport::Unverified,
+                verified_version: "Cursor 3.11.19",
+                last_verified: "2026-07-17",
+            },
             Self::Goose => ExtraTranslationCapability {
                 // Goose has no skill-file surface ("n/a" in the Extras.md
                 // table; `supports_skills()` is false).
@@ -642,15 +736,28 @@ impl AgentSoftware {
             },
             // Native-launcher agents the Extras translator has not yet grown a
             // verified materializer for: honest-unknown, not a silent claim.
-            Self::Copilot | Self::Gemini | Self::Opencode | Self::Qwen | Self::Grok | Self::Amp => {
-                ExtraTranslationCapability {
-                    skills: ExtraPieceSupport::Unverified,
-                    mcp: ExtraPieceSupport::Unverified,
-                    plugins: ExtraPieceSupport::Unverified,
-                    verified_version: "unverified",
-                    last_verified: "2026-07-13",
-                }
-            }
+            Self::Copilot
+            | Self::Gemini
+            | Self::Opencode
+            | Self::Qwen
+            | Self::Grok
+            | Self::Amp
+            | AgentSoftware::AntiGravity => ExtraTranslationCapability {
+                skills: ExtraPieceSupport::Unverified,
+                mcp: ExtraPieceSupport::Unverified,
+                plugins: ExtraPieceSupport::Unverified,
+                verified_version: "unverified",
+                last_verified: "2026-07-13",
+            },
+            AgentSoftware::Antigravity => ExtraTranslationCapability {
+                skills: ExtraPieceSupport::Unsupported,
+                mcp: ExtraPieceSupport::Supported {
+                    native_surface: "~/.gemini/config/mcp_config.json",
+                },
+                plugins: ExtraPieceSupport::Unsupported,
+                verified_version: "Antigravity 2.2.1",
+                last_verified: "2026-07-17",
+            },
             // The generic ACP bridge and cloud browser-automation adapters have
             // no local materialization surface: a piece cannot be hosted here.
             Self::Acp
@@ -760,13 +867,17 @@ impl AgentSoftware {
             ProviderHost::new("api.githubcopilot.com", TestOnly),
             ProviderHost::new("api.openai.com", TestOnly),
         ];
+        const ANTIGRAVITY: &[ProviderHost] =
+            &[ProviderHost::new("antigravity.googleapis.com", Prod)];
 
         match self {
             AgentSoftware::Claude => ProviderModel::HostedSubscription { hosts: CLAUDE },
             AgentSoftware::Codex | AgentSoftware::CloudCodex => {
                 ProviderModel::HostedSubscription { hosts: CODEX }
             }
-            AgentSoftware::CursorCli => ProviderModel::HostedSubscription { hosts: CURSOR },
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => {
+                ProviderModel::HostedSubscription { hosts: CURSOR }
+            }
             AgentSoftware::Gemini => ProviderModel::HostedSubscription { hosts: GEMINI },
             AgentSoftware::Opencode => ProviderModel::HostedSubscription { hosts: OPENCODE },
             AgentSoftware::Qwen => ProviderModel::HostedSubscription { hosts: QWEN },
@@ -774,6 +885,8 @@ impl AgentSoftware {
             AgentSoftware::Grok => ProviderModel::HostedSubscription { hosts: GROK },
             AgentSoftware::Amp => ProviderModel::HostedSubscription { hosts: AMP },
             AgentSoftware::Copilot => ProviderModel::HostedSubscription { hosts: COPILOT },
+            AgentSoftware::AntiGravity => ProviderModel::HostedSubscription { hosts: ANTIGRAVITY },
+            AgentSoftware::Antigravity => ProviderModel::HostedSubscription { hosts: ANTIGRAVITY },
             // Generic ACP bridge and cloud browser-automation adapters have no
             // local provider host to connect-redirect at this layer.
             AgentSoftware::Acp
@@ -791,6 +904,7 @@ impl AgentSoftware {
             AgentSoftware::Opencode,
             AgentSoftware::Goose,
             AgentSoftware::Grok,
+            AgentSoftware::AntiGravity,
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
@@ -1439,7 +1553,9 @@ impl AgentMetadata {
 
         // Map agent software to experimental feature
         let required_feature = match self.agent.software {
-            AgentSoftware::CursorCli => Some(ExperimentalFeature::CursorCli),
+            AgentSoftware::CursorCli | AgentSoftware::Cursor => {
+                Some(ExperimentalFeature::CursorCli)
+            }
             AgentSoftware::Goose => Some(ExperimentalFeature::Goose),
             _ => None, // Non-experimental agents
         };

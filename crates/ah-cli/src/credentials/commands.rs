@@ -6,8 +6,8 @@
 
 use crate::config::{self, ConfigResult};
 use ah_agents::{
-    AcquisitionOptions, CredentialAcquirer, claude::ClaudeAgent, codex::CodexAgent,
-    cursor::CursorAgent, gemini::GeminiAgent, grok::GrokAgent,
+    AcquisitionOptions, CredentialAcquirer, antigravity::AntiGravityAgent, claude::ClaudeAgent,
+    codex::CodexAgent, cursor::CursorAgent, gemini::GeminiAgent, grok::GrokAgent,
 };
 use ah_credentials::{
     AccountHealthResult, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
@@ -492,6 +492,10 @@ pub enum AgentKind {
     Cursor,
     Gemini,
     Grok,
+    #[value(name = "agy")]
+    Agy,
+    #[value(name = "antigravity")]
+    Antigravity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1651,6 +1655,16 @@ async fn add_account(
             )
             .await?
         }
+        AgentKind::Agy | AgentKind::Antigravity => {
+            acquire(
+                &AntiGravityAgent::new(),
+                &account_name,
+                encrypted,
+                passphrase,
+                config,
+            )
+            .await?
+        }
     };
 
     print_add_output(&acquisition.account, &acquisition.credential_file, false);
@@ -1694,6 +1708,8 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
         AgentKind::Cursor => ah_credentials::AgentSoftware::CursorCli,
         AgentKind::Gemini => ah_credentials::AgentSoftware::Gemini,
         AgentKind::Grok => ah_credentials::AgentSoftware::Grok,
+        AgentKind::Agy => ah_credentials::AgentSoftware::AntiGravity,
+        AgentKind::Antigravity => ah_credentials::AgentSoftware::Antigravity,
     }
 }
 
@@ -1791,6 +1807,18 @@ async fn import_account(
                 )
             })?;
             (creds, ah_credentials::AgentSoftware::Grok)
+        }
+        AgentKind::Agy | AgentKind::Antigravity => {
+            let agent = AntiGravityAgent::new();
+            let creds = agent.read_system_credentials().await.map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to read AntiGravity credentials from system: {}\n\
+                     Hint: run `agy` once and sign in to populate \
+                     ~/.gemini/antigravity-cli/antigravity-oauth-token.",
+                    e
+                )
+            })?;
+            (creds, agent_software)
         }
     };
 
@@ -2082,6 +2110,17 @@ async fn reauth_account(
         AgentSoftware::Grok => {
             acquire_reauth(
                 &GrokAgent::new(),
+                &existing.name,
+                existing.encrypted,
+                passphrase,
+                config,
+                web_options.clone(),
+            )
+            .await?
+        }
+        AgentSoftware::AntiGravity | AgentSoftware::Antigravity => {
+            acquire_reauth(
+                &AntiGravityAgent::new(),
                 &existing.name,
                 existing.encrypted,
                 passphrase,

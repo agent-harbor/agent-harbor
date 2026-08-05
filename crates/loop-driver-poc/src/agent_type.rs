@@ -102,7 +102,10 @@ impl From<AgentSoftware> for AcpAgentType {
             | AgentSoftware::CursorCli
             | AgentSoftware::Acp
             | AgentSoftware::Amp
-            | AgentSoftware::Grok => AcpAgentType::OpenCode,
+            | AgentSoftware::Grok
+            | AgentSoftware::AntiGravity
+            | AgentSoftware::Cursor
+            | AgentSoftware::Antigravity => AcpAgentType::OpenCode,
         }
     }
 }

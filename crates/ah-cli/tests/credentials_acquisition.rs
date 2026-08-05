@@ -61,6 +61,7 @@ fn credential_path(agent: &str, home: &Path) -> PathBuf {
     match agent {
         "claude" => home.join(".config/claude/auth.json"),
         "cursor" => home.join(".config/cursor/auth.json"),
+        "agy" | "antigravity" => home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
         _ => home.join(".codex/auth.json"),
     }
 }
@@ -97,6 +98,43 @@ async fn stores_acquired_credentials_and_account() {
     let registry_content = tokio::fs::read_to_string(fixture.accounts_file()).await.unwrap();
     assert!(
         registry_content.contains("codex-work"),
+        "account should be written to registry"
+    );
+    assert_eq!(stored.account.status, ah_credentials::AccountStatus::Active);
+}
+
+/// Tests credential acquisition stores credentials and registers account for AntiGravity (agy).
+#[tokio::test]
+async fn stores_acquired_credentials_and_account_agy() {
+    let _log = log_path("stores_acquired_credentials_and_account_agy");
+    let fixture = TestCredentialsFixture::new().await;
+    let service = AcquisitionService::new(fixture.config.clone());
+
+    let acquirer = FixtureAcquirer {
+        agent: "agy",
+        payload: serde_json::json!({"api_key": "agy-test-key-123"}),
+    };
+
+    let stored = service
+        .acquire_and_store(
+            &acquirer,
+            "agy-work",
+            false,
+            None,
+            Some(AcquisitionOptions::with_temp_root(fixture.temp_dir_path())),
+        )
+        .await
+        .expect("acquisition should succeed");
+
+    assert_eq!(stored.account.name, "agy-work");
+    assert!(stored.credential_file.exists());
+    let on_disk = tokio::fs::read_to_string(&stored.credential_file).await.unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
+    assert_eq!(parsed["api_key"], "agy-test-key-123");
+
+    let registry_content = tokio::fs::read_to_string(fixture.accounts_file()).await.unwrap();
+    assert!(
+        registry_content.contains("agy-work"),
         "account should be written to registry"
     );
     assert_eq!(stored.account.status, ah_credentials::AccountStatus::Active);
@@ -407,4 +445,54 @@ async fn reauth_preserves_encryption_setting() {
     tokio::fs::write(&log, "reauth encryption preservation test passed\n")
         .await
         .unwrap();
+}
+
+/// M18: `ah credentials import agy` must read the OAuth token `agy` actually
+/// writes.
+///
+/// The milestone named this `test_credentials_add_agy_imports_auth_json`, but
+/// there is no `auth.json` in any `agy` installation — credentials live at
+/// `~/.gemini/antigravity-cli/antigravity-oauth-token` as
+/// `{"auth_method": ..., "token": ...}`. This asserts the real file, and that a
+/// token-less file is rejected rather than stored as a credential that fails
+/// silently at launch.
+#[tokio::test]
+async fn test_credentials_import_agy_reads_oauth_token() {
+    use ah_agents::CredentialAcquirer;
+    use ah_agents::antigravity::AntiGravityAgent;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let home = temp.path();
+    let token_dir = home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&token_dir).expect("token dir");
+
+    // A well-formed token file imports cleanly.
+    std::fs::write(
+        token_dir.join("antigravity-oauth-token"),
+        r#"{"auth_method":"oauth","token":"ya29.fixture-token"}"#,
+    )
+    .expect("write token");
+
+    let agent = AntiGravityAgent::new();
+    let credentials = agent
+        .extract_credentials(home)
+        .await
+        .expect("a well-formed OAuth token must import");
+    assert_eq!(credentials["token"], "ya29.fixture-token");
+    assert_eq!(credentials["auth_method"], "oauth");
+
+    // A token-less file must be rejected, not stored.
+    std::fs::write(
+        token_dir.join("antigravity-oauth-token"),
+        r#"{"auth_method":"oauth"}"#,
+    )
+    .expect("write token");
+    let error = agent
+        .extract_credentials(home)
+        .await
+        .expect_err("a token-less credential file must not import");
+    assert!(
+        error.to_string().contains("no non-empty `token` field"),
+        "got: {error}"
+    );
 }

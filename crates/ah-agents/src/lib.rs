@@ -129,6 +129,8 @@ pub mod grok_session;
 // Production SessionForker writer registration
 pub mod session_writer_registry;
 
+// AntiGravity session writer
+pub mod agy_session;
 // Public re-exports
 pub mod acp_pool;
 pub mod acp_running_agent;
@@ -206,6 +208,11 @@ pub mod qwen;
 #[cfg(feature = "grok-build")]
 pub mod grok;
 
+pub mod antigravity;
+pub mod antigravity_gui;
+pub mod cursor_deeplink;
+pub mod gui_launcher;
+
 // Common types module
 pub mod common;
 
@@ -263,6 +270,9 @@ pub use grok_session::{
 };
 
 pub use session_writer_registry::{production_session_forker, register_production_session_writers};
+
+// Re-export AntiGravity session writer
+pub use agy_session::{AntiGravitySessionWriter, AntiGravityToolCall, AntiGravityTranscriptEntry};
 pub use task_manager_sink::TaskManagerSink;
 pub use tui_session::{TuiAcpSession, TuiSessionConfig};
 
@@ -341,6 +351,11 @@ pub fn cursor_cli() -> cursor::CursorAgent {
     cursor::CursorAgent::new()
 }
 
+#[cfg(feature = "cursor-cli")]
+pub fn cursor() -> cursor::CursorGuiAgent {
+    cursor::CursorGuiAgent::new()
+}
+
 #[cfg(feature = "copilot-cli")]
 pub fn copilot_cli() -> copilot::CopilotAgent {
     copilot::CopilotAgent::new()
@@ -376,6 +391,15 @@ pub fn grok() -> grok::GrokAgent {
     grok::GrokAgent::new()
 }
 
+pub fn antigravity() -> antigravity::AntiGravityAgent {
+    antigravity::AntiGravityAgent::new()
+}
+
+pub fn antigravity_gui() -> antigravity_gui::AntigravityGuiAgent {
+    let home = ah_core::resolve_real_user_home().or_else(dirs::home_dir).unwrap_or_default();
+    antigravity_gui::AntigravityGuiAgent::new(&home)
+}
+
 /// Get an agent executor by name
 ///
 /// This function returns a boxed trait object for the requested agent.
@@ -401,7 +425,10 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
         "codex" => Some(Box::new(codex::CodexAgent::new())),
 
         #[cfg(feature = "cursor-cli")]
-        "cursor-cli" => Some(Box::new(cursor::CursorAgent::new())),
+        "cursor" | "cursor-cli" => Some(Box::new(cursor::CursorAgent::new())),
+
+        #[cfg(feature = "cursor-cli")]
+        "cursor-gui" => Some(Box::new(cursor::CursorGuiAgent::new())),
 
         #[cfg(feature = "copilot-cli")]
         "copilot-cli" => Some(Box::new(copilot::CopilotAgent::new())),
@@ -424,6 +451,13 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
         #[cfg(feature = "grok-build")]
         "grok" => Some(Box::new(grok::GrokAgent::new())),
 
+        "agy" => Some(Box::new(antigravity::AntiGravityAgent::new())),
+        "antigravity" => {
+            let home =
+                ah_core::resolve_real_user_home().or_else(dirs::home_dir).unwrap_or_default();
+            Some(Box::new(antigravity_gui::AntigravityGuiAgent::new(&home)))
+        }
+
         _ => None,
     }
 }
@@ -444,7 +478,10 @@ pub fn available_agents() -> Vec<&'static str> {
         agents.push("codex");
 
         #[cfg(feature = "cursor-cli")]
-        agents.push("cursor-cli");
+        {
+            agents.push("cursor-cli");
+            agents.push("cursor");
+        }
 
         #[cfg(feature = "gemini")]
         agents.push("gemini");
@@ -472,6 +509,9 @@ pub fn available_agents() -> Vec<&'static str> {
 
         #[cfg(feature = "grok-build")]
         agents.push("grok");
+
+        agents.push("agy");
+        agents.push("antigravity");
 
         #[cfg(feature = "windsurf")]
         agents.push("windsurf");
@@ -521,6 +561,19 @@ mod tests {
 
         let agent = agent_by_name("grok").expect("agent_by_name(\"grok\") should resolve");
         assert_eq!(agent.name(), "grok");
+    }
+
+    /// Verifies AntiGravity is exposed by the public agent registry.
+    #[test]
+    fn test_available_agents_includes_agy() {
+        let agents = available_agents();
+        assert!(
+            agents.contains(&"agy"),
+            "available_agents() must include agy"
+        );
+
+        let agent = agent_by_name("agy").expect("agent_by_name(\"agy\") should resolve");
+        assert_eq!(agent.name(), "agy");
     }
 
     /// Verifies claude() returns agent with correct name.

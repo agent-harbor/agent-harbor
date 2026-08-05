@@ -42,7 +42,7 @@ tests/mock-cloud/run.sh
 tests/mock-cloud/run.sh aws gcp openstack
 
 # use a pre-built binary
-AH_BIN=./target/debug/ah tests/mock-cloud/run.sh
+AH_BIN=./"${CARGO_TARGET_DIR:-target}"/debug/ah tests/mock-cloud/run.sh
 
 tests/mock-cloud/run.sh --list
 ```

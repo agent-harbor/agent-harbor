@@ -3069,11 +3069,29 @@ fn get_workspace_root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
+/// Helper function to get the Cargo target directory for tests.
+/// Honors `CARGO_TARGET_DIR` (relative paths are resolved against the
+/// workspace root) and falls back to `<workspace>/target`.
+#[cfg(test)]
+fn get_target_dir() -> std::path::PathBuf {
+    match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let path = std::path::PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                get_workspace_root().join(path)
+            }
+        }
+        None => get_workspace_root().join("target"),
+    }
+}
+
 /// Helper function to get the AH binary path for tests.
-/// Uses the workspace root and appends the platform-correct binary name.
+/// Uses the Cargo target directory and appends the platform-correct binary name.
 #[cfg(test)]
 pub(crate) fn get_ah_binary_path() -> std::path::PathBuf {
-    get_workspace_root().join("target/debug").join(ah_binary_name())
+    get_target_dir().join("debug").join(ah_binary_name())
 }
 
 /// Returns the platform-correct binary name for the `ah` executable.
@@ -8223,7 +8241,7 @@ fn run_ah_agent_record_integration(
     cmd.env("PYTHONPATH", new_pythonpath);
 
     // Set PATH to include the ah binary for checkpoint commands
-    let ah_binary_dir = workspace_root.join("target/debug");
+    let ah_binary_dir = get_target_dir().join("debug");
     let current_path = std::env::var("PATH").unwrap_or_default();
     let new_path = if current_path.is_empty() {
         ah_binary_dir.to_string_lossy().to_string()

@@ -257,13 +257,21 @@ fn ah_binary_path() -> PathBuf {
         return PathBuf::from(bin);
     }
 
-    // Fallback to workspace target/debug
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join("debug")
-        .join("ah")
+    // Fallback to the Cargo target directory, honoring CARGO_TARGET_DIR
+    // (relative paths resolve against the workspace root).
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root.join(path)
+            }
+        }
+        None => workspace_root.join("target"),
+    };
+    target_dir.join("debug").join("ah")
 }
 
 fn reset_ah_home() -> Result<TempDir> {

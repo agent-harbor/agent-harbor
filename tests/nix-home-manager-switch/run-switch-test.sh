@@ -6,8 +6,9 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 IMAGE_REPO=${AH_HM_SWITCH_IMAGE_REPO:-agent-harbor/hm-switch-base}
-AH_BIN=${AH_HM_SWITCH_AH_BIN:-"$REPO_ROOT/target/debug/ah"}
+AH_BIN=${AH_HM_SWITCH_AH_BIN:-"$TARGET_ROOT/debug/ah"}
 
 die() {
   printf 'error: %s\n' "$*" >&2

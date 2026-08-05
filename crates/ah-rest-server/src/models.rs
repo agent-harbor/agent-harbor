@@ -439,6 +439,20 @@ pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
 #[async_trait::async_trait]
 pub trait SessionStore: Send + Sync {
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>>;
+    /// Create sessions with an authoritative owning-team sub-scope.
+    ///
+    /// The default keeps non-database/test stores source-compatible. The
+    /// database store overrides this entrypoint so the scope is recorded before
+    /// the session becomes visible in its create-race cache and stamped on the
+    /// first durable row.
+    async fn create_session_for_team(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<Vec<String>> {
+        let _ = team;
+        self.create_session(request).await
+    }
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>>;
     async fn get_session_for_tenant(
         &self,
@@ -465,6 +479,17 @@ pub trait SessionStore: Send + Sync {
         let _ = (task_id, launch_params);
         self.update_session(&session.session.id, &session).await
     }
+    /// Persist and cache a session under its authoritative team scope.
+    async fn insert_session_for_team(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        launch_params: Option<TaskLaunchParamsRecord>,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<()> {
+        let _ = team;
+        self.insert_session(session, task_id, launch_params).await
+    }
     /// Register a session that was already persisted by the HTTP handler.
     ///
     /// Some test stores are not backed by the SQL database but still provide
@@ -477,6 +502,20 @@ pub trait SessionStore: Send + Sync {
         _task_id: Option<String>,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+    /// Cache a handler-persisted session under its authoritative team scope.
+    ///
+    /// Database-backed implementations must publish the scope atomically before
+    /// publishing the cache row. This preserves cache-before-database creation
+    /// without temporarily broadening a team-owned resource to the whole org.
+    async fn cache_persisted_session_for_team(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<()> {
+        let _ = team;
+        self.cache_persisted_session(session, task_id).await
     }
     /// Associate an already-created session with its task.
     ///
@@ -571,6 +610,23 @@ pub trait SessionStore: Send + Sync {
             .into_iter()
             .filter_map(|session| candidates.contains(session.id.as_str()).then_some(session.id))
             .collect())
+    }
+    /// Resolve a session's owning-team scope inside `org_id`.
+    ///
+    /// `None` means no session is present in that organization. `Some(None)` is
+    /// an explicitly org-level session (`sessions.team_id IS NULL`), while
+    /// `Some(Some(team))` is team-owned. This distinction is security-critical:
+    /// a missing cache-before-DB row must never be mistaken for org-level.
+    async fn session_team_scope_for_tenant(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Option<Option<String>>> {
+        Ok(self
+            .get_session_for_tenant(session_id, org_id, allow_unscoped)
+            .await?
+            .map(|_| None))
     }
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()>;
     async fn add_session_log(&self, session_id: &str, log: LogEntry) -> anyhow::Result<()>;
@@ -1252,6 +1308,14 @@ pub struct DatabaseSessionStore {
     /// create-race guarantee without adding task identity to the public
     /// `Session` contract.
     session_task_ids: tokio::sync::RwLock<HashMap<String, String>>,
+    /// Authoritative owning-team metadata for every cache-published session.
+    ///
+    /// The outer map distinguishes a cache entry whose ownership was explicitly
+    /// recorded from a legacy/unknown entry. The value is nullable because
+    /// `None` is the intentional org-level scope. This side index closes the
+    /// window before `sessions.team_id` is durable without suppressing the
+    /// documented cache-only visibility guarantee.
+    session_team_ids: tokio::sync::RwLock<HashMap<String, Option<String>>>,
     /// Maps child_session_id -> parent_session_ids for event fan-out.
     parent_registry: tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>,
     /// Optional AHR event writer for persisting events to AHR files.
@@ -1270,6 +1334,7 @@ impl DatabaseSessionStore {
             observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
             session_task_ids: tokio::sync::RwLock::new(HashMap::new()),
+            session_team_ids: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
@@ -1290,6 +1355,7 @@ impl DatabaseSessionStore {
             observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
             session_task_ids: tokio::sync::RwLock::new(HashMap::new()),
+            session_team_ids: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
@@ -1724,8 +1790,10 @@ impl DatabaseSessionStore {
     fn add_cached_sessions_not_in_db(
         sessions_map: &mut HashMap<String, Session>,
         cached_sessions: HashMap<String, InternalSession>,
+        cached_team_scopes: &HashMap<String, Option<String>>,
         task_session_ids: Option<&std::collections::HashSet<String>>,
         org_id: Option<&str>,
+        selected_team: Option<&str>,
         allow_unscoped: bool,
     ) {
         for (id, internal) in cached_sessions {
@@ -1740,6 +1808,17 @@ impl DatabaseSessionStore {
             if let Some(org_id) = org_id {
                 if !session_matches_tenant(&internal.session, org_id, allow_unscoped) {
                     continue;
+                }
+            }
+            if let Some(selected_team) = selected_team {
+                // In a team-scoped request, an explicitly org-level cache row
+                // remains visible, while a team-owned row must match exactly.
+                // Missing metadata fails closed: every cache-publishing path in
+                // this store records the nullable scope before the row itself.
+                match cached_team_scopes.get(&id) {
+                    Some(Some(owning_team)) if owning_team == selected_team => {}
+                    Some(None) => {}
+                    _ => continue,
                 }
             }
             sessions_map.insert(id, internal.session);
@@ -1971,7 +2050,16 @@ impl DatabaseSessionStore {
 #[async_trait::async_trait]
 impl SessionStore for DatabaseSessionStore {
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
+        self.create_session_for_team(request, None).await
+    }
+
+    async fn create_session_for_team(
+        &self,
+        request: &CreateTaskRequest,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<Vec<String>> {
         let mut session_ids = Vec::new();
+        let owning_team = team.cloned();
 
         for agent_config in &request.agents {
             for instance in 0..agent_config.count {
@@ -2067,6 +2155,13 @@ impl SessionStore for DatabaseSessionStore {
                     "create_session: caching session with snapshot_provider"
                 );
                 let runtime_config_json = persisted_runtime_config_json(&internal_session.session);
+                // Publish the authoritative nullable team scope before the
+                // cache row. A concurrent team-scoped list can therefore never
+                // observe a team-owned session as an unscoped cache-only row.
+                self.session_team_ids.write().await.insert(
+                    session_id.clone(),
+                    owning_team.as_ref().map(|team| team.as_str().to_string()),
+                );
                 self.sessions.write().await.insert(session_id.clone(), internal_session);
 
                 // Seed per-session event history and broadcaster (in-memory)
@@ -2086,7 +2181,8 @@ impl SessionStore for DatabaseSessionStore {
                     // DB writes scoped to avoid holding the connection across awaits
                     let tenant =
                         Self::tenant_context_for_optional_tenant_id(request.org_id.as_deref())?;
-                    let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+                    let session_store =
+                        DbSessionStore::new(self.db.pool(), &tenant).with_team(owning_team.clone());
                     let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
                     let session_record = SessionRecord {
@@ -2173,7 +2269,21 @@ impl SessionStore for DatabaseSessionStore {
         task_id: Option<String>,
         launch_params: Option<TaskLaunchParamsRecord>,
     ) -> anyhow::Result<()> {
+        self.insert_session_for_team(session, task_id, launch_params, None).await
+    }
+
+    async fn insert_session_for_team(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        launch_params: Option<TaskLaunchParamsRecord>,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<()> {
         let session_id = session.session.id.clone();
+        self.session_team_ids.write().await.insert(
+            session_id.clone(),
+            team.map(|team| team.as_str().to_string()),
+        );
         if let Some(task_id) = task_id.as_ref() {
             self.session_task_ids.write().await.insert(session_id.clone(), task_id.clone());
         }
@@ -2190,7 +2300,7 @@ impl SessionStore for DatabaseSessionStore {
 
         let tenant =
             Self::tenant_context_for_optional_tenant_id(session.session.org_id.as_deref())?;
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant).with_team(team.cloned());
         let task_store = DbTaskStore::new(self.db.pool(), &tenant);
         let mut record = Self::internal_session_to_record(&session);
         record.task_id = task_id;
@@ -2210,7 +2320,20 @@ impl SessionStore for DatabaseSessionStore {
         session: InternalSession,
         task_id: Option<String>,
     ) -> anyhow::Result<()> {
+        self.cache_persisted_session_for_team(session, task_id, None).await
+    }
+
+    async fn cache_persisted_session_for_team(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<()> {
         let session_id = session.session.id.clone();
+        self.session_team_ids.write().await.insert(
+            session_id.clone(),
+            team.map(|team| team.as_str().to_string()),
+        );
         if let Some(task_id) = task_id {
             self.session_task_ids.write().await.insert(session_id.clone(), task_id);
         }
@@ -2322,6 +2445,45 @@ impl SessionStore for DatabaseSessionStore {
         Ok(Some(internal_session))
     }
 
+    async fn session_team_scope_for_tenant(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<Option<Option<String>>> {
+        let Some(_) = self.get_session_for_tenant(session_id, org_id, allow_unscoped).await? else {
+            return Ok(None);
+        };
+
+        let tenant = Self::tenant_context(org_id)?;
+        let durable_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let ids = durable_store.existing_ids(&[session_id.to_string()]).await?;
+        if ids.contains(session_id) {
+            // The durable row is authoritative once present. The helper returns
+            // None for its intentional `team_id IS NULL` scope.
+            return Ok(Some(
+                DbSessionStore::team_id_for_session(self.db.pool(), session_id).await?,
+            ));
+        }
+
+        // Cache-before-DB window: outer absence is not org-level. It indicates
+        // a legacy/unknown cache publisher, so return an authorization error
+        // instead of collapsing it into the public `None = missing session`
+        // state. The middleware maps this to a fail-closed 500 and never lets
+        // the by-id handler read an ambiguously-owned cache row.
+        self.session_team_ids
+            .read()
+            .await
+            .get(session_id)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cached session {session_id} has no authoritative owning-team metadata"
+                )
+            })
+    }
+
     async fn update_session(
         &self,
         session_id: &str,
@@ -2414,6 +2576,7 @@ impl SessionStore for DatabaseSessionStore {
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
         let removed_session = self.sessions.write().await.remove(session_id);
         self.session_task_ids.write().await.remove(session_id);
+        self.session_team_ids.write().await.remove(session_id);
         self.broadcasters.write().await.remove(session_id);
         self.events.write().await.remove(session_id);
         self.observed_timelines.write().await.remove(session_id);
@@ -2460,10 +2623,13 @@ impl SessionStore for DatabaseSessionStore {
         let mut sessions_map = self
             .merge_persisted_records_over_cache(session_records, &task_store, None)
             .await?;
+        let cached_team_scopes = self.session_team_ids.read().await.clone();
         Self::add_cached_sessions_not_in_db(
             &mut sessions_map,
             cached_sessions,
+            &cached_team_scopes,
             task_session_ids.as_ref(),
+            None,
             None,
             true,
         );
@@ -2500,30 +2666,55 @@ impl SessionStore for DatabaseSessionStore {
         let session_store = DbSessionStore::new(self.db.pool(), &tenant).with_team(active_team);
         let task_store = DbTaskStore::new(self.db.pool(), &tenant);
         let cached_sessions = self.cached_sessions_by_id().await;
+        let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
+        // A persisted row outside the selected team is absent from the scoped
+        // query by design. Classify against the whole organization before
+        // merging so a warm cache copy cannot be mistaken for cache-only.
+        let persisted_cached_ids =
+            DbSessionStore::new(self.db.pool(), &tenant).existing_ids(&cached_ids).await?;
+        let mut cache_only_sessions = cached_sessions
+            .into_iter()
+            .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
+            .collect::<HashMap<_, _>>();
+        if let Some(task_id) = filters.task_id.as_deref() {
+            let cache_only_task_ids = self.session_task_ids.read().await;
+            cache_only_sessions.retain(|session_id, _| {
+                cache_only_task_ids.get(session_id).is_some_and(|cached| cached == task_id)
+            });
+        }
 
         // Query all persisted rows in scope, then apply the status filter after
         // merging. Otherwise a stale cached Running status can survive a
         // `?status=running` query even when SQLite has already marked it terminal.
         let session_records = if let Some(ref task_id) = filters.task_id {
-            session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?
+            // `SessionStore::list_by_task` is the historical tenant-only lookup.
+            // Use the database-native filtered list here so the active-team
+            // predicate remains authoritative for the full (unbounded) REST
+            // path just as it is for the bounded prefix path below.
+            session_store
+                .list_filtered_prefix(
+                    &SessionListFilter {
+                        task_id: Some(task_id.clone()),
+                        ..SessionListFilter::default()
+                    },
+                    None,
+                )
+                .await?
+                .records
         } else {
             session_store.list().await?
         };
-        let task_session_ids = filters.task_id.as_ref().map(|_| {
-            session_records
-                .iter()
-                .map(|record| record.id.clone())
-                .collect::<std::collections::HashSet<_>>()
-        });
-
         let mut sessions_map = self
             .merge_persisted_records_over_cache(session_records, &task_store, Some(org_id))
             .await?;
+        let cached_team_scopes = self.session_team_ids.read().await.clone();
         Self::add_cached_sessions_not_in_db(
             &mut sessions_map,
-            cached_sessions,
-            task_session_ids.as_ref(),
+            cache_only_sessions,
+            &cached_team_scopes,
+            None,
             Some(org_id),
+            team,
             allow_unscoped,
         );
 
@@ -2551,8 +2742,15 @@ impl SessionStore for DatabaseSessionStore {
         let session_store = DbSessionStore::new(self.db.pool(), &tenant).with_team(active_team);
         let task_store = DbTaskStore::new(self.db.pool(), &tenant);
         let cached_sessions = self.cached_sessions_by_id().await;
+        let cached_team_scopes = self.session_team_ids.read().await.clone();
         let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
-        let persisted_cached_ids = session_store.existing_ids(&cached_ids).await?;
+        // Classify the create-race cache against every persisted row in the
+        // organization, not just rows visible to the newly selected team. A
+        // row owned by team A is absent from team B's scoped existence query by
+        // design; treating that absence as "cache only" would re-add team A's
+        // warm entry after the correctly scoped SQL query filtered it out.
+        let persisted_cached_ids =
+            DbSessionStore::new(self.db.pool(), &tenant).existing_ids(&cached_ids).await?;
         let cache_only_sessions = cached_sessions
             .into_iter()
             .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
@@ -2586,8 +2784,10 @@ impl SessionStore for DatabaseSessionStore {
         Self::add_cached_sessions_not_in_db(
             &mut sessions_map,
             cache_only_sessions,
+            &cached_team_scopes,
             None,
             Some(org_id),
+            team,
             allow_unscoped,
         );
 
@@ -3389,6 +3589,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn database_store_session_prefix_does_not_readd_another_team_from_warm_cache()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("database-session-prefix-team-cache-isolation")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let tenant = TenantContext::default();
+        let team_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let team_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+        let session_a = store
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("team A session id");
+        let session_b = store
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("team B session id");
+        for (session_id, team_id) in [(&session_a, team_a), (&session_b, team_b)] {
+            sqlx::query("UPDATE sessions SET team_id = ? WHERE id = ?")
+                .bind(team_id)
+                .bind(session_id)
+                .execute(db.pool())
+                .await?;
+        }
+        log.record("persisted two cached sessions under separate teams in one organization")?;
+
+        for (team_id, expected_id, rejected_id) in [
+            (team_a, &session_a, &session_b),
+            (team_b, &session_b, &session_a),
+        ] {
+            let snapshot = store
+                .list_session_prefix_for_team(
+                    &FilterQuery::default(),
+                    tenant.org_id().as_str(),
+                    Some(team_id),
+                    false,
+                    None,
+                )
+                .await?;
+            assert_eq!(snapshot.total, 1, "selected team must have one session");
+            assert_eq!(
+                snapshot.sessions.iter().map(|session| session.id.as_str()).collect::<Vec<_>>(),
+                vec![expected_id.as_str()],
+                "switching teams must not re-add {rejected_id} from the warm cache"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn database_store_session_prefix_decodes_only_requested_persisted_rows()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-bounds-decoding")?;
@@ -3517,6 +3770,195 @@ mod tests {
             .await?;
         assert_eq!(nonmatching.total, 0);
         assert!(nonmatching.sessions.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_cache_only_create_race_stays_with_owning_team_before_and_after_row()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("database-session-cache-only-owning-team-race")?;
+        let source_db = Arc::new(Database::open_in_memory().await?);
+        let source = DatabaseSessionStore::new(Arc::clone(&source_db));
+        let source_id = source
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("source session id");
+        let mut internal =
+            source.get_session(&source_id).await?.expect("source session should be cached");
+        internal.events.clear();
+
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let tenant = TenantContext::default();
+        internal.session.org_id = Some(tenant.org_id().as_str().to_string());
+        let team_a = ah_local_db::TeamId::new("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")?;
+        let team_b = ah_local_db::TeamId::new("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")?;
+        for (team, slug) in [(&team_a, "cache-race-a"), (&team_b, "cache-race-b")] {
+            sqlx::query(
+                "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, ?, ?, 'active')",
+            )
+            .bind(team.as_str())
+            .bind(tenant.org_id().as_str())
+            .bind(slug)
+            .bind(slug)
+            .execute(db.pool())
+            .await?;
+        }
+        let task_id = "task-team-a-cache-only-race";
+        TaskStore::new(db.pool(), &tenant)
+            .with_team(Some(team_a.clone()))
+            .create(&CreateTaskParams {
+                id: Some(TaskId(task_id.to_string())),
+                prompt: "team A cache-only ownership regression".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await?;
+
+        // This is the production hosted-BYO ordering: task is durable, then the
+        // live session + task mapping are cached, while no `sessions` row exists.
+        store
+            .cache_persisted_session_for_team(
+                internal.clone(),
+                Some(task_id.to_string()),
+                Some(&team_a),
+            )
+            .await?;
+        assert!(
+            DbSessionStore::new(db.pool(), &tenant)
+                .get(&internal.session.id)
+                .await?
+                .is_none(),
+            "regression fixture must exercise the real cache-before-row window"
+        );
+        log.record("cached team-A hosted session with task mapping and no sessions row")?;
+
+        let filter = FilterQuery {
+            task_id: Some(task_id.to_string()),
+            ..FilterQuery::default()
+        };
+        for bounded in [false, true] {
+            let team_b_sessions = if bounded {
+                store
+                    .list_session_prefix_for_team(
+                        &filter,
+                        tenant.org_id().as_str(),
+                        Some(team_b.as_str()),
+                        false,
+                        None,
+                    )
+                    .await?
+                    .sessions
+            } else {
+                store
+                    .list_sessions_for_team(
+                        &filter,
+                        tenant.org_id().as_str(),
+                        Some(team_b.as_str()),
+                        false,
+                    )
+                    .await?
+            };
+            assert!(
+                team_b_sessions.is_empty(),
+                "same-org Team B must not observe Team A's cache-only session"
+            );
+            let team_a_sessions = if bounded {
+                store
+                    .list_session_prefix_for_team(
+                        &filter,
+                        tenant.org_id().as_str(),
+                        Some(team_a.as_str()),
+                        false,
+                        None,
+                    )
+                    .await?
+                    .sessions
+            } else {
+                store
+                    .list_sessions_for_team(
+                        &filter,
+                        tenant.org_id().as_str(),
+                        Some(team_a.as_str()),
+                        false,
+                    )
+                    .await?
+            };
+            assert_eq!(
+                team_a_sessions.iter().map(|session| session.id.as_str()).collect::<Vec<_>>(),
+                vec![internal.session.id.as_str()],
+                "owning Team A must retain cache-only create-race visibility"
+            );
+        }
+
+        let mut record = DatabaseSessionStore::internal_session_to_record(&internal);
+        record.task_id = Some(task_id.to_string());
+        DbSessionStore::new(db.pool(), &tenant)
+            .with_team(Some(team_a.clone()))
+            .insert(&record)
+            .await?;
+        log.record("inserted the durable team-stamped sessions row")?;
+
+        for bounded in [false, true] {
+            let team_b_sessions = if bounded {
+                store
+                    .list_session_prefix_for_team(
+                        &filter,
+                        tenant.org_id().as_str(),
+                        Some(team_b.as_str()),
+                        false,
+                        None,
+                    )
+                    .await?
+                    .sessions
+            } else {
+                store
+                    .list_sessions_for_team(
+                        &filter,
+                        tenant.org_id().as_str(),
+                        Some(team_b.as_str()),
+                        false,
+                    )
+                    .await?
+            };
+            assert!(
+                team_b_sessions.is_empty(),
+                "same-org Team B must not observe Team A after the row is durable"
+            );
+            let team_a_sessions = if bounded {
+                store
+                    .list_session_prefix_for_team(
+                        &filter,
+                        tenant.org_id().as_str(),
+                        Some(team_a.as_str()),
+                        false,
+                        None,
+                    )
+                    .await?
+                    .sessions
+            } else {
+                store
+                    .list_sessions_for_team(
+                        &filter,
+                        tenant.org_id().as_str(),
+                        Some(team_a.as_str()),
+                        false,
+                    )
+                    .await?
+            };
+            assert_eq!(
+                team_a_sessions.iter().map(|session| session.id.as_str()).collect::<Vec<_>>(),
+                vec![internal.session.id.as_str()],
+                "owning Team A must retain visibility after the row is durable"
+            );
+        }
+
+        store.delete_session(&internal.session.id).await?;
+        assert!(
+            !store.session_team_ids.read().await.contains_key(&internal.session.id),
+            "delete must remove cache-side ownership metadata"
+        );
         Ok(())
     }
 

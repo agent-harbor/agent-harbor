@@ -362,6 +362,7 @@ impl RemoteAgentCatalog {
             "cursor-cli" => AgentSoftware::CursorCli,
             "goose" => AgentSoftware::Goose,
             "grok" => AgentSoftware::Grok,
+            "agy" | "antigravity" => AgentSoftware::AntiGravity,
             _ => return None,
         };
 
@@ -859,6 +860,43 @@ impl RemoteAgentCatalog {
                     ],
                 },
                 default_model: "default".to_string(),
+                acp_stdio_launch_command: None,
+            },
+            // AntiGravity CLI
+            ah_domain_types::AgentMetadata {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::AntiGravity,
+                    version: "latest".to_string(),
+                },
+                display_name: "AntiGravity CLI".to_string(),
+                description: "AntiGravity CLI agent with headless (--print) and native TUI modes."
+                    .to_string(),
+                experimental: false,
+                capabilities: ah_domain_types::AgentCapabilities {
+                    supported_models: vec![
+                        "gemini-3.6-flash-high".to_string(),
+                        "gemini-3.6-flash-medium".to_string(),
+                        "gemini-3.6-flash-low".to_string(),
+                        "gemini-3.5-flash-high".to_string(),
+                        "gemini-3.5-flash-medium".to_string(),
+                        "gemini-3.5-flash-low".to_string(),
+                        "gemini-3.1-pro-high".to_string(),
+                        "gemini-3.1-pro-low".to_string(),
+                        "claude-sonnet-4-6".to_string(),
+                        "claude-opus-4-6-thinking".to_string(),
+                        "gpt-oss-120b-medium".to_string(),
+                    ],
+                    supports_multi_instance: true,
+                    supports_custom_settings: true,
+                    capabilities: vec![
+                        ah_domain_types::AgentCapability::CodeGeneration,
+                        ah_domain_types::AgentCapability::FileEditing,
+                        ah_domain_types::AgentCapability::TerminalAccess,
+                        ah_domain_types::AgentCapability::AutonomousExecution,
+                    ],
+                },
+                default_model: "gemini-3.6-flash-medium".to_string(),
+                // agy exposes no ACP transport.
                 acp_stdio_launch_command: None,
             },
         ]);
@@ -1476,6 +1514,32 @@ impl LocalAgentCatalog {
                 }],
                 None,
             ),
+            AgentSoftware::AntiGravity => (
+                // Verified against `agy models` (agy 1.1.5). The reasoning
+                // effort is baked into the model id rather than a separate
+                // flag, so each tier is its own entry.
+                [
+                    "gemini-3.6-flash-high",
+                    "gemini-3.6-flash-medium",
+                    "gemini-3.6-flash-low",
+                    "gemini-3.5-flash-high",
+                    "gemini-3.5-flash-medium",
+                    "gemini-3.5-flash-low",
+                    "gemini-3.1-pro-high",
+                    "gemini-3.1-pro-low",
+                    "claude-sonnet-4-6",
+                    "claude-opus-4-6-thinking",
+                    "gpt-oss-120b-medium",
+                ]
+                .iter()
+                .map(|model| ModelInfo {
+                    model_id: (*model).to_string(),
+                    name: (*model).to_string(),
+                    description: None,
+                })
+                .collect(),
+                None,
+            ),
             _ => (
                 vec![ModelInfo {
                     model_id: "default".to_string(),
@@ -1525,6 +1589,8 @@ impl LocalAgentCatalog {
                 binary: "grok".into(),
                 args: vec!["agent".to_string(), "stdio".to_string()],
             }),
+            // agy has no ACP transport.
+            AgentSoftware::AntiGravity => None,
             _ => None,
         }
     }
@@ -1548,6 +1614,7 @@ impl LocalAgentCatalog {
             AgentSoftware::Goose,
             AgentSoftware::Grok,
             AgentSoftware::Amp,
+            AgentSoftware::AntiGravity,
         ]
         .iter()
         {
@@ -1701,6 +1768,19 @@ impl LocalAgentCatalog {
                     ],
                     None,
                 ),
+                AgentSoftware::AntiGravity => (
+                    "AntiGravity CLI".to_string(),
+                    "AntiGravity CLI agent with headless (--print) and native TUI modes."
+                        .to_string(),
+                    false,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                        AgentCapability::TerminalAccess,
+                        AgentCapability::AutonomousExecution,
+                    ],
+                    None,
+                ),
                 _ => (
                     format!("{:?}", software),
                     format!("{} agent", software),
@@ -1777,6 +1857,7 @@ impl LocalAgentCatalog {
                 "grok-composer-2.5-fast" => "Grok Composer 2.5 Fast".to_string(),
                 _ => format!("{} {}", base_display_name, model),
             },
+            AgentSoftware::AntiGravity => format!("{} {}", base_display_name, model),
             _ => format!("{} {}", base_display_name, model),
         };
 

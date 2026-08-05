@@ -13,12 +13,13 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+TARGET_DIR = Path(os.environ["CARGO_TARGET_DIR"]) if os.environ.get("CARGO_TARGET_DIR") else (REPO_ROOT / "target")
 SCRIPT = REPO_ROOT / "extract_cursor_token.py"
 
 
 class ExtractCursorTokenSecurityTests(unittest.TestCase):
     def test_default_execution_does_not_disclose_cursor_tokens(self):
-        log_dir = REPO_ROOT / "target" / "test-logs" / "extract_cursor_token"
+        log_dir = TARGET_DIR / "test-logs" / "extract_cursor_token"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / f"{self.id().split('.')[-1]}-{uuid.uuid4().hex}.log"
 

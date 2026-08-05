@@ -90,6 +90,42 @@ pub fn write_mcp_config_file(servers: &[McpServerConfig], path: &Path) -> Result
     Ok(())
 }
 
+/// Merge MCP servers into an existing config file (or create it if it doesn't exist)
+pub fn merge_and_write_mcp_config(servers: &[McpServerConfig], path: &Path) -> Result<(), String> {
+    let mut config = if path.exists() {
+        let content =
+            std::fs::read_to_string(path).map_err(|e| format!("Failed to read MCP config: {e}"))?;
+        serde_json::from_str::<McpServersConfig>(&content).unwrap_or_else(|_| McpServersConfig {
+            mcp_servers: HashMap::new(),
+        })
+    } else {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create parent directories: {e}"))?;
+        }
+        McpServersConfig {
+            mcp_servers: HashMap::new(),
+        }
+    };
+
+    for server in servers {
+        config.mcp_servers.insert(server.name.clone(), server.to_entry());
+    }
+
+    let content = serde_json::to_string_pretty(&config)
+        .map_err(|e| format!("Failed to serialize MCP config: {}", e))?;
+
+    std::fs::write(path, content).map_err(|e| {
+        format!(
+            "Failed to write MCP config file '{}': {}",
+            path.display(),
+            e
+        )
+    })?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +379,39 @@ mod tests {
             content.contains("*"),
             "JSON should contain '*' in tools array"
         );
+    }
+
+    /// Verifies merge_and_write_mcp_config preserves existing and adds new servers.
+    #[test]
+    fn test_merge_and_write_config_file() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let config_json = r#"{
+            "mcpServers": {
+                "weather": {
+                    "type": "http",
+                    "url": "http://localhost:8080"
+                }
+            }
+        }"#;
+        std::fs::write(temp_file.path(), config_json).unwrap();
+
+        let new_servers = vec![McpServerConfig {
+            name: "filesystem".to_string(),
+            transport_type: McpTransportType::Stdio,
+            command: Some("node".to_string()),
+            args: Some(vec!["server.js".to_string()]),
+            url: None,
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        }];
+
+        merge_and_write_mcp_config(&new_servers, temp_file.path()).unwrap();
+
+        let loaded = load_mcp_config_file(temp_file.path()).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.iter().any(|s| s.name == "weather"));
+        assert!(loaded.iter().any(|s| s.name == "filesystem"));
     }
 }

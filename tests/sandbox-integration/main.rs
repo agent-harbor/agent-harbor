@@ -41,6 +41,32 @@
 // Use structured logging
 #![allow(clippy::disallowed_methods)]
 
+/// Directory holding this workspace's Cargo build outputs.
+///
+/// Honors `CARGO_TARGET_DIR` (relative values resolve against the workspace
+/// root) so the built helper binaries are found even when the build directory
+/// is relocated out of the worktree; falls back to `<workspace>/target`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+fn target_dir() -> std::path::PathBuf {
+    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent() // tests/
+        .and_then(|p| p.parent()) // workspace root
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let path = std::path::PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root.join(path)
+            }
+        }
+        None => workspace_root.join("target"),
+    }
+}
+
 /// Verifies basic sandbox namespace and filesystem configuration works on Linux.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -140,14 +166,7 @@ fn test_ah_macos_launcher_denies_write_outside_tmp() {
     use std::path::PathBuf;
     use std::process::Command;
 
-    // Resolve project root using CARGO_MANIFEST_DIR (tests/sandbox-integration)
-    let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent() // tests/
-        .and_then(|p| p.parent()) // workspace root
-        .expect("failed to resolve project root")
-        .to_path_buf();
-
-    let launcher_path = project_root.join("target/debug/ah-macos-launcher");
+    let launcher_path = target_dir().join("debug/ah-macos-launcher");
 
     if !launcher_path.exists() {
         tracing::warn!(path = ?launcher_path, "Skipping macOS E2E - ah-macos-launcher not found. Build with: cargo build --bin ah-macos-launcher");
@@ -301,17 +320,10 @@ fn test_cgroups_enforcement_e2e() {
 
     use std::process::Command;
 
-    // Build paths relative to the project root (not the test directory)
-    let project_root = std::env::current_dir()
-        .unwrap_or_default()
-        .parent() // Go up from tests/sandbox-integration to tests/
-        .unwrap_or(&std::env::current_dir().unwrap_or_default())
-        .parent() // Go up from tests/ to project root
-        .unwrap_or(&std::env::current_dir().unwrap_or_default())
-        .to_path_buf();
-
-    let orchestrator_path = project_root.join("target/debug/test_orchestrator");
-    let helper_path = project_root.join("target/debug/sbx-helper");
+    // Resolve helper binaries under the Cargo target directory.
+    let target_debug = target_dir().join("debug");
+    let orchestrator_path = target_debug.join("test_orchestrator");
+    let helper_path = target_debug.join("sbx-helper");
 
     println!("Looking for orchestrator at: {:?}", orchestrator_path);
     println!(
@@ -366,17 +378,10 @@ fn test_debugging_enforcement_e2e() {
 
     use std::process::Command;
 
-    // Build paths relative to the project root (not the test directory)
-    let project_root = std::env::current_dir()
-        .unwrap_or_default()
-        .parent() // Go up from tests/sandbox-integration to tests/
-        .unwrap_or(&std::env::current_dir().unwrap_or_default())
-        .parent() // Go up from tests/ to project root
-        .unwrap_or(&std::env::current_dir().unwrap_or_default())
-        .to_path_buf();
-
-    let orchestrator_path = project_root.join("target/debug/debugging_test_orchestrator");
-    let helper_path = project_root.join("target/debug/sbx-helper");
+    // Resolve helper binaries under the Cargo target directory.
+    let target_debug = target_dir().join("debug");
+    let orchestrator_path = target_debug.join("debugging_test_orchestrator");
+    let helper_path = target_debug.join("sbx-helper");
 
     println!("Looking for orchestrator at: {:?}", orchestrator_path);
     println!(
@@ -434,17 +439,10 @@ fn test_overlay_enforcement_e2e() {
 
     use std::process::Command;
 
-    // Build paths relative to the project root (not the test directory)
-    let project_root = std::env::current_dir()
-        .unwrap_or_default()
-        .parent() // Go up from tests/sandbox-integration to tests/
-        .unwrap_or(&std::env::current_dir().unwrap_or_default())
-        .parent() // Go up from tests/ to project root
-        .unwrap_or(&std::env::current_dir().unwrap_or_default())
-        .to_path_buf();
-
-    let orchestrator_path = project_root.join("target/debug/overlay_test_orchestrator");
-    let sbx_helper_path = project_root.join("target/debug/sbx-helper");
+    // Resolve helper binaries under the Cargo target directory.
+    let target_debug = target_dir().join("debug");
+    let orchestrator_path = target_debug.join("overlay_test_orchestrator");
+    let sbx_helper_path = target_debug.join("sbx-helper");
 
     println!(
         "Looking for overlay orchestrator at: {:?}",

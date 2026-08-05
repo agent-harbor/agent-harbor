@@ -558,7 +558,21 @@
       # environment") for the startup message. All devShells share the same
       # environment configuration — only the package set differs.
       mkDevShellHook = variant: ''
-        export PATH="$PWD/dev-bin:$PATH:$PWD/target/debug"
+        # Keep Cargo's build output and registry cache OUT of the worktree.
+        # A 186 GB in-tree target/ (plus a 55k-file .cargo-home) makes
+        # file-scanning agents (e.g. `agy`) choke on startup and makes
+        # concurrent worktrees fight over one target/. So:
+        #   * CARGO_TARGET_DIR is per-worktree, keyed by the same scheme as
+        #     ah's workspace_id (first 16 hex of sha256 of the canonical path).
+        #   * CARGO_HOME is a single shared cache (cargo file-locks it safely),
+        #     which also saves disk and avoids re-downloading crates per tree.
+        # Both honor a pre-set value (e.g. from .env) so contributors can opt out.
+        _ah_ws_id="$(printf '%s' "$(cd "$PWD" && pwd -P)" | sha256sum | cut -c1-16)"
+        export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/$_ah_ws_id}"
+        export CARGO_HOME="''${CARGO_HOME:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home}"
+        mkdir -p "$CARGO_TARGET_DIR" "$CARGO_HOME"
+
+        export PATH="$PWD/dev-bin:$PATH:$CARGO_TARGET_DIR/debug"
 
         # libclang for bindgen (used by whisper-rs-sys in ah-voice)
         export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"

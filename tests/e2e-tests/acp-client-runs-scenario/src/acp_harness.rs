@@ -646,8 +646,8 @@ pub struct PreparedAcpHarness {
     port: Option<u16>,
     context: Arc<Mutex<TestContext>>,
     timeout: Duration,
-    stdin: tokio::process::ChildStdin,
-    stdout: tokio::process::ChildStdout,
+    stdin: crate::agent_handle::AgentStdin,
+    stdout: crate::agent_handle::AgentStdout,
 }
 
 impl PreparedAcpHarness {

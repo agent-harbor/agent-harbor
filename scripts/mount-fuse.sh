@@ -12,6 +12,7 @@ fi
 mountpoint="$1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 is_mounted() {
   mountpoint -q "$mountpoint" 2>/dev/null
@@ -129,7 +130,7 @@ JSON
 fi
 
 echo "Mounting AgentFS FUSE filesystem at $mountpoint..."
-HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$REPO_ROOT/target/debug/agentfs-fuse-host}"
+HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$TARGET_ROOT/debug/agentfs-fuse-host}"
 echo "AgentFS host binary: $HOST_BIN"
 
 attempt_mount() {

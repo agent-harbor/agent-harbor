@@ -144,7 +144,9 @@ let
     cat > /etc/profile.d/ah-test-guest.sh <<'EOF'
     export AH_TEST_GUEST_VCPUS=8
     export AH_TEST_GUEST_MEMORY_MIB=16384
-    export AH_TEST_GUEST_DISK_MIB=163840
+    # The image is a reusable 160 GiB sparse base. `just test-in-vm` places it
+    # below a bounded 320 GiB per-run qcow2 overlay before this profile is used.
+    export AH_TEST_GUEST_DISK_MIB=327680
     export AH_TEST_RECOMMENDED_TEST_THREADS=4
     EOF
     chmod 0644 /etc/profile.d/ah-test-guest.sh
@@ -230,7 +232,8 @@ in
   #   sshPort     — host port forwarded to guest:22 (default 2228)
   #   memoryMiB   — RAM (default 16 GiB)
   #   vcpus       — vCPUs (default 8)
-  #   diskSizeMiB — virtual disk (default 160 GiB)
+  #   diskSizeMiB — sparse reusable base-layer disk (default 160 GiB;
+  #                 test-in-vm runtime overlay defaults/ceilings are 320 GiB)
   makeNixosAhTestGuest =
     {
       cloudImage ? null,

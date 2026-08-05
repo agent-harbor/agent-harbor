@@ -4988,6 +4988,7 @@ impl ViewModel {
             AgentSoftware::Codex,
             AgentSoftware::Opencode,
             AgentSoftware::Grok,
+            AgentSoftware::AntiGravity,
         ];
 
         for &software in PRIORITY {

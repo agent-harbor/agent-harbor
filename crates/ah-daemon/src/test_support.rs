@@ -60,7 +60,10 @@ fn owned_tree_refresh_kind() -> ProcessRefreshKind {
 /// O(processes on the host). Mirrors the same treatment already applied to
 /// `mock_multiplexer::refresh_identity_processes`.
 fn refresh_known_processes(system: &mut System, identities: &[TestDaemonProcessIdentity]) {
-    let pids = identities.iter().map(|identity| SysPid::from_u32(identity.pid)).collect::<Vec<_>>();
+    let pids = identities
+        .iter()
+        .map(|identity| SysPid::from_u32(identity.pid))
+        .collect::<Vec<_>>();
     if pids.is_empty() {
         return;
     }
@@ -127,11 +130,7 @@ impl TestDaemonEnvironment {
 
     fn snapshot_owned_process_tree(&self) -> Result<Vec<TestDaemonProcessIdentity>> {
         let mut system = System::new();
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            owned_tree_refresh_kind(),
-        );
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, owned_tree_refresh_kind());
         let expected_executable =
             self.executable.canonicalize().unwrap_or_else(|_| self.executable.clone());
         // `canonicalize` is a syscall per candidate, and the host process table

@@ -11,6 +11,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 # Session-scoped paths (overridable for CI/debugging)
 SESSION_DIR="${AGENTFS_USER_SESSION_DIR:-$REPO_ROOT/logs/agentfs-user-$(date +%Y%m%d-%H%M%S)}"
@@ -19,9 +20,9 @@ RUNTIME_DIR="${AGENTFS_FUSE_RUNTIME_DIR:-$SESSION_DIR/runtime}"
 MOUNT_POINT="${AGENTFS_USER_MOUNT:-$SESSION_DIR/mnt}"
 LOG_DIR="${AGENTFS_USER_LOG_DIR:-$SESSION_DIR}"
 
-DAEMON_BIN="${AGENTFS_DAEMON_BIN:-$REPO_ROOT/target/debug/ah-fs-snapshots-daemon}"
-CTL_BIN="${AGENTFS_DAEMONCTL_BIN:-$REPO_ROOT/target/debug/ah-fs-snapshots-daemonctl}"
-HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$REPO_ROOT/target/debug/agentfs-fuse-host}"
+DAEMON_BIN="${AGENTFS_DAEMON_BIN:-$TARGET_ROOT/debug/ah-fs-snapshots-daemon}"
+CTL_BIN="${AGENTFS_DAEMONCTL_BIN:-$TARGET_ROOT/debug/ah-fs-snapshots-daemonctl}"
+HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$TARGET_ROOT/debug/agentfs-fuse-host}"
 
 BACKSTORE="${AGENTFS_FUSE_BACKSTORE:-in-memory}"
 AUTO_UNMOUNT="${AGENTFS_FUSE_AUTO_UNMOUNT:-1}"

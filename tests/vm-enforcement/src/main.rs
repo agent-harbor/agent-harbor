@@ -63,16 +63,15 @@ async fn main() -> anyhow::Result<()> {
 
     let mut results = Vec::new();
 
-    // Get the directory where this executable is located
+    // Get the directory where this executable is located. The sibling test
+    // binaries are built into the same `<target>/debug` directory, so resolve
+    // them from there — this is inherently correct even when CARGO_TARGET_DIR
+    // relocates the build output out of the worktree.
     let exe_path = std::env::current_exe()?;
     let exe_dir = exe_path.parent().unwrap_or(exe_path.as_path());
-    let project_root = exe_dir
-        .parent() // target/debug
-        .and_then(|p| p.parent()) // target
-        .unwrap_or(exe_dir); // fallback to exe dir
 
-    let qemu_tester_path = project_root.join("target/debug/qemu_vm_tester");
-    let kvm_tester_path = project_root.join("target/debug/kvm_device_tester");
+    let qemu_tester_path = exe_dir.join("qemu_vm_tester");
+    let kvm_tester_path = exe_dir.join("kvm_device_tester");
 
     // Test 1: Verify QEMU VM runs successfully with KVM device access
     let mut qemu_kvm_test = Command::new(&qemu_tester_path);

@@ -97,7 +97,25 @@ pub const FIXTURE_NAMES: &[&str] = &[
 /// The path to the fixture binary, or `None` if it doesn't exist.
 pub fn fixture_binary_path(name: &str) -> Option<PathBuf> {
     // Try to find the binary in common cargo target locations
-    let candidates = [
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    // Highest priority: honor CARGO_TARGET_DIR so a relocated build directory
+    // (relative values resolve against the workspace root) is searched first.
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        let target_dir = {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root.join(path)
+            }
+        };
+        candidates.push(target_dir.join("debug").join(name));
+        candidates.push(target_dir.join("release").join(name));
+    }
+
+    candidates.extend([
         // Debug build in workspace root target dir
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug").join(name),
         // Release build in workspace root target dir
@@ -107,7 +125,7 @@ pub fn fixture_binary_path(name: &str) -> Option<PathBuf> {
         // Local target dir (if building this crate directly)
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug").join(name),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release").join(name),
-    ];
+    ]);
 
     for candidate in &candidates {
         // Canonicalize to resolve the .. components

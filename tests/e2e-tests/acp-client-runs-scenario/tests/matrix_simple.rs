@@ -250,7 +250,7 @@ mod tests {
     /// Verifies agent matrix includes all 5 agent types with correct properties.
     #[test]
     fn test_agent_matrix_complete() {
-        // Document the agent matrix - includes all 4 production agent types + MockAgent
+        // Document the agent matrix - includes all 5 production agent types + MockAgent
         let all_agents = [
             AgentType::OpenCode,
             AgentType::Codex,
@@ -267,6 +267,8 @@ mod tests {
         assert!(all_agents.contains(&AgentType::Goose));
         assert!(all_agents.contains(&AgentType::Grok));
         assert!(all_agents.contains(&AgentType::MockAgent));
+        // AntiGravity was removed from the ACP transport matrices: `agy` exposes
+        // no ACP subcommand (see AntiGravity-Integration.milestones.org M7/M11).
         assert_eq!(all_agents.len(), 6, "Should define 6 agent types");
 
         let testable_agents: Vec<_> = all_agents.iter().filter(|a| a.is_testable()).collect();

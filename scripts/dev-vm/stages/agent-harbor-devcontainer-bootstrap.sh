@@ -59,6 +59,7 @@ export PATH="/usr/local/bin:$USER_HOME/.nix-profile/bin:$USER_HOME/.local/bin:/n
 export NIX_CONFIG="${NIX_CONFIG:-experimental-features = nix-command flakes}"
 SOURCE_ROOT="${AH_PROJECT_SOURCE_ROOT:-${AH_HOST_SHARE_ROOT:-/mnt/workspaces}}"
 PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-${AH_PROJECT_ROOT:-$USER_HOME/agent-harbor}}"
+SOURCE_TARGET_ROOT="${CARGO_TARGET_DIR:-$SOURCE_ROOT/target}"
 ISOLATION_MODE="${AH_WORKSPACE_ISOLATION_MODE:-isolated}"
 COMMON="$SOURCE_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh"
 
@@ -145,7 +146,7 @@ ah --version >&2
 # the host checkout used to build the image. The Layer-2 base carries the
 # released `ah`, but dogfood review sessions often exercise protocol changes
 # in the local branch before the next base image exists.
-HOST_AH="${AH_HOST_AH_BINARY:-$SOURCE_ROOT/target/debug/ah}"
+HOST_AH="${AH_HOST_AH_BINARY:-$SOURCE_TARGET_ROOT/debug/ah}"
 if [[ ! -x "$HOST_AH" && -x /tmp/ah-vm-build/host-ah ]]; then
   HOST_AH=/tmp/ah-vm-build/host-ah
 fi

@@ -368,6 +368,7 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
             "GROK_MODELS_BASE_URL",
             "AH_GROK_MAX_TURNS",
         ],
+        AgentSoftware::AntiGravity => &["AGY_API_KEY", "ANTIGRAVITY_HOME", "AGY_API_BASE_URL"],
         _ => &[],
     };
 
@@ -1570,10 +1571,26 @@ define_agent_launcher!(GooseArgs, AgentSoftware::Goose, "Launch Goose agent");
 
 define_agent_launcher!(AmpArgs, AgentSoftware::Amp, "Launch Sourcegraph Amp agent");
 
+// `ah cursor` stays bound to the Cursor CLI: `AgentSoftware::CursorCli`
+// stringifies to `cursor-cli`, which the REST task executor emits as the
+// direct-launcher subcommand. Repointing `ah cursor` at the GUI would break
+// REST-spawned launches and silently change what an existing invocation runs.
 define_agent_launcher!(
     CursorArgs,
     AgentSoftware::CursorCli,
     "Launch Cursor CLI agent"
+);
+
+define_agent_launcher!(
+    CursorGuiArgs,
+    AgentSoftware::Cursor,
+    "Launch the Cursor GUI on the branch workspace"
+);
+
+define_agent_launcher!(
+    CursorAgentArgs,
+    AgentSoftware::CursorCli,
+    "Launch Cursor headless CLI agent (alias of `ah cursor`)"
 );
 
 define_agent_launcher!(
@@ -1585,6 +1602,18 @@ define_agent_launcher!(
 define_agent_launcher!(QwenArgs, AgentSoftware::Qwen, "Launch Qwen Code agent");
 
 define_agent_launcher!(GrokArgs, AgentSoftware::Grok, "Launch Grok Build agent");
+
+define_agent_launcher!(
+    AntigravityGuiArgs,
+    AgentSoftware::Antigravity,
+    "Launch the Antigravity GUI on the branch workspace"
+);
+
+define_agent_launcher!(
+    AntiGravityArgs,
+    AgentSoftware::AntiGravity,
+    "Launch AntiGravity CLI agent"
+);
 
 #[cfg(test)]
 mod tests {
@@ -2174,6 +2203,7 @@ mod tests {
         let gemini = request_capture_default_routes(AgentSoftware::Gemini);
         let opencode = request_capture_default_routes(AgentSoftware::Opencode);
         let grok = request_capture_default_routes(AgentSoftware::Grok);
+        let agy = request_capture_default_routes(AgentSoftware::AntiGravity);
 
         assert!(claude.iter().any(|route| route.starts_with("api.anthropic.com=")));
         assert!(codex.iter().any(|route| route.starts_with("api.openai.com=")));
@@ -2184,6 +2214,7 @@ mod tests {
         assert!(grok.iter().any(|route| route.starts_with("cli-chat-proxy.grok.com=")));
         assert!(grok.iter().any(|route| route.starts_with("api.x.ai=")));
         assert!(grok.iter().any(|route| route == "auth.x.ai=https://auth.x.ai"));
+        assert!(agy.iter().any(|route| route.starts_with("antigravity.googleapis.com=")));
     }
 
     #[test]

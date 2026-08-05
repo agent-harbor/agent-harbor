@@ -146,10 +146,10 @@
 - Performance benchmarks: `just test-fuse-performance`
 - pjdfstest full suite: `just test-pjdfstest-full`
 - Manual CLI usage:
-  - `target/debug/agentfs-control-cli --mount /tmp/agentfs-control-plane snapshot-list`
-  - `target/debug/agentfs-control-cli --mount /tmp/agentfs-control-plane snapshot-create --name demo`
-  - `target/debug/agentfs-control-cli --mount /tmp/agentfs-control-plane branch-create --snapshot <id> --name feature`
-  - `target/debug/agentfs-control-cli --mount /tmp/agentfs-control-plane branch-bind --branch <id> --pid $$`
+  - `"${CARGO_TARGET_DIR:-target}"/debug/agentfs-control-cli --mount /tmp/agentfs-control-plane snapshot-list`
+  - `"${CARGO_TARGET_DIR:-target}"/debug/agentfs-control-cli --mount /tmp/agentfs-control-plane snapshot-create --name demo`
+  - `"${CARGO_TARGET_DIR:-target}"/debug/agentfs-control-cli --mount /tmp/agentfs-control-plane branch-create --snapshot <id> --name feature`
+  - `"${CARGO_TARGET_DIR:-target}"/debug/agentfs-control-cli --mount /tmp/agentfs-control-plane branch-bind --branch <id> --pid $$`
 - Other harnesses:
   - `just test-fuse-basic-ops`
   - `just test-fuse-negative-ops`

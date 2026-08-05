@@ -11,7 +11,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-CLI_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+CLI_BIN="$TARGET_ROOT/release/ah-fs-snapshots-daemonctl"
 
 # Identity normalization — see start-ah-fs-snapshots-daemon.sh for context.
 # When invoked via `sudo`, restore the original user's `XDG_RUNTIME_DIR`

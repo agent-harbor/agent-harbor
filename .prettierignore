@@ -21,3 +21,16 @@ deploy/helm/*/templates/*.yaml
 deploy/helm/*/templates/*.yml
 deploy/helm/*/templates/*.txt
 deploy/helm/*/templates/*.tpl
+
+# Transpiled third-party artifacts extracted from the AntiGravity IDE bundle
+# while researching its session-file format (see
+# specs/Research/AntiGravity-Session-File-Format.md). They landed in the repo
+# ROOT by accident in 779fb0c1b, are machine-generated, and are not ours to
+# format. `paths.js` in particular is currently UNPARSEABLE because the
+# addlicense hook inserted an SPDX header into the middle of it, which is what
+# broke this hook.
+/extract_files.js
+/languageServer.js
+/main.js
+/paths.js
+/read_asar_header.js

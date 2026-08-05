@@ -159,11 +159,33 @@ impl Follower {
     }
 }
 
+/// Resolve the workspace's Cargo build directory.
+///
+/// Honors `CARGO_TARGET_DIR` (relative values resolve against the workspace
+/// root). Getting this wrong is not a cosmetic failure here: the fast path
+/// below would miss the pre-built helper, fall through to a nested
+/// `cargo build`, and deadlock on the global Cargo package-cache lock held by
+/// the outer test runner — the whole suite then hangs rather than failing.
+fn workspace_target_dir(workspace_root: &Path) -> PathBuf {
+    match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root.join(path)
+            }
+        }
+        None => workspace_root.join("target"),
+    }
+}
+
 fn assert_helper_bin(name: &str) -> PathBuf {
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.join("..").join("..");
     #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut bin = manifest_dir.join("..").join("..").join("target").join(&profile).join(name);
+    let mut bin = workspace_target_dir(&workspace_root).join(&profile).join(name);
     #[cfg(windows)]
     {
         bin.set_extension("exe");

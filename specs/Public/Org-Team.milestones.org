@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: OT2 landed — TeamContext wrapper + active-team resolution/re-verification, active_team_id claims (JWT + SDK), acting_team_id + user_team_memberships platform twins, X-AH-Team client selection. Next: OT3 — team membership store, roles, and the resource-access AND-gate.
-  :last_updated: 2026-07-23
-  :current_milestone: OT2
+  :next_steps: OT1–OT7 are complete. Production-readiness observation now covers live current-user/team dashboard switching, distinct durable BYO executor summaries, exact same-org session ownership across detail/raw/SSE/WebSocket transports, cache-before-database team isolation, and explicit org-level owner/operator policy through PostgreSQL and the production CSR in a real Chromium browser. Continue deployment sequencing in the private infrastructure readiness ledger.
+  :last_updated: 2026-08-02
+  :current_milestone: OT7 (completed)
   :executive_summary: Make teams a first-class intra-org owner of workspaces/dashboards/sessions via a nullable team_id sub-scope (org stays the RLS boundary); TeamContext plumbing, active-team dashboards, org/team executors, team membership+roles, config org/team tier split, and commercial team-management WebUI. No data migration.
   :END:
 
@@ -237,8 +237,45 @@
       now send `X-AH-Team` for the active team (read from the `?team=` query
       param), a `getUserTeams` server fn reads the switcher list from the extended
       `/api/v1/user/me` (OT7 populates it; empty-safe until then), and the
-      dashboard renders a team switcher that re-scopes the fetch. The WebUI TS was
-      NOT tsc-compiled (no yarn-PnP/nix dev shell available in-budget).)
+      dashboard renders a team switcher that re-scopes the fetch. Production
+      readiness follow-up replaced the server-only dependency with the live
+      PlatformContext current-user shape in the CSR, sends the selected
+      X-AH-Team on ordinary and direct/raw requests, and uses the reserved
+      `__ah_selected_team` query hint for browser-native transports that cannot
+      set headers. The strict server parser rejects malformed, duplicate, or
+      conflicting hints before tenant resolution while accepting identical
+      header/query values. Real PostgreSQL + production-CSR Chromium evidence
+      covers three teams, native EventSource delivery of a durable cross-org
+      event, and raw HTML; the same PostgreSQL production-path gate exercises
+      the terminal WebSocket authorization/upgrade boundary outside Chromium.
+      The final ownership hardening records an explicit nullable team side index
+      before publishing cache-first sessions, retains their task derivation, and
+      filters both bounded and unbounded lists before and after the durable row
+      appears. A single pre-handler boundary now requires the selected team to
+      match every genuine session-owned `/sessions/:id/...` resource, including
+      raw, SSE and WebSocket transports. The two active editor routes whose
+      capture is contractually a task-or-session identifier, =sandbox-diff= and
+      =stash=, retain =resolve_editor_scope= plus their tenant and AgentFS owner
+      checks. The third editor-route exclusion, =sandbox-retarget=, is instead a
+      retired constant =410 Gone= route: its handler ignores the id, state and
+      request and performs no resource action. It remains outside the ordinary
+      session boundary so a resource lookup cannot replace that retirement
+      response. The session boundary consumes Axum's canonical, once-decoded
+      route capture rather than reparsing the raw URI, so
+      percent-encoded aliases authorize exactly the identifier received by the
+      handler. Real same-org
+      `%2D` fixtures prove Alpha cannot reach Beta detail/raw/SSE/WebSocket
+      resources while Beta can; encoded slash, dot and unreserved characters,
+      double encoding, malformed percent text, invalid UTF-8, query strings and
+      trailing-slash controls cover the remaining route semantics. Real same-org
+      nonmember fixtures prove those
+      resources remain hidden, selecting the foreign team is forbidden, and an
+      explicitly org-level (`team_id IS NULL`) session is available to an org
+      owner/operator but not an ordinary viewer. Child-session creation also
+      preserves the authoritative nullable scope: SDK sub-sessions inherit the
+      task team and require same-scope parents, AgentFS branches inherit the
+      parent session team, and VM-created sessions stamp the selected team only
+      after same-scope task/parent validation.)
 
 *** Verification
     - test_name: test_resource_lists_scoped_to_active_team
@@ -247,8 +284,28 @@
       file: crates/ah-local-db/tests/org_team_resource_scoping_ot4.rs
     - test_name: test_dashboard_fetches_by_selected_team
       description: The TUI and WebUI dashboards fetch by the currently-selected team and offer a switcher across the user's teams and orgs.
-      status: passing (TUI, Rust — rest_task_manager carries + sends the active team and switches); WebUI E2E pending-observation (implemented faithfully but not run — no yarn-PnP/nix dev shell in-budget, mirroring CFG5's WebUI E2E)
-      file: crates/ah-core/src/rest_task_manager.rs (TUI half)
+      status: passing (TUI unit coverage plus production-CSR Chromium observation against live /user/me, three-team switching, selected-team task/session/summary requests, exact visible executor counts, native SSE, raw resources, and same-org nonmember denials; the same PostgreSQL authenticated-front-door gate proves terminal WebSocket authorization outside Chromium and exact team_id NULL owner/viewer behavior)
+      file: crates/ah-core/src/rest_task_manager.rs
+    - test_name: database_store_cache_only_create_race_stays_with_owning_team_before_and_after_row
+      description: A task-bound Team A session remains visible to Team A and hidden from same-org Team B in bounded and unbounded lists while cache-only and after its team-stamped sessions row becomes durable; deletion removes the cache ownership metadata.
+      status: passing
+      file: crates/ah-rest-server/src/models.rs
+    - test_name: sdk_sub_session_preserves_task_team_and_rejects_cross_team_parent
+      description: A Team A SDK task rejects a same-org Team B parent; its accepted child durably retains Team A ownership and the task link.
+      status: passing
+      file: crates/ah-rest-server/src/handlers/sdk.rs
+    - test_name: branched_session_inherits_parent_team_scope
+      description: A branch created from a real Team A snapshot durably inherits its parent session's authoritative Team A scope.
+      status: passing
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+    - test_name: vm_session_creation_preserves_selected_team_and_task_scope
+      description: A VM-created session stamps the selected team and verified same-team task link while rejecting foreign-team parent and task reuse.
+      status: passing
+      file: crates/ah-rest-server/src/handlers/vm_sessions.rs
+    - test_name: rest_server_agent_execution_routes_stay_reachable
+      description: Real forced-RLS PostgreSQL and hosted-cookie production routing enforce selected-team ownership for detail/raw/SSE/WebSocket session resources using Axum's canonical decoded route id; a `%2D` alias cannot cross from selected Alpha to a Beta-owned id but remains fully interactive for selected Beta, while encoded slash/dot/unreserved, double-encoded, malformed-percent, invalid-UTF-8, method, query, and trailing-slash controls preserve gate/handler agreement. The same gate rejects a same-org nonmember team selection, preserves authorized same-org/cross-org access, and reserves team_id NULL sessions for org owners/operators.
+      status: passing (includes production-CSR Chromium observation)
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
 
 ** OT5: Org- and team-enrolled executors
    :PROPERTIES:

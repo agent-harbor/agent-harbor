@@ -94,7 +94,7 @@ cargo build --release -p agentfs-interpose-shim
 cargo run --bin mock_daemon /tmp/test-agentfs.sock
 
 # In another terminal, test with interception
-DYLD_INSERT_LIBRARIES=./target/release/libagentfs_interpose_shim.dylib \
+DYLD_INSERT_LIBRARIES=./"${CARGO_TARGET_DIR:-target}"/release/libagentfs_interpose_shim.dylib \
 AGENTFS_INTERPOSE_SOCKET=/tmp/test-agentfs.sock \
-./target/release/test_helper basic-open /some/test/file
+./"${CARGO_TARGET_DIR:-target}"/release/test_helper basic-open /some/test/file
 ```

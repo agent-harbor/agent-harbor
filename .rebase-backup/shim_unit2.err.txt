@@ -1,0 +1,194 @@
+info: experimental features enabled: setup-scripts
+    Finished `test` profile [unoptimized] target(s) in 0.49s
+────────────
+ Nextest run ID 6049129c-82d5-45b7-b00d-0df1d57be718 with nextest profile: default
+    Starting 185 tests across 1 binary
+       SETUP [      1/1] resource-guard: bash scripts/check-test-resource-guard.sh
+  SETUP PASS [   0.029s] resource-guard: bash scripts/check-test-resource-guard.sh
+        PASS [   0.023s] (  1/185) agentfs-interpose-shim windows::handle_hooks::tests::normalize_path_components_drops_empty_components
+        PASS [   0.023s] (  2/185) agentfs-interpose-shim windows::handle_hooks::tests::compute_required_buffer_size_in_wchars_for_typical_path
+        PASS [   0.023s] (  3/185) agentfs-interpose-shim windows::handle_hooks::tests::compute_required_buffer_size_in_wchars_counts_terminator
+        PASS [   0.027s] (  4/185) agentfs-interpose-shim windows::handle_hooks::tests::extract_rename_info_decodes_target
+        PASS [   0.030s] (  5/185) agentfs-interpose-shim windows::error_map::tests::posix_errno_to_ntstatus_unknown_errno_returns_unsuccessful
+        PASS [   0.034s] (  6/185) agentfs-interpose-shim windows::handle_hooks::tests::format_path_dos_normalized
+        PASS [   0.036s] (  7/185) agentfs-interpose-shim windows::error_map::tests::posix_enoent_maps_to_object_name_not_found_not_internal_error
+        PASS [   0.039s] (  8/185) agentfs-interpose-shim windows::handle_hooks::tests::decode_flags_combined_none_normalized
+        PASS [   0.041s] (  9/185) agentfs-interpose-shim windows::error_map::tests::ntstatus_constants_have_error_severity
+        PASS [   0.046s] ( 10/185) agentfs-interpose-shim windows::handle_hooks::tests::decode_flags_name_form_opened
+        PASS [   0.048s] ( 11/185) agentfs-interpose-shim windows::error_map::tests::posix_errno_to_ntstatus_covers_common_errors
+        PASS [   0.050s] ( 12/185) agentfs-interpose-shim windows::handle_hooks::tests::format_path_nt_opened_uses_volume_info
+        PASS [   0.053s] ( 13/185) agentfs-interpose-shim windows::handle_hooks::tests::format_path_guid_opened_uses_volume_info
+        PASS [   0.056s] ( 14/185) agentfs-interpose-shim windows::handle_hooks::tests::decode_flags_volume_form_dos
+        PASS [   0.059s] ( 15/185) agentfs-interpose-shim windows::handle_hooks::tests::decode_flags_name_form_normalized
+        PASS [   0.063s] ( 16/185) agentfs-interpose-shim windows::handle_hooks::tests::decode_flags_volume_form_guid
+        PASS [   0.064s] ( 17/185) agentfs-interpose-shim windows::handle_hooks::tests::decode_flags_volume_form_none
+        PASS [   0.068s] ( 18/185) agentfs-interpose-shim windows::handle_hooks::tests::decode_flags_volume_form_nt
+        PASS [   0.071s] ( 19/185) agentfs-interpose-shim windows::handle_hooks::tests::format_path_guid_returns_none_without_volume_info
+        PASS [   0.074s] ( 20/185) agentfs-interpose-shim windows::handle_hooks::tests::format_path_none_opened
+        PASS [   0.075s] ( 21/185) agentfs-interpose-shim windows::handle_hooks::tests::decode_flags_combined_guid_opened
+        PASS [   0.078s] ( 22/185) agentfs-interpose-shim windows::handle_hooks::tests::format_path_nt_returns_none_without_volume_info
+        PASS [   0.081s] ( 23/185) agentfs-interpose-shim windows::handle_hooks::tests::extract_rename_info_rejects_null
+        PASS [   0.085s] ( 24/185) agentfs-interpose-shim windows::handle_hooks::tests::format_path_dos_opened
+        PASS [   0.087s] ( 25/185) agentfs-interpose-shim windows::handle_hooks::tests::format_path_none_normalized
+        PASS [   0.090s] ( 26/185) agentfs-interpose-shim windows::handle_hooks::tests::format_path_guid_normalized_uses_volume_info
+        PASS [   0.094s] ( 27/185) agentfs-interpose-shim windows::handle_hooks::tests::extract_rename_info_rejects_truncated_buffer
+        PASS [   0.096s] ( 28/185) agentfs-interpose-shim windows::handle_hooks::tests::decode_flags_combined_nt_opened
+        PASS [   0.099s] ( 29/185) agentfs-interpose-shim windows::handle_hooks::tests::normalize_path_components_resolves_dot
+        PASS [   0.102s] ( 30/185) agentfs-interpose-shim windows::handle_hooks::tests::format_path_nt_normalized_uses_volume_info
+        PASS [   0.105s] ( 31/185) agentfs-interpose-shim windows::handle_hooks::tests::file_info_class_constants_pinned
+        PASS [   0.107s] ( 32/185) agentfs-interpose-shim windows::handle_hooks::tests::format_path_normalises_forward_slashes_in_opened_form
+        PASS [   0.088s] ( 33/185) agentfs-interpose-shim windows::handle_hooks::tests::normalize_path_components_resolves_dotdot
+        PASS [   0.091s] ( 34/185) agentfs-interpose-shim windows::handle_hooks::tests::split_drive_normalises_forward_slashes
+        PASS [   0.094s] ( 35/185) agentfs-interpose-shim windows::handle_hooks::tests::split_drive_recognises_drive_letter_path
+        PASS [   0.095s] ( 36/185) agentfs-interpose-shim windows::handle_hooks::tests::split_drive_returns_none_for_non_drive_path
+        PASS [   0.093s] ( 37/185) agentfs-interpose-shim windows::handle_hooks::tests::split_drive_strips_long_path_prefix
+        PASS [   0.092s] ( 38/185) agentfs-interpose-shim windows::handle_map::tests::concurrent_dup_and_close_no_deadlock_and_no_underflow
+        PASS [   0.099s] ( 39/185) agentfs-interpose-shim windows::handle_map::tests::cross_handle_pending_delete_fires_on_last_close
+        PASS [   0.103s] ( 40/185) agentfs-interpose-shim windows::handle_map::tests::concurrent_register_lookup_does_not_deadlock
+        PASS [   0.100s] ( 41/185) agentfs-interpose-shim windows::handle_map::tests::global_singleton_is_idempotent
+        PASS [   0.095s] ( 42/185) agentfs-interpose-shim windows::handle_map::tests::lookup_unregistered_returns_none
+        PASS [   0.098s] ( 43/185) agentfs-interpose-shim windows::handle_map::tests::open_n_close_n_leaves_map_empty
+        PASS [   0.098s] ( 44/185) agentfs-interpose-shim windows::handle_map::tests::register_existing_increments_refcount_for_same_fd_id
+        PASS [   0.100s] ( 45/185) agentfs-interpose-shim windows::handle_map::tests::register_existing_returns_false_for_unknown_fd_id
+        PASS [   0.102s] ( 46/185) agentfs-interpose-shim windows::handle_map::tests::register_lookup_roundtrip
+        PASS [   0.098s] ( 47/185) agentfs-interpose-shim windows::handle_map::tests::register_then_unregister_then_unregister_idempotent
+        PASS [   0.098s] ( 48/185) agentfs-interpose-shim windows::handle_map::tests::register_twice_different_fd_id_drops_prior_row
+        PASS [   0.099s] ( 49/185) agentfs-interpose-shim windows::handle_map::tests::register_twice_same_fd_id_updates_path_keeps_refcount
+        PASS [   0.101s] ( 50/185) agentfs-interpose-shim windows::handle_map::tests::set_pending_delete_then_cancel_clears
+        PASS [   0.101s] ( 51/185) agentfs-interpose-shim windows::handle_map::tests::set_pending_delete_updates_fdstate
+        PASS [   0.100s] ( 52/185) agentfs-interpose-shim windows::handle_map::tests::unregister_decrements_refcount_returns_was_last_false_when_more_remain
+        PASS [   0.103s] ( 53/185) agentfs-interpose-shim windows::handle_map::tests::unregister_returns_pending_delete_state
+        PASS [   0.104s] ( 54/185) agentfs-interpose-shim windows::handle_map::tests::unregister_returns_prior_entry
+        PASS [   0.101s] ( 55/185) agentfs-interpose-shim windows::handle_map::tests::unregister_returns_was_last_true_when_last
+        PASS [   0.103s] ( 56/185) agentfs-interpose-shim windows::handle_map::tests::unregister_unknown_is_noop_returns_none
+        PASS [   0.102s] ( 57/185) agentfs-interpose-shim windows::handle_map::tests::update_fd_id_swaps_to_new_fd_id
+        PASS [   0.103s] ( 58/185) agentfs-interpose-shim windows::handle_map::tests::update_path_changes_path_without_touching_refcount
+        PASS [   0.102s] ( 59/185) agentfs-interpose-shim windows::hooks::tests::ansi_to_string_decodes_ascii_createfile_path
+        PASS [   0.104s] ( 60/185) agentfs-interpose-shim windows::hooks::tests::crt_open_osfhandle_flags_strips_create_disposition_bits
+        PASS [   0.102s] ( 61/185) agentfs-interpose-shim windows::hooks::tests::crt_to_posix_flags_preserves_append_intent
+        PASS [   0.108s] ( 62/185) agentfs-interpose-shim windows::hooks::tests::crt_to_posix_flags_translates_msvcrt_create_exclusive
+        PASS [   0.106s] ( 63/185) agentfs-interpose-shim windows::hooks::tests::filter_find_entries_keeps_later_matching_entries
+        PASS [   0.106s] ( 64/185) agentfs-interpose-shim windows::hooks::tests::matches_find_mask_handles_windows_wildcards_case_insensitively
+        PASS [   0.105s] ( 65/185) agentfs-interpose-shim windows::hooks::tests::split_find_search_pattern_handles_exact_name_without_parent
+        PASS [   0.105s] ( 66/185) agentfs-interpose-shim windows::hooks::tests::split_find_search_pattern_keeps_parent_for_extension_mask
+        PASS [   0.107s] ( 67/185) agentfs-interpose-shim windows::hooks::tests::split_find_search_pattern_preserves_drive_root
+        PASS [   0.104s] ( 68/185) agentfs-interpose-shim windows::hooks::tests::wildcard_find_masks_include_dot_entries
+        PASS [   0.105s] ( 69/185) agentfs-interpose-shim windows::log::tests::init_reads_env
+        PASS [   0.104s] ( 70/185) agentfs-interpose-shim windows::log::tests::log_hook_silent_when_disabled
+        PASS [   0.095s] ( 71/185) agentfs-interpose-shim windows::log::tests::or_dash_passes_through_non_empty
+        PASS [   0.098s] ( 72/185) agentfs-interpose-shim windows::log::tests::or_dash_replaces_empty_with_dash
+        PASS [   0.098s] ( 73/185) agentfs-interpose-shim windows::log::tests::outcome_str_low_code_decimal
+        PASS [   0.100s] ( 74/185) agentfs-interpose-shim windows::log::tests::outcome_str_ntstatus_hex
+        PASS [   0.098s] ( 75/185) agentfs-interpose-shim windows::log::tests::outcome_str_ok
+        PASS [   0.099s] ( 76/185) agentfs-interpose-shim windows::nt_hooks::tests::extract_rename_target_decodes_filename
+        PASS [   0.097s] ( 77/185) agentfs-interpose-shim windows::nt_hooks::tests::extract_rename_target_handles_empty_name
+        PASS [   0.096s] ( 78/185) agentfs-interpose-shim windows::nt_hooks::tests::extract_rename_target_returns_none_on_null
+        PASS [   0.101s] ( 79/185) agentfs-interpose-shim windows::nt_hooks::tests::extract_rename_target_returns_none_on_short_buf
+        PASS [   0.098s] ( 80/185) agentfs-interpose-shim windows::nt_hooks::tests::extract_rename_target_returns_none_when_buf_too_short_for_name
+        PASS [   0.099s] ( 81/185) agentfs-interpose-shim windows::nt_hooks::tests::file_disposition_delete_bit_decode
+        PASS [   0.094s] ( 82/185) agentfs-interpose-shim windows::nt_hooks::tests::file_info_class_constants_match_winternl_h
+        PASS [   0.097s] ( 83/185) agentfs-interpose-shim windows::nt_hooks::tests::matches_name_mask_basic_wildcards
+        PASS [   0.097s] ( 84/185) agentfs-interpose-shim windows::nt_hooks::tests::nt_query_attributes_file_with_known_workspace_path_routes_through_stat
+        PASS [   0.095s] ( 85/185) agentfs-interpose-shim windows::nt_hooks::tests::nt_to_posix_flags_overwrite_if_implies_create_trunc
+        PASS [   0.094s] ( 86/185) agentfs-interpose-shim windows::nt_hooks::tests::nt_to_posix_flags_read_only
+        PASS [   0.099s] ( 87/185) agentfs-interpose-shim windows::nt_hooks::tests::nt_to_posix_flags_read_write_open_if
+        PASS [   0.095s] ( 88/185) agentfs-interpose-shim windows::nt_hooks::tests::nt_to_posix_flags_supersede_truncates
+        PASS [   0.095s] ( 89/185) agentfs-interpose-shim windows::nt_hooks::tests::nt_to_posix_flags_write_only_create
+        PASS [   0.094s] ( 90/185) agentfs-interpose-shim windows::nt_hooks::tests::nt_to_posix_flags_zero_access_defaults_to_read
+        PASS [   0.097s] ( 91/185) agentfs-interpose-shim windows::nt_hooks::tests::object_attributes_path_extracts_absolute
+        PASS [   0.095s] ( 92/185) agentfs-interpose-shim windows::nt_hooks::tests::object_attributes_path_handles_null_oa
+        PASS [   0.096s] ( 93/185) agentfs-interpose-shim windows::nt_hooks::tests::object_attributes_path_normalizes_registered_handle_relative_parent
+        PASS [   0.090s] ( 94/185) agentfs-interpose-shim windows::nt_hooks::tests::object_attributes_path_rejects_unknown_handle_relative
+        PASS [   0.091s] ( 95/185) agentfs-interpose-shim windows::nt_hooks::tests::object_attributes_path_resolves_registered_handle_relative
+        PASS [   0.094s] ( 96/185) agentfs-interpose-shim windows::nt_hooks::tests::unicode_string_to_string_decodes_utf16
+        PASS [   0.094s] ( 97/185) agentfs-interpose-shim windows::nt_hooks::tests::unicode_string_to_string_handles_empty
+        PASS [   0.093s] ( 98/185) agentfs-interpose-shim windows::nt_hooks::tests::unicode_string_to_string_returns_none_on_null
+        PASS [   0.091s] ( 99/185) agentfs-interpose-shim windows::nt_hooks::tests::unix_to_filetime_64_epoch_diff_is_correct
+        PASS [   0.095s] (100/185) agentfs-interpose-shim windows::nt_hooks::tests::unix_to_filetime_64_one_second_after_epoch
+        PASS [   0.093s] (101/185) agentfs-interpose-shim windows::nt_hooks::tests::write_dir_entries_rejects_unsupported_info_class
+        PASS [   0.094s] (102/185) agentfs-interpose-shim windows::nt_hooks::tests::write_dir_entries_to_buffer_chains_next_entry_offset_correctly
+        PASS [   0.093s] (103/185) agentfs-interpose-shim windows::nt_hooks::tests::write_dir_entries_to_buffer_emits_correct_layout_file_directory_information
+        PASS [   0.092s] (104/185) agentfs-interpose-shim windows::nt_hooks::tests::write_dir_entries_to_buffer_handles_directory_attribute
+        PASS [   0.094s] (105/185) agentfs-interpose-shim windows::nt_hooks::tests::write_dir_entries_to_buffer_respects_return_single_entry
+        PASS [   0.093s] (106/185) agentfs-interpose-shim windows::nt_hooks::tests::write_dir_entries_to_buffer_returns_buffer_overflow_when_too_small
+        PASS [   0.093s] (107/185) agentfs-interpose-shim windows::nt_hooks::tests::write_dir_entries_to_buffer_returns_no_more_files_on_empty
+        PASS [   0.022s] (108/185) agentfs-interpose-shim windows::skiplist::tests::does_not_skip_regular_workspace_files
+        PASS [   0.029s] (109/185) agentfs-interpose-shim windows::process_hooks::tests::shell_pwd_to_windows_path_converts_common_shell_paths
+        PASS [   0.042s] (110/185) agentfs-interpose-shim windows::process_hooks::tests::search_path_candidates_resolve_relative_directory_exe_against_cwd
+        PASS [   0.038s] (111/185) agentfs-interpose-shim windows::process_hooks::tests::search_path_wide_result_uses_searchpath_buffer_contract
+        PASS [   0.045s] (112/185) agentfs-interpose-shim windows::process_hooks::tests::search_path_candidates_skip_non_executable_extensions
+        PASS [   0.053s] (113/185) agentfs-interpose-shim windows::process_hooks::tests::search_path_candidates_append_exe_extension_for_bare_name
+        PASS [   0.059s] (114/185) agentfs-interpose-shim windows::process_hooks::tests::remembered_search_path_materialization_preserves_original_executable
+        PASS [   0.068s] (115/185) agentfs-interpose-shim windows::process_hooks::tests::materialized_processes_need_explicit_cwd_when_caller_passes_null
+        PASS [   0.069s] (116/185) agentfs-interpose-shim windows::process_hooks::tests::payload_guid_is_stable
+        PASS [   0.073s] (117/185) agentfs-interpose-shim windows::process_hooks::tests::module_filename_override_writes_original_executable_path
+        PASS [   0.090s] (118/185) agentfs-interpose-shim windows::process_hooks::tests::materialized_exec_path_falls_back_after_unusable_temp_root
+        PASS [   0.110s] (119/185) agentfs-interpose-shim windows::process_hooks::tests::materialization_candidates_probe_extensionless_windows_aliases
+        PASS [   0.107s] (120/185) agentfs-interpose-shim windows::process_hooks::tests::materialized_exec_path_adds_exe_suffix_for_extensionless_candidates
+        PASS [   0.111s] (121/185) agentfs-interpose-shim windows::process_hooks::tests::materialization_candidates_skip_non_exe_extensions
+        PASS [   0.124s] (122/185) agentfs-interpose-shim windows::process_hooks::tests::extract_executable_token_handles_quoted_paths
+        PASS [   0.122s] (123/185) agentfs-interpose-shim windows::process_hooks::tests::materialization_candidates_keep_explicit_exe_paths
+        PASS [   0.130s] (124/185) agentfs-interpose-shim windows::process_hooks::tests::extract_executable_token_handles_unquoted_paths
+        PASS [   0.136s] (125/185) agentfs-interpose-shim windows::process_hooks::tests::executable_candidate_prefers_application_name
+        PASS [   0.147s] (126/185) agentfs-interpose-shim windows::process_hooks::tests::encode_payload_handles_multiple_paths
+        PASS [   0.147s] (127/185) agentfs-interpose-shim windows::process_hooks::tests::encode_payload_round_trips_a_single_path
+        PASS [   0.162s] (128/185) agentfs-interpose-shim windows::nt_hooks::tests::write_dir_entries_to_buffer_uses_c_file_name_offsets_for_tail_padded_layouts
+        PASS [   0.159s] (129/185) agentfs-interpose-shim windows::process_hooks::tests::current_dll_path_resolves_for_test_binary
+        PASS [   0.161s] (130/185) agentfs-interpose-shim windows::process_hooks::tests::binary_type_candidate_resolves_relative_directory_exe_against_cwd
+        PASS [   0.173s] (131/185) agentfs-interpose-shim windows::nt_hooks::tests::write_dir_entries_to_buffer_supports_file_names_information
+        PASS [   0.178s] (132/185) agentfs-interpose-shim windows::nt_hooks::tests::write_dir_entries_to_buffer_sets_file_size_fields
+        PASS [   0.106s] (133/185) agentfs-interpose-shim windows::skiplist::tests::does_not_skip_unrelated_workspace_dll
+        PASS [   0.105s] (134/185) agentfs-interpose-shim windows::skiplist::tests::empty_path_is_not_skipped
+        PASS [   0.129s] (135/185) agentfs-interpose-shim windows::skiplist::tests::forward_slash_paths_are_normalised
+        PASS [   0.127s] (136/185) agentfs-interpose-shim windows::skiplist::tests::normalize_lowercases_and_uses_backslashes
+        PASS [   0.124s] (137/185) agentfs-interpose-shim windows::skiplist::tests::skips_cygwin_runtime_dll
+        PASS [   0.127s] (138/185) agentfs-interpose-shim windows::skiplist::tests::skips_mailslot_paths
+        PASS [   0.127s] (139/185) agentfs-interpose-shim windows::skiplist::tests::skips_msys_runtime_dll
+        PASS [   0.124s] (140/185) agentfs-interpose-shim windows::skiplist::tests::skips_nt_device_subtree
+        PASS [   0.125s] (141/185) agentfs-interpose-shim windows::skiplist::tests::skips_nt_named_device_aliases
+        PASS [   0.124s] (142/185) agentfs-interpose-shim windows::skiplist::tests::skips_nt_volume_guid_namespace
+        PASS [   0.126s] (143/185) agentfs-interpose-shim windows::skiplist::tests::skips_pipe_paths_device_form
+        PASS [   0.123s] (144/185) agentfs-interpose-shim windows::skiplist::tests::skips_pipe_paths_dotted_form
+        PASS [   0.125s] (145/185) agentfs-interpose-shim windows::skiplist::tests::skips_pipe_paths_nt_question_form
+        PASS [   0.126s] (146/185) agentfs-interpose-shim windows::tests::backstore_prefix_mapping_handles_root_path
+        PASS [   0.128s] (147/185) agentfs-interpose-shim windows::tests::backstore_prefix_mapping_is_case_insensitive
+        PASS [   0.125s] (148/185) agentfs-interpose-shim windows::tests::canonicalize_empty_returns_none
+        PASS [   0.126s] (149/185) agentfs-interpose-shim windows::tests::canonicalize_passes_through_device_subtree
+        PASS [   0.118s] (150/185) agentfs-interpose-shim windows::tests::canonicalize_passes_through_empty_after_strip
+        PASS [   0.107s] (151/185) agentfs-interpose-shim windows::tests::canonicalize_passes_through_nt_named_device_MountPointManager
+        PASS [   0.110s] (152/185) agentfs-interpose-shim windows::tests::canonicalize_passes_through_nt_named_device_Nsi
+        PASS [   0.113s] (153/185) agentfs-interpose-shim windows::tests::canonicalize_passes_through_unknown_bare_segment_after_qq
+        PASS [   0.113s] (154/185) agentfs-interpose-shim windows::tests::canonicalize_passes_through_volume_guid_namespace
+        PASS [   0.113s] (155/185) agentfs-interpose-shim windows::tests::canonicalize_rebuilds_unc_form
+        PASS [   0.112s] (156/185) agentfs-interpose-shim windows::tests::canonicalize_still_handles_drive_letter_paths
+        PASS [   0.114s] (157/185) agentfs-interpose-shim windows::tests::canonicalize_strips_nt_namespace_prefix
+        PASS [   0.111s] (158/185) agentfs-interpose-shim windows::tests::canonicalize_strips_win32_long_path_prefix
+        PASS [   0.113s] (159/185) agentfs-interpose-shim windows::tests::close_handle_attempts_daemon_query_when_flag_true_and_local_miss
+        PASS [   0.111s] (160/185) agentfs-interpose-shim windows::tests::close_handle_skips_daemon_query_when_flag_false_and_local_miss
+        PASS [   0.110s] (161/185) agentfs-interpose-shim windows::tests::cross_process_handle_resolve_enabled_mirrors_flag
+        PASS [   0.112s] (162/185) agentfs-interpose-shim windows::tests::daemon_connection_owner_must_match_current_pid
+        PASS [   0.112s] (163/185) agentfs-interpose-shim windows::tests::init_with_empty_list_clears_flag_false
+        PASS [   0.113s] (164/185) agentfs-interpose-shim windows::tests::init_with_nonempty_list_flips_flag_true_and_populates_handle_map
+        PASS [   0.116s] (165/185) agentfs-interpose-shim windows::tests::init_with_query_error_defaults_flag_to_true
+        PASS [   0.115s] (166/185) agentfs-interpose-shim windows::tests::init_with_unexpected_response_defaults_flag_to_true
+        PASS [   0.092s] (167/185) agentfs-interpose-shim windows::tests::is_win32_reserved_device_recognises_numbered_ports
+        PASS [   0.094s] (168/185) agentfs-interpose-shim windows::tests::is_win32_reserved_device_handles_extensions_and_prefixes
+        PASS [   0.095s] (169/185) agentfs-interpose-shim windows::tests::is_win32_reserved_device_recognises_simple_names
+        PASS [   0.053s] (170/185) agentfs-interpose-shim windows::tests::workspace_absolute_in_scope_returns_path
+        PASS [   0.052s] (171/185) agentfs-interpose-shim windows::tests::workspace_absolute_out_of_scope_returns_none
+        PASS [   0.062s] (172/185) agentfs-interpose-shim windows::tests::workspace_absolute_documents_unset_branch
+        PASS [   0.075s] (173/185) agentfs-interpose-shim windows::tests::win32_classifier_passes_through_nul_bare
+        PASS [   0.071s] (174/185) agentfs-interpose-shim windows::tests::win32_classifier_still_resolves_normal_workspace_files
+        PASS [   0.077s] (175/185) agentfs-interpose-shim windows::tests::win32_classifier_passes_through_nul_with_extension
+        PASS [   0.081s] (176/185) agentfs-interpose-shim windows::tests::win32_classifier_passes_through_nul_with_directory_prefix
+        PASS [   0.091s] (177/185) agentfs-interpose-shim windows::tests::win32_classifier_passes_through_con_prn_aux
+        PASS [   0.097s] (178/185) agentfs-interpose-shim windows::tests::win32_classifier_passes_through_com1_lpt2_etc
+        PASS [   0.106s] (179/185) agentfs-interpose-shim windows::tests::win32_classifier_passes_through_NUL_uppercase
+        PASS [   0.110s] (180/185) agentfs-interpose-shim windows::tests::win32_classifier_does_NOT_pass_through_nuls
+        PASS [   0.116s] (181/185) agentfs-interpose-shim windows::tests::win32_classifier_does_NOT_pass_through_console_txt
+        PASS [   0.120s] (182/185) agentfs-interpose-shim windows::tests::pid_scoped_once_allows_new_pid_after_fork
+        PASS [   0.127s] (183/185) agentfs-interpose-shim windows::tests::nt_device_mapping_requires_volume_component_boundary
+        PASS [   0.131s] (184/185) agentfs-interpose-shim windows::tests::nt_device_mapping_converts_known_dos_volume_paths
+        PASS [   0.135s] (185/185) agentfs-interpose-shim windows::tests::is_win32_reserved_device_rejects_non_reserved
+────────────
+     Summary [   0.633s] 185 tests run: 185 passed, 0 skipped

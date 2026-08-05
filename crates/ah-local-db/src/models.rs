@@ -16,7 +16,7 @@
 //! database. The loop driver manages its own state in files (e.g., `.ah/loop-state.json`).
 
 use serde::{Deserialize, Serialize};
-use sqlx::{Any, AnyPool, QueryBuilder, Row};
+use sqlx::{Any, AnyPool, Row};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
@@ -249,6 +249,40 @@ impl<'a> TaskStore<'a> {
             Some(row) => Ok(Some(Self::map_row(&row)?)),
             None => Ok(None),
         }
+    }
+
+    /// Return the task's authoritative nullable owning-team scope.
+    ///
+    /// The outer `Option` is absent when the task is not present in this
+    /// tenant. `Some(None)` is an explicitly org-level task, while
+    /// `Some(Some(team))` is team-owned. Callers creating child resources use
+    /// this distinction to preserve ownership instead of silently widening a
+    /// team task to the whole organization.
+    pub async fn team_scope(
+        &self,
+        id: &TaskId,
+    ) -> crate::Result<Option<Option<crate::tenant::TeamId>>> {
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT CAST(team_id AS TEXT)
+            FROM tasks WHERE id = ? AND CAST(org_id AS TEXT) = ?
+            "#,
+        )
+        .await?;
+        let row = sqlx::query_scalar::<_, Option<String>>(&sql)
+            .bind(&id.0)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(self.pool)
+            .await?;
+
+        row.map(|team_id| {
+            team_id
+                .map(crate::tenant::TeamId::new)
+                .transpose()
+                .map_err(|error| crate::Error::generic(format!("invalid task team_id: {error}")))
+        })
+        .transpose()
     }
 
     /// Update a task with the given parameters.
@@ -998,32 +1032,22 @@ pub struct SessionListPage {
     pub total: usize,
 }
 
-fn push_session_list_filters<'args>(
-    query: &mut QueryBuilder<'args, Any>,
-    filter: &'args SessionListFilter,
-) {
-    if let Some(status) = &filter.status {
-        query.push(" AND status = ").push_bind(status.to_ascii_lowercase());
+fn push_session_list_filters(sql: &mut String, filter: &SessionListFilter) {
+    if filter.status.is_some() {
+        sql.push_str(" AND status = ?");
     }
-    if let Some(project_id) = &filter.project_id {
-        query.push(" AND project_id = ").push_bind(project_id);
+    if filter.project_id.is_some() {
+        sql.push_str(" AND project_id = ?");
     }
-    if let Some(task_id) = &filter.task_id {
-        query.push(" AND task_id = ").push_bind(task_id);
+    if filter.task_id.is_some() {
+        sql.push_str(" AND task_id = ?");
     }
 }
 
-fn push_session_list_scope<'args>(
-    query: &mut QueryBuilder<'args, Any>,
-    org_id: &'args str,
-    team: Option<&'args crate::tenant::TeamId>,
-) {
-    query.push("CAST(org_id AS TEXT) = ").push_bind(org_id);
-    if let Some(team) = team {
-        query
-            .push(" AND (CAST(team_id AS TEXT) = ")
-            .push_bind(team.as_str())
-            .push(" OR team_id IS NULL)");
+fn push_session_list_scope(sql: &mut String, team: Option<&crate::tenant::TeamId>) {
+    sql.push_str("CAST(org_id AS TEXT) = ?");
+    if team.is_some() {
+        sql.push_str(" AND (CAST(team_id AS TEXT) = ? OR team_id IS NULL)");
     }
 }
 
@@ -1090,19 +1114,34 @@ impl SessionStore {
         filter: &SessionListFilter,
         limit: Option<usize>,
     ) -> crate::Result<SessionListPage> {
-        let mut count_query = QueryBuilder::<Any>::new("SELECT COUNT(*) FROM sessions WHERE ");
-        push_session_list_scope(
-            &mut count_query,
-            self.tenant.org_id().as_str(),
-            self.team.as_ref(),
-        );
-        push_session_list_filters(&mut count_query, filter);
-        let total_i64: i64 = count_query.build_query_scalar().fetch_one(&self.pool).await?;
+        // `sqlx::QueryBuilder<Any>` always emits SQLite-style `?` binds and the
+        // Any driver forwards them verbatim to PostgreSQL. Build the dynamic SQL
+        // first, pass it through the repository's dialect adapter, and then bind
+        // in the same condition order used to append clauses.
+        let mut count_sql = "SELECT COUNT(*) FROM sessions WHERE ".to_string();
+        push_session_list_scope(&mut count_sql, self.team.as_ref());
+        push_session_list_filters(&mut count_sql, filter);
+        let count_sql = portable(&self.pool, &count_sql).await?;
+        let mut count_query =
+            sqlx::query_scalar::<Any, i64>(&count_sql).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            count_query = count_query.bind(team.as_str());
+        }
+        if let Some(status) = filter.status.as_ref() {
+            count_query = count_query.bind(status.to_ascii_lowercase());
+        }
+        if let Some(project_id) = filter.project_id.as_ref() {
+            count_query = count_query.bind(project_id);
+        }
+        if let Some(task_id) = filter.task_id.as_ref() {
+            count_query = count_query.bind(task_id);
+        }
+        let total_i64 = count_query.fetch_one(&self.pool).await?;
         let total = usize::try_from(total_i64).map_err(|_| {
             crate::Error::Generic(format!("invalid negative session count: {total_i64}"))
         })?;
 
-        let mut rows_query = QueryBuilder::<Any>::new(
+        let mut rows_sql = String::from(
             r#"
             SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
@@ -1114,21 +1153,39 @@ impl SessionStore {
             FROM sessions WHERE
             "#,
         );
-        push_session_list_scope(
-            &mut rows_query,
-            self.tenant.org_id().as_str(),
-            self.team.as_ref(),
-        );
-        push_session_list_filters(&mut rows_query, filter);
-        rows_query.push(" ORDER BY started_at DESC, id DESC");
-        if let Some(limit) = limit {
-            let limit = i64::try_from(limit).map_err(|_| {
-                crate::Error::Generic(format!("session list limit is too large: {limit}"))
-            })?;
-            rows_query.push(" LIMIT ").push_bind(limit);
+        push_session_list_scope(&mut rows_sql, self.team.as_ref());
+        push_session_list_filters(&mut rows_sql, filter);
+        rows_sql.push_str(" ORDER BY started_at DESC, id DESC");
+        let sql_limit = limit
+            .map(|limit| {
+                i64::try_from(limit).map_err(|_| {
+                    crate::Error::Generic(format!("session list limit is too large: {limit}"))
+                })
+            })
+            .transpose()?;
+        if sql_limit.is_some() {
+            rows_sql.push_str(" LIMIT ?");
         }
 
-        let rows = rows_query.build().fetch_all(&self.pool).await?;
+        let rows_sql = portable(&self.pool, &rows_sql).await?;
+        let mut rows_query = sqlx::query(&rows_sql).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            rows_query = rows_query.bind(team.as_str());
+        }
+        if let Some(status) = filter.status.as_ref() {
+            rows_query = rows_query.bind(status.to_ascii_lowercase());
+        }
+        if let Some(project_id) = filter.project_id.as_ref() {
+            rows_query = rows_query.bind(project_id);
+        }
+        if let Some(task_id) = filter.task_id.as_ref() {
+            rows_query = rows_query.bind(task_id);
+        }
+        if let Some(limit) = sql_limit {
+            rows_query = rows_query.bind(limit);
+        }
+
+        let rows = rows_query.fetch_all(&self.pool).await?;
         let records = rows.iter().map(Self::map_row).collect::<crate::Result<Vec<_>>>()?;
         Ok(SessionListPage { records, total })
     }
@@ -1146,20 +1203,27 @@ impl SessionStore {
             if chunk.is_empty() {
                 continue;
             }
-            let mut query = QueryBuilder::<Any>::new("SELECT id FROM sessions WHERE ");
-            push_session_list_scope(
-                &mut query,
-                self.tenant.org_id().as_str(),
-                self.team.as_ref(),
-            );
-            query.push(" AND id IN (");
-            let mut separated = query.separated(", ");
-            for session_id in chunk {
-                separated.push_bind(session_id);
+            let mut sql = "SELECT id FROM sessions WHERE ".to_string();
+            push_session_list_scope(&mut sql, self.team.as_ref());
+            sql.push_str(" AND id IN (");
+            for index in 0..chunk.len() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
             }
-            separated.push_unseparated(")");
+            sql.push(')');
+            let sql = portable(&self.pool, &sql).await?;
 
-            for row in query.build().fetch_all(&self.pool).await? {
+            let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+            if let Some(team) = self.team.as_ref() {
+                query = query.bind(team.as_str());
+            }
+            for session_id in chunk {
+                query = query.bind(session_id);
+            }
+
+            for row in query.fetch_all(&self.pool).await? {
                 existing.insert(row.try_get("id")?);
             }
         }

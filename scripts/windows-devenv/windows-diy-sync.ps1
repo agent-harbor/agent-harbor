@@ -754,6 +754,19 @@ if ($LASTEXITCODE -ne 0) {
   throw "Failed to sync Python tools from $pythonToolsLock"
 }
 
+# `python -m venv` only produces `python.exe`, but hooks and scripts invoke
+# `python3` (the POSIX spelling). Without this alias `python3` skips the venv
+# entirely and resolves to the primary interpreter, which has NONE of the
+# packages pinned in requirements.lock — that is exactly how the
+# `verify-rust-gates-locked` hook ended up failing with
+# `ModuleNotFoundError: No module named 'yaml'` while the venv had PyYAML
+# installed all along. Mirrors the `$python3Exe` copy made for the primary
+# interpreter above.
+$pythonToolsPython3 = Join-Path $pythonToolsVenv "Scripts\\python3.exe"
+if ($Force -or -not (Test-Path $pythonToolsPython3)) {
+  Copy-Item -Path $pythonToolsPython -Destination $pythonToolsPython3 -Force
+}
+
 $llvmPackage = "clang+llvm-$llvmVersion-$($targets.Llvm)"
 $llvmExe = Join-Path $llvmDir "$llvmPackage\bin\clang.exe"
 if ($Force -or -not (Test-Path $llvmExe)) {

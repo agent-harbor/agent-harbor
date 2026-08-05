@@ -563,8 +563,10 @@ fn stored_credential_from_agent(
             qwen_stored_credential_info(credentials).map(|credential| ("openai".into(), credential))
         }
         AgentSoftware::Goose => goose_stored_credential_info(credentials),
-        AgentSoftware::CursorCli => cursor_stored_credential_info(credentials)
-            .map(|credential| ("cursor".into(), credential)),
+        AgentSoftware::CursorCli | AgentSoftware::Cursor => {
+            cursor_stored_credential_info(credentials)
+                .map(|credential| ("cursor".into(), credential))
+        }
         AgentSoftware::Copilot => copilot_stored_credential_info(credentials)
             .map(|credential| ("github".into(), credential)),
         _ => None,

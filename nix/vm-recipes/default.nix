@@ -28,12 +28,22 @@
       isX86_64Linux = pkgs.stdenv.hostPlatform.system == "x86_64-linux";
       ahTestVmCpus = 8;
       ahTestVmMemoryMiB = 16384;
-      ahTestVmDiskSize = "160G";
+      # Layer-3 remains a sparse 160 GiB reusable base. The test-in-vm
+      # harness creates an owned, sparse 320 GiB per-run overlay and expands
+      # the guest filesystem before compilation.
+      ahTestVmBaseDiskSize = "160G";
+      ahTestVmRuntimeDiskMiB = 327680;
       indentGuestScript =
         text:
         lib.concatMapStringsSep "\n" (line: if line == "" then "" else "      ${line}") (
           lib.splitString "\n" text
         );
+      # Ubuntu Docker image recipes intentionally build from directory-local
+      # contexts, so they cannot COPY a helper from this Nix module without
+      # changing their public build contract. Keep this VM helper as a real,
+      # independently tested source file while matching the container recipes'
+      # exact-one-active-directive semantics.
+      ubuntuFusePolicyScript = builtins.readFile ./normalize-fuse-conf.sh;
       ahCiDevshell = config.devShells.ci;
       ahCiDevshellClosure = pkgs.closureInfo {
         rootPaths = [ ahCiDevshell ];
@@ -399,7 +409,7 @@
         sshPort = 2224;
         memory = ahTestVmMemoryMiB;
         cpus = ahTestVmCpus;
-        diskSize = ahTestVmDiskSize;
+        diskSize = ahTestVmBaseDiskSize;
         installNix = false;
       };
 
@@ -423,6 +433,134 @@
           name,
           ciDevshellPrimed ? false,
         }:
+        let
+          cloudInitUserData = pkgs.writeText "${name}-cloud-init-user-data" ''
+            #cloud-config
+
+            hostname: ubuntu-follower
+
+            users:
+              - name: agent
+                sudo: ALL=(ALL) NOPASSWD:ALL
+                groups: [sudo, docker, users]
+                lock_passwd: true
+                ssh_authorized_keys:
+                  - "@SSH_PUBLIC_KEY@"
+                shell: /bin/bash
+
+            ssh_pwauth: false
+            disable_root: true
+
+            package_update: true
+            package_upgrade: false
+
+            packages:
+              - curl
+              - fuse3
+              - xz-utils
+              - ca-certificates
+
+            write_files:
+              - path: /usr/local/sbin/ah-normalize-fuse-conf
+                owner: root:root
+                permissions: '0755'
+                content: |
+            ${indentGuestScript ubuntuFusePolicyScript}
+              - path: /etc/modules-load.d/agent-harbor-fuse.conf
+                owner: root:root
+                permissions: '0644'
+                content: |
+                  fuse
+              - path: /etc/udev/rules.d/99-agent-harbor-fuse.rules
+                owner: root:root
+                permissions: '0644'
+                content: |
+                  KERNEL=="fuse", MODE="0666"
+
+            runcmd:
+              - - bash
+                - -lc
+                - |
+                  set -euo pipefail
+                  export HOME=/root
+
+                  /usr/local/sbin/ah-normalize-fuse-conf /etc/fuse.conf
+                  udevadm control --reload-rules
+                  modprobe fuse
+                  udevadm trigger --action=add --name-match=fuse
+                  udevadm settle
+                  command -v fusermount3 >/dev/null
+                  test -c /dev/fuse
+                  active_fuse_directives=$(awk '
+                    {
+                      trimmed = $0
+                      sub(/^[[:space:]]*/, "", trimmed)
+                      if (trimmed !~ /^#/ && (trimmed == "user_allow_other" || trimmed ~ /^user_allow_other[[:space:]]/)) count++
+                    }
+                    END { print count + 0 }
+                  ' /etc/fuse.conf)
+                  if [ "$active_fuse_directives" -ne 1 ]; then
+                    echo "ERROR: expected exactly one active user_allow_other directive, found $active_fuse_directives" >&2
+                    exit 1
+                  fi
+
+                  if ! getent group nixbld >/dev/null; then
+                    groupadd -r nixbld
+                  fi
+                  for n in $(seq 1 32); do
+                    if ! id "nixbld$n" >/dev/null 2>&1; then
+                      useradd -r -g nixbld -G nixbld -d /var/empty -s /usr/sbin/nologin "nixbld$n"
+                    fi
+                  done
+
+                  echo "Preparing Nix package manager for AH test VM..."
+                  if [ ! -x /nix/var/nix/profiles/default/bin/nix ]; then
+                    curl -L https://nixos.org/nix/install | sh -s -- --daemon --yes
+                  fi
+
+                  if [ ! -d /nix/store ]; then
+                    echo "ERROR: Nix installation failed - /nix/store does not exist" >&2
+                    exit 1
+                  fi
+
+                  mkdir -p /etc/nix
+                  cat > /etc/nix/nix.conf <<'NIXCONF'
+                  experimental-features = nix-command flakes
+                  trusted-users = root agent
+                  substituters = https://cache.nixos.org https://nix-community.cachix.org
+                  trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
+                  NIXCONF
+
+                  cat > /etc/profile.d/ah-test-guest.sh <<'PROFILE'
+                  export AH_TEST_GUEST_VCPUS=${toString ahTestVmCpus}
+                  export AH_TEST_GUEST_MEMORY_MIB=${toString ahTestVmMemoryMiB}
+                  export AH_TEST_GUEST_DISK_MIB=${toString ahTestVmRuntimeDiskMiB}
+                  export AH_TEST_RECOMMENDED_TEST_THREADS=4
+                  PROFILE
+                  chmod 0644 /etc/profile.d/ah-test-guest.sh
+
+                  systemctl daemon-reload
+                  if systemctl is-active --quiet nix-daemon; then
+                    systemctl restart nix-daemon
+                  else
+                    systemctl start nix-daemon
+                  fi
+                  systemctl is-active --quiet nix-daemon
+            ${lib.optionalString ciDevshellPrimed (indentGuestScript ''
+
+              if [ ! -f /etc/ah-ci-devshell-store-baked ] || [ ! -s /etc/ah-ci-devshell-store-paths ]; then
+                echo "ERROR: CI devshell store payload was not baked into disk.qcow2" >&2
+                exit 1
+              fi
+              touch /etc/ah-ci-devshell-primed
+            '')}
+
+                  touch /etc/ah-nix-cache-configured
+                  echo "AH test VM Nix and FUSE configuration complete"
+
+            final_message: "Cloud-init configuration complete. AH Nix test environment and non-root FUSE are ready."
+          '';
+        in
         pkgs.runCommand name
           {
             nativeBuildInputs = [
@@ -436,7 +574,11 @@
               pkgs.libguestfs-with-appliance
               pkgs.qemu_kvm
             ];
-            passthru = lib.optionalAttrs ciDevshellPrimed {
+            passthru = {
+              inherit cloudInitUserData;
+              fusePolicySource = ./normalize-fuse-conf.sh;
+            }
+            // lib.optionalAttrs ciDevshellPrimed {
               ciDevshell = ahCiDevshell;
               ciDevshellClosure = ahCiDevshellClosure;
               ciDevshellImageClosure = ahCiDevshellImageClosure;
@@ -456,7 +598,7 @@
             chmod 644 "$out/disk.qcow2"
             ${lib.optionalString ciDevshellPrimed ''
               echo "Baking Agent Harbor CI devshell closure into disk.qcow2..."
-              qemu-img resize -f qcow2 "$out/disk.qcow2" ${ahTestVmDiskSize}
+              qemu-img resize -f qcow2 "$out/disk.qcow2" ${ahTestVmBaseDiskSize}
               root_partition="$(
                 virt-filesystems -a "$out/disk.qcow2" --filesystems --long \
                   | awk '$2 == "filesystem" && $3 == "ext4" && $4 == "cloudimg-rootfs" { print $1; exit }'
@@ -545,94 +687,7 @@
             user_data="$TMPDIR/cloud-init/user-data"
             meta_data="$TMPDIR/cloud-init/meta-data"
 
-            cat > "$user_data" <<'EOF'
-            #cloud-config
-
-            hostname: ubuntu-follower
-
-            users:
-              - name: agent
-                sudo: ALL=(ALL) NOPASSWD:ALL
-                groups: [sudo, docker, users]
-                lock_passwd: true
-                ssh_authorized_keys:
-                  - @SSH_PUBLIC_KEY@
-                shell: /bin/bash
-
-            ssh_pwauth: false
-            disable_root: true
-
-            package_update: true
-            package_upgrade: false
-
-            packages:
-              - curl
-              - xz-utils
-              - ca-certificates
-
-            runcmd:
-              - - bash
-                - -lc
-                - |
-                  set -euo pipefail
-                  export HOME=/root
-
-                  if ! getent group nixbld >/dev/null; then
-                    groupadd -r nixbld
-                  fi
-                  for n in $(seq 1 32); do
-                    if ! id "nixbld$n" >/dev/null 2>&1; then
-                      useradd -r -g nixbld -G nixbld -d /var/empty -s /usr/sbin/nologin "nixbld$n"
-                    fi
-                  done
-
-                  echo "Preparing Nix package manager for AH test VM..."
-                  if [ ! -x /nix/var/nix/profiles/default/bin/nix ]; then
-                    curl -L https://nixos.org/nix/install | sh -s -- --daemon --yes
-                  fi
-
-                  if [ ! -d /nix/store ]; then
-                    echo "ERROR: Nix installation failed - /nix/store does not exist" >&2
-                    exit 1
-                  fi
-
-                  mkdir -p /etc/nix
-                  cat > /etc/nix/nix.conf <<'NIXCONF'
-                  experimental-features = nix-command flakes
-                  trusted-users = root agent
-                  substituters = https://cache.nixos.org https://nix-community.cachix.org
-                  trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
-                  NIXCONF
-
-                  cat > /etc/profile.d/ah-test-guest.sh <<'PROFILE'
-                  export AH_TEST_GUEST_VCPUS=${toString ahTestVmCpus}
-                  export AH_TEST_GUEST_MEMORY_MIB=${toString ahTestVmMemoryMiB}
-                  export AH_TEST_GUEST_DISK_MIB=163840
-                  export AH_TEST_RECOMMENDED_TEST_THREADS=4
-                  PROFILE
-                  chmod 0644 /etc/profile.d/ah-test-guest.sh
-
-                  systemctl daemon-reload
-                  if systemctl is-active --quiet nix-daemon; then
-                    systemctl restart nix-daemon
-                  else
-                    systemctl start nix-daemon
-                  fi
-                  systemctl is-active --quiet nix-daemon
-                  ${lib.optionalString ciDevshellPrimed (indentGuestScript ''
-
-                    if [ ! -f /etc/ah-ci-devshell-store-baked ] || [ ! -s /etc/ah-ci-devshell-store-paths ]; then
-                      echo "ERROR: CI devshell store payload was not baked into disk.qcow2" >&2
-                      exit 1
-                    fi
-                    touch /etc/ah-ci-devshell-primed
-                  '')}
-
-                  touch /etc/ah-nix-cache-configured
-                  echo "AH test VM Nix configuration complete"
-
-            final_message: "Cloud-init configuration complete. AH Nix test environment is ready."
-            EOF
+            cp ${cloudInitUserData} "$user_data"
             sed -i "s|@SSH_PUBLIC_KEY@|$ssh_public_key|" "$user_data"
 
             cat > "$meta_data" <<'EOF'
@@ -642,6 +697,9 @@
 
             cloud-localds "$out/seed.iso" "$user_data" "$meta_data"
             chmod 644 "$out/seed.iso"
+            mkdir -p "$out/cloud-init"
+            cp "$user_data" "$out/cloud-init/user-data"
+            cp "$meta_data" "$out/cloud-init/meta-data"
 
             cat > "$out/README.txt" <<'EOF'
             ${name} - AH test VM

@@ -84,6 +84,17 @@ async fn run_basic_launcher_scenario(
     proxy_agent_type: &str,
     extra_args: &[&str],
 ) -> Result<()> {
+    if launcher == "agy" {
+        let current = std::env::current_dir()?;
+        let mock_bin = if current.ends_with("launcher-commands") {
+            current.join("mock-bin")
+        } else {
+            current.join("tests/e2e-tests/launcher-commands/mock-bin")
+        };
+        let path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", mock_bin.display(), path);
+        std::env::set_var("PATH", &new_path);
+    }
     require_agent_binary(launcher);
     let ah_bin = require_ah_bin();
 
@@ -128,6 +139,16 @@ async fn run_basic_launcher_scenario(
     ]);
     cmd.args(extra_args);
     cmd.arg("Write a greeting file");
+
+    if launcher == "agy" {
+        let current = std::env::current_dir().unwrap();
+        let mock_bin = if current.ends_with("launcher-commands") {
+            current.join("mock-bin")
+        } else {
+            current.join("tests/e2e-tests/launcher-commands/mock-bin")
+        };
+        cmd.env("AH_ANTIGRAVITY_BINARY", mock_bin.join("agy"));
+    }
 
     let child = cmd
         .env("NO_COLOR", "1")
@@ -203,4 +224,11 @@ async fn test_codex_basic_launcher() -> Result<()> {
 #[tokio::test]
 async fn launcher_grok_basic_scenario() -> Result<()> {
     run_basic_launcher_scenario("grok", "grok", &["--llm-api-key", "xai-test-key"]).await
+}
+
+/// Verifies that `ah agy` executes the basic launcher scenario through the
+/// LLM API proxy and writes the expected file artifact.
+#[tokio::test]
+async fn launcher_agy_basic_scenario() -> Result<()> {
+    run_basic_launcher_scenario("agy", "antigravity", &["--llm-api-key", "agy-test-key"]).await
 }

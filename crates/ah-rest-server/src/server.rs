@@ -520,8 +520,11 @@ impl Server {
                         ])
                 }
             })
-            // Tenant middleware: Extracts TenantContext from JWT or uses default tenant
-            // This MUST be after all the HTTP-level middleware
+            // Tenant middleware resolves TenantContext/TeamContext for every
+            // downstream authorization layer. Keep this before session scope:
+            // the real hosted PostgreSQL regression asserts an owning-team
+            // request succeeds while the same resource is hidden from a
+            // foreign selected team.
             .layer(axum::middleware::from_fn_with_state(
                 create_tenant_layer(tenant_config),
                 tenant_middleware,
@@ -539,6 +542,14 @@ impl Server {
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 crate::sdk_auth::sdk_auth_middleware,
+            ))
+            // Every genuine by-id session resource is team-owned. Run this
+            // after tenant/team resolution and SDK task-scope authorization,
+            // and before handlers (including SSE and WebSocket upgrades), so
+            // selected-team ownership is a transport-independent invariant.
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                handlers::sessions::session_team_scope_middleware,
             ));
 
         // API routes
@@ -2216,12 +2227,21 @@ impl Server {
         // The webui router is stateless (Router<()>), so we merge it after
         // converting the main router to Router<()> via `with_state`.
         if config.enable_webui {
-            let webui =
-                crate::webui_assets::webui_router().layer(axum::middleware::from_fn_with_state(
+            let webui = crate::webui_assets::webui_router();
+            if hosted_cell.is_some() {
+                // The real hosted app is wrapped by `front_door_layer` below.
+                // Do not also apply the OSS readiness harness middleware here:
+                // that middleware validates a different, in-memory
+                // `__Host-ah_hosted_session` cookie and would reject every real
+                // PostgreSQL-backed `__Host-ah_session` user before the CSR
+                // bundle could load.
+                app = app.merge(webui);
+            } else {
+                app = app.merge(webui.layer(axum::middleware::from_fn_with_state(
                     webui_state.clone(),
                     handlers::hosted_platform::hosted_webui_access_middleware,
-                ));
-            app = app.merge(webui);
+                )));
+            }
         }
 
         // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the

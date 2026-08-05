@@ -280,19 +280,18 @@ fn node_without_children(node: &AccessibilityNode) -> AccessibilityNode {
     }
 }
 
+/// Maximum accessibility-tree depth walked by the read verbs.
+///
+/// Matches the Linux AT-SPI parser's cap so a tree fetched on macOS and one
+/// fetched on Linux truncate at the same place.
+const DEFAULT_TREE_DEPTH: u32 = 50;
+
 // ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
 
 impl FindElementsArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = &self;
-            anyhow::bail!("desktop_find_elements is only implemented for Linux in this milestone");
-        }
-
-        #[cfg(target_os = "linux")]
         {
             let tree = self.fetch_tree().await?;
             let filter = ElementFilter::from_args(
@@ -307,35 +306,33 @@ impl FindElementsArgs {
                 let stripped: Vec<AccessibilityNode> =
                     matches.iter().map(|n| node_without_children(n)).collect();
                 println!("{}", serde_json::to_string_pretty(&stripped)?);
+            } else if matches.is_empty() {
+                println!("No matching elements found.");
             } else {
-                if matches.is_empty() {
-                    println!("No matching elements found.");
-                } else {
-                    for node in &matches {
-                        let states_str = if node.states.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" [{}]", node.states.join(", "))
-                        };
-                        println!(
-                            "{} — {}: \"{}\"{}",
-                            node.path, node.role, node.name, states_str
-                        );
-                    }
-                    println!("\n{} element(s) found.", matches.len());
+                for node in &matches {
+                    let states_str = if node.states.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", node.states.join(", "))
+                    };
+                    println!(
+                        "{} — {}: \"{}\"{}",
+                        node.path, node.role, node.name, states_str
+                    );
                 }
+                println!("\n{} element(s) found.", matches.len());
             }
             Ok(())
         }
     }
 
-    #[cfg(target_os = "linux")]
     async fn fetch_tree(&self) -> Result<AccessibilityNode> {
-        fetch_tree_with_session(
+        super::provider::fetch_tree(
             self.session.as_deref(),
             self.new_session,
             &self.endpoint,
             self.app.as_deref(),
+            DEFAULT_TREE_DEPTH,
         )
         .await
     }
@@ -343,13 +340,6 @@ impl FindElementsArgs {
 
 impl GetElementArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = &self;
-            anyhow::bail!("desktop_get_element is only implemented for Linux in this milestone");
-        }
-
-        #[cfg(target_os = "linux")]
         {
             let tree = self.fetch_tree().await?;
             match get_node_by_path(&tree, &self.path) {
@@ -392,13 +382,13 @@ impl GetElementArgs {
         }
     }
 
-    #[cfg(target_os = "linux")]
     async fn fetch_tree(&self) -> Result<AccessibilityNode> {
-        fetch_tree_with_session(
+        super::provider::fetch_tree(
             self.session.as_deref(),
             self.new_session,
             &self.endpoint,
             None,
+            DEFAULT_TREE_DEPTH,
         )
         .await
     }
@@ -406,13 +396,6 @@ impl GetElementArgs {
 
 impl GetTextArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = &self;
-            anyhow::bail!("desktop_get_text is only implemented for Linux in this milestone");
-        }
-
-        #[cfg(target_os = "linux")]
         {
             let tree = self.fetch_tree().await?;
             match get_node_by_path(&tree, &self.path) {
@@ -427,13 +410,13 @@ impl GetTextArgs {
         }
     }
 
-    #[cfg(target_os = "linux")]
     async fn fetch_tree(&self) -> Result<AccessibilityNode> {
-        fetch_tree_with_session(
+        super::provider::fetch_tree(
             self.session.as_deref(),
             self.new_session,
             &self.endpoint,
             None,
+            DEFAULT_TREE_DEPTH,
         )
         .await
     }
@@ -441,13 +424,6 @@ impl GetTextArgs {
 
 impl WaitArgs {
     pub async fn run(self) -> Result<()> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = &self;
-            anyhow::bail!("desktop_wait is only implemented for Linux in this milestone");
-        }
-
-        #[cfg(target_os = "linux")]
         {
             use std::time::{Duration, Instant};
 
@@ -497,16 +473,27 @@ impl WaitArgs {
         }
     }
 
-    #[cfg(target_os = "linux")]
     async fn fetch_tree(&self) -> Result<AccessibilityNode> {
-        fetch_tree_with_session(
+        super::provider::fetch_tree(
             self.session.as_deref(),
             self.new_session,
             &self.endpoint,
             None,
+            DEFAULT_TREE_DEPTH,
         )
         .await
     }
+}
+
+/// Linux tree fetch, exposed for the platform dispatch layer.
+#[cfg(target_os = "linux")]
+pub(crate) async fn fetch_tree_for_provider(
+    explicit: Option<&str>,
+    force_new: bool,
+    endpoint: &str,
+    app: Option<&str>,
+) -> Result<AccessibilityNode> {
+    fetch_tree_with_session(explicit, force_new, endpoint, app).await
 }
 
 #[cfg(target_os = "linux")]

@@ -72,6 +72,7 @@
 //! }
 //! ```
 
+pub mod agy;
 pub mod claude_code;
 pub mod codex;
 pub mod gemini;
@@ -93,6 +94,7 @@ use tokio::io::{AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
 
 // Re-exports for convenience
+pub use agy::AntiGravitySessionWatcher;
 pub use claude_code::ClaudeCodeSessionWatcher;
 pub use codex::CodexSessionWatcher;
 pub use gemini::GeminiSessionWatcher;
@@ -552,6 +554,16 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Qwen;
     }
 
+    // AntiGravity CLI: the transcript mirror lives under the CLI's brain dir,
+    // ~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl.
+    // Match on the `antigravity-cli/brain/` segment rather than the whole path
+    // so relocated GEMINI homes and test fixtures still resolve. (`agy` stores
+    // nothing under ~/.antigravity — see
+    // specs/Research/AntiGravity-Session-File-Format.md.)
+    if path_str.contains("antigravity-cli/brain/") && path_str.ends_with("transcript.jsonl") {
+        return AgentType::AntiGravity;
+    }
+
     AgentType::Unknown("unknown".to_string())
 }
 
@@ -581,6 +593,7 @@ pub async fn create_watcher_for_path(
         AgentType::Grok => Box::new(GrokSessionWatcher::new(path.to_path_buf())),
         AgentType::Gemini => Box::new(GeminiSessionWatcher::new(path.to_path_buf())),
         AgentType::Qwen => Box::new(QwenSessionWatcher::new(path.to_path_buf())),
+        AgentType::AntiGravity => Box::new(AntiGravitySessionWatcher::new(path.to_path_buf())),
         AgentType::Unknown(name) => {
             return Err(SessionWatcherError::UnsupportedAgent(name.clone()));
         }

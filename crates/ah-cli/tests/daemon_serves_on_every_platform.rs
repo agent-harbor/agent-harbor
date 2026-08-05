@@ -201,7 +201,8 @@ async fn unified_daemon_serves_and_answers_control_socket_rpc_on_this_platform()
         log.display()
     );
     assert_eq!(
-        published.control_sock, control_sock,
+        published.control_sock,
+        control_sock,
         "the PID file must advertise the control socket clients were told to use, \
          otherwise discovery cannot find it; log={}",
         log.display()
@@ -233,7 +234,9 @@ async fn unified_daemon_serves_and_answers_control_socket_rpc_on_this_platform()
     // The load-bearing assertion: a real request/response RPC over that
     // connection. A daemon that binds but never serves, or that accepts and
     // drops, fails here.
-    let rpc = RpcTaskManager::connect(stream).await.expect("wrap control stream in RPC client");
+    let rpc = RpcTaskManager::connect(stream)
+        .await
+        .expect("wrap control stream in RPC client");
     let (tasks, executions) = tokio::time::timeout(RPC_BUDGET, rpc.get_initial_tasks())
         .await
         .unwrap_or_else(|_| {

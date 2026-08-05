@@ -45,20 +45,20 @@ fn find_sbx_helper() -> anyhow::Result<std::path::PathBuf> {
         return Ok(sbx_helper);
     }
 
-    // Fallback: navigate up to the project root and look under target/debug.
-    let project_root = exe_dir
-        .parent() // target/debug -> target
-        .and_then(|p| p.parent()) // target -> project root
-        .unwrap_or(exe_dir);
-    let sbx_helper = project_root.join("target/debug/sbx-helper");
-    if sbx_helper.exists() {
-        return Ok(sbx_helper);
+    // Fallback: honor CARGO_TARGET_DIR so a relocated build directory is still
+    // searched under `<target>/debug`.
+    let target_dir_helper = std::env::var_os("CARGO_TARGET_DIR")
+        .map(|dir| std::path::PathBuf::from(dir).join("debug").join("sbx-helper"));
+    if let Some(candidate) = &target_dir_helper {
+        if candidate.exists() {
+            return Ok(candidate.clone());
+        }
     }
 
     anyhow::bail!(
         "sbx-helper binary not found. Searched: {:?} and {:?}. Build with: cargo build --bin sbx-helper",
         exe_dir.join("sbx-helper"),
-        project_root.join("target/debug/sbx-helper")
+        target_dir_helper
     );
 }
 

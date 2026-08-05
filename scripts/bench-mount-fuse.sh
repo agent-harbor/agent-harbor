@@ -19,7 +19,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DAEMONCTL="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+DAEMONCTL="$TARGET_ROOT/release/ah-fs-snapshots-daemonctl"
 
 if ! [ -x "$DAEMONCTL" ]; then
   echo "ERROR: $DAEMONCTL not found.  Build with: cargo build --release -p ah-fs-snapshots-daemon" >&2

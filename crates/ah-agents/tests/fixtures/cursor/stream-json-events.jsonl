@@ -1,0 +1,7 @@
+{"type":"system","subtype":"init","apiKeySource":"login","cwd":"/workspace","session_id":"test-session-id","model":"claude-3-5-sonnet-20241022","permissionMode":"default"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello world"}]},"session_id":"test-session-id"}
+{"type":"thinking","subtype":"delta","text":"Hmm, let me think.","session_id":"test-session-id","timestamp_ms":1710000000000}
+{"type":"thinking","subtype":"completed","session_id":"test-session-id","timestamp_ms":1710000001000}
+{"type":"tool_call","subtype":"started","call_id":"call-1","tool_call":{"name":"readToolCall","arguments":"{\"path\": \"src/lib.rs\"}"},"model_call_id":"model-call-1","session_id":"test-session-id","timestamp_ms":1710000002000}
+{"type":"tool_call","subtype":"completed","call_id":"call-1","tool_call":{"name":"readToolCall","arguments":"{\"path\": \"src/lib.rs\"}"},"model_call_id":"model-call-1","session_id":"test-session-id","timestamp_ms":1710000003000}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Here is the content of the file."}]},"session_id":"test-session-id","timestamp_ms":1710000004000}

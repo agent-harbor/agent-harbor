@@ -36,8 +36,9 @@
 //!     bounced by the front-door layer: they reach their handlers (the front-door
 //!     passes `/api/*` and bare agent-execution paths through), proving the
 //!     unification kept the durable-HA / agent-execution surface intact. It also
-//!     proves a real platform cookie resolves through the forced-RLS request pool
-//!     and can reach `/api/v1/tasks`; the in-memory readiness store is not involved.
+//!     proves a real platform cookie resolves through the forced-RLS request pool,
+//!     reaches `/api/v1/user/me` with its live org/team memberships, and can reach
+//!     `/api/v1/tasks`; the in-memory readiness store is not involved.
 //!
 //! All three boot through the SAME shared forced-RLS path the production
 //! `ah-rest-server` uses (`ah_platform_api::hosted_boot::boot_hosted_serving_cell`
@@ -56,6 +57,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_auth::{AccessTokenClaims, JwtConfig, create_access_token};
+use ah_local_db::{
+    DEFAULT_CELL_ID, ExecutorGatewayStore, IssuedSvidRow, IssuedSvidStore, ServerNodeStore,
+};
 use ah_platform_api::front_door::{
     DEFAULT_CANONICAL_ORIGIN, FrontDoorConfig, derive_signing_key, front_door_layer,
 };
@@ -63,11 +67,13 @@ use ah_platform_api::hosted_boot::{HostedServingParams, boot_hosted_serving_cell
 use ah_platform_api::hosted_cell::HostedCell;
 use ah_platform_api::schema::PgNames;
 use ah_platform_api::test_support;
+use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
 use ah_rest_server::config::PlatformConfig;
 use ah_rest_server::{DeploymentMode, Server, ServerConfig};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
 use sqlx::any::{AnyPoolOptions, install_default_drivers};
 use sqlx::{AnyPool, Row};
 use tower::ServiceExt;
@@ -103,6 +109,67 @@ fn trusted_jwt() -> JwtConfig {
         issuer: Some("https://platform.agentharbor.test".to_string()),
         audience: Some("agent-harbor-rest".to_string()),
     }
+}
+
+fn test_executor_ca() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let directory = tempfile::tempdir().expect("create executor CA fixture directory");
+    let cert_path = directory.path().join("executor-ca.pem");
+    let key_path = directory.path().join("executor-ca-key.pem");
+    let mut params =
+        CertificateParams::new(Vec::<String>::new()).expect("create executor CA parameters");
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(DnType::CommonName, "Hosted Browser Test CA");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate().expect("generate executor CA key");
+    let cert = params.self_signed(&key).expect("self-sign executor CA");
+    std::fs::write(&cert_path, cert.pem()).expect("write executor CA certificate");
+    std::fs::write(&key_path, key.serialize_pem()).expect("write executor CA key");
+    (directory, cert_path, key_path)
+}
+
+async fn seed_live_byo_gateway(
+    pool: &AnyPool,
+    executor_id: &str,
+    gateway_id: &str,
+    org_id: &str,
+    team_id: &str,
+    serial: &str,
+) {
+    let now = chrono::Utc::now().timestamp();
+    ServerNodeStore::new(pool)
+        .register(
+            gateway_id,
+            "hosted-browser-test",
+            &format!("internal-{gateway_id}"),
+        )
+        .await
+        .expect("register BYO gateway node");
+    IssuedSvidStore::new(pool)
+        .record_issued(&IssuedSvidRow {
+            serial_hex: serial.to_string(),
+            tenant: org_id.to_string(),
+            team_id: Some(team_id.to_string()),
+            project: None,
+            vm_id: executor_id.to_string(),
+            spiffe_id: format!("spiffe://executors.agentharbor.test/ah/executor/{executor_id}"),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+        })
+        .await
+        .expect("record live BYO executor SVID");
+    let claim = ExecutorGatewayStore::new(pool)
+        .claim_authorized(
+            DEFAULT_CELL_ID,
+            executor_id,
+            gateway_id,
+            300,
+            org_id,
+            serial,
+        )
+        .await
+        .expect("claim live BYO executor gateway");
+    assert!(claim.claimed, "fresh BYO gateway claim must win");
 }
 
 async fn admin_pool(url: &str) -> AnyPool {
@@ -253,6 +320,268 @@ async fn create_org(pool: &AnyPool, slug: &str, owner_id: &str) -> String {
     .await
     .unwrap();
     org_id
+}
+
+/// Create an org with a caller-selected UUID so cross-org switcher ordering is
+/// deterministic in the production browser fixture.
+async fn create_org_with_id(pool: &AnyPool, org_id: &str, slug: &str, owner_id: &str) -> String {
+    sqlx::query(
+        "INSERT INTO orgs (id, name, slug, status, plan) \
+         VALUES ($1::uuid, $2, $3, 'active', 'team')",
+    )
+    .bind(org_id)
+    .bind(format!("Hosted Boot Org {slug}"))
+    .bind(slug)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO org_members (id, org_id, user_id, role) VALUES ($1, $2::uuid, $3, 'owner')",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(org_id)
+    .bind(owner_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    org_id.to_string()
+}
+
+/// Create one team and make `member_id` a live member. The explicit canonical
+/// UUID exercises the same strict X-AH-Team representation used in production.
+async fn create_team(
+    pool: &AnyPool,
+    org_id: &str,
+    member_id: &str,
+    team_id: &str,
+    name: &str,
+    slug: &str,
+    status: &str,
+) -> String {
+    sqlx::query(
+        "INSERT INTO teams (id, org_id, name, slug, status) \
+         VALUES ($1, $2::uuid, $3, $4, $5)",
+    )
+    .bind(team_id)
+    .bind(org_id)
+    .bind(name)
+    .bind(slug)
+    .bind(status)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO team_members (id, team_id, org_id, user_id, role, status) \
+         VALUES ($1, $2, $3::uuid, $4, 'member', 'active')",
+    )
+    .bind(format!("membership-{}", uniq()))
+    .bind(team_id)
+    .bind(org_id)
+    .bind(member_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    team_id.to_string()
+}
+
+#[derive(Debug)]
+struct TeamDashboardFixture {
+    task_id: String,
+    session_id: String,
+    executor_ids: Vec<String>,
+}
+
+async fn hosted_browser_json(
+    client: &reqwest::Client,
+    base: &str,
+    raw_session: &str,
+    path: &str,
+    selected_team: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let mut request =
+        client.get(format!("{base}{path}")).header("host", "agent-harbor.com").header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        );
+    if let Some(team) = selected_team {
+        request = request.header("X-AH-Team", team);
+    }
+    let response = request.send().await.expect("hosted browser API request");
+    let status = response.status();
+    let body = response.json().await.expect("hosted browser API JSON");
+    (status, body)
+}
+
+/// Seed distinct product-owned task/session rows for one team in the public
+/// ah-local-db schema. Membership lives in the platform schema; the shared UUID
+/// org/team ids are the join between the two production surfaces.
+async fn seed_team_dashboard_fixture(
+    pool: &AnyPool,
+    org_id: &str,
+    team_id: &str,
+    marker: &str,
+    executor_count: usize,
+) -> TeamDashboardFixture {
+    sqlx::query(
+        "INSERT INTO orgs (id, name, slug, status) \
+         VALUES ($1::uuid, $2, $3, 'active') ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(org_id)
+    .bind(format!("Dashboard {marker}"))
+    .bind(format!("dashboard-{marker}"))
+    .execute(pool)
+    .await
+    .expect("seed product org");
+
+    let task_id = format!("task-{marker}-{}", uniq());
+    let session_id = format!("session-{marker}-{}", uniq());
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, team_id, prompt, status, created_at, updated_at) \
+         VALUES ($1, $2::uuid, $3, $4, 'running', NOW(), NOW())",
+    )
+    .bind(&task_id)
+    .bind(org_id)
+    .bind(team_id)
+    .bind(format!("{marker} selected-team task"))
+    .execute(pool)
+    .await
+    .expect("seed team task");
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, team_id, task_id, status, started_at) \
+         VALUES ($1, $2::uuid, $3, $4, 'running', NOW())",
+    )
+    .bind(&session_id)
+    .bind(org_id)
+    .bind(team_id)
+    .bind(&task_id)
+    .execute(pool)
+    .await
+    .expect("seed team session");
+    sqlx::query(
+        "INSERT INTO task_launch_params \
+         (org_id, team_id, session_id, prompt, browser_automation) \
+         VALUES ($1::uuid, $2, $3, $4, 1)",
+    )
+    .bind(org_id)
+    .bind(team_id)
+    .bind(&session_id)
+    .bind(format!("{marker} selected-team session"))
+    .execute(pool)
+    .await
+    .expect("seed team session launch parameters");
+
+    // The native EventSource and raw conversation proof read this exact event
+    // through the production SessionStore. Keeping it in the durable event log
+    // proves a cross-org selected session remains interactive beyond list APIs.
+    let native_event_marker = format!("{marker} cross-org selected-team native event");
+    let event = ApiSessionEvent::error(native_event_marker, 1_800_000_000_000);
+    sqlx::query(
+        "INSERT INTO session_events (session_id, seq, kind, payload, created_at) \
+         VALUES ($1, 1, 'error', $2, $3)",
+    )
+    .bind(&session_id)
+    .bind(serde_json::to_string(&event).expect("serialize seeded session event"))
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(pool)
+    .await
+    .expect("seed durable selected-team native event");
+
+    TeamDashboardFixture {
+        task_id,
+        session_id,
+        executor_ids: (0..executor_count)
+            .map(|index| format!("byo-{marker}-{index}-{}", uniq()))
+            .collect(),
+    }
+}
+
+/// Seed a team-owned session whose caller-chosen id exercises Axum's encoded
+/// path-parameter semantics (for example, an id containing `/` addressed as
+/// `%2F`). The public REST client percent-encodes every session-id segment, so
+/// these ids are part of the supported transport contract even though the usual
+/// generated ids contain only UUID-safe characters.
+async fn seed_team_session_with_id(
+    pool: &AnyPool,
+    org_id: &str,
+    team_id: &str,
+    session_id: &str,
+    marker: &str,
+) -> String {
+    let task_id = format!("task-{marker}-{}", uniq());
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, team_id, prompt, status, created_at, updated_at) \
+         VALUES ($1, $2::uuid, $3, $4, 'running', NOW(), NOW())",
+    )
+    .bind(&task_id)
+    .bind(org_id)
+    .bind(team_id)
+    .bind(format!("{marker} encoded-id task"))
+    .execute(pool)
+    .await
+    .expect("seed encoded-id task");
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, team_id, task_id, status, started_at) \
+         VALUES ($1, $2::uuid, $3, $4, 'running', NOW())",
+    )
+    .bind(session_id)
+    .bind(org_id)
+    .bind(team_id)
+    .bind(&task_id)
+    .execute(pool)
+    .await
+    .expect("seed encoded-id session");
+    sqlx::query(
+        "INSERT INTO task_launch_params \
+         (org_id, team_id, session_id, prompt, browser_automation) \
+         VALUES ($1::uuid, $2, $3, $4, 1)",
+    )
+    .bind(org_id)
+    .bind(team_id)
+    .bind(session_id)
+    .bind(format!("{marker} encoded-id session"))
+    .execute(pool)
+    .await
+    .expect("seed encoded-id session launch parameters");
+
+    task_id
+}
+
+async fn remove_team_session_with_id_fixture(pool: &AnyPool, session_id: &str, task_id: &str) {
+    sqlx::query("DELETE FROM task_launch_params WHERE session_id = $1")
+        .bind(session_id)
+        .execute(pool)
+        .await
+        .expect("remove encoded-id session launch parameters");
+    sqlx::query("DELETE FROM sessions WHERE id = $1")
+        .bind(session_id)
+        .execute(pool)
+        .await
+        .expect("remove encoded-id session");
+    sqlx::query("DELETE FROM tasks WHERE id = $1")
+        .bind(task_id)
+        .execute(pool)
+        .await
+        .expect("remove encoded-id task");
+}
+
+async fn seed_live_byo_gateways(
+    pool: &AnyPool,
+    fixture: &TeamDashboardFixture,
+    org_id: &str,
+    team_id: &str,
+    serial_prefix: char,
+) {
+    for (index, executor_id) in fixture.executor_ids.iter().enumerate() {
+        seed_live_byo_gateway(
+            pool,
+            executor_id,
+            &format!("gateway-{}", uniq()),
+            org_id,
+            team_id,
+            &format!("{serial_prefix}{index:03x}"),
+        )
+        .await;
+    }
 }
 
 /// Seed one managed_executors row for an org; returns its id.
@@ -584,6 +913,7 @@ async fn rest_server_front_door_enforces_worker_contract() {
 
 #[tokio::test]
 async fn rest_server_agent_execution_routes_stay_reachable() {
+    let _ = tracing_subscriber::fmt::try_init();
     let Some(admin_url) = postgres_url() else {
         eprintln!(
             "rest_server_agent_execution_routes_stay_reachable: DATABASE_URL not set — skipping"
@@ -617,24 +947,163 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
         .await
         .expect("pre-boot to create the per-run schema + roles");
     let serving_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let browser_e2e = std::env::var_os("AHPR_BROWSER_E2E").is_some();
+    if browser_e2e {
+        let webui_dir = std::env::var("AH_WEBUI_DIR")
+            .expect("AHPR_BROWSER_E2E requires AH_WEBUI_DIR from webui-build-csr");
+        assert!(
+            std::path::Path::new(&webui_dir).join("index.html").is_file(),
+            "AH_WEBUI_DIR must contain the production CSR index.html"
+        );
+    }
+    let (_executor_ca_dir, executor_ca_cert, executor_ca_key) = test_executor_ca();
 
     let seed = schema_pool(&url, &names).await;
-    let web_user = create_user(&seed, &format!("webui-{}@example.test", uniq())).await;
+    const TEAM_DEFAULT: &str = "11111111-1111-4111-8111-111111111111";
+    const TEAM_SECOND: &str = "22222222-2222-4222-8222-222222222222";
+    const TEAM_CROSS_ORG: &str = "33333333-3333-4333-8333-333333333333";
+    const TEAM_NONMEMBER: &str = "44444444-4444-4444-8444-444444444444";
+    const TEAM_INACTIVE: &str = "55555555-5555-4555-8555-555555555555";
+    const TEAM_SAME_ORG_NONMEMBER: &str = "66666666-6666-4666-8666-666666666666";
+    const TEAM_UNKNOWN: &str = "99999999-9999-4999-8999-999999999999";
+    const CROSS_ORG: &str = "ffffffff-ffff-4fff-bfff-fffffffffff1";
+    const NONMEMBER_ORG: &str = "ffffffff-ffff-4fff-bfff-fffffffffff2";
+    let web_email = format!("webui-{}@example.test", uniq());
+    let web_user = create_user(&seed, &web_email).await;
     let web_org = create_org(&seed, &format!("webui-org-{}", uniq()), &web_user).await;
+    let web_team = create_team(
+        &seed,
+        &web_org,
+        &web_user,
+        TEAM_DEFAULT,
+        "Alpha",
+        &format!("webui-team-{}", uniq()),
+        "active",
+    )
+    .await;
+    let second_team = create_team(
+        &seed,
+        &web_org,
+        &web_user,
+        TEAM_SECOND,
+        "Beta",
+        &format!("webui-team-second-{}", uniq()),
+        "active",
+    )
+    .await;
+    let cross_org = create_org_with_id(
+        &seed,
+        CROSS_ORG,
+        &format!("cross-org-{}", uniq()),
+        &web_user,
+    )
+    .await;
+    let cross_team = create_team(
+        &seed,
+        &cross_org,
+        &web_user,
+        TEAM_CROSS_ORG,
+        "Gamma",
+        &format!("cross-team-{}", uniq()),
+        "active",
+    )
+    .await;
+    let inactive_team = create_team(
+        &seed,
+        &web_org,
+        &web_user,
+        TEAM_INACTIVE,
+        "Inactive",
+        &format!("inactive-team-{}", uniq()),
+        "inactive",
+    )
+    .await;
+
+    // A second user owns both a same-org team and a separate-org team. The
+    // authenticated browser belongs to neither: the former is the decisive
+    // intra-org ownership control, while the latter retains the hard RLS/org
+    // isolation control.
+    let other_user = create_user(&seed, &format!("other-{}@example.test", uniq())).await;
+    let same_org_nonmember_team = create_team(
+        &seed,
+        &web_org,
+        &other_user,
+        TEAM_SAME_ORG_NONMEMBER,
+        "Same Org Forbidden",
+        &format!("same-org-forbidden-team-{}", uniq()),
+        "active",
+    )
+    .await;
+    let other_org = create_org_with_id(
+        &seed,
+        NONMEMBER_ORG,
+        &format!("other-org-{}", uniq()),
+        &other_user,
+    )
+    .await;
+    let other_team = create_team(
+        &seed,
+        &other_org,
+        &other_user,
+        TEAM_NONMEMBER,
+        "Forbidden",
+        &format!("other-team-{}", uniq()),
+        "active",
+    )
+    .await;
     let raw_session = format!("hosted-cookie-{}", uniq());
     let csrf_token = format!("csrf-{}", uniq());
     sqlx::query(
         "INSERT INTO auth_sessions \
-         (id_hash, user_id, auth_level, csrf_token, acting_org_id, expires_at) \
-         VALUES ($1, $2, 'authenticated', $3, $4::uuid, NOW() + INTERVAL '15 minutes')",
+         (id_hash, user_id, auth_level, csrf_token, acting_org_id, acting_team_id, expires_at) \
+         VALUES ($1, $2, 'authenticated', $3, $4::uuid, $5, NOW() + INTERVAL '15 minutes')",
     )
     .bind(ah_auth::hash_session_id(&raw_session))
     .bind(&web_user)
     .bind(&csrf_token)
     .bind(&web_org)
+    .bind(&web_team)
     .execute(&seed)
     .await
     .expect("seed real hosted WebUI cookie session");
+
+    // Viewer control for the explicit `team_id IS NULL` policy: the user is a
+    // live member of both the org and default team, but is not an org operator.
+    let viewer_user = create_user(&seed, &format!("viewer-{}@example.test", uniq())).await;
+    sqlx::query(
+        "INSERT INTO org_members (id, org_id, user_id, role) VALUES ($1, $2::uuid, $3, 'viewer')",
+    )
+    .bind(format!("viewer-org-membership-{}", uniq()))
+    .bind(&web_org)
+    .bind(&viewer_user)
+    .execute(&seed)
+    .await
+    .expect("seed viewer org membership");
+    sqlx::query(
+        "INSERT INTO team_members (id, team_id, org_id, user_id, role, status) \
+         VALUES ($1, $2, $3::uuid, $4, 'viewer', 'active')",
+    )
+    .bind(format!("viewer-team-membership-{}", uniq()))
+    .bind(&web_team)
+    .bind(&web_org)
+    .bind(&viewer_user)
+    .execute(&seed)
+    .await
+    .expect("seed viewer team membership");
+    let viewer_raw_session = format!("hosted-viewer-cookie-{}", uniq());
+    sqlx::query(
+        "INSERT INTO auth_sessions \
+         (id_hash, user_id, auth_level, csrf_token, acting_org_id, acting_team_id, expires_at) \
+         VALUES ($1, $2, 'authenticated', $3, $4::uuid, $5, NOW() + INTERVAL '15 minutes')",
+    )
+    .bind(ah_auth::hash_session_id(&viewer_raw_session))
+    .bind(&viewer_user)
+    .bind(format!("viewer-csrf-{}", uniq()))
+    .bind(&web_org)
+    .bind(&web_team)
+    .execute(&seed)
+    .await
+    .expect("seed viewer hosted cookie session");
     seed.close().await;
 
     // Boot the FULL real ah-rest-server through the production `Server::new` path
@@ -656,14 +1125,15 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             canonical_origin: None,
             front_door_origin_hosts: Vec::new(),
             marketing_root: None,
-            executor_svid_ca_cert_path: None,
-            executor_svid_ca_key_path: None,
-            executor_trust_domain: None,
-            executor_gateway_url: None,
-            byo_executor_enabled: false,
+            executor_svid_ca_cert_path: Some(executor_ca_cert),
+            executor_svid_ca_key_path: Some(executor_ca_key),
+            executor_trust_domain: Some("executors.agentharbor.test".to_string()),
+            executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+            byo_executor_enabled: true,
             managed_executor_enabled: false,
         },
         hosted_pg_names: Some(names.clone()),
+        enable_webui: browser_e2e,
         ..Default::default()
     };
 
@@ -676,6 +1146,34 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             panic!("the unified real-hosted ah-rest-server must boot: {e}");
         }
     };
+    let default_data = seed_team_dashboard_fixture(&admin, &web_org, &web_team, "alpha", 1).await;
+    let second_data = seed_team_dashboard_fixture(&admin, &web_org, &second_team, "beta", 2).await;
+    let cross_data = seed_team_dashboard_fixture(&admin, &cross_org, &cross_team, "gamma", 3).await;
+    let other_data =
+        seed_team_dashboard_fixture(&admin, &other_org, &other_team, "forbidden", 4).await;
+    let same_org_nonmember_data = seed_team_dashboard_fixture(
+        &admin,
+        &web_org,
+        &same_org_nonmember_team,
+        "same-org-forbidden",
+        1,
+    )
+    .await;
+    let slash_session_id = format!("session/beta-{}", uniq());
+    let dot_session_id = format!("session.beta-{}", uniq());
+    let org_level_session_id = format!("session-org-level-{}", uniq());
+    seed_live_byo_gateways(&admin, &default_data, &web_org, &web_team, 'a').await;
+    seed_live_byo_gateways(&admin, &second_data, &web_org, &second_team, 'b').await;
+    seed_live_byo_gateways(&admin, &cross_data, &cross_org, &cross_team, 'c').await;
+    seed_live_byo_gateways(&admin, &other_data, &other_org, &other_team, 'd').await;
+    seed_live_byo_gateways(
+        &admin,
+        &same_org_nonmember_data,
+        &web_org,
+        &same_org_nonmember_team,
+        'e',
+    )
+    .await;
     let bound = server.bind().await.expect("bind unified hosted server");
     let addr = bound.local_addr();
     let base = format!("http://{addr}");
@@ -714,8 +1212,47 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
         "the agent-execution `/api/v1/version` route must stay reachable on the unified hosted server",
     );
 
-    let tasks = client
-        .get(format!("{base}/api/v1/tasks"))
+    let unauthenticated_me = client
+        .get(format!("{base}/api/v1/user/me"))
+        .header("host", "agent-harbor.com")
+        .send()
+        .await
+        .expect("unauthenticated current-user request reaches front door");
+    assert_eq!(
+        unauthenticated_me.status(),
+        StatusCode::UNAUTHORIZED,
+        "the current-user route must stay authentication-gated"
+    );
+    assert!(
+        unauthenticated_me.headers().get("location").is_none(),
+        "an unauthenticated API request must return JSON 401, not redirect"
+    );
+
+    if browser_e2e {
+        let unauthenticated_webui = client
+            .get(&base)
+            .header("host", "agent-harbor.com")
+            .header(reqwest::header::ACCEPT, "text/html")
+            .send()
+            .await
+            .expect("unauthenticated production WebUI navigation reaches front door");
+        assert_eq!(
+            unauthenticated_webui.status(),
+            StatusCode::FOUND,
+            "the outer production front door must deny an unauthenticated WebUI navigation"
+        );
+        assert!(
+            unauthenticated_webui
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|location| location.starts_with("https://get.agent-harbor.com/")),
+            "the denied WebUI navigation must point at the configured marketing boundary"
+        );
+    }
+
+    let current_user = client
+        .get(format!("{base}/api/v1/user/me"))
         .header("host", "agent-harbor.com")
         .header(
             reqwest::header::COOKIE,
@@ -723,12 +1260,960 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
         )
         .send()
         .await
-        .expect("real hosted cookie request reaches unified task API");
+        .expect("authenticated current-user request reaches the real platform router");
     assert_eq!(
-        tasks.status(),
+        current_user.status(),
         StatusCode::OK,
-        "a real platform cookie must resolve its authoritative org through the request-role pool"
+        "a live hosted cookie must resolve GET /api/v1/user/me on the unified production surface"
     );
+    let current_user: serde_json::Value = current_user.json().await.expect("current-user JSON");
+    assert_eq!(current_user["id"], web_user);
+    assert_eq!(current_user["userId"], web_user);
+    assert_eq!(current_user["email"], web_email);
+    assert_eq!(current_user["tenantId"], web_org);
+    assert_eq!(current_user["orgId"], web_org);
+    assert_eq!(current_user["org_id"], web_org);
+    assert_eq!(current_user["isPlatformAdmin"], false);
+    let teams = current_user["teams"].as_array().expect("current-user teams");
+    assert_eq!(teams.len(), 3, "every live team membership is returned");
+    for expected in [&web_team, &second_team, &cross_team] {
+        assert!(teams.iter().any(|team| team["team_id"] == *expected));
+    }
+    assert!(
+        teams
+            .iter()
+            .any(|team| team["team_id"] == cross_team && team["org_id"] == cross_org),
+        "an authorized cross-org team must be offered by the live profile"
+    );
+    assert!(
+        teams.iter().all(|team| team["team_id"] != other_team),
+        "another user's team must never leak through /api/v1/user/me"
+    );
+    assert!(
+        teams.iter().all(|team| team["team_id"] != same_org_nonmember_team),
+        "a same-org team without live membership must never leak through /api/v1/user/me"
+    );
+    assert!(
+        teams.iter().all(|team| team["org_id"] != other_org),
+        "another user's org must never leak through /api/v1/user/me"
+    );
+    assert!(
+        teams.iter().all(|team| team["team_id"] != inactive_team),
+        "an inactive team must disappear from the live switcher"
+    );
+
+    // Absence is explicitly deterministic: the live session's acting org plus
+    // its re-verified acting team (TEAM_DEFAULT), not an org aggregate. Every
+    // explicit case below must change all three user-visible data surfaces.
+    for (label, selected_team, expected) in [
+        ("absent deterministic default", None, &default_data),
+        ("explicit default", Some(web_team.as_str()), &default_data),
+        (
+            "same-org non-default",
+            Some(second_team.as_str()),
+            &second_data,
+        ),
+        (
+            "authorized cross-org",
+            Some(cross_team.as_str()),
+            &cross_data,
+        ),
+    ] {
+        let (task_status, task_body) =
+            hosted_browser_json(&client, &base, &raw_session, "/api/v1/tasks", selected_team).await;
+        assert_eq!(task_status, StatusCode::OK, "{label}: task status");
+        let task_ids: Vec<_> = task_body["tasks"]
+            .as_array()
+            .expect("task items")
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(
+            task_ids,
+            vec![expected.task_id.as_str()],
+            "{label}: task scope"
+        );
+
+        let (session_status, session_body) = hosted_browser_json(
+            &client,
+            &base,
+            &raw_session,
+            "/api/v1/sessions",
+            selected_team,
+        )
+        .await;
+        assert_eq!(session_status, StatusCode::OK, "{label}: session status");
+        let session_ids: Vec<_> = session_body["items"]
+            .as_array()
+            .expect("session items")
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(
+            session_ids,
+            vec![expected.session_id.as_str()],
+            "{label}: session scope"
+        );
+
+        let (executor_status, executor_body) = hosted_browser_json(
+            &client,
+            &base,
+            &raw_session,
+            "/api/v1/executors",
+            selected_team,
+        )
+        .await;
+        assert_eq!(executor_status, StatusCode::OK, "{label}: executor status");
+        let executor_ids: std::collections::HashSet<_> = executor_body["items"]
+            .as_array()
+            .expect("executor items")
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(
+            executor_ids,
+            expected.executor_ids.iter().map(String::as_str).collect(),
+            "{label}: durable BYO inventory scope"
+        );
+
+        let (summary_status, summary_body) = hosted_browser_json(
+            &client,
+            &base,
+            &raw_session,
+            "/api/v1/executors/summary",
+            selected_team,
+        )
+        .await;
+        assert_eq!(
+            summary_status,
+            StatusCode::OK,
+            "{label}: executor summary status"
+        );
+        assert_eq!(
+            summary_body["total"],
+            expected.executor_ids.len(),
+            "{label}: executor summary total"
+        );
+        assert_eq!(
+            summary_body["available"],
+            expected.executor_ids.len(),
+            "{label}: executor summary available"
+        );
+        assert_eq!(
+            summary_body["byOs"]["unknown"]["total"],
+            expected.executor_ids.len(),
+            "{label}: executor summary durable unknown-OS bucket"
+        );
+    }
+
+    // Keep special encoded-id fixtures out of the dashboard cardinality proof
+    // above. They are inserted only for the following by-id route probes.
+    let slash_task_id = seed_team_session_with_id(
+        &admin,
+        &web_org,
+        &second_team,
+        &slash_session_id,
+        "beta-slash",
+    )
+    .await;
+    let dot_task_id =
+        seed_team_session_with_id(&admin, &web_org, &second_team, &dot_session_id, "beta-dot")
+            .await;
+
+    let websocket_request = |session_id: &str, selected_team: Option<&str>| {
+        let selected = selected_team
+            .map(|team| format!("&__ah_selected_team={team}"))
+            .unwrap_or_default();
+        client
+            .get(format!(
+                "{base}/api/v1/sessions/{session_id}/terminal?mode=observer{selected}"
+            ))
+            .header("host", "agent-harbor.com")
+            .header(
+                reqwest::header::COOKIE,
+                format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+            )
+            .header(reqwest::header::CONNECTION, "upgrade")
+            .header(reqwest::header::UPGRADE, "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+    };
+
+    // Middleware-order regression: this ordinary owning-team request can only
+    // succeed when tenant middleware has populated TenantContext/TeamContext
+    // before the session-scope middleware runs. Pair it with the same-org
+    // foreign-team 404 below so bypassing the scope layer cannot make the test
+    // pass accidentally.
+    //
+    // A selected team is resource ownership, not merely a way to choose the
+    // surrounding org. Prove the same-org boundary on every transport class:
+    // ordinary JSON detail, raw HTML, native EventSource and terminal WebSocket.
+    let own_detail = client
+        .get(format!(
+            "{base}/api/v1/sessions/{}",
+            default_data.session_id
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &web_team)
+        .send()
+        .await
+        .expect("owning-team detail request");
+    let own_detail_status = own_detail.status();
+    if own_detail_status != StatusCode::OK {
+        let body = own_detail.text().await.expect("owning-team detail error body");
+        panic!("owning-team detail status={own_detail_status} body={body}");
+    }
+
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, team_id, status, started_at) \
+         VALUES ($1, $2::uuid, NULL, 'running', NOW())",
+    )
+    .bind(&org_level_session_id)
+    .bind(&web_org)
+    .execute(&admin)
+    .await
+    .expect("seed explicit org-level session");
+    let owner_org_level = client
+        .get(format!("{base}/api/v1/sessions/{org_level_session_id}"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &web_team)
+        .send()
+        .await
+        .expect("owner org-level session request");
+    assert_eq!(
+        owner_org_level.status(),
+        StatusCode::OK,
+        "org owner may address an explicitly unassigned session"
+    );
+    let viewer_org_level = client
+        .get(format!("{base}/api/v1/sessions/{org_level_session_id}"))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={viewer_raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &web_team)
+        .send()
+        .await
+        .expect("viewer org-level session request");
+    assert_eq!(
+        viewer_org_level.status(),
+        StatusCode::NOT_FOUND,
+        "org-level resources are reserved for owner/operator, not ordinary viewers"
+    );
+    sqlx::query("DELETE FROM sessions WHERE id = $1")
+        .bind(&org_level_session_id)
+        .execute(&admin)
+        .await
+        .expect("remove org-level role-policy fixture before dashboard assertions");
+
+    let own_raw = client
+        .get(format!(
+            "{base}/api/v1/sessions/{}/conversation?format=html",
+            default_data.session_id
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &web_team)
+        .send()
+        .await
+        .expect("owning-team raw request");
+    assert_eq!(own_raw.status(), StatusCode::OK);
+    assert!(
+        own_raw
+            .text()
+            .await
+            .expect("owning-team raw body")
+            .contains("alpha cross-org selected-team native event"),
+        "owning Alpha raw resource must contain its durable event"
+    );
+
+    let mut own_sse = client
+        .get(format!(
+            "{base}/api/v1/sessions/{}/events?from=0&__ah_selected_team={}",
+            default_data.session_id, web_team
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .send()
+        .await
+        .expect("owning-team native SSE request");
+    assert_eq!(own_sse.status(), StatusCode::OK);
+    let mut own_sse_body = String::new();
+    for _ in 0..8 {
+        match tokio::time::timeout(Duration::from_secs(2), own_sse.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                own_sse_body.push_str(&String::from_utf8_lossy(&chunk));
+                if own_sse_body.contains("alpha cross-org selected-team native event") {
+                    break;
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => panic!("read owning-team SSE body: {error}"),
+            Err(_) => continue,
+        }
+    }
+    assert!(
+        own_sse_body.contains("alpha cross-org selected-team native event"),
+        "owning Alpha SSE must deliver its durable event; body={own_sse_body:?}"
+    );
+    let own_ws = websocket_request(&default_data.session_id, Some(web_team.as_str()))
+        .send()
+        .await
+        .expect("owning-team terminal request");
+    assert_eq!(own_ws.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    let other_selected_from_alpha = client
+        .get(format!("{base}/api/v1/sessions/{}", second_data.session_id))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &web_team)
+        .send()
+        .await
+        .expect("same-org other-team detail control");
+    assert_eq!(
+        other_selected_from_alpha.status(),
+        StatusCode::NOT_FOUND,
+        "selected Alpha must not address a Beta-owned session despite membership in both"
+    );
+    let other_selected_from_beta = client
+        .get(format!("{base}/api/v1/sessions/{}", second_data.session_id))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &second_team)
+        .send()
+        .await
+        .expect("same-org owning-team detail control");
+    assert_eq!(other_selected_from_beta.status(), StatusCode::OK);
+
+    // The router matches the encoded URI segment but every handler receives the
+    // once-decoded Axum Path capture. The pre-handler ownership gate must use
+    // that exact same capture. A raw-path gate would look up the literal `%2D`
+    // alias, see no scope, and let the handler resolve this real Beta row under
+    // Alpha's org-only context.
+    let encoded_beta_id = second_data.session_id.replacen('-', "%2D", 1);
+    assert_ne!(encoded_beta_id, second_data.session_id);
+    let encoded_beta_detail_for_alpha = client
+        .get(format!(
+            "{base}/api/v1/sessions/{encoded_beta_id}?view=full"
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &web_team)
+        .send()
+        .await
+        .expect("encoded Beta detail from selected Alpha");
+    assert_eq!(
+        encoded_beta_detail_for_alpha.status(),
+        StatusCode::NOT_FOUND,
+        "encoded alias must not bypass selected-team detail ownership"
+    );
+
+    let encoded_beta_raw_for_alpha = client
+        .get(format!(
+            "{base}/api/v1/sessions/{encoded_beta_id}/conversation?format=html"
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &web_team)
+        .send()
+        .await
+        .expect("encoded Beta raw resource from selected Alpha");
+    assert_eq!(encoded_beta_raw_for_alpha.status(), StatusCode::NOT_FOUND);
+
+    let encoded_beta_sse_for_alpha = client
+        .get(format!(
+            "{base}/api/v1/sessions/{encoded_beta_id}/events?from=0&__ah_selected_team={web_team}"
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .send()
+        .await
+        .expect("encoded Beta SSE from selected Alpha");
+    assert_eq!(encoded_beta_sse_for_alpha.status(), StatusCode::NOT_FOUND);
+
+    let encoded_beta_ws_for_alpha = websocket_request(&encoded_beta_id, Some(web_team.as_str()))
+        .send()
+        .await
+        .expect("encoded Beta terminal from selected Alpha");
+    assert_eq!(encoded_beta_ws_for_alpha.status(), StatusCode::NOT_FOUND);
+
+    // Detail has GET/PUT/DELETE handlers, while HEAD is routed through GET.
+    // State-changing cookie requests include the real CSRF token so each method
+    // reaches the same ownership boundary instead of failing earlier on CSRF.
+    for method in [
+        reqwest::Method::GET,
+        reqwest::Method::HEAD,
+        reqwest::Method::PUT,
+        reqwest::Method::DELETE,
+    ] {
+        let response = client
+            .request(
+                method.clone(),
+                format!("{base}/api/v1/sessions/{encoded_beta_id}?method-probe=1"),
+            )
+            .header("host", "agent-harbor.com")
+            .header(
+                reqwest::header::COOKIE,
+                format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+            )
+            .header("X-AH-Team", &web_team)
+            .header("X-CSRF-Token", &csrf_token)
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("encoded Beta {method} request: {error}"));
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "encoded alias must be denied for routed method {method}"
+        );
+    }
+
+    // Selecting the owning Beta team makes the same encoded resource fully
+    // interactive across JSON, raw, EventSource, and WebSocket transports.
+    let encoded_beta_detail_for_beta = client
+        .get(format!(
+            "{base}/api/v1/sessions/{encoded_beta_id}?view=full"
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &second_team)
+        .send()
+        .await
+        .expect("encoded Beta detail from selected Beta");
+    assert_eq!(encoded_beta_detail_for_beta.status(), StatusCode::OK);
+    let encoded_beta_detail_body: serde_json::Value =
+        encoded_beta_detail_for_beta.json().await.expect("encoded Beta detail JSON");
+    assert_eq!(
+        encoded_beta_detail_body["id"], second_data.session_id,
+        "handler and gate must resolve the same decoded session id"
+    );
+
+    let encoded_beta_raw_for_beta = client
+        .get(format!(
+            "{base}/api/v1/sessions/{encoded_beta_id}/conversation?format=html"
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &second_team)
+        .send()
+        .await
+        .expect("encoded Beta raw resource from selected Beta");
+    assert_eq!(encoded_beta_raw_for_beta.status(), StatusCode::OK);
+    assert!(
+        encoded_beta_raw_for_beta
+            .text()
+            .await
+            .expect("encoded Beta raw body")
+            .contains("beta cross-org selected-team native event")
+    );
+
+    let mut encoded_beta_sse_for_beta = client
+        .get(format!(
+            "{base}/api/v1/sessions/{encoded_beta_id}/events?from=0&__ah_selected_team={second_team}"
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .send()
+        .await
+        .expect("encoded Beta SSE from selected Beta");
+    assert_eq!(encoded_beta_sse_for_beta.status(), StatusCode::OK);
+    let mut encoded_beta_sse_body = String::new();
+    for _ in 0..8 {
+        match tokio::time::timeout(Duration::from_secs(2), encoded_beta_sse_for_beta.chunk()).await
+        {
+            Ok(Ok(Some(chunk))) => {
+                encoded_beta_sse_body.push_str(&String::from_utf8_lossy(&chunk));
+                if encoded_beta_sse_body.contains("beta cross-org selected-team native event") {
+                    break;
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => panic!("read encoded Beta SSE body: {error}"),
+            Err(_) => continue,
+        }
+    }
+    assert!(
+        encoded_beta_sse_body.contains("beta cross-org selected-team native event"),
+        "encoded Beta SSE must deliver the owning session event; body={encoded_beta_sse_body:?}"
+    );
+
+    let encoded_beta_ws_for_beta = websocket_request(&encoded_beta_id, Some(second_team.as_str()))
+        .send()
+        .await
+        .expect("encoded Beta terminal from selected Beta");
+    assert_eq!(
+        encoded_beta_ws_for_beta.status(),
+        StatusCode::SWITCHING_PROTOCOLS
+    );
+
+    // Dot and unreserved characters are valid encoded aliases and must retain
+    // ownership; double encoding is decoded exactly once and cannot alias the
+    // original id. Invalid UTF-8 is rejected by Axum before either gate/handler.
+    let encoded_unreserved_beta_id = encoded_beta_id.replacen('s', "%73", 1);
+    let encoded_unreserved = client
+        .get(format!(
+            "{base}/api/v1/sessions/{encoded_unreserved_beta_id}"
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &second_team)
+        .send()
+        .await
+        .expect("encoded unreserved session request");
+    assert_eq!(encoded_unreserved.status(), StatusCode::OK);
+
+    let encoded_dot_id = dot_session_id.replace('.', "%2E");
+    for (selected_team, expected_status) in [
+        (web_team.as_str(), StatusCode::NOT_FOUND),
+        (second_team.as_str(), StatusCode::OK),
+    ] {
+        let response = client
+            .get(format!("{base}/api/v1/sessions/{encoded_dot_id}"))
+            .header("host", "agent-harbor.com")
+            .header(
+                reqwest::header::COOKIE,
+                format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+            )
+            .header("X-AH-Team", selected_team)
+            .send()
+            .await
+            .expect("encoded-dot session request");
+        assert_eq!(
+            response.status(),
+            expected_status,
+            "encoded dot selected_team={selected_team}"
+        );
+        if expected_status == StatusCode::OK {
+            let body: serde_json::Value = response.json().await.expect("encoded-dot detail JSON");
+            assert_eq!(body["id"], dot_session_id);
+        }
+    }
+
+    for encoded_id in [
+        encoded_beta_id.replacen("%2D", "%252D", 1),
+        encoded_beta_id.replacen("%2D", "%ZZ", 1),
+    ] {
+        let response = client
+            .get(format!("{base}/api/v1/sessions/{encoded_id}"))
+            .header("host", "agent-harbor.com")
+            .header(
+                reqwest::header::COOKIE,
+                format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+            )
+            .header("X-AH-Team", &second_team)
+            .send()
+            .await
+            .expect("non-alias encoded session request");
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "encoded_id={encoded_id}"
+        );
+    }
+    let invalid_utf8_beta = client
+        .get(format!(
+            "{base}/api/v1/sessions/{}",
+            encoded_beta_id.replacen("%2D", "%FF", 1)
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &second_team)
+        .send()
+        .await
+        .expect("invalid UTF-8 session request");
+    assert_eq!(invalid_utf8_beta.status(), StatusCode::BAD_REQUEST);
+
+    // Encoded slash remains a single route capture and is decoded before both
+    // authorization and the handler. The raw slash form does not match this
+    // route, and a double encoding is not decoded twice.
+    let encoded_slash_id = slash_session_id.replace('/', "%2F");
+    for (selected_team, expected_status) in [
+        (web_team.as_str(), StatusCode::NOT_FOUND),
+        (second_team.as_str(), StatusCode::OK),
+    ] {
+        let response = client
+            .get(format!(
+                "{base}/api/v1/sessions/{encoded_slash_id}?source=client"
+            ))
+            .header("host", "agent-harbor.com")
+            .header(
+                reqwest::header::COOKIE,
+                format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+            )
+            .header("X-AH-Team", selected_team)
+            .send()
+            .await
+            .expect("encoded-slash session request");
+        assert_eq!(
+            response.status(),
+            expected_status,
+            "selected_team={selected_team}"
+        );
+        if expected_status == StatusCode::OK {
+            let body: serde_json::Value = response.json().await.expect("encoded-slash detail JSON");
+            assert_eq!(body["id"], slash_session_id);
+        }
+    }
+    for non_alias in [
+        slash_session_id.clone(),
+        encoded_slash_id.replace("%2F", "%252F"),
+        format!("{encoded_slash_id}/"),
+    ] {
+        let response = client
+            .get(format!("{base}/api/v1/sessions/{non_alias}"))
+            .header("host", "agent-harbor.com")
+            .header(
+                reqwest::header::COOKIE,
+                format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+            )
+            .header("X-AH-Team", &second_team)
+            .send()
+            .await
+            .expect("slash non-alias session request");
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "non_alias={non_alias}"
+        );
+    }
+
+    // These deliberately unusual identifiers are route-contract fixtures, not
+    // dashboard inventory. Remove them before the browser validates exact task
+    // and session cardinality for the Alpha/Beta switcher.
+    remove_team_session_with_id_fixture(&admin, &slash_session_id, &slash_task_id).await;
+    remove_team_session_with_id_fixture(&admin, &dot_session_id, &dot_task_id).await;
+
+    let same_org_forbidden_detail = client
+        .get(format!(
+            "{base}/api/v1/sessions/{}",
+            same_org_nonmember_data.session_id
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &web_team)
+        .send()
+        .await
+        .expect("same-org nonmember detail request");
+    assert_eq!(same_org_forbidden_detail.status(), StatusCode::NOT_FOUND);
+
+    let same_org_forbidden_raw = client
+        .get(format!(
+            "{base}/api/v1/sessions/{}/conversation?format=html",
+            same_org_nonmember_data.session_id
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &web_team)
+        .send()
+        .await
+        .expect("same-org nonmember raw request");
+    assert_eq!(same_org_forbidden_raw.status(), StatusCode::NOT_FOUND);
+
+    let same_org_forbidden_sse = client
+        .get(format!(
+            "{base}/api/v1/sessions/{}/events?from=0&__ah_selected_team={}",
+            same_org_nonmember_data.session_id, web_team
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .send()
+        .await
+        .expect("same-org nonmember native SSE request");
+    assert_eq!(same_org_forbidden_sse.status(), StatusCode::NOT_FOUND);
+
+    let same_org_forbidden_ws =
+        websocket_request(&same_org_nonmember_data.session_id, Some(web_team.as_str()))
+            .send()
+            .await
+            .expect("same-org nonmember terminal request");
+    assert_eq!(same_org_forbidden_ws.status(), StatusCode::NOT_FOUND);
+
+    let select_same_org_nonmember = client
+        .get(format!(
+            "{base}/api/v1/sessions/{}",
+            same_org_nonmember_data.session_id
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &same_org_nonmember_team)
+        .send()
+        .await
+        .expect("select same-org nonmember team");
+    assert_eq!(
+        select_same_org_nonmember.status(),
+        StatusCode::FORBIDDEN,
+        "a same-org team still requires live team membership at selection"
+    );
+
+    // Native EventSource cannot attach X-AH-Team. Drive the reserved query hint
+    // through the real socket, production front door, cookie resolver, live
+    // membership functions, tenant middleware, session ownership gate, and SSE
+    // handler. The ordinary `from` cursor remains intact and the seeded durable
+    // cross-org event must actually arrive, not merely produce a 200 header.
+    let native_event_marker = "gamma cross-org selected-team native event";
+    let mut sse = client
+        .get(format!(
+            "{base}/api/v1/sessions/{}/events?from=0&__ah_selected_team={}",
+            cross_data.session_id, cross_team
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .send()
+        .await
+        .expect("selected cross-org native SSE request");
+    assert_eq!(
+        sse.status(),
+        StatusCode::OK,
+        "selected cross-org SSE status"
+    );
+    assert!(
+        sse.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream")),
+        "selected cross-org SSE must reach the real event-stream handler"
+    );
+    let mut sse_body = String::new();
+    for _ in 0..8 {
+        match tokio::time::timeout(Duration::from_secs(2), sse.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                sse_body.push_str(&String::from_utf8_lossy(&chunk));
+                if sse_body.contains(native_event_marker) {
+                    break;
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => panic!("read selected cross-org SSE body: {error}"),
+            Err(_) => continue,
+        }
+    }
+    assert!(
+        sse_body.contains("event: session") && sse_body.contains(native_event_marker),
+        "selected cross-org SSE must deliver the seeded durable event; body={sse_body:?}"
+    );
+
+    // A raw session resource uses the normal selected-team header. Its HTML is
+    // rendered from the same durable event, proving non-JSON/direct client
+    // operations remain bound to the chosen cross-org session.
+    let raw_conversation = client
+        .get(format!(
+            "{base}/api/v1/sessions/{}/conversation?format=html",
+            cross_data.session_id
+        ))
+        .header("host", "agent-harbor.com")
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", ah_auth::SESSION_COOKIE_NAME),
+        )
+        .header("X-AH-Team", &cross_team)
+        .send()
+        .await
+        .expect("selected cross-org raw conversation request");
+    assert_eq!(
+        raw_conversation.status(),
+        StatusCode::OK,
+        "selected cross-org raw session resource status"
+    );
+    assert!(
+        raw_conversation
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/html")),
+        "selected raw conversation must preserve its document content type"
+    );
+    let raw_conversation = raw_conversation.text().await.expect("raw conversation body");
+    assert!(
+        raw_conversation.contains(native_event_marker),
+        "selected raw conversation must contain the cross-org durable event"
+    );
+
+    // Reach the actual WebSocket upgrade extractor. Without the reserved hint,
+    // the cross-org session is invisible from the cookie's default team (404).
+    // With it, authorization succeeds and the handler completes the real
+    // WebSocket handshake (101). This proves more than URL construction or a
+    // middleware-only probe: selected-team tenant resolution happens before
+    // the real upgrade.
+    let default_team_terminal = websocket_request(&cross_data.session_id, None)
+        .send()
+        .await
+        .expect("default-team cross-org terminal control");
+    assert_eq!(
+        default_team_terminal.status(),
+        StatusCode::NOT_FOUND,
+        "without the native selected-team hint the cross-org session must stay invisible"
+    );
+    let selected_team_terminal = websocket_request(&cross_data.session_id, Some(&cross_team))
+        .send()
+        .await
+        .expect("selected cross-org terminal upgrade request");
+    assert_eq!(
+        selected_team_terminal.status(),
+        StatusCode::SWITCHING_PROTOCOLS,
+        "selected cross-org terminal must pass tenant authorization and complete the WebSocket upgrade"
+    );
+
+    // Every selected-team rejection is a 403, never a fallback to TEAM_DEFAULT.
+    for (label, rejected_team) in [
+        ("malformed", "11111111111141118111111111111111"),
+        ("unknown", TEAM_UNKNOWN),
+        ("nonmember", other_team.as_str()),
+        ("same-org nonmember", same_org_nonmember_team.as_str()),
+        ("inactive", inactive_team.as_str()),
+    ] {
+        let (status, body) = hosted_browser_json(
+            &client,
+            &base,
+            &raw_session,
+            "/api/v1/tasks",
+            Some(rejected_team),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{label} team hint");
+        assert_eq!(body["error"], "forbidden", "{label} team error body");
+
+        let (summary_status, summary_body) = hosted_browser_json(
+            &client,
+            &base,
+            &raw_session,
+            "/api/v1/executors/summary",
+            Some(rejected_team),
+        )
+        .await;
+        assert_eq!(
+            summary_status,
+            StatusCode::FORBIDDEN,
+            "{label} executor-summary team hint"
+        );
+        assert_eq!(summary_body["error"], "forbidden");
+    }
+
+    if browser_e2e {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("resolve repository root");
+        let output = tokio::process::Command::new("node")
+            .arg("scripts/production-hosted-webui-browser-e2e.mjs")
+            .current_dir(&repo_root)
+            .env("BASE_URL", format!("http://localhost:{}", addr.port()))
+            .env("SESSION_COOKIE_NAME", ah_auth::SESSION_COOKIE_NAME)
+            .env("SESSION_COOKIE_VALUE", &raw_session)
+            .env("EXPECTED_USER_ID", &web_user)
+            .env("EXPECTED_EMAIL", &web_email)
+            .env("EXPECTED_ORG_ID", &web_org)
+            .env("DEFAULT_TEAM_ID", &web_team)
+            .env("DEFAULT_TEAM_LABEL", "Hosted Boot Org / Alpha")
+            .env("DEFAULT_TASK_ID", &default_data.task_id)
+            .env("DEFAULT_SESSION_ID", &default_data.session_id)
+            .env("DEFAULT_EXECUTOR_ID", &default_data.executor_ids[0])
+            .env(
+                "DEFAULT_EXECUTOR_COUNT",
+                default_data.executor_ids.len().to_string(),
+            )
+            .env("SECOND_TEAM_ID", &second_team)
+            .env("SECOND_TEAM_LABEL", "Hosted Boot Org / Beta")
+            .env("SECOND_TASK_ID", &second_data.task_id)
+            .env("SECOND_SESSION_ID", &second_data.session_id)
+            .env("SECOND_EXECUTOR_ID", &second_data.executor_ids[0])
+            .env(
+                "SECOND_EXECUTOR_COUNT",
+                second_data.executor_ids.len().to_string(),
+            )
+            .env("CROSS_ORG_ID", &cross_org)
+            .env("CROSS_TEAM_ID", &cross_team)
+            .env("CROSS_TASK_ID", &cross_data.task_id)
+            .env("CROSS_SESSION_ID", &cross_data.session_id)
+            .env("CROSS_EXECUTOR_ID", &cross_data.executor_ids[0])
+            .env(
+                "CROSS_EXECUTOR_COUNT",
+                cross_data.executor_ids.len().to_string(),
+            )
+            .env(
+                "CROSS_NATIVE_EVENT_MARKER",
+                "gamma cross-org selected-team native event",
+            )
+            .env("FORBIDDEN_ORG_ID", &other_org)
+            .env("FORBIDDEN_TEAM_ID", &other_team)
+            .env("FORBIDDEN_EXECUTOR_ID", &other_data.executor_ids[0])
+            .env("SAME_ORG_FORBIDDEN_TEAM_ID", &same_org_nonmember_team)
+            .env(
+                "SAME_ORG_FORBIDDEN_SESSION_ID",
+                &same_org_nonmember_data.session_id,
+            )
+            .env("INACTIVE_TEAM_ID", &inactive_team)
+            .env("UNKNOWN_TEAM_ID", TEAM_UNKNOWN)
+            .output()
+            .await
+            .expect("launch production hosted WebUI browser assertion");
+        assert!(
+            output.status.success(),
+            "production hosted WebUI browser assertion failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout).trim_end());
+    }
 
     // The bare `/vm-sessions/launch` agent-execution route is reachable: the
     // front-door passes it through to the handler (it is not bounced as an

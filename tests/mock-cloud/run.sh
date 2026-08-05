@@ -26,6 +26,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO/target}"
 MOCK_HOST="${MOCK_HOST:-127.0.0.1}"
 
 log() { printf '[mock-cloud] %s\n' "$*" >&2; }
@@ -47,7 +48,7 @@ resolve_ah_bin() {
     echo "$AH_BIN"
     return
   fi
-  for cand in "$REPO/target/debug/ah" "$REPO/target/release/ah"; do
+  for cand in "$TARGET_ROOT/debug/ah" "$TARGET_ROOT/release/ah"; do
     if [ -x "$cand" ]; then
       log "AH_BIN unset; using pre-built $cand" >&2
       echo "$cand"

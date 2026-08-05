@@ -4,10 +4,37 @@
 //! Test orchestrator for overlay filesystem E2E tests
 //! Tests overlay functionality and static mode enforcement
 
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 use tracing::{error, info, warn};
+
+/// Directory containing the built test binaries (`<target>/debug`).
+///
+/// This orchestrator is itself built into that directory, so its own
+/// executable's parent is the authoritative location and is inherently
+/// correct even when `CARGO_TARGET_DIR` relocates the build directory out of
+/// the worktree. Falls back to `CARGO_TARGET_DIR` (or the legacy
+/// current-dir-relative `target/debug`) when the executable path is
+/// unavailable.
+fn test_binaries_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.to_path_buf();
+        }
+    }
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        return PathBuf::from(dir).join("debug");
+    }
+    let project_root = std::env::current_dir()
+        .unwrap_or_default()
+        .parent() // tests/<name> -> tests/
+        .and_then(|p| p.parent()) // tests/ -> workspace root
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    project_root.join("target/debug")
+}
 
 #[derive(Debug)]
 enum OverlayTestType {
@@ -134,18 +161,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Starting Overlay Filesystem E2E Tests");
 
     // Get paths
-    let project_root = std::env::current_dir()
-        .unwrap_or_default()
-        .parent() // Go up from tests/overlay-enforcement to tests/
-        .unwrap_or(&std::env::current_dir().unwrap_or_default())
-        .parent() // Go up from tests/ to project root
-        .unwrap_or(&std::env::current_dir().unwrap_or_default())
-        .to_path_buf();
+    let test_binaries_dir = test_binaries_dir();
+    let sbx_helper_path = test_binaries_dir.join("sbx-helper");
 
-    let sbx_helper_path = project_root.join("target/debug/sbx-helper");
-    let test_binaries_dir = project_root.join("target/debug");
-
-    info!(project_root = %project_root.display(), sbx_helper = %sbx_helper_path.display(), "Resolved paths");
+    info!(test_binaries_dir = %test_binaries_dir.display(), sbx_helper = %sbx_helper_path.display(), "Resolved paths");
 
     if !sbx_helper_path.exists() {
         error!(path = %sbx_helper_path.display(), "sbx-helper binary not found; build with `cargo build --bin sbx-helper`");

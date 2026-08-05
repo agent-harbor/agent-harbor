@@ -213,7 +213,8 @@ fn known_tool_names(agent: QuestionAgent) -> &'static [&'static str] {
         QuestionAgent::Goose
         | QuestionAgent::Copilot
         | QuestionAgent::Cursor
-        | QuestionAgent::Amp => &[],
+        | QuestionAgent::Amp
+        | QuestionAgent::AntiGravity => &[],
     }
 }
 

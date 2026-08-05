@@ -21,6 +21,9 @@ set windows-shell := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypas
 
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
+# Cargo build output dir. The devshell relocates this per-worktree (out of the
+# tree) via CARGO_TARGET_DIR; fall back to the in-tree `target` when unset.
+target_dir := env('CARGO_TARGET_DIR', 'target')
 PRECOMMIT_CMD := "prek"
 PRECOMMIT_CONFIG := if os_family() == "windows" { "-c scripts/windows-devenv/pre-commit-config.yaml" } else { "" }
 
@@ -855,16 +858,24 @@ test-platform-pg *args:
 # collectively exhaust host resources to the point of unresponsiveness.
 #
 # THE FIX. Run the suite inside a guest VM. The `just test-in-vm` target
-# wraps the M35 test-isolation harness (start a VM recipe → copy source
-# over SSH without a writable host mount → exec inside guest → pull JUnit
-# XML back → tear down). On Linux, AH_TEST_IN_VM_BACKEND=libvirt uses the
+# wraps the M35 test-isolation harness (start a VM recipe → stream only
+# VCS-tracked source and tracked dirty contents over SSH → grow and preflight
+# an owned sparse runtime disk → exec inside guest → pull JUnit XML back →
+# tear down). Ignored/untracked host outputs such as target/ never enter the
+# guest. On Linux, AH_TEST_IN_VM_BACKEND=libvirt uses the
 # local QEMU `bin/run-vm` recipe path; AH_TEST_IN_VM_PACKAGE can override
 # the default package (`ah-test-guest` on aarch64 Linux,
 # `ubuntu-2404-vm-with-nix-ci` on x86_64 Linux).
+# Full-suite runs use a bounded 320 GiB virtual overlay and check expected
+# physical growth plus host reserve before launch. A cross-process lease keyed
+# by the writable filesystem prevents concurrent runs from both spending that
+# reserve. AH_TEST_IN_VM_RUNTIME_ROOT can move the owned writable layers to
+# another host filesystem.
 #
 # USAGE:
 #   just test-in-vm            # Rust workspace suite, inside the guest
 #   just test-in-vm agentfs    # one crate, inside the guest
+#   just test-in-vm agentfs-fuse-host -- --features fuse --test cargo_like_concurrency_tests
 #
 # OUTPUT. The harness pulls the guest's JUnit XML back to
 # `target/nextest/test-in-vm/junit.xml` — the same shape every other
@@ -878,7 +889,9 @@ test-platform-pg *args:
 
 # Run the AH test suite inside the M34 NixOS guest. Pass a crate name as
 # the first positional arg to scope the run to one crate; omit it to run
-# the workspace.
+# the workspace. Arguments after `--` are forwarded one-for-one to
+# `cargo nextest run` without shell re-parsing.
+[positional-arguments]
 test-in-vm *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -919,11 +932,12 @@ test-in-vm *args:
         --workspace "{{root-dir}}" \
         --junit "$junit_path" \
         "${backend_args[@]}" \
-        {{args}}
+        "$@"
 
 # Smoke-test the test-isolation harness with the in-memory mock backend.
 # This does not run the AH suite and must not be counted as full-suite
 # verification.
+[positional-arguments]
 test-in-vm-smoke *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -938,7 +952,7 @@ test-in-vm-smoke *args:
         --junit "$junit_path" \
         --backend mock \
         --allow-mock-smoke \
-        {{args}}
+        "$@"
 
 # Convenience aliases for the M36 verification probes — each scopes
 # `just test-in-vm` to a single, named crate (matches the M36 verification
@@ -1021,8 +1035,9 @@ prepare-dev-vm *args:
 # Validate the test-isolation plan without spawning any backend. Use
 # this to check your --vcpus / --ram-mib / --workspace combinations
 # before kicking off a real run.
+[positional-arguments]
 test-in-vm-dry-run *args:
-    cargo run -q -p ah-harness-vm --bin ah-harness-vm-test -- test-in-vm --dry-run {{args}}
+    cargo run -q -p ah-harness-vm --bin ah-harness-vm-test -- test-in-vm --dry-run "$@"
 
 # Broad compatibility alias. Prefer invoking the concrete suite target
 # directly during development (`just test-rust`, `just webui-test-all`,
@@ -1750,9 +1765,9 @@ lint-rust:
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
-    cargo clippy {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} || status=$?
+    cargo clippy --locked {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} || status=$?
     if [ -f "{{commercial-manifest}}" ]; then
-      cargo clippy --manifest-path "{{commercial-manifest}}" --workspace || status=$?
+      cargo clippy --locked --manifest-path "{{commercial-manifest}}" --workspace || status=$?
     fi
     exit $status
 
@@ -2167,7 +2182,7 @@ build-fuse-host:
 # The check itself is read-only — it does not modify anything on the
 # host.  Re-running after a kernel upgrade or `modprobe fuse` is safe.
 user-fuse-setup:
-    {{ if os_family() == "windows" { "echo 'FUSE passthrough is Linux-only; no setup needed on Windows.'" } else { "cargo build --quiet --release -p ah-cli && target/release/ah system check-fuse-passthrough" } }}
+    {{ if os_family() == "windows" { "echo 'FUSE passthrough is Linux-only; no setup needed on Windows.'" } else { "cargo build --quiet --release -p ah-cli && " + target_dir + "/release/ah system check-fuse-passthrough" } }}
 
 # Install a worktree-scoped sudoers drop-in that lets the current user
 # (or, equivalently, an AI coding agent acting on their behalf) restart
@@ -2280,7 +2295,7 @@ test-fuse-performance:
     ./scripts/test-fuse-performance.sh
 
 test-fuse-performance-release:
-    FUSE_BUILD_PROFILE=release AGENTFS_FUSE_HOST_BIN="target/release/agentfs-fuse-host" ./scripts/test-fuse-performance.sh
+    FUSE_BUILD_PROFILE=release AGENTFS_FUSE_HOST_BIN="{{target_dir}}/release/agentfs-fuse-host" ./scripts/test-fuse-performance.sh
 
 # Stress + fault-injection harness (F7)
 test-fuse-stress-contract:
@@ -3222,11 +3237,24 @@ test-webui-embedded-assets-release: webui-build-csr
     touch crates/ah-rest-server/src/webui_assets.rs
     cargo build -p ah-cli --release
     @echo "Running embedded assets smoke test..."
-    AH_BINARY=target/release/ah ./scripts/test-webui-embedded-assets.sh
+    AH_BINARY={{target_dir}}/release/ah ./scripts/test-webui-embedded-assets.sh
 
 # Validate the explicit, WebUI-only Cloudflare Pages production dispatch.
 test-production-webui-deploy-workflow:
     @"{{root-dir}}/tests/production-webui-deploy-workflow-test"
+
+# Real hosted production-readiness browser gate: build the exact CSR bundle,
+# serve it from the production Server path over a fresh PostgreSQL database,
+# and drive it with Chromium using a real DB-backed cookie session.
+test-production-hosted-webui-browser-e2e: webui-build-csr
+    AHPR_BROWSER_E2E=1 \
+      AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+      "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+      "{{root-dir}}/scripts/run-test-suite.sh" \
+      "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c \
+      'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run \
+        -p ah-rest-server --profile single --test hosted_boot_pg \
+        rest_server_agent_execution_routes_stay_reachable --no-tests=fail'
 
 # Run all Electron GUI checks (lint, type-check)
 electron-check:
@@ -3255,7 +3283,7 @@ manual-test-electron:
     @# --webui enables serving the embedded static assets
     @# WEBUI_URL tells Electron to use the mock server instead of starting ah webui subprocess
     @trap 'kill %1' EXIT; \
-      target/debug/mock_server --bind 127.0.0.1:3001 --cors --webui & \
+      {{target_dir}}/debug/mock_server --bind 127.0.0.1:3001 --cors --webui & \
       sleep 2 && \
       cd electron-app && WEBUI_URL=http://localhost:3001 yarn node scripts/launch-electron.mjs dist-electron/index.js
 
@@ -4084,7 +4112,7 @@ test-networks:
 test-debugging:
     just build-debugging-tests
     cargo test -p sandbox-integration-tests --verbose
-    ./target/debug/debugging_test_orchestrator
+    {{target_dir}}/debug/debugging_test_orchestrator
 
 # Build VM enforcement test binaries (qemu_vm_tester, kvm_device_tester, vm_test_orchestrator)
 build-vm-test-binaries:
@@ -4096,7 +4124,7 @@ build-vm-tests: build-sbx-helper build-vm-test-binaries
 # Run VM tests with E2E enforcement verification
 test-vms:
     just build-vm-tests
-    ./target/debug/vm_test_orchestrator
+    {{target_dir}}/debug/vm_test_orchestrator
 
 # ==========================================
 # macOS VM Testing (Multi-OS Fleet Infrastructure)
@@ -4189,12 +4217,12 @@ build-container-tests: build-sbx-helper build-container-test-binaries
 # Run container tests with E2E enforcement verification
 test-containers:
     just build-container-tests
-    ./target/debug/container_test_orchestrator
+    {{target_dir}}/debug/container_test_orchestrator
 
 # Run simple mount test to verify CAP_SYS_ADMIN availability in user namespaces
 test-mount-capability:
     just build-debugging-test-binaries
-    ./target/debug/mount_test
+    {{target_dir}}/debug/mount_test
 
 regen-ansi-logo:
     chafa --format=symbols --view-size=80x50 assets/agent-harbor-logo.png | tee assets/agent-harbor-logo-80.ansi
@@ -4256,6 +4284,12 @@ test-mitm-gemini mode="ah":
 # Manual Grok Build MITM smoke test.
 test-mitm-grok mode="ah":
     just test-mitm-agent grok "{{mode}}"
+
+# Manual AntiGravity MITM smoke test.
+test-mitm-agy mode="ah":
+    just test-mitm-agent agy "{{mode}}"
+
+
 
 # Manual Outbound Secret Shielding placeholder-format bake-off (needs a live model).
 # Compares candidate placeholder formats (neutral [AH_TKN_<hex>] vs typed vs

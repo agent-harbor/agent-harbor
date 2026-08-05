@@ -15,8 +15,9 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+TARGET_DIR = Path(os.environ["CARGO_TARGET_DIR"]) if os.environ.get("CARGO_TARGET_DIR") else (REPO_ROOT / "target")
 SCRIPT = REPO_ROOT / "scripts" / "setup-git-spell-driver.py"
-LOG_DIR = REPO_ROOT / "target" / "test-logs"
+LOG_DIR = TARGET_DIR / "test-logs"
 EXPECTED_DRIVER = "python3 scripts/merge-spell-dicts.py %O %A %B %P"
 
 

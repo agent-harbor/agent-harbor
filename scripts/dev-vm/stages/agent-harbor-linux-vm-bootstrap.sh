@@ -26,6 +26,8 @@ AH_NIX_CACHE_URL="${AH_NIX_CACHE_URL:-${AH_CACHIX_URL:-}}"
 AH_NIX_CACHE_KEY="${AH_NIX_CACHE_KEY:-${AH_CACHIX_KEY:-}}"
 SOURCE_ROOT="${AH_PROJECT_SOURCE_ROOT:-${AH_HOST_SHARE_ROOT:-/mnt/workspaces}}"
 PROJECT_ROOT="${AH_PROJECT_BUILD_ROOT:-${AH_PROJECT_ROOT:-$USER_HOME/agent-harbor}}"
+SOURCE_TARGET_ROOT="${CARGO_TARGET_DIR:-$SOURCE_ROOT/target}"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}"
 BASE_FLAVOR="${AH_BASE_FLAVOR:-${AH_FLAVOR:-nixos}}"
 COMMON="$SOURCE_ROOT/scripts/dev-vm/stages/agent-harbor-project-common.sh"
 if [[ ! -r "$COMMON" && -r /tmp/ah-vm-build/scripts/dev-vm/stages/agent-harbor-project-common.sh ]]; then
@@ -255,8 +257,8 @@ ah_linux_vm_install_agentfs_daemon_systemd_override() {
   fi
 
   local daemon_source="${AH_HOST_AGENTFS_DAEMON_BINARY:-/tmp/ah-vm-build/host-agentfs-daemon}"
-  if [[ ! -x "$daemon_source" && -x "$SOURCE_ROOT/target/debug/agentfs-daemon" ]]; then
-    daemon_source="$SOURCE_ROOT/target/debug/agentfs-daemon"
+  if [[ ! -x "$daemon_source" && -x "$SOURCE_TARGET_ROOT/debug/agentfs-daemon" ]]; then
+    daemon_source="$SOURCE_TARGET_ROOT/debug/agentfs-daemon"
   fi
 
   if [[ ! -x "$daemon_source" ]]; then
@@ -266,7 +268,7 @@ ah_linux_vm_install_agentfs_daemon_systemd_override() {
     fi
     echo ">>> building agentfs-daemon for in-VM service repair" >&2
     ah_project_run_devshell_command cargo build -p agentfs-daemon --locked
-    daemon_source="$PROJECT_ROOT/target/debug/agentfs-daemon"
+    daemon_source="$TARGET_ROOT/debug/agentfs-daemon"
   fi
 
   if [[ ! -x "$daemon_source" ]]; then
@@ -349,8 +351,8 @@ echo "    ah:     $(command -v ah || echo '(missing)')" >&2
 ah --version >&2
 
 HOST_AH="${AH_HOST_AH_BINARY:-/tmp/ah-vm-build/host-ah}"
-if [[ ! -x "$HOST_AH" && -x "$SOURCE_ROOT/target/debug/ah" ]]; then
-  HOST_AH="$SOURCE_ROOT/target/debug/ah"
+if [[ ! -x "$HOST_AH" && -x "$SOURCE_TARGET_ROOT/debug/ah" ]]; then
+  HOST_AH="$SOURCE_TARGET_ROOT/debug/ah"
 fi
 if [[ -x "$HOST_AH" ]]; then
   BAKED_AH_VER="$(ah --version 2>/dev/null || echo unknown)"

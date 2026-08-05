@@ -99,7 +99,21 @@ fn mock_agent_binary() -> PathBuf {
         return PathBuf::from(path);
     }
 
-    let mut path = workspace_root().join("target").join("debug").join("mock-agent");
+    // Honor CARGO_TARGET_DIR (relative values resolve against the workspace
+    // root); the devshell relocates the build directory out of the worktree, so
+    // a hardcoded `target` finds nothing.
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root().join(path)
+            }
+        }
+        None => workspace_root().join("target"),
+    };
+    let mut path = target_dir.join("debug").join("mock-agent");
     if cfg!(windows) {
         path.set_extension("exe");
     }

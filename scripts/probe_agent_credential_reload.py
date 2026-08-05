@@ -34,6 +34,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+TARGET_DIR = Path(os.environ["CARGO_TARGET_DIR"]) if os.environ.get("CARGO_TARGET_DIR") else Path("target")
+
+
 def jwt_like_token(subject: str) -> str:
     def encode(value: dict[str, Any]) -> str:
         return (
@@ -1617,8 +1620,8 @@ def find_binary(name: str, explicit: str | None = None) -> str:
     if found:
         return found
     candidates = [
-        Path("target/debug") / name,
-        Path("target/release") / name,
+        TARGET_DIR / "debug" / name,
+        TARGET_DIR / "release" / name,
     ]
     for candidate in candidates:
         if candidate.is_file():
@@ -1634,7 +1637,7 @@ def find_shim(explicit: str | None = None) -> str:
         raise SystemExit(f"command-trace shim not found: {explicit}")
 
     suffixes = [".dylib"] if sys.platform == "darwin" else [".so"]
-    for directory in [Path("target/debug/deps"), Path("target/release/deps")]:
+    for directory in [TARGET_DIR / "debug" / "deps", TARGET_DIR / "release" / "deps"]:
         if not directory.is_dir():
             continue
         for suffix in suffixes:

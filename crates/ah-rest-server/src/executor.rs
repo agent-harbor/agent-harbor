@@ -599,6 +599,14 @@ pub(crate) fn cli_working_copy_mode(mode: &str) -> &str {
     }
 }
 
+fn is_agy_acp_launch_command(command: Option<&AcpLaunchCommand>) -> bool {
+    let Some(command) = command else {
+        return false;
+    };
+    let binary_name = command.binary.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    matches!(binary_name, "agy" | "agy.exe") && command.args.first().is_some_and(|arg| arg == "acp")
+}
+
 fn is_grok_acp_launch_command(command: Option<&AcpLaunchCommand>) -> bool {
     let Some(command) = command else {
         return false;
@@ -2823,6 +2831,8 @@ impl TaskExecutor {
             internal_session.session.agent.agent.software.cli_arg().to_string()
         };
         let launch_model = if is_grok_acp_launch_command(
+            internal_session.session.agent.acp_stdio_launch_command.as_ref(),
+        ) || is_agy_acp_launch_command(
             internal_session.session.agent.acp_stdio_launch_command.as_ref(),
         ) {
             String::new()
@@ -5229,8 +5239,7 @@ impl TaskExecutor {
                 let drain_deadline =
                     tokio::time::Instant::now() + NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT;
                 loop {
-                    let all_caught_up =
-                        watchers.iter().all(|(_, watcher)| watcher.is_caught_up());
+                    let all_caught_up = watchers.iter().all(|(_, watcher)| watcher.is_caught_up());
                     if all_caught_up || tokio::time::Instant::now() >= drain_deadline {
                         if !all_caught_up {
                             warn!(
@@ -5329,6 +5338,11 @@ impl TaskExecutor {
                 AgentSoftware::Grok => Box::new(
                     ah_agents::session_watchers::GrokSessionWatcher::new(session_file.clone()),
                 ),
+                AgentSoftware::AntiGravity => {
+                    Box::new(ah_agents::session_watchers::AntiGravitySessionWatcher::new(
+                        session_file.clone(),
+                    ))
+                }
                 _ => return,
             };
 
@@ -6471,6 +6485,7 @@ fn native_agent_home_dir(
         AgentSoftware::Acp => "acp",
         AgentSoftware::Opencode => "opencode",
         AgentSoftware::Grok => "grok",
+        AgentSoftware::AntiGravity => "agy",
         _ => return None,
     };
 
@@ -6556,6 +6571,11 @@ fn native_session_watch_root(
             // Grok writes chat histories under .grok/sessions/<encoded-cwd>/<uuid>/.
             Some(native_home.join(".grok").join("sessions"))
         }
+        AgentSoftware::AntiGravity => {
+            // agy writes transcripts under its brain dir, one directory per
+            // conversation id: brain/<id>/.system_generated/logs/transcript.jsonl.
+            Some(native_home.join(".gemini").join("antigravity-cli").join("brain"))
+        }
         _ => None,
     }
 }
@@ -6616,6 +6636,9 @@ fn is_native_session_file(path: &Path, agent_software: AgentSoftware) -> bool {
                     && path_str.replace('\\', "/").contains("/storage/session/"))
         }
         AgentSoftware::Grok => path.file_name().is_some_and(|name| name == "chat_history.jsonl"),
+        AgentSoftware::AntiGravity => {
+            path.file_name().is_some_and(|name| name == "transcript.jsonl")
+        }
         _ => false,
     }
 }
@@ -9584,6 +9607,59 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn test_rest_launch_agent_agy() -> anyhow::Result<()> {
+        let request_json = serde_json::json!({
+            "prompt": "launch AntiGravity through REST",
+            "repo": {
+                "mode": "none"
+            },
+            "runtime": {
+                "type": "local"
+            },
+            "agents": [
+                {
+                    "type": "agy",
+                    "version": "latest",
+                    "settings": {
+                        "model": "agy-fast-1.0"
+                    },
+                    "count": 1
+                }
+            ],
+            "output": {
+                "format": "text",
+                "flavor": "native",
+                "nonInteractive": true
+            },
+            "taskExecutor": {
+                "engine": "native"
+            }
+        });
+
+        let request: CreateTaskRequest = serde_json::from_value(request_json)?;
+        ah_rest_api_contract::validation::validate_create_task_request(&request)?;
+
+        assert_eq!(request.agents.len(), 1);
+        assert_eq!(request.agents[0].agent.software, AgentSoftware::AntiGravity);
+        assert_eq!(request.agents[0].agent.version, "latest");
+        assert_eq!(request.agents[0].model, "agy-fast-1.0");
+
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let session_id = session_store.create_session(&request).await?.pop().unwrap();
+        let session = session_store.get_session(&session_id).await?.expect("session should exist");
+
+        assert_eq!(
+            session.session.agent.agent.software,
+            AgentSoftware::AntiGravity
+        );
+        assert_eq!(session.session.agent.agent.version, "latest");
+        assert_eq!(session.session.agent.model, "agy-fast-1.0");
+
+        Ok(())
     }
 
     #[tokio::test]
