@@ -54,6 +54,8 @@ use ah_domain_types::scheduled_task::{
 use chrono::{DateTime, Utc};
 use sqlx::{AnyPool, Row};
 
+use crate::dialect::{portable, portable_conn};
+
 // ---------------------------------------------------------------------
 // DbError
 // ---------------------------------------------------------------------
@@ -237,7 +239,8 @@ impl<'a> ScheduledTasksStore<'a> {
         let misfire_json = serde_json::to_string(&task.misfire_policy)?;
         let retention_json = serde_json::to_string(&task.history_retention)?;
 
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO scheduled_tasks (
                 id, org_id, name, description, status, paused_until,
@@ -256,27 +259,29 @@ impl<'a> ScheduledTasksStore<'a> {
             )
             "#,
         )
-        .bind(&task.id)
-        .bind(&task.org_id)
-        .bind(&task.name)
-        .bind(task.description.as_deref())
-        .bind(task.status.as_db_str())
-        .bind(task.paused_until.map(|t| t.to_rfc3339()))
-        .bind(schedule_json)
-        .bind(target_json)
-        .bind(task.concurrency_policy.as_db_str())
-        .bind(misfire_json)
-        .bind(retention_json)
-        .bind(task.next_fire_at.map(|t| t.to_rfc3339()))
-        .bind(task.last_fire_at.map(|t| t.to_rfc3339()))
-        .bind(task.last_run_state.map(|s| s.as_db_str().to_string()))
-        .bind(task.consecutive_failure_count as i64)
-        .bind(task.timeout_secs.map(|v| v as i64))
-        .bind(if task.notify_on_failure { 1_i64 } else { 0_i64 })
-        .bind(task.created_at.to_rfc3339())
-        .bind(task.updated_at.to_rfc3339())
-        .execute(self.pool)
         .await?;
+        sqlx::query(&sql)
+            .bind(&task.id)
+            .bind(&task.org_id)
+            .bind(&task.name)
+            .bind(task.description.as_deref())
+            .bind(task.status.as_db_str())
+            .bind(task.paused_until.map(|t| t.to_rfc3339()))
+            .bind(schedule_json)
+            .bind(target_json)
+            .bind(task.concurrency_policy.as_db_str())
+            .bind(misfire_json)
+            .bind(retention_json)
+            .bind(task.next_fire_at.map(|t| t.to_rfc3339()))
+            .bind(task.last_fire_at.map(|t| t.to_rfc3339()))
+            .bind(task.last_run_state.map(|s| s.as_db_str().to_string()))
+            .bind(task.consecutive_failure_count as i64)
+            .bind(task.timeout_secs.map(|v| v as i64))
+            .bind(if task.notify_on_failure { 1_i64 } else { 0_i64 })
+            .bind(task.created_at.to_rfc3339())
+            .bind(task.updated_at.to_rfc3339())
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -288,11 +293,8 @@ impl<'a> ScheduledTasksStore<'a> {
     /// caller inspect a disabled record.
     pub async fn get_task(&self, org_id: &str, id: &str) -> Result<Option<ScheduledTask>, DbError> {
         validate_tenant_id(org_id)?;
-        let row = sqlx::query(SELECT_TASK_SQL)
-            .bind(id)
-            .bind(org_id)
-            .fetch_optional(self.pool)
-            .await?;
+        let sql = portable(self.pool, SELECT_TASK_SQL).await?;
+        let row = sqlx::query(&sql).bind(id).bind(org_id).fetch_optional(self.pool).await?;
         match row {
             Some(r) => Ok(Some(map_task_row(&r)?)),
             None => Ok(None),
@@ -333,7 +335,8 @@ impl<'a> ScheduledTasksStore<'a> {
             ORDER BY created_at ASC, id ASC
             "#
         };
-        let rows = sqlx::query(sql).bind(org_id).fetch_all(self.pool).await?;
+        let sql = portable(self.pool, sql).await?;
+        let rows = sqlx::query(&sql).bind(org_id).fetch_all(self.pool).await?;
         rows.iter().map(map_task_row).collect()
     }
 
@@ -348,7 +351,8 @@ impl<'a> ScheduledTasksStore<'a> {
         let misfire_json = serde_json::to_string(&task.misfire_policy)?;
         let retention_json = serde_json::to_string(&task.history_retention)?;
 
-        let result = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE scheduled_tasks
             SET name = ?, description = ?, status = ?, paused_until = ?,
@@ -360,26 +364,28 @@ impl<'a> ScheduledTasksStore<'a> {
             WHERE id = ? AND org_id = ?
             "#,
         )
-        .bind(&task.name)
-        .bind(task.description.as_deref())
-        .bind(task.status.as_db_str())
-        .bind(task.paused_until.map(|t| t.to_rfc3339()))
-        .bind(schedule_json)
-        .bind(target_json)
-        .bind(task.concurrency_policy.as_db_str())
-        .bind(misfire_json)
-        .bind(retention_json)
-        .bind(task.next_fire_at.map(|t| t.to_rfc3339()))
-        .bind(task.last_fire_at.map(|t| t.to_rfc3339()))
-        .bind(task.last_run_state.map(|s| s.as_db_str().to_string()))
-        .bind(task.consecutive_failure_count as i64)
-        .bind(task.timeout_secs.map(|v| v as i64))
-        .bind(if task.notify_on_failure { 1_i64 } else { 0_i64 })
-        .bind(task.updated_at.to_rfc3339())
-        .bind(&task.id)
-        .bind(&task.org_id)
-        .execute(self.pool)
         .await?;
+        let result = sqlx::query(&sql)
+            .bind(&task.name)
+            .bind(task.description.as_deref())
+            .bind(task.status.as_db_str())
+            .bind(task.paused_until.map(|t| t.to_rfc3339()))
+            .bind(schedule_json)
+            .bind(target_json)
+            .bind(task.concurrency_policy.as_db_str())
+            .bind(misfire_json)
+            .bind(retention_json)
+            .bind(task.next_fire_at.map(|t| t.to_rfc3339()))
+            .bind(task.last_fire_at.map(|t| t.to_rfc3339()))
+            .bind(task.last_run_state.map(|s| s.as_db_str().to_string()))
+            .bind(task.consecutive_failure_count as i64)
+            .bind(task.timeout_secs.map(|v| v as i64))
+            .bind(if task.notify_on_failure { 1_i64 } else { 0_i64 })
+            .bind(task.updated_at.to_rfc3339())
+            .bind(&task.id)
+            .bind(&task.org_id)
+            .execute(self.pool)
+            .await?;
         if result.rows_affected() == 0 {
             return Err(DbError::generic(format!(
                 "scheduled task {id} not found in tenant",
@@ -396,18 +402,21 @@ impl<'a> ScheduledTasksStore<'a> {
     pub async fn delete_task(&self, org_id: &str, id: &str) -> Result<(), DbError> {
         validate_tenant_id(org_id)?;
         let now = Utc::now();
-        let result = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE scheduled_tasks
             SET status = 'Disabled', updated_at = ?
             WHERE id = ? AND org_id = ?
             "#,
         )
-        .bind(now.to_rfc3339())
-        .bind(id)
-        .bind(org_id)
-        .execute(self.pool)
         .await?;
+        let result = sqlx::query(&sql)
+            .bind(now.to_rfc3339())
+            .bind(id)
+            .bind(org_id)
+            .execute(self.pool)
+            .await?;
         if result.rows_affected() == 0 {
             return Err(DbError::generic(format!(
                 "scheduled task {id} not found in tenant"
@@ -433,7 +442,8 @@ impl<'a> ScheduledTasksStore<'a> {
             Some(v) => Some(serde_json::to_string(v)?),
             None => None,
         };
-        let result = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO scheduled_task_runs (
                 id, scheduled_task_id, org_id, fire_at,
@@ -448,22 +458,24 @@ impl<'a> ScheduledTasksStore<'a> {
             )
             "#,
         )
-        .bind(&run.id)
-        .bind(&run.scheduled_task_id)
-        .bind(&run.org_id)
-        .bind(run.fire_at.to_rfc3339())
-        .bind(run.started_at.map(|t| t.to_rfc3339()))
-        .bind(run.ended_at.map(|t| t.to_rfc3339()))
-        .bind(run.state.as_db_str())
-        .bind(run.target_session_id.as_deref())
-        .bind(run.target_task_id.as_deref())
-        .bind(run.error.as_deref())
-        .bind(run.skipped_reason.as_deref())
-        .bind(run.failure_reason.as_deref())
-        .bind(metadata_json)
-        .bind(run.created_at.to_rfc3339())
-        .execute(self.pool)
-        .await;
+        .await?;
+        let result = sqlx::query(&sql)
+            .bind(&run.id)
+            .bind(&run.scheduled_task_id)
+            .bind(&run.org_id)
+            .bind(run.fire_at.to_rfc3339())
+            .bind(run.started_at.map(|t| t.to_rfc3339()))
+            .bind(run.ended_at.map(|t| t.to_rfc3339()))
+            .bind(run.state.as_db_str())
+            .bind(run.target_session_id.as_deref())
+            .bind(run.target_task_id.as_deref())
+            .bind(run.error.as_deref())
+            .bind(run.skipped_reason.as_deref())
+            .bind(run.failure_reason.as_deref())
+            .bind(metadata_json)
+            .bind(run.created_at.to_rfc3339())
+            .execute(self.pool)
+            .await;
         match result {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -487,11 +499,8 @@ impl<'a> ScheduledTasksStore<'a> {
         id: &str,
     ) -> Result<Option<ScheduledTaskRun>, DbError> {
         validate_tenant_id(org_id)?;
-        let row = sqlx::query(SELECT_RUN_SQL)
-            .bind(id)
-            .bind(org_id)
-            .fetch_optional(self.pool)
-            .await?;
+        let sql = portable(self.pool, SELECT_RUN_SQL).await?;
+        let row = sqlx::query(&sql).bind(id).bind(org_id).fetch_optional(self.pool).await?;
         match row {
             Some(r) => Ok(Some(map_run_row(&r)?)),
             None => Ok(None),
@@ -508,7 +517,8 @@ impl<'a> ScheduledTasksStore<'a> {
         limit: u32,
     ) -> Result<Vec<ScheduledTaskRun>, DbError> {
         validate_tenant_id(org_id)?;
-        let rows = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT id, scheduled_task_id, org_id, fire_at,
                    started_at, ended_at, state,
@@ -520,11 +530,13 @@ impl<'a> ScheduledTasksStore<'a> {
             LIMIT ?
             "#,
         )
-        .bind(org_id)
-        .bind(scheduled_task_id)
-        .bind(limit as i64)
-        .fetch_all(self.pool)
         .await?;
+        let rows = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(scheduled_task_id)
+            .bind(limit as i64)
+            .fetch_all(self.pool)
+            .await?;
         rows.iter().map(map_run_row).collect()
     }
 
@@ -541,20 +553,23 @@ impl<'a> ScheduledTasksStore<'a> {
         error: Option<String>,
     ) -> Result<(), DbError> {
         validate_tenant_id(org_id)?;
-        let result = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE scheduled_task_runs
             SET state = ?, ended_at = ?, error = ?
             WHERE id = ? AND org_id = ?
             "#,
         )
-        .bind(new_state.as_db_str())
-        .bind(ended_at.map(|t| t.to_rfc3339()))
-        .bind(error.as_deref())
-        .bind(run_id)
-        .bind(org_id)
-        .execute(self.pool)
         .await?;
+        let result = sqlx::query(&sql)
+            .bind(new_state.as_db_str())
+            .bind(ended_at.map(|t| t.to_rfc3339()))
+            .bind(error.as_deref())
+            .bind(run_id)
+            .bind(org_id)
+            .execute(self.pool)
+            .await?;
         if result.rows_affected() == 0 {
             return Err(DbError::generic(format!(
                 "scheduled task run {run_id} not found in tenant"
@@ -586,21 +601,24 @@ impl<'a> ScheduledTasksStore<'a> {
         failure_reason: Option<String>,
     ) -> Result<(), DbError> {
         validate_tenant_id(org_id)?;
-        let result = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE scheduled_task_runs
             SET state = ?, ended_at = ?, error = ?, failure_reason = ?
             WHERE id = ? AND org_id = ?
             "#,
         )
-        .bind(new_state.as_db_str())
-        .bind(ended_at.map(|t| t.to_rfc3339()))
-        .bind(error.as_deref())
-        .bind(failure_reason.as_deref())
-        .bind(run_id)
-        .bind(org_id)
-        .execute(self.pool)
         .await?;
+        let result = sqlx::query(&sql)
+            .bind(new_state.as_db_str())
+            .bind(ended_at.map(|t| t.to_rfc3339()))
+            .bind(error.as_deref())
+            .bind(failure_reason.as_deref())
+            .bind(run_id)
+            .bind(org_id)
+            .execute(self.pool)
+            .await?;
         if result.rows_affected() == 0 {
             return Err(DbError::generic(format!(
                 "scheduled task run {run_id} not found in tenant"
@@ -621,7 +639,8 @@ impl<'a> ScheduledTasksStore<'a> {
     pub async fn list_in_flight_runs_with_timeout(
         &self,
     ) -> Result<Vec<InFlightRunWithTimeout>, DbError> {
-        let rows = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT r.org_id            AS org_id,
                    r.id                   AS run_id,
@@ -636,8 +655,8 @@ impl<'a> ScheduledTasksStore<'a> {
               AND t.timeout_secs IS NOT NULL
             "#,
         )
-        .fetch_all(self.pool)
         .await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pool).await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let org_id: String = row.try_get("org_id")?;
@@ -667,7 +686,8 @@ impl<'a> ScheduledTasksStore<'a> {
     /// dispatch.  Tenant-agnostic: the runtime polls across all
     /// tenants in one shot.
     pub async fn due_now(&self, now: DateTime<Utc>) -> Result<Vec<ScheduledTask>, DbError> {
-        let rows = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT id, org_id, name, description, status, paused_until,
                    schedule_spec_json, target_spec_json,
@@ -683,10 +703,12 @@ impl<'a> ScheduledTasksStore<'a> {
             ORDER BY next_fire_at ASC, id ASC
             "#,
         )
-        .bind(now.to_rfc3339())
-        .bind(now.to_rfc3339())
-        .fetch_all(self.pool)
         .await?;
+        let rows = sqlx::query(&sql)
+            .bind(now.to_rfc3339())
+            .bind(now.to_rfc3339())
+            .fetch_all(self.pool)
+            .await?;
         rows.iter().map(map_task_row).collect()
     }
 
@@ -701,7 +723,8 @@ impl<'a> ScheduledTasksStore<'a> {
         scheduled_task_id: &str,
     ) -> Result<bool, DbError> {
         validate_tenant_id(org_id)?;
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT COUNT(*) AS cnt
             FROM scheduled_task_runs
@@ -709,10 +732,12 @@ impl<'a> ScheduledTasksStore<'a> {
               AND state IN ('Pending', 'Provisioning', 'Running')
             "#,
         )
-        .bind(org_id)
-        .bind(scheduled_task_id)
-        .fetch_one(self.pool)
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(scheduled_task_id)
+            .fetch_one(self.pool)
+            .await?;
         let cnt: i64 = row.try_get("cnt")?;
         Ok(cnt > 0)
     }
@@ -733,7 +758,8 @@ impl<'a> ScheduledTasksStore<'a> {
         scheduled_task_id: &str,
     ) -> Result<Vec<(ScheduledTaskRunId, Option<String>)>, DbError> {
         validate_tenant_id(org_id)?;
-        let rows = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT id, target_task_id
             FROM scheduled_task_runs
@@ -742,10 +768,12 @@ impl<'a> ScheduledTasksStore<'a> {
             ORDER BY fire_at ASC, id ASC
             "#,
         )
-        .bind(org_id)
-        .bind(scheduled_task_id)
-        .fetch_all(self.pool)
         .await?;
+        let rows = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(scheduled_task_id)
+            .fetch_all(self.pool)
+            .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let id: String = row.try_get("id")?;
@@ -760,7 +788,8 @@ impl<'a> ScheduledTasksStore<'a> {
     /// reconciler on host startup (S.5).
     pub async fn list_enabled_tasks(&self, org_id: &str) -> Result<Vec<ScheduledTask>, DbError> {
         validate_tenant_id(org_id)?;
-        let rows = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT id, org_id, name, description, status, paused_until,
                    schedule_spec_json, target_spec_json,
@@ -773,9 +802,8 @@ impl<'a> ScheduledTasksStore<'a> {
             ORDER BY created_at ASC, id ASC
             "#,
         )
-        .bind(org_id)
-        .fetch_all(self.pool)
         .await?;
+        let rows = sqlx::query(&sql).bind(org_id).fetch_all(self.pool).await?;
         rows.iter().map(map_task_row).collect()
     }
 
@@ -783,7 +811,8 @@ impl<'a> ScheduledTasksStore<'a> {
     /// reconciler when the host runs a single Runner spanning every
     /// tenant (the default deployment shape).
     pub async fn list_all_enabled_tasks(&self) -> Result<Vec<ScheduledTask>, DbError> {
-        let rows = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT id, org_id, name, description, status, paused_until,
                    schedule_spec_json, target_spec_json,
@@ -796,8 +825,8 @@ impl<'a> ScheduledTasksStore<'a> {
             ORDER BY org_id ASC, created_at ASC, id ASC
             "#,
         )
-        .fetch_all(self.pool)
         .await?;
+        let rows = sqlx::query(&sql).fetch_all(self.pool).await?;
         rows.iter().map(map_task_row).collect()
     }
 
@@ -833,6 +862,7 @@ impl<'a> ScheduledTasksStore<'a> {
             sql.push_str(" AND state = ?");
         }
         sql.push_str("\n            ORDER BY fire_at DESC, id DESC\n            LIMIT ?");
+        let sql = portable(self.pool, &sql).await?;
         let mut q = sqlx::query(&sql).bind(org_id).bind(scheduled_task_id);
         if let Some(s) = since {
             q = q.bind(s.to_rfc3339());
@@ -850,16 +880,15 @@ impl<'a> ScheduledTasksStore<'a> {
     /// actually removed (always `0` or `1`).
     pub async fn delete_run(&self, org_id: &str, run_id: &str) -> Result<u64, DbError> {
         validate_tenant_id(org_id)?;
-        let result = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             DELETE FROM scheduled_task_runs
             WHERE org_id = ? AND id = ?
             "#,
         )
-        .bind(org_id)
-        .bind(run_id)
-        .execute(self.pool)
         .await?;
+        let result = sqlx::query(&sql).bind(org_id).bind(run_id).execute(self.pool).await?;
         Ok(result.rows_affected())
     }
 
@@ -879,7 +908,8 @@ impl<'a> ScheduledTasksStore<'a> {
         when: DateTime<Utc>,
     ) -> Result<(), DbError> {
         validate_tenant_id(org_id)?;
-        let result = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE scheduled_task_runs
             SET state = ?,
@@ -888,13 +918,15 @@ impl<'a> ScheduledTasksStore<'a> {
             WHERE id = ? AND org_id = ?
             "#,
         )
-        .bind(RunState::Replaced.as_db_str())
-        .bind(when.to_rfc3339())
-        .bind("ConcurrencyReplace")
-        .bind(run_id)
-        .bind(org_id)
-        .execute(self.pool)
         .await?;
+        let result = sqlx::query(&sql)
+            .bind(RunState::Replaced.as_db_str())
+            .bind(when.to_rfc3339())
+            .bind("ConcurrencyReplace")
+            .bind(run_id)
+            .bind(org_id)
+            .execute(self.pool)
+            .await?;
         if result.rows_affected() == 0 {
             return Err(DbError::generic(format!(
                 "Replaced write missed run {run_id}"
@@ -915,18 +947,21 @@ impl<'a> ScheduledTasksStore<'a> {
     ) -> Result<(), DbError> {
         validate_tenant_id(org_id)?;
         let meta_str = serde_json::to_string(metadata)?;
-        let result = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE scheduled_task_runs
             SET metadata_json = ?
             WHERE id = ? AND org_id = ?
             "#,
         )
-        .bind(meta_str)
-        .bind(run_id)
-        .bind(org_id)
-        .execute(self.pool)
         .await?;
+        let result = sqlx::query(&sql)
+            .bind(meta_str)
+            .bind(run_id)
+            .bind(org_id)
+            .execute(self.pool)
+            .await?;
         if result.rows_affected() == 0 {
             return Err(DbError::generic(format!(
                 "set_run_metadata missed run {run_id}"
@@ -949,7 +984,8 @@ impl<'a> ScheduledTasksStore<'a> {
     pub async fn create_run_extras(&self, extras: &ScheduledTaskRunExtras) -> Result<(), DbError> {
         validate_tenant_id(&extras.org_id)?;
         let labels_json = serde_json::to_string(&extras.labels)?;
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO scheduled_task_run_extras (
                 id, run_id, org_id, override_prompt, labels_json, created_at
@@ -958,14 +994,16 @@ impl<'a> ScheduledTasksStore<'a> {
             )
             "#,
         )
-        .bind(&extras.id)
-        .bind(&extras.run_id)
-        .bind(&extras.org_id)
-        .bind(extras.override_prompt.as_deref())
-        .bind(labels_json)
-        .bind(extras.created_at.to_rfc3339())
-        .execute(self.pool)
         .await?;
+        sqlx::query(&sql)
+            .bind(&extras.id)
+            .bind(&extras.run_id)
+            .bind(&extras.org_id)
+            .bind(extras.override_prompt.as_deref())
+            .bind(labels_json)
+            .bind(extras.created_at.to_rfc3339())
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -992,19 +1030,22 @@ impl<'a> ScheduledTasksStore<'a> {
         now: DateTime<Utc>,
     ) -> Result<(), DbError> {
         validate_tenant_id(org_id)?;
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO scheduled_tasks_wakeup_signals
                 (org_id, scheduled_task_id, kind, created_at, consumed_at)
             VALUES (?, ?, ?, ?, NULL)
             "#,
         )
-        .bind(org_id)
-        .bind(scheduled_task_id)
-        .bind(kind.as_db_str())
-        .bind(now.to_rfc3339())
-        .execute(self.pool)
         .await?;
+        sqlx::query(&sql)
+            .bind(org_id)
+            .bind(scheduled_task_id)
+            .bind(kind.as_db_str())
+            .bind(now.to_rfc3339())
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1042,7 +1083,8 @@ impl<'a> ScheduledTasksStore<'a> {
         let mut tx = self.pool.begin().await?;
         // 1. Select the unconsumed rows in FIFO order.  The partial
         //    index `ix_st_wakeup_unconsumed` backs this query.
-        let rows = sqlx::query(
+        let select_sql = portable_conn(
+            &mut tx,
             r#"
             SELECT id, org_id, scheduled_task_id, kind, created_at
             FROM scheduled_tasks_wakeup_signals
@@ -1050,11 +1092,12 @@ impl<'a> ScheduledTasksStore<'a> {
             ORDER BY created_at ASC, id ASC
             LIMIT ?
             "#,
-        )
-        .bind(org_id)
-        .bind(limit as i64)
-        .fetch_all(&mut *tx)
-        .await?;
+        );
+        let rows = sqlx::query(&select_sql)
+            .bind(org_id)
+            .bind(limit as i64)
+            .fetch_all(&mut *tx)
+            .await?;
         if rows.is_empty() {
             tx.commit().await?;
             return Ok(Vec::new());
@@ -1085,18 +1128,20 @@ impl<'a> ScheduledTasksStore<'a> {
         //    portable across SQLite and Postgres (neither has a single
         //    cross-backend "UPDATE ... WHERE id IN (...)" with a
         //    statically known list of ids that we can `bind`).
-        for sig in &out {
-            let res = sqlx::query(
-                r#"
+        let consume_sql = portable_conn(
+            &mut tx,
+            r#"
                 UPDATE scheduled_tasks_wakeup_signals
                 SET consumed_at = ?
                 WHERE id = ? AND consumed_at IS NULL
                 "#,
-            )
-            .bind(&consumed_at_str)
-            .bind(sig.id)
-            .execute(&mut *tx)
-            .await?;
+        );
+        for sig in &out {
+            let res = sqlx::query(&consume_sql)
+                .bind(&consumed_at_str)
+                .bind(sig.id)
+                .execute(&mut *tx)
+                .await?;
             if res.rows_affected() == 0 {
                 // Another transaction beat us to this row.  Drop it
                 // from the return set so the caller only sees rows it
@@ -1134,7 +1179,8 @@ impl<'a> ScheduledTasksStore<'a> {
         limit: u32,
     ) -> Result<Vec<WakeupSignal>, DbError> {
         let mut tx = self.pool.begin().await?;
-        let rows = sqlx::query(
+        let select_sql = portable_conn(
+            &mut tx,
             r#"
             SELECT id, org_id, scheduled_task_id, kind, created_at
             FROM scheduled_tasks_wakeup_signals
@@ -1142,10 +1188,8 @@ impl<'a> ScheduledTasksStore<'a> {
             ORDER BY created_at ASC, id ASC
             LIMIT ?
             "#,
-        )
-        .bind(limit as i64)
-        .fetch_all(&mut *tx)
-        .await?;
+        );
+        let rows = sqlx::query(&select_sql).bind(limit as i64).fetch_all(&mut *tx).await?;
         if rows.is_empty() {
             tx.commit().await?;
             return Ok(Vec::new());
@@ -1170,18 +1214,20 @@ impl<'a> ScheduledTasksStore<'a> {
                 consumed_at: Some(now),
             });
         }
-        for sig in &out {
-            let res = sqlx::query(
-                r#"
+        let consume_sql = portable_conn(
+            &mut tx,
+            r#"
                 UPDATE scheduled_tasks_wakeup_signals
                 SET consumed_at = ?
                 WHERE id = ? AND consumed_at IS NULL
                 "#,
-            )
-            .bind(&consumed_at_str)
-            .bind(sig.id)
-            .execute(&mut *tx)
-            .await?;
+        );
+        for sig in &out {
+            let res = sqlx::query(&consume_sql)
+                .bind(&consumed_at_str)
+                .bind(sig.id)
+                .execute(&mut *tx)
+                .await?;
             if res.rows_affected() == 0 {
                 tx.rollback().await?;
                 return Err(DbError::generic(
@@ -1204,16 +1250,16 @@ impl<'a> ScheduledTasksStore<'a> {
         &self,
         older_than: DateTime<Utc>,
     ) -> Result<u64, DbError> {
-        let result = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             DELETE FROM scheduled_tasks_wakeup_signals
             WHERE consumed_at IS NOT NULL
               AND consumed_at < ?
             "#,
         )
-        .bind(older_than.to_rfc3339())
-        .execute(self.pool)
         .await?;
+        let result = sqlx::query(&sql).bind(older_than.to_rfc3339()).execute(self.pool).await?;
         Ok(result.rows_affected())
     }
 
@@ -1222,16 +1268,16 @@ impl<'a> ScheduledTasksStore<'a> {
     /// path (it drains the rows directly).
     pub async fn count_unconsumed_wakeup_signals(&self, org_id: &str) -> Result<u64, DbError> {
         validate_tenant_id(org_id)?;
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT COUNT(*) AS cnt
             FROM scheduled_tasks_wakeup_signals
             WHERE org_id = ? AND consumed_at IS NULL
             "#,
         )
-        .bind(org_id)
-        .fetch_one(self.pool)
         .await?;
+        let row = sqlx::query(&sql).bind(org_id).fetch_one(self.pool).await?;
         let cnt: i64 = row.try_get("cnt")?;
         Ok(cnt as u64)
     }
@@ -1240,16 +1286,16 @@ impl<'a> ScheduledTasksStore<'a> {
     /// tenant.  Test helper.
     pub async fn count_consumed_wakeup_signals(&self, org_id: &str) -> Result<u64, DbError> {
         validate_tenant_id(org_id)?;
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT COUNT(*) AS cnt
             FROM scheduled_tasks_wakeup_signals
             WHERE org_id = ? AND consumed_at IS NOT NULL
             "#,
         )
-        .bind(org_id)
-        .fetch_one(self.pool)
         .await?;
+        let row = sqlx::query(&sql).bind(org_id).fetch_one(self.pool).await?;
         let cnt: i64 = row.try_get("cnt")?;
         Ok(cnt as u64)
     }
@@ -1264,17 +1310,16 @@ impl<'a> ScheduledTasksStore<'a> {
         run_id: &str,
     ) -> Result<Option<ScheduledTaskRunExtras>, DbError> {
         validate_tenant_id(org_id)?;
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT id, run_id, org_id, override_prompt, labels_json, created_at
             FROM scheduled_task_run_extras
             WHERE run_id = ? AND org_id = ?
             "#,
         )
-        .bind(run_id)
-        .bind(org_id)
-        .fetch_optional(self.pool)
         .await?;
+        let row = sqlx::query(&sql).bind(run_id).bind(org_id).fetch_optional(self.pool).await?;
         match row {
             Some(r) => Ok(Some(map_run_extras_row(&r)?)),
             None => Ok(None),

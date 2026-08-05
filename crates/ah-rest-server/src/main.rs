@@ -84,16 +84,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("AH_API_KEY").ok(),
     );
 
-    // Real-hosted platform-plane environment. These feed the forced-RLS hosted
-    // serving boot (the request-role serving DSN, the enterprise-SSO KEK) and the
+    // Real-hosted platform-plane environment. Resolve the three serving-only DSNs
+    // and reject every legacy migration/owner variable before `Server::new`
+    // constructs dependencies (and therefore before any database connection).
+    let real_hosted = config.platform.enabled
+        && config.deployment_mode == ah_rest_server::DeploymentMode::MultiTenant
+        && !config.platform.local_identity_fixtures_enabled;
+    if real_hosted {
+        let visible_forbidden = std::env::vars_os()
+            .filter_map(|(name, _)| name.into_string().ok())
+            .filter(|name| {
+                ah_rest_server::config::is_forbidden_hosted_serving_database_environment_name(name)
+            });
+        let (serving_url, worker_url, maintenance_url) =
+            ah_rest_server::config::resolve_real_hosted_database_urls(
+                visible_forbidden,
+                &config.database_path,
+                config.platform.serving_database_url.is_some()
+                    || config.platform.worker_database_url.is_some()
+                    || config.platform.maintenance_database_url.is_some(),
+                std::env::var("AH_SERVING_DATABASE_URL").ok(),
+                std::env::var("AH_WORKER_DATABASE_URL").ok(),
+                std::env::var("AH_MAINTENANCE_DATABASE_URL").ok(),
+            )
+            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+        // The product state database must use the same restricted request
+        // identity. This overwrites any non-secret backend placeholder from the
+        // generated TOML and ensures `DefaultServerDependencies` cannot see an
+        // owner URL.
+        config.database_path = serving_url.clone();
+        config.platform.serving_database_url = Some(serving_url);
+        config.platform.worker_database_url = Some(worker_url);
+        config.platform.maintenance_database_url = Some(maintenance_url);
+    } else if let Some(url) =
+        std::env::var("AH_SERVING_DATABASE_URL").ok().filter(|s| !s.is_empty())
+    {
+        // Preserve the existing non-production/self-hosted configuration
+        // compatibility outside the strict real-hosted branch.
+        config.platform.serving_database_url = Some(url);
+    }
+
+    // The remaining environment feeds the enterprise-SSO KEK and the
     // M15-G1 front-door layer (canonical origin + marketing root). They are only
     // consulted on the real-hosted boot branch; env values OVERRIDE any TOML
     // values so an operator can inject secrets without a config file. The KEK is
     // env-only (never read from TOML) and decoded with the shared helper so the
     // server and the access-point accept byte-identical key encodings.
-    if let Some(url) = std::env::var("AH_SERVING_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
-        config.platform.serving_database_url = Some(url);
-    }
     if let Some(raw) = std::env::var("SSO_SECRETS_KEK").ok().filter(|s| !s.is_empty()) {
         match ah_rest_server::config::decode_sso_kek(&raw) {
             Some(bytes) => {

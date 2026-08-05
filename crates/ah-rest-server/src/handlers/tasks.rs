@@ -20,7 +20,7 @@
 
 use crate::config::{DeploymentMode, ExecutionConfig};
 use crate::error::{ServerError, ServerResult};
-use crate::executor_routing::ExecutorRoute;
+use crate::executor_routing::{ExecutorRoute, ExecutorSessionRouter};
 use crate::fleet_assignment::{
     AvailableHost, FleetAssignmentError, HostRegistry, MockHostRegistry, assign_fleet,
 };
@@ -221,7 +221,7 @@ async fn append_hosted_byo_log(
         return;
     }
     if let Err(err) = state
-        .session_store
+        .background_session_store
         .add_session_event(
             session_id,
             SessionEvent::log(
@@ -238,28 +238,30 @@ async fn append_hosted_byo_log(
 }
 
 async fn execute_hosted_byo_job(state: AppState, job: HostedByoExecutionJob) -> bool {
-    let assignment_store = HostedExecutorAssignmentStore::new(state.db.pool());
+    let assignment_store = HostedExecutorAssignmentStore::new(state.background_db.pool());
     if let Err(err) = assignment_store.set_status(&job.session_id, "running").await {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted BYO assignment running");
         return false;
     }
     if let Err(err) =
-        update_lifecycle_session_status(&state, &job.session_id, SessionStatus::Running).await
+        update_background_session_status(&state, &job.session_id, SessionStatus::Running).await
     {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted BYO session running");
         let _ = assignment_store.set_status(&job.session_id, "failed").await;
         return false;
     }
 
-    let result = match state.executor_session_router.as_ref() {
-        Some(router) => match router.route_session(&job.session_id).await {
-            Some(ExecutorRoute::Executor { client, .. }) => client.call(job.request).await,
+    let background_router =
+        crate::executor_routing::DurableExecutorRouter::new(state.background_db.pool().clone());
+    let result = match background_router.route_session(&job.session_id).await {
+        Some(route) => match route {
+            ExecutorRoute::Executor { client, .. } => client.call(job.request).await,
             _ => Err(crate::executor_routing::PullClientError::Transport(
                 "durable hosted executor assignment is not routable".to_string(),
             )),
         },
         None => Err(crate::executor_routing::PullClientError::Transport(
-            "durable hosted executor router is disabled".to_string(),
+            "durable hosted executor assignment is not routable".to_string(),
         )),
     };
 
@@ -312,7 +314,7 @@ async fn execute_hosted_byo_job(state: AppState, job: HostedByoExecutionJob) -> 
         SessionStatus::Failed
     };
     if let Err(err) =
-        update_lifecycle_session_status(&state, &job.session_id, terminal_status).await
+        update_background_session_status(&state, &job.session_id, terminal_status).await
     {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to persist hosted BYO session outcome");
     }
@@ -344,7 +346,7 @@ async fn execute_hosted_byo_jobs(
     } else {
         "failed"
     };
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::new(state.background_db.pool(), &tenant_ctx);
     match task_store.get(&TaskId(task_id.clone())).await {
         Ok(Some(task)) if task.status == "cancelled" => {
             tracing::info!(task_id, "leaving cancelled hosted BYO task terminal");
@@ -373,14 +375,16 @@ async fn execute_hosted_byo_jobs(
 /// assignment contains both the typed request and command id, so recovery is
 /// safe on every replica: enqueue is idempotent and terminal updates converge.
 pub(crate) async fn recover_hosted_byo_jobs(state: AppState) {
-    let assignments =
-        match HostedExecutorAssignmentStore::new(state.db.pool()).list_incomplete().await {
-            Ok(assignments) => assignments,
-            Err(err) => {
-                tracing::error!(error = %err, "failed to load hosted BYO recovery assignments");
-                return;
-            }
-        };
+    let assignments = match HostedExecutorAssignmentStore::new(state.background_db.pool())
+        .list_incomplete()
+        .await
+    {
+        Ok(assignments) => assignments,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to load hosted BYO recovery assignments");
+            return;
+        }
+    };
     let mut groups: BTreeMap<(String, String), (TenantContext, Vec<HostedByoExecutionJob>)> =
         BTreeMap::new();
     for assignment in assignments {
@@ -397,7 +401,7 @@ pub(crate) async fn recover_hosted_byo_jobs(state: AppState) {
             }
         };
         let tenant_ctx = TenantContext::new(org_id);
-        let session = match ah_local_db::SessionStore::new(state.db.pool(), &tenant_ctx)
+        let session = match ah_local_db::SessionStore::new(state.background_db.pool(), &tenant_ctx)
             .get(&assignment.session_id)
             .await
         {
@@ -416,13 +420,15 @@ pub(crate) async fn recover_hosted_byo_jobs(state: AppState) {
             continue;
         };
         if matches!(
-            TaskStore::new(state.db.pool(), &tenant_ctx)
+            TaskStore::new(state.background_db.pool(), &tenant_ctx)
                 .get(&TaskId(task_id.clone()))
                 .await,
             Ok(Some(task)) if task.status == "cancelled"
         ) {
-            let _ = CommandStore::new(state.db.pool()).cancel(&assignment.command_id).await;
-            let _ = HostedExecutorAssignmentStore::new(state.db.pool())
+            let _ = CommandStore::new(state.background_db.pool())
+                .cancel(&assignment.command_id)
+                .await;
+            let _ = HostedExecutorAssignmentStore::new(state.background_db.pool())
                 .set_status(&assignment.session_id, "cancelled")
                 .await;
             continue;
@@ -431,7 +437,7 @@ pub(crate) async fn recover_hosted_byo_jobs(state: AppState) {
             Ok(request) => request,
             Err(err) => {
                 tracing::error!(session_id = %assignment.session_id, error = %err, "hosted BYO recovery request is invalid");
-                let _ = HostedExecutorAssignmentStore::new(state.db.pool())
+                let _ = HostedExecutorAssignmentStore::new(state.background_db.pool())
                     .set_status(&assignment.session_id, "failed")
                     .await;
                 continue;
@@ -3050,6 +3056,23 @@ async fn update_lifecycle_session_status(
         session.session.ended_at = Some(chrono::Utc::now());
     }
     state.session_store.update_session(session_id, &session).await?;
+    Ok(status)
+}
+
+async fn update_background_session_status(
+    state: &AppState,
+    session_id: &str,
+    status: SessionStatus,
+) -> anyhow::Result<SessionStatus> {
+    let Some(mut session) = state.background_session_store.get_session(session_id).await? else {
+        anyhow::bail!("session disappeared during background lifecycle fan-out");
+    };
+
+    session.session.status = status.clone();
+    if is_terminal_session_status(&status) {
+        session.session.ended_at = Some(chrono::Utc::now());
+    }
+    state.background_session_store.update_session(session_id, &session).await?;
     Ok(status)
 }
 

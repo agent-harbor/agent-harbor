@@ -61,6 +61,7 @@
         ah-access-point-test = import ./nixos-modules/tests/ah-access-point-test.nix {
           inherit pkgs system;
           ah-rest-server = self'.packages.ah-rest-server or null;
+          ah-migrate = self'.packages.ah-migrate or null;
         };
 
         # Test the PostgreSQL service module

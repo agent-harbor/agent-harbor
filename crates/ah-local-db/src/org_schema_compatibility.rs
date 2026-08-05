@@ -15,6 +15,17 @@ use std::collections::HashMap;
 
 const PRE_RENAME_MAX_VERSION: i64 = 20260719000003;
 const RENAME_VERSION: i64 = 20260721000001;
+const HOSTED_CATALOG_PARITY_SQL: &str = include_str!(
+    "../migrations/postgres/20260805000001_add_hosted_channels_scheduled_tasks.up.sql"
+);
+const HOSTED_CURRENT_ADDITIVE_SQL: &[&str] = &[
+    include_str!("../migrations/postgres/20260722000001_add_config_fragments.up.sql"),
+    include_str!("../migrations/postgres/20260723000001_add_config_files.up.sql"),
+    include_str!("../migration-compatibility/ot8-hosted-current-additive.sql"),
+    include_str!("../migrations/postgres/20260728000001_add_admin_api_keys.up.sql"),
+    include_str!("../migrations/postgres/20260728000002_add_support_tickets.up.sql"),
+    HOSTED_CATALOG_PARITY_SQL,
+];
 
 // These fingerprints authenticate the parts of the released PostgreSQL
 // catalog that this module reads or changes. They intentionally use catalog
@@ -31,6 +42,68 @@ const LEGACY_SCHEMA_FINGERPRINT: &str =
     "877993529b660878bee5494bfbbb03390ec7f42b99094ebfd484143cf4b08a55";
 const EXPANDED_SCHEMA_FINGERPRINT: &str =
     "0c3b4cd7416d4e47b66134acdc86dc56184358e472e3f5c56e3e00feb5c385a3";
+// Generated from `hosted_current_additive_fingerprint` before and after applying
+// HOSTED_CURRENT_ADDITIVE_SQL to an otherwise-authentic expanded pre-rename
+// catalog. The values authenticate every product-owned additive relation and
+// its columns, constraints, indexes, and triggers, plus all current-serving
+// team-scope columns and their product-owned indexes.
+const LEGACY_HOSTED_ADDITIVE_FINGERPRINT: &str =
+    "8055fbefde8e48ae94d969990854b8273c24afff55ede61a0a776a326eaa2bec";
+// Exact released-current catalog through 20260728000002: both configuration
+// stores, admin API keys, support tickets, and every team-scope column/index
+// exist, while the hosted channel/scheduler parity relations do not yet exist.
+const PRE_PARITY_HOSTED_ADDITIVE_FINGERPRINT: &str =
+    "2b11db9360f4ec11c0527bb0f7f7dbc6b97ce3c3cab6ab20ded6caefb8b144b0";
+const CURRENT_HOSTED_ADDITIVE_FINGERPRINT: &str =
+    "577695a05c0cf0bc59f2040b368fbd9e5ef7d067dc8ba63dbda934f08b7acdbe";
+
+const HOSTED_ADDITIVE_TABLES: &[&str] = &[
+    "api_keys",
+    "channel_messages",
+    "channel_secrets",
+    "channels",
+    "chat_rbac_mappings",
+    "chat_room_bindings",
+    "chat_user_bindings",
+    "config_files",
+    "config_fragments",
+    "recordings_index",
+    "scheduled_task_run_extras",
+    "scheduled_task_runs",
+    "scheduled_tasks",
+    "scheduled_tasks_wakeup_signals",
+    "start_token_uses",
+    "support_tickets",
+    "tenant_data_keys",
+];
+
+const HOSTED_TEAM_SCOPE_TABLES: &[&str] = &[
+    "drafts",
+    "events",
+    "executor_gateways",
+    "feedback_requests",
+    "fs_snapshots",
+    "hosted_executor_assignments",
+    "instance_leases",
+    "issued_svids",
+    "repos",
+    "session_suggestions",
+    "sessions",
+    "starting_points",
+    "task_launch_params",
+    "tasks",
+    "workspaces",
+];
+
+const HOSTED_TEAM_SCOPE_INDEXES: &[&str] = &[
+    "idx_drafts_team",
+    "idx_issued_svids_team",
+    "idx_repos_team",
+    "idx_sessions_team",
+    "idx_starting_points_team",
+    "idx_tasks_team",
+    "idx_workspaces_team",
+];
 
 const RENAMED_TABLES: &[&str] = &[
     "agents",
@@ -388,7 +461,7 @@ async fn relevant_schema_fingerprint(
     )
     .bind(schema)
     .bind(&root_tables)
-    .bind(&tables)
+    .bind(tables.clone())
     .fetch_all(&mut *connection)
     .await
     .map_err(|error| migration_error(format!("cannot fingerprint indexes: {error}")))?;
@@ -558,7 +631,7 @@ async fn column_modes(
          ORDER BY table_name, column_name",
     )
     .bind(schema)
-    .bind(&tables)
+    .bind(tables)
     .fetch_all(&mut *connection)
     .await
     .map_err(|error| migration_error(format!("cannot inspect isolation columns: {error}")))?;
@@ -769,6 +842,180 @@ async fn validate_expanded_schema(
         ));
     }
     authenticate_schema_catalog(connection, schema, true).await?;
+    Ok(())
+}
+
+async fn hosted_current_additive_fingerprint(
+    connection: &mut PgConnection,
+    schema: &str,
+) -> crate::Result<(i64, i64, i64, String)> {
+    let tables = HOSTED_ADDITIVE_TABLES
+        .iter()
+        .map(|table| (*table).to_string())
+        .collect::<Vec<_>>();
+    let team_scope_tables = HOSTED_TEAM_SCOPE_TABLES
+        .iter()
+        .map(|table| (*table).to_string())
+        .collect::<Vec<_>>();
+    let team_scope_indexes = HOSTED_TEAM_SCOPE_INDEXES
+        .iter()
+        .map(|index| (*index).to_string())
+        .collect::<Vec<_>>();
+    let present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relname = ANY($2)",
+    )
+    .bind(schema)
+    .bind(tables.clone())
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|error| migration_error(format!("cannot count hosted parity relations: {error}")))?;
+    let functions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE n.nspname = $1 AND p.proname = 'ah_hosted_parity_dual_key_fn'",
+    )
+    .bind(schema)
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|error| migration_error(format!("cannot count hosted parity functions: {error}")))?;
+    let team_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_attribute a \
+         JOIN pg_class c ON c.oid = a.attrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relname = ANY($2) \
+           AND a.attname = 'team_id' AND a.attnum > 0 AND NOT a.attisdropped",
+    )
+    .bind(schema)
+    .bind(team_scope_tables.clone())
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(|error| migration_error(format!("cannot count hosted team-scope columns: {error}")))?;
+
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT descriptor FROM ( \
+           SELECT 'relation|' || c.relname || '|' || c.relkind::text || '|' || \
+                  c.relpersistence::text || '|' || c.relispartition::text || '|' || \
+                  (c.relowner = current_user::regrole)::text AS descriptor \
+           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+           WHERE n.nspname = $1 AND c.relname = ANY($2) \
+           UNION ALL \
+           SELECT 'column|' || c.relname || '|' || a.attnum::text || '|' || a.attname || '|' || \
+                  format_type(a.atttypid, a.atttypmod) || '|' || a.attnotnull::text || '|' || \
+                  COALESCE(pg_get_expr(d.adbin, d.adrelid), '') || '|' || a.attidentity::text || '|' || \
+                  a.attgenerated::text || '|' || COALESCE(coll.collname::text, '') \
+           FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+           JOIN pg_namespace n ON n.oid = c.relnamespace \
+           LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+           LEFT JOIN pg_collation coll ON coll.oid = a.attcollation \
+           WHERE n.nspname = $1 \
+             AND (c.relname = ANY($2) \
+                  OR (c.relname = ANY($3) AND a.attname = 'team_id')) \
+             AND a.attnum > 0 AND NOT a.attisdropped \
+           UNION ALL \
+           SELECT 'constraint|' || c.relname || '|' || k.conname || '|' || k.contype::text || '|' || \
+                  pg_get_constraintdef(k.oid, true) || '|' || k.convalidated::text || '|' || \
+                  k.condeferrable::text || '|' || k.condeferred::text \
+           FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid \
+           JOIN pg_namespace n ON n.oid = c.relnamespace \
+           WHERE n.nspname = $1 AND c.relname = ANY($2) \
+           UNION ALL \
+           SELECT 'index|' || t.relname || '|' || i.relname || '|' || pg_get_indexdef(i.oid) || '|' || \
+                  x.indisvalid::text || '|' || x.indisready::text || '|' || x.indislive::text \
+           FROM pg_index x JOIN pg_class t ON t.oid = x.indrelid \
+           JOIN pg_namespace n ON n.oid = t.relnamespace \
+           JOIN pg_class i ON i.oid = x.indexrelid \
+           WHERE n.nspname = $1 \
+             AND (t.relname = ANY($2) \
+                  OR (t.relname = ANY($3) AND i.relname = ANY($4))) \
+           UNION ALL \
+           SELECT 'trigger|' || c.relname || '|' || t.tgname || '|' || t.tgenabled::text || '|' || \
+                  pg_get_triggerdef(t.oid, false) \
+           FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+           JOIN pg_namespace n ON n.oid = c.relnamespace \
+           WHERE n.nspname = $1 AND c.relname = ANY($2) AND NOT t.tgisinternal \
+           UNION ALL \
+           SELECT 'function|' || p.proname || '|' || pg_get_functiondef(p.oid) || '|' || \
+                  (p.proowner = current_user::regrole)::text || '|' || \
+                  EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a \
+                         WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')::text \
+           FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+           WHERE n.nspname = $1 AND p.proname = 'ah_hosted_parity_dual_key_fn' \
+         ) catalog ORDER BY descriptor",
+    )
+    .bind(schema)
+    .bind(tables)
+    .bind(team_scope_tables)
+    .bind(team_scope_indexes)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|error| {
+        migration_error(format!("cannot fingerprint hosted parity catalog: {error}"))
+    })?;
+    let rows = rows
+        .into_iter()
+        .map(|row| normalize_catalog_definition(schema, &row))
+        .collect::<Vec<_>>();
+    Ok((present, functions, team_columns, fingerprint_lines(&rows)))
+}
+
+pub(crate) async fn authenticate_hosted_current_additive_pre_state(
+    connection: &mut PgConnection,
+) -> crate::Result<bool> {
+    let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(|error| migration_error(format!("cannot resolve product schema: {error}")))?;
+    let (present, functions, team_columns, fingerprint) =
+        hosted_current_additive_fingerprint(connection, &schema).await?;
+    if present == 0 && functions == 0 && team_columns == 0 {
+        return Ok(false);
+    }
+    if present == 0
+        && functions == 0
+        && team_columns == 1
+        && fingerprint == LEGACY_HOSTED_ADDITIVE_FINGERPRINT
+    {
+        return Ok(false);
+    }
+    if present == 4
+        && functions == 0
+        && team_columns == HOSTED_TEAM_SCOPE_TABLES.len() as i64
+        && fingerprint == PRE_PARITY_HOSTED_ADDITIVE_FINGERPRINT
+    {
+        return Ok(false);
+    }
+    if present == HOSTED_ADDITIVE_TABLES.len() as i64
+        && functions == 1
+        && team_columns == HOSTED_TEAM_SCOPE_TABLES.len() as i64
+        && fingerprint == CURRENT_HOSTED_ADDITIVE_FINGERPRINT
+    {
+        return Ok(true);
+    }
+    Err(migration_error(format!(
+        "hosted current-additive catalog is partial or structurally unknown \
+         (relations={present}, functions={functions}, team_columns={team_columns}, \
+          fingerprint={fingerprint})"
+    )))
+}
+
+async fn prepare_hosted_current_additive_catalog(
+    connection: &mut PgConnection,
+) -> crate::Result<()> {
+    if !authenticate_hosted_current_additive_pre_state(connection).await? {
+        for sql in HOSTED_CURRENT_ADDITIVE_SQL {
+            Executor::execute(&mut *connection, sqlx::raw_sql(sql)).await.map_err(|error| {
+                migration_error(format!(
+                    "cannot prepare hosted current-additive catalog: {error}"
+                ))
+            })?;
+        }
+    }
+    if !authenticate_hosted_current_additive_pre_state(connection).await? {
+        return Err(migration_error(
+            "hosted current-additive catalog was not created",
+        ));
+    }
     Ok(())
 }
 
@@ -1217,6 +1464,9 @@ pub(crate) async fn expand_legacy_org_schema(
         validate_expanded_schema(&mut transaction, &schema).await?;
     } else {
         validate_expanded_schema(&mut transaction, &schema).await?;
+    }
+    if mode == ExpandMode::SchemaOnly {
+        prepare_hosted_current_additive_catalog(&mut transaction).await?;
     }
     if mode == ExpandMode::RecordRename
         && matches!(

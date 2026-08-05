@@ -155,7 +155,100 @@ impl TaskController for TaskExecutor {
 /// Default dependency builder that mirrors the legacy in-process setup
 pub struct DefaultServerDependencies {
     state: AppState,
-    executor_abort_handle: Option<tokio::task::AbortHandle>,
+    background_abort_handles: Vec<tokio::task::AbortHandle>,
+}
+
+// Audited relations reached by the tenant-global loops already ported to the
+// restricted worker connection in this slice. This is deliberately not a
+// claim that every product supervisor has been ported; the remaining global
+// supervisors are tracked as a production-readiness blocker.
+const REAL_HOSTED_PORTED_WORKER_RLS_TABLES: &[&str] = &[
+    "channels",
+    "channel_secrets",
+    "tenant_data_keys",
+    "channel_messages",
+    "chat_user_bindings",
+    "chat_room_bindings",
+    "chat_rbac_mappings",
+    "scheduled_tasks",
+    "scheduled_task_runs",
+    "scheduled_task_run_extras",
+    "scheduled_tasks_wakeup_signals",
+    "sessions",
+    "tasks",
+    "task_launch_params",
+    "starting_points",
+    "config_fragments",
+    "config_files",
+    "hosted_executor_assignments",
+    "commands",
+];
+
+// These worker-consumed relations are intentionally not direct org-RLS roots:
+// they are keyed through an already-authorized session/agent or are immutable
+// recording indexes. They still require concrete worker grants and existence.
+const REAL_HOSTED_PORTED_WORKER_NON_RLS_TABLES: &[&str] = &[
+    "session_events",
+    "recordings_index",
+    // JTI consumption intentionally happens before a start token resolves to
+    // an org, so this replay-defense relation cannot carry org RLS.
+    "start_token_uses",
+];
+
+/// Prove that the prepared worker catalog grants an explicit, auditable
+/// cross-org path for the tenant-global loops ported in this slice.
+/// A successful empty scan under ordinary forced RLS is not sufficient: that
+/// would silently disable the loops while making startup look healthy.
+async fn validate_real_hosted_ported_background_worker(
+    pool: &sqlx::AnyPool,
+    worker_role: &str,
+) -> Result<()> {
+    for table in REAL_HOSTED_PORTED_WORKER_RLS_TABLES {
+        let policy_present: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+               SELECT 1 FROM pg_policy p \
+               WHERE p.polrelid = to_regclass($1) \
+                 AND ($2::name)::regrole::oid = ANY(p.polroles) \
+                 AND p.polpermissive AND p.polcmd = '*' \
+                 AND COALESCE(pg_get_expr(p.polqual, p.polrelid), '') IN ('true', '(true)') \
+                 AND COALESCE(pg_get_expr(p.polwithcheck, p.polrelid), '') IN ('true', '(true)') \
+             )",
+        )
+        .bind(*table)
+        .bind(worker_role)
+        .fetch_one(pool)
+        .await
+        .with_context(|| format!("inspect worker policy for {table}"))?;
+        if !policy_present {
+            anyhow::bail!(
+                "real-hosted background table `{table}` lacks an explicit ALL/USING true/WITH CHECK true policy for worker role `{worker_role}`; refusing empty forced-RLS scans"
+            );
+        }
+
+        // Also force relation lookup and the concrete SELECT grant before any
+        // detached task can start and hide failures in a retry loop.
+        sqlx::query(&format!("SELECT 1 FROM {table} LIMIT 1"))
+            .execute(pool)
+            .await
+            .with_context(|| format!("probe worker SELECT on {table}"))?;
+    }
+    for table in REAL_HOSTED_PORTED_WORKER_NON_RLS_TABLES {
+        sqlx::query(&format!("SELECT 1 FROM {table} LIMIT 1"))
+            .execute(pool)
+            .await
+            .with_context(|| format!("probe worker SELECT on non-RLS relation {table}"))?;
+    }
+    Ok(())
+}
+
+fn background_database_path(config: &ServerConfig, real_hosted: bool) -> Result<&str> {
+    if real_hosted {
+        config.platform.worker_database_url.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("real-hosted dependency construction requires AH_WORKER_DATABASE_URL")
+        })
+    } else {
+        Ok(&config.database_path)
+    }
 }
 
 /// Construct enrollment state for the selected deployment mode.
@@ -268,7 +361,22 @@ impl DefaultServerDependencies {
             Some(format!("sqlite:{}", config.database_path))
         };
 
-        let db = if config.database_path == ":memory:" {
+        let real_hosted = matches!(
+            config.deployment_mode,
+            crate::config::DeploymentMode::MultiTenant
+        ) && config.platform.enabled
+            && !config.platform.local_identity_fixtures_enabled;
+        let db = if real_hosted {
+            let serving_url = config.platform.serving_database_url.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "real-hosted dependency construction requires AH_SERVING_DATABASE_URL"
+                )
+            })?;
+            // The real-hosted state database is an already-prepared schema
+            // connection under the restricted request identity. This path is
+            // deliberately incapable of running product migrations.
+            Arc::new(Database::connect_existing_postgres(serving_url, &Default::default()).await?)
+        } else if config.database_path == ":memory:" {
             Arc::new(Database::open_in_memory().await?)
         } else {
             // Ensure the database path has a proper URL scheme prefix.
@@ -284,11 +392,45 @@ impl DefaultServerDependencies {
             };
             Arc::new(Database::open(&db_url, &Default::default()).await?)
         };
+        let background_db = if real_hosted {
+            let worker_url = config.platform.worker_database_url.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "real-hosted dependency construction requires AH_WORKER_DATABASE_URL"
+                )
+            })?;
+            let worker = Arc::new(
+                Database::connect_existing_postgres(worker_url, &Default::default()).await?,
+            );
+            let names = config
+                .hosted_pg_names
+                .clone()
+                .unwrap_or_else(ah_platform_api::schema::PgNames::production);
+            let principal = ah_platform_api::security::assert_connected_principal_safe_in(
+                worker.pool(),
+                &names,
+                &names.worker,
+            )
+            .await
+            .context("inspect real-hosted worker database principal")?;
+            if !principal.is_safe() {
+                anyhow::bail!(
+                    "real-hosted worker database principal is unsafe; refusing background startup: {}",
+                    principal.describe()
+                );
+            }
+            validate_real_hosted_ported_background_worker(worker.pool(), &names.worker).await?;
+            worker
+        } else {
+            Arc::clone(&db)
+        };
+        let mut background_abort_handles = Vec::new();
         if let Some(recordings_dir) = config.recordings_dir.clone() {
             if start_executor {
-                spawn_recordings_index_backfill(Arc::clone(&db), recordings_dir);
+                let handle =
+                    spawn_recordings_index_backfill(Arc::clone(&background_db), recordings_dir);
+                background_abort_handles.push(handle.abort_handle());
             } else {
-                backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await?;
+                backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir).await?;
             }
         }
 
@@ -439,20 +581,35 @@ impl DefaultServerDependencies {
             Arc::new(DatabaseSessionStore::new(Arc::clone(&db)))
         };
 
+        // Both the maintenance builder and the executor's launch-time Layer-4
+        // service can spawn `ah vm starting-point`. Never propagate the
+        // request credential to those background child processes.
+        let background_database_path = background_database_path(&config, real_hosted)?;
+
         let branch_maintenance_service =
             crate::state::default_branch_maintenance_service_with_database_path(
-                Arc::clone(&db),
-                &config.database_path,
+                Arc::clone(&background_db),
+                background_database_path,
             );
+
+        let background_session_store = if let Some(ref writers) = ahr_event_writers {
+            Arc::new(DatabaseSessionStore::with_ahr_writers(
+                Arc::clone(&background_db),
+                Arc::clone(writers),
+            ))
+        } else {
+            Arc::new(DatabaseSessionStore::new(Arc::clone(&background_db)))
+        };
 
         let (task_controller, executor_abort_handle): (
             Option<Arc<dyn TaskController>>,
             Option<tokio::task::AbortHandle>,
         ) = if start_executor {
             let task_executor = Arc::new(build_default_task_executor(
-                Arc::clone(&db),
-                Arc::clone(&session_store),
+                Arc::clone(&background_db),
+                Arc::clone(&background_session_store),
                 &config,
+                background_database_path,
                 Arc::clone(&branch_maintenance_service),
             ));
             let executor_abort_handle = task_executor.start();
@@ -461,8 +618,10 @@ impl DefaultServerDependencies {
         } else {
             (None, None)
         };
+        background_abort_handles.extend(executor_abort_handle);
 
         let session_store_trait: Arc<dyn SessionStore> = session_store.clone();
+        let background_session_store_trait: Arc<dyn SessionStore> = background_session_store;
 
         // For now, use the baked-in default catalog; once remote discovery is wired,
         // this can be constructed from configuration.
@@ -480,7 +639,22 @@ impl DefaultServerDependencies {
             Arc::clone(&db),
             Arc::clone(&data_key_manager),
         ));
-        let channel_router = build_initial_channel_router_from_store(channel_store.as_ref()).await;
+        let background_data_key_manager = Arc::new(TenantDataKeyManager::new(
+            Arc::clone(&background_db),
+            Arc::clone(&token_cipher),
+        ));
+        let background_channel_store: Arc<dyn ChannelStore> = Arc::new(DbChannelStore::new(
+            Arc::clone(&background_db),
+            background_data_key_manager,
+        ));
+        let channel_router = if real_hosted {
+            let registry = build_channel_registry_snapshot(background_channel_store.as_ref())
+                .await
+                .context("load real-hosted channel registry through worker database")?;
+            Arc::new(build_outbound_only_router(&registry))
+        } else {
+            build_initial_channel_router_from_store(channel_store.as_ref()).await
+        };
 
         // M2 (Telegram-Chat): build the platform-bot connector, binding
         // store, and start-token signer.  Production paths read the bot
@@ -565,9 +739,11 @@ impl DefaultServerDependencies {
 
         let state = AppState {
             db,
+            background_db,
             config,
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store: session_store_trait,
+            background_session_store: background_session_store_trait,
             agentfs_snapshots,
             task_controller,
             agent_catalog,
@@ -599,6 +775,7 @@ impl DefaultServerDependencies {
             hosted_platform: Arc::new(crate::state::HostedPlatformStore::new()),
             channel_router,
             channel_store,
+            background_channel_store,
             data_key_manager,
             platform_telegram_client,
             chat_bindings,
@@ -851,22 +1028,23 @@ impl DefaultServerDependencies {
 
         if state.config.platform.byo_executor_enabled {
             let recovery_state = state.clone();
-            tokio::spawn(async move {
+            let recovery = tokio::spawn(async move {
                 crate::handlers::tasks::recover_hosted_byo_jobs(recovery_state).await;
             });
+            background_abort_handles.push(recovery.abort_handle());
         }
 
         Ok(Self {
             state,
-            executor_abort_handle,
+            background_abort_handles,
         })
     }
 
     /// Consume the dependency builder and return the resulting app state.
     ///
-    /// Any executor abort handle is intentionally dropped here — in production
-    /// the executor runs for the lifetime of the process. Use
-    /// `into_state_with_abort_handles()` in tests where cleanup matters.
+    /// Any background abort handles are intentionally dropped here. Full
+    /// servers use `into_state_with_abort_handles()` so task lifetime is tied
+    /// to the serving future; this convenience remains for injected tests.
     pub fn into_state(self) -> AppState {
         self.state
     }
@@ -876,7 +1054,7 @@ impl DefaultServerDependencies {
     /// The returned abort handles allow tests to cancel background tasks
     /// (e.g. the TaskExecutor poll loop) so the tokio runtime can shut down.
     pub fn into_state_with_abort_handles(self) -> (AppState, Vec<tokio::task::AbortHandle>) {
-        (self.state, self.executor_abort_handle.into_iter().collect())
+        (self.state, self.background_abort_handles)
     }
 }
 
@@ -884,6 +1062,7 @@ fn build_default_task_executor(
     db: Arc<Database>,
     session_store: Arc<DatabaseSessionStore>,
     config: &ServerConfig,
+    background_database_path: &str,
     branch_maintenance_service: Arc<BranchMaintenanceService>,
 ) -> TaskExecutor {
     // EX9: the real production paid-Extra entitlement source — a thin HTTP client
@@ -911,8 +1090,10 @@ fn build_default_task_executor(
     ))
     .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()));
 
-    let launch_layer4_build_service =
-        launch_layer4_build_service_for_config(branch_maintenance_service, &config.database_path);
+    let launch_layer4_build_service = launch_layer4_build_service_for_config(
+        branch_maintenance_service,
+        background_database_path,
+    );
     match launch_layer4_build_service {
         Some(service) => executor.with_launch_layer4_build_service(service),
         None => executor,
@@ -1199,7 +1380,10 @@ async fn supervisor_row_to_registration(
     })
 }
 
-fn spawn_recordings_index_backfill(db: Arc<Database>, recordings_dir: PathBuf) {
+fn spawn_recordings_index_backfill(
+    db: Arc<Database>,
+    recordings_dir: PathBuf,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await {
             tracing::warn!(
@@ -1208,7 +1392,7 @@ fn spawn_recordings_index_backfill(db: Arc<Database>, recordings_dir: PathBuf) {
                 "background recordings_index backfill failed"
             );
         }
-    });
+    })
 }
 
 const RECORDINGS_INDEX_BACKFILL_YIELD_EVERY: usize = 32;
@@ -1562,6 +1746,27 @@ mod tests {
         std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
     }
 
+    #[test]
+    fn real_hosted_background_children_receive_only_worker_database_url() {
+        let request_url = "postgresql://request:request-secret@db/app";
+        let worker_url = "postgresql://worker:worker-secret@db/app";
+        let config = ServerConfig {
+            database_path: request_url.to_string(),
+            platform: crate::config::PlatformConfig {
+                enabled: true,
+                worker_database_url: Some(worker_url.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let selected = background_database_path(&config, true)
+            .expect("real-hosted background database URL must resolve");
+        assert_eq!(selected, worker_url);
+        assert_ne!(selected, request_url);
+        assert!(shareable_launch_layer4_database_path(selected));
+    }
+
     fn recording_frame(seq: u32, event: &SessionEvent) -> Bytes {
         let record = Record::AgentEvent(RecAgentEvent::new(
             1_700_000_003_000_000_000 + u64::from(seq),
@@ -1619,7 +1824,13 @@ mod tests {
                 &config.database_path,
             );
 
-        build_default_task_executor(db, session_store, config, branch_maintenance_service)
+        build_default_task_executor(
+            db,
+            session_store,
+            config,
+            &config.database_path,
+            branch_maintenance_service,
+        )
     }
 
     #[tokio::test]

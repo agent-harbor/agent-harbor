@@ -1,8 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// eprintln! skip-notes + direct DDL match the access_point_rls_runtime_pg / m0b
-// convention; they are fine in a test.
+// Direct DDL matches the access_point_rls_runtime_pg / m0b test convention.
 #![allow(clippy::disallowed_methods)]
 
 //! The REAL `ah-rest-server` hosted surface serves the DB-backed
@@ -41,44 +40,74 @@
 //!     `/api/v1/tasks`; the in-memory readiness store is not involved.
 //!
 //! All three boot through the SAME shared forced-RLS path the production
-//! `ah-rest-server` uses (`ah_platform_api::hosted_boot::boot_hosted_serving_cell`
+//! `ah-rest-server` uses (`boot_prepared_hosted_serving_cell`
 //! — for (a)/(b) directly with the front-door wrap the server applies; for (c) the
 //! full `ah_rest_server::Server`). Parts (a)/(b) use `oneshot` for hermetic,
 //! deterministic request injection; part (c) binds a real socket.
 //!
-//! PostgreSQL gating: PANIC-not-skip is NOT used here — like the access-point PG
-//! tests these no-op (with a printed note) when `DATABASE_URL` is absent, and use
-//! a per-run-unique `PgNames` schema + role set so they run under the default
-//! parallel runner. A genuine failure when a PostgreSQL URL IS configured is a
-//! real failure.
+//! PostgreSQL is mandatory: absence of `DATABASE_URL` panics. The canonical
+//! `just test-hosted-serving-split-pg` target provisions a real ephemeral server,
+//! and per-run-unique databases / `PgNames` keep parallel runs isolated.
 
-use std::sync::Once;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ah_auth::{AccessTokenClaims, JwtConfig, create_access_token};
-use ah_local_db::{
-    DEFAULT_CELL_ID, ExecutorGatewayStore, IssuedSvidRow, IssuedSvidStore, ServerNodeStore,
+use ah_bot_manager::{
+    ChannelStore, ChannelUpdate, CreateChannelParams, DbChannelStore, TenantDataKeyManager,
+    TokenCipher,
 };
+use ah_domain_types::scheduled_task::{
+    ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduleTrigger,
+    ScheduledTask, ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskSpec,
+    ScheduledTaskStatus,
+};
+use ah_local_db::{
+    DEFAULT_CELL_ID, Database, ExecutorGatewayStore, IssuedSvidRow, IssuedSvidStore, PoolConfig,
+    ScheduledTasksStore, ServerNodeStore, TenantContext, TenantId, WakeupKind,
+};
+use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
 use ah_platform_api::front_door::{
     DEFAULT_CANONICAL_ORIGIN, FrontDoorConfig, derive_signing_key, front_door_layer,
 };
-use ah_platform_api::hosted_boot::{HostedServingParams, boot_hosted_serving_cell};
+use ah_platform_api::hosted_boot::{
+    HostedMigrationParams, PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
+    migrate_hosted_database,
+};
 use ah_platform_api::hosted_cell::HostedCell;
 use ah_platform_api::schema::PgNames;
 use ah_platform_api::test_support;
 use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
 use ah_rest_server::config::PlatformConfig;
+use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::{DeploymentMode, Server, ServerConfig};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
 use sqlx::any::{AnyPoolOptions, install_default_drivers};
+use sqlx::migrate::Migrator;
 use sqlx::{AnyPool, Row};
 use tower::ServiceExt;
 
 static INSTALL: Once = Once::new();
+const PRE_RENAME_MAX_VERSION: i64 = 20260719000003;
+static POSTGRES_MIGRATOR: Migrator = sqlx::migrate!("../ah-local-db/migrations/postgres");
+
+fn pre_rename_migrator() -> Migrator {
+    Migrator {
+        migrations: Cow::Owned(
+            POSTGRES_MIGRATOR
+                .iter()
+                .filter(|migration| migration.version <= PRE_RENAME_MAX_VERSION)
+                .cloned()
+                .collect(),
+        ),
+        ..Migrator::DEFAULT
+    }
+}
 
 fn ensure_drivers() {
     INSTALL.call_once(install_default_drivers);
@@ -100,6 +129,29 @@ fn postgres_url() -> Option<String> {
 }
 
 const TEST_JWT_SECRET: &str = "hosted-boot-pg-test-secret-long-enough-for-hmac-256-bits";
+const TEST_WORKER_PASSWORD: &str = "ah_worker_test_pw";
+const WORKER_RLS_TABLES: &[&str] = &[
+    "channels",
+    "channel_secrets",
+    "tenant_data_keys",
+    "channel_messages",
+    "chat_user_bindings",
+    "chat_room_bindings",
+    "chat_rbac_mappings",
+    "scheduled_tasks",
+    "scheduled_task_runs",
+    "scheduled_task_run_extras",
+    "scheduled_tasks_wakeup_signals",
+    "sessions",
+    "tasks",
+    "task_launch_params",
+    "starting_points",
+    "config_fragments",
+    "config_files",
+    "hosted_executor_assignments",
+    "commands",
+];
+const WORKER_NON_RLS_TABLES: &[&str] = &["session_events", "recordings_index", "start_token_uses"];
 
 fn trusted_jwt() -> JwtConfig {
     JwtConfig {
@@ -172,6 +224,200 @@ async fn seed_live_byo_gateway(
     assert!(claim.claimed, "fresh BYO gateway claim must win");
 }
 
+/// Exercise the product stores whose PostgreSQL schema is added during the
+/// schema-only rolling-compatibility phase. This uses an already-migrated
+/// owner connection only to prove the shared `sqlx::Any` stores issue valid
+/// PostgreSQL SQL; request-role isolation is covered after the platform RLS
+/// allowlist has been expanded for these relations.
+async fn assert_hosted_parity_store_paths(url: &str, org_id: &str) {
+    let database = Arc::new(
+        Database::connect_existing_postgres(url, &PoolConfig::default())
+            .await
+            .expect("connect to already-prepared PostgreSQL without migrating"),
+    );
+    let tenant = TenantContext::new(TenantId::new(org_id).expect("valid hosted org UUID"));
+
+    let cipher = Arc::new(TokenCipher::from_key_bytes(&[0x5a; 32]).expect("test KEK"));
+    let data_keys = Arc::new(TenantDataKeyManager::new(database.clone(), cipher));
+    let channels = DbChannelStore::new(database.clone(), data_keys.clone());
+    let channel_id = format!("hosted-pg-channel-{}", uniq());
+    let token = "123456789:hosted-postgres-token";
+    let created = channels
+        .create(
+            &tenant,
+            &CreateChannelParams {
+                id: Some(channel_id.clone()),
+                channel_type: "telegram".to_string(),
+                purpose: Some("hosted-pg-proof".to_string()),
+                token: Some(token.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create channel and encrypted secret over PostgreSQL AnyPool");
+    assert_eq!(created.record.id, channel_id);
+    assert_eq!(
+        channels.list(&tenant).await.expect("list PostgreSQL channels").len(),
+        1
+    );
+    assert_eq!(
+        channels
+            .reveal_token(&tenant, &channel_id)
+            .await
+            .expect("decrypt PostgreSQL channel secret")
+            .as_deref(),
+        Some(token)
+    );
+    channels
+        .update(
+            &tenant,
+            &channel_id,
+            &ChannelUpdate {
+                status: Some("paused".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update PostgreSQL channel");
+    data_keys
+        .rotate_tenant_key(&tenant)
+        .await
+        .expect("rotate PostgreSQL tenant DEK");
+    assert_eq!(
+        channels
+            .reveal_token(&tenant, &channel_id)
+            .await
+            .expect("decrypt channel secret after PostgreSQL DEK rotation")
+            .as_deref(),
+        Some(token)
+    );
+    channels.delete(&tenant, &channel_id).await.expect("delete PostgreSQL channel");
+    assert!(
+        channels
+            .get(&tenant, &channel_id)
+            .await
+            .expect("read deleted channel")
+            .is_none(),
+        "deleted PostgreSQL channel remained visible"
+    );
+
+    let now = chrono::DateTime::parse_from_rfc3339("2026-08-05T12:00:00Z")
+        .expect("fixed timestamp")
+        .with_timezone(&chrono::Utc);
+    let task = ScheduledTask {
+        id: uuid::Uuid::now_v7().to_string(),
+        org_id: org_id.to_string(),
+        name: format!("hosted-pg-task-{}", uniq()),
+        description: Some("PostgreSQL serving parity proof".to_string()),
+        status: ScheduledTaskStatus::Enabled,
+        paused_until: None,
+        schedule: ScheduleSpec {
+            trigger: ScheduleTrigger::Interval {
+                every_secs: 60,
+                anchor_at: Some(now),
+            },
+            timezone: "UTC".to_string(),
+            jitter_secs: 0,
+            natural_language_hint: None,
+        },
+        target: ScheduledTaskSpec::Task {
+            task_payload_json: serde_json::json!({"prompt": "hosted PostgreSQL proof"}),
+        },
+        concurrency_policy: ConcurrencyPolicy::Forbid,
+        misfire_policy: MisfirePolicy::RunOnce,
+        history_retention: HistoryRetention {
+            max_runs: Some(3),
+            max_age_days: Some(1),
+        },
+        next_fire_at: Some(now),
+        last_fire_at: None,
+        last_run_state: None,
+        consecutive_failure_count: 0,
+        timeout_secs: Some(300),
+        notify_on_failure: true,
+        created_at: now,
+        updated_at: now,
+    };
+    let scheduled = ScheduledTasksStore::new(database.pool());
+    scheduled.create_task(&task).await.expect("create PostgreSQL scheduled task");
+    assert_eq!(
+        scheduled
+            .get_task(org_id, &task.id)
+            .await
+            .expect("get PostgreSQL scheduled task")
+            .expect("scheduled task present"),
+        task
+    );
+    assert_eq!(
+        scheduled.due_now(now).await.expect("query due PostgreSQL tasks").len(),
+        1
+    );
+
+    let run = ScheduledTaskRun {
+        id: uuid::Uuid::now_v7().to_string(),
+        scheduled_task_id: task.id.clone(),
+        org_id: org_id.to_string(),
+        fire_at: now,
+        started_at: None,
+        ended_at: None,
+        state: RunState::Pending,
+        target_session_id: None,
+        target_task_id: None,
+        error: None,
+        skipped_reason: None,
+        failure_reason: None,
+        metadata_json: Some(serde_json::json!({"proof": true})),
+        created_at: now,
+    };
+    scheduled.create_run(&run).await.expect("create PostgreSQL scheduled run");
+    let extras = ScheduledTaskRunExtras {
+        id: uuid::Uuid::now_v7().to_string(),
+        run_id: run.id.clone(),
+        org_id: org_id.to_string(),
+        override_prompt: Some("one-off PostgreSQL prompt".to_string()),
+        labels: vec!["postgres".to_string()],
+        created_at: now,
+    };
+    scheduled
+        .create_run_extras(&extras)
+        .await
+        .expect("create PostgreSQL run extras");
+    assert_eq!(
+        scheduled
+            .get_run_extras(org_id, &run.id)
+            .await
+            .expect("get PostgreSQL run extras"),
+        Some(extras)
+    );
+    scheduled
+        .emit_wakeup_signal(org_id, Some(&task.id), WakeupKind::Trigger, now)
+        .await
+        .expect("emit PostgreSQL wakeup signal");
+    let wakeups = scheduled
+        .drain_wakeup_signals(org_id, now + chrono::Duration::seconds(1))
+        .await
+        .expect("transactionally drain PostgreSQL wakeup signals");
+    assert_eq!(wakeups.len(), 1);
+    scheduled
+        .update_run_state(org_id, &run.id, RunState::Succeeded, Some(now), None)
+        .await
+        .expect("update PostgreSQL scheduled run");
+    assert_eq!(
+        scheduled.list_runs(org_id, &task.id, 10).await.expect("list runs").len(),
+        1
+    );
+    assert_eq!(
+        scheduled.delete_run(org_id, &run.id).await.expect("delete PostgreSQL run"),
+        1
+    );
+    scheduled
+        .delete_task(org_id, &task.id)
+        .await
+        .expect("disable PostgreSQL scheduled task");
+
+    database.pool().close().await;
+}
+
 async fn admin_pool(url: &str) -> AnyPool {
     ensure_drivers();
     AnyPoolOptions::new()
@@ -218,10 +464,108 @@ fn url_with_database(admin_url: &str, dbname: &str) -> String {
     }
 }
 
-/// Create a fresh, empty database for one test and return its connection URL. The
-/// full `Server` boot runs ah-local-db migrations on this database's `public`
-/// schema, so each Server-booting test gets its own database to avoid `public`
-/// contention under the parallel runner.
+fn url_with_login(url: &str, role: &str, password: &str) -> String {
+    let (scheme, rest) = url.split_once("://").expect("url has scheme");
+    let host_and_db = rest.split_once('@').map_or(rest, |(_, tail)| tail);
+    format!("{scheme}://{role}:{password}@{host_and_db}")
+}
+
+/// Keep the production data schema (`public`) while isolating PostgreSQL's
+/// cluster-global roles and security schema for parallel integration tests.
+fn shared_public_names() -> PgNames {
+    let mut names = PgNames::with_suffix(&uniq());
+    names.schema = "public".to_string();
+    names
+}
+
+/// Install the intended product worker contract as a test fixture. The pinned
+/// platform migration currently supplies this cross-org policy only for
+/// `commands`; this helper deliberately does not suggest otherwise.
+async fn prepare_product_worker_fixture(
+    admin: &AnyPool,
+    url: &str,
+    names: &PgNames,
+    force_rls: bool,
+) -> String {
+    sqlx::raw_sql(&format!(
+        "ALTER ROLE {worker} LOGIN PASSWORD '{password}'; \
+         ALTER ROLE {worker} SET search_path = {schema}, public;",
+        worker = names.worker,
+        password = TEST_WORKER_PASSWORD,
+        schema = names.schema,
+    ))
+    .execute(admin)
+    .await
+    .expect("make the exact worker role a direct restricted login");
+
+    for table in WORKER_RLS_TABLES {
+        let rls = if force_rls {
+            format!(
+                "ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY; ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;"
+            )
+        } else {
+            String::new()
+        };
+        sqlx::raw_sql(&format!(
+            "{rls} \
+             GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.{table} TO {worker}; \
+             DROP POLICY IF EXISTS ah_product_worker_global ON public.{table}; \
+             CREATE POLICY ah_product_worker_global ON public.{table} \
+               AS PERMISSIVE FOR ALL TO {worker} USING (true) WITH CHECK (true);",
+            worker = names.worker,
+        ))
+        .execute(admin)
+        .await
+        .unwrap_or_else(|error| panic!("install worker fixture for {table}: {error}"));
+    }
+    for table in WORKER_NON_RLS_TABLES {
+        sqlx::raw_sql(&format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.{table} TO {worker};",
+            worker = names.worker,
+        ))
+        .execute(admin)
+        .await
+        .unwrap_or_else(|error| panic!("install direct worker grant for {table}: {error}"));
+    }
+    sqlx::raw_sql(&format!(
+        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}",
+        names.worker
+    ))
+    .execute(admin)
+    .await
+    .expect("grant worker access to product sequences");
+
+    url_with_login(url, &names.worker, TEST_WORKER_PASSWORD)
+}
+
+fn distinct_worker_config(
+    names: &PgNames,
+    request_url: &str,
+    worker_url: Option<String>,
+    maintenance_url: &str,
+) -> ServerConfig {
+    ServerConfig {
+        database_path: request_url.to_string(),
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec!["https://platform.agentharbor.test".to_string()]),
+        jwt_audiences: Some(vec!["agent-harbor-rest".to_string()]),
+        platform: PlatformConfig {
+            enabled: true,
+            serving_database_url: Some(request_url.to_string()),
+            worker_database_url: worker_url,
+            maintenance_database_url: Some(maintenance_url.to_string()),
+            sso_secrets_kek: Some(test_sso_kek()),
+            ..Default::default()
+        },
+        hosted_pg_names: Some(names.clone()),
+        ..Default::default()
+    }
+}
+
+/// Create a fresh, empty database for one test and return its connection URL.
+/// The one-shot migrator prepares this database's `public` schema before the
+/// full prepared `Server` boot, so each test owns an isolated catalog.
 async fn create_test_database(admin_url: &str, dbname: &str) -> String {
     let admin = admin_pool(admin_url).await;
     sqlx::raw_sql(format!("CREATE DATABASE {dbname}").as_str())
@@ -244,9 +588,24 @@ async fn drop_test_database(admin_url: &str, dbname: &str) {
     )
     .execute(&admin)
     .await;
-    let _ = sqlx::raw_sql(format!("DROP DATABASE IF EXISTS {dbname}").as_str())
+    let _ = sqlx::raw_sql(format!("DROP DATABASE IF EXISTS {dbname} WITH (FORCE)").as_str())
         .execute(&admin)
         .await;
+    admin.close().await;
+}
+
+async fn drop_test_roles(admin_url: &str, names: &PgNames) {
+    let admin = admin_pool(admin_url).await;
+    let maintenance_login = test_support::maintenance_login_name(names);
+    for role in [
+        &maintenance_login,
+        &names.request,
+        &names.worker,
+        &names.owner,
+        &names.maintenance,
+    ] {
+        let _ = sqlx::raw_sql(&format!("DROP ROLE IF EXISTS {role}")).execute(&admin).await;
+    }
     admin.close().await;
 }
 
@@ -286,7 +645,20 @@ fn bearer_for(user_id: &str, email: &str) -> String {
 
 async fn create_user(pool: &AnyPool, email: &str) -> String {
     let user_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users (id, email, name, email_verified) VALUES ($1, $2, $3, true)")
+    let verified_type: String = sqlx::query_scalar(
+        "SELECT data_type FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'users' \
+           AND column_name = 'email_verified'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("inspect prepared users storage");
+    let insert = if verified_type == "boolean" {
+        "INSERT INTO users (id, email, name, email_verified) VALUES ($1, $2, $3, true)"
+    } else {
+        "INSERT INTO users (id, email, name, email_verified) VALUES ($1, $2, $3, 1)"
+    };
+    sqlx::query(insert)
         .bind(&user_id)
         .bind(email)
         .bind("Hosted Boot User")
@@ -605,6 +977,92 @@ async fn body_json(body: Body) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+async fn hosted_catalog_fingerprint(pool: &AnyPool, names: &PgNames) -> String {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object( \
+           'columns', COALESCE(( \
+             SELECT jsonb_agg(jsonb_build_array(table_schema, table_name, column_name, \
+                                                ordinal_position, data_type, is_nullable, \
+                                                COALESCE(column_default, '')) \
+                              ORDER BY table_schema, table_name, ordinal_position) \
+             FROM information_schema.columns \
+             WHERE table_schema IN ('public', $1, $2) \
+           ), '[]'::jsonb), \
+           'indexes', COALESCE(( \
+             SELECT jsonb_agg(jsonb_build_array(schemaname, tablename, indexname, indexdef) \
+                              ORDER BY schemaname, tablename, indexname) \
+             FROM pg_indexes WHERE schemaname IN ('public', $1, $2) \
+           ), '[]'::jsonb), \
+           'constraints', COALESCE(( \
+             SELECT jsonb_agg(jsonb_build_array(n.nspname, r.relname, c.conname, \
+                                                pg_get_constraintdef(c.oid, true)) \
+                              ORDER BY n.nspname, r.relname, c.conname) \
+             FROM pg_constraint c \
+             JOIN pg_class r ON r.oid = c.conrelid \
+             JOIN pg_namespace n ON n.oid = r.relnamespace \
+             WHERE n.nspname IN ('public', $1, $2) \
+           ), '[]'::jsonb), \
+           'triggers', COALESCE(( \
+             SELECT jsonb_agg(jsonb_build_array(trigger_schema, event_object_table, trigger_name, \
+                                                event_manipulation, action_timing, action_statement) \
+                              ORDER BY trigger_schema, event_object_table, trigger_name, \
+                                       event_manipulation) \
+             FROM information_schema.triggers \
+             WHERE trigger_schema IN ('public', $1, $2) \
+           ), '[]'::jsonb), \
+           'policies', COALESCE(( \
+             SELECT jsonb_agg(jsonb_build_array(schemaname, tablename, policyname, permissive, \
+                                                roles::text, cmd, COALESCE(qual, ''), \
+                                                COALESCE(with_check, '')) \
+                              ORDER BY schemaname, tablename, policyname) \
+             FROM pg_policies WHERE schemaname IN ('public', $1, $2) \
+           ), '[]'::jsonb), \
+           'functions', COALESCE(( \
+             SELECT jsonb_agg(jsonb_build_array(n.nspname, p.proname, \
+                                                pg_get_function_identity_arguments(p.oid), \
+                                                pg_get_functiondef(p.oid), \
+                                                p.proowner::regrole::text, COALESCE(p.proacl::text, '')) \
+                              ORDER BY n.nspname, p.proname, \
+                                       pg_get_function_identity_arguments(p.oid)) \
+             FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname IN ('public', $1, $2) \
+           ), '[]'::jsonb), \
+           'roles', COALESCE(( \
+             SELECT jsonb_agg(jsonb_build_array(rolname, rolsuper, rolinherit, rolcreaterole, \
+                                                rolcreatedb, rolcanlogin, rolreplication, \
+                                                rolbypassrls, COALESCE(rolconfig::text, '')) \
+                              ORDER BY rolname) \
+             FROM pg_roles WHERE rolname IN ($3, $4, $5, $6, $7) \
+           ), '[]'::jsonb), \
+           'role_memberships', COALESCE(( \
+             SELECT jsonb_agg(jsonb_build_array(granted.rolname, member.rolname, \
+                                                membership.admin_option) \
+                              ORDER BY granted.rolname, member.rolname) \
+             FROM pg_auth_members membership \
+             JOIN pg_roles granted ON granted.oid = membership.roleid \
+             JOIN pg_roles member ON member.oid = membership.member \
+             WHERE granted.rolname IN ($3, $4, $5, $6, $7) \
+                OR member.rolname IN ($3, $4, $5, $6, $7) \
+           ), '[]'::jsonb), \
+           'migrations', COALESCE(( \
+             SELECT jsonb_agg(jsonb_build_array(version, description, success, encode(checksum, 'hex')) \
+                              ORDER BY version) \
+             FROM public._sqlx_migrations \
+           ), '[]'::jsonb) \
+         )::text",
+    )
+    .bind(&names.schema)
+    .bind(&names.sec_schema)
+    .bind(&names.owner)
+    .bind(&names.request)
+    .bind(&names.worker)
+    .bind(&names.maintenance)
+    .bind(test_support::maintenance_login_name(names))
+    .fetch_one(pool)
+    .await
+    .expect("snapshot hosted product/platform catalog")
+}
+
 /// The 32-byte test KEK (fixed, NEVER production) — mirrors
 /// `AccessPointConfig::test_sso_kek`.
 fn test_sso_kek() -> (Vec<u8>, String) {
@@ -617,29 +1075,21 @@ fn test_sso_kek() -> (Vec<u8>, String) {
 /// layer EXACTLY as `Server::build_app`'s real-hosted branch does, returning the
 /// served app + the cell (for the RLS-alone probe + state assertions).
 async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
-    // First boot uses the migration (superuser) URL for both roles so the schema /
-    // RLS / roles exist and the request role is created.
-    let migration_params = HostedServingParams {
+    migrate_hosted_database(HostedMigrationParams {
         migration_url: url.to_string(),
-        serving_url: None,
-        jwt_config: trusted_jwt(),
-        sso_kek: test_sso_kek(),
         names: Some(names.clone()),
-        accrual_interval: Duration::from_secs(60),
-        drain_interval: Duration::from_secs(60),
-        billing_client_override: None,
-    };
-    let _ = boot_hosted_serving_cell(migration_params)
-        .await
-        .expect("ah-rest-server hosted boot must succeed against a forced-RLS Postgres");
+    })
+    .await
+    .expect("platform migration-only preparation must succeed");
 
     // Provision the request-role login, then boot the full production shape with a
     // dedicated request-role serving pool + the maintenance pool.
     let admin = admin_pool(url).await;
     let serving_url = test_support::prepare_request_login(&admin, url, names).await;
-    let params = HostedServingParams {
-        migration_url: url.to_string(),
-        serving_url: Some(serving_url),
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, url, names).await;
+    let params = PreparedHostedServingParams {
+        serving_url,
+        maintenance_url,
         jwt_config: trusted_jwt(),
         sso_kek: test_sso_kek(),
         names: Some(names.clone()),
@@ -647,7 +1097,7 @@ async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
         drain_interval: Duration::from_secs(60),
         billing_client_override: None,
     };
-    let cell = boot_hosted_serving_cell(params).await.expect(
+    let cell = boot_prepared_hosted_serving_cell(params).await.expect(
         "ah-rest-server hosted boot must succeed with a dedicated request-role serving pool",
     );
 
@@ -659,19 +1109,242 @@ async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
     (app, cell)
 }
 
+fn due_worker_task(
+    org_id: &str,
+    marker: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> ScheduledTask {
+    ScheduledTask {
+        id: format!("worker-schedule-{marker}-{}", uniq()),
+        org_id: org_id.to_string(),
+        name: format!("worker-schedule-{marker}-{}", uniq()),
+        description: Some("restricted worker cross-org proof".to_string()),
+        status: ScheduledTaskStatus::Enabled,
+        paused_until: None,
+        schedule: ScheduleSpec {
+            trigger: ScheduleTrigger::Interval {
+                every_secs: 60,
+                anchor_at: Some(now),
+            },
+            timezone: "UTC".to_string(),
+            jitter_secs: 0,
+            natural_language_hint: None,
+        },
+        target: ScheduledTaskSpec::Task {
+            task_payload_json: serde_json::json!({"prompt": marker}),
+        },
+        concurrency_policy: ConcurrencyPolicy::Forbid,
+        misfire_policy: MisfirePolicy::RunOnce,
+        history_retention: HistoryRetention {
+            max_runs: Some(3),
+            max_age_days: Some(1),
+        },
+        next_fire_at: Some(now),
+        last_fire_at: None,
+        last_run_state: None,
+        consecutive_failure_count: 0,
+        timeout_secs: Some(300),
+        notify_on_failure: false,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+// This is deliberately a dependency-boot proof, not a claim that request-role
+// product RLS is complete. Current platform request RLS is covered by part (a)
+// below; transaction-local product org context remains a deployment blocker.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedworker_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+
+    pre_rename_migrator()
+        .run(&admin)
+        .await
+        .expect("prepare authentic pre-rename product catalog");
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare additive product catalog and platform roles");
+
+    let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_fixture(&admin, &url, &names, true).await;
+
+    let missing_error = match DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        None,
+        &maintenance_url,
+    ))
+    .await
+    {
+        Ok(_) => panic!("real-hosted dependencies accepted a missing worker credential"),
+        Err(error) => error,
+    };
+    assert!(
+        missing_error.to_string().contains("AH_WORKER_DATABASE_URL"),
+        "missing worker failure was not explicit: {missing_error:#}"
+    );
+
+    let aliased_error = match DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        Some(request_url.clone()),
+        &maintenance_url,
+    ))
+    .await
+    {
+        Ok(_) => panic!("real-hosted dependencies accepted the request login as worker"),
+        Err(error) => error,
+    };
+    assert!(
+        aliased_error.to_string().contains("worker database principal"),
+        "request-as-worker failure was not explicit: {aliased_error:#}"
+    );
+
+    sqlx::raw_sql("DROP POLICY ah_product_worker_global ON public.channels")
+        .execute(&admin)
+        .await
+        .expect("remove one required worker policy");
+    let policy_error = match DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        Some(worker_url.clone()),
+        &maintenance_url,
+    ))
+    .await
+    {
+        Ok(_) => panic!("real-hosted dependencies accepted a missing worker policy"),
+        Err(error) => error,
+    };
+    assert!(
+        policy_error.to_string().contains("channels")
+            && policy_error.to_string().contains("explicit ALL"),
+        "missing worker policy failure was not explicit: {policy_error:#}"
+    );
+    prepare_product_worker_fixture(&admin, &url, &names, true).await;
+
+    sqlx::raw_sql(&format!(
+        "REVOKE SELECT ON TABLE public.start_token_uses FROM {}",
+        names.worker
+    ))
+    .execute(&admin)
+    .await
+    .expect("remove one required direct worker grant");
+    let grant_error = match DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        Some(worker_url.clone()),
+        &maintenance_url,
+    ))
+    .await
+    {
+        Ok(_) => panic!("real-hosted dependencies accepted a missing direct worker grant"),
+        Err(error) => error,
+    };
+    assert!(
+        grant_error.to_string().contains("start_token_uses"),
+        "missing worker grant failure was not explicit: {grant_error:#}"
+    );
+    prepare_product_worker_fixture(&admin, &url, &names, true).await;
+
+    let dependencies = DefaultServerDependencies::new(distinct_worker_config(
+        &names,
+        &request_url,
+        Some(worker_url),
+        &maintenance_url,
+    ))
+    .await
+    .expect("exact direct restricted worker must pass dependency boot");
+    let (state, abort_handles) = dependencies.into_state_with_abort_handles();
+
+    let request_identity: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(state.db.pool())
+        .await
+        .expect("read request identity");
+    let worker_identity: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(state.background_db.pool())
+        .await
+        .expect("read worker identity");
+    assert_eq!(request_identity, names.request);
+    assert_eq!(worker_identity, names.worker);
+    assert_ne!(request_identity, worker_identity);
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    for (org_id, marker) in [(&org_a, "a"), (&org_b, "b")] {
+        let tenant = TenantContext::new(TenantId::new(org_id).expect("valid worker org UUID"));
+        state
+            .background_channel_store
+            .create(
+                &tenant,
+                &CreateChannelParams {
+                    id: Some(format!("worker-channel-{marker}-{}", uniq())),
+                    channel_type: "telegram".to_string(),
+                    purpose: Some("worker-cross-org-proof".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("worker create channel for org {marker}: {error}"));
+    }
+    let supervisor_rows = state
+        .background_channel_store
+        .list_for_supervisor()
+        .await
+        .expect("worker global channel scan");
+    assert_eq!(supervisor_rows.len(), 2);
+    assert!(supervisor_rows.iter().any(|row| row.org_id == org_a));
+    assert!(supervisor_rows.iter().any(|row| row.org_id == org_b));
+
+    let now = chrono::Utc::now();
+    let scheduled = ScheduledTasksStore::new(state.background_db.pool());
+    scheduled
+        .create_task(&due_worker_task(&org_a, "a", now))
+        .await
+        .expect("worker create org A schedule");
+    scheduled
+        .create_task(&due_worker_task(&org_b, "b", now))
+        .await
+        .expect("worker create org B schedule");
+    let due = scheduled.due_now(now).await.expect("worker global schedule scan");
+    assert_eq!(due.len(), 2);
+    assert!(due.iter().any(|task| task.org_id == org_a));
+    assert!(due.iter().any(|task| task.org_id == org_b));
+
+    for handle in &abort_handles {
+        handle.abort();
+    }
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    state.background_db.pool().close().await;
+    state.db.pool().close().await;
+    drop(state);
+    drop(admin);
+    drop_test_database(&admin_url, &dbname).await;
+    drop_test_roles(&admin_url, &names).await;
+}
+
 // ============================================================================
 // (a) forced-RLS bites through the served platform_router over ah_request.
 // ============================================================================
 
 #[tokio::test]
 async fn rest_server_forced_rls_bites_through_served_platform_router() {
-    let Some(url) = postgres_url() else {
-        eprintln!(
-            "rest_server_forced_rls_bites_through_served_platform_router: DATABASE_URL not set — \
-             skipping"
-        );
-        return;
-    };
+    let url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
     let admin = admin_pool(&url).await;
     let names = PgNames::with_suffix(&uniq());
     sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS {}", names.schema))
@@ -784,12 +1457,10 @@ async fn rest_server_forced_rls_bites_through_served_platform_router() {
 
 #[tokio::test]
 async fn rest_server_front_door_enforces_worker_contract() {
-    let Some(url) = postgres_url() else {
-        eprintln!(
-            "rest_server_front_door_enforces_worker_contract: DATABASE_URL not set — skipping"
-        );
-        return;
-    };
+    let url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
     let admin = admin_pool(&url).await;
     let names = PgNames::with_suffix(&uniq());
     sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS {}", names.schema))
@@ -914,39 +1585,45 @@ async fn rest_server_front_door_enforces_worker_contract() {
 #[tokio::test]
 async fn rest_server_agent_execution_routes_stay_reachable() {
     let _ = tracing_subscriber::fmt::try_init();
-    let Some(admin_url) = postgres_url() else {
-        eprintln!(
-            "rest_server_agent_execution_routes_stay_reachable: DATABASE_URL not set — skipping"
-        );
-        return;
-    };
-    // The full `Server` boot runs ah-local-db migrations on `public`, so give this
-    // test its own database. The platform plane still uses a per-run-unique PgNames
-    // schema + (cluster-global) role set via the test seam.
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    // The one-shot migrator prepares `public` before the full `Server` boot, so
+    // give this test its own database. The prepared serving path then receives
+    // only restricted request and maintenance identities.
     let dbname = format!("hostedboot_{}", uniq());
     let url = create_test_database(&admin_url, &dbname).await;
     let admin = admin_pool(&url).await;
-    let names = PgNames::with_suffix(&uniq());
-    sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS {}", names.schema))
-        .execute(&admin)
+    // Product and platform tables share production's `public` data schema while
+    // cluster-global roles/security schemas stay unique under parallel tests.
+    let names = shared_public_names();
+    // Reproduce the real mixed-version rollout boundary: the exact pre-rename
+    // embedded product manifest exists first, then the one-shot performs only
+    // additive schema expansion plus platform preparation. The current server
+    // must be functional without recording a migration the old binary rejects.
+    pre_rename_migrator()
+        .run(&admin)
         .await
-        .unwrap();
-    // Pre-create the schema + roles by booting the migration step once (superuser
-    // URL for both roles), then provision the request-role login for serving.
-    let migration_params = HostedServingParams {
-        migration_url: url.clone(),
-        serving_url: None,
-        jwt_config: trusted_jwt(),
-        sso_kek: test_sso_kek(),
-        names: Some(names.clone()),
-        accrual_interval: Duration::from_secs(60),
-        drain_interval: Duration::from_secs(60),
-        billing_client_override: None,
-    };
-    boot_hosted_serving_cell(migration_params)
+        .expect("apply the exact pre-rename product manifest");
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("schema-only one-shot must expand product + prepare platform");
+    pre_rename_migrator()
+        .run(&admin)
         .await
-        .expect("pre-boot to create the per-run schema + roles");
+        .expect("exact pre-rename manifest must restart after schema-only preparation");
     let serving_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    // Full product request-side RLS is intentionally deferred; install the exact
+    // worker policy/grant contract without forcing the remaining product tables
+    // in this broad WebUI compatibility test. The focused worker test above
+    // exercises the same 19 policies under FORCE RLS.
+    let worker_url = prepare_product_worker_fixture(&admin, &url, &names, false).await;
     let browser_e2e = std::env::var_os("AHPR_BROWSER_E2E").is_some();
     if browser_e2e {
         let webui_dir = std::env::var("AH_WEBUI_DIR")
@@ -1104,14 +1781,17 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
     .execute(&seed)
     .await
     .expect("seed viewer hosted cookie session");
+    assert_hosted_parity_store_paths(&url, &web_org).await;
     seed.close().await;
+
+    let catalog_before_serving = hosted_catalog_fingerprint(&admin, &names).await;
 
     // Boot the FULL real ah-rest-server through the production `Server::new` path
     // with the real-hosted surface enabled (multi-tenant + platform + PG, NOT the
     // readiness fixtures), with the per-run-unique PgNames seam.
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
-        database_path: url.clone(),
+        database_path: serving_url.clone(),
         deployment_mode: DeploymentMode::MultiTenant,
         jwt_secret: Some(TEST_JWT_SECRET.to_string()),
         jwt_issuers: Some(vec!["https://platform.agentharbor.test".to_string()]),
@@ -1121,6 +1801,8 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             local_identity_fixtures_enabled: false,
             billing_service_url: None,
             serving_database_url: Some(serving_url),
+            worker_database_url: Some(worker_url),
+            maintenance_database_url: Some(maintenance_url),
             sso_secrets_kek: Some(test_sso_kek()),
             canonical_origin: None,
             front_door_origin_hosts: Vec::new(),
@@ -1143,9 +1825,15 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             teardown(&admin, &names).await;
             admin.close().await;
             drop_test_database(&admin_url, &dbname).await;
+            drop_test_roles(&admin_url, &names).await;
             panic!("the unified real-hosted ah-rest-server must boot: {e}");
         }
     };
+    let catalog_after_serving = hosted_catalog_fingerprint(&admin, &names).await;
+    assert_eq!(
+        catalog_after_serving, catalog_before_serving,
+        "prepared real-hosted serving performed a migration or catalog write"
+    );
     let default_data = seed_team_dashboard_fixture(&admin, &web_org, &web_team, "alpha", 1).await;
     let second_data = seed_team_dashboard_fixture(&admin, &web_org, &second_team, "beta", 2).await;
     let cross_data = seed_team_dashboard_fixture(&admin, &cross_org, &cross_team, "gamma", 3).await;
@@ -2238,7 +2926,10 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
     );
 
     handle.abort();
+    let join_error = handle.await.expect_err("aborted hosted server task must report cancellation");
+    assert!(join_error.is_cancelled());
     teardown(&admin, &names).await;
     admin.close().await;
     drop_test_database(&admin_url, &dbname).await;
+    drop_test_roles(&admin_url, &names).await;
 }

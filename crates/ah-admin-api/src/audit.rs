@@ -118,7 +118,7 @@ pub async fn query_audit_logs(
     let mut params: Vec<String> = Vec::new();
 
     if let Some(org_id) = &query.org_id {
-        conditions.push("org_id = ?");
+        conditions.push("CAST(org_id AS TEXT) = ?");
         params.push(org_id.clone());
     }
 
@@ -138,16 +138,18 @@ pub async fn query_audit_logs(
     }
 
     if query.denied_only {
-        conditions.push("allowed = 0"); // SQLite uses 0 for false
+        // Both PostgreSQL and SQLite accept the SQL boolean literal; the
+        // underlying columns are BOOLEAN and INTEGER respectively.
+        conditions.push("allowed = FALSE");
     }
 
     if let Some(start_time) = query.start_time {
-        conditions.push("timestamp >= ?");
+        conditions.push("timestamp >= @BIGINT@");
         params.push(start_time.to_string());
     }
 
     if let Some(end_time) = query.end_time {
-        conditions.push("timestamp <= ?");
+        conditions.push("timestamp <= @BIGINT@");
         params.push(end_time.to_string());
     }
 
@@ -163,6 +165,7 @@ pub async fn query_audit_logs(
         where_clause
     );
 
+    let count_query = state.portable_sql(&count_query).await?;
     let mut count_q = sqlx::query(&count_query);
     for param in &params {
         count_q = count_q.bind(param);
@@ -174,8 +177,11 @@ pub async fn query_audit_logs(
     // Security note: Using parameterized queries to prevent SQL injection.
     // The limit and offset are added as bound parameters, not string interpolation.
     let select_query = format!(
-        "SELECT id, org_id, session_id, timestamp, event_type, path, operation,
-                pid, allowed, reason, details, created_at
+        "SELECT id, CAST(org_id AS TEXT) AS org_id, session_id, timestamp,
+                event_type, path, operation,
+                pid, CASE WHEN allowed THEN 1 ELSE 0 END AS allowed,
+                reason, CAST(details AS TEXT) AS details,
+                CAST(created_at AS TEXT) AS created_at
          FROM audit_events
          {}
          ORDER BY timestamp DESC
@@ -183,6 +189,7 @@ pub async fn query_audit_logs(
         where_clause
     );
 
+    let select_query = state.portable_sql(&select_query).await?;
     let mut select_q = sqlx::query(&select_query);
     for param in &params {
         select_q = select_q.bind(param);

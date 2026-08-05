@@ -50,10 +50,10 @@ pub async fn get_quotas(
     info!("Getting quotas for tenant: {}", id);
 
     // Check if tenant exists
-    let tenant = sqlx::query("SELECT id FROM orgs WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
+    let sql = state
+        .portable_sql("SELECT CAST(id AS TEXT) AS id FROM orgs WHERE CAST(id AS TEXT) = ?")
         .await?;
+    let tenant = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
 
     if tenant.is_none() {
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
@@ -74,10 +74,13 @@ pub(crate) async fn read_quotas(
     state: &Arc<AdminApiState>,
     org_id: &str,
 ) -> Result<QuotasResponse, AdminApiError> {
-    let row = sqlx::query("SELECT settings FROM orgs WHERE id = ?")
-        .bind(org_id)
-        .fetch_one(state.db.pool())
+    let sql = state
+        .portable_sql(
+            "SELECT CAST(settings AS TEXT) AS settings FROM orgs \
+             WHERE CAST(id AS TEXT) = ?",
+        )
         .await?;
+    let row = sqlx::query(&sql).bind(org_id).fetch_one(state.db.pool()).await?;
 
     let settings_str: Option<String> = row.try_get("settings").ok().flatten();
     let settings: serde_json::Value = settings_str
@@ -135,10 +138,13 @@ pub async fn update_quotas(
     info!("Updating quotas for tenant: {}", id);
 
     // Check if tenant exists
-    let tenant = sqlx::query("SELECT settings FROM orgs WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
+    let sql = state
+        .portable_sql(
+            "SELECT CAST(settings AS TEXT) AS settings FROM orgs \
+             WHERE CAST(id AS TEXT) = ?",
+        )
         .await?;
+    let tenant = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
 
     let tenant = tenant.ok_or(AdminApiError::NotFound(format!("Tenant {} not found", id)))?;
 
@@ -185,7 +191,13 @@ pub async fn update_quotas(
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
     // Update tenant settings
-    sqlx::query("UPDATE orgs SET settings = ?, updated_at = ? WHERE id = ?")
+    let sql = state
+        .portable_sql(
+            "UPDATE orgs SET settings = @JSON@, updated_at = @TIMESTAMP@ \
+             WHERE CAST(id AS TEXT) = ?",
+        )
+        .await?;
+    sqlx::query(&sql)
         .bind(&settings_json)
         .bind(&now)
         .bind(&id)

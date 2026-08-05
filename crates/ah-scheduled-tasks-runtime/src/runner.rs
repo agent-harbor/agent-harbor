@@ -24,6 +24,7 @@ use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, MisfirePolicy, RunState, ScheduledTask, ScheduledTaskRun,
     ScheduledTaskStatus,
 };
+use ah_local_db::dialect::portable;
 use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore};
 use ah_scheduled_tasks_parser::{next_fire, preview_fires_until, preview_fires_until_cap};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -566,7 +567,8 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             Some(v) => Some(serde_json::to_string(v)?),
             None => None,
         };
-        let result: sqlx::any::AnyQueryResult = sqlx::query(
+        let sql = portable(
+            &self.pool,
             r#"
             UPDATE scheduled_task_runs
             SET state = ?,
@@ -577,15 +579,17 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             WHERE id = ? AND org_id = ?
             "#,
         )
-        .bind(RunState::Succeeded.as_db_str())
-        .bind(ended_at.to_rfc3339())
-        .bind(outcome.target_session_id.as_deref())
-        .bind(outcome.target_task_id.as_deref())
-        .bind(metadata_str)
-        .bind(run_id)
-        .bind(&task.org_id)
-        .execute(&self.pool)
         .await?;
+        let result: sqlx::any::AnyQueryResult = sqlx::query(&sql)
+            .bind(RunState::Succeeded.as_db_str())
+            .bind(ended_at.to_rfc3339())
+            .bind(outcome.target_session_id.as_deref())
+            .bind(outcome.target_task_id.as_deref())
+            .bind(metadata_str)
+            .bind(run_id)
+            .bind(&task.org_id)
+            .execute(&self.pool)
+            .await?;
         if result.rows_affected() == 0 {
             return Err(ScheduledTasksDbError::Generic(format!(
                 "Succeeded write missed run {run_id}"
@@ -641,7 +645,8 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         run_id: &str,
         when: DateTime<Utc>,
     ) -> Result<(), ScheduledTasksDbError> {
-        let result = sqlx::query(
+        let sql = portable(
+            &self.pool,
             r#"
             UPDATE scheduled_task_runs
             SET state = ?,
@@ -650,13 +655,15 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             WHERE id = ? AND org_id = ?
             "#,
         )
-        .bind(RunState::Replaced.as_db_str())
-        .bind(when.to_rfc3339())
-        .bind("ConcurrencyReplace")
-        .bind(run_id)
-        .bind(org_id)
-        .execute(&self.pool)
         .await?;
+        let result = sqlx::query(&sql)
+            .bind(RunState::Replaced.as_db_str())
+            .bind(when.to_rfc3339())
+            .bind("ConcurrencyReplace")
+            .bind(run_id)
+            .bind(org_id)
+            .execute(&self.pool)
+            .await?;
         if result.rows_affected() == 0 {
             return Err(ScheduledTasksDbError::Generic(format!(
                 "Replaced write missed run {run_id}"
@@ -1074,7 +1081,8 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         // run the SELECT inline; the SQL is tightly scoped + tenant-
         // agnostic (the Runner already polls cross-tenant via
         // due_now).
-        let earliest_next: Option<DateTime<Utc>> = match sqlx::query(
+        let earliest_sql = match portable(
+            &self.pool,
             r#"
             SELECT MIN(next_fire_at) AS earliest
             FROM scheduled_tasks
@@ -1084,10 +1092,19 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
               AND (paused_until IS NULL OR paused_until <= ?)
             "#,
         )
-        .bind(now.to_rfc3339())
-        .bind(now.to_rfc3339())
-        .fetch_one(&self.pool)
         .await
+        {
+            Ok(sql) => sql,
+            Err(error) => {
+                debug!(target: "ah_scheduled_tasks_runtime", %error, "earliest_next_fire dialect detection failed; using poll_horizon");
+                return poll_horizon;
+            }
+        };
+        let earliest_next: Option<DateTime<Utc>> = match sqlx::query(&earliest_sql)
+            .bind(now.to_rfc3339())
+            .bind(now.to_rfc3339())
+            .fetch_one(&self.pool)
+            .await
         {
             Ok(row) => {
                 use sqlx::Row;

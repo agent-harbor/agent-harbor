@@ -92,7 +92,7 @@ impl Error {
 /// Database connection and management.
 pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig,
-    ReadConsistency, RoutedReads, SslMode,
+    ReadConsistency, RoutedReads, SslMode, migrate_postgres_to_current,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and

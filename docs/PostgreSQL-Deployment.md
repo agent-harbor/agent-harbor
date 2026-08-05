@@ -28,6 +28,10 @@ PostgreSQL 14+ is required for:
 - Better query planning
 - Enhanced security features
 
+The managed real-hosted migration/serving split requires PostgreSQL 16+ so its
+one-shot cleanup can synchronously prove every privileged database backend has
+terminated before the migration process exits.
+
 ### Hardware Recommendations
 
 | Deployment Size                    | vCPU | Memory | Storage    | IOPS   |
@@ -38,7 +42,7 @@ PostgreSQL 14+ is required for:
 
 ## Configuration
 
-### Environment Variables
+### Self-Hosted Environment Variables
 
 | Variable                     | Description                                        | Default | Required                  |
 | ---------------------------- | -------------------------------------------------- | ------- | ------------------------- |
@@ -49,6 +53,21 @@ PostgreSQL 14+ is required for:
 | `DATABASE_MIN_CONNECTIONS`   | Minimum pool connections                           | 5       | No                        |
 | `DATABASE_CONNECT_TIMEOUT`   | Connection timeout (seconds)                       | 10      | No                        |
 | `DATABASE_STATEMENT_TIMEOUT` | Statement timeout (seconds)                        | 30      | No                        |
+
+The combined `DATABASE_URL` path is retained for ordinary self-hosted
+deployments. The managed real-hosted plane uses a stricter process boundary:
+
+| Process                  | Required database variable(s)                                                          |
+| ------------------------ | -------------------------------------------------------------------------------------- |
+| `ah-migrate` one-shot    | `AH_MIGRATION_DATABASE_URL` only                                                       |
+| `ah-rest-server` serving | `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL`, and `AH_MAINTENANCE_DATABASE_URL` |
+
+`DATABASE_URL`, `AH_DATABASE_URL`, and every migration/owner alias are forbidden
+in the real-hosted serving process. The serving URL authenticates directly as
+the request role, the worker URL as the tenant-global background role, and the
+maintenance URL as a distinct non-owner JIT login. No database DSN is accepted
+in `ah-migrate` command-line arguments or rendered by the hosted NixOS module
+into the Nix store.
 
 ### Connection URL Format
 
@@ -138,8 +157,48 @@ log_min_duration_statement = 1000   # Log queries > 1 second
 
 ## Database Schema
 
-Agent Harbor automatically runs migrations on startup. The PostgreSQL-specific migrations
-are located in `crates/ah-local-db/migrations/postgres/`.
+Ordinary self-hosted `Database::open_postgres` callers continue to run migrations
+on startup. Real-hosted production does not: a hardened `ah-migrate` systemd
+one-shot prepares the product schema first and then calls the platform
+migration-only API; the serving process uses `connect_existing_postgres` plus
+the prepared-serving platform API and performs no DDL.
+
+The PostgreSQL-specific product migrations are located in
+`crates/ah-local-db/migrations/postgres/`. The migrator requires an explicit OT8
+phase with no default:
+
+- `schema-only-expansion` adds the tenants/orgs compatibility schema while
+  leaving rename metadata absent, preserving restart/rollback for the exact old
+  embedded migration manifest.
+- `full-current` records the authorized rename and applies later migrations;
+  select it only after old rollback targets are retired, or for a fresh install
+  with no old fleet.
+
+> **Current rollout blockers:** merged platform revision
+> `5f94e0cb75064a2e54505a3a3a5e2783e505fcfb` accepts the pre-rename `users`
+> shape, and the product migration now materializes the 13 missing hosted
+> channel, binding, scheduler, JTI, and recording relations. Deployment is still
+> blocked until the product establishes transaction-local organization context
+> for every request-role PostgreSQL transaction through the required
+> HMAC-verifying `SECURITY DEFINER` setter (raw request/worker `SET LOCAL` is not
+> an acceptable trust boundary) and the platform applies and
+> attests complete forced-RLS request policies plus explicit tenant-global worker
+> grants/policies for the audited product relations. The pinned platform migration
+> currently supplies cross-org worker policy only for `commands`; the 19-relation
+> policy set exercised by the product integration fixture is the intended contract,
+> not current migration output. The remaining product stores
+> must also receive PostgreSQL-dialect coverage before claiming full WebUI parity.
+> The credential split is therefore a fail-closed foundation, not functional
+> hosted parity. Real-hosted startup keeps the not-yet-ported GitHub, WhatsApp, and
+> auto-approval global supervisors disabled; optional-install and other missing-
+> catalog loops remain unavailable until their schema/policy/store contracts land.
+> After those changes, repin the platform and rerun the mandatory restricted-role
+> boot/runtime suite with no permission, missing-relation, or detached-task errors.
+>
+> Mixed-version evidence remains separate: execute the exact pinned pre-rename
+> and current serving binaries against the same expanded catalog before rollout.
+> Library tests using exact embedded migration manifests prove catalog
+> compatibility, but are not substitutes for that serial fleet exercise.
 
 ### Key Differences from SQLite
 
@@ -293,8 +352,10 @@ ORDER BY pg_total_relation_size(relid) DESC;
    - Solution: Optimize slow queries or increase timeout
 
 4. **Migration Failures**
-   - Symptom: "migration failed" on startup
-   - Solution: Check PostgreSQL logs, ensure schema permissions
+   - Symptom: `agent-harbor-migrate.service` fails and serving remains stopped
+   - Solution: Check the one-shot unit and PostgreSQL logs; verify the explicit
+     OT8 phase and migration-role schema permissions. Do not bypass the serving
+     unit's `Requires` dependency.
 
 ### Diagnostic Commands
 
@@ -322,9 +383,11 @@ psql -c "SELECT * FROM _sqlx_migrations ORDER BY installed_on DESC LIMIT 5;"
    - Enable SSL for all connections
 
 3. **Privileges**
-   - Create a dedicated database user for the application
-   - Grant only necessary privileges (avoid SUPERUSER)
-   - Use separate users for migrations and runtime
+   - Keep the schema-owner credential only in the one-shot migration file
+   - Use a direct non-owner request login for HTTP serving
+   - Use a distinct non-owner worker login for tenant-global background work
+   - Use a third non-owner maintenance/JIT login; never reuse request or worker
+   - Run the credential-file preflight as a release blocker before migration and serving
 
 4. **Audit Logging**
    - Enable pgAudit for comprehensive logging

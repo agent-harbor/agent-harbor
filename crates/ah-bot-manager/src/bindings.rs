@@ -27,7 +27,7 @@
 //! production deployments so a worker restart does not lose the
 //! replay-defense state.
 
-use ah_local_db::Database;
+use ah_local_db::{Database, dialect::portable};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -132,12 +132,16 @@ impl ChatBindingStore {
         // historical revoked rows may coexist; we update the most-
         // recent one (by bound_at) when present.
         let existing = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             SELECT id FROM chat_user_bindings
             WHERE channel_type = ? AND platform_user_id = ? AND org_id = ?
             ORDER BY (revoked_at IS NULL) DESC, bound_at DESC
             LIMIT 1
             "#,
+            )
+            .await?,
         )
         .bind(channel_type)
         .bind(platform_user_id)
@@ -148,7 +152,9 @@ impl ChatBindingStore {
         if let Some(row) = existing {
             let id: i64 = row.try_get("id").unwrap_or(0);
             sqlx::query(
-                r#"
+                &portable(
+                    self.db.pool(),
+                    r#"
                 UPDATE chat_user_bindings
                 SET platform_chat_id = ?,
                     ah_user_id = ?,
@@ -156,6 +162,8 @@ impl ChatBindingStore {
                     revoked_at = NULL
                 WHERE id = ?
                 "#,
+                )
+                .await?,
             )
             .bind(platform_chat_id)
             .bind(ah_user_id)
@@ -167,12 +175,16 @@ impl ChatBindingStore {
         }
 
         sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             INSERT INTO chat_user_bindings
                 (channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                  bound_at, revoked_at, last_seen_at)
             VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)
             "#,
+            )
+            .await?,
         )
         .bind(channel_type)
         .bind(platform_user_id)
@@ -196,12 +208,16 @@ impl ChatBindingStore {
     /// Fetch one binding row by primary key.
     pub async fn get_by_id(&self, id: i64) -> Result<Option<ChatUserBinding>, ChatBindingError> {
         let row = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             SELECT id, channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                    bound_at, revoked_at, last_seen_at, delivery_failed_at
             FROM chat_user_bindings
             WHERE id = ?
             "#,
+            )
+            .await?,
         )
         .bind(id)
         .fetch_optional(self.db.pool())
@@ -220,7 +236,9 @@ impl ChatBindingStore {
         platform_user_id: &str,
     ) -> Result<Option<ChatUserBinding>, ChatBindingError> {
         let row = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             SELECT id, channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                    bound_at, revoked_at, last_seen_at, delivery_failed_at
             FROM chat_user_bindings
@@ -228,6 +246,8 @@ impl ChatBindingStore {
             ORDER BY (revoked_at IS NULL) DESC, bound_at DESC
             LIMIT 1
             "#,
+            )
+            .await?,
         )
         .bind(channel_type)
         .bind(platform_user_id)
@@ -250,13 +270,17 @@ impl ChatBindingStore {
         let rows = match (channel_type, org_id) {
             (Some(ct), Some(t)) => {
                 sqlx::query(
-                    r#"
+                    &portable(
+                        self.db.pool(),
+                        r#"
                     SELECT id, channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                            bound_at, revoked_at, last_seen_at
                     FROM chat_user_bindings
                     WHERE ah_user_id = ? AND channel_type = ? AND org_id = ?
                     ORDER BY bound_at ASC, id ASC
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(ah_user_id)
                 .bind(ct)
@@ -266,13 +290,17 @@ impl ChatBindingStore {
             }
             (Some(ct), None) => {
                 sqlx::query(
-                    r#"
+                    &portable(
+                        self.db.pool(),
+                        r#"
                     SELECT id, channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                            bound_at, revoked_at, last_seen_at
                     FROM chat_user_bindings
                     WHERE ah_user_id = ? AND channel_type = ?
                     ORDER BY bound_at ASC, id ASC
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(ah_user_id)
                 .bind(ct)
@@ -281,13 +309,17 @@ impl ChatBindingStore {
             }
             (None, Some(t)) => {
                 sqlx::query(
-                    r#"
+                    &portable(
+                        self.db.pool(),
+                        r#"
                     SELECT id, channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                            bound_at, revoked_at, last_seen_at
                     FROM chat_user_bindings
                     WHERE ah_user_id = ? AND org_id = ?
                     ORDER BY bound_at ASC, id ASC
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(ah_user_id)
                 .bind(t)
@@ -296,13 +328,17 @@ impl ChatBindingStore {
             }
             (None, None) => {
                 sqlx::query(
-                    r#"
+                    &portable(
+                        self.db.pool(),
+                        r#"
                     SELECT id, channel_type, platform_user_id, platform_chat_id, org_id, ah_user_id,
                            bound_at, revoked_at, last_seen_at
                     FROM chat_user_bindings
                     WHERE ah_user_id = ?
                     ORDER BY bound_at ASC, id ASC
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(ah_user_id)
                 .fetch_all(self.db.pool())
@@ -321,11 +357,15 @@ impl ChatBindingStore {
     ) -> Result<ChatUserBinding, ChatBindingError> {
         let now = Utc::now().to_rfc3339();
         let result = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             UPDATE chat_user_bindings
             SET revoked_at = COALESCE(revoked_at, ?)
             WHERE channel_type = ? AND platform_user_id = ?
             "#,
+            )
+            .await?,
         )
         .bind(&now)
         .bind(channel_type)
@@ -351,11 +391,15 @@ impl ChatBindingStore {
     pub async fn revoke_by_id(&self, id: i64) -> Result<ChatUserBinding, ChatBindingError> {
         let now = Utc::now().to_rfc3339();
         let result = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             UPDATE chat_user_bindings
             SET revoked_at = COALESCE(revoked_at, ?)
             WHERE id = ?
             "#,
+            )
+            .await?,
         )
         .bind(&now)
         .bind(id)
@@ -383,11 +427,15 @@ impl ChatBindingStore {
     ) -> Result<(), ChatBindingError> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             UPDATE chat_user_bindings
             SET delivery_failed_at = ?
             WHERE channel_type = ? AND platform_user_id = ? AND revoked_at IS NULL
             "#,
+            )
+            .await?,
         )
         .bind(&now)
         .bind(channel_type)
@@ -407,11 +455,15 @@ impl ChatBindingStore {
     ) -> Result<(), ChatBindingError> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             UPDATE chat_user_bindings
             SET last_seen_at = ?
             WHERE channel_type = ? AND platform_user_id = ? AND revoked_at IS NULL
             "#,
+            )
+            .await?,
         )
         .bind(&now)
         .bind(channel_type)
@@ -456,11 +508,15 @@ impl DbJtiSeenSet {
     async fn try_insert(&self, jti: &str) -> Result<bool, sqlx::Error> {
         let now = Utc::now().to_rfc3339();
         let res = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             INSERT INTO start_token_uses (jti, consumed_at)
             VALUES (?, ?)
             ON CONFLICT(jti) DO NOTHING
             "#,
+            )
+            .await?,
         )
         .bind(jti)
         .bind(&now)

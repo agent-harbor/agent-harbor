@@ -4809,6 +4809,25 @@ test-durable-ha-pg *args:
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
             {{args}}
 
+# Product/platform migration-owner split gate. These tests are deliberately
+# panic-not-skip when PostgreSQL is absent, so this canonical target always
+# provisions a fresh real server before exercising the one-shot migrator and
+# the prepared, DDL-free hosted serving path.
+test-hosted-serving-split-pg:
+    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+        {{CARGO_DEBUG_ENV}} \
+        bash -c 'set -euo pipefail; \
+          cargo nextest run -p ah-migrate --profile single; \
+          cargo nextest run -p ah-admin-api --profile single --test hosted_portal_pg; \
+          cargo nextest run -p ah-rest-server --profile single \
+            --test hosted_boot_pg --test hosted_rls_boot'
+
+# Pure module-evaluation guard for the hosted request/worker/maintenance
+# credential split. No credential contents or cloud access are required.
+test-hosted-credential-split-nix:
+    nix eval --impure --raw -f nix-shell-tests/access-point-credential-split.nix
+
 # Credential-free hosted BYO executor gate: shared enrollment authority,
 # tenant-bound gateway placement, durable reconnect/failover, and real-PG
 # enrollment stores. This target deliberately strips cloud credentials.
