@@ -2244,6 +2244,11 @@ pub struct AppState {
     /// Database connection
     pub db: Arc<Database>,
 
+    /// Database connection dedicated to tenant-global background services.
+    /// It aliases `db` outside real-hosted mode; real-hosted construction binds
+    /// it exclusively to the validated `ah_worker` credential.
+    pub background_db: Arc<Database>,
+
     /// Server configuration
     pub config: ServerConfig,
 
@@ -2256,6 +2261,11 @@ pub struct AppState {
 
     /// Session store for managing sessions
     pub session_store: Arc<dyn SessionStore>,
+
+    /// Session persistence used by executor and recovery workers. It aliases
+    /// `session_store` outside real-hosted mode and is never exposed to request
+    /// handlers in a real-hosted process.
+    pub background_session_store: Arc<dyn SessionStore>,
 
     /// AgentFS task-management snapshot service.
     pub agentfs_snapshots: Arc<dyn AgentFsSnapshotManager>,
@@ -2397,6 +2407,10 @@ pub struct AppState {
     /// the inbound chat dispatcher (`build_default_chat_dispatcher`)
     /// to load its single bot row at startup.
     pub channel_store: Arc<dyn ah_bot_manager::ChannelStore>,
+
+    /// Channel store over [`Self::background_db`] for the global registry and
+    /// bot supervisor. Request handlers continue to use [`Self::channel_store`].
+    pub background_channel_store: Arc<dyn ah_bot_manager::ChannelStore>,
 
     /// Per-tenant DEK manager — paired with `channel_store` to provide
     /// envelope encryption for channel-token secrets and to support

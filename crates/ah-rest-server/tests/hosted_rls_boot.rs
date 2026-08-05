@@ -1,38 +1,29 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// The skip-path note + DDL helpers use `eprintln!` / direct SQL, which the
-// workspace lint config flags as disallowed methods outside production code.
-// They are fine in a test.
+// The DDL helpers use direct SQL, which the workspace lint config flags as a
+// disallowed method outside production code. It is appropriate in this test.
 #![allow(clippy::disallowed_methods)]
 
-//! M0d — the REAL hosted-server startup wires the M0b RLS foundation.
+//! M0d/OT8 — prepared REAL hosted-server startup consumes the RLS foundation.
 //!
 //! These tests drive the PRODUCTION `ah-rest-server` hosted boot path
-//! ([`ah_rest_server::Server::new`] → `Server::with_state` →
-//! `ensure_hosted_db_foundation`) against a real PostgreSQL, proving that the
-//! M0b foundation is no longer runtime-dead:
+//! after a distinct one-shot migration, against real PostgreSQL. They prove the
+//! serving process receives only prepared request and maintenance identities:
 //!
 //!   * [`hosted_server_boots_against_forced_rls_postgres`] — a hosted
-//!     (multi-tenant) PostgreSQL deployment boots successfully: the real server
-//!     start path applies the authoritative platform schema + forced-RLS /
-//!     four-role layer (`ah_platform_api::schema::run_migrations`) and the boot
-//!     assertion (`security::ensure_hosted_db_safe`) PASSES, so the server is
-//!     constructed and SERVES traffic (`/api/v1/healthz` is 200).
+//!     (multi-tenant) deployment is prepared through `ah_migrate::run_migration`;
+//!     the real server start path performs read-only product connectivity and
+//!     platform catalog/principal assertions before it SERVES traffic.
 //!
 //!   * [`hosted_server_refuses_unsafe_postgres`] — a hosted PostgreSQL whose
-//!     tenant isolation cannot be established (a tenant table is owned by the
-//!     non-privileged `ah_request` request role, an ownership defect that the
-//!     idempotent migration deliberately does NOT silently "heal" — `CREATE
-//!     TABLE IF NOT EXISTS` never re-owns a pre-existing table) makes the boot
-//!     assertion report `RoleOwnsTenantTable`, so the real server start path
-//!     returns an error and REFUSES to construct / serve. The server fails
-//!     closed.
+//!     tenant isolation is damaged after migration makes the read-only prepared
+//!     boot assertion fail. Serving does not attempt to heal the catalog and
+//!     REFUSES to construct.
 //!
-//! Both tests crucially go through the SAME non-test caller chain a deployed
-//! hosted server uses: `Server::new(config)` (or `Server::with_state`) →
-//! `ensure_hosted_db_foundation`. They do NOT call `boot_hosted_cell` /
-//! `run_migrations` / `ensure_hosted_db_safe` directly.
+//! Both tests go through the same non-test `Server::new(config)` caller chain as
+//! the deployed serving unit. Migration is a separate library call made before
+//! restricted login preparation; no owner URL appears in `ServerConfig`.
 //!
 //! Isolation: each test provisions its own PostgreSQL *database* off the admin
 //! `DATABASE_URL`, named with the M0b `PgNames::with_suffix`-style per-run-unique
@@ -42,20 +33,44 @@
 //! table ownership, per-table RLS/FORCE — is per-database, and the migration
 //! re-asserts NOSUPERUSER/NOBYPASSRLS on the shared roles on every boot.)
 //!
-//! PostgreSQL gating follows the durable-HA convention used across the platform
-//! tests: when no PostgreSQL `DATABASE_URL` is configured the test prints a note
-//! and returns (the only legitimate skip is "no database configured"); when a
-//! PostgreSQL URL IS provided, any failure is a genuine FAILURE, never a skip.
+//! PostgreSQL is mandatory. Absence of `DATABASE_URL` panics; the canonical
+//! `just test-hosted-serving-split-pg` target always provisions an ephemeral
+//! PostgreSQL 16 server, so a green result cannot be a passing skip.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
+use ah_platform_api::{schema::PgNames, test_support};
 use ah_rest_server::{DeploymentMode, Server, ServerConfig, config::PlatformConfig};
 use sqlx::any::{AnyPoolOptions, install_default_drivers};
 use sqlx::{AnyPool, Row};
 use std::sync::Once;
 
 const TEST_JWT_SECRET: &str = "hosted-rls-boot-test-secret-long-enough-for-hmac";
+const TEST_WORKER_PASSWORD: &str = "hosted_rls_worker_test_pw";
+const WORKER_RLS_TABLES: &[&str] = &[
+    "channels",
+    "channel_secrets",
+    "tenant_data_keys",
+    "channel_messages",
+    "chat_user_bindings",
+    "chat_room_bindings",
+    "chat_rbac_mappings",
+    "scheduled_tasks",
+    "scheduled_task_runs",
+    "scheduled_task_run_extras",
+    "scheduled_tasks_wakeup_signals",
+    "sessions",
+    "tasks",
+    "task_launch_params",
+    "starting_points",
+    "config_fragments",
+    "config_files",
+    "hosted_executor_assignments",
+    "commands",
+];
+const WORKER_NON_RLS_TABLES: &[&str] = &["session_events", "recordings_index", "start_token_uses"];
 
 static INSTALL: Once = Once::new();
 
@@ -110,6 +125,12 @@ fn url_with_database(admin_url: &str, dbname: &str) -> String {
     }
 }
 
+fn url_with_login(url: &str, role: &str, password: &str) -> String {
+    let (scheme, rest) = url.split_once("://").expect("url has scheme");
+    let host_and_db = rest.split_once('@').map_or(rest, |(_, tail)| tail);
+    format!("{scheme}://{role}:{password}@{host_and_db}")
+}
+
 /// Create a fresh, empty database for one test and return its connection URL.
 async fn create_test_database(admin_url: &str, dbname: &str) -> String {
     let admin = admin_pool(admin_url).await;
@@ -137,19 +158,90 @@ async fn drop_test_database(admin_url: &str, dbname: &str) {
     )
     .execute(&admin)
     .await;
-    let _ = sqlx::raw_sql(format!("DROP DATABASE IF EXISTS {dbname}").as_str())
+    let _ = sqlx::raw_sql(format!("DROP DATABASE IF EXISTS {dbname} WITH (FORCE)").as_str())
         .execute(&admin)
         .await;
     admin.close().await;
 }
 
-/// Build the hosted (multi-tenant) `ServerConfig` pointed at `db_url`.
-fn hosted_config(db_url: &str) -> ServerConfig {
+/// Prepare the product + platform catalogs in the one-shot migrator, then
+/// provision distinct restricted request, worker, and maintenance logins.
+async fn prepare_hosted_database(db_url: &str, names: &PgNames) -> (String, String, String) {
+    run_migration(MigrationConfig {
+        migration_database_url: db_url.to_string(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("one-shot product + platform migration");
+    let admin = admin_pool(db_url).await;
+    let serving = test_support::prepare_request_login(&admin, db_url, names).await;
+    // Product tables live in public while the unique platform catalog lives in
+    // the test schema. Production uses public for both; this two-entry test
+    // search path models that combined visibility without sharing cluster roles.
+    sqlx::raw_sql(&format!(
+        "ALTER ROLE {} SET search_path = {}, public",
+        names.request, names.schema
+    ))
+    .execute(&admin)
+    .await
+    .expect("make product public catalog visible to request login");
+    sqlx::raw_sql(&format!(
+        "ALTER ROLE {worker} LOGIN PASSWORD '{password}'; \
+         ALTER ROLE {worker} SET search_path = {schema}, public;",
+        worker = names.worker,
+        password = TEST_WORKER_PASSWORD,
+        schema = names.schema,
+    ))
+    .execute(&admin)
+    .await
+    .expect("make exact worker role a direct restricted login");
+    for table in WORKER_RLS_TABLES {
+        sqlx::raw_sql(&format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.{table} TO {worker}; \
+             DROP POLICY IF EXISTS ah_product_worker_global ON public.{table}; \
+             CREATE POLICY ah_product_worker_global ON public.{table} \
+               AS PERMISSIVE FOR ALL TO {worker} USING (true) WITH CHECK (true);",
+            worker = names.worker,
+        ))
+        .execute(&admin)
+        .await
+        .unwrap_or_else(|error| panic!("install worker fixture for {table}: {error}"));
+    }
+    for table in WORKER_NON_RLS_TABLES {
+        sqlx::raw_sql(&format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.{table} TO {worker};",
+            worker = names.worker,
+        ))
+        .execute(&admin)
+        .await
+        .unwrap_or_else(|error| panic!("install direct worker grant for {table}: {error}"));
+    }
+    sqlx::raw_sql(&format!(
+        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}",
+        names.worker
+    ))
+    .execute(&admin)
+    .await
+    .expect("grant worker access to product sequences");
+    let worker = url_with_login(db_url, &names.worker, TEST_WORKER_PASSWORD);
+    let maintenance = test_support::prepare_maintenance_login(&admin, db_url, names).await;
+    admin.close().await;
+    (serving, worker, maintenance)
+}
+
+/// Build the hosted config using only restricted serving identities.
+fn hosted_config(
+    serving_url: &str,
+    worker_url: &str,
+    maintenance_url: &str,
+    names: &PgNames,
+) -> ServerConfig {
     ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("dynamic loopback bind addr"),
         // The real hosted server connects to PostgreSQL via `database_path`
         // (the `DefaultServerDependencies` path opens it as the live pool).
-        database_path: db_url.to_string(),
+        database_path: serving_url.to_string(),
         deployment_mode: DeploymentMode::MultiTenant,
         jwt_secret: Some(TEST_JWT_SECRET.to_string()),
         jwt_issuers: Some(vec!["agent-harbor-local-session".to_string()]),
@@ -158,11 +250,9 @@ fn hosted_config(db_url: &str) -> ServerConfig {
             enabled: true,
             local_identity_fixtures_enabled: false,
             billing_service_url: None,
-            // Single-URL serving: the migration DSN is reused as the request-role
-            // serving pool (with a per-connection `SET ROLE ah_request`), so no
-            // separate serving DSN is configured. The boot assertion still verifies
-            // the RLS posture, so isolation is never weakened.
-            serving_database_url: None,
+            serving_database_url: Some(serving_url.to_string()),
+            worker_database_url: Some(worker_url.to_string()),
+            maintenance_database_url: Some(maintenance_url.to_string()),
             // M15-G2 fail-closed: the real-hosted plane now requires a 32-byte KEK.
             // A fixed test KEK (NEVER production) satisfies the invariant.
             sso_secrets_kek: Some((vec![0x42u8; 32], "hosted-rls-boot-test-kek-v1".to_string())),
@@ -176,6 +266,7 @@ fn hosted_config(db_url: &str) -> ServerConfig {
             byo_executor_enabled: false,
             managed_executor_enabled: false,
         },
+        hosted_pg_names: Some(names.clone()),
         ..Default::default()
     }
 }
@@ -186,25 +277,26 @@ fn hosted_config(db_url: &str) -> ServerConfig {
 
 #[tokio::test]
 async fn hosted_server_boots_against_forced_rls_postgres() {
-    let Some(admin_url) = admin_postgres_url() else {
-        eprintln!(
-            "hosted_server_boots_against_forced_rls_postgres: DATABASE_URL not set to a \
-             PostgreSQL URL — skipping"
-        );
-        return;
-    };
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
 
     let dbname = format!("rlsboot_safe_{}", uniq());
     let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
 
-    // Drive the REAL production hosted boot path. `Server::new` builds the
-    // default dependencies (opening the PostgreSQL pool) and then calls
-    // `Server::with_state`, which runs `ensure_hosted_db_foundation`: it applies
-    // the authoritative platform schema + forced-RLS / four-role layer via
-    // `ah_platform_api::schema::run_migrations` and then runs the boot assertion
-    // `ah_platform_api::security::ensure_hosted_db_safe`. On a clean database
-    // the migration establishes tenant isolation and the assertion PASSES.
-    let server = Server::new(hosted_config(&db_url)).await;
+    // Drive the REAL production hosted boot path. `Server::new` connects product
+    // state through the request identity, then prepared platform boot validates
+    // the catalog and both restricted principals without DDL.
+    let server = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
     let server = match server {
         Ok(s) => s,
         Err(e) => {
@@ -253,10 +345,10 @@ async fn hosted_server_boots_against_forced_rls_postgres() {
 //      cookie `auth_sessions` table must COEXIST on one hosted database.
 //
 // Regression for the hosted-correctness bug where the platform browser-cookie
-// session table was also named `sessions`: at boot `Database::open` applies the
-// ah-local-db migrations (creating the TASK `sessions` table with `task_id`),
-// then `ensure_hosted_db_foundation` applies the platform schema. When the
-// platform table shared the name, its `CREATE TABLE IF NOT EXISTS sessions`
+// session table was also named `sessions`: the one-shot applies product
+// migrations (creating the TASK `sessions` table with `task_id`) and then the
+// platform schema. When the platform table shared the name, its
+// `CREATE TABLE IF NOT EXISTS sessions`
 // NO-OPed against the task table and the follow-on
 // `CREATE INDEX ... ON sessions(user_id)` ERRORED (no `user_id` column) —
 // breaking M1 cookie-session auth on hosted. Renaming the platform table to
@@ -266,23 +358,26 @@ async fn hosted_server_boots_against_forced_rls_postgres() {
 
 #[tokio::test]
 async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
-    let Some(admin_url) = admin_postgres_url() else {
-        eprintln!(
-            "task_sessions_and_auth_sessions_coexist_on_hosted_boot: DATABASE_URL not set to a \
-             PostgreSQL URL — skipping"
-        );
-        return;
-    };
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
 
     let dbname = format!("rlsboot_coexist_{}", uniq());
     let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
 
-    // Drive the REAL production hosted boot path: `Server::new` opens the
-    // ah-local-db `Database` (running its migrations, which create the TASK
-    // `sessions` table) and then runs `ensure_hosted_db_foundation`, which
-    // applies the platform schema (`auth_sessions`) on the SAME pool. Before the
-    // rename this boot failed on the duplicate `sessions` table.
-    let server = Server::new(hosted_config(&db_url)).await;
+    // Drive the REAL production hosted boot path after the one-shot prepared the
+    // product `sessions` and platform `auth_sessions` tables in the same
+    // database. Serving must connect without rewriting either.
+    let server = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
     let server = match server {
         Ok(s) => s,
         Err(e) => {
@@ -297,7 +392,7 @@ async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
     // The boot succeeded, which already proves the collision is gone (before the
     // rename, the platform `CREATE INDEX ... ON sessions(user_id)` errored on the
     // task `sessions` table and `Server::new` returned `Err`). Now inspect the
-    // live catalog on the SAME database the server migrated to prove the two
+    // live catalog on the SAME prepared database to prove the two
     // tables are distinct, non-colliding entities with their identifying columns.
     let probe = admin_pool(&db_url).await;
     let column_count = |pool: AnyPool, table: &'static str, column: &'static str| async move {
@@ -314,8 +409,35 @@ async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
 
     let task_sessions_task_id = column_count(probe.clone(), "sessions", "task_id").await;
     let task_sessions_user_id = column_count(probe.clone(), "sessions", "user_id").await;
-    let auth_sessions_user_id = column_count(probe.clone(), "auth_sessions", "user_id").await;
-    let auth_sessions_task_id = column_count(probe.clone(), "auth_sessions", "task_id").await;
+    let platform_column_count = |pool: AnyPool,
+                                 schema: String,
+                                 table: &'static str,
+                                 column: &'static str| async move {
+        let sql = format!(
+            "SELECT count(*) AS c FROM information_schema.columns \
+                 WHERE table_schema = '{schema}' AND table_name = '{table}' \
+                   AND column_name = '{column}'"
+        );
+        sqlx::query(&sql)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("catalog probe for {schema}.{table}.{column} failed: {e}"))
+            .get::<i64, _>("c")
+    };
+    let auth_sessions_user_id = platform_column_count(
+        probe.clone(),
+        names.schema.clone(),
+        "auth_sessions",
+        "user_id",
+    )
+    .await;
+    let auth_sessions_task_id = platform_column_count(
+        probe.clone(),
+        names.schema.clone(),
+        "auth_sessions",
+        "task_id",
+    )
+    .await;
     probe.close().await;
     drop(server);
 
@@ -346,66 +468,43 @@ async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
 
 #[tokio::test]
 async fn hosted_server_refuses_unsafe_postgres() {
-    let Some(admin_url) = admin_postgres_url() else {
-        eprintln!(
-            "hosted_server_refuses_unsafe_postgres: DATABASE_URL not set to a PostgreSQL URL — \
-             skipping"
-        );
-        return;
-    };
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
 
     let dbname = format!("rlsboot_unsafe_{}", uniq());
     let db_url = create_test_database(&admin_url, &dbname).await;
 
-    // Seed an UNSAFE state the production migration cannot silently heal: a
-    // tenant table (`org_members`) OWNED by the non-privileged `ah_request`
-    // request role. The migration's `CREATE TABLE IF NOT EXISTS` will not
-    // re-create / re-own a table that already exists, so after the real server
-    // runs `run_migrations` the table is still owned by `ah_request` and the
-    // boot assertion reports `RoleOwnsTenantTable` — exactly the silent-door the
-    // M0b foundation refuses to serve through.
+    let names = PgNames::with_suffix(&uniq());
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    // Seed an UNSAFE state after migration: a tenant table (`org_members`) owned
+    // by the non-privileged request role. Prepared serving must report
+    // `RoleOwnsTenantTable` rather than attempting a repair.
     {
         let admin = admin_pool(&db_url).await;
-        // The four roles are cluster-global; create the request role idempotently
-        // so the seeded table can be owned by it. (The migration re-asserts the
-        // role's NOSUPERUSER/NOBYPASSRLS bits on boot, so this does not weaken
-        // the role beyond the ownership defect we are testing.)
-        sqlx::raw_sql(
-            "DO $$ BEGIN \
-             IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ah_request') THEN \
-             CREATE ROLE ah_request LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE; \
-             END IF; END $$;",
-        )
+        // Corrupt the already-prepared catalog after migration. Prepared serving
+        // must reject it read-only; it is not allowed to repair/re-own the table.
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE {}.org_members OWNER TO {}",
+            names.schema, names.request
+        ))
         .execute(&admin)
         .await
-        .expect("ensure ah_request role exists");
-        // Create the tenant table with the column shape the authoritative schema
-        // expects, owned by ah_request.
-        sqlx::raw_sql(
-            "CREATE TABLE org_members ( \
-             org_id TEXT NOT NULL, \
-             user_id TEXT NOT NULL, \
-             role TEXT NOT NULL, \
-             invited_by TEXT, \
-             created_at TEXT NOT NULL, \
-             PRIMARY KEY (org_id, user_id))",
-        )
-        .execute(&admin)
-        .await
-        .expect("seed org_members table");
-        sqlx::raw_sql("ALTER TABLE org_members OWNER TO ah_request")
-            .execute(&admin)
-            .await
-            .expect("make ah_request own the tenant table");
+        .expect("make request role own the platform tenant table");
         admin.close().await;
     }
 
-    // Drive the REAL production hosted boot path. It runs the migration (which
-    // applies RLS/FORCE/policy to the pre-existing table but does NOT change its
-    // owner) and then the boot assertion, which must report the ownership
-    // violation. The server start path therefore returns an error and refuses
-    // to construct — fail closed.
-    let result = Server::new(hosted_config(&db_url)).await;
+    // Drive the REAL production hosted boot path. Its read-only boot assertion
+    // must report the violation, return an error, and refuse to construct.
+    let result = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
 
     let refused = result.is_err();
     let err_text = match &result {

@@ -75,11 +75,11 @@ pub async fn create_support_ticket(
     let mut ticket_number = None;
     for _ in 0..TICKET_NUMBER_ATTEMPTS {
         let candidate = generate_ticket_number();
+        let sql = state
+            .portable_sql("SELECT COUNT(*) FROM support_tickets WHERE ticket_number = ?")
+            .await?;
         let taken: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM support_tickets WHERE ticket_number = ?")
-                .bind(&candidate)
-                .fetch_one(state.db.pool())
-                .await?;
+            sqlx::query_scalar(&sql).bind(&candidate).fetch_one(state.db.pool()).await?;
         if taken == 0 {
             ticket_number = Some(candidate);
             break;
@@ -90,24 +90,27 @@ pub async fn create_support_ticket(
         AdminApiError::BadRequest("Could not allocate a ticket number, please retry".to_string())
     })?;
 
-    sqlx::query(
-        "INSERT INTO support_tickets
+    let sql = state
+        .portable_sql(
+            "INSERT INTO support_tickets
              (id, org_id, ticket_number, subject, description, priority, category,
               contact_email, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
-    )
-    .bind(&ticket_id)
-    .bind(actor.org_id())
-    .bind(&ticket_number)
-    .bind(&request.subject)
-    .bind(&request.description)
-    .bind(request.priority.as_str())
-    .bind(request.category.as_str())
-    .bind(&request.contact_email)
-    .bind(&now)
-    .bind(&now)
-    .execute(state.db.pool())
-    .await?;
+         VALUES (?, @UUID@, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
+        )
+        .await?;
+    sqlx::query(&sql)
+        .bind(&ticket_id)
+        .bind(actor.org_id())
+        .bind(&ticket_number)
+        .bind(&request.subject)
+        .bind(&request.description)
+        .bind(request.priority.as_str())
+        .bind(request.category.as_str())
+        .bind(&request.contact_email)
+        .bind(&now)
+        .bind(&now)
+        .execute(state.db.pool())
+        .await?;
 
     info!("Portal: opened support ticket {}", ticket_number);
 

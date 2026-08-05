@@ -1,0 +1,665 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Reusable hosted migration and credential-file preflight library.
+//!
+//! The production executable is intentionally thin. All sequencing and
+//! validation lives here so tests and deployment preflights exercise the same
+//! contract as `ah-migrate` itself.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::str::FromStr;
+
+use ah_platform_api::hosted_boot::{HostedMigrationParams, migrate_hosted_database};
+use ah_platform_api::schema::PgNames;
+use serde::Serialize;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{ConnectOptions, Connection, PgPool};
+
+/// The only privileged database variable accepted by the migration process.
+pub const MIGRATION_DATABASE_URL_ENV: &str = "AH_MIGRATION_DATABASE_URL";
+/// PostgreSQL application identity for the product half of the one-shot.
+pub const PRODUCT_MIGRATION_APPLICATION_NAME: &str = "ah-migrate-product";
+/// PostgreSQL application identity for the platform half of the one-shot.
+pub const PLATFORM_MIGRATION_APPLICATION_NAME: &str = "ah-migrate-platform";
+
+/// Product migration phase selected by the operator.
+///
+/// There is deliberately no `Default` implementation. The OT8 mixed-version
+/// rollout cannot safely infer whether old binaries still need to restart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MigrationPhase {
+    /// Add only the tenants/orgs compatibility schema. This leaves the rename
+    /// record absent so the exact pre-rename SQLx manifest can restart.
+    SchemaOnlyExpansion,
+    /// Record the already-authorized rename and apply the complete current
+    /// product migration manifest. Select only after old rollback targets are
+    /// retired, or for a fresh installation with no old serving fleet.
+    FullCurrent,
+}
+
+impl MigrationPhase {
+    /// Stable CLI/systemd spelling for the phase.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SchemaOnlyExpansion => "schema-only-expansion",
+            Self::FullCurrent => "full-current",
+        }
+    }
+}
+
+impl FromStr for MigrationPhase {
+    type Err = MigrationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "schema-only-expansion" => Ok(Self::SchemaOnlyExpansion),
+            "full-current" => Ok(Self::FullCurrent),
+            _ => Err(MigrationError::InvalidPhase),
+        }
+    }
+}
+
+/// Fully resolved one-shot migration configuration.
+pub struct MigrationConfig {
+    /// Privileged product/platform schema-owner URL. Never logged or accepted
+    /// on the command line.
+    pub migration_database_url: String,
+    /// Explicit OT8 migration phase.
+    pub phase: MigrationPhase,
+    /// Isolated platform names for integration tests. Production uses `None`.
+    pub platform_names: Option<PgNames>,
+}
+
+impl MigrationConfig {
+    /// Resolve the canonical migration URL from a caller-provided environment
+    /// lookup without reading process globals in the reusable library.
+    pub fn from_lookup(
+        phase: MigrationPhase,
+        mut lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Self, MigrationError> {
+        let migration_database_url = lookup(MIGRATION_DATABASE_URL_ENV)
+            .filter(|value| !value.is_empty())
+            .ok_or(MigrationError::MissingMigrationCredential)?;
+        if !is_postgres_url(&migration_database_url) {
+            return Err(MigrationError::InvalidMigrationCredential);
+        }
+        Ok(Self {
+            migration_database_url,
+            phase,
+            platform_names: None,
+        })
+    }
+}
+
+/// Sanitized, typed one-shot migration failures.
+///
+/// No variant stores a URL or an underlying driver error: process-level error
+/// reporting therefore cannot accidentally print a credential-bearing DSN.
+#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+pub enum MigrationError {
+    /// The migration-only environment did not contain its canonical key.
+    #[error("{MIGRATION_DATABASE_URL_ENV} is required in the one-shot migration process")]
+    MissingMigrationCredential,
+    /// The privileged URL did not select PostgreSQL.
+    #[error("{MIGRATION_DATABASE_URL_ENV} must be a PostgreSQL URL")]
+    InvalidMigrationCredential,
+    /// CLI phase spelling was unknown.
+    #[error("migration phase must be explicitly set to schema-only-expansion or full-current")]
+    InvalidPhase,
+    /// The product migration pool could not connect.
+    #[error(
+        "product migration database connection failed (details withheld to protect credentials)"
+    )]
+    ProductConnection,
+    /// Product migration/preparation failed.
+    #[error("product {phase} migration failed (details withheld to protect credentials)")]
+    ProductMigration { phase: &'static str },
+    /// Product migration completed or failed, but its privileged pool could not
+    /// be proven closed.
+    #[error("product privileged database pool cleanup failed")]
+    ProductCleanup,
+    /// Both the primary product operation and mandatory cleanup failed.
+    #[error("product {phase} migration and privileged pool cleanup both failed")]
+    ProductMigrationAndCleanup { phase: &'static str },
+    /// The platform authoritative schema/RLS migration or its mandatory pool
+    /// cleanup failed.
+    #[error("platform hosted database migration failed (details withheld to protect credentials)")]
+    PlatformMigration,
+}
+
+/// Run the product migration/preparation first, close its privileged pool, then
+/// run the platform authoritative hosted migration.
+///
+/// This order is intentional: a fresh database needs the product isolation root
+/// before the commercial schema is layered on top. Both operations are
+/// idempotent and advisory-lock serialized, so a platform failure can safely be
+/// retried without repeating an unsafe contract decision.
+pub async fn run_migration(config: MigrationConfig) -> Result<(), MigrationError> {
+    run_product_migration(&config.migration_database_url, config.phase).await?;
+
+    let platform_migration_url =
+        migration_url_with_application_name(&config.migration_database_url)?;
+
+    migrate_hosted_database(HostedMigrationParams {
+        migration_url: platform_migration_url,
+        names: config.platform_names,
+    })
+    .await
+    .map_err(|_| MigrationError::PlatformMigration)
+}
+
+fn migration_url_with_application_name(raw: &str) -> Result<String, MigrationError> {
+    let mut parsed =
+        url::Url::parse(raw).map_err(|_| MigrationError::InvalidMigrationCredential)?;
+    let query: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(name, _)| name != "application_name")
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    parsed.set_query(None);
+    parsed
+        .query_pairs_mut()
+        .extend_pairs(query)
+        .append_pair("application_name", PLATFORM_MIGRATION_APPLICATION_NAME);
+    Ok(parsed.to_string())
+}
+
+async fn run_product_migration(
+    migration_database_url: &str,
+    phase: MigrationPhase,
+) -> Result<(), MigrationError> {
+    let connect_options = PgConnectOptions::from_str(migration_database_url)
+        .map_err(|_| MigrationError::InvalidMigrationCredential)?
+        .application_name(PRODUCT_MIGRATION_APPLICATION_NAME)
+        .disable_statement_logging();
+    let pool = PgPoolOptions::new()
+        .min_connections(1)
+        .max_connections(1)
+        .connect_with(connect_options)
+        .await
+        .map_err(|_| MigrationError::ProductConnection)?;
+
+    let operation = match phase {
+        MigrationPhase::SchemaOnlyExpansion => ah_local_db::expand_postgres_org_schema(&pool).await,
+        MigrationPhase::FullCurrent => ah_local_db::migrate_postgres_to_current(&pool).await,
+    }
+    .map_err(|_| MigrationError::ProductMigration {
+        phase: phase.as_str(),
+    });
+    let cleanup = close_privileged_product_pool(&pool).await;
+
+    match (operation, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(())) => Err(MigrationError::ProductCleanup),
+        (Err(_), Err(())) => Err(MigrationError::ProductMigrationAndCleanup {
+            phase: phase.as_str(),
+        }),
+    }
+}
+
+/// Close the unserved, single-connection product pool and synchronize with the
+/// PostgreSQL backend's exit. SQLx pool closure alone has no server-side
+/// acknowledgement; PostgreSQL 16's timeout-bearing self-termination call does.
+async fn close_privileged_product_pool(pool: &PgPool) -> Result<(), ()> {
+    let mut connection = match pool.acquire().await {
+        Ok(connection) => connection,
+        Err(_) => {
+            pool.close().await;
+            return Err(());
+        }
+    };
+    let close = pool.close();
+    let self_termination_confirmed =
+        if sqlx::query("RESET ROLE").execute(&mut *connection).await.is_ok() {
+            let termination = sqlx::query_scalar::<_, bool>(
+                "SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid(), 5000)",
+            )
+            .fetch_one(&mut *connection)
+            .await;
+            matches!(
+                &termination,
+                Err(sqlx::Error::Database(database)) if database.code().as_deref() == Some("57P01")
+            )
+        } else {
+            false
+        };
+    let _ = connection.detach().close_hard().await;
+    close.await;
+
+    if self_termination_confirmed && pool.size() == 0 {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+fn is_postgres_url(value: &str) -> bool {
+    value.starts_with("postgres://") || value.starts_with("postgresql://")
+}
+
+const MIGRATION_ALLOWED: &[&str] = &[MIGRATION_DATABASE_URL_ENV];
+const SERVING_ALLOWED: &[&str] = &[
+    "AH_API_KEY",
+    "AH_BILLING_API_TOKEN",
+    "AH_BILLING_PROJECTION_KEY",
+    "AH_BILLING_URL",
+    "AH_BYO_EXECUTOR_ENABLED",
+    "AH_CANONICAL_ORIGIN",
+    "AH_EXECUTOR_GATEWAY_URL",
+    "AH_EXECUTOR_SVID_CA_CERT_FILE",
+    "AH_EXECUTOR_SVID_CA_KEY_FILE",
+    "AH_EXECUTOR_TRUST_DOMAIN",
+    "AH_FRONT_DOOR_ORIGIN_HOSTS",
+    "AH_JWT_AUDIENCE",
+    "AH_JWT_ISSUER",
+    "AH_JWT_SECRET",
+    "AH_MAINTENANCE_DATABASE_URL",
+    "AH_MANAGED_EXECUTOR_ENABLED",
+    "AH_MARKETING_ROOT",
+    "AH_PUBLIC_BASE_URL",
+    "AH_SERVING_DATABASE_URL",
+    "AH_WORKER_DATABASE_URL",
+    "AH_SMTP_FROM",
+    "AH_SMTP_HOST",
+    "AH_SMTP_IMPLICIT_TLS",
+    "AH_SMTP_PASSWORD",
+    "AH_SMTP_PORT",
+    "AH_SMTP_USERNAME",
+    "PLATFORM_BASE_URL",
+    "SSO_SECRETS_KEK",
+    "SSO_SECRETS_KEK_ID",
+];
+const SERVING_REQUIRED: &[&str] = &[
+    "AH_SERVING_DATABASE_URL",
+    "AH_WORKER_DATABASE_URL",
+    "AH_MAINTENANCE_DATABASE_URL",
+];
+const SERVING_FORBIDDEN: &[&str] = &[
+    "DATABASE_URL",
+    "AH_DATABASE_URL",
+    MIGRATION_DATABASE_URL_ENV,
+    "MIGRATION_DATABASE_URL",
+    "OWNER_DATABASE_URL",
+    "PGDATABASE",
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPASSFILE",
+    "PGPASSWORD",
+    "PGPORT",
+    "PGSERVICE",
+    "PGSERVICEFILE",
+    "PGUSER",
+];
+
+/// Credential-free preflight report. It contains variable names and logical
+/// source labels only; neither paths nor values are serialized.
+#[derive(Debug, Serialize, Eq, PartialEq)]
+pub struct CredentialPreflightReport {
+    pub schema: &'static str,
+    pub status: &'static str,
+    pub sources: Vec<CredentialSourceReport>,
+}
+
+/// One logical environment source in a preflight report.
+#[derive(Debug, Serialize, Eq, PartialEq)]
+pub struct CredentialSourceReport {
+    pub plane: &'static str,
+    pub allowed_variables: Vec<&'static str>,
+    pub observed_variables: Vec<String>,
+}
+
+/// Sanitized preflight failures. Messages identify variable names and logical
+/// planes, never environment values or filesystem paths.
+#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+pub enum PreflightError {
+    #[error("migration and serving environment files resolve to the same file")]
+    AliasedFiles,
+    #[error("{plane} environment file could not be read")]
+    UnreadableFile { plane: &'static str },
+    #[error("{plane} environment file has invalid syntax at line {line}")]
+    InvalidSyntax { plane: &'static str, line: usize },
+    #[error("{plane} environment is missing required variable {variable}")]
+    MissingVariable {
+        plane: &'static str,
+        variable: &'static str,
+    },
+    #[error("{plane} environment contains forbidden or unknown variable {variable}")]
+    ForbiddenVariable {
+        plane: &'static str,
+        variable: String,
+    },
+}
+
+/// Validate disjoint migration and serving environment files and return a
+/// value-free, deterministic allowlist/provenance report.
+pub fn preflight_credential_files(
+    migration_file: &Path,
+    serving_file: &Path,
+) -> Result<CredentialPreflightReport, PreflightError> {
+    let migration_canonical = std::fs::canonicalize(migration_file)
+        .map_err(|_| PreflightError::UnreadableFile { plane: "migration" })?;
+    let serving_canonical = std::fs::canonicalize(serving_file)
+        .map_err(|_| PreflightError::UnreadableFile { plane: "serving" })?;
+    if files_alias(&migration_canonical, &serving_canonical) {
+        return Err(PreflightError::AliasedFiles);
+    }
+
+    let migration = environment_variable_names(migration_file, "migration")?;
+    let serving = environment_variable_names(serving_file, "serving")?;
+    validate_variables(
+        "migration",
+        &migration,
+        MIGRATION_ALLOWED,
+        MIGRATION_ALLOWED,
+    )?;
+    for forbidden in SERVING_FORBIDDEN {
+        if serving.contains(*forbidden) {
+            return Err(PreflightError::ForbiddenVariable {
+                plane: "serving",
+                variable: (*forbidden).to_string(),
+            });
+        }
+    }
+    for variable in &serving {
+        if variable.ends_with("DATABASE_URL") && !SERVING_REQUIRED.contains(&variable.as_str()) {
+            return Err(PreflightError::ForbiddenVariable {
+                plane: "serving",
+                variable: variable.clone(),
+            });
+        }
+    }
+    validate_variables("serving", &serving, SERVING_ALLOWED, SERVING_REQUIRED)?;
+
+    Ok(CredentialPreflightReport {
+        schema: "agent-harbor.credential-preflight.v1",
+        status: "pass",
+        sources: vec![
+            CredentialSourceReport {
+                plane: "migration",
+                allowed_variables: MIGRATION_ALLOWED.to_vec(),
+                observed_variables: migration.into_iter().collect(),
+            },
+            CredentialSourceReport {
+                plane: "serving",
+                allowed_variables: SERVING_ALLOWED.to_vec(),
+                observed_variables: serving.into_iter().collect(),
+            },
+        ],
+    })
+}
+
+fn files_alias(first: &Path, second: &Path) -> bool {
+    if first == second {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if let (Ok(first), Ok(second)) = (std::fs::metadata(first), std::fs::metadata(second)) {
+            return first.dev() == second.dev() && first.ino() == second.ino();
+        }
+    }
+    false
+}
+
+fn validate_variables(
+    plane: &'static str,
+    observed: &BTreeSet<String>,
+    allowed: &[&'static str],
+    required: &[&'static str],
+) -> Result<(), PreflightError> {
+    for variable in observed {
+        if !allowed.contains(&variable.as_str()) {
+            return Err(PreflightError::ForbiddenVariable {
+                plane,
+                variable: variable.clone(),
+            });
+        }
+    }
+    for required_variable in required {
+        if !observed.contains(*required_variable) {
+            return Err(PreflightError::MissingVariable {
+                plane,
+                variable: required_variable,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn environment_variable_names(
+    path: &Path,
+    plane: &'static str,
+) -> Result<BTreeSet<String>, PreflightError> {
+    let contents =
+        std::fs::read_to_string(path).map_err(|_| PreflightError::UnreadableFile { plane })?;
+    let mut variables = BTreeSet::new();
+    for (index, raw_line) in contents.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let (name, _) = line.split_once('=').ok_or(PreflightError::InvalidSyntax {
+            plane,
+            line: index + 1,
+        })?;
+        let name = name.trim();
+        let valid = !name.is_empty()
+            && name.bytes().enumerate().all(|(position, byte)| {
+                byte == b'_' || byte.is_ascii_uppercase() || (position > 0 && byte.is_ascii_digit())
+            });
+        if !valid {
+            return Err(PreflightError::InvalidSyntax {
+                plane,
+                line: index + 1,
+            });
+        }
+        variables.insert(name.to_string());
+    }
+    Ok(variables)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write as _;
+
+    struct TestLog {
+        path: std::path::PathBuf,
+        file: File,
+        passed: bool,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let directory = std::env::temp_dir().join("ah-migrate-test-logs");
+            std::fs::create_dir_all(&directory).expect("create test log directory");
+            let path = directory.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .expect("create unique test log");
+            Self {
+                path,
+                file,
+                passed: false,
+            }
+        }
+
+        fn record(&mut self, message: &str) {
+            writeln!(self.file, "{message}").expect("write test log");
+        }
+
+        fn pass(mut self) {
+            self.passed = true;
+            self.file.flush().expect("flush test log");
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if !self.passed && std::thread::panicking() {
+                let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                eprintln!("test log: {} ({size} bytes)", self.path.display());
+            }
+        }
+    }
+
+    fn env_file(directory: &tempfile::TempDir, name: &str, contents: &str) -> std::path::PathBuf {
+        let path = directory.path().join(name);
+        let mut file = std::fs::File::create(&path).expect("create env fixture");
+        file.write_all(contents.as_bytes()).expect("write env fixture");
+        path
+    }
+
+    #[test]
+    fn credential_preflight_reports_names_without_values() {
+        let mut log = TestLog::new("credential_preflight_reports_names_without_values");
+        log.record("constructing disjoint migration and serving environment fixtures");
+        let directory = tempfile::tempdir().expect("tempdir");
+        let secret = "credential-value-that-must-never-appear";
+        let migration = env_file(
+            &directory,
+            "migration.env",
+            &format!("{MIGRATION_DATABASE_URL_ENV}=postgresql://owner:{secret}@db/app\n"),
+        );
+        let serving = env_file(
+            &directory,
+            "serving.env",
+            &format!(
+                "AH_SERVING_DATABASE_URL=postgresql://request:{secret}@db/app\n\
+                 AH_WORKER_DATABASE_URL=postgresql://worker:{secret}@db/app\n\
+                 AH_MAINTENANCE_DATABASE_URL=postgresql://jit:{secret}@db/app\n\
+                 AH_JWT_SECRET={secret}\n"
+            ),
+        );
+
+        let report = preflight_credential_files(&migration, &serving).expect("preflight");
+        let rendered = serde_json::to_string(&report).expect("serialize report");
+        assert!(!rendered.contains(secret));
+        assert!(rendered.contains(MIGRATION_DATABASE_URL_ENV));
+        assert!(rendered.contains("AH_SERVING_DATABASE_URL"));
+        assert!(rendered.contains("AH_WORKER_DATABASE_URL"));
+        assert!(rendered.contains("AH_MAINTENANCE_DATABASE_URL"));
+        log.record("value-free report contained only expected variable names");
+        log.pass();
+    }
+
+    #[test]
+    fn credential_preflight_rejects_aliases_and_owner_visibility() {
+        let mut log = TestLog::new("credential_preflight_rejects_aliases_and_owner_visibility");
+        log.record("checking identical path and owner variable refusal");
+        let directory = tempfile::tempdir().expect("tempdir");
+        let migration = env_file(
+            &directory,
+            "migration.env",
+            &format!("{MIGRATION_DATABASE_URL_ENV}=postgresql://owner@db/app\n"),
+        );
+        assert_eq!(
+            preflight_credential_files(&migration, &migration),
+            Err(PreflightError::AliasedFiles)
+        );
+
+        let serving = env_file(
+            &directory,
+            "serving.env",
+            "AH_SERVING_DATABASE_URL=postgresql://request@db/app\n\
+             AH_WORKER_DATABASE_URL=postgresql://worker@db/app\n\
+             AH_MAINTENANCE_DATABASE_URL=postgresql://jit@db/app\n\
+             DATABASE_URL=postgresql://owner@db/app\n",
+        );
+        assert_eq!(
+            preflight_credential_files(&migration, &serving),
+            Err(PreflightError::ForbiddenVariable {
+                plane: "serving",
+                variable: "DATABASE_URL".to_string(),
+            })
+        );
+        log.record("aliases and serving owner visibility were rejected");
+        log.pass();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_preflight_rejects_symlink_and_hardlink_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let mut log = TestLog::new("credential_preflight_rejects_symlink_and_hardlink_aliases");
+        log.record("checking symlink and same-inode hardlink aliases");
+        let directory = tempfile::tempdir().expect("tempdir");
+        let migration = env_file(
+            &directory,
+            "migration.env",
+            &format!("{MIGRATION_DATABASE_URL_ENV}=postgresql://owner@db/app\n"),
+        );
+        let symlink_path = directory.path().join("serving-symlink.env");
+        symlink(&migration, &symlink_path).expect("create symlink alias");
+        assert_eq!(
+            preflight_credential_files(&migration, &symlink_path),
+            Err(PreflightError::AliasedFiles)
+        );
+
+        let hardlink_path = directory.path().join("serving-hardlink.env");
+        std::fs::hard_link(&migration, &hardlink_path).expect("create hardlink alias");
+        assert_eq!(
+            preflight_credential_files(&migration, &hardlink_path),
+            Err(PreflightError::AliasedFiles)
+        );
+        log.record("both filesystem alias forms were rejected");
+        log.pass();
+    }
+
+    #[test]
+    fn migration_phase_has_no_ambiguous_default() {
+        let mut log = TestLog::new("migration_phase_has_no_ambiguous_default");
+        log.record("checking the complete explicit phase spelling set");
+        assert_eq!(
+            "schema-only-expansion".parse(),
+            Ok(MigrationPhase::SchemaOnlyExpansion)
+        );
+        assert_eq!("full-current".parse(), Ok(MigrationPhase::FullCurrent));
+        assert_eq!(
+            "".parse::<MigrationPhase>(),
+            Err(MigrationError::InvalidPhase)
+        );
+        log.record("missing phase was rejected");
+        log.pass();
+    }
+
+    #[test]
+    fn platform_migration_application_name_is_canonical_and_preserves_other_parameters() {
+        let mut log = TestLog::new(
+            "platform_migration_application_name_is_canonical_and_preserves_other_parameters",
+        );
+        let rewritten = migration_url_with_application_name(
+            "postgresql://owner:secret@db.example/app?sslmode=require&application_name=caller&target_session_attrs=read-write",
+        )
+        .expect("rewrite valid PostgreSQL URL");
+        let parsed = url::Url::parse(&rewritten).expect("parse rewritten URL");
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
+        assert!(pairs.contains(&("sslmode".to_string(), "require".to_string())));
+        assert!(pairs.contains(&("target_session_attrs".to_string(), "read-write".to_string(),)));
+        let application_names: Vec<&str> = pairs
+            .iter()
+            .filter_map(|(name, value)| (name == "application_name").then_some(value.as_str()))
+            .collect();
+        assert_eq!(
+            application_names,
+            vec![PLATFORM_MIGRATION_APPLICATION_NAME],
+            "caller application_name must be replaced, never duplicated or retained"
+        );
+        log.record("canonical platform identity replaced caller value and preserved other query parameters");
+        log.pass();
+    }
+}

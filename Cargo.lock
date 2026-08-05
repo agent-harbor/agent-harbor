@@ -784,6 +784,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "url",
  "utoipa 4.2.3",
  "utoipa-swagger-ui 7.1.0",
  "uuid",
@@ -2318,6 +2319,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-migrate"
+version = "0.4.0"
+dependencies = [
+ "ah-bot-manager",
+ "ah-local-db",
+ "ah-platform-api",
+ "clap",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ah-mutagen-sync"
 version = "0.4.0"
 dependencies = [
@@ -2811,6 +2830,7 @@ dependencies = [
  "ah-local-db",
  "ah-logging",
  "ah-manager-agent",
+ "ah-migrate",
  "ah-notification-routing",
  "ah-org-context",
  "ah-platform-api",
@@ -7231,7 +7251,6 @@ name = "detours-rs"
 version = "0.2.0"
 source = "git+https://github.com/blocksense-network/detours-rs.git?rev=d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014#d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014"
 dependencies = [
- "cc",
  "windows 0.48.0",
 ]
 

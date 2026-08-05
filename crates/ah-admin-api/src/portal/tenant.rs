@@ -33,10 +33,14 @@ pub async fn get_tenant_info(
 ) -> Result<Json<PortalTenantInfo>, AdminApiError> {
     debug!("Portal: reading own tenant info");
 
-    let row = sqlx::query("SELECT id, name, slug, created_at FROM orgs WHERE id = ?")
-        .bind(actor.org_id())
-        .fetch_optional(state.db.pool())
+    let sql = state
+        .portable_sql(
+            "SELECT CAST(id AS TEXT) AS id, name, slug, \
+                    CAST(created_at AS TEXT) AS created_at \
+             FROM orgs WHERE CAST(id AS TEXT) = ?",
+        )
         .await?;
+    let row = sqlx::query(&sql).bind(actor.org_id()).fetch_optional(state.db.pool()).await?;
 
     // Authentication already established that this org exists and is active,
     // so a miss here means it was deleted mid-request. Report it without

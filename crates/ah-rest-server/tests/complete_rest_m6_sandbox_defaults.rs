@@ -103,8 +103,10 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
     let state = AppState {
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         db: Arc::clone(&db),
+        background_db: Arc::clone(&db),
         config: config.clone(),
-        session_store,
+        session_store: Arc::clone(&session_store),
+        background_session_store: session_store,
         agentfs_snapshots: Arc::new(
             ah_rest_server::agentfs_snapshots::AgentFsSnapshotService::new(),
         ),
@@ -139,7 +141,8 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         ),
         hosted_platform: Arc::new(ah_rest_server::state::HostedPlatformStore::new()),
         channel_router: Arc::new(ah_core::communication::ChannelRouter::cli_only()),
-        channel_store,
+        channel_store: Arc::clone(&channel_store),
+        background_channel_store: channel_store,
         data_key_manager,
 
         platform_telegram_client: m2_state_for_test.0.clone(),

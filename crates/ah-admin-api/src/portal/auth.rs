@@ -364,14 +364,14 @@ async fn resolve_api_key_credential(
 
     let prefix = extract_key_prefix(presented);
 
-    let rows = sqlx::query(
-        "SELECT id, org_id, key_hash, expires_at
+    let sql = state
+        .portable_sql(
+            "SELECT id, CAST(org_id AS TEXT) AS org_id, key_hash, expires_at
          FROM api_keys
          WHERE key_prefix = ? AND revoked_at IS NULL",
-    )
-    .bind(&prefix)
-    .fetch_all(state.db.pool())
-    .await?;
+        )
+        .await?;
+    let rows = sqlx::query(&sql).bind(&prefix).fetch_all(state.db.pool()).await?;
 
     let now = chrono::Utc::now();
 
@@ -412,10 +412,9 @@ async fn resolve_api_key_credential(
 /// or open tickets, so this is checked on every request rather than only at
 /// credential-issuing time.
 async fn org_is_active(state: &Arc<AdminApiState>, org_id: &str) -> Result<bool, sqlx::Error> {
-    let status: Option<String> = sqlx::query_scalar("SELECT status FROM orgs WHERE id = ?")
-        .bind(org_id)
-        .fetch_optional(state.db.pool())
-        .await?;
+    let sql = state.portable_sql("SELECT status FROM orgs WHERE CAST(id AS TEXT) = ?").await?;
+    let status: Option<String> =
+        sqlx::query_scalar(&sql).bind(org_id).fetch_optional(state.db.pool()).await?;
 
     Ok(status.as_deref() == Some("active"))
 }
@@ -427,12 +426,14 @@ async fn org_is_active(state: &Arc<AdminApiState>, org_id: &str) -> Result<bool,
 /// logged instead.
 async fn stamp_api_key_last_used(state: &Arc<AdminApiState>, key_id: &str) {
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    if let Err(err) = sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
-        .bind(&now)
-        .bind(key_id)
-        .execute(state.db.pool())
-        .await
-    {
+    let sql = match state.portable_sql("UPDATE api_keys SET last_used_at = ? WHERE id = ?").await {
+        Ok(sql) => sql,
+        Err(err) => {
+            warn!(error = %err, key_id = %key_id, "failed to adapt API-key last-used SQL");
+            return;
+        }
+    };
+    if let Err(err) = sqlx::query(&sql).bind(&now).bind(key_id).execute(state.db.pool()).await {
         warn!("failed to record API key last_used_at: {err}");
     }
 }

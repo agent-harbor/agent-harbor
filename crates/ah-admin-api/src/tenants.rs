@@ -14,7 +14,7 @@ use crate::{
         TenantStatus, UpdateTenantRequest,
     },
 };
-use ah_local_db::{Database, TenantId};
+use ah_local_db::{Database, TenantId, db_time::backend_is_postgres, dialect::portable};
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
@@ -41,6 +41,30 @@ impl AdminApiState {
     /// Create a new AdminApiState.
     pub fn new(db: Database) -> Self {
         Self { db }
+    }
+
+    /// Adapt shared admin/portal SQL to the active `sqlx::Any` backend.
+    ///
+    /// Every production query in this crate goes through this method: AnyPool
+    /// forwards placeholders verbatim, while SQLite requires `?` and
+    /// PostgreSQL requires `$n`. The explicit typed placeholder markers cover
+    /// PostgreSQL's native UUID/JSONB/TIMESTAMPTZ columns while remaining plain
+    /// SQLite bind placeholders on the local schema.
+    pub(crate) async fn portable_sql(&self, sql: &str) -> Result<String, sqlx::Error> {
+        let sql = if sql.contains("@UUID@")
+            || sql.contains("@JSON@")
+            || sql.contains("@TIMESTAMP@")
+            || sql.contains("@BIGINT@")
+        {
+            let postgres = backend_is_postgres(self.db.pool()).await?;
+            sql.replace("@UUID@", if postgres { "?::uuid" } else { "?" })
+                .replace("@JSON@", if postgres { "?::jsonb" } else { "?" })
+                .replace("@TIMESTAMP@", if postgres { "?::timestamptz" } else { "?" })
+                .replace("@BIGINT@", if postgres { "?::bigint" } else { "?" })
+        } else {
+            sql.to_string()
+        };
+        portable(self.db.pool(), &sql).await
     }
 }
 
@@ -92,17 +116,23 @@ pub async fn list_tenants(
     let limit_with_extra = (pagination.limit + 1) as i64;
     let offset_val = offset as i64;
 
-    let rows = sqlx::query(
-        "SELECT id, name, slug, status, settings, created_at, updated_at
+    let sql = state
+        .portable_sql(
+            "SELECT CAST(id AS TEXT) AS id, name, slug, status,
+                    CAST(settings AS TEXT) AS settings,
+                    CAST(created_at AS TEXT) AS created_at,
+                    CAST(updated_at AS TEXT) AS updated_at
          FROM orgs
          WHERE status != 'deleted'
          ORDER BY created_at DESC
          LIMIT ? OFFSET ?",
-    )
-    .bind(limit_with_extra)
-    .bind(offset_val)
-    .fetch_all(state.db.pool())
-    .await?;
+        )
+        .await?;
+    let rows = sqlx::query(&sql)
+        .bind(limit_with_extra)
+        .bind(offset_val)
+        .fetch_all(state.db.pool())
+        .await?;
 
     // Check if there are more results
     let has_more = rows.len() > pagination.limit;
@@ -128,9 +158,10 @@ pub async fn list_tenants(
         .collect();
 
     // Get total count
-    let total_row = sqlx::query("SELECT COUNT(*) as count FROM orgs WHERE status != 'deleted'")
-        .fetch_one(state.db.pool())
+    let sql = state
+        .portable_sql("SELECT COUNT(*) as count FROM orgs WHERE status != 'deleted'")
         .await?;
+    let total_row = sqlx::query(&sql).fetch_one(state.db.pool()).await?;
     let total: i64 = total_row.get("count");
 
     let next_cursor = if has_more {
@@ -173,13 +204,16 @@ pub async fn get_tenant(
 
     info!("Getting tenant: {}", id);
 
-    let row = sqlx::query(
-        "SELECT id, name, slug, status, settings, created_at, updated_at
-         FROM orgs WHERE id = ?",
-    )
-    .bind(&id)
-    .fetch_optional(state.db.pool())
-    .await?;
+    let sql = state
+        .portable_sql(
+            "SELECT CAST(id AS TEXT) AS id, name, slug, status,
+                    CAST(settings AS TEXT) AS settings,
+                    CAST(created_at AS TEXT) AS created_at,
+                    CAST(updated_at AS TEXT) AS updated_at
+         FROM orgs WHERE CAST(id AS TEXT) = ?",
+        )
+        .await?;
+    let row = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
 
     let row = row.ok_or(AdminApiError::NotFound(format!("Tenant {} not found", id)))?;
 
@@ -237,10 +271,10 @@ pub async fn create_tenant(
     );
 
     // Check if slug already exists
-    let existing = sqlx::query("SELECT id FROM orgs WHERE slug = ?")
-        .bind(&request.slug)
-        .fetch_optional(state.db.pool())
+    let sql = state
+        .portable_sql("SELECT CAST(id AS TEXT) AS id FROM orgs WHERE slug = ?")
         .await?;
+    let existing = sqlx::query(&sql).bind(&request.slug).fetch_optional(state.db.pool()).await?;
 
     if existing.is_some() {
         return Err(AdminApiError::Conflict(format!(
@@ -256,18 +290,21 @@ pub async fn create_tenant(
     let settings_json = request.settings.as_ref().map(serde_json::to_string).transpose()?;
 
     // Insert tenant
-    sqlx::query(
-        "INSERT INTO orgs (id, name, slug, status, settings, created_at, updated_at)
-         VALUES (?, ?, ?, 'active', ?, ?, ?)",
-    )
-    .bind(&org_id)
-    .bind(&request.name)
-    .bind(&request.slug)
-    .bind(&settings_json)
-    .bind(&now)
-    .bind(&now)
-    .execute(state.db.pool())
-    .await?;
+    let sql = state
+        .portable_sql(
+            "INSERT INTO orgs (id, name, slug, status, settings, created_at, updated_at)
+         VALUES (@UUID@, ?, ?, 'active', @JSON@, @TIMESTAMP@, @TIMESTAMP@)",
+        )
+        .await?;
+    sqlx::query(&sql)
+        .bind(&org_id)
+        .bind(&request.name)
+        .bind(&request.slug)
+        .bind(&settings_json)
+        .bind(&now)
+        .bind(&now)
+        .execute(state.db.pool())
+        .await?;
 
     info!("Created tenant {} ({})", org_id, request.slug);
 
@@ -334,10 +371,10 @@ pub async fn update_tenant(
     info!("Updating tenant: {}", id);
 
     // Check if tenant exists
-    let existing = sqlx::query("SELECT id FROM orgs WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
+    let sql = state
+        .portable_sql("SELECT CAST(id AS TEXT) AS id FROM orgs WHERE CAST(id AS TEXT) = ?")
         .await?;
+    let existing = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
 
     if existing.is_none() {
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
@@ -361,7 +398,7 @@ pub async fn update_tenant(
     }
 
     if let Some(settings) = &request.settings {
-        updates.push("settings = ?");
+        updates.push("settings = @JSON@");
         query_params.push(serde_json::to_string(settings)?);
         audit_fields.push("settings");
     }
@@ -371,10 +408,14 @@ pub async fn update_tenant(
     }
 
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    updates.push("updated_at = ?");
+    updates.push("updated_at = @TIMESTAMP@");
     query_params.push(now.clone());
 
-    let update_query = format!("UPDATE orgs SET {} WHERE id = ?", updates.join(", "));
+    let update_query = format!(
+        "UPDATE orgs SET {} WHERE CAST(id AS TEXT) = ?",
+        updates.join(", ")
+    );
+    let update_query = state.portable_sql(&update_query).await?;
 
     let mut query = sqlx::query(&update_query);
     for param in &query_params {
@@ -397,13 +438,16 @@ pub async fn update_tenant(
     .await?;
 
     // Fetch and return updated tenant
-    let row = sqlx::query(
-        "SELECT id, name, slug, status, settings, created_at, updated_at
-         FROM orgs WHERE id = ?",
-    )
-    .bind(&id)
-    .fetch_one(state.db.pool())
-    .await?;
+    let sql = state
+        .portable_sql(
+            "SELECT CAST(id AS TEXT) AS id, name, slug, status,
+                    CAST(settings AS TEXT) AS settings,
+                    CAST(created_at AS TEXT) AS created_at,
+                    CAST(updated_at AS TEXT) AS updated_at
+         FROM orgs WHERE CAST(id AS TEXT) = ?",
+        )
+        .await?;
+    let row = sqlx::query(&sql).bind(&id).fetch_one(state.db.pool()).await?;
 
     let status_str: String = row.get("status");
     let tenant = TenantResponse {
@@ -457,10 +501,10 @@ pub async fn delete_tenant(
     info!("Soft-deleting tenant: {}", id);
 
     // Check if tenant exists
-    let existing = sqlx::query("SELECT id, status FROM orgs WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
+    let sql = state
+        .portable_sql("SELECT CAST(id AS TEXT) AS id, status FROM orgs WHERE CAST(id AS TEXT) = ?")
         .await?;
+    let existing = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
 
     let row = existing.ok_or(AdminApiError::NotFound(format!("Tenant {} not found", id)))?;
 
@@ -474,11 +518,13 @@ pub async fn delete_tenant(
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
     // Soft delete by updating status
-    sqlx::query("UPDATE orgs SET status = 'deleted', updated_at = ? WHERE id = ?")
-        .bind(&now)
-        .bind(&id)
-        .execute(state.db.pool())
+    let sql = state
+        .portable_sql(
+            "UPDATE orgs SET status = 'deleted', updated_at = @TIMESTAMP@ \
+             WHERE CAST(id AS TEXT) = ?",
+        )
         .await?;
+    sqlx::query(&sql).bind(&now).bind(&id).execute(state.db.pool()).await?;
 
     info!("Soft-deleted tenant {}", id);
 

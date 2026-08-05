@@ -30,6 +30,14 @@ async fn tenant_id_bind_expression(pool: &AnyPool) -> crate::Result<&'static str
     }
 }
 
+async fn json_bind_expression(pool: &AnyPool) -> crate::Result<&'static str> {
+    if crate::db_time::backend_is_postgres(pool).await? {
+        Ok("CAST(? AS JSONB)")
+    } else {
+        Ok("?")
+    }
+}
+
 // =============================================================================
 // Task Types
 // =============================================================================
@@ -668,21 +676,24 @@ impl<'a> RepoStore<'a> {
     ///
     /// The repository is automatically assigned to the tenant from the TenantContext.
     pub async fn insert(&self, record: &RepoRecord) -> crate::Result<i64> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO repos (org_id, team_id, vcs, root_path, remote_url, default_branch, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
             "#,
         )
-        .bind(self.tenant.org_id().as_str())
-        .bind(self.team.as_ref().map(|t| t.as_str()))
-        .bind(&record.vcs)
-        .bind(&record.root_path)
-        .bind(&record.remote_url)
-        .bind(&record.default_branch)
-        .bind(&record.created_at)
-        .fetch_one(self.pool)
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(self.team.as_ref().map(|t| t.as_str()))
+            .bind(&record.vcs)
+            .bind(&record.root_path)
+            .bind(&record.remote_url)
+            .bind(&record.default_branch)
+            .bind(&record.created_at)
+            .fetch_one(self.pool)
+            .await?;
         let id: i64 = row.try_get(0)?;
         Ok(id)
     }
@@ -691,16 +702,19 @@ impl<'a> RepoStore<'a> {
     ///
     /// Only returns the repository if it belongs to the current tenant.
     pub async fn get_by_root_path(&self, root_path: &str) -> crate::Result<Option<RepoRecord>> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT id, vcs, root_path, remote_url, default_branch, created_at
             FROM repos WHERE root_path = ? AND org_id = ?
             "#,
         )
-        .bind(root_path)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_optional(self.pool)
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(root_path)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(self.pool)
+            .await?;
 
         match row {
             Some(row) => Ok(Some(RepoRecord {
@@ -1843,7 +1857,8 @@ impl<'a> RecordingsIndexStore<'a> {
 
     /// Look up a session's recording index row, if any.
     pub async fn get(&self, session_id: &str) -> crate::Result<Option<RecordingsIndexRecord>> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT session_id, events_ahr_path, acknowledged_seq,
                    finalized, final_event_seq, finalized_at
@@ -1851,9 +1866,8 @@ impl<'a> RecordingsIndexStore<'a> {
             WHERE session_id = ?
             "#,
         )
-        .bind(session_id)
-        .fetch_optional(self.pool)
         .await?;
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(self.pool).await?;
 
         match row {
             None => Ok(None),
@@ -1881,7 +1895,8 @@ impl<'a> RecordingsIndexStore<'a> {
         session_id: &str,
         events_ahr_path: &str,
     ) -> crate::Result<RecordingsIndexRecord> {
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO recordings_index
                 (session_id, events_ahr_path, acknowledged_seq, finalized,
@@ -1890,10 +1905,12 @@ impl<'a> RecordingsIndexStore<'a> {
             ON CONFLICT(session_id) DO NOTHING
             "#,
         )
-        .bind(session_id)
-        .bind(events_ahr_path)
-        .execute(self.pool)
         .await?;
+        sqlx::query(&sql)
+            .bind(session_id)
+            .bind(events_ahr_path)
+            .execute(self.pool)
+            .await?;
 
         // Re-read to return the canonical state (which may already have
         // been finalized by a concurrent caller).
@@ -1906,18 +1923,21 @@ impl<'a> RecordingsIndexStore<'a> {
     /// the new value is not greater than the existing one (which makes
     /// the call idempotent under re-posts of overlapping batches).
     pub async fn bump_acknowledged_seq(&self, session_id: &str, new_seq: i64) -> crate::Result<()> {
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE recordings_index
             SET acknowledged_seq = ?
             WHERE session_id = ? AND acknowledged_seq < ?
             "#,
         )
-        .bind(new_seq)
-        .bind(session_id)
-        .bind(new_seq)
-        .execute(self.pool)
         .await?;
+        sqlx::query(&sql)
+            .bind(new_seq)
+            .bind(session_id)
+            .bind(new_seq)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1932,7 +1952,8 @@ impl<'a> RecordingsIndexStore<'a> {
         final_event_seq: i64,
         finalized_at_rfc3339: &str,
     ) -> crate::Result<()> {
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             UPDATE recordings_index
             SET finalized = 1,
@@ -1941,11 +1962,13 @@ impl<'a> RecordingsIndexStore<'a> {
             WHERE session_id = ?
             "#,
         )
-        .bind(final_event_seq)
-        .bind(finalized_at_rfc3339)
-        .bind(session_id)
-        .execute(self.pool)
         .await?;
+        sqlx::query(&sql)
+            .bind(final_event_seq)
+            .bind(finalized_at_rfc3339)
+            .bind(session_id)
+            .execute(self.pool)
+            .await?;
         Ok(())
     }
 }
@@ -2102,22 +2125,25 @@ impl<'a> FsSnapshotStore<'a> {
     ///
     /// The snapshot is automatically assigned to the tenant from the TenantContext.
     pub async fn insert(&self, record: &FsSnapshotRecord) -> crate::Result<i64> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO fs_snapshots (org_id, session_id, ts, provider, ref, path, parent_id, metadata)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
             "#,
         )
-        .bind(self.tenant.org_id().as_str())
-        .bind(&record.session_id)
-        .bind(&record.ts)
-        .bind(&record.provider)
-        .bind(&record.ref_)
-        .bind(&record.path)
-        .bind(record.parent_id)
-        .bind(&record.metadata)
-        .fetch_one(self.pool)
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&record.session_id)
+            .bind(&record.ts)
+            .bind(&record.provider)
+            .bind(&record.ref_)
+            .bind(&record.path)
+            .bind(record.parent_id)
+            .bind(&record.metadata)
+            .fetch_one(self.pool)
+            .await?;
         let id: i64 = row.try_get(0)?;
         Ok(id)
     }
@@ -2193,16 +2219,19 @@ impl<'a> KvStore<'a> {
     ///
     /// Only returns values that belong to the current tenant.
     pub async fn get(&self, scope: &str, key: &str) -> crate::Result<Option<String>> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT v FROM kv WHERE scope = ? AND k = ? AND org_id = ?
             "#,
         )
-        .bind(scope)
-        .bind(key)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_optional(self.pool)
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(scope)
+            .bind(key)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(self.pool)
+            .await?;
 
         match row {
             Some(row) => Ok(row.try_get(0)?),
@@ -3668,30 +3697,35 @@ impl<'a> AuditEventStore<'a> {
     /// entirely.
     pub async fn create(&self, params: &CreateAuditEventParams) -> crate::Result<AuditEventRecord> {
         let details_json = params.details.as_ref().map(serde_json::to_string).transpose()?;
-
-        let row = sqlx::query(
+        let org_id = tenant_id_bind_expression(self.pool).await?;
+        let details = json_bind_expression(self.pool).await?;
+        let sql = format!(
             r#"
             INSERT INTO audit_events (
                 org_id, session_id, timestamp, event_type, path, operation, pid,
                 allowed, reason, details
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ({org_id}, ?, ?, ?, ?, ?, ?, ?, ?, {details})
             RETURNING id, session_id, timestamp, event_type, path, operation, pid,
-                      allowed, reason, details, created_at
-            "#,
-        )
-        .bind(self.tenant.org_id().as_str())
-        .bind(&params.session_id)
-        .bind(params.timestamp)
-        .bind(params.event_type.to_string())
-        .bind(&params.path)
-        .bind(params.operation.to_string())
-        .bind(params.pid)
-        .bind(params.allowed)
-        .bind(&params.reason)
-        .bind(&details_json)
-        .fetch_one(self.pool)
-        .await?;
+                      CASE WHEN allowed THEN 1 ELSE 0 END AS allowed,
+                      reason, CAST(details AS TEXT) AS details,
+                      CAST(created_at AS TEXT) AS created_at
+            "#
+        );
+        let sql = portable(self.pool, &sql).await?;
+        let row = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&params.session_id)
+            .bind(params.timestamp)
+            .bind(params.event_type.to_string())
+            .bind(&params.path)
+            .bind(params.operation.to_string())
+            .bind(params.pid)
+            .bind(params.allowed)
+            .bind(&params.reason)
+            .bind(&details_json)
+            .fetch_one(self.pool)
+            .await?;
 
         Self::map_row(&row)
     }
@@ -3703,28 +3737,31 @@ impl<'a> AuditEventStore<'a> {
         let mut count = 0;
         for params in events {
             let details_json = params.details.as_ref().map(serde_json::to_string).transpose()?;
-
-            sqlx::query(
+            let org_id = tenant_id_bind_expression(self.pool).await?;
+            let details = json_bind_expression(self.pool).await?;
+            let sql = format!(
                 r#"
                 INSERT INTO audit_events (
                     org_id, session_id, timestamp, event_type, path, operation, pid,
                     allowed, reason, details
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(self.tenant.org_id().as_str())
-            .bind(&params.session_id)
-            .bind(params.timestamp)
-            .bind(params.event_type.to_string())
-            .bind(&params.path)
-            .bind(params.operation.to_string())
-            .bind(params.pid)
-            .bind(params.allowed)
-            .bind(&params.reason)
-            .bind(&details_json)
-            .execute(self.pool)
-            .await?;
+                VALUES ({org_id}, ?, ?, ?, ?, ?, ?, ?, ?, {details})
+                "#
+            );
+            let sql = portable(self.pool, &sql).await?;
+            sqlx::query(&sql)
+                .bind(self.tenant.org_id().as_str())
+                .bind(&params.session_id)
+                .bind(params.timestamp)
+                .bind(params.event_type.to_string())
+                .bind(&params.path)
+                .bind(params.operation.to_string())
+                .bind(params.pid)
+                .bind(params.allowed)
+                .bind(&params.reason)
+                .bind(&details_json)
+                .execute(self.pool)
+                .await?;
             count += 1;
         }
 
@@ -3735,17 +3772,22 @@ impl<'a> AuditEventStore<'a> {
     ///
     /// Only returns the audit event if it belongs to the current tenant.
     pub async fn get(&self, id: AuditEventId) -> crate::Result<Option<AuditEventRecord>> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT id, session_id, timestamp, event_type, path, operation, pid,
-                   allowed, reason, details, created_at
-            FROM audit_events WHERE id = ? AND org_id = ?
+                   CASE WHEN allowed THEN 1 ELSE 0 END AS allowed,
+                   reason, CAST(details AS TEXT) AS details,
+                   CAST(created_at AS TEXT) AS created_at
+            FROM audit_events WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         )
-        .bind(id.0)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_optional(self.pool)
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(self.pool)
+            .await?;
 
         match row {
             Some(row) => Ok(Some(Self::map_row(&row)?)),
@@ -3757,19 +3799,24 @@ impl<'a> AuditEventStore<'a> {
     ///
     /// Only returns audit events that belong to the current tenant.
     pub async fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<AuditEventRecord>> {
-        let rows = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT id, session_id, timestamp, event_type, path, operation, pid,
-                   allowed, reason, details, created_at
+                   CASE WHEN allowed THEN 1 ELSE 0 END AS allowed,
+                   reason, CAST(details AS TEXT) AS details,
+                   CAST(created_at AS TEXT) AS created_at
             FROM audit_events
-            WHERE session_id = ? AND org_id = ?
+            WHERE session_id = ? AND CAST(org_id AS TEXT) = ?
             ORDER BY timestamp DESC
             "#,
         )
-        .bind(session_id)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_all(self.pool)
         .await?;
+        let rows = sqlx::query(&sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(self.pool)
+            .await?;
 
         let mut result = Vec::new();
         for row in rows {
@@ -3784,8 +3831,10 @@ impl<'a> AuditEventStore<'a> {
     pub async fn list(&self, filter: &AuditEventFilter) -> crate::Result<Vec<AuditEventRecord>> {
         let mut sql = String::from(
             "SELECT id, session_id, timestamp, event_type, path, operation, pid, \
-             allowed, reason, details, created_at \
-             FROM audit_events WHERE org_id = ?",
+             CASE WHEN allowed THEN 1 ELSE 0 END AS allowed, \
+             reason, CAST(details AS TEXT) AS details, \
+             CAST(created_at AS TEXT) AS created_at \
+             FROM audit_events WHERE CAST(org_id AS TEXT) = ?",
         );
 
         if filter.session_id.is_some() {
@@ -3805,7 +3854,7 @@ impl<'a> AuditEventStore<'a> {
         }
 
         if filter.denied_only {
-            sql.push_str(" AND allowed = 0");
+            sql.push_str(" AND allowed = FALSE");
         }
 
         if filter.timestamp_start.is_some() {
@@ -3834,6 +3883,7 @@ impl<'a> AuditEventStore<'a> {
             sql.push_str(&format!(" OFFSET {}", offset));
         }
 
+        let sql = portable(self.pool, &sql).await?;
         let mut query = sqlx::query(&sql);
 
         // Bind org_id first
@@ -3879,40 +3929,46 @@ impl<'a> AuditEventStore<'a> {
         let mut stats = AuditEventStats::default();
 
         // Count total and allowed/denied events
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT
                 COUNT(*) as total,
-                SUM(CASE WHEN allowed = 1 THEN 1 ELSE 0 END) as allowed,
-                SUM(CASE WHEN allowed = 0 THEN 1 ELSE 0 END) as denied
+                SUM(CASE WHEN allowed THEN 1 ELSE 0 END) as allowed,
+                SUM(CASE WHEN allowed THEN 0 ELSE 1 END) as denied
             FROM audit_events
-            WHERE session_id = ? AND org_id = ?
+            WHERE session_id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         )
-        .bind(session_id)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_one(self.pool)
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_one(self.pool)
+            .await?;
 
         stats.total_events = row.try_get(0)?;
         stats.allowed_events = row.try_get(1)?;
         stats.denied_events = row.try_get(2)?;
 
         // Get top denied paths
-        let rows = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT path, COUNT(*) as cnt
             FROM audit_events
-            WHERE session_id = ? AND allowed = 0 AND org_id = ?
+            WHERE session_id = ? AND allowed = FALSE AND CAST(org_id AS TEXT) = ?
             GROUP BY path
             ORDER BY cnt DESC
             LIMIT 10
             "#,
         )
-        .bind(session_id)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_all(self.pool)
         .await?;
+        let rows = sqlx::query(&sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(self.pool)
+            .await?;
 
         for row in rows {
             stats.top_denied_paths.push((row.try_get(0)?, row.try_get(1)?));
@@ -3928,38 +3984,44 @@ impl<'a> AuditEventStore<'a> {
         let mut stats = AuditEventStats::default();
 
         // Count total and allowed/denied events
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT
                 COUNT(*) as total,
-                SUM(CASE WHEN allowed = 1 THEN 1 ELSE 0 END) as allowed,
-                SUM(CASE WHEN allowed = 0 THEN 1 ELSE 0 END) as denied
+                SUM(CASE WHEN allowed THEN 1 ELSE 0 END) as allowed,
+                SUM(CASE WHEN allowed THEN 0 ELSE 1 END) as denied
             FROM audit_events
-            WHERE org_id = ?
+            WHERE CAST(org_id AS TEXT) = ?
             "#,
         )
-        .bind(self.tenant.org_id().as_str())
-        .fetch_one(self.pool)
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_one(self.pool)
+            .await?;
 
         stats.total_events = row.try_get(0)?;
         stats.allowed_events = row.try_get(1)?;
         stats.denied_events = row.try_get(2)?;
 
         // Get top denied paths
-        let rows = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT path, COUNT(*) as cnt
             FROM audit_events
-            WHERE allowed = 0 AND org_id = ?
+            WHERE allowed = FALSE AND CAST(org_id AS TEXT) = ?
             GROUP BY path
             ORDER BY cnt DESC
             LIMIT 10
             "#,
         )
-        .bind(self.tenant.org_id().as_str())
-        .fetch_all(self.pool)
         .await?;
+        let rows = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(self.pool)
+            .await?;
 
         for row in rows {
             stats.top_denied_paths.push((row.try_get(0)?, row.try_get(1)?));
@@ -3972,7 +4034,13 @@ impl<'a> AuditEventStore<'a> {
     ///
     /// Only deletes audit events that belong to the current tenant.
     pub async fn delete_by_session(&self, session_id: &str) -> crate::Result<usize> {
-        let result = sqlx::query("DELETE FROM audit_events WHERE session_id = ? AND org_id = ?")
+        let sql = portable(
+            self.pool,
+            "DELETE FROM audit_events \
+             WHERE session_id = ? AND CAST(org_id AS TEXT) = ?",
+        )
+        .await?;
+        let result = sqlx::query(&sql)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .execute(self.pool)
@@ -3985,7 +4053,13 @@ impl<'a> AuditEventStore<'a> {
     /// This is useful for implementing retention policies.
     /// Only deletes audit events that belong to the current tenant.
     pub async fn delete_older_than(&self, timestamp: i64) -> crate::Result<usize> {
-        let result = sqlx::query("DELETE FROM audit_events WHERE timestamp < ? AND org_id = ?")
+        let sql = portable(
+            self.pool,
+            "DELETE FROM audit_events \
+             WHERE timestamp < ? AND CAST(org_id AS TEXT) = ?",
+        )
+        .await?;
+        let result = sqlx::query(&sql)
             .bind(timestamp)
             .bind(self.tenant.org_id().as_str())
             .execute(self.pool)
@@ -6547,35 +6621,36 @@ impl<'a> RepositoryCatalogStore<'a> {
             ));
         }
 
-        sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO repository_metadata (repo_id, key, value)
             VALUES (?, ?, ?)
             ON CONFLICT(repo_id, key) DO UPDATE SET value = excluded.value
             "#,
         )
-        .bind(repo_id)
-        .bind(key)
-        .bind(value)
-        .execute(self.pool)
         .await?;
+        sqlx::query(&sql).bind(repo_id).bind(key).bind(value).execute(self.pool).await?;
         Ok(())
     }
 
     /// Get metadata value for a repository.
     pub async fn get_metadata(&self, repo_id: &str, key: &str) -> crate::Result<Option<String>> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT m.value FROM repository_metadata m
             JOIN repository_catalog r ON m.repo_id = r.id
             WHERE m.repo_id = ? AND m.key = ? AND r.org_id = ?
             "#,
         )
-        .bind(repo_id)
-        .bind(key)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_optional(self.pool)
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(repo_id)
+            .bind(key)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(self.pool)
+            .await?;
 
         match row {
             Some(row) => Ok(Some(row.try_get("value")?)),
@@ -7873,7 +7948,8 @@ impl StartingPointStore {
     ///
     /// Only returns records with `status = 'active'`, ordered by creation time descending.
     pub async fn list_by_repo(&self, repo_url: &str) -> crate::Result<Vec<StartingPointRecord>> {
-        let rows = sqlx::query(
+        let sql = portable(
+            &self.pool,
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
@@ -7889,10 +7965,12 @@ impl StartingPointStore {
             ORDER BY created_at DESC
             "#,
         )
-        .bind(self.tenant.org_id().as_str())
-        .bind(repo_url)
-        .fetch_all(&self.pool)
         .await?;
+        let rows = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(repo_url)
+            .fetch_all(&self.pool)
+            .await?;
 
         let mut result = Vec::new();
         for row in rows {
@@ -8368,7 +8446,8 @@ impl<'a> ChannelMessageStore<'a> {
             &record.created_at
         };
 
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             INSERT INTO channel_messages (
                 org_id, channel_type, conversation_id, external_message_id,
@@ -8378,18 +8457,20 @@ impl<'a> ChannelMessageStore<'a> {
             RETURNING id
             "#,
         )
-        .bind(self.tenant.org_id().as_str())
-        .bind(&record.channel_type)
-        .bind(&record.conversation_id)
-        .bind(&record.external_message_id)
-        .bind(record.timestamp)
-        .bind(record.direction.as_str())
-        .bind(&record.sender)
-        .bind(&record.content)
-        .bind(&record.session_id)
-        .bind(created_at)
-        .fetch_one(self.pool)
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&record.channel_type)
+            .bind(&record.conversation_id)
+            .bind(&record.external_message_id)
+            .bind(record.timestamp)
+            .bind(record.direction.as_str())
+            .bind(&record.sender)
+            .bind(&record.content)
+            .bind(&record.session_id)
+            .bind(created_at)
+            .fetch_one(self.pool)
+            .await?;
 
         let id: i64 = row.try_get(0)?;
         Ok(id)
@@ -8425,6 +8506,7 @@ impl<'a> ChannelMessageStore<'a> {
             sql.push_str(" LIMIT ?");
         }
 
+        let sql = portable(self.pool, &sql).await?;
         let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
         if let Some(ref ct) = filter.channel_type {
             query = query.bind(ct);
@@ -8453,7 +8535,8 @@ impl<'a> ChannelMessageStore<'a> {
         channel_type: &str,
         conversation_id: &str,
     ) -> crate::Result<Option<ChannelMessageRecord>> {
-        let row = sqlx::query(
+        let sql = portable(
+            self.pool,
             r#"
             SELECT id, channel_type, conversation_id, external_message_id,
                    timestamp, direction, sender, content, session_id, created_at
@@ -8463,11 +8546,13 @@ impl<'a> ChannelMessageStore<'a> {
             LIMIT 1
             "#,
         )
-        .bind(self.tenant.org_id().as_str())
-        .bind(channel_type)
-        .bind(conversation_id)
-        .fetch_optional(self.pool)
         .await?;
+        let row = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(channel_type)
+            .bind(conversation_id)
+            .fetch_optional(self.pool)
+            .await?;
 
         match row {
             Some(row) => Ok(Some(Self::map_row(&row)?)),

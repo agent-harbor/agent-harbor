@@ -22,7 +22,7 @@
 //! [`crate::ChatBindingStore`] (per-user bindings), which allows the
 //! same platform user to bind to multiple tenants.
 
-use ah_local_db::Database;
+use ah_local_db::{Database, dialect::portable};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -131,12 +131,16 @@ impl ChatRoomBindingStore {
         let now = Utc::now().to_rfc3339();
 
         let existing = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             SELECT id FROM chat_room_bindings
             WHERE channel_type = ? AND platform_chat_id = ?
             ORDER BY (revoked_at IS NULL) DESC, bound_at DESC
             LIMIT 1
             "#,
+            )
+            .await?,
         )
         .bind(channel_type)
         .bind(platform_chat_id)
@@ -146,7 +150,9 @@ impl ChatRoomBindingStore {
         if let Some(row) = existing {
             let id: i64 = row.try_get("id").unwrap_or(0);
             sqlx::query(
-                r#"
+                &portable(
+                    self.db.pool(),
+                    r#"
                 UPDATE chat_room_bindings
                 SET org_id = ?,
                     workspace_id = ?,
@@ -155,6 +161,8 @@ impl ChatRoomBindingStore {
                     revoked_at = NULL
                 WHERE id = ?
                 "#,
+                )
+                .await?,
             )
             .bind(org_id)
             .bind(workspace_id)
@@ -167,12 +175,16 @@ impl ChatRoomBindingStore {
         }
 
         sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             INSERT INTO chat_room_bindings
                 (channel_type, platform_chat_id, org_id, workspace_id,
                  bound_by_ah_user_id, bound_at, revoked_at)
             VALUES (?, ?, ?, ?, ?, ?, NULL)
             "#,
+            )
+            .await?,
         )
         .bind(channel_type)
         .bind(platform_chat_id)
@@ -197,12 +209,16 @@ impl ChatRoomBindingStore {
         id: i64,
     ) -> Result<Option<ChatRoomBinding>, ChatRoomBindingError> {
         let row = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             SELECT id, channel_type, platform_chat_id, org_id, workspace_id,
                    bound_by_ah_user_id, bound_at, revoked_at
             FROM chat_room_bindings
             WHERE id = ?
             "#,
+            )
+            .await?,
         )
         .bind(id)
         .fetch_optional(self.db.pool())
@@ -221,7 +237,9 @@ impl ChatRoomBindingStore {
         platform_chat_id: &str,
     ) -> Result<Option<ChatRoomBinding>, ChatRoomBindingError> {
         let row = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             SELECT id, channel_type, platform_chat_id, org_id, workspace_id,
                    bound_by_ah_user_id, bound_at, revoked_at
             FROM chat_room_bindings
@@ -229,6 +247,8 @@ impl ChatRoomBindingStore {
             ORDER BY (revoked_at IS NULL) DESC, bound_at DESC
             LIMIT 1
             "#,
+            )
+            .await?,
         )
         .bind(channel_type)
         .bind(platform_chat_id)
@@ -271,6 +291,7 @@ impl ChatRoomBindingStore {
         }
         sql.push_str(" ORDER BY bound_at ASC, id ASC");
 
+        let sql = portable(self.db.pool(), &sql).await?;
         let mut query = sqlx::query(&sql);
         if let Some(v) = filter.ah_user_id.as_deref() {
             query = query.bind(v);
@@ -298,11 +319,15 @@ impl ChatRoomBindingStore {
     ) -> Result<ChatRoomBinding, ChatRoomBindingError> {
         let now = Utc::now().to_rfc3339();
         let result = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             UPDATE chat_room_bindings
             SET revoked_at = COALESCE(revoked_at, ?)
             WHERE channel_type = ? AND platform_chat_id = ?
             "#,
+            )
+            .await?,
         )
         .bind(&now)
         .bind(channel_type)
@@ -328,11 +353,15 @@ impl ChatRoomBindingStore {
     pub async fn revoke_by_id(&self, id: i64) -> Result<ChatRoomBinding, ChatRoomBindingError> {
         let now = Utc::now().to_rfc3339();
         let result = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             UPDATE chat_room_bindings
             SET revoked_at = COALESCE(revoked_at, ?)
             WHERE id = ?
             "#,
+            )
+            .await?,
         )
         .bind(&now)
         .bind(id)

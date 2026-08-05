@@ -17,6 +17,7 @@
 //! that tenant's `channel_secrets` rows only, leaving other tenants
 //! untouched.
 
+use ah_local_db::dialect::{portable, portable_conn};
 use ah_local_db::{Database, TenantContext};
 use chrono::Utc;
 use sqlx::{Row, any::AnyRow};
@@ -58,7 +59,8 @@ impl TenantDataKeyManager {
         let wrapped = self.cipher.wrap(&dek)?;
         let now = Utc::now().to_rfc3339();
 
-        sqlx::query(
+        let sql = portable(
+            self.db.pool(),
             r#"
             INSERT INTO tenant_data_keys
                 (org_id, wrapped_dek_nonce, wrapped_dek_ciphertext, created_at, updated_at)
@@ -66,13 +68,15 @@ impl TenantDataKeyManager {
             ON CONFLICT(org_id) DO NOTHING
             "#,
         )
-        .bind(org_id)
-        .bind(&wrapped.nonce)
-        .bind(&wrapped.ciphertext)
-        .bind(&now)
-        .bind(&now)
-        .execute(self.db.pool())
         .await?;
+        sqlx::query(&sql)
+            .bind(org_id)
+            .bind(&wrapped.nonce)
+            .bind(&wrapped.ciphertext)
+            .bind(&now)
+            .bind(&now)
+            .execute(self.db.pool())
+            .await?;
 
         // Re-fetch.  If a concurrent insert won the race we now read its
         // wrapper (and discard the one we generated, which never reached
@@ -141,17 +145,24 @@ impl TenantDataKeyManager {
         // mutations.  `channel_secrets` is the only table whose rows are
         // ciphertext-under-DEK; rotating any other table is M-future
         // scope.
-        let rows = sqlx::query(
+        let select_sql = portable_conn(
+            &mut tx,
             r#"
             SELECT channel_id, nonce, ciphertext
             FROM channel_secrets
             WHERE org_id = ?
             "#,
-        )
-        .bind(&org_id)
-        .fetch_all(&mut *tx)
-        .await?;
+        );
+        let rows = sqlx::query(&select_sql).bind(&org_id).fetch_all(&mut *tx).await?;
 
+        let update_secret_sql = portable_conn(
+            &mut tx,
+            r#"
+            UPDATE channel_secrets
+            SET nonce = ?, ciphertext = ?, updated_at = ?
+            WHERE channel_id = ? AND org_id = ?
+            "#,
+        );
         for row in rows.iter() {
             let channel_id: String = row.try_get("channel_id")?;
             let nonce: Vec<u8> = row.try_get("nonce")?;
@@ -165,20 +176,14 @@ impl TenantDataKeyManager {
                 })?;
             let rewrapped = new_cipher.wrap(&plaintext)?;
 
-            sqlx::query(
-                r#"
-                UPDATE channel_secrets
-                SET nonce = ?, ciphertext = ?, updated_at = ?
-                WHERE channel_id = ? AND org_id = ?
-                "#,
-            )
-            .bind(&rewrapped.nonce)
-            .bind(&rewrapped.ciphertext)
-            .bind(&now)
-            .bind(&channel_id)
-            .bind(&org_id)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query(&update_secret_sql)
+                .bind(&rewrapped.nonce)
+                .bind(&rewrapped.ciphertext)
+                .bind(&now)
+                .bind(&channel_id)
+                .bind(&org_id)
+                .execute(&mut *tx)
+                .await?;
         }
 
         // Persist the new DEK wrapper.  If the tenant row vanished
@@ -186,19 +191,21 @@ impl TenantDataKeyManager {
         // function) this UPDATE is a no-op; treat that as success since
         // `channel_secrets` was empty in that case too.
         let new_wrapped_dek = self.cipher.wrap(&new_dek)?;
-        sqlx::query(
+        let update_dek_sql = portable_conn(
+            &mut tx,
             r#"
             UPDATE tenant_data_keys
             SET wrapped_dek_nonce = ?, wrapped_dek_ciphertext = ?, updated_at = ?
             WHERE org_id = ?
             "#,
-        )
-        .bind(&new_wrapped_dek.nonce)
-        .bind(&new_wrapped_dek.ciphertext)
-        .bind(&now)
-        .bind(&org_id)
-        .execute(&mut *tx)
-        .await?;
+        );
+        sqlx::query(&update_dek_sql)
+            .bind(&new_wrapped_dek.nonce)
+            .bind(&new_wrapped_dek.ciphertext)
+            .bind(&now)
+            .bind(&org_id)
+            .execute(&mut *tx)
+            .await?;
 
         tx.commit().await?;
         Ok(())
@@ -207,16 +214,17 @@ impl TenantDataKeyManager {
     /// Internal: read the wrapped DEK row, decrypt it under the master KEK,
     /// and return the raw DEK bytes.  Returns `None` when the row is missing.
     async fn fetch_dek(&self, org_id: &str) -> BotManagerResult<Option<Vec<u8>>> {
-        let row: Option<AnyRow> = sqlx::query(
+        let sql = portable(
+            self.db.pool(),
             r#"
             SELECT wrapped_dek_nonce, wrapped_dek_ciphertext
             FROM tenant_data_keys
             WHERE org_id = ?
             "#,
         )
-        .bind(org_id)
-        .fetch_optional(self.db.pool())
         .await?;
+        let row: Option<AnyRow> =
+            sqlx::query(&sql).bind(org_id).fetch_optional(self.db.pool()).await?;
         let Some(row) = row else { return Ok(None) };
         let nonce: Vec<u8> = row.try_get("wrapped_dek_nonce")?;
         let ciphertext: Vec<u8> = row.try_get("wrapped_dek_ciphertext")?;

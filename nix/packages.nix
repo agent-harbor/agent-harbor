@@ -145,6 +145,18 @@
         fileset = rustWorkspaceFiles;
       };
 
+      # Minimal source for the one-shot migrator. Keep this independent from the
+      # embedded WebUI overlay: a database release blocker must remain buildable
+      # even when frontend assets are unavailable or being rebuilt.
+      ahMigrateWorkspaceSource = pkgs.runCommandLocal "ah-migrate-workspace-src" { } ''
+        cp -a ${rustWorkspaceFilesetSource} "$out"
+        chmod -R u+w "$out"
+        mkdir -p "$out/platform/crates"
+        for crate in ah-platform-api ah-auth ah-vault-sync ah-billing; do
+          cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"
+        done
+      '';
+
       # Overlay the `platform` submodule's path-dependency crates into the
       # workspace source at platform/crates/ so cargo can resolve M0d's
       # `ah-rest-server -> ah-platform-api -> {ah-auth, ah-vault-sync}` deps.
@@ -1415,6 +1427,37 @@
         };
       };
 
+      # Dedicated one-shot hosted migrator and credential-file preflight. This
+      # package is separate from the serving binary so a systemd unit can receive
+      # the owner credential without adding it to the serving process boundary.
+      ah-migrate-binary = pkgs.rustPlatform.buildRustPackage rec {
+        pname = "ah-migrate";
+        version = "0.1.0";
+        src = ahMigrateWorkspaceSource;
+        cargoLock = {
+          lockFile = ../Cargo.lock;
+          outputHashes = gitDepHashes;
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+        ];
+        cargoBuildFlags = [
+          "-p"
+          "ah-migrate"
+          "--bin"
+          "ah-migrate"
+        ];
+        doCheck = false;
+        meta = with pkgs.lib; {
+          description = "Agent Harbor one-shot hosted database migrator";
+          license = licenses.agpl3Only;
+          mainProgram = "ah-migrate";
+          platforms = platforms.linux;
+        };
+      };
+
       # Build the hosted commercial access-point binary from the platform crate
       # overlaid into the generated product workspace at
       # platform/crates/ah-platform-access-point. This is the production hosted
@@ -1963,6 +2006,10 @@
           test -x "${ah-platform-access-point-binary}/bin/ah-platform-access-point"
           touch "$out"
         '';
+        ah-migrate-package = pkgs.runCommand "ah-migrate-package-check" { } ''
+          test -x "${ah-migrate-binary}/bin/ah-migrate"
+          touch "$out"
+        '';
       };
 
       packages = {
@@ -2033,6 +2080,7 @@
         ah-musl = ah-musl;
         # M8: REST API server for production deployments
         ah-rest-server = ah-rest-server-binary;
+        ah-migrate = ah-migrate-binary;
         # Hosted commercial access point for managed Agent Harbor deployments
         ah-platform-access-point = ah-platform-access-point-binary;
         # M14: Admin Dashboard Backend API for tenant management

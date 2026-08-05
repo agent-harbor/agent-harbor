@@ -1243,7 +1243,30 @@ async fn repair_e7d_tenant_to_org_metadata_for_postgres(
     Ok(())
 }
 
-async fn run_postgres_migrations(pool: &PgPool) -> crate::Result<()> {
+/// Migrate an already-open PostgreSQL database through the complete current
+/// product migration manifest.
+///
+/// Hosted production callers must invoke this only from the dedicated
+/// migration process. In particular, this path records the tenants-to-orgs
+/// rename metadata and is therefore deliberately distinct from
+/// [`crate::expand_postgres_org_schema`], which leaves that metadata absent for
+/// the OT8 old-binary restart/rollback window.
+///
+/// The caller owns the pool lifetime. Keeping pool construction outside this
+/// function lets a one-shot migrator close and verify its privileged sessions
+/// on success and every failure without ever passing a connection URL here.
+async fn run_current_postgres_migration_manifest(
+    connection: &mut sqlx::PgConnection,
+) -> crate::Result<()> {
+    let mut migrator = sqlx::migrate!("./migrations/postgres");
+    migrator.set_locking(false);
+    migrator
+        .run_direct(connection)
+        .await
+        .map_err(|error| crate::Error::migration(format!("Failed to run migrations: {error}")))
+}
+
+pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
     use sqlx::migrate::Migrate;
 
     let mut connection = pool.acquire().await.map_err(|error| {
@@ -1258,6 +1281,10 @@ async fn run_postgres_migrations(pool: &PgPool) -> crate::Result<()> {
     })?;
 
     let migration_result = async {
+        crate::org_schema_compatibility::authenticate_hosted_current_additive_pre_state(
+            &mut connection,
+        )
+        .await?;
         repair_known_migration_checksums_for_postgres(&mut connection).await?;
         repair_e7d_tenant_to_org_metadata_for_postgres(&mut connection).await?;
         crate::org_schema_compatibility::expand_legacy_org_schema(
@@ -1265,12 +1292,7 @@ async fn run_postgres_migrations(pool: &PgPool) -> crate::Result<()> {
             crate::org_schema_compatibility::ExpandMode::RecordRename,
         )
         .await?;
-        let mut migrator = sqlx::migrate!("./migrations/postgres");
-        migrator.set_locking(false);
-        migrator
-            .run_direct(&mut *connection)
-            .await
-            .map_err(|error| crate::Error::migration(format!("Failed to run migrations: {error}")))
+        run_current_postgres_migration_manifest(&mut connection).await
     }
     .await;
 
@@ -1912,7 +1934,7 @@ impl Database {
                         ))
                     })?;
 
-                run_postgres_migrations(&pg_pool).await?;
+                migrate_postgres_to_current(&pg_pool).await?;
 
                 pg_pool.close().await;
                 None
@@ -2283,7 +2305,7 @@ impl Database {
         // session_event_cursors) plus the vault/device/pkce schema, all in
         // portable TEXT/INTEGER types so the `Any`-driver stores bind
         // identically across both backends.
-        run_postgres_migrations(&pg_pool).await?;
+        migrate_postgres_to_current(&pg_pool).await?;
 
         // Convert PgPool to AnyPool for uniform interface
         // We need to close the PgPool and reopen as AnyPool

@@ -20,6 +20,7 @@
   pkgs ? import <nixpkgs> { },
   system ? builtins.currentSystem,
   ah-rest-server ? null,
+  ah-migrate ? null,
 }:
 
 let
@@ -40,6 +41,9 @@ let
     _final: _prev:
     pkgs.lib.optionalAttrs (ah-rest-server != null) {
       inherit ah-rest-server;
+    }
+    // pkgs.lib.optionalAttrs (ah-migrate != null) {
+      inherit ah-migrate;
     };
 
 in

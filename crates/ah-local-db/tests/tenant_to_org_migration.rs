@@ -116,6 +116,26 @@ const POSTGRES_RENAMED_TABLES: &[&str] = &[
     "workspaces",
 ];
 
+const POSTGRES_HOSTED_PARITY_TABLES: &[&str] = &[
+    "channel_secrets",
+    "channels",
+    "scheduled_task_run_extras",
+    "scheduled_task_runs",
+    "scheduled_tasks",
+    "scheduled_tasks_wakeup_signals",
+    "tenant_data_keys",
+];
+
+const POSTGRES_HOSTED_TEAM_SCOPE_INDEXES: &[&str] = &[
+    "idx_drafts_team",
+    "idx_issued_svids_team",
+    "idx_repos_team",
+    "idx_sessions_team",
+    "idx_starting_points_team",
+    "idx_tasks_team",
+    "idx_workspaces_team",
+];
+
 struct TestLog {
     path: PathBuf,
     file: File,
@@ -622,9 +642,13 @@ async fn assert_current_postgres_schema(pool: &AnyPool) {
     .fetch_all(pool)
     .await
     .expect("inspect PostgreSQL legacy isolation columns");
-    assert!(
-        legacy_columns.is_empty(),
-        "current PostgreSQL schema retained tenant_id columns: {legacy_columns:?}"
+    assert_eq!(
+        legacy_columns,
+        POSTGRES_HOSTED_PARITY_TABLES
+            .iter()
+            .map(|table| ((*table).to_string(), "tenant_id".to_string()))
+            .collect::<Vec<_>>(),
+        "only the hosted rolling-compatibility catalog may retain tenant_id columns"
     );
 
     for table in POSTGRES_RENAMED_TABLES {
@@ -737,19 +761,26 @@ async fn assert_cloned_postgres_tenant_keys(pool: &sqlx::PgPool) {
             "SELECT substring(pg_get_indexdef(index_record.indexrelid) FROM ' ON .*') \
              FROM pg_index index_record \
              JOIN pg_class table_class ON table_class.oid = index_record.indrelid \
+             JOIN pg_class index_class ON index_class.oid = index_record.indexrelid \
              JOIN pg_namespace namespace_record ON namespace_record.oid = table_class.relnamespace \
              JOIN pg_attribute org_column \
                ON org_column.attrelid = table_class.oid \
               AND org_column.attname = 'org_id' \
              WHERE namespace_record.nspname = current_schema() \
                AND table_class.relname = $1 \
+               AND index_class.relname <> ALL($2) \
                AND org_column.attnum = ANY(index_record.indkey) \
                AND index_record.indexprs IS NULL",
         )
         .bind(table)
+        .bind(POSTGRES_HOSTED_TEAM_SCOPE_INDEXES)
         .fetch_all(pool)
         .await
         .unwrap_or_else(|error| panic!("inspect {table} org indexes: {error}"));
+        // Current-serving schema-only preparation also installs product-owned
+        // team-scope indexes. They are independent additive indexes, not clones
+        // of a released tenant-key index, so exclude them from this exact
+        // tenant/org clone comparison.
         org_indexes.sort();
         assert_eq!(
             org_indexes, tenant_indexes,

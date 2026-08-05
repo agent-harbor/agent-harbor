@@ -1,20 +1,25 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Placeholder-dialect portability for the durable-HA stores.
+//! Placeholder-dialect portability for shared SQLite/PostgreSQL stores.
 //!
-//! All durable-HA stores ([`crate::instance_leases`], [`crate::shards`],
+//! Durable-HA stores ([`crate::instance_leases`], [`crate::shards`],
 //! [`crate::operations`], [`crate::executor_epoch`], [`crate::executor_gateways`],
 //! [`crate::commands`], [`crate::command_journal`], [`crate::session_events`],
-//! [`crate::team_membership`]) run the **same SQL** over an [`sqlx::AnyPool`]
-//! that may be backed by SQLite (local single-node) or PostgreSQL (HA fleet).
+//! [`crate::team_membership`]), [`crate::scheduled_tasks`], and downstream
+//! channel/DEK plus scheduled-task runtime stores run the **same SQL** over an
+//! [`sqlx::AnyPool`] that may be backed by SQLite (local single-node) or
+//! PostgreSQL (HA fleet).
 //!
 //! They are authored with SQLite-style `?` positional placeholders. sqlx 0.8's
 //! `Any` driver forwards the query string **verbatim** to the backend — it does
 //! not translate placeholders — so a `?`-bearing statement that works on SQLite
 //! fails on PostgreSQL with `syntax error at or near ","`, because PostgreSQL
 //! requires ordinal `$1, $2, …` placeholders. SQLite accepts only `?`. There is
-//! no single literal that both backends accept.
+//! no single literal that both backends accept. The complete caller audit is
+//! therefore broader than the original durable-HA module list: every shared
+//! store query containing a bind placeholder must pass through [`portable`] or
+//! [`portable_conn`].
 //!
 //! [`portable`] is the single centralized fix: it rewrites `?` → `$1, $2, …`
 //! (in left-to-right order) **only when the pool is PostgreSQL**, leaving the
@@ -34,10 +39,10 @@ use crate::db_time::{backend_is_postgres, conn_is_postgres};
 /// Rewrite SQLite-style `?` positional placeholders into PostgreSQL-style
 /// `$1, $2, …` ordinal placeholders, numbered in left-to-right order.
 ///
-/// The durable-HA stores never embed a literal `?` inside a SQL string literal
-/// (verified by audit), so every `?` in the input is a bind placeholder and a
-/// plain scan is correct. The `n`-th `?` (1-based) becomes `$n`, matching the
-/// positional bind order both dialects use, so callers do not reorder `.bind`s.
+/// The audited shared stores never embed a literal `?` inside a SQL string
+/// literal, so every `?` in the input is a bind placeholder and a plain scan is
+/// correct. The `n`-th `?` (1-based) becomes `$n`, matching the positional bind
+/// order both dialects use, so callers do not reorder `.bind`s.
 pub fn to_pg_placeholders(sql: &str) -> String {
     use std::fmt::Write as _;
     // Pre-size: each `?` (1 byte) becomes at most `$<n>` — a few extra bytes.
@@ -58,10 +63,10 @@ pub fn to_pg_placeholders(sql: &str) -> String {
 /// Return `sql` adapted to the pool's backend dialect: unchanged for SQLite,
 /// with `?`→`$n` placeholder rewriting for PostgreSQL.
 ///
-/// This is the single point every durable-HA store routes its query strings
-/// through so the same SQL is portable across both backends the `Any` pool can
-/// be wired to. Detects the backend via [`backend_is_postgres`] (a live
-/// `backend_name()` probe), the same mechanism [`crate::db_time`] uses.
+/// This is the single point every shared SQLite/PostgreSQL store routes its
+/// query strings through so the same SQL is portable across both backends the
+/// `Any` pool can be wired to. Detects the backend via [`backend_is_postgres`]
+/// (a live `backend_name()` probe), the same mechanism [`crate::db_time`] uses.
 pub fn portable(
     pool: &AnyPool,
     sql: &str,

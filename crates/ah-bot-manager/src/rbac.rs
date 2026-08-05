@@ -26,7 +26,7 @@
 //! Backed by the cheap `org_id+workspace_id+channel_type` index
 //! installed by the M7 Slice 1 migration.
 
-use ah_local_db::Database;
+use ah_local_db::{Database, dialect::portable};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -100,12 +100,16 @@ impl ChatRbacStore {
     pub async fn insert(&self, m: NewRbacMapping) -> Result<RbacMapping, ChatRbacError> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             INSERT INTO chat_rbac_mappings
                 (org_id, workspace_id, channel_type, platform_role,
                  ah_workspace_role, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             "#,
+            )
+            .await?,
         )
         .bind(&m.org_id)
         .bind(m.workspace_id.as_deref())
@@ -121,7 +125,9 @@ impl ChatRbacStore {
         // (`ChatBindingStore::upsert`, etc.) to dodge AnyPool's
         // backend-specific last_insert_id semantics.
         let row = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             SELECT id, org_id, workspace_id, channel_type, platform_role,
                    ah_workspace_role, created_at
             FROM chat_rbac_mappings
@@ -134,6 +140,8 @@ impl ChatRbacStore {
             ORDER BY id DESC
             LIMIT 1
             "#,
+            )
+            .await?,
         )
         .bind(&m.org_id)
         .bind(m.workspace_id.as_deref())
@@ -150,10 +158,12 @@ impl ChatRbacStore {
     /// Delete a mapping by primary key.  Returns [`ChatRbacError::NotFound`]
     /// when no row with `id` exists.
     pub async fn delete(&self, id: i64) -> Result<(), ChatRbacError> {
-        let res = sqlx::query("DELETE FROM chat_rbac_mappings WHERE id = ?")
-            .bind(id)
-            .execute(self.db.pool())
-            .await?;
+        let sql = portable(
+            self.db.pool(),
+            "DELETE FROM chat_rbac_mappings WHERE id = ?",
+        )
+        .await?;
+        let res = sqlx::query(&sql).bind(id).execute(self.db.pool()).await?;
         if res.rows_affected() == 0 {
             return Err(ChatRbacError::NotFound(id));
         }
@@ -163,12 +173,16 @@ impl ChatRbacStore {
     /// Fetch one mapping row by primary key.
     pub async fn get_by_id(&self, id: i64) -> Result<Option<RbacMapping>, ChatRbacError> {
         let row = sqlx::query(
-            r#"
+            &portable(
+                self.db.pool(),
+                r#"
             SELECT id, org_id, workspace_id, channel_type, platform_role,
                    ah_workspace_role, created_at
             FROM chat_rbac_mappings
             WHERE id = ?
             "#,
+            )
+            .await?,
         )
         .bind(id)
         .fetch_optional(self.db.pool())
@@ -202,7 +216,9 @@ impl ChatRbacStore {
         let rows = if let Some(ws) = workspace_id {
             if let Some(ct) = channel_type {
                 sqlx::query(
-                    r#"
+                    &portable(
+                        self.db.pool(),
+                        r#"
                     SELECT id, org_id, workspace_id, channel_type, platform_role,
                            ah_workspace_role, created_at
                     FROM chat_rbac_mappings
@@ -211,6 +227,8 @@ impl ChatRbacStore {
                       AND channel_type = ?
                     ORDER BY id ASC
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(org_id)
                 .bind(ws)
@@ -219,7 +237,9 @@ impl ChatRbacStore {
                 .await?
             } else {
                 sqlx::query(
-                    r#"
+                    &portable(
+                        self.db.pool(),
+                        r#"
                     SELECT id, org_id, workspace_id, channel_type, platform_role,
                            ah_workspace_role, created_at
                     FROM chat_rbac_mappings
@@ -227,6 +247,8 @@ impl ChatRbacStore {
                       AND (workspace_id = ? OR workspace_id IS NULL)
                     ORDER BY id ASC
                     "#,
+                    )
+                    .await?,
                 )
                 .bind(org_id)
                 .bind(ws)
@@ -235,7 +257,9 @@ impl ChatRbacStore {
             }
         } else if let Some(ct) = channel_type {
             sqlx::query(
-                r#"
+                &portable(
+                    self.db.pool(),
+                    r#"
                 SELECT id, org_id, workspace_id, channel_type, platform_role,
                        ah_workspace_role, created_at
                 FROM chat_rbac_mappings
@@ -244,6 +268,8 @@ impl ChatRbacStore {
                   AND channel_type = ?
                 ORDER BY id ASC
                 "#,
+                )
+                .await?,
             )
             .bind(org_id)
             .bind(ct)
@@ -251,7 +277,9 @@ impl ChatRbacStore {
             .await?
         } else {
             sqlx::query(
-                r#"
+                &portable(
+                    self.db.pool(),
+                    r#"
                 SELECT id, org_id, workspace_id, channel_type, platform_role,
                        ah_workspace_role, created_at
                 FROM chat_rbac_mappings
@@ -259,6 +287,8 @@ impl ChatRbacStore {
                   AND workspace_id IS NULL
                 ORDER BY id ASC
                 "#,
+                )
+                .await?,
             )
             .bind(org_id)
             .fetch_all(self.db.pool())

@@ -1279,6 +1279,9 @@ async fn hosted_identity_fixtures_are_explicitly_gated() {
             enabled: true,
             local_identity_fixtures_enabled: false,
             billing_service_url: None,
+            serving_database_url: Some("sqlite::memory:".to_string()),
+            worker_database_url: Some("sqlite::memory:".to_string()),
+            maintenance_database_url: Some("sqlite::memory:".to_string()),
             sso_secrets_kek: Some((vec![0x42u8; 32], "readiness-test-kek".to_string())),
             ..Default::default()
         },
@@ -1317,6 +1320,9 @@ async fn hosted_production_requires_jwt_issuer_and_audience() {
                 enabled: true,
                 local_identity_fixtures_enabled: false,
                 billing_service_url: None,
+                serving_database_url: Some("postgres://u:p@localhost/db".to_string()),
+                worker_database_url: Some("postgres://worker:p@localhost/db".to_string()),
+                maintenance_database_url: Some("postgres://jit:p@localhost/db".to_string()),
                 sso_secrets_kek: Some((vec![0x42u8; 32], "readiness-test-kek".to_string())),
                 ..Default::default()
             },

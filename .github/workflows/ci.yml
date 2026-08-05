@@ -311,6 +311,16 @@ jobs:
         env:
           AH_REQUIRE_PLATFORM: '1'
 
+      # OT8/product integration: exercise the one-shot product+platform
+      # migrator and the DDL-free ah-rest-server prepared-serving path under the
+      # same required private-platform checkout. The target provisions its own
+      # PostgreSQL 16 and every selected PG test is fail-not-skip.
+      - name: Run hosted migration/serving split against real Postgres
+        run: just test-hosted-serving-split-pg
+
+      - name: Validate hosted credential-split NixOS units
+        run: just test-hosted-credential-split-nix
+
   # Gate job: single stable check name for branch protection.
   # Adding or removing test shards only requires changing LINUX_SHARDS above;
   # no branch-protection update is needed because this job name never changes.

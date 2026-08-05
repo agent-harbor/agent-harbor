@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: OT1–OT7 are complete. OT8 implements the additive PostgreSQL expand side of the already-deployed tenants-to-orgs boundary. Finish automated review, land the dedicated migration-role invocation and restricted serving-DSN deployment gate, execute exact pinned old/current binaries during the serial production rollout, and retain the dual schema until rollback is retired. Contract cleanup is a separate later change and must not run during the mixed-version window.
+  :next_steps: OT1–OT7 are complete. OT8's product-owned one-shot migrator, 13-relation hosted parity catalog, and exact binding/room/RBAC/message/JTI/recording PostgreSQL store proof are implemented; merged platform revision 5f94e0cb supplies pre-rename auth compatibility. This credential split is a fail-closed foundation, not functional hosted parity, and this slice is not deployable. Next establish transaction-local org context on every request-role product transaction exclusively through the required HMAC-verifying SECURITY DEFINER setter (never raw request/worker SET LOCAL) and complete forced-RLS/request grants across the product catalog; then land direct worker grants and explicit cross-org worker policies for the audited 19 RLS relations plus three justified non-RLS relations. The pinned platform migration currently grants cross-org worker policy only for commands; the 19-relation product test fixture expresses the intended follow-up contract, not current migration output. Finish PostgreSQL dialect coverage for the remaining WebUI stores and delegated-agent/chat-install parity; repin/review the platform revision and rerun the full restricted-role gate without permission, missing-relation, or detached-task errors. Integrate the explicit migration phase and disjoint request/worker/maintenance credentials only after those blockers close. Execute exact pinned old/current binaries during the serial rollout and retain the dual schema until rollback is retired.
   :last_updated: 2026-08-05
   :current_milestone: OT8 (in progress)
   :executive_summary: Make teams a first-class intra-org owner of workspaces/dashboards/sessions via a nullable team_id sub-scope (org stays the RLS boundary); TeamContext plumbing, active-team dashboards, org/team executors, team membership+roles, config org/team tier split, and commercial team-management WebUI. OT1–OT7 required no data migration; OT8 adds deployed-schema compatibility for the earlier tenant-to-org rename.
@@ -305,7 +305,7 @@
       status: passing
       file: crates/ah-rest-server/src/handlers/vm_sessions.rs
     - test_name: rest_server_agent_execution_routes_stay_reachable
-      description: Real forced-RLS PostgreSQL and hosted-cookie production routing enforce selected-team ownership for detail/raw/SSE/WebSocket session resources using Axum's canonical decoded route id; a `%2D` alias cannot cross from selected Alpha to a Beta-owned id but remains fully interactive for selected Beta, while encoded slash/dot/unreserved, double-encoded, malformed-percent, invalid-UTF-8, method, query, and trailing-slash controls preserve gate/handler agreement. The same gate rejects a same-org nonmember team selection, preserves authorized same-org/cross-org access, and reserves team_id NULL sessions for org owners/operators.
+      description: Real forced-RLS PostgreSQL and hosted-cookie production routing enforce selected-team ownership for detail/raw/SSE/WebSocket session resources using Axum's canonical decoded route id; a `%2D` alias cannot cross from selected Alpha to a Beta-owned id but remains fully interactive for selected Beta, while encoded slash/dot/unreserved, double-encoded, malformed-percent, invalid-UTF-8, method, query, and trailing-slash controls preserve gate/handler agreement. The same gate rejects a same-org nonmember team selection, preserves authorized same-org/cross-org access, and reserves team_id NULL sessions for org owners/operators. It now also proves this route contract remains reachable when the exact pre-rename product manifest is followed only by schema-only product expansion and current platform preparation, without recording full-current product metadata.
       status: passing (includes production-CSR Chromium observation)
       file: crates/ah-rest-server/tests/hosted_boot_pg.rs
 
@@ -491,6 +491,72 @@
       upgrade. After the serving fleet is current, it records the exact released
       rename checksum without executing its destructive SQL, applies later
       migrations, and retains the dual schema for rollback.
+    - [X] Add the product =ah-migrate= one-shot and make real-hosted serving
+      consume only distinct request, tenant-global worker, and maintenance/JIT
+      URLs through the
+      platform's prepared-serving API. The generic NixOS module requires
+      disjoint migration/serving EnvironmentFiles, a value-free allowlist
+      preflight, and an explicit =schema-only-expansion= or =full-current=
+      phase; migration/preflight failure blocks serving. The serving startup
+      path connects to the existing product catalog without running product or
+      platform DDL and rejects missing restricted URLs before dependencies open.
+    - [X] Make current platform auth compatible with the exact pre-rename users
+      shape during =schema-only-expansion=. Merged platform revision
+      =5f94e0cb75064a2e54505a3a3a5e2783e505fcfb= accepts the durable mixed-version
+      shape, and the full hosted agent-route acceptance now passes without
+      recording full-current product metadata.
+    - [X] Prepare every product-owned additive object needed by the current
+      serving binaries while leaving the exact old manifest restartable:
+      =config_fragments=, =config_files=, =api_keys=, =support_tickets=, the
+      13 hosted parity relations with synchronized tenant/org keys where
+      tenant-scoped: =channels=, =channel_secrets=, =tenant_data_keys=,
+      =channel_messages=, =chat_user_bindings=, =chat_room_bindings=,
+      =chat_rbac_mappings=, =start_token_uses=, =recordings_index=,
+      =scheduled_tasks=, =scheduled_task_runs=,
+      =scheduled_task_run_extras=, and =scheduled_tasks_wakeup_signals=;
+      all current product-owned =team_id= columns/indexes, issued-SVID scope,
+      and nullable org-level instance leases. Structural fingerprints
+      authenticate the exact legacy and fully prepared catalogs; partial or
+      hostile complete shapes fail atomically under the same migration lock.
+    - [X] Restore PostgreSQL query parity for the stores exercised by this
+      slice: channel registry/DEK; user/room/RBAC bindings; channel messages;
+      start-token JTI replay defense; recording index; scheduled-task runtime;
+      AuditEventStore; and the production =ah-admin-api= queries. Mandatory
+      owner-level PostgreSQL tests exercise those exact operations, including
+      delivery-failure updates, cross-org admin denial, and support persistence.
+      This does not claim complete product/WebUI store parity; untouched stores
+      such as RepositoryCatalog remain part of the next hosted-portability
+      milestone.
+    - [ ] Complete the platform security follow-up before deployment. The
+      product must first establish transaction-local org context for every
+      request-role product query exclusively through the platform-required
+      HMAC-verifying SECURITY DEFINER setter; raw request/worker SET LOCAL is
+      not an acceptable context-installation path. Without that context, FORCE
+      RLS correctly returns no rows. Then add catalog-guarded ENABLE/FORCE RLS, request DML/sequence
+      grants, and =ah_tenant_isolation= policies across every tenant-scoped
+      product relation, including =api_keys= and =support_tickets=. Add direct
+      worker grants plus an explicit permissive ALL policy for the audited 19
+      tenant-global worker relations: =channels=, =channel_secrets=,
+      =tenant_data_keys=, =channel_messages=, =chat_user_bindings=,
+      =chat_room_bindings=, =chat_rbac_mappings=, the four scheduled-task
+      relations, =sessions=, =tasks=, =task_launch_params=, =starting_points=,
+      =config_fragments=, =config_files=, =hosted_executor_assignments=, and
+      =commands=. Grant the worker directly on the three intentionally non-RLS
+      relations =session_events=, =recordings_index=, and =start_token_uses=.
+      The pinned platform migration currently supplies cross-org worker policy
+      only for =commands=; the 19-relation integration-test policy fixture is
+      the intended follow-up contract, not current platform migration output.
+      Repin the merged platform revision and prove distinct direct restricted
+      logins with no owner hop or accepted background error logs.
+    - [ ] Complete remaining real-hosted catalog/runtime parity. PostgreSQL
+      still lacks delegated-agent audit tables and chat-install/project/webhook
+      relations used by global GitHub, WhatsApp, auto-approval, and optional-install
+      supervisors. Real-hosted now keeps the GitHub, WhatsApp, and auto-approval
+      loops disabled, and the server owns/aborts every product task handle it
+      starts (including scheduled and branch-maintenance workers); this is
+      fail-closed foundation, not supervisor parity. Keep the remaining loops
+      unavailable until their schemas, policies, and store dialects land, and
+      close the pinned platform cell's separately owned sweeper teardown gaps.
     - [ ] Production evidence: invoke schema-only expansion from a dedicated
       migration unit/role, remove migration credentials and auto-migration from
       serving processes, and execute the exact pinned pre-rename and current
@@ -507,16 +573,60 @@
 *** Verification
     - test_name: postgres_additive_org_expansion_supports_mixed_serving_versions
       description: Mandatory ephemeral PostgreSQL proves concurrent/repeated schema-only expansion, absent rename metadata and restart by the exact pre-rename embedded migration manifest, all dual roots/columns, one-to-one indexes/FKs, nested bidirectional root and child writes including nullable executor gateways, explicit nil/non-nil mismatch rejection without mutation, immutable history, no drops, then the full current migration path with exact rename metadata and later migrations. Exact historical serving binaries remain a production evidence item.
-      status: passing
+      status: pending dedicated post-fix tenant_to_org_migration rerun
       file: crates/ah-local-db/tests/tenant_to_org_migration.rs
     - test_name: postgres_additive_org_expansion_rejects_hostile_states_without_partial_mutation
       description: Mandatory ephemeral PostgreSQL corrupts an immutable checksum; released root, column type/default, index, and FK shapes; partial-column/root and divergent-root states; and expanded function body/owner/PUBLIC ACL, trigger, check, index, and FK definitions. Every expansion fails closed without repair or metadata advancement.
-      status: passing
+      status: pending dedicated post-fix tenant_to_org_migration rerun
       file: crates/ah-local-db/tests/tenant_to_org_migration.rs
     - test_name: postgres_additive_org_expansion_preserves_platform_first_without_product_metadata
       description: Mandatory ephemeral PostgreSQL proves a platform-first isolation root with no product migration metadata or compatibility columns remains non-mutating, while an unauthenticated product tenant_id column fails closed unchanged.
-      status: passing
+      status: pending dedicated post-fix tenant_to_org_migration rerun
       file: crates/ah-local-db/tests/tenant_to_org_migration.rs
+    - test_name: migrator_schema_only_preserves_old_manifest_and_prepares_platform_catalog
+      description: The canonical real-PostgreSQL hosted-serving-split gate applies the exact pre-rename product manifest, runs the explicit schema-only product expansion followed by platform catalog preparation, retries schema-only after platform RLS/grant changes, proves all product-owned additive tables/team scopes and absent later metadata, restarts the exact old manifest, and verifies that the privileged product pool retained no backend.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_full_current_is_explicit_and_records_rename
+      description: The same mandatory ephemeral-PostgreSQL gate proves that only the explicit full-current phase records the released rename and applies later product migrations, followed by platform preparation with no retained privileged product backend.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_full_current_accepts_authentic_current_pre_parity_catalog
+      description: Mandatory real PostgreSQL advances the exact current catalog through 20260728000002, requires all 13 hosted parity relations afterward, and executes current ChatBindingStore delivery updates, room/RBAC/message stores, JTI first-use/replay, and recording-index insert/high-water/finalize/read operations.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_failure_closes_privileged_pool_and_does_not_prepare_platform
+      description: A hostile authenticated product catalog fails closed before platform preparation and still leaves no privileged product backend; absence of PostgreSQL is a test failure, never a passing skip.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_hostile_partial_additive_shape_rolls_back_org_expansion_and_platform_preparation
+      description: A partial product-owned additive relation with an unknown shape is refused inside the compatibility transaction; the org expansion rolls back, no sibling additive objects appear, platform preparation does not run, and no privileged backend remains.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_hostile_complete_additive_shape_blocks_full_current_without_partial_metadata
+      description: After an authentic schema-only catalog and platform preparation, a structural mutation to the complete api_keys catalog makes full-current fail closed before recording the rename or any later migration; the hostile shape is neither repaired nor partially advanced.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed
+      description: Mandatory PostgreSQL (absence is a failure) exercises the complete admin/WebUI AnyPool lifecycle: tenant list/detail/dynamic update, quotas, usage, audit, API-key mint/auth/list/revoke, portal tenant/usage/quotas, support persistence, and a cross-org revoke denial that leaves the other org's key valid. Broader package coverage remains a separate regression gate.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
+      file: crates/ah-admin-api/tests/hosted_portal_pg.rs
+    - test_name: real_hosted_background_worker_is_distinct_fail_closed_and_cross_org
+      description: Mandatory PostgreSQL rejects a missing worker URL, a request-principal alias, a missing explicit worker policy, and a missing direct non-RLS grant before tasks start; the exact direct restricted worker then performs cross-org channel and due-schedule scans. The 19-policy fixture is an intended contract, not current platform migration output.
+      status: passing (canonical real-PostgreSQL hosted-serving-split rerun; 7/7 REST tests, zero skipped/ignored, no post-teardown worker-role reconnect)
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+    - test_name: server_product_background_task_ownership
+      description: Focused lifecycle regressions prove normal Server drop and refused boot abort dependency-owned tasks, exact local/configured branch task-handle sets finish after drop, background children receive only the worker DSN, and strict real-hosted disables the unported GitHub, WhatsApp, and auto-approval loops without changing non-hosted behavior.
+      status: passing (7/7 focused tests; zero failed/ignored among selected tests)
+      file: crates/ah-rest-server/src/server.rs
+    - test_name: hosted_credential_split_nix
+      description: Pure Nix evaluation proves disjoint migration and serving EnvironmentFiles, required preflight ordering, three restricted serving DSNs, and absence of runtime secret paths from restart triggers.
+      status: passing (=just test-hosted-credential-split-nix= returned =ok=)
+      file: nix-shell-tests/access-point-credential-split.nix
+    - test_name: nix_build_ah_migrate
+      description: The actual flake package realizes the offline release ah-migrate binary from the tracked workspace source and locked dependencies.
+      status: passing (=nix build .#ah-migrate --no-link --print-out-paths= produced =/nix/store/ixj6iraqgs2270qza9dxwjcq5rz07vxw-ah-migrate-0.1.0=)
+      file: nix/packages.nix
 
 * References
   - [[file:Organizations-and-Teams.md][Organizations-and-Teams.md]] — the design + Implementation Scope this plan executes
