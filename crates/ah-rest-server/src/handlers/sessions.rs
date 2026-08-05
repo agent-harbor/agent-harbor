@@ -22,7 +22,7 @@ use crate::error::ServerError;
 use crate::handlers::agentfs::{require_agentfs_branch_access, require_agentfs_snapshot_access};
 use crate::handlers::file_content::raw_file_response;
 use crate::handlers::tasks::validate_workspace_path;
-use crate::middleware::tenant::AuthenticatedTenantPrincipal;
+use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::models::{InternalSession, sort_sessions_newest_first};
 use crate::state::AppState;
 use ah_core::AgentType as CoreAgentType;
@@ -159,6 +159,41 @@ fn org_level_session_role_allowed(principal: &AuthenticatedTenantPrincipal) -> b
     }
 }
 
+/// Resolve custom organization roles against the same merged org context used
+/// by share and steering authorization.
+///
+/// Hosted installations can name their operator role `founder`, `maintainer`,
+/// or another project-specific identifier. The compatibility principal stores
+/// only that name, so hard-coding canonical role strings would deny an
+/// authenticated wildcard or `task.steer` holder after they created an
+/// org-level session. Canonical roles and non-JWT deployments retain their
+/// existing fast path; custom JWT roles must be bound by the authoritative org
+/// configuration and resolve to a role that may operate/mint shares.
+async fn org_level_session_authorized(
+    state: &AppState,
+    principal: &AuthenticatedTenantPrincipal,
+    request_principal: &RequestPrincipal,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<bool> {
+    if org_level_session_role_allowed(principal) {
+        return Ok(true);
+    }
+    let Some(claims) = request_principal.0.as_ref() else {
+        return Ok(false);
+    };
+
+    let session = require_tenant_session(state, tenant_ctx, session_id).await?;
+    let workspace_root = FsPath::new(session.session.workspace.mount_path.as_str());
+    let project = claims.project_id.as_deref();
+    let (role, authority) = state
+        .grantee_resolver
+        .resolve(Some(claims), tenant_ctx, project, Some(workspace_root))
+        .await;
+
+    Ok(role.can_mint_share() && authority.authenticated && authority.bound_identity)
+}
+
 /// Extract the one capability token accepted by a share-aware session route.
 ///
 /// The selected-team middleware runs before handlers. A cross-tenant grantee
@@ -181,7 +216,10 @@ fn session_share_capability_token(
                 | "/api/v1/sessions/:id/files/content/*path"
                 | "/api/v1/sessions/:id/conversation"
                 | "/api/v1/sessions/:id/recording/moments",
-        ) | (&Method::POST, "/api/v1/sessions/:id/recording/seek")
+        ) | (
+            &Method::POST,
+            "/api/v1/sessions/:id/recording/seek" | "/api/v1/sessions/:id/suggestions"
+        )
     );
     if !share_aware {
         return None;
@@ -290,6 +328,7 @@ pub(crate) async fn session_team_scope_middleware(
         .get::<AuthenticatedTenantPrincipal>()
         .cloned()
         .unwrap_or_default();
+    let request_principal = req.extensions().get::<RequestPrincipal>().cloned().unwrap_or_default();
 
     let scope = match state
         .session_store
@@ -330,7 +369,18 @@ pub(crate) async fn session_team_scope_middleware(
         Some(Some(owning_team)) => {
             team_ctx.team().is_some_and(|selected| selected.as_str() == owning_team)
         }
-        Some(None) => org_level_session_role_allowed(&principal),
+        Some(None) => match org_level_session_authorized(
+            &state,
+            &principal,
+            &request_principal,
+            &tenant_ctx,
+            &session_id,
+        )
+        .await
+        {
+            Ok(authorized) => authorized,
+            Err(error) => return error.into_response(),
+        },
     };
     if !authorized {
         tracing::warn!(
@@ -9194,6 +9244,7 @@ mod tests {
             (Method::GET, "/api/v1/sessions/:id/conversation"),
             (Method::GET, "/api/v1/sessions/:id/recording/moments"),
             (Method::POST, "/api/v1/sessions/:id/recording/seek"),
+            (Method::POST, "/api/v1/sessions/:id/suggestions"),
         ] {
             assert_eq!(
                 session_share_capability_token(&method, path, Some("st=grant%2Dtoken")).as_deref(),
@@ -9208,6 +9259,7 @@ mod tests {
             (Method::GET, "/api/v1/sessions/:id/recording/history"),
             (Method::GET, "/api/v1/sessions/:id/terminal"),
             (Method::POST, "/api/v1/sessions/:id/diff"),
+            (Method::GET, "/api/v1/sessions/:id/suggestions"),
             (Method::GET, "/api/v1/sessions/:id/recording/seek"),
         ] {
             assert_eq!(
