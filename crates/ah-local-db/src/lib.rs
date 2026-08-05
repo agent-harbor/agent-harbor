@@ -31,6 +31,7 @@ pub mod migrations;
 pub mod models;
 pub mod operations;
 pub mod org_cell_directory;
+mod org_schema_compatibility;
 pub mod pending_drafts;
 pub mod placement;
 pub mod quarantine;
@@ -49,6 +50,8 @@ pub mod team_members;
 pub mod team_membership;
 pub mod tenant;
 pub mod vm_lifecycle;
+
+pub use org_schema_compatibility::expand_postgres_org_schema;
 
 /// Result type for database operations.
 pub type Result<T> = std::result::Result<T, Error>;
