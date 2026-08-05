@@ -38,6 +38,7 @@ pub enum AgentSoftware {
     /// Sourcegraph Amp Code agent
     Amp,
     /// AntiGravity CLI agent
+    #[cfg_attr(feature = "clap", value(name = "agy", alias = "anti-gravity"))]
     AntiGravity,
     /// Antigravity GUI launcher agent
     Antigravity,
@@ -867,8 +868,20 @@ impl AgentSoftware {
             ProviderHost::new("api.githubcopilot.com", TestOnly),
             ProviderHost::new("api.openai.com", TestOnly),
         ];
-        const ANTIGRAVITY: &[ProviderHost] =
-            &[ProviderHost::new("antigravity.googleapis.com", Prod)];
+        // agy is a Cloud Code client. Stable and daily builds use the public
+        // Cloud Code frontends, while business accounts use the Business AI
+        // Code service. OAuth and user-info traffic must be observable but
+        // never redirected to a caller-provided inference backend. The CLI
+        // initializes its Unleash feature catalog before Cloud Code; that host
+        // is likewise forward-only outside explicitly hermetic test routing.
+        const ANTIGRAVITY: &[ProviderHost] = &[
+            ProviderHost::new("cloudcode-pa.googleapis.com", Prod),
+            ProviderHost::new("daily-cloudcode-pa.googleapis.com", Prod),
+            ProviderHost::new("businessaicode.googleapis.com", Prod),
+            ProviderHost::forward_only("antigravity-unleash.goog", Prod),
+            ProviderHost::forward_only("oauth2.googleapis.com", Prod),
+            ProviderHost::forward_only("www.googleapis.com", Prod),
+        ];
 
         match self {
             AgentSoftware::Claude => ProviderModel::HostedSubscription { hosts: CLAUDE },
@@ -904,7 +917,6 @@ impl AgentSoftware {
             AgentSoftware::Opencode,
             AgentSoftware::Goose,
             AgentSoftware::Grok,
-            AgentSoftware::AntiGravity,
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
@@ -1930,6 +1942,17 @@ mod tests {
             host_names(AgentSoftware::Copilot.provider_model().connect_redirect_hosts()),
             vec!["api.githubcopilot.com", "api.openai.com"]
         );
+        assert_eq!(
+            host_names(AgentSoftware::AntiGravity.provider_model().connect_redirect_hosts()),
+            vec![
+                "cloudcode-pa.googleapis.com",
+                "daily-cloudcode-pa.googleapis.com",
+                "businessaicode.googleapis.com",
+                "antigravity-unleash.goog",
+                "oauth2.googleapis.com",
+                "www.googleapis.com",
+            ]
+        );
     }
 
     #[test]
@@ -2006,6 +2029,17 @@ mod tests {
             prod_host_names(&AgentSoftware::Copilot.provider_model()),
             Vec::<&str>::new()
         );
+        assert_eq!(
+            prod_host_names(&AgentSoftware::AntiGravity.provider_model()),
+            vec![
+                "cloudcode-pa.googleapis.com",
+                "daily-cloudcode-pa.googleapis.com",
+                "businessaicode.googleapis.com",
+                "antigravity-unleash.goog",
+                "oauth2.googleapis.com",
+                "www.googleapis.com",
+            ]
+        );
     }
 
     #[test]
@@ -2026,6 +2060,88 @@ mod tests {
                 .expect("inference host present");
             assert!(!h.forward_only, "{host} must be backend-serviced");
         }
+    }
+
+    #[test]
+    fn provider_model_antigravity_auth_hosts_are_forward_only() {
+        let antigravity = AgentSoftware::AntiGravity.provider_model();
+        for host in [
+            "antigravity-unleash.goog",
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+        ] {
+            let provider_host = antigravity
+                .connect_redirect_hosts()
+                .iter()
+                .find(|provider_host| provider_host.host == host)
+                .expect("AntiGravity auth host present");
+            assert!(provider_host.forward_only, "{host} must be forward-only");
+        }
+        for host in [
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "businessaicode.googleapis.com",
+        ] {
+            let provider_host = antigravity
+                .connect_redirect_hosts()
+                .iter()
+                .find(|provider_host| provider_host.host == host)
+                .expect("AntiGravity inference host present");
+            assert!(
+                !provider_host.forward_only,
+                "{host} must be backend-serviced"
+            );
+        }
+    }
+
+    #[test]
+    fn acp_capable_variants_match_the_capability_predicate() {
+        for agent in AgentSoftware::all() {
+            assert_eq!(
+                AgentSoftware::acp_capable_variants().contains(agent),
+                agent.supports_acp(),
+                "ACP registry drifted for {agent:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn antigravity_clap_name_matches_canonical_cli_argument() {
+        use clap::ValueEnum;
+
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-domain-types/agent");
+        std::fs::create_dir_all(&log_dir).expect("create AgentSoftware test log directory");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "antigravity-clap-name-{}-{nonce}.log",
+            std::process::id()
+        ));
+        std::fs::write(
+            &log_path,
+            format!(
+                "canonical={} alias=anti-gravity\n",
+                AgentSoftware::AntiGravity.cli_arg()
+            ),
+        )
+        .expect("write AgentSoftware test log");
+
+        assert_eq!(
+            AgentSoftware::from_str(AgentSoftware::AntiGravity.cli_arg(), false),
+            Ok(AgentSoftware::AntiGravity),
+            "canonical AgentSoftware::cli_arg must parse through clap; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            AgentSoftware::from_str("anti-gravity", false),
+            Ok(AgentSoftware::AntiGravity),
+            "legacy CLI spelling must remain compatible; log={}",
+            log_path.display()
+        );
     }
 
     #[test]

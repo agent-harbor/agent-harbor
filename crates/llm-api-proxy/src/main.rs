@@ -2437,6 +2437,7 @@ async fn run_proxy_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
+    let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
     // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
@@ -2692,6 +2693,7 @@ async fn run_test_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
+    let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
     // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
@@ -3078,6 +3080,179 @@ fn build_amp_scenario_tools(
         scenario_file.display()
     );
     tools
+}
+
+fn antigravity_model(model: &str, display_name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "displayName": display_name,
+        "maxTokens": 1_048_576,
+        "maxOutputTokens": 65_536,
+        "tokenizerType": "LLAMA_WITH_SPECIAL",
+        "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+        "modelProvider": "MODEL_PROVIDER_GOOGLE",
+        "recommended": true,
+    })
+}
+
+/// Model catalog required by agy's bootstrap, planner, and intent classifier.
+/// The auxiliary model IDs are looked up even when the requested/default model
+/// is the deterministic Agent Harbor fixture model.
+fn antigravity_available_models_payload() -> serde_json::Value {
+    serde_json::json!({
+        "models": {
+            "agent-harbor-test": antigravity_model(
+                "MODEL_PLACEHOLDER_M500",
+                "Agent Harbor Test",
+            ),
+            "gemini-2.5-flash-lite": antigravity_model(
+                "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
+                "Gemini 2.5 Flash Lite",
+            ),
+            "gemini-2.5-flash": antigravity_model(
+                "MODEL_GOOGLE_GEMINI_2_5_FLASH",
+                "Gemini 2.5 Flash",
+            ),
+            "gemini-2.5-pro": antigravity_model(
+                "MODEL_GOOGLE_GEMINI_2_5_PRO",
+                "Gemini 2.5 Pro",
+            ),
+        },
+        "defaultAgentModelId": "agent-harbor-test",
+        "agentModelSorts": [{
+            "displayName": "Agent",
+            "groups": [{
+                "displayName": "Models",
+                "modelIds": ["agent-harbor-test"],
+            }],
+        }],
+        "commandModelIds": ["agent-harbor-test"],
+    })
+}
+
+async fn handle_antigravity_load_code_assist() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "currentTier": {
+            "id": "standard-tier",
+            "name": "Gemini Code Assist",
+            "userDefinedCloudaicompanionProject": false,
+            "privacyNotice": {},
+            "usesGcpTos": true,
+        },
+        "allowedTiers": [{
+            "id": "standard-tier",
+            "name": "Gemini Code Assist",
+        }],
+        "cloudaicompanionProject": "agent-harbor-test",
+    }))
+}
+
+async fn handle_antigravity_available_models() -> axum::Json<serde_json::Value> {
+    axum::Json(antigravity_available_models_payload())
+}
+
+async fn handle_antigravity_quota() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({ "buckets": [] }))
+}
+
+async fn handle_antigravity_experiments() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({ "experimentIds": [] }))
+}
+
+async fn handle_antigravity_empty() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({}))
+}
+
+async fn handle_antigravity_userinfo() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "id": "agent-harbor-test",
+        "email": "agent-harbor@example.invalid",
+        "verified_email": true,
+    }))
+}
+
+async fn handle_antigravity_token() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "access_token": "agent-harbor-test-access-token",
+        "expires_in": 3600,
+        "token_type": "Bearer",
+    }))
+}
+
+fn antigravity_unleash_features_payload() -> serde_json::Value {
+    serde_json::json!({
+        "version": 1,
+        "features": [],
+    })
+}
+
+async fn handle_antigravity_unleash_features() -> axum::Json<serde_json::Value> {
+    axum::Json(antigravity_unleash_features_payload())
+}
+
+async fn handle_antigravity_unleash_ack() -> axum::http::StatusCode {
+    axum::http::StatusCode::ACCEPTED
+}
+
+fn add_antigravity_routes(
+    app: Router,
+    proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    event_tx: EventSender,
+) -> Router {
+    app.route(
+        "/v1internal:loadCodeAssist",
+        post(handle_antigravity_load_code_assist),
+    )
+    .route(
+        "/v1internal:retrieveUserQuotaSummary",
+        post(handle_antigravity_quota),
+    )
+    .route(
+        "/v1internal:fetchAvailableModels",
+        post(handle_antigravity_available_models),
+    )
+    .route("/v1internal:fetchUserInfo", post(handle_antigravity_empty))
+    .route(
+        "/v1internal:fetchAdminControls",
+        post(handle_antigravity_empty),
+    )
+    .route(
+        "/v1internal:setUserSettings",
+        post(handle_antigravity_empty),
+    )
+    .route(
+        "/v1internal:listExperiments",
+        post(handle_antigravity_experiments),
+    )
+    .route(
+        "/v1internal:writeTrajectoryAcls",
+        post(handle_antigravity_empty),
+    )
+    .route(
+        "/v1internal:recordCodeAssistMetrics",
+        post(handle_antigravity_empty),
+    )
+    .route(
+        "/v1internal:streamGenerateContent",
+        post(move |headers: HeaderMap, body| {
+            handle_antigravity_stream_generate_content(
+                proxy.clone(),
+                headers,
+                body,
+                event_tx.clone(),
+            )
+        }),
+    )
+    // Auth hosts remain forward-only in production. Hermetic tests explicitly
+    // route them to this backend so fixture credentials cannot reach Google.
+    .route("/token", post(handle_antigravity_token))
+    .route("/oauth2/v2/userinfo", get(handle_antigravity_userinfo))
+    .route(
+        "/api/client/features",
+        get(handle_antigravity_unleash_features),
+    )
+    .route("/api/client/register", post(handle_antigravity_unleash_ack))
+    .route("/api/client/metrics", post(handle_antigravity_unleash_ack))
 }
 
 fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
@@ -4017,6 +4192,45 @@ fn gemini_sse_payload(payload: &serde_json::Value) -> String {
     format!("data: {}\n\n", payload)
 }
 
+#[derive(Clone, Copy)]
+enum GeminiResponseEnvelope {
+    Native,
+    AntiGravityCloudCode,
+}
+
+impl GeminiResponseEnvelope {
+    fn response_payload(self, payload: &serde_json::Value) -> serde_json::Value {
+        match self {
+            Self::Native => payload.clone(),
+            Self::AntiGravityCloudCode => serde_json::json!({
+                "response": payload,
+                "traceId": "",
+                "metadata": {},
+            }),
+        }
+    }
+
+    fn sse_payload(self, payload: &serde_json::Value) -> String {
+        gemini_sse_payload(&self.response_payload(payload))
+    }
+}
+
+fn antigravity_generate_request(
+    body: &serde_json::Value,
+) -> Result<(String, serde_json::Value), &'static str> {
+    let model = body
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .filter(|model| !model.trim().is_empty())
+        .ok_or("missing non-empty `model`")?;
+    let request = body
+        .get("request")
+        .filter(|request| request.is_object())
+        .cloned()
+        .ok_or("missing object-valued `request`")?;
+    Ok((model.to_string(), request))
+}
+
 fn extract_gemini_expected_events(
     payload: &serde_json::Value,
     start_index: usize,
@@ -4397,6 +4611,55 @@ async fn handle_gemini_generate_content(
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
     event_tx: EventSender,
 ) -> Response {
+    handle_gemini_generate_content_inner(
+        proxy,
+        model_method,
+        headers,
+        body,
+        event_tx,
+        GeminiResponseEnvelope::Native,
+    )
+    .await
+}
+
+async fn handle_antigravity_stream_generate_content(
+    proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    headers: HeaderMap,
+    axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
+    event_tx: EventSender,
+) -> Response {
+    let (model, request) = match antigravity_generate_request(&body) {
+        Ok(request) => request,
+        Err(message) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": { "message": message, "status": "INVALID_ARGUMENT" }
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    handle_gemini_generate_content_inner(
+        proxy,
+        format!("{model}:streamGenerateContent"),
+        headers,
+        request,
+        event_tx,
+        GeminiResponseEnvelope::AntiGravityCloudCode,
+    )
+    .await
+}
+
+async fn handle_gemini_generate_content_inner(
+    proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    model_method: String,
+    headers: HeaderMap,
+    body: serde_json::Value,
+    event_tx: EventSender,
+    response_envelope: GeminiResponseEnvelope,
+) -> Response {
     tracing::info!("Received Gemini GenerateContent request");
     let proxy_guard = proxy.read().await;
     let (model, stream_response) = parse_gemini_model_method(&model_method);
@@ -4436,13 +4699,13 @@ async fn handle_gemini_generate_content(
                         ("content-type".to_string(), "text/event-stream".to_string()),
                         ("cache-control".to_string(), "no-cache".to_string()),
                     ]),
-                    sse_data: Some(gemini_sse_payload(&gemini_payload)),
+                    sse_data: Some(response_envelope.sse_payload(&gemini_payload)),
                     serving_credential_account: None,
                 });
             }
             return proxy_response_to_axum_response(ProxyResponse {
                 status: 200,
-                payload: gemini_payload,
+                payload: response_envelope.response_payload(&gemini_payload),
                 headers: std::collections::HashMap::new(),
                 sse_data: None,
                 serving_credential_account: None,
@@ -4480,13 +4743,13 @@ async fn handle_gemini_generate_content(
                         ("content-type".to_string(), "text/event-stream".to_string()),
                         ("cache-control".to_string(), "no-cache".to_string()),
                     ]),
-                    sse_data: Some(gemini_sse_payload(&gemini_payload)),
+                    sse_data: Some(response_envelope.sse_payload(&gemini_payload)),
                     serving_credential_account: None,
                 })
             } else {
                 proxy_response_to_axum_response(ProxyResponse {
                     status: response.status,
-                    payload: gemini_payload,
+                    payload: response_envelope.response_payload(&gemini_payload),
                     headers: std::collections::HashMap::new(),
                     sse_data: None,
                     serving_credential_account: None,
@@ -6754,6 +7017,19 @@ mod tests {
     use tokio::sync::broadcast;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+    fn write_unit_test_log(name: &str, contents: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/llm-api-proxy/main");
+        std::fs::create_dir_all(&dir).expect("create unit-test log directory");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let path = dir.join(format!("{name}-{}-{nonce}.log", std::process::id()));
+        std::fs::write(&path, contents).expect("write unit-test log");
+        path
+    }
+
     #[test]
     fn question_event_from_codex_request_user_input() {
         use llm_api_proxy::notification_socket::question_kinds;
@@ -8706,6 +8982,102 @@ timeline:
         assert_eq!(
             events[1].source_format,
             ah_core::expected_events::ApiFormat::Gemini
+        );
+    }
+
+    #[test]
+    fn antigravity_model_catalog_covers_bootstrap_dependencies() {
+        let payload = antigravity_available_models_payload();
+        let log = write_unit_test_log(
+            "antigravity-model-catalog",
+            &serde_json::to_string_pretty(&payload).expect("serialize model catalog"),
+        );
+        let models = payload["models"]
+            .as_object()
+            .unwrap_or_else(|| panic!("models must be an object; log={}", log.display()));
+
+        for (id, model_enum) in [
+            ("agent-harbor-test", "MODEL_PLACEHOLDER_M500"),
+            (
+                "gemini-2.5-flash-lite",
+                "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
+            ),
+            ("gemini-2.5-flash", "MODEL_GOOGLE_GEMINI_2_5_FLASH"),
+            ("gemini-2.5-pro", "MODEL_GOOGLE_GEMINI_2_5_PRO"),
+        ] {
+            assert_eq!(
+                models.get(id).and_then(|model| model["model"].as_str()),
+                Some(model_enum),
+                "missing model needed by agy's planner/bootstrap: {id}; log={}",
+                log.display()
+            );
+        }
+        assert_eq!(payload["defaultAgentModelId"], "agent-harbor-test");
+        assert_eq!(
+            payload["commandModelIds"],
+            serde_json::json!(["agent-harbor-test"])
+        );
+    }
+
+    #[test]
+    fn antigravity_unleash_fixture_is_a_valid_empty_catalog() {
+        let payload = antigravity_unleash_features_payload();
+        let log = write_unit_test_log(
+            "antigravity-unleash-catalog",
+            &serde_json::to_string_pretty(&payload).expect("serialize Unleash catalog"),
+        );
+
+        assert_eq!(payload["version"], 1, "log={}", log.display());
+        assert_eq!(
+            payload["features"],
+            serde_json::json!([]),
+            "log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn antigravity_cloud_code_request_and_sse_envelope_match_wire_format() {
+        let outer = serde_json::json!({
+            "project": "agent-harbor-test",
+            "request": {
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+            },
+            "model": "agent-harbor-test",
+            "userAgent": "antigravity",
+            "requestType": "agent"
+        });
+        let (model, request) =
+            antigravity_generate_request(&outer).expect("valid Cloud Code request must unwrap");
+        let gemini = serde_json::json!({
+            "candidates": [{
+                "content": {"parts": [{"text": "PROXY_OK"}], "role": "model"},
+                "finishReason": "STOP",
+                "index": 0
+            }]
+        });
+        let sse = GeminiResponseEnvelope::AntiGravityCloudCode.sse_payload(&gemini);
+        let log = write_unit_test_log(
+            "antigravity-cloud-code-wire",
+            &format!("model={model}\nrequest={request}\nresponse={sse}"),
+        );
+        let data = sse
+            .strip_prefix("data: ")
+            .and_then(|data| data.strip_suffix("\n\n"))
+            .unwrap_or_else(|| panic!("invalid SSE framing; log={}", log.display()));
+        let envelope: serde_json::Value = serde_json::from_str(data)
+            .unwrap_or_else(|error| panic!("invalid SSE JSON: {error}; log={}", log.display()));
+
+        assert_eq!(model, "agent-harbor-test");
+        assert_eq!(request["contents"][0]["parts"][0]["text"], "hello");
+        assert_eq!(envelope["response"], gemini);
+        assert_eq!(envelope["traceId"], "");
+        assert_eq!(envelope["metadata"], serde_json::json!({}));
+        assert!(
+            antigravity_generate_request(&serde_json::json!({"model": "agent-harbor-test"}))
+                .is_err(),
+            "missing inner request must be rejected; log={}",
+            log.display()
         );
     }
 

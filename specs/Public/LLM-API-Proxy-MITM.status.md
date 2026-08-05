@@ -7,7 +7,8 @@
 
 - `llm-api-proxy` now has an AH-owned raw TLS MITM library component for redirected HTTPS TCP connections.
 - The listener accepts local TCP, terminates TLS with local CA material, negotiates ALPN for `h2` and `http/1.1`, routes HTTP/1.1 by `Host` and HTTP/2 by `:authority`, forwards to an explicit upstream base URL, and returns the upstream response.
-- Routes now support `HOST=UPSTREAM[,backend=CUSTOM_BACKEND]`. When a custom backend is configured, only known LLM inference endpoints are routed to it; non-LLM and unknown provider traffic is forwarded to the original upstream.
+- Routes now support `HOST=UPSTREAM[,backend=CUSTOM_BACKEND]`. When a custom backend is configured, known LLM inference endpoints and provider bootstrap calls needed to reach inference are routed to it; only inference is recorded, while unrelated and unknown provider traffic is forwarded to the original upstream.
+- Static clients can use the listener as an explicit HTTP CONNECT proxy. Configured provider targets are intercepted; unconfigured targets are relayed as opaque TCP tunnels so unrelated client traffic remains functional without being represented as captured LLM traffic.
 - The raw MITM path accepts HTTP/2 TLS client requests and can forward them to the configured local upstream using the MITM's upstream HTTP client. The focused tests prove client-to-MITM HTTP/2 while the local upstream remains a minimal HTTPS HTTP/1.1 server.
 - Upstream response bodies are relayed as streams for HTTP/1.1 and HTTP/2 downstream clients. HTTP/1.1 downstream responses use chunked transfer encoding; HTTP/2 downstream responses are emitted as data frames.
 - Trust is process-scoped: clients must explicitly trust the configured MITM CA, and the MITM upstream client can be given a separate upstream CA bundle.
@@ -55,6 +56,11 @@
 - `ah-tui::test_grok_monitoring_capability_full` covers Grok Build through the
   direct `ah grok` launcher with transparent request capture, xAI/Grok routes,
   full monitoring capability metadata, and token-bearing `LlmRequest` records.
+- AntiGravity coverage uses its real Cloud Code wire shape, including bootstrap,
+  model catalog, OAuth/user-info, Unleash initialization, wrapped Gemini SSE,
+  and native `write_to_file` execution. Hermetic routes keep synthetic
+  credentials local while the production provider model keeps auth and feature
+  hosts forward-only.
 - `ah-tui::snapshot_indicator_{claude,codex,cursor,gemini,opencode}_agent_start_transparent_request_capture`
   runs the same transparent-capture checks through
   `ah agent record -- ah agent start --agent <agent> ...`, covering the

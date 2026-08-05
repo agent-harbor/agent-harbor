@@ -620,7 +620,6 @@ mod tests {
         );
     }
 
-
     /// Build a throwaway npm install layout: the package's real JS entry plus
     /// the launcher shims npm links into `node_modules/.bin/`. Mirrors the
     /// gemini / qwen / copilot install layouts the version matrix pins.

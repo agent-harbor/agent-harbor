@@ -86,6 +86,7 @@ use crate::sandbox_verification::{SandboxVerificationResult, SandboxVerifier};
 use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilities};
 use crate::test_harness::{TestEvent, TestHarness};
 
+use ah_domain_types::AgentSoftware;
 use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
 
 /// Select a host address that a slirp-backed sandbox can reach. UDP `connect`
@@ -265,6 +266,21 @@ fn matrix_acp_agent_command(agent: AgentType, opencode_config_path: Option<&Path
     }
 }
 
+fn hermetic_antigravity_request_capture_routes(backend: &str) -> String {
+    AgentSoftware::AntiGravity
+        .provider_model()
+        .connect_redirect_hosts()
+        .iter()
+        // The scenario server is the unconditional upstream in hermetic cells.
+        // Using it only as the inference backend would leave any newly added
+        // bootstrap path pointed at Google until the proxy learned to classify
+        // that path, turning a deterministic fixture failure into a firewall
+        // timeout.
+        .map(|provider_host| format!("{}={backend}", provider_host.host))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 /// Execution mode for running scenarios.
 ///
 /// Controls how scenarios are executed in the matrix tests.
@@ -344,7 +360,7 @@ pub struct SandboxedMatrixConfig {
     ///
     /// Components write debug-level logs to files within this directory:
     /// - `mock-agent.log` - Mock agent logs
-    /// - `rest-server.log` - REST server logs (captured stderr)
+    /// - `agent-runtime.log` - `ah agent start` and request-capture logs
     /// - `llm-api-proxy-requests.jsonl` - LLM API Proxy request/response logs
     ///
     /// On test failure, the log directory path is printed for debugging.
@@ -453,7 +469,7 @@ impl SandboxedMatrixConfig {
     ///
     /// When set, each matrix cell creates a subdirectory with debug-level logs:
     /// - `mock-agent.log` - Mock agent logs
-    /// - `rest-server.log` - REST server logs
+    /// - `agent-runtime.log` - `ah agent start` and request-capture logs
     /// - `llm-api-proxy-requests.jsonl` - LLM API Proxy request/response logs
     ///
     /// On test failure, the log directory path is printed for debugging.
@@ -532,7 +548,7 @@ pub struct SandboxedCellResult {
     ///
     /// When set, contains:
     /// - `mock-agent.log` - Mock agent debug logs
-    /// - `rest-server.log` - REST server logs
+    /// - `agent-runtime.log` - `ah agent start` and request-capture logs
     /// - `llm-api-proxy-requests.jsonl` - Request/response logs
     pub log_dir: Option<PathBuf>,
 }
@@ -1998,7 +2014,7 @@ async fn run_scenario_via_rest_api(
     );
 
     // For real agents, we need to spawn the LLM API Proxy first
-    let (mut harness, _proxy_handle) = if agent.requires_proxy() {
+    let (mut harness, mut proxy_orchestrator) = if agent.requires_proxy() {
         info!(
             "Spawning LLM API Proxy with dynamic port for {} agent",
             agent.binary_name()
@@ -2083,6 +2099,7 @@ async fn run_scenario_via_rest_api(
             model: match agent {
                 AgentType::OpenCode => Some(config_gen::OPENCODE_TEST_MODEL_ID.to_string()),
                 AgentType::Grok => Some(config_gen::GROK_TEST_MODEL_ID.to_string()),
+                AgentType::AntiGravity => Some("agent-harbor-test".to_string()),
                 _ => None,
             },
         };
@@ -2096,6 +2113,38 @@ async fn run_scenario_via_rest_api(
             .working_copy_mode(working_copy_mode)
             .snapshot_preference(snapshot_preference.to_vec())
             .llm_provider(llm_provider_config);
+
+        if !agent.supports_acp() {
+            builder = builder.agent_software(
+                AgentSoftware::try_from(agent)
+                    .map_err(anyhow::Error::msg)
+                    .context("map native matrix agent to production software")?,
+            );
+        }
+        if agent == AgentType::AntiGravity {
+            let backend = format!("http://{proxy_host}:{proxy_port}");
+            let request_capture_proxy =
+                crate::workspace_binaries::resolve_or_build_binary("llm-api-proxy")
+                    .context("resolve workspace llm-api-proxy for AntiGravity REST capture")?;
+            builder = builder
+                .agent_env_override("AH_REQUEST_CAPTURE", "required")
+                .agent_env_override("AH_REQUEST_CAPTURE_BACKEND", &backend)
+                .agent_env_override(
+                    "AH_REQUEST_CAPTURE_ROUTES",
+                    hermetic_antigravity_request_capture_routes(&backend),
+                )
+                .agent_env_override("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443")
+                .agent_env_override(
+                    "AH_LLM_API_PROXY_BIN",
+                    request_capture_proxy.to_string_lossy().into_owned(),
+                );
+            if let Some(dir) = log_dir {
+                builder = builder.agent_env_override(
+                    "AH_REQUEST_CAPTURE_OUT_DIR",
+                    dir.to_string_lossy().into_owned(),
+                );
+            }
+        }
 
         // Add commit hash for workspace provisioning (required by TaskExecutor)
         if let Some(hash) = commit_hash {
@@ -2120,7 +2169,10 @@ async fn run_scenario_via_rest_api(
             .build()
             .await
             .context("Failed to build REST task harness for real agent")?;
-        (harness, Some(proxy))
+        // Keep the orchestrator alive so it remains the sole lifecycle owner
+        // and can perform its asynchronous process cleanup after REST stops.
+        drop(proxy);
+        (harness, Some(orchestrator))
     } else {
         // MockAgent: use simulation mode (no proxy needed)
         info!("Using simulation mode with mock-agent");
@@ -2155,7 +2207,7 @@ async fn run_scenario_via_rest_api(
         }
 
         let harness = builder.build().await.context("Failed to build REST task harness")?;
-        (harness, None::<crate::proxy_handle::ProxyHandle>)
+        (harness, None::<TestOrchestrator>)
     };
 
     // Use send_prompt which internally:
@@ -2198,7 +2250,21 @@ async fn run_scenario_via_rest_api(
     // starts. The executor owns cleanup tokens for locally provisioned
     // workspaces and releases them on this explicit stop; evidence captured at
     // the task-completion boundary remains available for content assertions.
-    let shutdown_result = harness.shutdown_runtime().await;
+    let rest_shutdown_result = harness.shutdown_runtime().await;
+    let proxy_shutdown_result = match proxy_orchestrator.as_mut() {
+        Some(orchestrator) => {
+            orchestrator.cleanup().await.context("Failed to shut down REST scenario proxy")
+        }
+        None => Ok(()),
+    };
+    let shutdown_result = match (rest_shutdown_result, proxy_shutdown_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(rest_error), Ok(())) => Err(rest_error),
+        (Ok(()), Err(proxy_error)) => Err(proxy_error),
+        (Err(rest_error), Err(proxy_error)) => Err(rest_error).context(format!(
+            "REST harness shutdown failed and proxy cleanup also failed: {proxy_error:#}"
+        )),
+    };
     let (events, effective_workspace, captured_fs_evidence) =
         match (execution_result, shutdown_result) {
             (Ok(result), Ok(())) => result,
@@ -2551,6 +2617,31 @@ mod tests {
         assert!(command.contains("OPENCODE_DISABLE_MODELS_FETCH=true"));
         assert!(command.contains("OPENCODE_DISABLE_DEFAULT_PLUGINS=true"));
         assert!(command.contains("opencode-local acp"));
+    }
+
+    #[test]
+    fn antigravity_hermetic_routes_cover_auth_inference_and_unleash() {
+        let log_path = unique_sandbox_matrix_test_log("antigravity-hermetic-routes");
+        let routes = hermetic_antigravity_request_capture_routes("http://192.0.2.10:18081");
+        std::fs::write(&log_path, format!("{routes}\n")).expect("write route regression log");
+
+        for host in [
+            "cloudcode-pa.googleapis.com",
+            "antigravity-unleash.goog",
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+        ] {
+            assert!(
+                routes.contains(&format!("{host}=http://192.0.2.10:18081")),
+                "missing hermetic route for {host}; log={}",
+                sandbox_matrix_log_hint(&log_path)
+            );
+        }
+        assert!(
+            !routes.contains("https://"),
+            "hermetic routes must not retain a production upstream; routes={routes}; log={}",
+            sandbox_matrix_log_hint(&log_path)
+        );
     }
 
     /// Test cell count calculation.

@@ -129,8 +129,8 @@ const SHIELD_CASES: &[ShieldCase] = &[
     },
     ShieldCase {
         agent: "agy",
-        origin_host: "antigravity.googleapis.com",
-        request_path: "/v1/responses",
+        origin_host: "cloudcode-pa.googleapis.com",
+        request_path: "/v1internal:streamGenerateContent",
     },
 ];
 

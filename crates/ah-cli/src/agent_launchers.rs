@@ -391,6 +391,28 @@ fn recording_infrastructure_env_vars() -> Vec<String> {
         "AH_VM_SESSION_GUEST_FLEET_URL",
         "AH_VM_SESSION_TENANT_ID",
         "AH_VM_SESSION_PROJECT_ID",
+        // A direct launcher records by re-executing `ah <agent> --no-record`
+        // with an explicit environment allowlist. Transparent capture is
+        // configured by this complete family of variables, so forwarding only
+        // the enable bit silently loses hermetic routes and can send a recorded
+        // child toward the real provider. `AH_REQUEST_CAPTURE_ACTIVE` is
+        // intentionally absent: it is the recursion guard set by the inner
+        // wrapper and must never suppress capture in the re-executed child.
+        "AH_REQUEST_CAPTURE",
+        "AH_REQUEST_CAPTURE_BACKEND",
+        "AH_REQUEST_CAPTURE_ROUTES",
+        "AH_REQUEST_CAPTURE_ROUTE",
+        "AH_REQUEST_CAPTURE_ORIGINS",
+        "AH_REQUEST_CAPTURE_OUT_DIR",
+        "AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT",
+        "AH_REQUEST_CAPTURE_CODEX_API_KEY",
+        "AH_LLM_API_PROXY_BIN",
+        "LLM_API_PROXY",
+        "AH_NODE_CONNECT_SHIM_PATH",
+        "AH_MITM_NODE_CONNECT_SHIM",
+        "AH_CMDTRACE_SHIM_PATH",
+        "AH_COMMAND_TRACE_SHIM",
+        "AH_CAPTURE_ALL_LLM_REQUESTS",
     ];
 
     PASSTHROUGH_KEYS
@@ -449,10 +471,21 @@ fn recording_task_manager_socket(monitoring_enabled: bool) -> Option<String> {
 }
 
 pub(crate) fn request_capture_default_routes(agent: AgentSoftware) -> Vec<String> {
-    let backend = std::env::var("AH_REQUEST_CAPTURE_BACKEND")
+    request_capture_default_routes_with_backend(agent, None)
+}
+
+fn request_capture_default_routes_with_backend(
+    agent: AgentSoftware,
+    backend_override: Option<&str>,
+) -> Vec<String> {
+    let configured_backend = std::env::var("AH_REQUEST_CAPTURE_BACKEND")
         .ok()
         .filter(|backend| !backend.trim().is_empty());
-    let with_backend = |route: &str| match backend.as_deref() {
+    let backend = backend_override
+        .map(str::trim)
+        .filter(|backend| !backend.is_empty())
+        .or(configured_backend.as_deref());
+    let with_backend = |route: &str| match backend {
         Some(backend) if !route.contains(",backend=") => format!("{route},backend={backend}"),
         _ => route.to_string(),
     };
@@ -477,6 +510,13 @@ pub(crate) fn request_capture_default_routes(agent: AgentSoftware) -> Vec<String
 }
 
 pub(crate) fn request_capture_routes(agent: AgentSoftware) -> Vec<String> {
+    request_capture_routes_with_backend(agent, None)
+}
+
+fn request_capture_routes_with_backend(
+    agent: AgentSoftware,
+    backend_override: Option<&str>,
+) -> Vec<String> {
     if let Ok(routes) = std::env::var("AH_REQUEST_CAPTURE_ROUTES") {
         return routes
             .split(';')
@@ -490,7 +530,10 @@ pub(crate) fn request_capture_routes(agent: AgentSoftware) -> Vec<String> {
             return vec![route];
         }
     }
-    request_capture_default_routes(agent)
+    match backend_override {
+        Some(backend) => request_capture_default_routes_with_backend(agent, Some(backend)),
+        None => request_capture_default_routes(agent),
+    }
 }
 
 pub(crate) fn route_host(route: &str) -> Option<&str> {
@@ -559,11 +602,11 @@ fn inherited_notification_socket() -> Option<String> {
 }
 
 /// Route a child that cannot be network-interposed through the raw MITM's
-/// explicit HTTP proxy interface. Both cases are needed in practice: Grok is a
-/// static PIE, while current Nix Codex packages use a dynamic launcher that
-/// execs a statically linked Rust agent. The latter can still load the command
-/// trace shim in its launcher and tool subprocesses, but not around its own
-/// provider connections.
+/// explicit HTTP proxy interface. Grok and AntiGravity are static Go binaries,
+/// while current Nix Codex packages use a dynamic launcher that execs a
+/// statically linked Rust agent. The latter can still load the command trace
+/// shim in its launcher and tool subprocesses, but not around its own provider
+/// connections.
 fn append_raw_mitm_proxy_child_env(wrapper_args: &mut Vec<String>) {
     for assignment in [
         "HTTPS_PROXY=http://{mitm_addr}",
@@ -832,10 +875,17 @@ fn request_capture_node_connect_shim(agent: AgentSoftware) -> Option<PathBuf> {
     // LD_PRELOAD connect hook does not reliably intercept Node's libuv TLS path).
     // qwen-code is a fork of gemini-cli (same Node stack) and defaults to Alibaba's
     // Qwen Coding Plan endpoint (coding[-intl].dashscope.aliyuncs.com); without the
-    // Node shim its connect escapes to the real provider.
+    // Node shim its connect escapes to the real provider. AntiGravity's static
+    // Go frontend uses the explicit HTTP proxy configured below. Selecting the
+    // Node shim for it deliberately prevents LD_PRELOAD from reaching its
+    // dynamically linked helper, where connect interposition corrupts SQLite
+    // opens; it also covers any Node helper the frontend may launch.
     matches!(
         agent,
-        AgentSoftware::CursorCli | AgentSoftware::Gemini | AgentSoftware::Qwen
+        AgentSoftware::AntiGravity
+            | AgentSoftware::CursorCli
+            | AgentSoftware::Gemini
+            | AgentSoftware::Qwen
     )
     .then(find_node_connect_shim)
     .flatten()
@@ -935,7 +985,26 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
     session_id: &str,
     agent_version: Option<&str>,
 ) -> Option<(String, Vec<String>, String)> {
-    if !transparent_request_capture_requested() {
+    wrap_command_with_transparent_request_capture_backend(
+        agent,
+        command,
+        args,
+        session_id,
+        agent_version,
+        None,
+    )
+}
+
+pub(crate) fn wrap_command_with_transparent_request_capture_backend(
+    agent: AgentSoftware,
+    command: String,
+    args: Vec<String>,
+    session_id: &str,
+    agent_version: Option<&str>,
+    backend_override: Option<&str>,
+) -> Option<(String, Vec<String>, String)> {
+    let backend_override = backend_override.map(str::trim).filter(|backend| !backend.is_empty());
+    if backend_override.is_none() && !transparent_request_capture_requested() {
         return None;
     }
     if std::env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() == Some("1") {
@@ -945,7 +1014,10 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         return None;
     }
 
-    let mut routes = request_capture_routes(agent);
+    let mut routes = match backend_override {
+        Some(backend) => request_capture_routes_with_backend(agent, Some(backend)),
+        None => request_capture_routes(agent),
+    };
     if matches!(agent, AgentSoftware::Claude) {
         append_loopback_mitm_route(&mut routes, "api.anthropic.com", "127.0.0.1");
     }
@@ -1080,8 +1152,9 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         wrapper_args.push("--child-env-template".to_string());
         wrapper_args.push("ANTHROPIC_BASE_URL={mitm_url}".to_string());
     }
-    // Grok is static-pie linked (Linux LD_PRELOAD cannot interpose its
-    // connect(2)); it honors proxy env vars instead. This is true whether grok
+    // Grok and AntiGravity are static-pie linked (Linux LD_PRELOAD cannot
+    // interpose their connect(2)); they honor proxy env vars instead. This is
+    // true whether grok
     // is launched natively (`--agent grok`) OR over ACP (`--agent acp
     // --acp-agent-cmd "grok … stdio"`). In the ACP case `agent` is `Acp`, so we
     // additionally sniff the wrapped `--acp-agent-cmd` for a grok binary and
@@ -1095,6 +1168,9 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         // Its CONNECT+HTTP/2 streaming path currently wedges the raw MITM before
         // the /v1/responses capture is published, so keep only Grok on HTTP/1.1.
         wrapper_args.push("--disable-http2".to_string());
+        append_raw_mitm_proxy_child_env(&mut wrapper_args);
+    }
+    if matches!(agent, AgentSoftware::AntiGravity) {
         append_raw_mitm_proxy_child_env(&mut wrapper_args);
     }
     // ACP is a generic wrapper, but the transport policy still belongs to the
@@ -1411,16 +1487,11 @@ macro_rules! define_agent_launcher {
                 env_vars.extend(recording_infrastructure_env_vars_for_session(&session_id));
                 if let Some(socket) = notification_socket.as_ref() {
                     // The direct launcher records an `ah <agent> --no-record`
-                    // child. When transparent request capture was explicitly
-                    // requested by the parent environment, let that child wrap
-                    // the final third-party agent command itself instead of
-                    // wrapping this intermediate `ah` process. The same
-                    // notification socket is also used by config-override
-                    // monitoring, so socket presence alone must not force the
-                    // transparent path.
-                    if transparent_request_capture_requested() {
-                        env_vars.push("AH_REQUEST_CAPTURE=required".to_string());
-                    }
+                    // child. `recording_infrastructure_env_vars` forwards the
+                    // complete transparent-capture contract to that final hop;
+                    // the same notification socket is also used by unrelated
+                    // config-override monitoring, so socket presence alone must
+                    // not force capture.
                     env_vars.push(format!("AH_NOTIFICATION_SOCKET={socket}"));
                 }
 
@@ -1926,6 +1997,67 @@ mod tests {
 
     #[test]
     #[serial_test::serial(env)]
+    fn recording_infrastructure_forwards_complete_request_capture_contract() {
+        let capture_env = [
+            ("AH_REQUEST_CAPTURE", "required"),
+            ("AH_REQUEST_CAPTURE_BACKEND", "http://192.0.2.10:18081"),
+            (
+                "AH_REQUEST_CAPTURE_ROUTES",
+                "api.example.test=http://192.0.2.10:18081",
+            ),
+            (
+                "AH_REQUEST_CAPTURE_ROUTE",
+                "fallback.example.test=https://fallback.example.test",
+            ),
+            ("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443"),
+            ("AH_REQUEST_CAPTURE_OUT_DIR", "/tmp/ah-capture-output"),
+            (
+                "AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT",
+                "/tmp/upstream-ca.pem",
+            ),
+            ("AH_REQUEST_CAPTURE_CODEX_API_KEY", "synthetic-codex-key"),
+            ("AH_LLM_API_PROXY_BIN", "/tmp/llm-api-proxy"),
+            ("LLM_API_PROXY", "/tmp/fallback-llm-api-proxy"),
+            ("AH_NODE_CONNECT_SHIM_PATH", "/tmp/node-connect-shim.cjs"),
+            (
+                "AH_MITM_NODE_CONNECT_SHIM",
+                "/tmp/fallback-node-connect-shim.cjs",
+            ),
+            ("AH_CMDTRACE_SHIM_PATH", "/tmp/command-trace-shim.so"),
+            (
+                "AH_COMMAND_TRACE_SHIM",
+                "/tmp/fallback-command-trace-shim.so",
+            ),
+            ("AH_CAPTURE_ALL_LLM_REQUESTS", "1"),
+        ];
+        let _guards = capture_env
+            .iter()
+            .map(|(key, value)| EnvGuard::set(key, value))
+            .collect::<Vec<_>>();
+        let _active = EnvGuard::set("AH_REQUEST_CAPTURE_ACTIVE", "1");
+
+        let env_vars = recording_infrastructure_env_vars();
+        let log = write_test_log(
+            "recording-request-capture-environment",
+            &format!("{}\n", env_vars.join("\n")),
+        );
+
+        for (key, value) in capture_env {
+            assert!(
+                env_vars.contains(&format!("{key}={value}")),
+                "recorded child lost request-capture setting {key}; {}",
+                log_failure_hint(&log)
+            );
+        }
+        assert!(
+            !env_vars.iter().any(|value| value.starts_with("AH_REQUEST_CAPTURE_ACTIVE=")),
+            "the wrapper recursion guard must not suppress capture in the recorded child; {}",
+            log_failure_hint(&log)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
     fn recording_infrastructure_env_for_session_forwards_recorder_session_id() {
         let log = write_test_log(
             "recording-infrastructure-session-id",
@@ -2214,7 +2346,23 @@ mod tests {
         assert!(grok.iter().any(|route| route.starts_with("cli-chat-proxy.grok.com=")));
         assert!(grok.iter().any(|route| route.starts_with("api.x.ai=")));
         assert!(grok.iter().any(|route| route == "auth.x.ai=https://auth.x.ai"));
-        assert!(agy.iter().any(|route| route.starts_with("antigravity.googleapis.com=")));
+        for host in [
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "businessaicode.googleapis.com",
+        ] {
+            assert!(agy.iter().any(|route| route.starts_with(&format!("{host}="))));
+        }
+        for host in [
+            "antigravity-unleash.goog",
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+        ] {
+            assert!(
+                agy.iter().any(|route| route == &format!("{host}=https://{host}")),
+                "AntiGravity auth route must remain forward-only: {host}"
+            );
+        }
     }
 
     #[test]
@@ -2242,6 +2390,38 @@ mod tests {
             auth.as_str(),
             "auth.x.ai=https://auth.x.ai",
             "OAuth route must remain forward-only: {auth}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_backend_override_routes_antigravity_without_process_env() {
+        let log = write_test_log(
+            "request-capture-antigravity-backend-override",
+            "checking explicit AntiGravity backend routing\n",
+        );
+        let _configured_backend = EnvGuard::unset("AH_REQUEST_CAPTURE_BACKEND");
+        let _configured_routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _configured_route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+
+        let routes = request_capture_routes_with_backend(
+            AgentSoftware::AntiGravity,
+            Some("http://127.0.0.1:18081/v1"),
+        );
+        let inference = routes
+            .iter()
+            .find(|route| route.starts_with("cloudcode-pa.googleapis.com="))
+            .unwrap_or_else(|| {
+                panic!(
+                    "AntiGravity inference route missing; {}",
+                    log_failure_hint(&log)
+                )
+            });
+
+        assert!(
+            inference.contains(",backend=http://127.0.0.1:18081/v1"),
+            "explicit custom API backend was not attached to AntiGravity route; {}; route={inference}",
+            log_failure_hint(&log)
         );
     }
 
@@ -2874,6 +3054,67 @@ mod tests {
                 args.windows(2)
                     .any(|pair| pair[0] == "--child-env-template" && pair[1] == template),
                 "Grok proxy child env template missing {template}: {args:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn request_capture_wrapper_routes_antigravity_through_connect_proxy() {
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _node_shim = EnvGuard::set("AH_NODE_CONNECT_SHIM_PATH", &existing_file);
+        let _native_shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _route = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTE");
+        let _routes = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTES",
+            "cloudcode-pa.googleapis.com=https://cloudcode-pa.googleapis.com;\
+             oauth2.googleapis.com=https://oauth2.googleapis.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+
+        let (_program, args, _socket) = wrap_command_with_transparent_request_capture(
+            AgentSoftware::AntiGravity,
+            "agy".to_string(),
+            vec!["--print".to_string(), "say hi".to_string()],
+            "antigravity-session",
+            None,
+        )
+        .expect("wrapper should be configured");
+
+        assert!(
+            args.iter().any(|arg| arg == "--inject-curl-ca"),
+            "AntiGravity's Go TLS client must receive SSL_CERT_FILE: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--node-connect-shim"),
+            "AntiGravity must avoid native preload injection: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--shim"),
+            "AntiGravity's dynamic helper must not receive LD_PRELOAD: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--disable-http2"),
+            "AntiGravity has no evidence requiring the Grok HTTP/1.1 workaround: {args:?}"
+        );
+        for template in [
+            "HTTPS_PROXY=http://{mitm_addr}",
+            "HTTP_PROXY=http://{mitm_addr}",
+            "ALL_PROXY=http://{mitm_addr}",
+            "https_proxy=http://{mitm_addr}",
+            "http_proxy=http://{mitm_addr}",
+            "all_proxy=http://{mitm_addr}",
+            "NO_PROXY=localhost,127.0.0.1,::1",
+            "no_proxy=localhost,127.0.0.1,::1",
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--child-env-template" && pair[1] == template),
+                "AntiGravity proxy child env template missing {template}: {args:?}"
             );
         }
     }

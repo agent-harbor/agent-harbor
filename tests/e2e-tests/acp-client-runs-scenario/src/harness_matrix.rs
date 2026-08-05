@@ -46,7 +46,7 @@
 //! # }
 //! ```
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::Path;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -488,6 +488,15 @@ async fn run_scenario_with_harness(
                 scenario_path.display()
             );
 
+            // An empty ACP argument vector is valid for wrapper binaries such as
+            // codex-acp, so command shape cannot establish protocol support. Use
+            // the canonical AgentSoftware capability before spawning anything;
+            // otherwise native-only CLIs are started as if they spoke JSON-RPC
+            // and wait indefinitely for an initialize response.
+            if !agent_type.supports_acp() {
+                anyhow::bail!("{agent_type:?} does not support the ACP harness");
+            }
+
             // MockAgent is not compatible with AcpClientHarness because:
             // - AcpClientHarness is designed for real agents (OpenCode, Codex, ClaudeCode)
             //   that connect through the LLM API Proxy
@@ -761,18 +770,45 @@ async fn run_scenario_with_harness(
             let temp_dir = tempfile::TempDir::new()?;
             info!("Created temp directory: {}", temp_dir.path().display());
 
+            // Recorder-only agents need a durable terminal artifact when their
+            // native startup fails before a session file exists. Keep it outside
+            // the temporary working directory so failure cleanup cannot erase the
+            // only first-hand evidence. The UUID also satisfies parallel-run log
+            // isolation.
+            let ahr_path = if agent_type.native_tui_requires_recorder() {
+                let log_dir = crate::workspace_binaries::workspace_root()
+                    .join("target/test-logs/harness-matrix");
+                std::fs::create_dir_all(&log_dir).with_context(|| {
+                    format!("create harness matrix log directory {}", log_dir.display())
+                })?;
+                Some(log_dir.join(format!(
+                    "native-{}-{}.ahr",
+                    agent_type.proxy_agent_type(),
+                    uuid::Uuid::new_v4()
+                )))
+            } else {
+                None
+            };
+
             // Build the NativeTuiHarness
-            let mut harness = NativeTuiHarnessBuilder::new(scenario_path.to_path_buf())
+            let mut builder = NativeTuiHarnessBuilder::new(scenario_path.to_path_buf())
                 .agent_type(agent_type)
                 .working_dir(temp_dir.path().to_path_buf())
-                .timeout(Duration::from_secs(60))
-                .build()
-                .await?;
+                .timeout(Duration::from_secs(60));
+            if let Some(path) = &ahr_path {
+                info!("Recorder artifact: {}", path.display());
+                builder = builder.ahr_output_file(path);
+            }
+            let mut harness = builder.build().await?;
 
             info!("NativeTuiHarness created successfully");
 
             // Send the prompt and collect events
-            let events = harness.send_prompt(&first_prompt).await?;
+            let events =
+                harness.send_prompt(&first_prompt).await.with_context(|| match &ahr_path {
+                    Some(path) => format!("NativeTuiHarness failed; recording: {}", path.display()),
+                    None => "NativeTuiHarness failed".to_string(),
+                })?;
 
             info!("Collected {} events from NativeTuiHarness", events.len());
 

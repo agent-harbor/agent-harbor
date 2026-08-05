@@ -19,6 +19,25 @@ use anyhow::Result;
 use launcher_commands_e2e::{ProxyHandle, resolve_ah_bin, resolve_scenario_file};
 use tokio::process::Command as TokioCommand;
 
+fn test_log_path(launcher: &str) -> std::path::PathBuf {
+    let log_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/test-logs/launcher-commands");
+    std::fs::create_dir_all(&log_dir).expect("create launcher test log directory");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock should be after Unix epoch")
+        .as_nanos();
+    log_dir.join(format!(
+        "{launcher}-basic-{}-{nonce}.log",
+        std::process::id(),
+    ))
+}
+
+fn log_failure_hint(path: &Path) -> String {
+    let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    format!("test log: {} ({size} bytes)", path.display())
+}
+
 /// Verify that the `ah` binary is reachable. Hard-fails with actionable message.
 fn require_ah_bin() -> std::path::PathBuf {
     let bin = resolve_ah_bin();
@@ -84,6 +103,7 @@ async fn run_basic_launcher_scenario(
     proxy_agent_type: &str,
     extra_args: &[&str],
 ) -> Result<()> {
+    let log_path = test_log_path(launcher);
     if launcher == "agy" {
         let current = std::env::current_dir()?;
         let mock_bin = if current.ends_with("launcher-commands") {
@@ -173,35 +193,46 @@ async fn run_basic_launcher_scenario(
     // Clean up proxy
     let _ = proxy.kill().await;
 
+    let greeting_file = workspace.join("greeting.txt");
+    let greeting = std::fs::read_to_string(&greeting_file).ok();
+    let request_count = file_count_recursive(proxy.agent_requests_dir())?;
+    std::fs::write(
+        &log_path,
+        format!(
+            "launcher={launcher}\nstatus={:?}\nworkspace={}\nrequest_dir={}\nrequest_count={request_count}\nstdout:\n{stdout}\nstderr:\n{stderr}\n",
+            output.status.code(),
+            workspace.display(),
+            proxy.agent_requests_dir().display(),
+        ),
+    )?;
+
     // Verify the command succeeded
     assert!(
         output.status.success(),
-        "ah {launcher} failed with exit code {:?}\nstdout:\n{}\nstderr:\n{}",
+        "ah {launcher} failed with exit code {:?}; {}",
         output.status.code(),
-        stdout,
-        stderr
+        log_failure_hint(&log_path)
     );
 
     // Verify the expected artifact was created
-    let greeting_file = workspace.join("greeting.txt");
     assert!(
         greeting_file.exists(),
-        "Expected greeting.txt to be created in workspace.\nstdout:\n{}\nstderr:\n{}",
-        stdout,
-        stderr
+        "Expected greeting.txt to be created in workspace; {}",
+        log_failure_hint(&log_path)
     );
-    let greeting = std::fs::read_to_string(&greeting_file)?;
+    let greeting = greeting.expect("greeting file existence checked above");
     assert!(
         greeting.contains("Hello from launcher test"),
-        "greeting.txt should contain the scripted proxy response, got: {greeting:?}"
+        "greeting.txt should contain the scripted proxy response; {}",
+        log_failure_hint(&log_path)
     );
 
-    let request_count = file_count_recursive(proxy.agent_requests_dir())?;
     assert!(
         request_count > 0,
         "expected llm-api-proxy to archive at least one {proxy_agent_type} request under {}, \
-         proving --llm-api was used by ah {launcher}",
-        proxy.agent_requests_dir().display()
+         proving --llm-api was used by ah {launcher}; {}",
+        proxy.agent_requests_dir().display(),
+        log_failure_hint(&log_path)
     );
 
     Ok(())

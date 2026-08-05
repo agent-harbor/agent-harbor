@@ -480,9 +480,11 @@ The first production integration is in place:
 
 - `llm-api-proxy raw-tls-mitm-launch` accepts routes of the form
   `HOST=UPSTREAM[,backend=CUSTOM_BACKEND]`.
-- The MITM classifies each HTTP request and routes only known inference
-  endpoints to `backend`; non-LLM and unknown endpoints continue to the
-  original upstream.
+- The MITM classifies each HTTP request and routes known inference endpoints,
+  plus the provider bootstrap endpoints required to reach inference, to
+  `backend`. Only inference exchanges become `LlmApiCall` records; unrelated
+  and unknown endpoints on configured provider hosts continue to the original
+  upstream.
 - The MITM emits expected tool-use, tool-result, and `LlmApiCall`
   notifications over the same notification socket protocol used by the
   explicit proxy path.
@@ -500,6 +502,17 @@ The first production integration is in place:
   curl/OpenSSL-style CA env, HTTP/1.1-only raw MITM mode, and forward-only
   OAuth routing for `auth.x.ai`. Its capture routes cover
   `cli-chat-proxy.grok.com` and `api.x.ai`.
+- AntiGravity's `agy` frontend is a static Go client. It uses the raw MITM's
+  explicit HTTP proxy interface and process-scoped curl/OpenSSL CA injection.
+  Its routes cover the Cloud Code stable, daily, and business inference hosts;
+  OAuth, user-info, and Unleash hosts remain forward-only unless a hermetic
+  test explicitly attaches a local backend. Cloud Code bootstrap calls routed
+  to a custom backend are not reported as inference.
+- Explicit proxy clients may send unrelated HTTPS traffic through the same
+  listener. CONNECT targets without a configured provider route are relayed as
+  opaque tunnels: AH neither terminates their TLS nor reports them as captured
+  LLM requests. Sandbox egress policy remains responsible for restricting such
+  destinations when the task's trust policy requires it.
 - `ah agent record` creates and advertises a notification socket for supported
   `ah agent start --agent <agent> ...` recordings when the local proxy and
   redirect shims are available, allowing `ah agent start` to wrap the final

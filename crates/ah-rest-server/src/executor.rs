@@ -214,6 +214,10 @@ struct ProvisionedWorkspaceCleanup {
     exec_path: PathBuf,
     cleanup_token: String,
     provider: String,
+    /// Cache root used by providers whose cleanup token resolves paths relative
+    /// to process configuration. AntiGravity needs this to retain the visible
+    /// worktree root selected during provisioning.
+    workspace_cache_home: Option<PathBuf>,
 }
 
 impl ProvisionedWorkspaceCleanup {
@@ -222,6 +226,7 @@ impl ProvisionedWorkspaceCleanup {
             exec_path: output.exec_path.clone(),
             cleanup_token: cleanup_token.clone(),
             provider: output.provider.clone(),
+            workspace_cache_home: None,
         })
     }
 }
@@ -4046,6 +4051,10 @@ impl TaskExecutor {
         //
         // Unknown values are passed through to the CLI which will validate them.
         let cli_mode = cli_working_copy_mode(&working_copy_mode);
+        let workspace_cache_home = antigravity_workspace_cache_home(
+            &session.agent.agent.software,
+            &self.agent_env_overrides,
+        )?;
 
         // Select the appropriate filesystem snapshot provider for the working copy mode.
         // Without an explicit provider, auto-detection picks the highest-scoring provider
@@ -4079,6 +4088,13 @@ impl TaskExecutor {
         // Build the branch-create command (M17: supersedes `agent workspace prepare`)
         let mut cmd = tokio::process::Command::new(&ah_path);
         apply_agent_env_overrides(&mut cmd, &self.agent_env_overrides);
+        if let Some(cache_home) = workspace_cache_home.as_ref() {
+            cmd.env("AH_CACHE_HOME", cache_home);
+            info!(
+                cache_home = %cache_home.display(),
+                "Using a visible workspace cache for AntiGravity provisioning"
+            );
+        }
         cmd.arg("branch")
             .arg("create")
             .arg("--json")
@@ -4125,7 +4141,10 @@ impl TaskExecutor {
             workspace_output.provider
         );
 
-        let cleanup = ProvisionedWorkspaceCleanup::from_output(&workspace_output);
+        let mut cleanup = ProvisionedWorkspaceCleanup::from_output(&workspace_output);
+        if let Some(cleanup) = cleanup.as_mut() {
+            cleanup.workspace_cache_home = workspace_cache_home;
+        }
         Ok(WorkspaceProvisioningOutcome::local_with_cleanup(
             Some(workspace_output.exec_path),
             cleanup,
@@ -4384,6 +4403,9 @@ impl TaskExecutor {
             })?;
             let mut command = tokio::process::Command::new(ah_path);
             apply_agent_env_overrides(&mut command, &self.agent_env_overrides);
+            if let Some(cache_home) = cleanup.workspace_cache_home.as_ref() {
+                command.env("AH_CACHE_HOME", cache_home);
+            }
             let output = command
                 .arg("agent")
                 .arg("workspace")
@@ -5923,6 +5945,64 @@ fn apply_agent_env_overrides(
     command.envs(agent_env_overrides.iter().map(|(name, value)| (name, value)));
 }
 
+const ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV: &str = "AH_ANTIGRAVITY_WORKSPACE_CACHE_HOME";
+
+/// Resolve a persistent workspace cache whose lexical path AntiGravity accepts.
+///
+/// AntiGravity rejects project resources with any dot-prefixed path component.
+/// Linux's normal `~/.cache/ah/git-worktrees` location therefore produces a
+/// project with no active workspace, and a headless command tool waits forever.
+/// Keep provider semantics unchanged by overriding `AH_CACHE_HOME` only for the
+/// provisioning and cleanup subprocesses that belong to this agent.
+fn antigravity_workspace_cache_home(
+    software: &AgentSoftware,
+    agent_env_overrides: &[(String, String)],
+) -> Result<Option<PathBuf>> {
+    if !matches!(
+        software,
+        AgentSoftware::AntiGravity | AgentSoftware::Antigravity
+    ) {
+        return Ok(None);
+    }
+
+    let configured = agent_env_overrides
+        .iter()
+        .rev()
+        .find(|(name, _)| name == ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV)
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var(ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV).ok());
+    let cache_home = match configured {
+        Some(value) if value.trim().is_empty() => {
+            anyhow::bail!("{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must not be empty")
+        }
+        Some(value) => PathBuf::from(value),
+        None => dirs::home_dir()
+            .context("resolve home directory for AntiGravity's visible workspace cache")?
+            .join("AgentHarborWorkspaces"),
+    };
+
+    if !cache_home.is_absolute() {
+        anyhow::bail!(
+            "{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must be an absolute path, got {}",
+            cache_home.display()
+        );
+    }
+    if cache_home.components().any(|component| {
+        let std::path::Component::Normal(name) = component else {
+            return false;
+        };
+        name.to_string_lossy().starts_with('.')
+    }) {
+        anyhow::bail!(
+            "{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must not contain dot-prefixed path components; \
+             AntiGravity rejects hidden workspace roots: {}",
+            cache_home.display()
+        );
+    }
+
+    Ok(Some(cache_home))
+}
+
 /// Convert an ah_core::task_manager::SessionEvent to an ah_rest_api_contract::SessionEvent.
 ///
 /// This conversion is needed because the CommandTraceBridge emits events using the
@@ -7102,6 +7182,67 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_workspace_provisioning_uses_visible_cache_root() -> anyhow::Result<()> {
+        let log_path = m64_log_path("antigravity_workspace_provisioning_uses_visible_cache_root")?;
+        #[cfg(windows)]
+        let visible_root = PathBuf::from(r"C:\AgentHarborTests\AntiGravityWorkspaces");
+        #[cfg(not(windows))]
+        let visible_root = PathBuf::from("/tmp/AgentHarborTests/AntiGravityWorkspaces");
+        let overrides = vec![(
+            ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV.to_string(),
+            visible_root.to_string_lossy().into_owned(),
+        )];
+
+        let resolved = antigravity_workspace_cache_home(&AgentSoftware::AntiGravity, &overrides)?;
+        let unrelated = antigravity_workspace_cache_home(&AgentSoftware::Codex, &overrides)?;
+        std::fs::write(
+            &log_path,
+            format!(
+                "visible_root={}\nresolved={resolved:?}\nunrelated={unrelated:?}\n",
+                visible_root.display()
+            ),
+        )?;
+
+        assert_eq!(
+            resolved.as_deref(),
+            Some(visible_root.as_path()),
+            "AntiGravity must use the explicit visible cache root; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            unrelated,
+            None,
+            "other agents must retain the standard provider cache; log: {}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_workspace_cache_rejects_hidden_root() -> anyhow::Result<()> {
+        let log_path = m64_log_path("antigravity_workspace_cache_rejects_hidden_root")?;
+        #[cfg(windows)]
+        let hidden_root = PathBuf::from(r"C:\Users\developer\.cache\ah");
+        #[cfg(not(windows))]
+        let hidden_root = PathBuf::from("/home/developer/.cache/ah");
+        let overrides = vec![(
+            ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV.to_string(),
+            hidden_root.to_string_lossy().into_owned(),
+        )];
+
+        let error = antigravity_workspace_cache_home(&AgentSoftware::AntiGravity, &overrides)
+            .expect_err("a hidden AntiGravity workspace cache must fail before launch");
+        std::fs::write(&log_path, format!("error={error:#}\n"))?;
+
+        assert!(
+            error.to_string().contains("dot-prefixed path components"),
+            "the validation error must explain AntiGravity's restriction; log: {}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn workspace_provisioning_retains_cleanup_ownership() -> anyhow::Result<()> {
         let log_path = m64_log_path("workspace_provisioning_retains_cleanup_ownership")?;
         let output = ah_domain_types::WorkspacePrepareOutput {
@@ -7122,6 +7263,7 @@ mod tests {
         assert_eq!(cleanup.exec_path, output.exec_path);
         assert_eq!(cleanup.cleanup_token, output.cleanup_token.unwrap());
         assert_eq!(cleanup.provider, "zfs");
+        assert_eq!(cleanup.workspace_cache_home, None);
 
         Ok(())
     }

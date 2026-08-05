@@ -14,7 +14,14 @@ static LOG_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn log_path(test: &str) -> PathBuf {
     let n = LOG_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let path = std::env::temp_dir().join(format!("ah-cli-creds-{}-{}.log", test, n));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock should be after Unix epoch")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "ah-cli-creds-{test}-{}-{nonce}-{n}.log",
+        std::process::id()
+    ));
     std::fs::write(&path, format!("log for {}\n", test)).ok();
     path
 }
@@ -453,9 +460,9 @@ async fn reauth_preserves_encryption_setting() {
 /// The milestone named this `test_credentials_add_agy_imports_auth_json`, but
 /// there is no `auth.json` in any `agy` installation — credentials live at
 /// `~/.gemini/antigravity-cli/antigravity-oauth-token` as
-/// `{"auth_method": ..., "token": ...}`. This asserts the real file, and that a
-/// token-less file is rejected rather than stored as a credential that fails
-/// silently at launch.
+/// `{"auth_method":"consumer","token":{"access_token":...}}`. This asserts
+/// the real file, and that a token-less file is rejected rather than stored as
+/// a credential that fails silently at launch.
 #[tokio::test]
 async fn test_credentials_import_agy_reads_oauth_token() {
     use ah_agents::CredentialAcquirer;
@@ -465,11 +472,12 @@ async fn test_credentials_import_agy_reads_oauth_token() {
     let home = temp.path();
     let token_dir = home.join(".gemini/antigravity-cli");
     std::fs::create_dir_all(&token_dir).expect("token dir");
+    let log = log_path("credentials_import_agy_reads_oauth_token");
 
     // A well-formed token file imports cleanly.
     std::fs::write(
         token_dir.join("antigravity-oauth-token"),
-        r#"{"auth_method":"oauth","token":"ya29.fixture-token"}"#,
+        r#"{"auth_method":"consumer","token":{"access_token":"ya29.fixture-token","token_type":"Bearer","refresh_token":"refresh","expiry":"2099-01-01T00:00:00Z"}}"#,
     )
     .expect("write token");
 
@@ -478,21 +486,28 @@ async fn test_credentials_import_agy_reads_oauth_token() {
         .extract_credentials(home)
         .await
         .expect("a well-formed OAuth token must import");
-    assert_eq!(credentials["token"], "ya29.fixture-token");
-    assert_eq!(credentials["auth_method"], "oauth");
+    assert_eq!(credentials["token"]["access_token"], "ya29.fixture-token");
+    assert_eq!(credentials["auth_method"], "consumer");
 
     // A token-less file must be rejected, not stored.
     std::fs::write(
         token_dir.join("antigravity-oauth-token"),
-        r#"{"auth_method":"oauth"}"#,
+        r#"{"auth_method":"consumer","token":{"refresh_token":"refresh"}}"#,
     )
     .expect("write token");
     let error = agent
         .extract_credentials(home)
         .await
         .expect_err("a token-less credential file must not import");
+    std::fs::write(
+        &log,
+        format!("credentials={credentials}\ninvalid_error={error}\n"),
+    )
+    .expect("write agy credential import test log");
     assert!(
-        error.to_string().contains("no non-empty `token` field"),
-        "got: {error}"
+        error.to_string().contains("non-empty `token.access_token`"),
+        "got: {error}; log={} size={} bytes",
+        log.display(),
+        std::fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
     );
 }

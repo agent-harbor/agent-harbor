@@ -13,6 +13,8 @@
 //! The listener also accepts HTTP CONNECT before the TLS handshake, which lets
 //! statically linked agents that honor `HTTPS_PROXY` use the same capture path
 //! when `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` cannot interpose `connect(2)`.
+//! Configured provider hosts are intercepted; other CONNECT targets are carried
+//! as opaque TCP tunnels so enabling capture does not break unrelated traffic.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -30,7 +32,10 @@ use bytes::Bytes;
 use chrono::Utc;
 use futures::{SinkExt, StreamExt, future::poll_fn};
 use http::{HeaderName, HeaderValue};
-use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -72,10 +77,11 @@ const RESPONSE_SUMMARY_BYTES: usize = 64 * 1024;
 pub struct MitmRoute {
     /// Original upstream base URL, for example `https://api.anthropic.com`.
     pub upstream_base_url: String,
-    /// Optional deterministic backend for known LLM inference endpoints.
+    /// Optional deterministic backend for known LLM provider endpoints.
     ///
-    /// When set, only requests positively classified as inference traffic are
-    /// routed here. Unknown and non-LLM requests continue to `upstream_base_url`.
+    /// When set, inference requests and provider bootstrap calls required to
+    /// reach them are routed here. Only inference requests are recorded as LLM
+    /// calls; unknown and unrelated requests continue to `upstream_base_url`.
     pub custom_backend_base_url: Option<String>,
 }
 
@@ -386,7 +392,7 @@ async fn handle_connect_proxy_connection(
     let host = connect_authority_host(&request.target)
         .ok_or_else(|| anyhow!("CONNECT target is not host:port: {}", request.target))?;
     if !context.routes.contains_key(&host) {
-        bail!("no MITM route configured for CONNECT host {}", host);
+        return tunnel_unconfigured_connect(stream, request.target.trim()).await;
     }
 
     stream
@@ -394,6 +400,23 @@ async fn handle_connect_proxy_connection(
         .await
         .context("write CONNECT response")?;
     handle_raw_tls_connection(stream, acceptor, context).await
+}
+
+async fn tunnel_unconfigured_connect<S>(mut downstream: S, target: &str) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut upstream = TcpStream::connect(target)
+        .await
+        .with_context(|| format!("connect unconfigured CONNECT target {target}"))?;
+    downstream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await
+        .context("write passthrough CONNECT response")?;
+    tokio::io::copy_bidirectional(&mut downstream, &mut upstream)
+        .await
+        .context("relay passthrough CONNECT tunnel")?;
+    Ok(())
 }
 
 async fn handle_raw_tls_connection<S>(
@@ -447,6 +470,7 @@ fn normalize_authority_host(host: &str) -> String {
 pub fn generate_ca(common_name: &str) -> Result<GeneratedCa> {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params.distinguished_name = DistinguishedName::new();
     params.distinguished_name.push(DnType::CommonName, common_name);
 
@@ -508,6 +532,13 @@ pub fn issue_server_certificate(
     let mut leaf_params =
         CertificateParams::new(subject_names.to_vec()).context("build leaf params")?;
     leaf_params.is_ca = IsCa::ExplicitNoCa;
+    leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    // OpenSSL 3's strict verifier requires the leaf to identify its issuer by
+    // key, not only by distinguished name. This is also the normal RFC 5280
+    // chain-building signal for a CA-signed certificate.
+    // https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1
+    leaf_params.use_authority_key_identifier_extension = true;
     let leaf_cert = leaf_params
         .signed_by(&leaf_key, &ca_cert, &ca_key)
         .context("sign leaf certificate")?;
@@ -1619,8 +1650,10 @@ fn upstream_url_for_request(
     target: &str,
 ) -> Result<(reqwest::Url, bool)> {
     let inference_endpoint = is_known_llm_inference_endpoint(origin_host, method, target);
-    let custom_backend_selected = inference_endpoint && route.custom_backend_base_url.is_some();
-    let base_url = if inference_endpoint {
+    let backend_endpoint =
+        inference_endpoint || is_known_llm_backend_support_endpoint(origin_host, method, target);
+    let custom_backend_selected = backend_endpoint && route.custom_backend_base_url.is_some();
+    let base_url = if backend_endpoint {
         route.custom_backend_base_url.as_deref().unwrap_or(&route.upstream_base_url)
     } else {
         &route.upstream_base_url
@@ -1633,11 +1666,64 @@ fn upstream_url_for_request(
     Ok((upstream_url(base_url, &target)?, inference_endpoint))
 }
 
-fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str) -> bool {
-    let path = reqwest::Url::parse(target)
+fn request_path(target: &str) -> String {
+    reqwest::Url::parse(target)
         .ok()
         .map(|url| url.path().to_string())
-        .unwrap_or_else(|| target.split('?').next().unwrap_or(target).to_string());
+        .unwrap_or_else(|| target.split('?').next().unwrap_or(target).to_string())
+}
+
+/// Provider control-plane calls that a deterministic backend must answer before
+/// the client can issue an inference request. These are routed to the custom
+/// backend but deliberately are not recorded as inference calls.
+fn is_known_llm_backend_support_endpoint(origin_host: &str, method: &str, target: &str) -> bool {
+    let host = normalize_host(origin_host);
+    let path = request_path(target);
+
+    if method.eq_ignore_ascii_case("POST")
+        && matches!(
+            host.as_str(),
+            "cloudcode-pa.googleapis.com"
+                | "daily-cloudcode-pa.googleapis.com"
+                | "businessaicode.googleapis.com"
+        )
+    {
+        return matches!(
+            path.as_str(),
+            "/v1internal:loadCodeAssist"
+                | "/v1internal:retrieveUserQuotaSummary"
+                | "/v1internal:fetchAvailableModels"
+                | "/v1internal:fetchUserInfo"
+                | "/v1internal:fetchAdminControls"
+                | "/v1internal:setUserSettings"
+                | "/v1internal:listExperiments"
+                | "/v1internal:writeTrajectoryAcls"
+                | "/v1internal:recordCodeAssistMetrics"
+        );
+    }
+
+    // These endpoints remain upstream-only unless the selected MITM route has
+    // an explicit custom backend. Hermetic tests attach one so synthetic OAuth
+    // material and feature-catalog requests never leave the machine.
+    let is_get = method.eq_ignore_ascii_case("GET");
+    let is_post = method.eq_ignore_ascii_case("POST");
+    match host.as_str() {
+        "oauth2.googleapis.com" => is_post && path == "/token",
+        "www.googleapis.com" => is_get && path == "/oauth2/v2/userinfo",
+        "antigravity-unleash.goog" => {
+            is_get && path == "/api/client/features"
+                || is_post
+                    && matches!(
+                        path.as_str(),
+                        "/api/client/register" | "/api/client/metrics"
+                    )
+        }
+        _ => false,
+    }
+}
+
+fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str) -> bool {
+    let path = request_path(target);
     let host = normalize_host(origin_host);
     let grok_inference_host = matches!(host.as_str(), "cli-chat-proxy.grok.com" | "api.x.ai");
 
@@ -2677,6 +2763,14 @@ fn llm_api_call_data(
                 .and_then(|value| value.get("input"))
                 .and_then(|value| value.as_array())
                 .map(|input| input.len() as u32)
+        })
+        .or_else(|| {
+            request_json
+                .as_ref()
+                .and_then(|value| value.get("request"))
+                .and_then(|value| value.get("contents"))
+                .and_then(|value| value.as_array())
+                .map(|contents| contents.len() as u32)
         })
         .or_else(|| cursor_message_count_from_request(capture, request_body))
         .unwrap_or(0);
@@ -3867,6 +3961,15 @@ fn expected_events_from_json(
 ) -> Vec<ExpectedEventData> {
     use ah_core::expected_events::{ApiFormat, ExpectedEvent};
 
+    // Cloud Code wraps Gemini's native response in a top-level `response`
+    // object. Keep protocol-specific unwrapping here so OpenAI response-event
+    // envelopes retain their existing interpretation.
+    let payload = if path.contains(":generateContent") || path.contains(":streamGenerateContent") {
+        payload.get("response").filter(|value| value.is_object()).unwrap_or(payload)
+    } else {
+        payload
+    };
+
     let mut events = Vec::new();
 
     if let Some(content) = payload.get("content").and_then(|content| content.as_array()) {
@@ -4216,6 +4319,7 @@ fn response_usage_object(response: &serde_json::Value) -> Option<&serde_json::Va
         .or_else(|| response.get("usageMetadata"))
         .or_else(|| response.get("message").and_then(|message| message.get("usage")))
         .or_else(|| response.get("response").and_then(|response| response.get("usage")))
+        .or_else(|| response.get("response").and_then(|response| response.get("usageMetadata")))
 }
 
 fn usage_count(usage: &serde_json::Value, keys: &[&str]) -> Option<u64> {
@@ -4251,7 +4355,8 @@ fn merge_stream_usage_object(
         .get("usage")
         .or_else(|| event.get("usageMetadata"))
         .or_else(|| event.get("message").and_then(|message| message.get("usage")))
-        .or_else(|| event.get("response").and_then(|response| response.get("usage")));
+        .or_else(|| event.get("response").and_then(|response| response.get("usage")))
+        .or_else(|| event.get("response").and_then(|response| response.get("usageMetadata")));
     let Some(usage) = usage.and_then(|usage| usage.as_object()) else {
         return;
     };
@@ -4266,6 +4371,7 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::SystemTime;
+    use x509_parser::extensions::ParsedExtension;
 
     struct TestLog {
         file: std::fs::File,
@@ -4314,6 +4420,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn unconfigured_connect_target_is_relayed_as_an_opaque_tunnel() {
+        let mut log = TestLog::new("unconfigured_connect_opaque_tunnel");
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+        let upstream_addr = upstream_listener.local_addr().expect("upstream address");
+        log.record("upstream_addr", &upstream_addr);
+
+        let upstream_task = tokio::spawn(async move {
+            let (mut stream, _) = upstream_listener.accept().await.expect("accept upstream");
+            let mut request = [0_u8; 4];
+            stream.read_exact(&mut request).await.expect("read tunneled request");
+            assert_eq!(&request, b"ping");
+            stream.write_all(b"pong").await.expect("write tunneled response");
+        });
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let tunnel_task = tokio::spawn(async move {
+            tunnel_unconfigured_connect(server, &upstream_addr.to_string()).await
+        });
+
+        const CONNECTED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+        let mut response = vec![0_u8; CONNECTED.len()];
+        client.read_exact(&mut response).await.expect("read CONNECT response");
+        assert_eq!(response, CONNECTED);
+        client.write_all(b"ping").await.expect("write through tunnel");
+        let mut reply = [0_u8; 4];
+        client.read_exact(&mut reply).await.expect("read through tunnel");
+        assert_eq!(&reply, b"pong");
+        client.shutdown().await.expect("close tunnel client");
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), upstream_task)
+            .await
+            .expect("upstream task timed out")
+            .expect("upstream task panicked");
+        tokio::time::timeout(std::time::Duration::from_secs(2), tunnel_task)
+            .await
+            .expect("tunnel task timed out")
+            .expect("tunnel task panicked")
+            .expect("tunnel failed");
+        log.record("reply", &reply);
+    }
+
+    #[test]
+    fn issued_server_certificate_identifies_its_ca_key() {
+        let mut log = TestLog::new("issued_server_certificate_identifies_ca_key");
+        let ca = generate_ca("Agent Harbor test CA").expect("generate test CA");
+        let leaf = issue_server_certificate(
+            &ca.cert_pem,
+            &ca.key_pem,
+            &["cloudcode-pa.googleapis.com".to_string()],
+        )
+        .expect("issue test leaf certificate");
+        let (_, parsed_ca) =
+            x509_parser::parse_x509_certificate(&ca.cert_der).expect("parse generated CA");
+        let (_, parsed) =
+            x509_parser::parse_x509_certificate(&leaf.cert_der).unwrap_or_else(|error| {
+                panic!(
+                    "parse issued certificate: {error}; test log: {}",
+                    log.path.display()
+                )
+            });
+        let authority_key_identifier = parsed.iter_extensions().find_map(|extension| {
+            if let ParsedExtension::AuthorityKeyIdentifier(identifier) =
+                extension.parsed_extension()
+            {
+                identifier.key_identifier.as_ref()
+            } else {
+                None
+            }
+        });
+        log.record(
+            "authority_key_identifier_present",
+            &authority_key_identifier.is_some(),
+        );
+        let ca_usage = parsed_ca
+            .key_usage()
+            .expect("parse CA key usage")
+            .expect("CA key usage extension");
+        let leaf_usage = parsed
+            .key_usage()
+            .expect("parse leaf key usage")
+            .expect("leaf key usage extension");
+        let leaf_extended_usage = parsed
+            .extended_key_usage()
+            .expect("parse leaf extended key usage")
+            .expect("leaf extended key usage extension");
+        log.record("ca_key_usage", &ca_usage.value);
+        log.record("leaf_key_usage", &leaf_usage.value);
+        log.record("leaf_extended_key_usage", &leaf_extended_usage.value);
+
+        assert!(
+            authority_key_identifier.is_some()
+                && ca_usage.value.key_cert_sign()
+                && ca_usage.value.crl_sign()
+                && leaf_usage.value.digital_signature()
+                && leaf_extended_usage.value.server_auth,
+            "MITM certificates must carry a strict TLS server profile; test log: {}",
+            log.path.display()
+        );
     }
 
     fn collaboration_event(
@@ -5336,6 +5543,80 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
     }
 
     #[test]
+    fn antigravity_bootstrap_routes_to_backend_without_becoming_inference() {
+        let mut log = TestLog::new("antigravity_backend_support_routing");
+        let route = MitmRoute {
+            upstream_base_url: "https://cloudcode-pa.googleapis.com".to_string(),
+            custom_backend_base_url: Some("http://127.0.0.1:18081".to_string()),
+        };
+
+        for path in [
+            "/v1internal:loadCodeAssist",
+            "/v1internal:retrieveUserQuotaSummary",
+            "/v1internal:fetchAvailableModels",
+            "/v1internal:fetchUserInfo",
+            "/v1internal:fetchAdminControls",
+            "/v1internal:setUserSettings",
+            "/v1internal:listExperiments",
+            "/v1internal:writeTrajectoryAcls",
+            "/v1internal:recordCodeAssistMetrics",
+        ] {
+            assert!(
+                is_known_llm_backend_support_endpoint("cloudcode-pa.googleapis.com", "POST", path),
+                "missing AntiGravity bootstrap classification for {path}; log={}",
+                log.path.display()
+            );
+            assert!(
+                !is_known_llm_inference_endpoint("cloudcode-pa.googleapis.com", "POST", path),
+                "bootstrap call must not be recorded as inference: {path}; log={}",
+                log.path.display()
+            );
+        }
+
+        let (url, is_inference) = upstream_url_for_request(
+            &route,
+            "cloudcode-pa.googleapis.com",
+            "POST",
+            "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist?trace=1",
+        )
+        .expect("bootstrap upstream URL");
+        log.record("bootstrap_url", &url);
+        assert!(!is_inference);
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:18081/v1internal:loadCodeAssist?trace=1"
+        );
+
+        assert!(is_known_llm_inference_endpoint(
+            "cloudcode-pa.googleapis.com",
+            "POST",
+            "/v1internal:streamGenerateContent?alt=sse"
+        ));
+        assert!(is_known_llm_backend_support_endpoint(
+            "oauth2.googleapis.com",
+            "POST",
+            "/token"
+        ));
+
+        for (host, method, path) in [
+            ("www.googleapis.com", "GET", "/oauth2/v2/userinfo"),
+            (
+                "antigravity-unleash.goog",
+                "GET",
+                "/api/client/features?project=antigravity",
+            ),
+            ("antigravity-unleash.goog", "POST", "/api/client/register"),
+            ("antigravity-unleash.goog", "POST", "/api/client/metrics"),
+        ] {
+            assert!(
+                is_known_llm_backend_support_endpoint(host, method, path),
+                "missing hermetic AntiGravity bootstrap route for {method} {host}{path}; log={}",
+                log.path.display()
+            );
+        }
+    }
+
+    #[test]
     fn llm_api_call_data_detects_gemini_tool_calls_with_path_context() {
         let mut capture = test_capture();
         capture.path = "/v1beta/models/gemini-test:generateContent".to_string();
@@ -5362,6 +5643,36 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
         assert!(data.has_tool_calls);
         assert_eq!(data.input_tokens, 1);
         assert_eq!(data.output_tokens, 2);
+    }
+
+    #[test]
+    fn llm_api_call_data_decodes_antigravity_cloud_code_envelopes() {
+        let mut log = TestLog::new("antigravity_cloud_code_capture");
+        let mut capture = test_capture();
+        capture.origin_host = "cloudcode-pa.googleapis.com".to_string();
+        capture.path = "/v1internal:streamGenerateContent?alt=sse".to_string();
+        let request = br#"{
+            "model": "agent-harbor-test",
+            "request": {
+                "contents": [{"role":"user","parts":[{"text":"hi"}]}]
+            }
+        }"#;
+        let response = br#"data: {"response":{"candidates":[{"content":{"parts":[{"functionCall":{"id":"agy-tool-1","name":"write_file","args":{"file_path":"demo.txt"}}}]}}],"usageMetadata":{"promptTokenCount":17,"candidatesTokenCount":5,"totalTokenCount":22}},"traceId":"","metadata":{}}
+
+"#;
+
+        let data = llm_api_call_data(&capture, request, response);
+        log.record("model", &data.model_str());
+        log.record("message_count", &data.message_count);
+        log.record("has_tool_calls", &data.has_tool_calls);
+        log.record("input_tokens", &data.input_tokens);
+        log.record("output_tokens", &data.output_tokens);
+
+        assert_eq!(data.model_str().expect("model"), "agent-harbor-test");
+        assert_eq!(data.message_count, 1);
+        assert!(data.has_tool_calls);
+        assert_eq!(data.input_tokens, 17);
+        assert_eq!(data.output_tokens, 5);
     }
 
     #[test]

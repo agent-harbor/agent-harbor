@@ -19,6 +19,26 @@ Canonical invocations for starting tasks with the Antigravity GUI launcher:
   ah antigravity --model pro "Refactor core loop"
   ```
 
+For a managed task, Agent Harbor launches `agy` with `--new-project` and
+`--add-dir <workspace>`. AntiGravity does not infer an active workspace from
+the process working directory; omitting either flag leaves headless tools
+unable to address task files. The task-scoped Gemini settings also set
+`toolPermission` to `always-proceed`, because `agy --print` has no interactive
+reader for an approval prompt.
+
+AntiGravity rejects active workspace paths containing dot-prefixed components.
+REST-provisioned worktrees therefore use the visible
+`~/AgentHarborWorkspaces` cache by default. Deployments can override this with
+the absolute, non-hidden `AH_ANTIGRAVITY_WORKSPACE_CACHE_HOME` path. This
+override applies only to AntiGravity workspace provisioning and cleanup; other
+agents retain the configured workspace provider cache.
+
+Scenario-driven file edits use AntiGravity's native `write_to_file` tool. The
+proxy derives and confines the target to the absolute active workspace declared
+by the live request, rather than trusting the source workspace that existed
+before REST provisioning. A missing or invalid live workspace fails the edit
+instead of falling back to a host command.
+
 ### Window Isolation and Project Routing
 
 Antigravity operates as a single-instance Electron application. Multiple workspaces/branches cannot run as separate GUI instances due to Electron's singleton locks. Instead, Agent Harbor achieves isolation by scoping conversations to a dedicated project UUID:
@@ -52,8 +72,23 @@ MCP configurations translate into the global `~/.gemini/config/mcp_config.json` 
 
 Authentication is Google Account OAuth, performed in the Antigravity desktop
 shell or by running `agy` once and signing in. The resulting token is stored at
-`~/.gemini/antigravity-cli/antigravity-oauth-token` as
-`{"auth_method": "...", "token": "..."}`.
+`~/.gemini/antigravity-cli/antigravity-oauth-token` in the structured OAuth
+shape written by `agy`:
+
+```json
+{
+  "auth_method": "consumer",
+  "token": {
+    "access_token": "...",
+    "token_type": "Bearer",
+    "refresh_token": "...",
+    "expiry": "2099-01-01T00:00:00Z"
+  }
+}
+```
+
+The observed `auth_method` values are `consumer` and `gcp`; the usable access
+token is `token.access_token`, not a string-valued top-level `token`.
 
 There is no API-key environment variable: the `agy` binary exposes no
 `AGY_API_KEY`. `GEMINI_DIR` relocates the whole state directory, and is how

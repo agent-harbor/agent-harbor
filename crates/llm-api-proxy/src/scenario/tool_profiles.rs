@@ -1218,6 +1218,22 @@ impl ToolProfiles {
             .unwrap_or_else(|| path.to_string())
     }
 
+    /// Resolve a scenario path under the active workspace without allowing an
+    /// absolute path or lexical traversal to escape that workspace.
+    fn resolve_workspace_confined_path(&self, path: &str) -> Option<PathBuf> {
+        if path.is_empty() || path.contains('\0') {
+            return None;
+        }
+
+        let workspace_root = self.workspace_root.as_ref()?;
+        if Path::new(path).is_absolute() {
+            let target = Self::lexically_normalize_path(Path::new(path));
+            return target.starts_with(workspace_root).then_some(target);
+        }
+
+        Self::join_workspace_relative_path(workspace_root, path)
+    }
+
     fn resolve_workspace_relative_path_for_opencode(&self, path: &str) -> String {
         if path.is_empty() || path.contains('\0') || Path::new(path).is_absolute() {
             return path.to_string();
@@ -2892,6 +2908,79 @@ if not path.exists():
                     ]),
                 })
             }
+            "agentEdits" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let target = self.resolve_workspace_confined_path(path)?;
+
+                if let Some(content) = Self::first_string_arg(scenario_args, &["content", "text"]) {
+                    return Some(super::ToolCall {
+                        id,
+                        name: "write_to_file".to_string(),
+                        args: HashMap::from([
+                            (
+                                "TargetFile".to_string(),
+                                serde_yaml::Value::String(target.to_string_lossy().into_owned()),
+                            ),
+                            ("Overwrite".to_string(), serde_yaml::Value::Bool(true)),
+                            (
+                                "CodeContent".to_string(),
+                                serde_yaml::Value::String(content.to_string()),
+                            ),
+                            (
+                                "Description".to_string(),
+                                serde_yaml::Value::String(
+                                    "Create the requested scenario file.".to_string(),
+                                ),
+                            ),
+                            (
+                                "toolAction".to_string(),
+                                serde_yaml::Value::String("Writing marker file".to_string()),
+                            ),
+                            (
+                                "toolSummary".to_string(),
+                                serde_yaml::Value::String("Marker file write".to_string()),
+                            ),
+                        ]),
+                    });
+                }
+
+                let command = Self::file_exists_command(&target.to_string_lossy());
+
+                // AntiGravity validates both the command target and Cwd against
+                // its active workspace before executing a tool. ScenarioSession
+                // rebuilds this profile from the live request's workspace
+                // declaration, because REST provisioning can happen after the
+                // scenario proxy starts and make its configured root stale.
+                let workspace_root = self.workspace_root.as_ref()?;
+                Some(super::ToolCall {
+                    id,
+                    name: "run_command".to_string(),
+                    args: HashMap::from([
+                        (
+                            "CommandLine".to_string(),
+                            serde_yaml::Value::String(command),
+                        ),
+                        (
+                            "Cwd".to_string(),
+                            serde_yaml::Value::String(
+                                workspace_root.to_string_lossy().into_owned(),
+                            ),
+                        ),
+                        (
+                            "WaitMsBeforeAsync".to_string(),
+                            serde_yaml::Value::Number(serde_yaml::Number::from(10_000_u64)),
+                        ),
+                        (
+                            "toolAction".to_string(),
+                            serde_yaml::Value::String("Writing marker file".to_string()),
+                        ),
+                        (
+                            "toolSummary".to_string(),
+                            serde_yaml::Value::String("Marker file write".to_string()),
+                        ),
+                    ]),
+                })
+            }
             "runCmd" | "run_command" => {
                 let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
                 Some(super::ToolCall {
@@ -3236,7 +3325,14 @@ const TOOL_ALIAS_GROUPS: &[&[&str]] = &[
     // rewrites the whole file for both create and edit). Grouping them here
     // makes the expected native name and the proxy→AHR broadcast canonicalize
     // to the same capability so the ScenarioExpectation agreement holds.
-    &["Write", "write_file", "write", "create_file", "file_editor"],
+    &[
+        "Write",
+        "write_file",
+        "write",
+        "create_file",
+        "file_editor",
+        "write_to_file",
+    ],
     // File read.
     &["Read", "read_file", "read", "view", "cat"],
     // In-place edit / string replacement.
@@ -5004,6 +5100,89 @@ mod tests {
             call.args.get("content"),
             Some(&string_arg("written_by_grok"))
         );
+    }
+
+    #[test]
+    fn map_antigravity_agent_edits_uses_native_write_schema() {
+        let profiles = ToolProfiles::with_workspace_root("/tmp/stale-source-workspace");
+        let declared = DeclaredTools::from_request_payload(&serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "write_to_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "TargetFile": { "type": "string" },
+                            "Overwrite": { "type": "boolean" },
+                            "CodeContent": { "type": "string" },
+                            "Description": { "type": "string" },
+                            "toolAction": { "type": "string" },
+                            "toolSummary": { "type": "string" }
+                        },
+                        "required": [
+                            "TargetFile",
+                            "Overwrite",
+                            "CodeContent",
+                            "Description",
+                            "toolAction",
+                            "toolSummary"
+                        ]
+                    }
+                }
+            }]
+        }));
+        let mut args = HashMap::new();
+        args.insert("path".to_string(), string_arg(".fs_test_marker"));
+        args.insert("content".to_string(), string_arg("written_by_antigravity"));
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::AntiGravity,
+                "agentEdits",
+                &args,
+                Some("antigravity-agent-edit-1"),
+                &declared,
+            )
+            .expect("agentEdits should map to AntiGravity's native write tool");
+
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let log_dir = workspace.join("target/test-logs/llm-api-proxy");
+        std::fs::create_dir_all(&log_dir)
+            .expect("create AntiGravity agentEdits regression log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after UNIX epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "antigravity-agent-edits-schema-{}-{unique}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, format!("call={call:#?}\n"))
+            .expect("write AntiGravity agentEdits regression log");
+        let log_context = format!("log={}", log_path.display());
+
+        assert_eq!(call.id, "antigravity-agent-edit-1", "{log_context}");
+        assert_eq!(call.name, "write_to_file", "{log_context}");
+        assert_eq!(
+            call.args.get("TargetFile"),
+            Some(&string_arg("/tmp/stale-source-workspace/.fs_test_marker")),
+            "{log_context}"
+        );
+        assert_eq!(
+            call.args.get("Overwrite"),
+            Some(&serde_yaml::Value::Bool(true)),
+            "{log_context}"
+        );
+        assert_eq!(
+            call.args.get("CodeContent"),
+            Some(&string_arg("written_by_antigravity")),
+            "{log_context}"
+        );
+        assert_eq!(call.args.len(), 6, "{log_context}");
     }
 
     #[test]

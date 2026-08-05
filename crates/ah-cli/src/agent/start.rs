@@ -1496,6 +1496,32 @@ fn scrub_internal_env_vars() {
     }
 }
 
+/// Return the output directory selected by the prepared transparent-capture
+/// wrapper and materialize it before a sandbox profile is constructed.
+fn prepared_request_capture_output_dir(
+    command: &tokio::process::Command,
+    capture_wrapped: bool,
+) -> anyhow::Result<Option<PathBuf>> {
+    if !capture_wrapped {
+        return Ok(None);
+    }
+
+    let args: Vec<&OsStr> = command.as_std().get_args().collect();
+    let out_dir = args
+        .windows(2)
+        .find(|pair| pair[0] == OsStr::new("--out-dir"))
+        .map(|pair| PathBuf::from(pair[1]))
+        .filter(|path| !path.as_os_str().is_empty())
+        .context("transparent request-capture wrapper has no non-empty --out-dir")?;
+    fs::create_dir_all(&out_dir).with_context(|| {
+        format!(
+            "create request-capture output directory {}",
+            out_dir.display()
+        )
+    })?;
+    Ok(Some(out_dir))
+}
+
 /// Parse boolean values from command line (true/false, yes/no, 1/0, y/n)
 pub fn parse_bool(s: &str) -> Result<bool, String> {
     match s.to_lowercase().as_str() {
@@ -1570,14 +1596,22 @@ fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
 }
 
 impl AgentStartArgs {
-    fn request_capture_should_wrap_agent(&self) -> bool {
+    fn custom_llm_api_capture_backend(&self, agent_software: AgentSoftware) -> Option<&str> {
+        matches!(agent_software, AgentSoftware::AntiGravity)
+            .then_some(self.llm_api.as_deref())
+            .flatten()
+            .map(str::trim)
+            .filter(|backend| !backend.is_empty())
+    }
+
+    fn request_capture_should_wrap_agent(&self, agent_software: AgentSoftware) -> bool {
         if self.no_monitoring {
             return false;
         }
         if std::env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() == Some("1") {
             return false;
         }
-        std::env::var("AH_REQUEST_CAPTURE")
+        let explicitly_requested = std::env::var("AH_REQUEST_CAPTURE")
             .ok()
             .map(|value| {
                 matches!(
@@ -1585,7 +1619,8 @@ impl AgentStartArgs {
                     "1" | "true" | "yes" | "on" | "required"
                 )
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+        explicitly_requested || self.custom_llm_api_capture_backend(agent_software).is_some()
     }
 
     fn request_capture_codex_home(session_id: &str) -> anyhow::Result<PathBuf> {
@@ -1650,37 +1685,25 @@ impl AgentStartArgs {
         std::process::exit(status.code().unwrap_or(1));
     }
 
-    async fn exec_agent_with_optional_request_capture(
+    /// Prepare the final agent command, wrapping it with transparent request
+    /// capture when requested and supported.
+    ///
+    /// All execution substrates must call this before launching a local agent.
+    /// Keeping wrapper assembly separate from process execution prevents the
+    /// namespace/Seatbelt/Job Object paths from silently bypassing capture.
+    async fn prepare_agent_command_with_optional_request_capture(
         &self,
         agent: &dyn AgentExecutor,
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
-        extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
-    ) -> anyhow::Result<()> {
-        let agent_home_cleanup = self
-            .agent_home_session_cleanup_target(agent_software, &config.home_dir)
-            .map(|home_dir| (agent_software, home_dir));
-        if !self.request_capture_should_wrap_agent() {
-            // Raw `exec` replaces the process image, so the materialized Extra
-            // artifacts must remain on disk for the agent to read them for the
-            // whole session; there is no post-child point at which to tear them
-            // down (this process becomes the agent). Teardown here is therefore
-            // impossible without breaking the running session — the artifacts
-            // live under the isolated home until it is reclaimed, matching the
-            // agent-home cleanup which likewise does not run on the raw-exec
-            // path. The spawn-wait-exit branch below DOES tear down explicitly.
-            // On a successful `exec` the guard's `Drop` is bypassed (the process
-            // is replaced), leaving the artifacts in place; only if `exec` errors
-            // does the guard fall out of scope and tear down (a failed launch
-            // should leave a clean tree).
-            agent.exec(config).await?;
-            unreachable!("exec() should replace the current process")
-        }
-
-        if matches!(
-            agent_software,
-            AgentSoftware::Codex | AgentSoftware::CloudCodex
-        ) {
+    ) -> anyhow::Result<(tokio::process::Command, bool)> {
+        let capture_requested = self.request_capture_should_wrap_agent(agent_software);
+        if capture_requested
+            && matches!(
+                agent_software,
+                AgentSoftware::Codex | AgentSoftware::CloudCodex
+            )
+        {
             // Prepare Codex for the OpenAI-compatible provider origin before
             // building the command so transparent capture can route traffic to
             // the raw MITM. Do not disable WebSockets here: the MITM records
@@ -1709,6 +1732,9 @@ impl AgentStartArgs {
             .clone()
             .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
         let mut prepared = agent.prepare_launch(config).await?;
+        if !capture_requested {
+            return Ok((prepared, false));
+        }
         if matches!(
             agent_software,
             AgentSoftware::Codex | AgentSoftware::CloudCodex
@@ -1750,26 +1776,32 @@ impl AgentStartArgs {
         // slow probe simply omits the version (recorded as empty) rather than
         // aborting the launch.
         let agent_version = agent.detect_version().await.ok().map(|v| v.version);
-        let Some((proxy_program, proxy_args, notification_socket)) =
-            crate::agent_launchers::wrap_command_with_transparent_request_capture(
+        let custom_backend = self.custom_llm_api_capture_backend(agent_software);
+        let wrapped = match custom_backend {
+            Some(backend) => {
+                crate::agent_launchers::wrap_command_with_transparent_request_capture_backend(
+                    agent_software,
+                    child_program,
+                    child_args,
+                    &session_id,
+                    agent_version.as_deref(),
+                    Some(backend),
+                )
+            }
+            None => crate::agent_launchers::wrap_command_with_transparent_request_capture(
                 agent_software,
                 child_program,
                 child_args,
                 &session_id,
                 agent_version.as_deref(),
-            )
-        else {
+            ),
+        };
+        let Some((proxy_program, proxy_args, notification_socket)) = wrapped else {
             tracing::warn!(
                 agent = %agent.name(),
                 "Request capture was requested but no transparent capture wrapper was available"
             );
-            return Self::run_prepared_command_and_exit(
-                prepared,
-                "agent command",
-                agent_home_cleanup,
-                extras_teardown_guard,
-            )
-            .await;
+            return Ok((prepared, false));
         };
 
         let mut wrapper = tokio::process::Command::new(proxy_program);
@@ -1801,9 +1833,47 @@ impl AgentStartArgs {
             "Executing agent through transparent request-capture wrapper"
         );
 
+        Ok((wrapper, true))
+    }
+
+    async fn exec_agent_with_optional_request_capture(
+        &self,
+        agent: &dyn AgentExecutor,
+        agent_software: AgentSoftware,
+        config: AgentLaunchConfig,
+        extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
+    ) -> anyhow::Result<()> {
+        let agent_home_cleanup = self
+            .agent_home_session_cleanup_target(agent_software, &config.home_dir)
+            .map(|home_dir| (agent_software, home_dir));
+        if !self.request_capture_should_wrap_agent(agent_software) {
+            // Raw `exec` replaces the process image, so the materialized Extra
+            // artifacts must remain on disk for the agent to read them for the
+            // whole session; there is no post-child point at which to tear them
+            // down (this process becomes the agent). Teardown here is therefore
+            // impossible without breaking the running session — the artifacts
+            // live under the isolated home until it is reclaimed, matching the
+            // agent-home cleanup which likewise does not run on the raw-exec
+            // path. The spawn-wait-exit branch below DOES tear down explicitly.
+            // On a successful `exec` the guard's `Drop` is bypassed (the process
+            // is replaced), leaving the artifacts in place; only if `exec` errors
+            // does the guard fall out of scope and tear down (a failed launch
+            // should leave a clean tree).
+            agent.exec(config).await?;
+            unreachable!("exec() should replace the current process")
+        }
+
+        let (command, capture_wrapped) = self
+            .prepare_agent_command_with_optional_request_capture(agent, agent_software, config)
+            .await?;
+
         Self::run_prepared_command_and_exit(
-            wrapper,
-            "transparent request-capture wrapper",
+            command,
+            if capture_wrapped {
+                "transparent request-capture wrapper"
+            } else {
+                "agent command"
+            },
             agent_home_cleanup,
             extras_teardown_guard,
         )
@@ -3626,7 +3696,13 @@ impl AgentStartArgs {
                 use ah_macos_launcher::{MmapExecPolicy, launch_in_sandbox};
 
                 // Prepare command to get env vars and args
-                let cmd: tokio::process::Command = agent.prepare_launch(config.clone()).await?;
+                let (cmd, capture_wrapped) = self
+                    .prepare_agent_command_with_optional_request_capture(
+                        agent.as_ref(),
+                        agent_software,
+                        config.clone(),
+                    )
+                    .await?;
 
                 // Apply environment variables to current process so they propagate
                 for (key, val) in cmd.as_std().get_envs() {
@@ -3693,6 +3769,18 @@ impl AgentStartArgs {
                     }
                 }
 
+                if let Some(out_dir) = prepared_request_capture_output_dir(&cmd, capture_wrapped)? {
+                    let out_dir_str = out_dir.to_string_lossy().into_owned();
+                    launcher_config = launcher_config.allow_write(out_dir_str.clone());
+                    if let Ok(canonical) = std::fs::canonicalize(&out_dir) {
+                        if let Some(canonical_str) = canonical.to_str() {
+                            if canonical_str != out_dir_str {
+                                launcher_config = launcher_config.allow_write(canonical_str);
+                            }
+                        }
+                    }
+                }
+
                 // Launch in sandbox
                 launch_in_sandbox(launcher_config).context("Failed to launch agent in sandbox")?;
 
@@ -3718,6 +3806,18 @@ impl AgentStartArgs {
                         self.sandbox_type
                     ));
                 }
+
+                // Build the final command before the namespace mount plan so
+                // request capture's exact --out-dir, including its generated
+                // default, is writable inside the sandbox.
+                tracing::debug!("Linux sandbox: preparing agent launch command");
+                let (cmd, capture_wrapped) = self
+                    .prepare_agent_command_with_optional_request_capture(
+                        agent.as_ref(),
+                        agent_software,
+                        config.clone(),
+                    )
+                    .await?;
 
                 // Create sandbox configuration from CLI parameters
                 tracing::debug!("Linux sandbox: creating sandbox configuration");
@@ -3745,6 +3845,9 @@ impl AgentStartArgs {
                         }
                     }
                 }
+                if let Some(out_dir) = prepared_request_capture_output_dir(&cmd, capture_wrapped)? {
+                    extended_mount_rw.push(out_dir);
+                }
 
                 let allow_vms = self.allow_vms.unwrap_or(true) || self.allow_kvm == Some(true);
                 let allow_kvm = self.allow_kvm.unwrap_or_else(|| {
@@ -3769,9 +3872,6 @@ impl AgentStartArgs {
 
                 tracing::debug!("Linux sandbox: sandbox configuration created successfully");
 
-                // Prepare command
-                tracing::debug!("Linux sandbox: preparing agent launch command");
-                let cmd = agent.prepare_launch(config.clone()).await?;
                 let program = cmd.as_std().get_program().to_string_lossy().to_string();
                 let args: Vec<String> =
                     cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
@@ -3978,7 +4078,13 @@ impl AgentStartArgs {
                 // Windows sandbox launcher instead of exec'ing directly.
 
                 tracing::debug!("Windows sandbox: preparing agent launch command");
-                let cmd = agent.prepare_launch(config.clone()).await?;
+                let (cmd, _) = self
+                    .prepare_agent_command_with_optional_request_capture(
+                        agent.as_ref(),
+                        agent_software,
+                        config.clone(),
+                    )
+                    .await?;
 
                 // Extract program and args
                 let program = cmd.as_std().get_program().to_string_lossy().to_string();
@@ -4088,7 +4194,14 @@ impl AgentStartArgs {
                 tracing::info!("Using spawn+wait path (desktop session requires cleanup on exit)");
                 let agent_home_cleanup =
                     self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
-                let mut child = agent.launch(config).await?;
+                let (mut command, _) = self
+                    .prepare_agent_command_with_optional_request_capture(
+                        agent.as_ref(),
+                        agent_software,
+                        config,
+                    )
+                    .await?;
+                let mut child = command.spawn()?;
                 let status = child.wait().await?;
                 // desktop_lifecycle drops here, killing sway
                 drop(_desktop_lifecycle);
@@ -5880,7 +5993,8 @@ impl AgentStartArgs {
             // commands ARE still rewritten and forwarded to the remote.
             // @spec specs/Public/SSH-Remote-Sessions.md §4.5
             if shim_found
-                && (self.acp_agent_cmd.is_some() || self.request_capture_should_wrap_agent())
+                && (self.acp_agent_cmd.is_some()
+                    || self.request_capture_should_wrap_agent(agent_software))
             {
                 config = config.env("AH_CMDTRACE_SKIP_REWRITE", "1");
             }
@@ -11098,6 +11212,52 @@ mod tests {
         path
     }
 
+    #[test]
+    fn prepared_capture_output_dir_is_materialized_for_sandbox_mounts() {
+        let log_path = create_test_log("prepared-capture-output-dir-sandbox-mounts");
+        let temp = tempfile::TempDir::new().expect("create capture output fixture");
+        let out_dir = temp.path().join("nested/capture-output");
+        let mut command = tokio::process::Command::new("llm-api-proxy");
+        command
+            .arg("raw-tls-mitm-launch")
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .arg("--")
+            .arg("agent");
+
+        let resolved = prepared_request_capture_output_dir(&command, true)
+            .expect("resolve prepared request-capture output directory");
+        std::fs::write(
+            &log_path,
+            format!(
+                "command={:?}\nresolved={resolved:?}\nexists={}\n",
+                command.as_std(),
+                out_dir.is_dir()
+            ),
+        )
+        .expect("write request-capture sandbox regression log");
+        assert_eq!(resolved.as_deref(), Some(out_dir.as_path()));
+        assert!(
+            out_dir.is_dir(),
+            "capture output directory must exist before sandbox construction; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            prepared_request_capture_output_dir(&command, false)
+                .expect("disabled capture should not inspect wrapper arguments"),
+            None
+        );
+
+        let missing = tokio::process::Command::new("llm-api-proxy");
+        let error = prepared_request_capture_output_dir(&missing, true)
+            .expect_err("wrapped capture without --out-dir must fail closed");
+        assert!(
+            error.to_string().contains("no non-empty --out-dir"),
+            "unexpected invariant error: {error:#}; log={}",
+            log_path.display()
+        );
+    }
+
     fn unexpected_exact_starting_point_query(
         id: &str,
     ) -> impl std::future::Future<Output = anyhow::Result<String>> {
@@ -11558,7 +11718,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn agent_start_request_capture_wraps_only_when_explicitly_requested() {
+        let _log = create_test_log("agent-start-explicit-request-capture");
         #[derive(Parser)]
         struct Wrapper {
             #[command(flatten)]
@@ -11577,7 +11739,7 @@ mod tests {
         ]);
 
         assert!(
-            wrapper.args.request_capture_should_wrap_agent(),
+            wrapper.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
             "ah agent start should enable transparent request capture when the recorder explicitly requests it"
         );
 
@@ -11591,7 +11753,7 @@ mod tests {
             "--no-monitoring",
         ]);
         assert!(
-            !disabled.args.request_capture_should_wrap_agent(),
+            !disabled.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
             "--no-monitoring should disable transparent request capture"
         );
 
@@ -11605,8 +11767,56 @@ mod tests {
             "--non-interactive",
         ]);
         assert!(
-            !socket_only.args.request_capture_should_wrap_agent(),
+            !socket_only.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
             "a notification socket alone is also used by config-override monitoring and must not imply transparent request capture"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn antigravity_custom_llm_api_enables_capture_without_global_env() {
+        let _log = create_test_log("antigravity-custom-api-request-capture");
+        let _capture = EnvVarGuard::remove("AH_REQUEST_CAPTURE");
+        let _active = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ACTIVE");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let antigravity = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "anti-gravity",
+            "--llm-api",
+            "http://127.0.0.1:18081/v1",
+            "--prompt",
+            "say hi",
+            "--non-interactive",
+        ]);
+        assert_eq!(
+            antigravity.args.custom_llm_api_capture_backend(AgentSoftware::AntiGravity),
+            Some("http://127.0.0.1:18081/v1")
+        );
+        assert!(
+            antigravity.args.request_capture_should_wrap_agent(AgentSoftware::AntiGravity),
+            "AntiGravity has no native API endpoint override, so its custom backend must use transparent routing"
+        );
+
+        let codex = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--llm-api",
+            "http://127.0.0.1:18081/v1",
+            "--prompt",
+            "say hi",
+            "--non-interactive",
+        ]);
+        assert!(
+            !codex.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
+            "agents with native custom endpoint support must retain the normal non-capture launch path"
         );
     }
 

@@ -2468,17 +2468,63 @@ impl NativeTuiHarness {
                 // per-test working dir so runs stay isolated.
                 let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
                     .context("resolve workspace ah binary for agy native-TUI launch")?;
+                let proxy_bin = crate::workspace_binaries::resolve_or_build_binary("llm-api-proxy")
+                    .context("resolve workspace llm-api-proxy binary for agy native-TUI")?;
                 let esc = |s: String| shell_escape::escape(s.into()).into_owned();
 
+                use ah_domain_types::agent::AgentSoftware;
+
                 let home_str = self.working_dir.to_string_lossy().to_string();
-                let gemini_dir = self.working_dir.join(".gemini");
+                let ah_home = self.working_dir.join(".ah-home");
+                let agent_home = ah_home.join("agents").join("agy");
+                let gemini_dir = agent_home.join(".gemini");
+                crate::test_credentials::write_antigravity_oauth_fixture(&agent_home)
+                    .context("seed agy structured OAuth fixture")?;
+                let capture_out_dir = self.working_dir.join("agy-request-capture");
+                fs::create_dir_all(&capture_out_dir)
+                    .context("create agy request-capture directory")?;
+                let backend = format!("http://127.0.0.1:{proxy_port}");
+                let routes = AgentSoftware::AntiGravity
+                    .provider_model()
+                    .connect_redirect_hosts()
+                    .iter()
+                    .map(|provider_host| {
+                        if provider_host.forward_only {
+                            // Never send the synthetic test credential to a real
+                            // Google auth or user-info endpoint.
+                            format!("{}={backend}", provider_host.host)
+                        } else {
+                            format!(
+                                "{}=https://{},backend={backend}",
+                                provider_host.host, provider_host.host
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(";");
+                let node_shim = crate::workspace_binaries::workspace_root()
+                    .join("scripts")
+                    .join("ah_node_connect_redirect.cjs");
                 Ok(format!(
-                    "GEMINI_DIR={} HOME={} USERPROFILE={} {} agent start --agent agy \
+                    "AH_HOME={} AH_REQUEST_CAPTURE=required \
+                     AH_REQUEST_CAPTURE_BACKEND={} AH_REQUEST_CAPTURE_ROUTES={} \
+                     AH_REQUEST_CAPTURE_ORIGINS=127.0.0.1:443 \
+                     AH_REQUEST_CAPTURE_OUT_DIR={} AH_LLM_API_PROXY_BIN={} \
+                     AH_NODE_CONNECT_SHIM_PATH={} GEMINI_DIR={} HOME={} USERPROFILE={} \
+                     {} agent start --agent agy --model agent-harbor-test \
+                     --llm-api {} \
                      --working-copy in-place --home-isolation isolated",
+                    esc(ah_home.to_string_lossy().into_owned()),
+                    esc(backend.clone()),
+                    esc(routes),
+                    esc(capture_out_dir.to_string_lossy().into_owned()),
+                    esc(proxy_bin.to_string_lossy().into_owned()),
+                    esc(node_shim.to_string_lossy().into_owned()),
                     esc(gemini_dir.to_string_lossy().into_owned()),
                     esc(home_str.clone()),
                     esc(home_str),
                     esc(ah_bin.to_string_lossy().into_owned()),
+                    esc(backend),
                 ))
             }
             AgentType::MockAgent => {
@@ -2783,6 +2829,13 @@ impl NativeTuiHarness {
                 collect_session_search_dirs(session_dir, &mut dirs);
                 dirs
             }
+            AgentType::AntiGravity => {
+                // agy nests each transcript below
+                // brain/<conversation>/.system_generated/logs/.
+                let mut dirs = vec![session_dir.to_path_buf()];
+                collect_session_search_dirs(session_dir, &mut dirs);
+                dirs
+            }
             AgentType::Copilot => {
                 // Copilot nests per-session state under
                 // ~/.copilot/session-state/<uuid>/; search the root and child dirs.
@@ -3056,7 +3109,9 @@ impl NativeTuiHarness {
                 // native-TUI auto-answer.
                 self.working_dir.join(".cursor")
             }
-            AgentType::AntiGravity => PathBuf::from(&home).join(".antigravity/sessions"),
+            AgentType::AntiGravity => {
+                self.working_dir.join(".ah-home/agents/agy/.gemini/antigravity-cli/brain")
+            }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");
             }
@@ -3566,6 +3621,46 @@ impl NativeTuiHarness {
             .as_deref()
             .map(Self::qwen_composer_ready_on_screen)
             .unwrap_or(false)
+    }
+
+    fn antigravity_composer_ready_on_screen(screen: &str) -> bool {
+        let lower = screen.to_ascii_lowercase();
+        lower.contains("antigravity cli")
+            && lower.contains("? for shortcuts")
+            && !lower.contains("signing in")
+    }
+
+    fn antigravity_composer_visible(&self) -> bool {
+        self.recorder_screen_text()
+            .as_deref()
+            .map(Self::antigravity_composer_ready_on_screen)
+            .unwrap_or(false)
+    }
+
+    /// The real agy process can spend more than ten seconds starting its
+    /// language server and completing OAuth bootstrap. Input delivered before
+    /// its composer mounts is silently discarded, so gate on the rendered
+    /// signed-in composer instead of sleeping for a guessed duration.
+    async fn wait_for_antigravity_composer(&self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if self.antigravity_composer_visible() {
+                info!("AntiGravity native-TUI composer is mounted and ready for input");
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "AntiGravity native-TUI composer did not become ready within 45s \
+                     (ahr={}, request_capture={})",
+                    self.ahr_output_file
+                        .as_deref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "<none>".to_string()),
+                    self.working_dir.join("agy-request-capture").display(),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// Wait for Qwen's real Ink composer to finish mounting. The caller owns the
@@ -4409,6 +4504,9 @@ impl TestHarness for NativeTuiHarness {
             // so TYPE the prompt into it, GATED on the composer actually rendering on
             // the recorder screen (like the amp arm), instead of a blind inject.
             self.send_cursor_prompt_screen_gated(prompt).await?;
+        } else if matches!(self.agent_type, AgentType::AntiGravity) {
+            self.wait_for_antigravity_composer().await?;
+            self.send_pty_input(prompt)?;
         } else if matches!(self.agent_type, AgentType::Qwen) {
             self.wait_for_qwen_composer_until(
                 qwen_interaction_deadline
@@ -4895,11 +4993,8 @@ impl NativeTuiHarnessBuilder {
         // On Windows, always use the recorder wrapper to work around ConPTY EOF
         // issues where the PTY reader returns immediately.  The `ah agent record`
         // wrapper handles this with a direct spawn bypass.
-        let use_recorder = if cfg!(windows) {
-            true
-        } else {
-            self.use_recorder
-        };
+        let use_recorder =
+            cfg!(windows) || self.use_recorder || self.agent_type.native_tui_requires_recorder();
 
         // Perform session seeding for agents that support it
         // If the scenario has historical events (before sessionStart), seed them.
@@ -5170,6 +5265,38 @@ mod tests {
         anyhow::ensure!(
             NativeTuiHarness::qwen_composer_ready_on_screen(ready_with_retained_initializing),
             "Qwen redraw after initialization was hidden by retained terminal history; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_prompt_readiness_requires_signed_in_composer() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("antigravity_prompt_readiness_requires_signed_in_composer")?;
+        let wrapper_only = "[stackable-hooks] resolved connect\nWhat is 2+2?";
+        let signing_in = "Welcome to the Antigravity CLI. You are currently not signed in.\n\
+                          Signing in...";
+        let ready = "Antigravity CLI 1.0.15\nagent-harbor@example.invalid\n\
+                     Agent Harbor Test\n>\n? for shortcuts";
+        log.append(format!("wrapper_only={wrapper_only:?}"))?;
+        log.append(format!("signing_in={signing_in:?}"))?;
+        log.append(format!("ready={ready:?}"))?;
+
+        anyhow::ensure!(
+            !NativeTuiHarness::antigravity_composer_ready_on_screen(wrapper_only),
+            "recorder diagnostics were mistaken for agy's composer; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            !NativeTuiHarness::antigravity_composer_ready_on_screen(signing_in),
+            "agy's OAuth bootstrap frame was mistaken for its composer; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            NativeTuiHarness::antigravity_composer_ready_on_screen(ready),
+            "agy's signed-in composer was not recognized; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

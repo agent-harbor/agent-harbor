@@ -579,7 +579,10 @@ impl AgentType {
             // requests.
             AgentType::Cursor => "cursor",
             AgentType::MockAgent => "mock-agent",
-            AgentType::AntiGravity => "antigravity",
+            // `antigravity` identifies the GUI launcher in AgentSoftware. Use the
+            // native CLI's canonical key so the proxy selects its command-tool
+            // profile rather than treating the session as a GUI interaction.
+            AgentType::AntiGravity => "agy",
         }
     }
 
@@ -638,6 +641,20 @@ impl AgentType {
         true
     }
 
+    /// Check whether this agent can be launched through the ACP harness.
+    ///
+    /// Keep production agents aligned with the canonical [`AgentSoftware`]
+    /// capability registry. `MockAgent` is the sole test-only exception: it
+    /// implements ACP directly but intentionally has no production enum variant.
+    pub fn supports_acp(&self) -> bool {
+        match self {
+            AgentType::MockAgent => true,
+            agent => AgentSoftware::try_from(*agent)
+                .expect("every production test agent maps to AgentSoftware")
+                .supports_acp(),
+        }
+    }
+
     /// Check if this agent type supports Native TUI mode
     ///
     /// Native TUI mode runs the agent in its native terminal interface without
@@ -670,6 +687,16 @@ impl AgentType {
             AgentType::AntiGravity => true,
             AgentType::MockAgent => false, // MockAgent only works via ACP
         }
+    }
+
+    /// Whether native execution must use the production recorder wrapper.
+    ///
+    /// Cursor and AntiGravity do not expose a usable provider endpoint override.
+    /// Their hermetic native tests therefore need the recorder's `ah agent start`
+    /// two-hop, which installs transparent request capture before launching the
+    /// real CLI. A direct PTY launch cannot be made equivalent.
+    pub fn native_tui_requires_recorder(&self) -> bool {
+        matches!(self, AgentType::Cursor | AgentType::AntiGravity)
     }
 
     /// Get the reason why an agent is not testable, if applicable
@@ -1144,6 +1171,15 @@ pub fn get_agent_behavior(agent_type: AgentType) -> Box<dyn AgentBehavior> {
 mod tests {
     use super::*;
 
+    fn write_agent_type_test_log(name: &str, content: &str) -> std::path::PathBuf {
+        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/agent-types");
+        std::fs::create_dir_all(&log_dir).expect("create agent-type test log directory");
+        let log_path = log_dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(&log_path, content).expect("write agent-type test log");
+        log_path
+    }
+
     /// Verifies AgentType default is OpenCode.
     #[test]
     fn test_agent_type_defaults() {
@@ -1206,6 +1242,22 @@ mod tests {
     fn test_agent_type_proxy_identifiers() {
         assert_eq!(AgentType::OpenCode.proxy_agent_type(), "opencode");
         assert_eq!(AgentType::MockAgent.proxy_agent_type(), "mock-agent");
+    }
+
+    /// The native AntiGravity CLI must not be confused with its GUI launcher.
+    #[test]
+    fn antigravity_proxy_identifier_selects_native_cli() {
+        let proxy_key = AgentType::AntiGravity.proxy_agent_type();
+        let parsed = AgentSoftware::from_str_flexible(proxy_key);
+        let log_path = write_agent_type_test_log(
+            "antigravity-proxy-identifier",
+            &format!("proxy_key={proxy_key:?}\nparsed={parsed:?}\n"),
+        );
+        let failure_hint = format!("full test log: {}", log_path.display());
+
+        assert_eq!(proxy_key, "agy", "{failure_hint}");
+        assert_eq!(parsed, Some(AgentSoftware::AntiGravity), "{failure_hint}");
+        assert_ne!(parsed, Some(AgentSoftware::Antigravity), "{failure_hint}");
     }
 
     /// Verifies OpenCodeBehavior quirks: EndTurn on cancel, no mode updates.

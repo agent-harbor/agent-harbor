@@ -211,11 +211,19 @@ absent (or `unspecified`) while `status` is `RUNNING`.
 
 ## Credentials
 
-`~/.gemini/antigravity-cli/antigravity-oauth-token` is a JSON object with
-exactly two keys:
+`~/.gemini/antigravity-cli/antigravity-oauth-token` is a JSON object with a
+recognized `auth_method` (`consumer` or `gcp`) and a structured OAuth token:
 
 ```json
-{ "auth_method": "...", "token": "..." }
+{
+  "auth_method": "consumer",
+  "token": {
+    "access_token": "...",
+    "token_type": "Bearer",
+    "refresh_token": "...",
+    "expiry": "2099-01-01T00:00:00Z"
+  }
+}
 ```
 
 There is no `auth.json`, and the binary exposes no `AGY_API_KEY` /
@@ -232,7 +240,7 @@ plus one **undocumented** subcommand, `agentapi` (below).
 Session-relevant flags:
 
 | Flag                              | Effect                                                                |
-| --------------------------------- | --------------------------------------------------------------------- | ------ | ------ |
+| --------------------------------- | --------------------------------------------------------------------- |
 | `-p`, `--print`, `--prompt`       | Run one prompt non-interactively and print the response               |
 | `--output-format`                 | Output format for print mode: `text` (default), `json`, `stream-json` |
 | `--print-timeout`                 | Timeout for print mode (default `5m0s`)                               |
@@ -241,7 +249,7 @@ Session-relevant flags:
 | `--conversation <ID>`             | Resume a conversation by id                                           |
 | `--project <ID>`, `--new-project` | Bind the session to a project                                         |
 | `--model <ID>`                    | Model for the session (`agy models` lists the catalog)                |
-| `--effort`                        | Reasoning effort (`low                                                | medium | high`) |
+| `--effort`                        | Reasoning effort (`low`, `medium`, or `high`)                         |
 | `--dangerously-skip-permissions`  | Auto-approve tool permission prompts                                  |
 | `--add-dir`                       | Add a directory to the workspace (repeatable)                         |
 | `--sandbox`                       | Run with terminal restrictions                                        |
@@ -249,6 +257,12 @@ Session-relevant flags:
 There is **no** `--non-interactive` flag (the headless switch is `--print`) and
 no endpoint override of any kind: no `--api-base-url`, and the binary carries
 no `AGY_API_BASE_URL`.
+
+Agent Harbor combines `--new-project` with `--add-dir <workspace>` for each
+managed launch. The working directory alone does not register an active
+AntiGravity workspace. For headless execution, the isolated Gemini home also
+sets `toolPermission` to `always-proceed`; observed `agy` versions do not apply
+`--dangerously-skip-permissions` to the `--print` approval path reliably.
 
 ## The undocumented `agentapi` subcommand
 
