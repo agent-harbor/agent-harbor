@@ -574,9 +574,6 @@ async fn test_overlay_mode_cow() -> Result<()> {
         ci_skip_tracker::skip!("Requires AgentFS overlay (Linux/macOS)");
     }
 
-    // Skip in CI - requires AgentFS daemon which is not started in CI environment
-    skip_in_ci_result!("AgentFS daemon not available in CI");
-
     // Fail fast if no overlay transport is available
     let overlay_mode = available_rest_overlay_mode().unwrap_or_else(|| {
         panic!(
