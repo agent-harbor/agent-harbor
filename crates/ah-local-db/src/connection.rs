@@ -1052,6 +1052,19 @@ async fn repair_e7d_tenant_to_org_metadata_for_postgres(
             "failed to inspect PostgreSQL isolation root for e7d62955a compatibility: {error}"
         ))
     })?;
+    if isolation_roots == (1, 1) {
+        // The additive tenants/orgs rollout is authenticated by
+        // `expand_legacy_org_schema` immediately after this narrowly-scoped
+        // historical repair. A valid dual schema intentionally carries the
+        // rename record after contract authorization, which the older
+        // org-only repair must not misclassify as a corrupt isolation root.
+        transaction.rollback().await.map_err(|error| {
+            crate::Error::migration(format!(
+                "failed to close no-op PostgreSQL e7d62955a compatibility transaction: {error}"
+            ))
+        })?;
+        return Ok(());
+    }
     let Some(repair) = build_short_lived_schema_repair(
         &migrator,
         E7D_POSTGRES_CHECKSUM_MANIFEST,
@@ -1247,6 +1260,11 @@ async fn run_postgres_migrations(pool: &PgPool) -> crate::Result<()> {
     let migration_result = async {
         repair_known_migration_checksums_for_postgres(&mut connection).await?;
         repair_e7d_tenant_to_org_metadata_for_postgres(&mut connection).await?;
+        crate::org_schema_compatibility::expand_legacy_org_schema(
+            &mut connection,
+            crate::org_schema_compatibility::ExpandMode::RecordRename,
+        )
+        .await?;
         let mut migrator = sqlx::migrate!("./migrations/postgres");
         migrator.set_locking(false);
         migrator
