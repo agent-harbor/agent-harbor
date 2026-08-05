@@ -19,7 +19,7 @@
 //!
 //! [`SessionFileEvent`]: crate::session_watchers::SessionFileEvent
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, Metadata};
 use std::io::{self, BufRead as _, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -66,10 +66,16 @@ const NATIVE_SESSION_SCAN_ENTRY_LIMIT: usize = 100_000;
 const NATIVE_SESSION_SCAN_DEPTH_LIMIT: usize = 64;
 const NATIVE_SESSION_METADATA_BYTE_LIMIT: u64 = 1024 * 1024;
 const NATIVE_SESSION_SHARED_STORE_ROW_LIMIT: usize = 100_000;
+const ANTIGRAVITY_LOG_FILE_LIMIT: usize = 64;
 
 /// Maximum number of native tool-output characters retained in the REST/WebUI
 /// event projection. The AHR fusion path keeps the complete native payload.
 pub const NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS: usize = 16 * 1024;
+
+/// Maximum unresolved native tool calls retained while projecting REST/WebUI
+/// events. Native session files are agent-controlled input, so an endless run
+/// of tool calls without results must not grow recorder memory without bound.
+const NATIVE_SESSION_PENDING_TOOL_LIMIT: usize = 4096;
 
 /// Files present before the recorded child starts.
 ///
@@ -950,7 +956,7 @@ fn antigravity_session_identity(path: &Path) -> Option<(String, PathBuf)> {
         return None;
     }
     let state_dir = brain.parent()?;
-    Some((session_id.to_owned(), state_dir.join("history.jsonl")))
+    Some((session_id.to_owned(), state_dir.to_path_buf()))
 }
 
 fn antigravity_transcript_prompt(path: &Path) -> Option<(String, SystemTime)> {
@@ -982,14 +988,13 @@ fn system_times_within(left: SystemTime, right: SystemTime, tolerance: Duration)
         .is_ok_and(|difference| difference <= tolerance)
 }
 
-/// Build AntiGravity ownership candidates by correlating its transcript mirror
-/// with the prompt history record that carries the workspace. Neither file is
-/// sufficient alone: transcript paths carry the conversation UUID and entries
-/// carry creation time, while `history.jsonl` carries prompt text and cwd.
-fn declared_antigravity_sessions(path: &Path) -> Option<Vec<NativeSessionFileMetadata>> {
-    let (session_id, history_path) = antigravity_session_identity(path)?;
-    let (request, transcript_started_at) = antigravity_transcript_prompt(path)?;
-
+fn antigravity_history_sessions(
+    state_dir: &Path,
+    session_id: &str,
+    request: &str,
+    transcript_started_at: SystemTime,
+) -> Option<Vec<NativeSessionFileMetadata>> {
+    let history_path = state_dir.join("history.jsonl");
     let before = std::fs::symlink_metadata(&history_path).ok()?;
     if !before.file_type().is_file() {
         return None;
@@ -1023,7 +1028,7 @@ fn declared_antigravity_sessions(path: &Path) -> Option<Vec<NativeSessionFileMet
             return None;
         }
         let value = serde_json::from_str::<serde_json::Value>(&line.ok()?).ok()?;
-        if value.get("display").and_then(serde_json::Value::as_str) != Some(request.as_str()) {
+        if value.get("display").and_then(serde_json::Value::as_str) != Some(request) {
             continue;
         }
         let history_started_at = value.get("timestamp").and_then(timestamp_from_json_value)?;
@@ -1040,7 +1045,7 @@ fn declared_antigravity_sessions(path: &Path) -> Option<Vec<NativeSessionFileMet
             .map(str::trim)
             .filter(|workspace| !workspace.is_empty())?;
         candidates.push(NativeSessionFileMetadata {
-            session_id: Some(session_id.clone()),
+            session_id: Some(session_id.to_owned()),
             cwd: Some(PathBuf::from(cwd)),
             session_started_at: Some(transcript_started_at),
             parent_session_id: None,
@@ -1056,6 +1061,348 @@ fn declared_antigravity_sessions(path: &Path) -> Option<Vec<NativeSessionFileMet
         return None;
     }
     Some(candidates)
+}
+
+/// Read a regular file twice and accept it only when its identity, length, and
+/// bytes remain stable. AntiGravity updates shared metadata while running; a
+/// mixed or replaced read must never become an ownership proof.
+fn read_stable_bounded_native_file(path: &Path) -> Option<Vec<u8>> {
+    fn read_once(path: &Path, expected_identity: NativeSessionFileIdentity) -> Option<Vec<u8>> {
+        let file = File::open(path).ok()?;
+        let opened = file.metadata().ok()?;
+        if native_session_file_identity(path, &opened) != expected_identity {
+            return None;
+        }
+        let mut contents = Vec::new();
+        let mut limited = file.take(NATIVE_SESSION_METADATA_BYTE_LIMIT.saturating_add(1));
+        limited.read_to_end(&mut contents).ok()?;
+        ((contents.len() as u64) <= NATIVE_SESSION_METADATA_BYTE_LIMIT).then_some(contents)
+    }
+
+    let before = std::fs::symlink_metadata(path).ok()?;
+    if !before.file_type().is_file() || before.len() > NATIVE_SESSION_METADATA_BYTE_LIMIT {
+        return None;
+    }
+    let identity = native_session_file_identity(path, &before);
+    if !identity.is_available() {
+        return None;
+    }
+    let first = read_once(path, identity)?;
+    let between = std::fs::symlink_metadata(path).ok()?;
+    if !between.file_type().is_file()
+        || between.len() != before.len()
+        || native_session_file_identity(path, &between) != identity
+    {
+        return None;
+    }
+    let second = read_once(path, identity)?;
+    let after = std::fs::symlink_metadata(path).ok()?;
+    if !after.file_type().is_file()
+        || after.len() != before.len()
+        || native_session_file_identity(path, &after) != identity
+        || first != second
+    {
+        return None;
+    }
+    Some(first)
+}
+
+/// Resolve the conversation's workspace from AntiGravity's own metadata cache.
+///
+/// Headless `agy` releases do not consistently append `history.jsonl`, but they
+/// do publish the conversation UUID and its workspace URIs in
+/// `cache/conversation_metadata.json`. The transcript path supplies the same
+/// UUID, making this a direct vendor-owned ownership correlation rather than a
+/// recent-file heuristic.
+fn antigravity_conversation_metadata_sessions(
+    state_dir: &Path,
+    session_id: &str,
+    transcript_started_at: SystemTime,
+) -> Option<Vec<NativeSessionFileMetadata>> {
+    const MAX_WORKSPACE_URIS: usize = 64;
+
+    let metadata_path = state_dir.join("cache/conversation_metadata.json");
+    let contents = read_stable_bounded_native_file(&metadata_path)?;
+    let value = serde_json::from_slice::<serde_json::Value>(&contents).ok()?;
+    let summary = value.get("conversations")?.get(session_id)?.get("summary")?;
+    if summary.get("ID").and_then(serde_json::Value::as_str) != Some(session_id) {
+        return None;
+    }
+    let workspace_uris = summary.get("WorkspaceURIs")?.as_array()?;
+    if workspace_uris.is_empty() || workspace_uris.len() > MAX_WORKSPACE_URIS {
+        return None;
+    }
+
+    let mut workspaces = HashSet::new();
+    for workspace_uri in workspace_uris {
+        let uri = workspace_uri.as_str()?.trim();
+        let uri = url::Url::parse(uri).ok()?;
+        if uri.scheme() != "file" || uri.query().is_some() || uri.fragment().is_some() {
+            return None;
+        }
+        let workspace = uri.to_file_path().ok()?;
+        if !workspace.is_absolute() {
+            return None;
+        }
+        workspaces.insert(workspace);
+    }
+
+    Some(
+        workspaces
+            .into_iter()
+            .map(|cwd| NativeSessionFileMetadata {
+                session_id: Some(session_id.to_owned()),
+                cwd: Some(cwd),
+                session_started_at: Some(transcript_started_at),
+                parent_session_id: None,
+                is_subagent: false,
+            })
+            .collect(),
+    )
+}
+
+/// Read stable head and tail windows from an append-only AntiGravity log.
+///
+/// The project/conversation binding is emitted near startup for a new log and
+/// near EOF when a legacy shared log is appended. Reading both bounded windows
+/// keeps discovery usable for long sessions without allowing an unbounded log
+/// to consume recorder memory. A double read rejects in-place mutation while
+/// permitting bytes to be appended beyond the captured length.
+fn read_stable_antigravity_log_windows(path: &Path) -> Option<Vec<Vec<u8>>> {
+    fn read_once(
+        path: &Path,
+        identity: NativeSessionFileIdentity,
+        captured_len: u64,
+    ) -> Option<Vec<Vec<u8>>> {
+        let mut file = File::open(path).ok()?;
+        let opened = file.metadata().ok()?;
+        if native_session_file_identity(path, &opened) != identity || opened.len() < captured_len {
+            return None;
+        }
+
+        let window_len = NATIVE_SESSION_METADATA_BYTE_LIMIT.min(captured_len);
+        let mut head = Vec::new();
+        file.by_ref().take(window_len).read_to_end(&mut head).ok()?;
+        let mut windows = vec![head];
+
+        if captured_len > NATIVE_SESSION_METADATA_BYTE_LIMIT {
+            let tail_start = captured_len.saturating_sub(NATIVE_SESSION_METADATA_BYTE_LIMIT);
+            file.seek(SeekFrom::Start(tail_start)).ok()?;
+            let mut tail = Vec::new();
+            file.take(NATIVE_SESSION_METADATA_BYTE_LIMIT).read_to_end(&mut tail).ok()?;
+            // The tail starts at an arbitrary byte. Drop that partial line so
+            // crafted prefix bytes cannot be joined to a valid-looking record.
+            let first_complete_line = tail.iter().position(|byte| *byte == b'\n')? + 1;
+            tail.drain(..first_complete_line);
+            windows.push(tail);
+        }
+        Some(windows)
+    }
+
+    let before = std::fs::symlink_metadata(path).ok()?;
+    if !before.file_type().is_file() {
+        return None;
+    }
+    let identity = native_session_file_identity(path, &before);
+    if !identity.is_available() {
+        return None;
+    }
+    let captured_len = before.len();
+    let first = read_once(path, identity, captured_len)?;
+    let between = std::fs::symlink_metadata(path).ok()?;
+    if !between.file_type().is_file()
+        || between.len() < captured_len
+        || native_session_file_identity(path, &between) != identity
+    {
+        return None;
+    }
+    let second = read_once(path, identity, captured_len)?;
+    let after = std::fs::symlink_metadata(path).ok()?;
+    if !after.file_type().is_file()
+        || after.len() < captured_len
+        || native_session_file_identity(path, &after) != identity
+        || first != second
+    {
+        return None;
+    }
+    Some(first)
+}
+
+fn antigravity_log_project_ids(contents: &[u8], session_id: &str) -> Option<HashSet<String>> {
+    const PROJECT_MARKER: &str = "Conversation using project ID: ";
+    const CONVERSATION_MARKER: &str = "Created conversation ";
+
+    let contents = std::str::from_utf8(contents).ok()?;
+    let mut pending_project_id = None;
+    let mut project_ids = HashSet::new();
+    for line in contents.lines() {
+        if let Some((_, project_id)) = line.split_once(PROJECT_MARKER) {
+            let project_id = project_id.trim();
+            pending_project_id = uuid::Uuid::parse_str(project_id)
+                .ok()
+                .filter(|id| id.get_version() == Some(uuid::Version::Random))
+                .map(|_| project_id.to_owned());
+            continue;
+        }
+        let Some((_, conversation_id)) = line.split_once(CONVERSATION_MARKER) else {
+            continue;
+        };
+        let conversation_id = conversation_id.trim();
+        if uuid::Uuid::parse_str(conversation_id)
+            .ok()
+            .is_none_or(|id| id.get_version() != Some(uuid::Version::Random))
+        {
+            pending_project_id = None;
+            continue;
+        }
+        let project_id = pending_project_id.take();
+        if conversation_id == session_id {
+            project_ids.insert(project_id?);
+        }
+    }
+    Some(project_ids)
+}
+
+fn antigravity_project_sessions(
+    state_dir: &Path,
+    project_id: &str,
+    session_id: &str,
+    transcript_started_at: SystemTime,
+) -> Option<Vec<NativeSessionFileMetadata>> {
+    const MAX_PROJECT_RESOURCES: usize = 64;
+
+    let gemini_dir = state_dir.parent()?;
+    let project_path = gemini_dir.join("config/projects").join(format!("{project_id}.json"));
+    let contents = read_stable_bounded_native_file(&project_path)?;
+    let value = serde_json::from_slice::<serde_json::Value>(&contents).ok()?;
+    if value.get("id").and_then(serde_json::Value::as_str) != Some(project_id) {
+        return None;
+    }
+    let resources = value.get("projectResources")?.get("resources")?.as_array()?;
+    if resources.is_empty() || resources.len() > MAX_PROJECT_RESOURCES {
+        return None;
+    }
+
+    let mut workspaces = HashSet::new();
+    for resource in resources {
+        let uri = resource.get("folderUri")?.as_str()?.trim();
+        let uri = url::Url::parse(uri).ok()?;
+        if uri.scheme() != "file" || uri.query().is_some() || uri.fragment().is_some() {
+            return None;
+        }
+        let workspace = uri.to_file_path().ok()?;
+        if !workspace.is_absolute() {
+            return None;
+        }
+        workspaces.insert(workspace);
+    }
+
+    Some(
+        workspaces
+            .into_iter()
+            .map(|cwd| NativeSessionFileMetadata {
+                session_id: Some(session_id.to_owned()),
+                cwd: Some(cwd),
+                session_started_at: Some(transcript_started_at),
+                parent_session_id: None,
+                is_subagent: false,
+            })
+            .collect(),
+    )
+}
+
+/// Resolve one transcript through agy's native log and project registry.
+///
+/// Headless releases that omit both prompt history and conversation metadata
+/// still log an exact conversation-to-project transition. The corresponding
+/// project file contains the vendor-owned workspace URI. Multiple matching log
+/// mappings are rejected, including mappings that point at different projects.
+fn antigravity_log_project_sessions(
+    state_dir: &Path,
+    session_id: &str,
+    transcript_started_at: SystemTime,
+) -> Option<Vec<NativeSessionFileMetadata>> {
+    let entries = std::fs::read_dir(state_dir).ok()?;
+    let mut matching_project_ids = HashSet::new();
+    let mut log_count = 0_usize;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let file_name = entry.file_name();
+        let file_name = file_name.to_str()?;
+        if !(file_name == "agy.log"
+            || file_name.strip_prefix("agy-").is_some_and(|suffix| suffix.ends_with(".log")))
+        {
+            continue;
+        }
+        log_count = log_count.saturating_add(1);
+        if log_count > ANTIGRAVITY_LOG_FILE_LIMIT || !entry.file_type().ok()?.is_file() {
+            return None;
+        }
+        for window in read_stable_antigravity_log_windows(&entry.path())? {
+            matching_project_ids.extend(antigravity_log_project_ids(&window, session_id)?);
+        }
+    }
+
+    // More than one project binding for one conversation is contradictory even
+    // if only one project happens to name the expected recorder workspace.
+    if matching_project_ids.len() != 1 {
+        return None;
+    }
+    let project_id = matching_project_ids.into_iter().next()?;
+    antigravity_project_sessions(state_dir, &project_id, session_id, transcript_started_at)
+}
+
+fn antigravity_session_workspaces_agree(
+    authoritative: &[NativeSessionFileMetadata],
+    corroborating: &[NativeSessionFileMetadata],
+) -> bool {
+    corroborating.iter().all(|candidate| {
+        candidate.cwd.as_deref().is_some_and(|candidate_cwd| {
+            authoritative.iter().any(|entry| {
+                entry
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| native_session_cwd_matches(candidate_cwd, cwd))
+            })
+        })
+    })
+}
+
+/// Build AntiGravity ownership candidates by correlating its transcript mirror
+/// with vendor-owned workspace metadata. The conversation metadata cache is
+/// authoritative for headless sessions; when prompt history also has a matching
+/// row, both sources must agree on that workspace.
+fn declared_antigravity_sessions(path: &Path) -> Option<Vec<NativeSessionFileMetadata>> {
+    let (session_id, state_dir) = antigravity_session_identity(path)?;
+    let (request, transcript_started_at) = antigravity_transcript_prompt(path)?;
+    let metadata_candidates =
+        antigravity_conversation_metadata_sessions(&state_dir, &session_id, transcript_started_at);
+    let log_project_candidates =
+        antigravity_log_project_sessions(&state_dir, &session_id, transcript_started_at);
+    let history_candidates =
+        antigravity_history_sessions(&state_dir, &session_id, &request, transcript_started_at);
+
+    let authoritative = match (metadata_candidates, log_project_candidates) {
+        (Some(metadata), Some(project)) => {
+            if !antigravity_session_workspaces_agree(&metadata, &project)
+                || !antigravity_session_workspaces_agree(&project, &metadata)
+            {
+                return None;
+            }
+            Some(metadata)
+        }
+        (Some(metadata), None) => Some(metadata),
+        (None, Some(project)) => Some(project),
+        (None, None) => None,
+    };
+
+    match (authoritative, history_candidates) {
+        (Some(authoritative), Some(history)) if !history.is_empty() => {
+            antigravity_session_workspaces_agree(&authoritative, &history).then_some(authoritative)
+        }
+        (Some(authoritative), _) => Some(authoritative),
+        (None, history) => history,
+    }
 }
 
 fn declared_opencode_metadata(path: &Path) -> NativeSessionFileMetadata {
@@ -1366,6 +1713,76 @@ pub fn native_session_file_matches_launch_filters(
 pub fn native_session_file_event_to_api_event(
     event: &SessionFileEvent,
 ) -> Option<ah_rest_api_contract::SessionEvent> {
+    native_session_file_event_to_api_event_with_tool_name(event, None)
+}
+
+/// Stateful projector for ownership-proven native session events.
+///
+/// Several native formats do not repeat the tool name on result rows. The
+/// projector remembers the bounded set of unresolved tool calls so a result
+/// keeps both the original tool name and the exact execution ID exposed by its
+/// corresponding use event. Callers should retain one projector per native
+/// session file for the lifetime of live ingestion and final replay.
+#[derive(Debug, Default)]
+pub struct NativeSessionApiProjector {
+    pending_tool_names: HashMap<String, String>,
+    pending_tool_order: VecDeque<String>,
+}
+
+impl NativeSessionApiProjector {
+    /// Project one event onto the bounded REST/WebUI contract.
+    pub fn project(
+        &mut self,
+        event: &SessionFileEvent,
+    ) -> Option<ah_rest_api_contract::SessionEvent> {
+        use crate::session_watchers::SessionEntryType;
+
+        match &event.entry_type {
+            SessionEntryType::ToolUse {
+                tool_name, tool_id, ..
+            } => {
+                let execution_id = tool_id.as_deref().unwrap_or(&event.event_id);
+                self.remember_tool(execution_id, tool_name);
+                native_session_file_event_to_api_event_with_tool_name(event, None)
+            }
+            SessionEntryType::ToolResult { tool_id, .. } => {
+                let tool_name = self.take_tool_name(tool_id);
+                native_session_file_event_to_api_event_with_tool_name(event, tool_name.as_deref())
+            }
+            _ => native_session_file_event_to_api_event_with_tool_name(event, None),
+        }
+    }
+
+    fn remember_tool(&mut self, execution_id: &str, tool_name: &str) {
+        if let Some(existing) = self.pending_tool_names.get_mut(execution_id) {
+            *existing = tool_name.to_owned();
+            return;
+        }
+
+        while self.pending_tool_names.len() >= NATIVE_SESSION_PENDING_TOOL_LIMIT {
+            let Some(oldest) = self.pending_tool_order.pop_front() else {
+                self.pending_tool_names.clear();
+                break;
+            };
+            self.pending_tool_names.remove(&oldest);
+        }
+        self.pending_tool_names.insert(execution_id.to_owned(), tool_name.to_owned());
+        self.pending_tool_order.push_back(execution_id.to_owned());
+    }
+
+    fn take_tool_name(&mut self, execution_id: &str) -> Option<String> {
+        let tool_name = self.pending_tool_names.remove(execution_id)?;
+        if let Some(position) = self.pending_tool_order.iter().position(|id| id == execution_id) {
+            self.pending_tool_order.remove(position);
+        }
+        Some(tool_name)
+    }
+}
+
+fn native_session_file_event_to_api_event_with_tool_name(
+    event: &SessionFileEvent,
+    correlated_tool_name: Option<&str>,
+) -> Option<ah_rest_api_contract::SessionEvent> {
     use crate::session_watchers::SessionEntryType;
     use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus};
 
@@ -1394,7 +1811,9 @@ pub fn native_session_file_event_to_api_event(
             content,
             is_error,
         } => {
-            let (tool_name, execution_id) = split_native_tool_result_id(tool_id);
+            let (tool_name, execution_id) = correlated_tool_name
+                .map(|name| (name.to_owned(), tool_id.clone()))
+                .unwrap_or_else(|| split_native_tool_result_id(tool_id));
             let status = if *is_error {
                 SessionToolStatus::Failed
             } else {
@@ -2341,6 +2760,271 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_headless_ownership_uses_conversation_workspace_metadata() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-headless-metadata-correlation")?;
+        let temp = tempfile::tempdir().context("create AntiGravity metadata fixture")?;
+        let workspace = temp.path().join("workspace");
+        let foreign_workspace = temp.path().join("foreign-workspace");
+        std::fs::create_dir(&workspace).context("create AntiGravity workspace")?;
+        std::fs::create_dir(&foreign_workspace).context("create foreign workspace")?;
+        let state = temp.path().join("home/.gemini/antigravity-cli");
+        let session_id = "550e8400-e29b-41d4-a716-446655440000";
+        let transcript = state
+            .join("brain")
+            .join(session_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(transcript.parent().context("transcript parent")?)
+            .context("create AntiGravity transcript directory")?;
+
+        let launch_started_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let transcript_started_at = launch_started_at + Duration::from_millis(500);
+        let prompt = "headless AntiGravity prompt";
+        let transcript_line = serde_json::json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::DateTime::<chrono::Utc>::from(transcript_started_at)
+                .to_rfc3339(),
+            "content": format!(
+                "<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>"
+            ),
+        })
+        .to_string();
+        std::fs::write(&transcript, format!("{transcript_line}\n"))
+            .context("write AntiGravity transcript")?;
+
+        let workspace_uri = url::Url::from_file_path(&workspace)
+            .map_err(|()| anyhow::anyhow!("workspace path could not become a file URI"))?;
+        let metadata_path = state.join("cache/conversation_metadata.json");
+        std::fs::create_dir_all(metadata_path.parent().context("metadata parent")?)?;
+        std::fs::write(
+            &metadata_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "conversations": {
+                    session_id: {
+                        "summary": {
+                            "ID": session_id,
+                            "WorkspaceURIs": [workspace_uri.as_str()],
+                            "AppDataDir": "antigravity-cli"
+                        }
+                    }
+                }
+            }))?,
+        )
+        .context("write AntiGravity conversation metadata")?;
+
+        let metadata = native_session_file_matching_metadata(
+            &transcript,
+            &AgentType::AntiGravity,
+            &workspace,
+            launch_started_at,
+        );
+        log.append(format!("metadata_only={metadata:?}"))?;
+        anyhow::ensure!(
+            metadata.as_ref().and_then(|value| value.session_id.as_deref()) == Some(session_id),
+            "headless conversation metadata was not accepted: {metadata:?}; {}",
+            log.failure_hint()
+        );
+
+        for (label, ambiguous_uri) in [
+            {
+                let mut uri = workspace_uri.clone();
+                uri.set_query(Some("workspace=foreign"));
+                ("query", uri)
+            },
+            {
+                let mut uri = workspace_uri.clone();
+                uri.set_fragment(Some("foreign"));
+                ("fragment", uri)
+            },
+        ] {
+            std::fs::write(
+                &metadata_path,
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "conversations": {
+                        session_id: {
+                            "summary": {
+                                "ID": session_id,
+                                "WorkspaceURIs": [ambiguous_uri.as_str()],
+                                "AppDataDir": "antigravity-cli"
+                            }
+                        }
+                    }
+                }))?,
+            )
+            .with_context(|| format!("write AntiGravity {label} URI metadata"))?;
+            let ambiguous = native_session_file_matching_metadata(
+                &transcript,
+                &AgentType::AntiGravity,
+                &workspace,
+                launch_started_at,
+            );
+            log.append(format!("{label}_uri={ambiguous:?}"))?;
+            anyhow::ensure!(
+                ambiguous.is_none(),
+                "file URI with a {label} must fail closed: {ambiguous:?}; {}",
+                log.failure_hint()
+            );
+        }
+
+        std::fs::write(
+            &metadata_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "conversations": {
+                    session_id: {
+                        "summary": {
+                            "ID": session_id,
+                            "WorkspaceURIs": [workspace_uri.as_str()],
+                            "AppDataDir": "antigravity-cli"
+                        }
+                    }
+                }
+            }))?,
+        )
+        .context("restore AntiGravity conversation metadata")?;
+
+        let history_timestamp = transcript_started_at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .context("history timestamp before epoch")?
+            .as_millis() as u64;
+        std::fs::write(
+            state.join("history.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "display": prompt,
+                    "timestamp": history_timestamp,
+                    "workspace": foreign_workspace,
+                })
+            ),
+        )
+        .context("write conflicting AntiGravity history")?;
+        let conflicting = native_session_file_matching_metadata(
+            &transcript,
+            &AgentType::AntiGravity,
+            &workspace,
+            launch_started_at,
+        );
+        log.append(format!("conflicting_history={conflicting:?}"))?;
+        anyhow::ensure!(
+            conflicting.is_none(),
+            "conflicting vendor ownership sources must fail closed: {conflicting:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_headless_ownership_uses_log_project_correlation() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-log-project-correlation")?;
+        let temp = tempfile::tempdir().context("create AntiGravity log fixture")?;
+        let workspace = temp.path().join("workspace");
+        let foreign_workspace = temp.path().join("foreign-workspace");
+        std::fs::create_dir(&workspace).context("create AntiGravity workspace")?;
+        std::fs::create_dir(&foreign_workspace).context("create foreign workspace")?;
+        let state = temp.path().join("home/.gemini/antigravity-cli");
+        let session_id = "550e8400-e29b-41d4-a716-446655440000";
+        let project_id = "307bb736-81d2-43dc-bbcf-543629c42333";
+        let foreign_project_id = "f46e1c02-8f32-4ef7-b014-85f133c0957f";
+        let transcript = state
+            .join("brain")
+            .join(session_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(transcript.parent().context("transcript parent")?)
+            .context("create AntiGravity transcript directory")?;
+
+        let launch_started_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let transcript_started_at = launch_started_at + Duration::from_millis(500);
+        let transcript_line = serde_json::json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::DateTime::<chrono::Utc>::from(transcript_started_at)
+                .to_rfc3339(),
+            "content": "<USER_REQUEST>\nheadless log prompt\n</USER_REQUEST>",
+        });
+        std::fs::write(&transcript, format!("{transcript_line}\n"))
+            .context("write AntiGravity transcript")?;
+
+        std::fs::write(
+            state.join("agy-task.log"),
+            format!(
+                "I server.go:988] Conversation using project ID: {project_id}\n\
+                 I server.go:1017] Created conversation {session_id}\n"
+            ),
+        )
+        .context("write AntiGravity native log")?;
+        let projects = state.parent().context("Gemini state parent")?.join("config/projects");
+        std::fs::create_dir_all(&projects).context("create AntiGravity project registry")?;
+        let project_uri = url::Url::from_file_path(&workspace)
+            .map_err(|()| anyhow::anyhow!("workspace path could not become a file URI"))?;
+        std::fs::write(
+            projects.join(format!("{project_id}.json")),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "id": project_id,
+                "name": "workspace",
+                "projectResources": {
+                    "resources": [{"folderUri": project_uri.as_str()}]
+                }
+            }))?,
+        )
+        .context("write AntiGravity project metadata")?;
+
+        let correlated = native_session_file_matching_metadata(
+            &transcript,
+            &AgentType::AntiGravity,
+            &workspace,
+            launch_started_at,
+        );
+        log.append(format!("log_project_match={correlated:?}"))?;
+        anyhow::ensure!(
+            correlated.as_ref().and_then(|value| value.session_id.as_deref()) == Some(session_id),
+            "log/project-correlated AntiGravity transcript was not accepted: {correlated:?}; {}",
+            log.failure_hint()
+        );
+
+        let foreign_uri = url::Url::from_file_path(&foreign_workspace)
+            .map_err(|()| anyhow::anyhow!("foreign path could not become a file URI"))?;
+        std::fs::write(
+            projects.join(format!("{foreign_project_id}.json")),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "id": foreign_project_id,
+                "name": "foreign-workspace",
+                "projectResources": {
+                    "resources": [{"folderUri": foreign_uri.as_str()}]
+                }
+            }))?,
+        )
+        .context("write conflicting AntiGravity project metadata")?;
+        std::fs::write(
+            state.join("agy-conflict.log"),
+            format!(
+                "I server.go:988] Conversation using project ID: {foreign_project_id}\n\
+                 I server.go:1017] Created conversation {session_id}\n"
+            ),
+        )
+        .context("write conflicting AntiGravity native log")?;
+
+        let conflicting = native_session_file_matching_metadata(
+            &transcript,
+            &AgentType::AntiGravity,
+            &workspace,
+            launch_started_at,
+        );
+        log.append(format!("conflicting_log_mapping={conflicting:?}"))?;
+        anyhow::ensure!(
+            conflicting.is_none(),
+            "conflicting conversation/project mappings must fail closed: {conflicting:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
     fn native_file_classification() {
         assert!(is_native_session_file(
             Path::new("/x/rollout-2026-01-01-abc.jsonl"),
@@ -2486,6 +3170,85 @@ mod tests {
         anyhow::ensure!(
             rendered == format!("[session-file:agent] {}...", "é".repeat(200)),
             "agent projection did not preserve the 200-character bound; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn native_api_projection_correlates_tool_result_name_and_execution_id() -> Result<()> {
+        let log = RecorderIngestTestLog::new(
+            "native-api-projection-correlates-tool-result-name-and-execution-id",
+        )?;
+        let tool_id = "agy:7:0";
+        let tool_use = SessionFileEvent::new(
+            "antigravity-tool-use".to_owned(),
+            SessionEntryType::ToolUse {
+                tool_name: "run_command".to_owned(),
+                tool_id: Some(tool_id.to_owned()),
+                args: serde_json::json!({"CommandLine": "curl https://example.invalid"}),
+            },
+            0,
+            AgentType::AntiGravity,
+        );
+        let tool_result = SessionFileEvent::new(
+            "antigravity-tool-result".to_owned(),
+            SessionEntryType::ToolResult {
+                tool_id: tool_id.to_owned(),
+                content: "NETWORK_BLOCKED".to_owned(),
+                is_error: false,
+            },
+            1,
+            AgentType::AntiGravity,
+        );
+        let mut projector = NativeSessionApiProjector::default();
+
+        let projected_use = projector.project(&tool_use).context("project tool use")?;
+        let projected_result = projector.project(&tool_result).context("project tool result")?;
+        let duplicate_result =
+            projector.project(&tool_result).context("project duplicate result")?;
+        let ah_rest_api_contract::SessionEvent::ToolUse(projected_use) = projected_use else {
+            anyhow::bail!(
+                "tool use projected to the wrong variant; {}",
+                log.failure_hint()
+            );
+        };
+        let ah_rest_api_contract::SessionEvent::ToolResult(projected_result) = projected_result
+        else {
+            anyhow::bail!(
+                "tool result projected to the wrong variant; {}",
+                log.failure_hint()
+            );
+        };
+        let ah_rest_api_contract::SessionEvent::ToolResult(duplicate_result) = duplicate_result
+        else {
+            anyhow::bail!(
+                "duplicate result projected to the wrong variant; {}",
+                log.failure_hint()
+            );
+        };
+        let use_name = String::from_utf8(projected_use.tool_name)?;
+        let use_id = String::from_utf8(projected_use.tool_execution_id)?;
+        let result_name = String::from_utf8(projected_result.tool_name)?;
+        let result_id = String::from_utf8(projected_result.tool_execution_id)?;
+        let duplicate_name = String::from_utf8(duplicate_result.tool_name)?;
+        let duplicate_id = String::from_utf8(duplicate_result.tool_execution_id)?;
+        log.append(format!(
+            "use={use_name}:{use_id} result={result_name}:{result_id} duplicate={duplicate_name}:{duplicate_id}"
+        ))?;
+
+        anyhow::ensure!(
+            use_name == "run_command"
+                && result_name == use_name
+                && use_id == tool_id
+                && result_id == use_id,
+            "correlated projection changed tool identity; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            duplicate_name == "agy" && duplicate_id == "7:0",
+            "completed tool state was retained after the result; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

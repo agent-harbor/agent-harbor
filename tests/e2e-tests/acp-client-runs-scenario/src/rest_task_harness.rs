@@ -486,6 +486,24 @@ impl IsolatedAgentHarborEnv {
     fn recordings_dir(&self) -> PathBuf {
         self.ah_home.join("recordings")
     }
+
+    fn antigravity_log_path(&self, session_id: Option<&str>) -> PathBuf {
+        let session_id = session_id
+            .and_then(|value| uuid::Uuid::parse_str(value.trim()).ok())
+            .filter(|id| id.get_version() == Some(uuid::Version::Random));
+        let file_name = session_id
+            .map(|id| format!("agy-{id}.log"))
+            .unwrap_or_else(|| "agy.log".to_owned());
+        self.ah_home.join("agents/agy/.gemini/antigravity-cli").join(file_name)
+    }
+
+    fn antigravity_state_dir(&self) -> PathBuf {
+        self.ah_home.join("agents/agy/.gemini/antigravity-cli")
+    }
+
+    fn antigravity_gemini_dir(&self) -> PathBuf {
+        self.ah_home.join("agents/agy/.gemini")
+    }
 }
 
 impl Drop for IsolatedAgentHarborEnv {
@@ -544,6 +562,29 @@ impl std::fmt::Debug for RestTaskHarness {
 }
 
 impl RestTaskHarness {
+    async fn persist_rest_event_history(&self) -> Result<Option<PathBuf>> {
+        let (Some(rest_client), Some(log_dir), Some(session_id)) = (
+            self.rest_client.as_ref(),
+            self.log_dir.as_ref(),
+            self.session_id.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+
+        let history = rest_client
+            .get_session_events_history(session_id, Some(200))
+            .await
+            .with_context(|| format!("load REST event history for session {session_id}"))?;
+        std::fs::create_dir_all(log_dir)
+            .with_context(|| format!("create REST harness log directory {}", log_dir.display()))?;
+        let destination = log_dir.join(format!("rest-event-history-{session_id}.json"));
+        let payload = serde_json::to_vec_pretty(&history)
+            .context("serialize REST event history diagnostic")?;
+        std::fs::write(&destination, payload)
+            .with_context(|| format!("preserve REST event history as {}", destination.display()))?;
+        Ok(Some(destination))
+    }
+
     fn persist_session_recording(&self) -> Result<Option<PathBuf>> {
         let (Some(isolated_env), Some(log_dir), Some(session_id)) = (
             self._isolated_agent_harbor.as_ref(),
@@ -597,6 +638,183 @@ impl RestTaskHarness {
         }
 
         Ok(None)
+    }
+
+    fn persist_antigravity_log(&self) -> Result<Option<PathBuf>> {
+        let (Some(isolated_env), Some(log_dir)) =
+            (self._isolated_agent_harbor.as_ref(), self.log_dir.as_ref())
+        else {
+            return Ok(None);
+        };
+        let source = isolated_env.antigravity_log_path(self.session_id.as_deref());
+        if !source.is_file() {
+            return Ok(None);
+        }
+
+        std::fs::create_dir_all(log_dir)
+            .with_context(|| format!("create REST harness log directory {}", log_dir.display()))?;
+        let destination = log_dir.join("antigravity.log");
+        std::fs::copy(&source, &destination).with_context(|| {
+            format!(
+                "preserve AntiGravity diagnostic log {} as {}",
+                source.display(),
+                destination.display()
+            )
+        })?;
+        Ok(Some(destination))
+    }
+
+    /// Preserve the bounded, text-based native records used by the recorder's
+    /// AntiGravity ownership proof. The task-scoped home is deleted during
+    /// harness teardown; without these files a failed watcher can only be
+    /// diagnosed by rerunning the complete production cell.
+    fn persist_antigravity_native_sessions(&self) -> Result<Vec<PathBuf>> {
+        let (Some(isolated_env), Some(log_dir)) =
+            (self._isolated_agent_harbor.as_ref(), self.log_dir.as_ref())
+        else {
+            return Ok(Vec::new());
+        };
+        let state_dir = isolated_env.antigravity_state_dir();
+        let gemini_dir = isolated_env.antigravity_gemini_dir();
+        let destination_root = log_dir.join("antigravity-native");
+        let mut preserved = Vec::new();
+
+        let history = state_dir.join("history.jsonl");
+        if history.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_file()) {
+            std::fs::create_dir_all(&destination_root).with_context(|| {
+                format!(
+                    "create AntiGravity native log directory {}",
+                    destination_root.display()
+                )
+            })?;
+            let destination = destination_root.join("history.jsonl");
+            std::fs::copy(&history, &destination).with_context(|| {
+                format!(
+                    "preserve AntiGravity history {} as {}",
+                    history.display(),
+                    destination.display()
+                )
+            })?;
+            preserved.push(destination);
+        }
+
+        let conversation_metadata = state_dir.join("cache/conversation_metadata.json");
+        if conversation_metadata
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_file())
+        {
+            std::fs::create_dir_all(&destination_root).with_context(|| {
+                format!(
+                    "create AntiGravity native log directory {}",
+                    destination_root.display()
+                )
+            })?;
+            let destination = destination_root.join("conversation_metadata.json");
+            std::fs::copy(&conversation_metadata, &destination).with_context(|| {
+                format!(
+                    "preserve AntiGravity conversation metadata {} as {}",
+                    conversation_metadata.display(),
+                    destination.display()
+                )
+            })?;
+            preserved.push(destination);
+        }
+
+        let brain_dir = state_dir.join("brain");
+        let conversations = match std::fs::read_dir(&brain_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(preserved),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("read AntiGravity brain dir {}", brain_dir.display())
+                });
+            }
+        };
+        for conversation in conversations {
+            let conversation = conversation.with_context(|| {
+                format!(
+                    "read AntiGravity conversation entry in {}",
+                    brain_dir.display()
+                )
+            })?;
+            if !conversation
+                .file_type()
+                .with_context(|| {
+                    format!(
+                        "read AntiGravity entry type for {}",
+                        conversation.path().display()
+                    )
+                })?
+                .is_dir()
+            {
+                continue;
+            }
+            let Some(conversation_id) = conversation.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if uuid::Uuid::parse_str(&conversation_id).is_err() {
+                continue;
+            }
+            let source_logs = conversation.path().join(".system_generated/logs");
+            for file_name in ["transcript.jsonl", "transcript_full.jsonl"] {
+                let source = source_logs.join(file_name);
+                if !source.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_file()) {
+                    continue;
+                }
+                let destination_dir = destination_root.join(&conversation_id);
+                std::fs::create_dir_all(&destination_dir).with_context(|| {
+                    format!(
+                        "create AntiGravity transcript log directory {}",
+                        destination_dir.display()
+                    )
+                })?;
+                let destination = destination_dir.join(file_name);
+                std::fs::copy(&source, &destination).with_context(|| {
+                    format!(
+                        "preserve AntiGravity transcript {} as {}",
+                        source.display(),
+                        destination.display()
+                    )
+                })?;
+                preserved.push(destination);
+            }
+        }
+
+        let projects_dir = gemini_dir.join("config/projects");
+        if let Ok(projects) = std::fs::read_dir(&projects_dir) {
+            for project in projects {
+                let project = project.with_context(|| {
+                    format!(
+                        "read AntiGravity project entry in {}",
+                        projects_dir.display()
+                    )
+                })?;
+                let file_type = project.file_type().with_context(|| {
+                    format!(
+                        "read AntiGravity project type for {}",
+                        project.path().display()
+                    )
+                })?;
+                if !file_type.is_file()
+                    || project.path().extension() != Some(std::ffi::OsStr::new("json"))
+                {
+                    continue;
+                }
+                let destination_dir = destination_root.join("projects");
+                std::fs::create_dir_all(&destination_dir)?;
+                let destination = destination_dir.join(project.file_name());
+                std::fs::copy(project.path(), &destination).with_context(|| {
+                    format!(
+                        "preserve AntiGravity project {} as {}",
+                        project.path().display(),
+                        destination.display()
+                    )
+                })?;
+                preserved.push(destination);
+            }
+        }
+
+        Ok(preserved)
     }
 
     /// Create a new RestTaskHarness for simulation mode (backwards compatible).
@@ -1204,6 +1422,10 @@ impl RestTaskHarness {
             terminal_seen
         );
 
+        if let Err(error) = self.persist_rest_event_history().await {
+            warn!(%error, "Failed to preserve REST event history diagnostic");
+        }
+
         if !terminal_seen {
             anyhow::bail!(
                 "REST task event stream ended without a terminal status after {:?} ({} events collected)",
@@ -1563,6 +1785,27 @@ impl RestTaskHarness {
             Ok(None) => debug!("No finalized REST harness session recording was available"),
             Err(error) => {
                 warn!(error = %error, "Failed to preserve REST harness session recording")
+            }
+        }
+        match self.persist_antigravity_log() {
+            Ok(Some(path)) => {
+                info!(path = %path.display(), "Preserved AntiGravity diagnostic log")
+            }
+            Ok(None) => debug!("No AntiGravity diagnostic log was available"),
+            Err(error) => {
+                warn!(error = %error, "Failed to preserve AntiGravity diagnostic log")
+            }
+        }
+        match self.persist_antigravity_native_sessions() {
+            Ok(paths) if !paths.is_empty() => {
+                info!(
+                    count = paths.len(),
+                    "Preserved AntiGravity native session diagnostics"
+                )
+            }
+            Ok(_) => debug!("No AntiGravity native session diagnostics were available"),
+            Err(error) => {
+                warn!(error = %error, "Failed to preserve AntiGravity native session diagnostics")
             }
         }
 
@@ -2412,6 +2655,50 @@ mod tests {
         std::fs::create_dir_all(&dated_recordings)?;
         let source = dated_recordings.join(format!("{session_id}.ahr"));
         std::fs::write(&source, b"synthetic-ahr-diagnostic")?;
+        let antigravity_log = isolated_env.antigravity_log_path(Some(&session_id));
+        std::fs::create_dir_all(
+            antigravity_log.parent().context("AntiGravity log path must have a parent")?,
+        )?;
+        std::fs::write(&antigravity_log, b"synthetic-antigravity-diagnostic")?;
+        std::fs::write(
+            isolated_env.antigravity_log_path(None),
+            b"stale-shared-antigravity-diagnostic",
+        )?;
+        let native_session_id = uuid::Uuid::new_v4().to_string();
+        let native_state = isolated_env.antigravity_state_dir();
+        let native_logs = native_state
+            .join("brain")
+            .join(&native_session_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&native_logs)?;
+        std::fs::write(
+            native_state.join("history.jsonl"),
+            b"{\"display\":\"preserve diagnostics\"}\n",
+        )?;
+        std::fs::create_dir_all(native_state.join("cache"))?;
+        std::fs::write(
+            native_state.join("cache/conversation_metadata.json"),
+            b"{\"conversations\":{}}\n",
+        )?;
+        std::fs::write(
+            native_logs.join("transcript.jsonl"),
+            b"{\"type\":\"USER_INPUT\"}\n",
+        )?;
+        std::fs::write(
+            native_logs.join("transcript_full.jsonl"),
+            b"{\"type\":\"USER_INPUT\",\"full\":true}\n",
+        )?;
+        let project_id = uuid::Uuid::new_v4().to_string();
+        let project_path = isolated_env
+            .antigravity_gemini_dir()
+            .join("config/projects")
+            .join(format!("{project_id}.json"));
+        std::fs::create_dir_all(project_path.parent().context("project parent")?)?;
+        std::fs::write(&project_path, b"{\"projectResources\":{}}\n")?;
+        let conversation_db =
+            native_state.join("conversations").join(format!("{native_session_id}.db"));
+        std::fs::create_dir_all(conversation_db.parent().context("conversation DB parent")?)?;
+        std::fs::write(&conversation_db, b"synthetic-conversation-database")?;
 
         let mut harness = RestTaskHarnessBuilder::new_real_agent("agy")
             .working_dir(workspace.path().to_path_buf())
@@ -2427,6 +2714,46 @@ mod tests {
             .context("the finalized recording should be found")?;
         assert_eq!(preserved, log_dir.join(format!("{session_id}.ahr")));
         assert_eq!(std::fs::read(&preserved)?, b"synthetic-ahr-diagnostic");
+        let preserved_antigravity = harness
+            .persist_antigravity_log()?
+            .context("the AntiGravity diagnostic log should be found")?;
+        assert_eq!(preserved_antigravity, log_dir.join("antigravity.log"));
+        assert_eq!(
+            std::fs::read(&preserved_antigravity)?,
+            b"synthetic-antigravity-diagnostic"
+        );
+        let preserved_native = harness.persist_antigravity_native_sessions()?;
+        assert_eq!(preserved_native.len(), 5);
+        assert_eq!(
+            std::fs::read(log_dir.join("antigravity-native/history.jsonl"))?,
+            b"{\"display\":\"preserve diagnostics\"}\n"
+        );
+        assert_eq!(
+            std::fs::read(log_dir.join("antigravity-native/conversation_metadata.json"))?,
+            b"{\"conversations\":{}}\n"
+        );
+        assert_eq!(
+            std::fs::read(
+                log_dir
+                    .join("antigravity-native")
+                    .join(&native_session_id)
+                    .join("transcript.jsonl")
+            )?,
+            b"{\"type\":\"USER_INPUT\"}\n"
+        );
+        assert_eq!(
+            std::fs::read(
+                log_dir.join("antigravity-native/projects").join(format!("{project_id}.json"))
+            )?,
+            b"{\"projectResources\":{}}\n"
+        );
+        assert!(
+            !log_dir
+                .join("antigravity-native/conversations")
+                .join(format!("{native_session_id}.db"))
+                .exists(),
+            "a live SQLite database must not be copied without an online backup"
+        );
 
         Ok(())
     }

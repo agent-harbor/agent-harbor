@@ -355,8 +355,9 @@ pub struct SandboxedMatrixConfig {
 
     /// Base directory for logs.
     ///
-    /// When set, each cell creates a subdirectory named after the configuration:
-    /// `{log_dir}/{agent}_{mode}_{profile}_{exec_mode}/`
+    /// When set, each invocation creates a unique run directory, then each cell
+    /// creates a subdirectory named after the configuration:
+    /// `{log_dir}/run-{uuid}/{agent}_{mode}_{profile}_{exec_mode}/`
     ///
     /// Components write debug-level logs to files within this directory:
     /// - `mock-agent.log` - Mock agent logs
@@ -844,6 +845,7 @@ pub async fn run_sandboxed_matrix_test(
     caps.log_capabilities();
 
     let mut results = SandboxedMatrixResults::new(config.clone());
+    let run_log_dir = config.log_dir.as_deref().map(create_matrix_run_log_dir).transpose()?;
 
     for agent in &config.agents {
         for mode in &config.working_copy_modes {
@@ -858,7 +860,7 @@ pub async fn run_sandboxed_matrix_test(
                         *exec_mode,
                         &caps,
                         &config.snapshot_preference,
-                        config.log_dir.as_deref(),
+                        run_log_dir.as_deref(),
                     )
                     .await;
 
@@ -872,6 +874,22 @@ pub async fn run_sandboxed_matrix_test(
     debug!("{}", results.detailed_report());
 
     Ok(results)
+}
+
+/// Create an invocation-specific log directory so repeated matrix runs never
+/// append current evidence to artifacts left by an earlier run.
+fn create_matrix_run_log_dir(base: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(base)
+        .with_context(|| format!("Failed to create matrix log root: {}", base.display()))?;
+
+    let run_dir = base.join(format!("run-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&run_dir).with_context(|| {
+        format!(
+            "Failed to create matrix run log directory: {}",
+            run_dir.display()
+        )
+    })?;
+    Ok(run_dir)
 }
 
 /// Run a single matrix cell.
@@ -995,8 +1013,9 @@ async fn run_matrix_cell(
     // mount because the provider discovers its control endpoint by walking up the
     // directory tree looking for `.agentfs/control`.
     //
-    // For other modes (in_place, git_worktree), we use the system's default temp
-    // directory which is faster and doesn't require special setup.
+    // For other modes (in_place, git_worktree), use a repository-owned visible
+    // temp root. The suite-level TMPDIR intentionally lives below `.aht-*`, but
+    // AntiGravity rejects any workspace with a hidden path component.
     let native_cow_provider = snapshot_preference
         .first()
         .map(String::as_str)
@@ -1637,24 +1656,17 @@ async fn run_matrix_cell(
 /// a unique name. This is essential for snapshot mode testing where directories
 /// must be within the ZFS pool or Btrfs filesystem created by `just create-test-filesystems`.
 ///
-/// When `base_path` is None, uses the system's default temp directory via
-/// `tempfile::TempDir::new()`.
+/// Names intentionally do not begin with `.`. Some real agents reject hidden
+/// directories as workspaces, including tempfile's default `.tmp*` names and
+/// the suite's hidden TMPDIR root. When `base_path` is None, use a visible,
+/// repository-owned test root instead of the process TMPDIR.
 fn create_temp_dir_in(base_path: Option<&Path>, prefix: &str) -> Result<TempDir> {
+    let visible_prefix = format!("{prefix}-");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&visible_prefix);
+
     match base_path {
         Some(base) => {
-            // Create a unique subdirectory within the test filesystem
-            let unique_name = format!(
-                "{}_{}_{}",
-                prefix,
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            );
-            let dir_path = base.join(unique_name);
-
-            // Ensure parent exists
             if !base.exists() {
                 anyhow::bail!(
                     "Test filesystem root does not exist: {}. \
@@ -1663,16 +1675,7 @@ fn create_temp_dir_in(base_path: Option<&Path>, prefix: &str) -> Result<TempDir>
                 );
             }
 
-            // Create the directory
-            std::fs::create_dir_all(&dir_path).with_context(|| {
-                format!(
-                    "Failed to create temp directory in test filesystem: {}",
-                    dir_path.display()
-                )
-            })?;
-
-            // Use TempDir::new_in to get automatic cleanup
-            tempfile::TempDir::new_in(base).with_context(|| {
+            builder.tempdir_in(base).with_context(|| {
                 format!(
                     "Failed to create TempDir in test filesystem: {}",
                     base.display()
@@ -1680,10 +1683,43 @@ fn create_temp_dir_in(base_path: Option<&Path>, prefix: &str) -> Result<TempDir>
             })
         }
         None => {
-            // Use system default temp directory
-            tempfile::TempDir::new().context("Failed to create temp directory")
+            let root = default_matrix_temp_root();
+            if has_hidden_path_component(&root) {
+                anyhow::bail!(
+                    "Default matrix temp root contains a hidden path component rejected by some \
+                     agents: {}",
+                    root.display()
+                );
+            }
+            std::fs::create_dir_all(&root).with_context(|| {
+                format!(
+                    "Failed to create default matrix temp root: {}",
+                    root.display()
+                )
+            })?;
+            builder.tempdir_in(&root).with_context(|| {
+                format!(
+                    "Failed to create TempDir in matrix temp root: {}",
+                    root.display()
+                )
+            })
         }
     }
+}
+
+fn default_matrix_temp_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("acp-client-runs-scenario must remain below the workspace root")
+        .join("target/matrix-test-workspaces")
+}
+
+fn has_hidden_path_component(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        std::path::Component::Normal(name) => name.to_string_lossy().starts_with('.'),
+        _ => false,
+    })
 }
 
 /// Get the HEAD commit hash from a git repository.
@@ -2604,6 +2640,136 @@ mod tests {
         assert!(!config.agents.is_empty());
         assert!(!config.working_copy_modes.is_empty());
         assert!(!config.sandbox_profiles.is_empty());
+    }
+
+    #[test]
+    fn matrix_temp_dirs_use_visible_names_and_cleanup() {
+        let log_path = unique_sandbox_matrix_test_log("matrix-visible-temp-dirs");
+        let default_dir =
+            create_temp_dir_in(None, "source").expect("create default matrix tempdir");
+        let default_name = default_dir
+            .path()
+            .file_name()
+            .expect("default matrix tempdir has a file name")
+            .to_string_lossy()
+            .into_owned();
+        let default_root = default_matrix_temp_root();
+
+        let base = tempfile::Builder::new()
+            .prefix("matrix-base-")
+            .tempdir()
+            .expect("create explicit matrix temp root");
+        let explicit_dir = create_temp_dir_in(Some(base.path()), "workspace")
+            .expect("create nested matrix tempdir");
+        let explicit_path = explicit_dir.path().to_path_buf();
+        let explicit_name = explicit_path
+            .file_name()
+            .expect("nested matrix tempdir has a file name")
+            .to_string_lossy()
+            .into_owned();
+        drop(explicit_dir);
+        let remaining_entries = std::fs::read_dir(base.path())
+            .expect("read explicit matrix temp root")
+            .collect::<std::io::Result<Vec<_>>>()
+            .expect("collect explicit matrix temp root entries");
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "default_root={}\ndefault={}\ndefault_has_hidden_component={}\nexplicit={}\nexplicit_exists_after_drop={}\nremaining_entries={}\n",
+                default_root.display(),
+                default_dir.path().display(),
+                has_hidden_path_component(default_dir.path()),
+                explicit_path.display(),
+                explicit_path.exists(),
+                remaining_entries.len()
+            ),
+        )
+        .expect("write visible matrix tempdir regression log");
+        let log_hint = sandbox_matrix_log_hint(&log_path);
+
+        assert!(
+            default_name.starts_with("source-") && !default_name.starts_with('.'),
+            "default matrix tempdir must have an agent-visible name; log={log_hint}"
+        );
+        assert!(
+            default_dir.path().starts_with(&default_root)
+                && !has_hidden_path_component(default_dir.path()),
+            "default matrix tempdir must avoid the suite's hidden TMPDIR; log={log_hint}"
+        );
+        assert!(
+            explicit_name.starts_with("workspace-") && !explicit_name.starts_with('.'),
+            "nested matrix tempdir must have an agent-visible name; log={log_hint}"
+        );
+        assert!(
+            !explicit_path.exists(),
+            "nested matrix tempdir must be removed on drop; log={log_hint}"
+        );
+        assert!(
+            remaining_entries.is_empty(),
+            "matrix tempdir creation must not leak an unused sibling; log={log_hint}"
+        );
+    }
+
+    #[test]
+    fn matrix_log_runs_are_unique_per_invocation() {
+        let log_path = unique_sandbox_matrix_test_log("matrix-unique-run-logs");
+        let base = tempfile::tempdir().expect("create matrix log root");
+        let first = create_matrix_run_log_dir(base.path()).expect("create first matrix run log");
+        let second = create_matrix_run_log_dir(base.path()).expect("create second matrix run log");
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "base={}\nfirst={}\nsecond={}\n",
+                base.path().display(),
+                first.display(),
+                second.display()
+            ),
+        )
+        .expect("write unique matrix run log regression output");
+        let log_hint = sandbox_matrix_log_hint(&log_path);
+
+        assert_ne!(
+            first, second,
+            "matrix invocations must not reuse logs; log={log_hint}"
+        );
+        assert!(
+            first.is_dir(),
+            "first matrix log directory is missing; log={log_hint}"
+        );
+        assert!(
+            second.is_dir(),
+            "second matrix log directory is missing; log={log_hint}"
+        );
+        assert!(
+            first.file_name().is_some_and(|name| name.to_string_lossy().starts_with("run-")),
+            "matrix run log directory must expose its invocation boundary; log={log_hint}"
+        );
+    }
+
+    #[test]
+    fn matrix_log_setup_fails_closed() {
+        let log_path = unique_sandbox_matrix_test_log("matrix-log-setup-fails-closed");
+        let fixture = tempfile::tempdir().expect("create matrix log fixture");
+        let invalid_root = fixture.path().join("not-a-directory");
+        std::fs::write(&invalid_root, b"occupied by a regular file")
+            .expect("create invalid matrix log root");
+
+        let result = create_matrix_run_log_dir(&invalid_root);
+        std::fs::write(
+            &log_path,
+            format!(
+                "invalid_root={}\nresult={result:?}\n",
+                invalid_root.display()
+            ),
+        )
+        .expect("write fail-closed matrix log regression output");
+        assert!(
+            result.is_err(),
+            "matrix execution must not continue without its requested evidence directory; log={}",
+            sandbox_matrix_log_hint(&log_path)
+        );
     }
 
     /// Test OpenCode matrix command propagates generated config through REST.

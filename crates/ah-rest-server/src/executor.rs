@@ -5667,9 +5667,23 @@ async fn handle_recorder_connection(
                 // to the correct card.
                 let link_event =
                     link_resolver.as_ref().and_then(|r| thought_link_spans_event(r, &event));
-                let _ = session_store.add_session_event(&session_id, event).await;
+                if let Err(error) = session_store.add_session_event(&session_id, event).await {
+                    warn!(
+                        %session_id,
+                        %error,
+                        "Task manager socket: failed to persist SessionEvent"
+                    );
+                }
                 if let Some(link_event) = link_event {
-                    let _ = session_store.add_session_event(&session_id, link_event).await;
+                    if let Err(error) =
+                        session_store.add_session_event(&session_id, link_event).await
+                    {
+                        warn!(
+                            %session_id,
+                            %error,
+                            "Task manager socket: failed to persist thought link event"
+                        );
+                    }
                 }
             }
             Ok(TaskManagerMessage::InjectInput(_)) => {

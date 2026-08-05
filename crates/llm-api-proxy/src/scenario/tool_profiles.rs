@@ -2983,13 +2983,33 @@ if not path.exists():
             }
             "runCmd" | "run_command" => {
                 let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
+                let cwd = Self::first_string_arg(scenario_args, &["cwd", "workdir"]).unwrap_or(".");
+                let cwd = self.resolve_workspace_confined_path(cwd)?;
                 Some(super::ToolCall {
                     id,
                     name: "run_command".to_string(),
-                    args: HashMap::from([(
-                        "command".to_string(),
-                        serde_yaml::Value::String(command.to_string()),
-                    )]),
+                    args: HashMap::from([
+                        (
+                            "CommandLine".to_string(),
+                            serde_yaml::Value::String(command.to_string()),
+                        ),
+                        (
+                            "Cwd".to_string(),
+                            serde_yaml::Value::String(cwd.to_string_lossy().into_owned()),
+                        ),
+                        (
+                            "WaitMsBeforeAsync".to_string(),
+                            serde_yaml::Value::Number(serde_yaml::Number::from(10_000_u64)),
+                        ),
+                        (
+                            "toolAction".to_string(),
+                            serde_yaml::Value::String("Running command".to_string()),
+                        ),
+                        (
+                            "toolSummary".to_string(),
+                            serde_yaml::Value::String("Command execution".to_string()),
+                        ),
+                    ]),
                 })
             }
             "webSearch" | "web_search" => {
@@ -5183,6 +5203,90 @@ mod tests {
             "{log_context}"
         );
         assert_eq!(call.args.len(), 6, "{log_context}");
+    }
+
+    #[test]
+    fn map_antigravity_run_cmd_uses_native_command_schema() {
+        let profiles = ToolProfiles::with_workspace_root("/tmp/antigravity-command-workspace");
+        let declared = DeclaredTools::from_request_payload(&serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "run_command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "CommandLine": { "type": "string" },
+                            "Cwd": { "type": "string" },
+                            "WaitMsBeforeAsync": { "type": "integer" },
+                            "toolAction": { "type": "string" },
+                            "toolSummary": { "type": "string" }
+                        },
+                        "required": [
+                            "CommandLine",
+                            "Cwd",
+                            "WaitMsBeforeAsync",
+                            "toolAction",
+                            "toolSummary"
+                        ]
+                    }
+                }
+            }]
+        }));
+        let args = HashMap::from([
+            ("cmd".to_string(), string_arg("printf NETWORK_BLOCKED")),
+            ("cwd".to_string(), string_arg(".")),
+        ]);
+
+        let call = profiles
+            .map_tool_call_for_declared(
+                AgentSoftware::AntiGravity,
+                "runCmd",
+                &args,
+                Some("antigravity-command-1"),
+                &declared,
+            )
+            .expect("runCmd should map to AntiGravity's native command tool");
+
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let log_dir = workspace.join("target/test-logs/llm-api-proxy");
+        std::fs::create_dir_all(&log_dir)
+            .expect("create AntiGravity command regression log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after UNIX epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "antigravity-command-schema-{}-{unique}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, format!("call={call:#?}\n"))
+            .expect("write AntiGravity command regression log");
+        let log_context = format!("log={}", log_path.display());
+
+        assert_eq!(call.id, "antigravity-command-1", "{log_context}");
+        assert_eq!(call.name, "run_command", "{log_context}");
+        assert_eq!(
+            call.args.get("CommandLine"),
+            Some(&string_arg("printf NETWORK_BLOCKED")),
+            "{log_context}"
+        );
+        assert_eq!(
+            call.args.get("Cwd"),
+            Some(&string_arg("/tmp/antigravity-command-workspace")),
+            "{log_context}"
+        );
+        assert_eq!(
+            call.args.get("WaitMsBeforeAsync"),
+            Some(&serde_yaml::Value::Number(serde_yaml::Number::from(
+                10_000_u64
+            ))),
+            "{log_context}"
+        );
+        assert_eq!(call.args.len(), 5, "{log_context}");
     }
 
     #[test]

@@ -27,6 +27,8 @@ use tokio::process::Command;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{debug, warn};
 
+const AH_TASK_MANAGER_DIRECT_SOCKET_ENV: &str = "AH_TASK_MANAGER_DIRECT_SOCKET";
+
 /// ACP client executor that launches an external ACP-compliant agent binary
 pub struct AcpAgent {
     /// Default launch command (binary + args) when `AgentLaunchConfig` does not override
@@ -484,9 +486,28 @@ impl AgentExecutor for AcpAgent {
             cmd.env("ACP_SNAPSHOT_CMD", snapshot_cmd);
         }
 
-        // Pass task manager socket path for direct event forwarding
+        // Treat the direct-route switch as a Harbor-owned capability. Remove
+        // any value supplied through generic agent environment overrides, then
+        // restore the normalized flag only for an explicitly requested route
+        // that also has a task-manager socket.
+        cmd.env_remove(AH_TASK_MANAGER_DIRECT_SOCKET_ENV);
+
+        // Pass task manager socket path for direct event forwarding.
         if let Some(socket_path) = &config.task_manager_socket {
             cmd.arg("--task-manager-socket").arg(socket_path);
+
+            // This capability belongs to Agent Harbor's `ah tui acp-client`
+            // wrapper, not the delegated ACP agent. Make it an explicit
+            // command entry so bounded sandbox environments retain the REST
+            // executor's direct-event route. The ACP client removes this key
+            // through `ACP_AGENT_FORBIDDEN_ENV_KEYS` before spawning the
+            // untrusted agent process.
+            if env::var(AH_TASK_MANAGER_DIRECT_SOCKET_ENV)
+                .ok()
+                .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            {
+                cmd.env(AH_TASK_MANAGER_DIRECT_SOCKET_ENV, "1");
+            }
         }
 
         // Keep IO attached for interactive usage; higher layers can still pipe
@@ -798,11 +819,25 @@ mod tests {
         ExtResponse,
     };
     use serde_json::value::RawValue;
+    use serial_test::serial;
     use std::collections::HashMap;
     use std::future;
     use tempfile::TempDir;
     use tokio::io::{duplex, split};
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+    use uuid::Uuid;
+
+    fn create_test_log(test_name: &str) -> PathBuf {
+        let log_dir = std::env::temp_dir().join("ah_agents_test_logs");
+        std::fs::create_dir_all(&log_dir).expect("create ACP test log directory");
+        let log_path = log_dir.join(format!(
+            "{test_name}-{}-{}.log",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::write(&log_path, format!("starting {test_name}\n")).expect("create ACP test log");
+        log_path
+    }
 
     /// Create a platform-appropriate mock executable that outputs a fixed string.
     ///
@@ -879,6 +914,62 @@ mod tests {
 
         let version = agent.detect_version().await.expect("detect_version");
         assert_eq!(version.version, "0.1.0");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn acp_wrapper_retains_requested_direct_task_manager_route() {
+        let log_path = create_test_log("acp-wrapper-direct-task-manager-route");
+        let temp = TempDir::new().expect("tempdir");
+        let binary_path =
+            create_mock_executable(temp.path(), "fake-acp-agent", "#!/bin/sh\necho 0.1.0\n");
+        let socket_path = temp.path().join("task-manager.sock");
+        let agent = AcpAgent::with_binary(&binary_path);
+
+        let requested = {
+            let _direct =
+                crate::test_support::EnvVarGuard::set(AH_TASK_MANAGER_DIRECT_SOCKET_ENV, "true");
+            agent
+                .prepare_launch(
+                    AgentLaunchConfig::new(temp.path())
+                        .acp_binary(binary_path.clone())
+                        .task_manager_socket(&socket_path),
+                )
+                .await
+                .expect("prepare direct-route ACP launch")
+        };
+        let unrequested = {
+            let _direct =
+                crate::test_support::EnvVarGuard::remove(AH_TASK_MANAGER_DIRECT_SOCKET_ENV);
+            agent
+                .prepare_launch(
+                    AgentLaunchConfig::new(temp.path())
+                        .acp_binary(binary_path)
+                        .env(AH_TASK_MANAGER_DIRECT_SOCKET_ENV, "1")
+                        .task_manager_socket(&socket_path),
+                )
+                .await
+                .expect("prepare ordinary ACP launch")
+        };
+        let requested_env = command_envs(&requested);
+        let unrequested_env = command_envs(&unrequested);
+        std::fs::write(
+            &log_path,
+            format!("requested_env={requested_env:?}\nunrequested_env={unrequested_env:?}\n"),
+        )
+        .expect("write ACP direct-route regression log");
+
+        assert_eq!(
+            requested_env.get(AH_TASK_MANAGER_DIRECT_SOCKET_ENV).map(String::as_str),
+            Some("1"),
+            "the Harbor-owned ACP wrapper lost the requested direct route; log={}",
+            log_path.display()
+        );
+        assert!(
+            !unrequested_env.contains_key(AH_TASK_MANAGER_DIRECT_SOCKET_ENV),
+            "generic agent environment must not synthesize a direct route; log={}",
+            log_path.display()
+        );
     }
 
     /// Verifies the production `ah grok --acp` path prepares Grok-specific

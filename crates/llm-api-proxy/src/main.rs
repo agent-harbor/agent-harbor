@@ -45,6 +45,7 @@ const HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 const RAW_MITM_NOTIFICATION_SUBSCRIBER_TIMEOUT_RECORDED: Duration = Duration::from_secs(15);
 const RAW_MITM_NOTIFICATION_SUBSCRIBER_TIMEOUT_STANDALONE: Duration = Duration::from_millis(500);
 const RAW_MITM_NOTIFICATION_SUBSCRIBER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Type alias for the optional expected event notification sender.
 /// When present, handlers will extract tool_use from LLM responses and
@@ -1386,20 +1387,26 @@ async fn run_raw_tls_mitm_launch(
     let status = child.status().await?;
     // Graceful shutdown sequence:
     //
-    // 1. Drain in-flight MITM connection handlers so each one finishes
+    // 1. Stop the accept loop so no new connection can enter the tracker.
+    // 2. Drain in-flight MITM connection handlers so each one finishes
     //    parsing its response and `event_tx.send(...)`-ing the resulting
     //    `LlmRequest` into the notification socket's broadcast buffer.
-    // 2. Signal the notification socket server to shut down and drain its
+    // 3. Signal the notification socket server to shut down and drain its
     //    per-client handlers; each handler keeps reading from the
     //    broadcast buffer until empty before exiting, so the event from
-    //    step (1) is guaranteed to be written to the recorder's socket.
-    // 3. Only then abort the accept loops and drop the runtime.
+    //    step (2) is guaranteed to be written to the recorder's socket.
+    // 4. Close the capture sink. A connection that ignores shutdown can retain
+    //    a broadcast sender indefinitely, so this final drain is bounded too.
     //
     // Without this, the trailing `LlmRequest` event for whichever response
-    // the helper completed last is silently lost on runtime drop.
+    // the helper completed last is silently lost on runtime drop. Without the
+    // final bound, one provider keep-alive connection can also outlive the child
+    // and leave the launcher (and therefore its REST session) running forever.
+    proxy_task.abort();
+    let _ = proxy_task.await;
     mitm_connection_tracker.close();
     if let Err(error) = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT,
         mitm_connection_tracker.wait(),
     )
     .await
@@ -1413,7 +1420,7 @@ async fn run_raw_tls_mitm_launch(
         shutdown_handle.shutdown_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         shutdown_handle.client_tracker.close();
         if let Err(error) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT,
             shutdown_handle.client_tracker.wait(),
         )
         .await
@@ -1426,10 +1433,7 @@ async fn run_raw_tls_mitm_launch(
         server_join.abort();
         let _ = server_join.await;
     }
-    proxy_task.abort();
-    let _ = proxy_task.await;
-    drop(capture_tx);
-    capture_task.await??;
+    finish_capture_log(capture_tx, capture_task, RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT).await?;
 
     Ok(status.code().unwrap_or(128))
 }
@@ -2048,6 +2052,32 @@ async fn write_capture_log(
         }
     }
     file.flush().await?;
+    Ok(())
+}
+
+/// Flush the capture sink without allowing a stale MITM connection to keep the
+/// launcher alive after its child has exited.
+async fn finish_capture_log(
+    capture_tx: broadcast::Sender<MitmCapture>,
+    mut capture_task: tokio::task::JoinHandle<Result<(), std::io::Error>>,
+    timeout_duration: Duration,
+) -> Result<(), std::io::Error> {
+    drop(capture_tx);
+    match tokio::time::timeout(timeout_duration, &mut capture_task).await {
+        Ok(join_result) => {
+            join_result.map_err(|error| {
+                std::io::Error::other(format!("capture log task failed: {error}"))
+            })??;
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "raw TLS MITM capture drain timed out; aborting a stale capture sink"
+            );
+            capture_task.abort();
+            let _ = capture_task.await;
+        }
+    }
     Ok(())
 }
 
@@ -3104,6 +3134,18 @@ fn antigravity_available_models_payload() -> serde_json::Value {
             "agent-harbor-test": antigravity_model(
                 "MODEL_PLACEHOLDER_M500",
                 "Agent Harbor Test",
+            ),
+            // agy 1.1.10 resolves this internal model enum while constructing
+            // the executor, even when a different selectable model is active.
+            "agent-harbor-test-executor": antigravity_model(
+                "MODEL_PLACEHOLDER_M50",
+                "Agent Harbor Test Executor",
+            ),
+            // The same release resolves a separate checkpoint model while
+            // constructing slash-command and workspace checkpoint support.
+            "agent-harbor-test-checkpoint": antigravity_model(
+                "MODEL_PLACEHOLDER_M36",
+                "Agent Harbor Test Checkpoint",
             ),
             "gemini-2.5-flash-lite": antigravity_model(
                 "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
@@ -4202,11 +4244,32 @@ impl GeminiResponseEnvelope {
     fn response_payload(self, payload: &serde_json::Value) -> serde_json::Value {
         match self {
             Self::Native => payload.clone(),
-            Self::AntiGravityCloudCode => serde_json::json!({
-                "response": payload,
-                "traceId": "",
-                "metadata": {},
-            }),
+            Self::AntiGravityCloudCode => {
+                let mut response = payload.clone();
+                if let Some(candidates) =
+                    response.get_mut("candidates").and_then(serde_json::Value::as_array_mut)
+                {
+                    for candidate in candidates {
+                        let has_function_call = candidate
+                            .pointer("/content/parts")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|parts| {
+                                parts.iter().any(|part| part.get("functionCall").is_some())
+                            });
+                        if has_function_call {
+                            // Cloud Code's unified gateway uses OTHER for a
+                            // valid function-call turn. agy waits for that
+                            // gateway-specific terminal state before dispatch.
+                            candidate["finishReason"] = serde_json::json!("OTHER");
+                        }
+                    }
+                }
+                serde_json::json!({
+                    "response": response,
+                    "traceId": "",
+                    "metadata": {},
+                })
+            }
         }
     }
 
@@ -7560,6 +7623,62 @@ timeline:
             .expect("raw-tls-mitm-launch should accept --inject-codex-ca");
     }
 
+    /// A provider keep-alive handler can retain a capture sender after the
+    /// launched agent exits. Shutdown must preserve already-written captures
+    /// and return within its bound instead of keeping the REST session alive.
+    #[tokio::test]
+    async fn raw_mitm_capture_shutdown_is_bounded_with_a_retained_sender() {
+        let log_path = write_unit_test_log("raw-mitm-bounded-capture-shutdown", "starting\n");
+        let (capture_tx, capture_rx) = broadcast::channel(4);
+        let retained_sender = capture_tx.clone();
+        let capture_task = tokio::spawn(write_capture_log(capture_rx, log_path.clone()));
+
+        capture_tx
+            .send(MitmCapture {
+                origin_host: "api.test.local".to_string(),
+                upstream_url: "https://api.test.local/v1/messages".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/messages".to_string(),
+                status: 200,
+                request_body_bytes: 12,
+                response_body_bytes: 34,
+                timing: llm_api_proxy::mitm::RequestTiming::default(),
+            })
+            .expect("capture receiver must be live");
+
+        let mut capture_was_flushed = false;
+        for _ in 0..100 {
+            if std::fs::read_to_string(&log_path)
+                .is_ok_and(|contents| contents.contains("api.test.local"))
+            {
+                capture_was_flushed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            capture_was_flushed,
+            "capture must reach the unique test log before shutdown; log={}",
+            log_path.display()
+        );
+
+        let started = std::time::Instant::now();
+        finish_capture_log(capture_tx, capture_task, Duration::from_millis(50))
+            .await
+            .expect("bounded capture shutdown");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "retained sender must not keep capture shutdown alive; elapsed={:?} log={}",
+            started.elapsed(),
+            log_path.display()
+        );
+        assert_eq!(
+            retained_sender.receiver_count(),
+            0,
+            "timed-out capture task must be aborted"
+        );
+    }
+
     #[test]
     fn raw_mitm_disable_http2_flags_are_supported_by_cli() {
         let cli = Cli::try_parse_from([
@@ -8998,6 +9117,8 @@ timeline:
 
         for (id, model_enum) in [
             ("agent-harbor-test", "MODEL_PLACEHOLDER_M500"),
+            ("agent-harbor-test-executor", "MODEL_PLACEHOLDER_M50"),
+            ("agent-harbor-test-checkpoint", "MODEL_PLACEHOLDER_M36"),
             (
                 "gemini-2.5-flash-lite",
                 "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
@@ -9077,6 +9198,35 @@ timeline:
             antigravity_generate_request(&serde_json::json!({"model": "agent-harbor-test"}))
                 .is_err(),
             "missing inner request must be rejected; log={}",
+            log.display()
+        );
+
+        let tool_payload = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {
+                            "name": "run_command",
+                            "args": {"CommandLine": "true"}
+                        }
+                    }]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+        let tool_envelope =
+            GeminiResponseEnvelope::AntiGravityCloudCode.response_payload(&tool_payload);
+        assert_eq!(
+            tool_envelope["response"]["candidates"][0]["finishReason"],
+            "OTHER",
+            "Cloud Code function calls use the gateway-specific terminal reason; log={}",
+            log.display()
+        );
+        assert_eq!(
+            tool_payload["candidates"][0]["finishReason"],
+            "STOP",
+            "Cloud Code adaptation must not mutate native Gemini payloads; log={}",
             log.display()
         );
     }

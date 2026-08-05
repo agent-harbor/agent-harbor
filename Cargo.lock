@@ -845,6 +845,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq 2.12.1",
+ "url",
  "uuid",
  "vt100",
  "which 6.0.3",

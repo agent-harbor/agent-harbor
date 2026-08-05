@@ -214,6 +214,23 @@ pub struct ProcessConfig {
 /// egress IPs when [`ProcessConfig::dns_min_ttl_secs`] is unset.
 pub const DEFAULT_DNS_MIN_TTL_SECS: u32 = 30;
 
+/// Controls whether the sandboxed process inherits the supervisor environment.
+///
+/// Agent processes should use [`Self::Clear`] and receive an explicit runtime
+/// environment through [`ProcessConfig::env`]. Keeping inheritance as the
+/// default preserves compatibility for lower-level callers that have not yet
+/// opted into a complete environment contract.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProcessEnvironmentPolicy {
+    /// Preserve the supervisor environment and apply `ProcessConfig::env` as
+    /// overrides.
+    #[default]
+    Inherit,
+    /// Remove the supervisor environment immediately before `exec` and install
+    /// only `ProcessConfig::env` plus the sandbox identity marker.
+    Clear,
+}
+
 /// The default upstream resolver: the slirp4netns built-in DNS forwarder.
 fn default_dns_upstream() -> std::net::SocketAddr {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -444,6 +461,7 @@ impl Default for ProcessConfig {
 /// Process manager for executing commands in sandboxed environment
 pub struct ProcessManager {
     config: ProcessConfig,
+    environment_policy: ProcessEnvironmentPolicy,
     /// Namespace configuration for sandbox isolation (used in forked child)
     namespace_config: Option<NamespaceConfig>,
     /// Filesystem configuration for bind mounts and isolation (applied in child after entering mount namespace)
@@ -461,6 +479,7 @@ impl ProcessManager {
     pub fn new() -> Self {
         Self {
             config: ProcessConfig::default(),
+            environment_policy: ProcessEnvironmentPolicy::Inherit,
             namespace_config: None,
             filesystem_config: None,
         }
@@ -470,9 +489,16 @@ impl ProcessManager {
     pub fn with_config(config: ProcessConfig) -> Self {
         Self {
             config,
+            environment_policy: ProcessEnvironmentPolicy::Inherit,
             namespace_config: None,
             filesystem_config: None,
         }
+    }
+
+    /// Select how the target process obtains its initial environment.
+    pub fn with_environment_policy(mut self, policy: ProcessEnvironmentPolicy) -> Self {
+        self.environment_policy = policy;
+        self
     }
 
     /// Set namespace configuration for the sandboxed process
@@ -1239,6 +1265,21 @@ impl ProcessManager {
                     );
                 } else {
                     debug!("NO_NEW_PRIVS set successfully — setuid escalation blocked");
+                }
+
+                // The namespace setup needs a few host values while constructing
+                // UID/GID maps, so defer environment clearing until immediately
+                // before exec. At this point the caller-provided environment is
+                // the complete contract for the untrusted process.
+                if self.environment_policy == ProcessEnvironmentPolicy::Clear {
+                    let inherited_keys: Vec<_> = std::env::vars_os().map(|(key, _)| key).collect();
+                    for key in inherited_keys {
+                        std::env::remove_var(key);
+                    }
+                    for (key, value) in &self.config.env {
+                        std::env::set_var(key, value);
+                    }
+                    std::env::set_var("container", "agent-harbor-sandbox");
                 }
 
                 // Execute the command
@@ -3139,12 +3180,21 @@ impl ProcessManager {
         let mut cmd = TokioCommand::new(&self.config.command[0]);
         cmd.args(&self.config.command[1..]);
 
+        if self.environment_policy == ProcessEnvironmentPolicy::Clear {
+            cmd.env_clear();
+        }
+
         if let Some(dir) = &self.config.working_dir {
             cmd.current_dir(dir);
         }
 
         for (key, value) in &self.config.env {
             cmd.env(key, value);
+        }
+
+        if self.environment_policy == ProcessEnvironmentPolicy::Clear {
+            // Keep the identity marker authoritative, matching exec_as_pid1().
+            cmd.env("container", "agent-harbor-sandbox");
         }
 
         let _child = cmd

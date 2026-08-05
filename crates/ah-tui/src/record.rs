@@ -527,7 +527,7 @@ fn expected_native_session_workspace(repo: Option<&str>) -> Result<PathBuf> {
 /// parse of the real agent session file — a semantic lowering, not fabrication.
 ///
 /// This is the full-payload AHR projection. The independent
-/// [`ah_agents::native_session_file_event_to_api_event`] projection keeps the
+/// [`ah_agents::NativeSessionApiProjector`] projection keeps the
 /// REST/WebUI payload bounded, while this routine also supplies the fusion
 /// metadata [`EventFusionBuffer`] needs for correlation.
 fn fusion_feed_from_session_file_event(
@@ -622,6 +622,17 @@ fn should_forward_native_event_to_api(
         return true;
     };
     seen_codex_user_messages.insert(content.clone())
+}
+
+fn native_session_entry_kind(entry: &ah_agents::SessionEntryType) -> &'static str {
+    match entry {
+        ah_agents::SessionEntryType::SessionHeader { .. } => "session_header",
+        ah_agents::SessionEntryType::UserMessage { .. } => "user_message",
+        ah_agents::SessionEntryType::AgentMessage { .. } => "agent_message",
+        ah_agents::SessionEntryType::ToolUse { .. } => "tool_use",
+        ah_agents::SessionEntryType::ToolResult { .. } => "tool_result",
+        ah_agents::SessionEntryType::Unknown { .. } => "unknown",
+    }
 }
 
 #[cfg(test)]
@@ -2836,6 +2847,13 @@ impl PassthroughSessionEventForwarder {
         let (sender, mut receiver) =
             mpsc::channel::<SessionEvent>(PASSTHROUGH_EVENT_FORWARDER_CAPACITY);
 
+        info!(
+            %session_id,
+            socket = %task_manager_socket,
+            delivery = if prefer_direct { "direct_rest_socket" } else { "daemon" },
+            "Starting passthrough structured-event forwarder"
+        );
+
         let task = if prefer_direct {
             let socket_path = PathBuf::from(task_manager_socket);
             let stream = ipc_connect(&socket_path).await.with_context(|| {
@@ -4583,6 +4601,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                 let structured_event_tx = event_forwarder.as_ref().map(|sink| sink.sender());
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
+                    let mut api_projector = ah_agents::NativeSessionApiProjector::default();
                     let mut seen_codex_user_messages = HashSet::new();
                     while let Some(ev) = session_file_event_rx.recv().await {
                         let Some((event, tag, tool_use_id, expects_snapshot)) =
@@ -4596,9 +4615,13 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                                 &ev,
                                 &mut seen_codex_user_messages,
                             )
-                            .then(|| ah_agents::native_session_file_event_to_api_event(&ev))
+                            .then(|| api_projector.project(&ev))
                             .flatten();
                             if let Some(api_event) = api_event {
+                                debug!(
+                                    event_kind = native_session_entry_kind(&ev.entry_type),
+                                    "Queueing ownership-proven native event for REST/WebUI delivery"
+                                );
                                 if tx.send(api_event).await.is_err() {
                                     debug!("Passthrough structured-event receiver closed");
                                 }

@@ -2354,6 +2354,8 @@ struct NativeSessionUploadGuard {
 }
 
 type NativeSessionSeenSet = Arc<AsyncMutex<HashSet<(PathBuf, u64)>>>;
+type NativeSessionApiProjectionState =
+    Arc<AsyncMutex<HashMap<PathBuf, ah_agents::NativeSessionApiProjector>>>;
 
 fn native_session_replay_cutoff_ms(cutoff: std::time::SystemTime) -> Option<u64> {
     cutoff.duration_since(std::time::UNIX_EPOCH).ok().and_then(|duration| {
@@ -2496,6 +2498,8 @@ async fn run_native_session_event_uploader(worker: NativeSessionUploadWorker) {
     let mut replay_start_offsets = HashMap::new();
     let mut watcher_tasks = Vec::new();
     let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
+    let projection_state: NativeSessionApiProjectionState =
+        Arc::new(AsyncMutex::new(HashMap::new()));
     while !stop.load(Ordering::SeqCst) {
         let candidates = match find_vm_native_session_files(
             &session_root,
@@ -2564,6 +2568,7 @@ async fn run_native_session_event_uploader(worker: NativeSessionUploadWorker) {
             let upload_seq_for_events = upload_seq.clone();
             let stop_for_events = stop.clone();
             let seen_events_for_events = seen_events.clone();
+            let projection_state_for_events = projection_state.clone();
             let path_for_events = path.clone();
             watcher_tasks.push(tokio::spawn(async move {
                 while !stop_for_events.load(Ordering::SeqCst) {
@@ -2577,6 +2582,7 @@ async fn run_native_session_event_uploader(worker: NativeSessionUploadWorker) {
                                 &upload_seq_for_events,
                                 &path_for_events,
                                 &seen_events_for_events,
+                                &projection_state_for_events,
                                 &session_file_event,
                             )
                             .await
@@ -2610,6 +2616,7 @@ async fn run_native_session_event_uploader(worker: NativeSessionUploadWorker) {
         uploader: uploader.as_ref(),
         upload_seq: upload_seq.as_ref(),
         seen_events,
+        projection_state,
         replay_cutoff: Some(upload_started_at),
         replay_start_offsets: &replay_start_offsets,
         expected_cwd: expected_cwd.as_deref(),
@@ -2641,6 +2648,8 @@ async fn run_native_session_event_uploader_via_child(worker: NativeSessionUpload
         return;
     };
     let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
+    let projection_state: NativeSessionApiProjectionState =
+        Arc::new(AsyncMutex::new(HashMap::new()));
     let upload_started_at = std::time::SystemTime::now();
     let replay_cutoff_ms = native_session_replay_cutoff_ms(upload_started_at);
     let mut live_child = match spawn_native_session_events_child(
@@ -2701,6 +2710,7 @@ async fn run_native_session_event_uploader_via_child(worker: NativeSessionUpload
                     &session_id,
                     upload_seq.as_ref(),
                     seen_events.as_ref(),
+                    projection_state.as_ref(),
                     &line,
                 )
                 .await
@@ -2740,6 +2750,7 @@ async fn run_native_session_event_uploader_via_child(worker: NativeSessionUpload
         uploader: uploader.as_ref(),
         upload_seq: upload_seq.as_ref(),
         seen_events,
+        projection_state,
         drop_target: &drop_target,
         replay_cutoff_ms,
         expected_cwd: expected_cwd.as_deref(),
@@ -3401,6 +3412,7 @@ struct NativeSessionReplayConfig<'a> {
     uploader: &'a AhrUploader,
     upload_seq: &'a AtomicU64,
     seen_events: NativeSessionSeenSet,
+    projection_state: NativeSessionApiProjectionState,
     replay_cutoff: Option<std::time::SystemTime>,
     replay_start_offsets: &'a HashMap<PathBuf, u64>,
     expected_cwd: Option<&'a Path>,
@@ -3445,11 +3457,14 @@ async fn replay_native_session_files(config: NativeSessionReplayConfig<'_>) -> u
                 for event in
                     native_session_filter_replay_events_after_offset(events, replay_start_offset)
                 {
+                    let mut projectors = config.projection_state.lock().await;
+                    let projector = projectors.entry(path.clone()).or_default();
                     match upload_native_session_file_event(
                         config.uploader,
                         config.session_id,
                         config.upload_seq,
                         &event,
+                        projector,
                     ) {
                         Ok(Some(_)) => uploaded += 1,
                         Ok(None) => {}
@@ -3482,6 +3497,7 @@ struct NativeSessionReplayViaChildConfig<'a> {
     uploader: &'a AhrUploader,
     upload_seq: &'a AtomicU64,
     seen_events: NativeSessionSeenSet,
+    projection_state: NativeSessionApiProjectionState,
     drop_target: &'a AgentPrivilegeWrapper,
     replay_cutoff_ms: Option<u64>,
     expected_cwd: Option<&'a Path>,
@@ -3538,6 +3554,7 @@ async fn replay_native_session_files_via_child(
                     config.session_id,
                     config.upload_seq,
                     config.seen_events.as_ref(),
+                    config.projection_state.as_ref(),
                     &line,
                 )
                 .await
@@ -3717,12 +3734,15 @@ async fn upload_native_session_file_event_once(
     upload_seq: &AtomicU64,
     path: &Path,
     seen_events: &AsyncMutex<HashSet<(PathBuf, u64)>>,
+    projection_state: &AsyncMutex<HashMap<PathBuf, ah_agents::NativeSessionApiProjector>>,
     event: &ah_agents::session_watchers::SessionFileEvent,
 ) -> std::io::Result<Option<u64>> {
     if !mark_native_session_event_seen(path, seen_events, event).await {
         return Ok(None);
     }
-    upload_native_session_file_event(uploader, session_id, upload_seq, event)
+    let mut projectors = projection_state.lock().await;
+    let projector = projectors.entry(path.to_path_buf()).or_default();
+    upload_native_session_file_event(uploader, session_id, upload_seq, event, projector)
 }
 
 async fn upload_native_session_event_line_once(
@@ -3730,6 +3750,7 @@ async fn upload_native_session_event_line_once(
     session_id: &str,
     upload_seq: &AtomicU64,
     seen_events: &AsyncMutex<HashSet<(PathBuf, u64)>>,
+    projection_state: &AsyncMutex<HashMap<PathBuf, ah_agents::NativeSessionApiProjector>>,
     line: &str,
 ) -> std::result::Result<bool, String> {
     let event_line: NativeSessionEventLine =
@@ -3740,6 +3761,7 @@ async fn upload_native_session_event_line_once(
         upload_seq,
         &event_line.path,
         seen_events,
+        projection_state,
         &event_line.event,
     )
     .await
@@ -3769,8 +3791,9 @@ fn upload_native_session_file_event(
     session_id: &str,
     upload_seq: &AtomicU64,
     event: &ah_agents::session_watchers::SessionFileEvent,
+    projector: &mut ah_agents::NativeSessionApiProjector,
 ) -> std::io::Result<Option<u64>> {
-    let Some(rest_event) = native_session_file_event_to_rest_event(event) else {
+    let Some(rest_event) = projector.project(event) else {
         return Ok(None);
     };
     let seq = next_upload_seq(upload_seq);
@@ -3786,7 +3809,17 @@ fn native_session_file_event_to_ahr_record(
     event: &ah_agents::session_watchers::SessionFileEvent,
     seq: u64,
 ) -> Result<Option<Record>, serde_json::Error> {
-    let Some(rest_event) = native_session_file_event_to_rest_event(event) else {
+    let mut projector = ah_agents::NativeSessionApiProjector::default();
+    native_session_file_event_to_ahr_record_with_projector(event, seq, &mut projector)
+}
+
+#[cfg(test)]
+fn native_session_file_event_to_ahr_record_with_projector(
+    event: &ah_agents::session_watchers::SessionFileEvent,
+    seq: u64,
+    projector: &mut ah_agents::NativeSessionApiProjector,
+) -> Result<Option<Record>, serde_json::Error> {
+    let Some(rest_event) = projector.project(event) else {
         return Ok(None);
     };
     native_session_rest_event_to_ahr_record(&rest_event, seq).map(Some)
@@ -3805,6 +3838,7 @@ fn native_session_rest_event_to_ahr_record(
     )))
 }
 
+#[cfg(test)]
 fn native_session_file_event_to_rest_event(
     event: &ah_agents::session_watchers::SessionFileEvent,
 ) -> Option<RestSessionEvent> {
@@ -8456,6 +8490,85 @@ mod tests {
             !output.contains(hidden_tail),
             "bounded recording payload must not include content past the cap"
         );
+    }
+
+    #[test]
+    fn native_session_vm_upload_correlates_antigravity_tool_identity() {
+        use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
+        use ah_core::observed_events::AgentType;
+
+        let log_path =
+            create_test_log("native_session_vm_upload_correlates_antigravity_tool_identity");
+        let tool_id = "agy:11:0";
+        let tool_use = SessionFileEvent::new(
+            "antigravity-use".to_owned(),
+            SessionEntryType::ToolUse {
+                tool_name: "run_command".to_owned(),
+                tool_id: Some(tool_id.to_owned()),
+                args: serde_json::json!({"CommandLine": "curl https://example.invalid"}),
+            },
+            0,
+            AgentType::AntiGravity,
+        );
+        let tool_result = SessionFileEvent::new(
+            "antigravity-result".to_owned(),
+            SessionEntryType::ToolResult {
+                tool_id: tool_id.to_owned(),
+                content: "NETWORK_BLOCKED".to_owned(),
+                is_error: false,
+            },
+            1,
+            AgentType::AntiGravity,
+        );
+        let mut projector = ah_agents::NativeSessionApiProjector::default();
+        let use_record =
+            native_session_file_event_to_ahr_record_with_projector(&tool_use, 1, &mut projector)
+                .expect("encode AntiGravity tool use")
+                .expect("tool use should produce a record");
+        let result_record =
+            native_session_file_event_to_ahr_record_with_projector(&tool_result, 2, &mut projector)
+                .expect("encode AntiGravity tool result")
+                .expect("tool result should produce a record");
+
+        let decode = |record: Record| {
+            let Record::AgentEvent(event) = record else {
+                panic!(
+                    "native projection must produce AgentEvent; log={}",
+                    log_path.display()
+                );
+            };
+            serde_json::from_slice::<RestSessionEvent>(&event.payload)
+                .expect("decode projected REST event")
+        };
+        let RestSessionEvent::ToolUse(projected_use) = decode(use_record) else {
+            panic!(
+                "first projection was not ToolUse; log={}",
+                log_path.display()
+            );
+        };
+        let RestSessionEvent::ToolResult(projected_result) = decode(result_record) else {
+            panic!(
+                "second projection was not ToolResult; log={}",
+                log_path.display()
+            );
+        };
+        let use_name = String::from_utf8(projected_use.tool_name).expect("UTF-8 tool name");
+        let use_id =
+            String::from_utf8(projected_use.tool_execution_id).expect("UTF-8 execution ID");
+        let result_name =
+            String::from_utf8(projected_result.tool_name).expect("UTF-8 result tool name");
+        let result_id = String::from_utf8(projected_result.tool_execution_id)
+            .expect("UTF-8 result execution ID");
+        std::fs::write(
+            &log_path,
+            format!("use={use_name}:{use_id}\nresult={result_name}:{result_id}\n"),
+        )
+        .expect("write VM projection test log");
+
+        assert_eq!(use_name, "run_command", "log={}", log_path.display());
+        assert_eq!(result_name, use_name, "log={}", log_path.display());
+        assert_eq!(use_id, tool_id, "log={}", log_path.display());
+        assert_eq!(result_id, use_id, "log={}", log_path.display());
     }
 
     #[test]

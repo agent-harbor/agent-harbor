@@ -73,6 +73,7 @@ tokio-util = { version = "0.7", features = ["compat", "codec"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 ureq = "2.9"
+url = { workspace = true }
 uuid = { workspace = true }
 vt100 = { workspace = true }
 which = "6.0"

@@ -4702,7 +4702,7 @@ impl ScenarioSession {
                 }
                 ResponsePart::ToolUse(tool_data) => {
                     let tool_data = self.resolve_tool_use_dynamic_args(tool_data, request)?;
-                    let call = self.map_response_tool_call(&tool_data);
+                    let call = self.map_response_tool_call(&tool_data, request);
                     if let Some(call) = call {
                         aggregate.tool_calls.push(call);
                     }
@@ -4801,8 +4801,19 @@ impl ScenarioSession {
     /// through an otherwise unknown tool when the live request declared that
     /// exact name. This supports third-party custom tools without adding them
     /// to an agent-family profile or changing existing argument reconciliation.
-    fn map_response_tool_call(&self, tool_data: &ToolUseData) -> Option<ToolCall> {
-        self.tool_profiles
+    fn map_response_tool_call(
+        &self,
+        tool_data: &ToolUseData,
+        request: Option<&ProxyRequest>,
+    ) -> Option<ToolCall> {
+        let request_scoped_profiles = (self.agent_type
+            == tool_profiles::AgentSoftware::AntiGravity)
+            .then(|| request.and_then(antigravity_workspace_root_from_request))
+            .flatten()
+            .map(tool_profiles::ToolProfiles::with_workspace_root);
+        let profiles = request_scoped_profiles.as_ref().unwrap_or(self.tool_profiles.as_ref());
+
+        profiles
             .map_tool_call_for_declared(
                 self.agent_type,
                 &tool_data.tool_name,
@@ -7607,19 +7618,22 @@ timeline:
             tool_profiles::DeclaredTools::from_request_payload(&custom_catalog);
         nonstreaming_session.declared_custom_tools = declared_custom_tool_names(&custom_catalog);
         let direct_exec = nonstreaming_session
-            .map_response_tool_call(&ToolUseData {
-                tool_name: "exec".to_string(),
-                args: HashMap::from([(
-                    "input".to_string(),
-                    serde_yaml::Value::String("text('third-party')".to_string()),
-                )]),
-                tool_call_id: Some("third-party-exec".to_string()),
-                progress: None,
-                result: None,
-                status: None,
-                tool_execution: None,
-                meta: None,
-            })
+            .map_response_tool_call(
+                &ToolUseData {
+                    tool_name: "exec".to_string(),
+                    args: HashMap::from([(
+                        "input".to_string(),
+                        serde_yaml::Value::String("text('third-party')".to_string()),
+                    )]),
+                    tool_call_id: Some("third-party-exec".to_string()),
+                    progress: None,
+                    result: None,
+                    status: None,
+                    tool_execution: None,
+                    meta: None,
+                },
+                None,
+            )
             .expect("an exact live custom declaration should pass through for any agent family");
         let nonstreaming_response = nonstreaming_session
             .generate_api_response(
@@ -7656,19 +7670,22 @@ timeline:
             tool_profiles::DeclaredTools::from_request_payload(&function_catalog);
         nonstreaming_session.declared_custom_tools = declared_custom_tool_names(&function_catalog);
         let function_exec = nonstreaming_session
-            .map_response_tool_call(&ToolUseData {
-                tool_name: "exec".to_string(),
-                args: HashMap::from([(
-                    "input".to_string(),
-                    serde_yaml::Value::String("not freeform".to_string()),
-                )]),
-                tool_call_id: Some("function-exec".to_string()),
-                progress: None,
-                result: None,
-                status: None,
-                tool_execution: None,
-                meta: None,
-            })
+            .map_response_tool_call(
+                &ToolUseData {
+                    tool_name: "exec".to_string(),
+                    args: HashMap::from([(
+                        "input".to_string(),
+                        serde_yaml::Value::String("not freeform".to_string()),
+                    )]),
+                    tool_call_id: Some("function-exec".to_string()),
+                    progress: None,
+                    result: None,
+                    status: None,
+                    tool_execution: None,
+                    meta: None,
+                },
+                None,
+            )
             .expect("an exact live function declaration should pass through");
         let function_response = nonstreaming_session
             .generate_api_response(
@@ -7698,19 +7715,22 @@ timeline:
         );
         mapped_session.declared_tools = tool_profiles::DeclaredTools::from_names(["shell_command"]);
         let mapped_shell = mapped_session
-            .map_response_tool_call(&ToolUseData {
-                tool_name: "runCmd".to_string(),
-                args: HashMap::from([(
-                    "cmd".to_string(),
-                    serde_yaml::Value::String("printf mapped".to_string()),
-                )]),
-                tool_call_id: Some("existing-shell-mapping".to_string()),
-                progress: None,
-                result: None,
-                status: None,
-                tool_execution: None,
-                meta: None,
-            })
+            .map_response_tool_call(
+                &ToolUseData {
+                    tool_name: "runCmd".to_string(),
+                    args: HashMap::from([(
+                        "cmd".to_string(),
+                        serde_yaml::Value::String("printf mapped".to_string()),
+                    )]),
+                    tool_call_id: Some("existing-shell-mapping".to_string()),
+                    progress: None,
+                    result: None,
+                    status: None,
+                    tool_execution: None,
+                    meta: None,
+                },
+                None,
+            )
             .expect("existing Codex runCmd mapping should win over declared pass-through");
         writeln!(log.file, "existing mapped call:\n{mapped_shell:#?}")
             .expect("write existing mapping log");

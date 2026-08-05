@@ -1107,14 +1107,15 @@ async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
     let caps = TestFilesystemCapabilities::detect();
     caps.log_capabilities();
 
-    // Use write_marker_test.yaml which has agentEdits to create real files
-    let scenario_path = scenarios_dir().join("fs_verification/write_marker_test.yaml");
+    // The comprehensive matrix must exercise both the filesystem and sandbox
+    // assertions. This scenario creates a real marker and runs a network probe
+    // through the production ACP client.
+    let scenario_path = scenarios_dir().join("combined/fs_and_sandbox_check.yaml");
     if !scenario_path.exists() {
-        warn!(
-            "SKIP: Scenario file not found at {}",
+        panic!(
+            "required combined filesystem and sandbox scenario is missing: {}",
             scenario_path.display()
         );
-        return;
     }
 
     let modes = get_all_working_copy_modes(&caps);
@@ -1131,6 +1132,10 @@ async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
     info!("  Modes: {:?}", modes);
     info!("  Profiles: {:?}", profiles);
 
+    let log_dir = repo_root()
+        .join("target/test-logs/acp-client-runs-scenario")
+        .join(format!("full-fs-sandbox-rest-{}", uuid::Uuid::new_v4()));
+
     let config = SandboxedMatrixConfig {
         agents: vec![AgentType::MockAgent],
         working_copy_modes: modes,
@@ -1139,6 +1144,7 @@ async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
         // Use RestApi mode for FS isolation tests (full server integration)
         // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![ExecutionMode::RestApi],
+        log_dir: Some(log_dir),
         ..Default::default()
     };
 

@@ -240,19 +240,13 @@ impl AntiGravitySessionWatcher {
                 }]
             }
 
-            "ERROR_MESSAGE" => {
-                let content = value
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| value.get("content").and_then(|v| v.as_str()))
-                    .unwrap_or_default()
-                    .to_string();
-                vec![SessionEntryType::ToolResult {
-                    tool_id: synthetic_tool_id(step_index.map(|i| i.saturating_sub(1)), 0),
-                    content,
-                    is_error: true,
-                }]
-            }
+            // SYSTEM-owned retry diagnostics do not identify a tool call and
+            // commonly appear between model retries that later succeed. Treating
+            // them as positional tool results invents failed executions and can
+            // complete an unrelated pending call. The raw transcript remains the
+            // diagnostic source; the structured timeline omits these rows until
+            // its contract has a dedicated model-retry event.
+            "ERROR_MESSAGE" => Vec::new(),
 
             "ASK_QUESTION" => match value.get("content").and_then(|v| v.as_str()) {
                 Some(content) => vec![SessionEntryType::AgentMessage {
@@ -534,24 +528,34 @@ mod tests {
         }
     }
 
-    /// ERROR_MESSAGE carries its detail in `error` and must surface as a failed
-    /// tool result, not as agent prose.
+    /// ERROR_MESSAGE is a SYSTEM retry diagnostic without a tool-call identity;
+    /// it must not fabricate a failed tool result for the preceding call.
     #[test]
     fn test_antigravity_parse_error_entry() {
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/antigravity-session-watcher");
+        std::fs::create_dir_all(&log_dir).expect("create AntiGravity watcher test log directory");
+        let log_path = log_dir.join(format!(
+            "error-message-is-not-tool-result-{}-{}.log",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            b"parsing SYSTEM ERROR_MESSAGE retry diagnostic\n",
+        )
+        .expect("write AntiGravity watcher test log");
         let watcher = AntiGravitySessionWatcher::new(PathBuf::from("/tmp/transcript.jsonl"));
         let json = r#"{"step_index":5,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-07-17T21:01:18Z","error":"invalid tool call","content":"Created At: ..."}"#;
 
         let events = watcher.parse_entry_for_test(0, json).unwrap();
-        assert_eq!(events.len(), 1);
-        match &events[0].entry_type {
-            SessionEntryType::ToolResult {
-                content, is_error, ..
-            } => {
-                assert!(is_error);
-                assert_eq!(content, "invalid tool call");
-            }
-            other => panic!("Expected an errored ToolResult, got {other:?}"),
-        }
+        std::fs::write(&log_path, format!("projected_events={}\n", events.len()))
+            .expect("write AntiGravity watcher result log");
+        assert!(
+            events.is_empty(),
+            "SYSTEM retry diagnostics must not masquerade as tool results; log={}",
+            log_path.display()
+        );
     }
 
     /// M8: assistant turns must parse out of the real transcript shape —

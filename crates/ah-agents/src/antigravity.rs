@@ -70,6 +70,20 @@ impl AntiGravityAgent {
         config.home_dir.join(AGY_STATE_SUBDIR)
     }
 
+    fn session_log_file(config: &AgentLaunchConfig) -> PathBuf {
+        let session_id = config
+            .env_vars
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "AH_SESSION_ID")
+            .and_then(|(_, value)| uuid::Uuid::parse_str(value.trim()).ok())
+            .filter(|id| id.get_version() == Some(uuid::Version::Random));
+        let file_name = session_id
+            .map(|id| format!("agy-{id}.log"))
+            .unwrap_or_else(|| "agy.log".to_owned());
+        Self::antigravity_home(config).join(file_name)
+    }
+
     fn process_env(key: &str) -> Option<String> {
         std::env::var(key).ok().filter(|value| !value.trim().is_empty())
     }
@@ -166,14 +180,15 @@ impl AntiGravityAgent {
         if let Err(e) = tokio::fs::create_dir_all(&gemini_cli_dir).await {
             debug!("Failed to create gemini cli settings dir: {e}");
         } else {
-            // agy 1.0.15 applies `--dangerously-skip-permissions` in its
-            // interactive startup path, but not in `--print` mode. Persist the
-            // equivalent documented policy in the task-scoped home so a
+            // Persist the non-interactive policy in the task-scoped home so a
             // headless tool call cannot remain waiting for an approval prompt
-            // that has no reader. The CLI flag remains present for versions
-            // that correctly implement it and for interactive launches.
+            // that has no reader. Agent Harbor owns the process sandbox for the
+            // complete agent tree, so AntiGravity's additional terminal policy
+            // stays disabled rather than creating a second, conflicting policy
+            // boundary around commands.
             let settings = serde_json::json!({
                 "enableTelemetry": false,
+                "enableTerminalSandbox": false,
                 "model": "Gemini 3.5 Flash (Medium)",
                 "toolPermission": "always-proceed",
                 "trustedWorkspaces": [config.working_dir.to_string_lossy()],
@@ -268,6 +283,19 @@ impl AgentExecutor for AntiGravityAgent {
 
         let mut cmd = Command::new(&self.binary_path);
         cmd.arg("--dangerously-skip-permissions");
+        // AH already confines this entire process tree according to the selected
+        // sandbox profile. Disable AntiGravity's optional terminal containment
+        // so there is one policy owner. Its internal command transport may still
+        // use an exebox helper even when this vendor policy is disabled.
+        cmd.arg("--sandbox=false");
+
+        // The CLI otherwise prints only a generic termination message for
+        // bootstrap and tool failures. Keep its detailed native log in the
+        // task-scoped managed home so operators can diagnose a failed session
+        // without exposing or mutating the user's global AntiGravity state.
+        // Recorded launches use a session-specific name, preventing concurrent
+        // workspaces in one projected home from interleaving ownership records.
+        cmd.arg("--log-file").arg(Self::session_log_file(&config));
 
         cmd.env("HOME", &config.home_dir);
         cmd.env("USERPROFILE", &config.home_dir);
@@ -594,7 +622,8 @@ mod tests {
         let config = AgentLaunchConfig::new(temp_dir.path())
             .working_dir(workspace_dir.path())
             .prompt("hello world")
-            .model("gemini-3.6-flash-medium".to_string());
+            .model("gemini-3.6-flash-medium".to_string())
+            .env("AH_SESSION_ID", "550e8400-e29b-41d4-a716-446655440000");
 
         let cmd = agent.prepare_launch(config).await.expect("prepare_launch");
         let std_cmd = cmd.as_std();
@@ -635,6 +664,10 @@ mod tests {
         let log_context = format!("log={}", log_path.display());
 
         assert!(args.contains(&"--print".to_string()), "{log_context}");
+        assert!(
+            args.contains(&"--sandbox=false".to_string()),
+            "AH must remain the sole process-sandbox owner; {log_context}"
+        );
         assert!(args.contains(&"hello world".to_string()), "{log_context}");
         assert!(args.contains(&"--model".to_string()), "{log_context}");
         assert!(
@@ -651,6 +684,17 @@ mod tests {
             }),
             "the session workspace must be registered explicitly; {log_context}"
         );
+        assert!(
+            args.windows(2).any(|pair| {
+                pair[0] == "--log-file"
+                    && Path::new(&pair[1])
+                        == temp_dir
+                            .path()
+                            .join(AGY_STATE_SUBDIR)
+                            .join("agy-550e8400-e29b-41d4-a716-446655440000.log")
+            }),
+            "native diagnostics must stay in the task-scoped home; {log_context}"
+        );
         assert_eq!(
             envs.get("GEMINI_DIR").cloned().flatten(),
             Some(temp_dir.path().join(".gemini").to_string_lossy().into_owned()),
@@ -659,6 +703,10 @@ mod tests {
         assert_eq!(
             settings["toolPermission"], "always-proceed",
             "headless agy must not wait for an unreadable approval prompt; {log_context}"
+        );
+        assert_eq!(
+            settings["enableTerminalSandbox"], false,
+            "AH must disable AntiGravity's nested terminal sandbox; {log_context}"
         );
         assert_eq!(
             settings["trustedWorkspaces"],

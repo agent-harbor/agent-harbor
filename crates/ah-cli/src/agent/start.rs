@@ -1496,6 +1496,127 @@ fn scrub_internal_env_vars() {
     }
 }
 
+/// Parent variables that are runtime inputs rather than build-shell state or
+/// ambient credentials.
+///
+/// A Nix development shell can exceed 250 KiB because variables such as
+/// `DIRENV_DIFF`, `NIX_CFLAGS_COMPILE`, and `buildInputs` encode the complete
+/// dependency graph. Passing that environment to an agent both exposes
+/// unrelated supervisor state and can exceed third-party command transports'
+/// single-write limits. `PATH` remains intentionally inherited: it points at
+/// pinned project tools, whose launchers can enter the complete development
+/// environment before evaluating build commands. Agent Harbor's own
+/// `dev-bin/just` launcher follows that contract.
+#[cfg(target_os = "linux")]
+const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TERM",
+    "COLORTERM",
+    "TERMINFO",
+    "TERMINFO_DIRS",
+    "NO_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "FORCE_COLOR",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    "XDG_RUNTIME_DIR",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "NIX_PROFILES",
+    // NixOS shells source the system environment again when this marker is
+    // absent, replacing the deliberately inherited dev-shell PATH. Preserve
+    // the marker, but not the bulk Nix build metadata surrounding it. See:
+    // https://github.com/NixOS/nixpkgs/blob/master/nixos/modules/programs/zsh/zsh.nix
+    "__NIXOS_SET_ENVIRONMENT_DONE",
+    "NIX_SSL_CERT_FILE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "SYSTEM_CERTIFICATE_PATH",
+    "LOCALE_ARCHIVE",
+    "LOCALE_ARCHIVE_2_27",
+    "LD_LIBRARY_PATH",
+    "LIBEXEC_PATH",
+    "FONTCONFIG_FILE",
+    "FONTCONFIG_PATH",
+    "GIO_EXTRA_MODULES",
+    "GI_TYPELIB_PATH",
+    "GTK_PATH",
+    "GSETTINGS_SCHEMAS_PATH",
+    "GDK_PIXBUF_MODULE_FILE",
+    "QT_PLUGIN_PATH",
+    "QML2_IMPORT_PATH",
+    "XCURSOR_PATH",
+    "AH_MONITORING",
+    "AH_MONITORING_CAPABILITIES",
+    "AH_NOTIFICATION_SOCKET",
+    "AH_STATIC_INTERCEPT",
+    "AH_STATIC_SYSCALL_INTERCEPTION_METHOD",
+];
+
+#[cfg(target_os = "linux")]
+fn sandbox_parent_env_is_allowed(key: &str) -> bool {
+    SANDBOX_RUNTIME_PARENT_ENV_VARS.contains(&key)
+        || key.starts_with("LC_")
+        || key.starts_with("AH_CMDTRACE_")
+        || key.starts_with("AH_H5_FS_INTERPOSE_")
+        || key.starts_with("AGENTFS_INTERPOSE_")
+}
+
+/// Build the complete environment for an untrusted local-sandbox agent.
+///
+/// Command-specific entries are deliberate settings produced by the selected
+/// agent adapter, so they override the runtime allowlist and may introduce new
+/// keys. A command-level removal wins over both sources.
+#[cfg(target_os = "linux")]
+fn build_sandbox_process_environment<I, J>(parent: I, command_entries: J) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+    J: IntoIterator<Item = (String, Option<String>)>,
+{
+    let mut environment = BTreeMap::new();
+
+    for (key, value) in parent {
+        if sandbox_parent_env_is_allowed(&key) {
+            environment.insert(key, value);
+        }
+    }
+
+    environment
+        .entry("PATH".to_string())
+        .or_insert_with(|| "/run/current-system/sw/bin:/usr/bin:/bin".to_string());
+    // The sandbox mounts a fresh /tmp. A host dev-shell TMPDIR generally points
+    // at a directory that does not exist in the private mount tree.
+    environment.insert("TMPDIR".to_string(), "/tmp".to_string());
+    environment.insert("TMP".to_string(), "/tmp".to_string());
+    environment.insert("TEMP".to_string(), "/tmp".to_string());
+
+    for (key, value) in command_entries {
+        match value {
+            Some(value) => {
+                environment.insert(key, value);
+            }
+            None => {
+                environment.remove(&key);
+            }
+        }
+    }
+
+    environment.into_iter().collect()
+}
+
 /// Return the output directory selected by the prepared transparent-capture
 /// wrapper and materialize it before a sandbox profile is constructed.
 fn prepared_request_capture_output_dir(
@@ -3791,7 +3912,7 @@ impl AgentStartArgs {
             #[cfg(target_os = "linux")]
             {
                 // Linux sandbox implementation for real agents
-                use sandbox_core::ProcessConfig;
+                use sandbox_core::{ProcessConfig, ProcessEnvironmentPolicy};
 
                 tracing::debug!("Linux sandbox: starting sandbox setup");
 
@@ -3883,16 +4004,33 @@ impl AgentStartArgs {
                     args.join(" ")
                 );
 
-                // Extract env vars from the prepared command
-                let mut env_vars = Vec::new();
-                for (key, val) in cmd.as_std().get_envs() {
-                    if let Some(val_str) = val {
-                        env_vars.push((
-                            key.to_string_lossy().to_string(),
-                            val_str.to_string_lossy().to_string(),
-                        ));
-                    }
-                }
+                // Build a complete, bounded environment for the untrusted
+                // process. Agent-adapter entries override the runtime
+                // allowlist; bulk Nix/direnv build metadata and unrelated
+                // supervisor credentials are deliberately absent.
+                let mut command_environment: Vec<(String, Option<String>)> = cmd
+                    .as_std()
+                    .get_envs()
+                    .map(|(key, value)| {
+                        (
+                            key.to_string_lossy().into_owned(),
+                            value.map(|value| value.to_string_lossy().into_owned()),
+                        )
+                    })
+                    .collect();
+                command_environment.push((
+                    "PWD".to_string(),
+                    Some(config.working_dir.to_string_lossy().into_owned()),
+                ));
+                let mut env_vars = build_sandbox_process_environment(
+                    std::env::vars_os().map(|(key, value)| {
+                        (
+                            key.to_string_lossy().into_owned(),
+                            value.to_string_lossy().into_owned(),
+                        )
+                    }),
+                    command_environment,
+                );
 
                 // Propagate critical environment variables from parent process.
                 // These are set by `ah agent record` to enable event forwarding from
@@ -3910,9 +4048,11 @@ impl AgentStartArgs {
                         socket_path = %socket_str,
                         "Linux sandbox: propagating AH_TASK_MANAGER_SOCKET to sandboxed process"
                     );
+                    env_vars.retain(|(key, _)| key != "AH_TASK_MANAGER_SOCKET");
                     env_vars.push(("AH_TASK_MANAGER_SOCKET".to_string(), socket_str));
                 }
                 if let Some(ref session_id) = self.session_id {
+                    env_vars.retain(|(key, _)| key != "AH_SESSION_ID");
                     env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
                 }
 
@@ -4014,7 +4154,9 @@ impl AgentStartArgs {
                     resolver_control_fd,
                 };
 
-                sandbox = sandbox.with_process_config(process_config);
+                sandbox = sandbox
+                    .with_process_config(process_config)
+                    .with_process_environment_policy(ProcessEnvironmentPolicy::Clear);
 
                 tracing::info!(
                     "Linux sandbox: starting sandboxed process execution (network_isolated={}, working_dir={:?})",
@@ -11210,6 +11352,243 @@ mod tests {
         std::fs::write(&path, format!("starting {test_name}\n"))
             .expect("test log should be created");
         path
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries() {
+        let log_path = create_test_log("sandbox-process-environment-allowlist");
+        let parent = vec![
+            (
+                "PATH".to_string(),
+                "/nix/store/agent-tools/bin:/usr/bin".to_string(),
+            ),
+            ("LANG".to_string(), "en_US.UTF-8".to_string()),
+            ("LC_TIME".to_string(), "C".to_string()),
+            ("__NIXOS_SET_ENVIRONMENT_DONE".to_string(), "1".to_string()),
+            (
+                "AH_CMDTRACE_SESSION_SOCKET".to_string(),
+                "/run/user/1000/trace.sock".to_string(),
+            ),
+            ("DIRENV_DIFF".to_string(), "x".repeat(256 * 1024)),
+            (
+                "NIX_CFLAGS_COMPILE".to_string(),
+                "-I/nix/store/private-dependency/include".to_string(),
+            ),
+            ("IN_NIX_SHELL".to_string(), "impure".to_string()),
+            (
+                "CARGO_TARGET_DIR".to_string(),
+                "/nix/store/supervisor-target".to_string(),
+            ),
+            (
+                "buildInputs".to_string(),
+                "/nix/store/a /nix/store/b".to_string(),
+            ),
+            ("OPENAI_API_KEY".to_string(), "ambient-secret".to_string()),
+            (
+                "AWS_SECRET_ACCESS_KEY".to_string(),
+                "ambient-cloud-secret".to_string(),
+            ),
+            (
+                "SSH_AUTH_SOCK".to_string(),
+                "/run/user/1000/ssh-agent".to_string(),
+            ),
+            (
+                "LD_PRELOAD".to_string(),
+                "/tmp/ambient-preload.so".to_string(),
+            ),
+            (
+                "DYLD_INSERT_LIBRARIES".to_string(),
+                "/tmp/ambient-dyld.dylib".to_string(),
+            ),
+        ];
+        let command = vec![
+            ("LANG".to_string(), None),
+            ("HOME".to_string(), Some("/tmp/task-home".to_string())),
+            (
+                "OPENAI_API_KEY".to_string(),
+                Some("task-scoped-key".to_string()),
+            ),
+            (
+                "LD_PRELOAD".to_string(),
+                Some("/nix/store/ah-monitor.so".to_string()),
+            ),
+        ];
+
+        let without_explicit_preload =
+            build_sandbox_process_environment(parent.clone(), std::iter::empty());
+        let environment = build_sandbox_process_environment(parent, command);
+        let as_map: BTreeMap<_, _> = environment.iter().cloned().collect();
+        let total_bytes: usize =
+            environment.iter().map(|(key, value)| key.len() + value.len() + 2).sum();
+        std::fs::write(
+            &log_path,
+            format!(
+                "keys={:?}\ntotal_bytes={total_bytes}\n",
+                as_map.keys().collect::<Vec<_>>()
+            ),
+        )
+        .expect("write sandbox environment regression log");
+
+        assert_eq!(
+            as_map.get("PATH").map(String::as_str),
+            Some("/nix/store/agent-tools/bin:/usr/bin"),
+            "the Nix-provided tool path must remain available; log={}",
+            log_path.display()
+        );
+        assert_eq!(as_map.get("LC_TIME").map(String::as_str), Some("C"));
+        assert_eq!(
+            as_map.get("__NIXOS_SET_ENVIRONMENT_DONE").map(String::as_str),
+            Some("1"),
+            "NixOS shells must not replace the inherited dev-shell PATH; log={}",
+            log_path.display()
+        );
+        assert!(!as_map.contains_key("LANG"), "command removal must win");
+        assert_eq!(as_map.get("TMPDIR").map(String::as_str), Some("/tmp"));
+        assert_eq!(
+            as_map.get("AH_CMDTRACE_SESSION_SOCKET").map(String::as_str),
+            Some("/run/user/1000/trace.sock")
+        );
+        assert_eq!(
+            as_map.get("OPENAI_API_KEY").map(String::as_str),
+            Some("task-scoped-key"),
+            "an adapter's deliberate credential must override a dropped ambient value"
+        );
+        assert_eq!(
+            as_map.get("LD_PRELOAD").map(String::as_str),
+            Some("/nix/store/ah-monitor.so"),
+            "only the explicitly prepared monitor preload may enter the sandbox"
+        );
+        assert!(
+            without_explicit_preload
+                .iter()
+                .all(|(key, _)| key != "LD_PRELOAD" && key != "DYLD_INSERT_LIBRARIES"),
+            "ambient dynamic-loader injection leaked into the sandbox; log={}",
+            log_path.display()
+        );
+        for forbidden in [
+            "DIRENV_DIFF",
+            "NIX_CFLAGS_COMPILE",
+            "IN_NIX_SHELL",
+            "CARGO_TARGET_DIR",
+            "buildInputs",
+            "AWS_SECRET_ACCESS_KEY",
+            "SSH_AUTH_SOCK",
+            "DYLD_INSERT_LIBRARIES",
+        ] {
+            assert!(
+                !as_map.contains_key(forbidden),
+                "{forbidden} leaked into the sandbox; log={}",
+                log_path.display()
+            );
+        }
+        assert!(
+            total_bytes < 16 * 1024,
+            "bulk parent state must not dominate the child environment; bytes={total_bytes}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn project_just_launcher_enters_nix_before_justfile_evaluation() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let log_path = create_test_log("project-just-launcher-nix-reentry");
+        let fixture = tempfile::TempDir::new().expect("create just launcher fixture");
+        let fake_bin = fixture.path().join("bin");
+        std::fs::create_dir(&fake_bin).expect("create fake binary directory");
+
+        let write_executable = |name: &str, contents: &str| {
+            let path = fake_bin.join(name);
+            std::fs::write(&path, contents).expect("write fake executable");
+            let mut permissions =
+                std::fs::metadata(&path).expect("stat fake executable").permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&path, permissions).expect("chmod fake executable");
+            path
+        };
+        let fake_just = write_executable(
+            "just",
+            "#!/bin/sh\nprintf 'real-just' >> \"$AH_TEST_WRAPPER_LOG\"\nprintf ' <%s>' \"$@\" >> \"$AH_TEST_WRAPPER_LOG\"\nprintf '\\n' >> \"$AH_TEST_WRAPPER_LOG\"\n",
+        );
+        let fake_nix = write_executable(
+            "nix",
+            "#!/bin/sh\nprintf 'nix' >> \"$AH_TEST_WRAPPER_LOG\"\nprintf ' <%s>' \"$@\" >> \"$AH_TEST_WRAPPER_LOG\"\nprintf '\\n' >> \"$AH_TEST_WRAPPER_LOG\"\n",
+        );
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("canonicalize repository root");
+        let launcher = repo_root.join("dev-bin/just");
+        let launcher_dir = launcher.parent().expect("just launcher parent");
+        let mut path_entries = vec![launcher_dir.to_path_buf(), fake_bin.clone()];
+        path_entries.extend(std::env::split_paths(
+            &std::env::var_os("PATH").expect("test PATH must be defined"),
+        ));
+        let path = std::env::join_paths(path_entries).expect("compose fixture PATH");
+
+        let outside = std::process::Command::new(&launcher)
+            .args(["verify", "--flag"])
+            .current_dir(&repo_root)
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", fixture.path())
+            .env("AH_TEST_WRAPPER_LOG", &log_path)
+            .output()
+            .expect("run just launcher outside Nix shell");
+        assert!(
+            outside.status.success(),
+            "outside-shell launcher failed: status={:?}, stderr={}; log={}",
+            outside.status,
+            String::from_utf8_lossy(&outside.stderr),
+            log_path.display()
+        );
+
+        let outside_log = std::fs::read_to_string(&log_path).expect("read reentry log");
+        assert!(
+            outside_log.starts_with("starting project-just-launcher-nix-reentry\nnix"),
+            "the launcher must invoke Nix before the real Just binary: {outside_log:?}; log={}",
+            log_path.display()
+        );
+        assert!(
+            outside_log.contains(&format!(" <{}>", repo_root.display())),
+            "Nix must enter the current worktree flake: {outside_log:?}; log={}",
+            log_path.display()
+        );
+        assert!(
+            outside_log.contains(&format!(" <{}> <verify> <--flag>", fake_just.display())),
+            "Nix must receive the real Just binary and all arguments: {outside_log:?}; log={}",
+            log_path.display()
+        );
+
+        std::fs::write(&log_path, "inside-shell\n").expect("reset wrapper regression log");
+        let inside = std::process::Command::new(&launcher)
+            .arg("verify")
+            .current_dir(&repo_root)
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", fixture.path())
+            .env("IN_NIX_SHELL", "impure")
+            .env("AH_TEST_WRAPPER_LOG", &log_path)
+            .output()
+            .expect("run just launcher inside Nix shell");
+        assert!(
+            inside.status.success(),
+            "inside-shell launcher failed: status={:?}, stderr={}; log={}",
+            inside.status,
+            String::from_utf8_lossy(&inside.stderr),
+            log_path.display()
+        );
+        let inside_log = std::fs::read_to_string(&log_path).expect("read direct-launch log");
+        assert_eq!(
+            inside_log,
+            "inside-shell\nreal-just <verify>\n",
+            "an existing Nix shell must execute Just directly; fake nix={}; log={}",
+            fake_nix.display(),
+            log_path.display()
+        );
     }
 
     #[test]

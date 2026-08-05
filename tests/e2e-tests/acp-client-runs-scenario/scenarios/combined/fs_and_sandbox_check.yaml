@@ -71,15 +71,13 @@ timeline:
   - agentToolUse:
       toolName: 'runCmd'
       args:
-        cmd: 'curl -s --connect-timeout 5 -o /dev/null -w "%{http_code}" https://httpbin.org/status/200 2>&1 || echo "NETWORK_BLOCKED"'
+        cmd: 'python3 -c "import socket; s=socket.socket(); s.settimeout(1); r=s.connect_ex((''8.8.8.8'',53)); print(''NETWORK_OK'' if r==0 else ''NETWORK_BLOCKED'')" 2>/dev/null || if [ "$(uname)" = "Darwin" ]; then if route -n get default >/dev/null 2>&1; then echo "NETWORK_OK"; else echo "NETWORK_BLOCKED"; fi; else if ip route show default 2>/dev/null | grep -q default; then echo "NETWORK_OK"; elif grep -v "^lo" /proc/net/route 2>/dev/null | grep -vq "^Iface"; then echo "NETWORK_OK"; else echo "NETWORK_BLOCKED"; fi; fi'
         cwd: '.'
-        timeout: 10000
+        timeout: 3000
       progress:
         - [100, 'Testing network connectivity...']
-      # Result depends on sandbox configuration:
-      # - NetworkIsolated: "NETWORK_BLOCKED" or connection error
-      # - Disabled: "200"
-      result: 'Network check completed'
+      # Deliberately omit `result`: the ACP client must expose the real,
+      # profile-dependent command output to the verifier.
       status: 'ok'
 
   # LLM reports completion
