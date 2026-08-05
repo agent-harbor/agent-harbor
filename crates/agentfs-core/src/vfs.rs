@@ -138,6 +138,20 @@ impl Default for DirfdMapping {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct NodeId(pub(crate) u64);
 
+#[derive(Clone, Copy, Debug)]
+struct PosixMode {
+    owner_uid: u32,
+    owner_gid: u32,
+    bits: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RequestedAccess {
+    read: bool,
+    write: bool,
+    execute: bool,
+}
+
 /// Per-stream copy-on-write state
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamCowState {
@@ -1883,25 +1897,17 @@ impl FsCore {
         want_write: bool,
         want_exec: bool,
     ) -> bool {
-        if !self.config.security.enforce_posix_permissions {
-            return true;
-        }
-        if self.config.security.root_bypass_permissions && user.uid == 0 {
-            return true;
-        }
-
-        let (r_bit, w_bit, x_bit) = if user.uid == node.uid {
-            (0o400, 0o200, 0o100)
-        } else if self.has_group(user, node.gid) {
-            (0o040, 0o020, 0o010)
-        } else {
-            (0o004, 0o002, 0o001)
+        let mode = PosixMode {
+            owner_uid: node.uid,
+            owner_gid: node.gid,
+            bits: node.mode,
         };
-
-        let mode = node.mode;
-        let allow_r = !want_read || (mode & r_bit) != 0;
-        let allow_w = !want_write || (mode & w_bit) != 0;
-        let allow_x = !want_exec || (mode & x_bit) != 0;
+        let requested = RequestedAccess {
+            read: want_read,
+            write: want_write,
+            execute: want_exec,
+        };
+        let (allow_r, allow_w, allow_x) = self.mode_access_decisions(mode, user, requested);
         let decision = allow_r && allow_w && allow_x;
         self.log_permission_event(
             "allowed_for_user",
@@ -1917,6 +1923,44 @@ impl FsCore {
             decision,
         );
         decision
+    }
+
+    fn mode_access_decisions(
+        &self,
+        mode: PosixMode,
+        user: &User,
+        requested: RequestedAccess,
+    ) -> (bool, bool, bool) {
+        if !self.config.security.enforce_posix_permissions {
+            return (true, true, true);
+        }
+        if self.config.security.root_bypass_permissions && user.uid == 0 {
+            return (true, true, true);
+        }
+
+        let (r_bit, w_bit, x_bit) = if user.uid == mode.owner_uid {
+            (0o400, 0o200, 0o100)
+        } else if self.has_group(user, mode.owner_gid) {
+            (0o040, 0o020, 0o010)
+        } else {
+            (0o004, 0o002, 0o001)
+        };
+
+        let allow_r = !requested.read || (mode.bits & r_bit) != 0;
+        let allow_w = !requested.write || (mode.bits & w_bit) != 0;
+        let allow_x = !requested.execute || (mode.bits & x_bit) != 0;
+        (allow_r, allow_w, allow_x)
+    }
+
+    fn mode_allowed_for_user(
+        &self,
+        mode: PosixMode,
+        user: &User,
+        requested: RequestedAccess,
+    ) -> bool {
+        let (allow_read, allow_write, allow_exec) =
+            self.mode_access_decisions(mode, user, requested);
+        allow_read && allow_write && allow_exec
     }
 
     fn clear_setid_bits_after_unprivileged_write(node: &mut Node, user: &User) {
@@ -6314,35 +6358,58 @@ impl FsCore {
             return Err(FsError::AccessDenied);
         };
 
-        let (node_id, _) = self.resolve_path(pid, path)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-        if self.permissions_log_enabled() {
-            let node_mode = format!("{:o}", node.mode);
-            let branch_id = self.branch_for_process(pid);
-            let groups_hash = Self::groups_identity_hash(&user.groups);
-            debug!(
-                target: "agentfs::permissions",
-                context = "check_path_access",
-                path = %path.display(),
-                node_id = node.id.0,
-                node_uid = node.uid,
-                node_gid = node.gid,
-                node_mode = %node_mode,
-                node_ctime = node.times.ctime,
-                node_ctime_nsec = node.times.ctime_nsec,
-                branch = %branch_id,
-                user_uid = user.uid,
-                user_gid = user.gid,
-                user_groups = ?user.groups,
-                user_groups_hash = format_args!("{:016x}", groups_hash),
-                want_read,
-                want_write,
-                want_exec
-            );
-        }
+        let allowed = match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                if self.permissions_log_enabled() {
+                    let node_mode = format!("{:o}", node.mode);
+                    let branch_id = self.branch_for_process(pid);
+                    let groups_hash = Self::groups_identity_hash(&user.groups);
+                    debug!(
+                        target: "agentfs::permissions",
+                        context = "check_path_access",
+                        path = %path.display(),
+                        node_id = node.id.0,
+                        node_uid = node.uid,
+                        node_gid = node.gid,
+                        node_mode = %node_mode,
+                        node_ctime = node.times.ctime,
+                        node_ctime_nsec = node.times.ctime_nsec,
+                        branch = %branch_id,
+                        user_uid = user.uid,
+                        user_gid = user.gid,
+                        user_groups = ?user.groups,
+                        user_groups_hash = format_args!("{:016x}", groups_hash),
+                        want_read,
+                        want_write,
+                        want_exec
+                    );
+                }
+                self.allowed_for_user(node, &user, want_read, want_write, want_exec)
+            }
+            Err(FsError::NotFound)
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) =>
+            {
+                let attributes = self.lower_fs.as_ref().ok_or(FsError::NotFound)?.stat(path)?;
+                self.mode_allowed_for_user(
+                    PosixMode {
+                        owner_uid: attributes.uid,
+                        owner_gid: attributes.gid,
+                        bits: attributes.mode(),
+                    },
+                    &user,
+                    RequestedAccess {
+                        read: want_read,
+                        write: want_write,
+                        execute: want_exec,
+                    },
+                )
+            }
+            Err(err) => return Err(err),
+        };
 
-        if self.allowed_for_user(node, &user, want_read, want_write, want_exec) {
+        if allowed {
             Ok(())
         } else {
             Err(FsError::AccessDenied)
@@ -13185,16 +13252,50 @@ impl FsCore {
         x: bool,
     ) -> FsResult<()> {
         let user_opt = self.user_for_process(pid);
-        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt.clone())?;
 
         if self.config.security.enforce_posix_permissions {
             let Some(user) = user_opt else {
                 return Err(FsError::AccessDenied);
             };
-            let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-            if !self.allowed_for_user(node, &user, r, w, x) {
+            let allowed = match self.resolve_path_impl(branch, path, Some(user.clone())) {
+                Ok((node_id, _)) => {
+                    let nodes = self.nodes.lock().unwrap();
+                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    self.allowed_for_user(node, &user, r, w, x)
+                }
+                Err(FsError::NotFound)
+                    if self.should_fallback_to_lower_for_branch(branch)
+                        && !self.is_whiteout_in_branch(branch, path) =>
+                {
+                    let attributes = self.lower_fs.as_ref().ok_or(FsError::NotFound)?.stat(path)?;
+                    self.mode_allowed_for_user(
+                        PosixMode {
+                            owner_uid: attributes.uid,
+                            owner_gid: attributes.gid,
+                            bits: attributes.mode(),
+                        },
+                        &user,
+                        RequestedAccess {
+                            read: r,
+                            write: w,
+                            execute: x,
+                        },
+                    )
+                }
+                Err(err) => return Err(err),
+            };
+            if !allowed {
                 return Err(FsError::AccessDenied);
+            }
+        } else {
+            match self.resolve_path_impl(branch, path, user_opt) {
+                Ok(_) => {}
+                Err(FsError::NotFound)
+                    if self.should_fallback_to_lower_for_branch(branch)
+                        && !self.is_whiteout_in_branch(branch, path)
+                        && self.lower_fs.as_ref().is_some_and(|lower| lower.stat(path).is_ok()) => {
+                }
+                Err(err) => return Err(err),
             }
         }
 

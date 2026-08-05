@@ -120,6 +120,15 @@ const CONTROL_FILE_INO: u64 = 4;
 /// Base value for dynamically allocated filesystem inodes mapped from AgentFS node IDs.
 const FIRST_DYNAMIC_INO: u64 = CONTROL_FILE_INO + 1;
 
+/// Namespace for lazy-overlay entries that exist only in the lower layer.
+///
+/// These entries have no AgentFS node ID until copy-up, but FUSE still requires
+/// a stable inode at LOOKUP/READDIR time. Keep them far above normal node-based
+/// inodes and below `u64::MAX - FIRST_DYNAMIC_INO` so existing inode bookkeeping
+/// can safely round-trip them through `fuse_ino_from_node`.
+const LOWER_ONLY_INO_NAMESPACE: u64 = 1 << 62;
+const LOWER_ONLY_INO_MASK: u64 = LOWER_ONLY_INO_NAMESPACE - 1;
+
 /// IOCTL command for AgentFS control operations (matches _IOWR('A','F', 4096))
 const AGENTFS_IOCTL_CMD: u32 = 0xD000_4146;
 
@@ -1200,8 +1209,75 @@ impl AgentFsFuse {
         }
         match self.core.resolve_path_public(pid, logical_path) {
             Ok((node_id, _)) => Ok(self.record_path_for_node(canonical_path.to_vec(), node_id)),
+            Err(FsError::NotFound) if self.core.lower_layer_provides(pid, logical_path) => {
+                Ok(self.record_lower_only_path(canonical_path.to_vec(), logical_path))
+            }
             Err(err) => Err(err),
         }
+    }
+
+    fn record_lower_only_path(&mut self, path: Vec<u8>, logical_path: &Path) -> u64 {
+        let base = generate_inode(BranchId::DEFAULT, logical_path, 0) & LOWER_ONLY_INO_MASK;
+        let mut inode = LOWER_ONLY_INO_NAMESPACE | base;
+        loop {
+            match self.inodes.get(&inode) {
+                Some(existing) if existing != &path => {
+                    let next = (inode & LOWER_ONLY_INO_MASK).wrapping_add(1) & LOWER_ONLY_INO_MASK;
+                    inode = LOWER_ONLY_INO_NAMESPACE | next;
+                }
+                _ => break,
+            }
+        }
+        self.paths.insert(path.clone(), inode);
+        self.inodes.insert(inode, path);
+        self.clear_tombstone(inode);
+        inode
+    }
+
+    fn root_directory_entries(&mut self, pid: &PID) -> FsResult<Vec<(u64, FileType, OsString)>> {
+        let mut result = vec![
+            (
+                BRANCHES_INO,
+                FileType::Directory,
+                OsString::from("branches"),
+            ),
+            (
+                AGENTFS_DIR_INO,
+                FileType::Directory,
+                OsString::from(".agentfs"),
+            ),
+        ];
+
+        let handle = self.core.opendir(pid, Path::new("/"))?;
+        let mut entries = Vec::new();
+        let read_result = loop {
+            match self.core.readdir(pid, handle) {
+                Ok(Some(entry)) => entries.push(entry),
+                Ok(None) => break Ok(()),
+                Err(err) => break Err(err),
+            }
+        };
+        let close_result = self.core.closedir(pid, handle);
+        read_result?;
+        close_result?;
+
+        for entry in entries {
+            if entry.name == "branches" || entry.name == ".agentfs" {
+                continue;
+            }
+            let logical_path = Path::new("/").join(&entry.name);
+            let canonical_path = logical_path.as_os_str().as_bytes().to_vec();
+            let inode = self.ensure_inode_for_path(pid, &canonical_path, &logical_path)?;
+            let file_type = if entry.is_dir {
+                FileType::Directory
+            } else if entry.is_symlink {
+                FileType::Symlink
+            } else {
+                FileType::RegularFile
+            };
+            result.push((inode, file_type, OsString::from(entry.name)));
+        }
+        Ok(result)
     }
 
     /// Associate a path with a node, preserving canonical mapping.
@@ -3348,21 +3424,25 @@ impl fuser::Filesystem for AgentFsFuse {
     ) {
         // M4: Handle virtual directory listings
 
-        // Root directory: list "branches" and ".agentfs"
+        // Root directory: virtual control entries shadow same-named lower
+        // entries, while the remaining lazy-overlay lower/upper union is
+        // visible beside them.
         if ino == ROOT_INO {
-            let entries = [
-                (BRANCHES_INO, FileType::Directory, "branches"),
-                (AGENTFS_DIR_INO, FileType::Directory, ".agentfs"),
-            ];
-            for (i, (entry_ino, file_type, name)) in
-                entries.iter().enumerate().skip(offset as usize)
-            {
-                if reply.add(*entry_ino, (i + 1) as i64, *file_type, name) {
+            let client_pid = self.get_client_pid(req);
+            match self.root_directory_entries(&client_pid) {
+                Ok(entries) => {
+                    for (i, (entry_ino, file_type, name)) in
+                        entries.iter().enumerate().skip(offset as usize)
+                    {
+                        if reply.add(*entry_ino, (i + 1) as i64, *file_type, name) {
+                            reply.ok();
+                            return;
+                        }
+                    }
                     reply.ok();
-                    return;
                 }
+                Err(err) => reply.error(errno_from_fs_error(&err)),
             }
-            reply.ok();
             return;
         }
 
@@ -4950,6 +5030,115 @@ impl fuser::Filesystem for AgentFsFuse {
 mod tests {
     use super::*;
     use agentfs_proto::{Request as ControlRequest, Response as ControlResponse};
+
+    #[test]
+    fn lazy_lower_entries_have_stable_inodes_and_root_visibility() {
+        use std::io::Write as _;
+
+        let lower = tempfile::tempdir().expect("create lower layer");
+        std::fs::write(lower.path().join("lower.txt"), b"lower contents")
+            .expect("write lower fixture");
+        std::fs::create_dir(lower.path().join("lower_dir")).expect("create lower directory");
+        std::fs::write(
+            lower.path().join("lower_dir/nested.txt"),
+            b"nested contents",
+        )
+        .expect("write nested lower fixture");
+        let mut config = FsConfig::for_workspace(lower.path());
+        config.backstore = agentfs_core::BackstoreMode::InMemory;
+        config.cache.enable_passthrough = false;
+        config.security.enforce_posix_permissions = true;
+        config.security.default_uid = unsafe { libc::geteuid() };
+        config.security.default_gid = unsafe { libc::getegid() };
+        let mut fuse = AgentFsFuse::new(config).expect("fuse init");
+        let pid = fuse.internal_pid;
+
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs");
+        std::fs::create_dir_all(&log_dir).expect("create test log directory");
+        let log_path = log_dir.join(format!(
+            "agentfs-fuse-lazy-lower-inode-{}-{}.log",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create test log");
+
+        let first = fuse
+            .ensure_inode_for_path(&pid, b"/lower.txt", Path::new("/lower.txt"))
+            .expect("register lower-only inode");
+        let root_entries = fuse.root_directory_entries(&pid).expect("enumerate root union");
+        let root_names = root_entries
+            .iter()
+            .map(|(_, _, name)| name.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        writeln!(log, "first_inode={first}\nroot_entries={root_names:?}")
+            .expect("write pre-copy-up evidence");
+
+        assert!(
+            first >= LOWER_ONLY_INO_NAMESPACE,
+            "lower-only inode must use its reserved namespace; log={} size={} bytes",
+            log_path.display(),
+            log.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+        );
+        assert!(
+            root_names.iter().any(|name| name == "lower.txt")
+                && root_names.iter().any(|name| name == "lower_dir")
+                && root_names.iter().any(|name| name == "branches")
+                && root_names.iter().any(|name| name == ".agentfs"),
+            "root must merge lower and virtual entries; log={} size={} bytes",
+            log_path.display(),
+            log.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+        );
+
+        let lower_dir_inode = fuse
+            .ensure_inode_for_path(&pid, b"/lower_dir", Path::new("/lower_dir"))
+            .expect("register lower-only directory inode");
+        let nested_inode = fuse
+            .ensure_inode_for_path(
+                &pid,
+                b"/lower_dir/nested.txt",
+                Path::new("/lower_dir/nested.txt"),
+            )
+            .expect("register nested lower-only inode without readdir");
+        let traverse_result =
+            fuse.branch_check_path_access(&pid, Path::new("/lower_dir"), false, false, true);
+        writeln!(
+            log,
+            "lower_dir_inode={lower_dir_inode} nested_inode={nested_inode} traverse={traverse_result:?}"
+        )
+        .expect("write nested lookup evidence");
+        assert!(
+            lower_dir_inode >= LOWER_ONLY_INO_NAMESPACE
+                && nested_inode >= LOWER_ONLY_INO_NAMESPACE
+                && traverse_result.is_ok(),
+            "direct nested lookup must traverse a lower-only parent; log={} size={} bytes",
+            log_path.display(),
+            log.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+        );
+
+        let handle = fuse
+            .core
+            .open(
+                &pid,
+                Path::new("/lower.txt"),
+                &OpenOptions {
+                    read: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .expect("copy up lower file on open");
+        fuse.core.close(&pid, handle).expect("close copied-up file");
+        let second = fuse
+            .ensure_inode_for_path(&pid, b"/lower.txt", Path::new("/lower.txt"))
+            .expect("resolve copied-up inode");
+        writeln!(log, "second_inode={second}").expect("write post-copy-up evidence");
+        assert_eq!(
+            second,
+            first,
+            "inode must remain stable across lazy copy-up; log={} size={} bytes",
+            log_path.display(),
+            log.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+        );
+    }
 
     /// Verifies that cache TTL values from FsConfig are correctly propagated
     /// to the AgentFsFuse adapter's attr_ttl, entry_ttl, and negative_ttl fields.

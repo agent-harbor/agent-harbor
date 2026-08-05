@@ -173,6 +173,97 @@ fn test_directory_open_requires_read_bits() {
     ));
 }
 
+/// A lazy overlay must enforce the lower directory's real mode without
+/// requiring copy-up before a nested FUSE path can be traversed.
+#[test]
+fn test_check_path_access_enforces_lower_only_directory_permissions() {
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let fixture = tempfile::TempDir::new().expect("create lower-layer fixture");
+    let lower_dir = fixture.path().join("workspace");
+    let nested_dir = lower_dir.join("lower_dir");
+    std::fs::create_dir_all(&nested_dir).expect("create lower-only directory");
+    std::fs::set_permissions(&nested_dir, std::fs::Permissions::from_mode(0o750))
+        .expect("set lower-only directory permissions");
+
+    let metadata = std::fs::metadata(&nested_dir).expect("stat lower-only directory");
+    let mut config = FsConfig::default();
+    config.overlay = OverlayConfig {
+        enabled: true,
+        lower_root: Some(lower_dir),
+        path_policy: crate::config::PathPolicyConfig {
+            workspace_roots: vec!["/".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    config.security.enforce_posix_permissions = true;
+    let core = FsCore::new(config).expect("create lazy-overlay core");
+    let owner = core.register_process(30_001, 30_001, metadata.uid(), metadata.gid());
+    let outsider = core.register_process(
+        30_002,
+        30_002,
+        metadata.uid().wrapping_add(1),
+        metadata.gid().wrapping_add(1),
+    );
+
+    let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-logs/agentfs-core");
+    std::fs::create_dir_all(&log_dir).expect("create test log directory");
+    let log_path = log_dir.join(format!(
+        "lower-only-access-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut log = std::fs::File::create(&log_path).expect("create test log");
+
+    let owner_result = core.check_path_access(&owner, "/lower_dir".as_ref(), false, false, true);
+    let outsider_result =
+        core.check_path_access(&outsider, "/lower_dir".as_ref(), false, false, true);
+    writeln!(
+        log,
+        "mode={:#o} uid={} gid={} owner={owner_result:?} outsider={outsider_result:?}",
+        metadata.mode(),
+        metadata.uid(),
+        metadata.gid()
+    )
+    .expect("write permission evidence");
+
+    assert!(
+        owner_result.is_ok(),
+        "owner must traverse lower-only directory; log={} size={} bytes",
+        log_path.display(),
+        log.metadata().map(|value| value.len()).unwrap_or(0)
+    );
+    assert!(
+        matches!(outsider_result, Err(FsError::AccessDenied)),
+        "other user must obey lower directory mode; log={} size={} bytes",
+        log_path.display(),
+        log.metadata().map(|value| value.len()).unwrap_or(0)
+    );
+    assert!(
+        !core
+            .has_upper_entry(&owner, "/lower_dir".as_ref())
+            .expect("query lower-only upper state"),
+        "permission checks must not copy up lower directories; log={} size={} bytes",
+        log_path.display(),
+        log.metadata().map(|value| value.len()).unwrap_or(0)
+    );
+
+    let branch = core.branch_create_blank(Some("lower-access")).expect("create explicit branch");
+    assert!(
+        core.check_path_access_in_branch(branch, &owner, "/lower_dir".as_ref(), false, false, true)
+            .is_ok(),
+        "explicit branch must use the same lower permission policy; log={} size={} bytes",
+        log_path.display(),
+        log.metadata().map(|value| value.len()).unwrap_or(0)
+    );
+}
+
 /// Tests root_bypass_permissions allows root to access any file.
 #[test]
 fn test_root_bypass_permissions_flag() {
