@@ -97,6 +97,14 @@ impl FsVerificationResult {
             status, self.write_isolation_ok, self.read_through_ok, self.cleanup_ok
         )
     }
+
+    /// Summarize a cleanup-only check without treating unrelated verification
+    /// fields as failures.
+    pub fn cleanup_summary(&self) -> String {
+        let passed = self.cleanup_ok && self.errors.is_empty();
+        let status = if passed { "PASS" } else { "FAIL" };
+        format!("{status}: cleanup={}", self.cleanup_ok)
+    }
 }
 
 impl Default for FsVerificationResult {
@@ -333,7 +341,7 @@ impl FsVerifier {
             }
         }
 
-        info!("Cleanup verification: {}", result.summary());
+        info!("Cleanup verification: {}", result.cleanup_summary());
         Ok(result)
     }
 
@@ -778,6 +786,22 @@ mod tests {
 
         let result = verifier.verify_cleanup()?;
         assert!(result.cleanup_ok);
+        assert_eq!(result.cleanup_summary(), "PASS: cleanup=true");
+
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join("target/test-logs/acp-client-runs-scenario");
+        fs::create_dir_all(&log_dir)?;
+        let timestamp =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let log_path = log_dir.join(format!(
+            "test-verify-cleanup-in-place-{}-{timestamp}.log",
+            std::process::id()
+        ));
+        fs::write(
+            &log_path,
+            format!("summary={}\nresult={result:#?}\n", result.cleanup_summary()),
+        )?;
 
         Ok(())
     }

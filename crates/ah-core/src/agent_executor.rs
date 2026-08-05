@@ -1265,8 +1265,35 @@ impl AgentExecutor {
 
                     #[cfg(unix)]
                     if let Some(pid) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
-                        // SAFETY: killing a process group by id does not touch
-                        // memory and is the standard Unix process-control API.
+                        // Give `ah agent record` time to handle SIGTERM and
+                        // reap the separate PTY process group it owns. A direct
+                        // SIGKILL here would bypass recorder cleanup and strand
+                        // the native agent and request-capture helpers.
+                        // SAFETY: signalling a child-owned process group by id
+                        // does not touch memory and is standard Unix process
+                        // control. The command was spawned with process_group(0).
+                        unsafe {
+                            libc::kill(-pid, libc::SIGTERM);
+                        }
+                        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                        while std::time::Instant::now() < deadline {
+                            let mut status = 0;
+                            // SAFETY: pid is the executor-owned direct child;
+                            // WNOHANG never blocks and reaps it only after exit.
+                            let wait_result =
+                                unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                            if wait_result == pid
+                                || (wait_result == -1
+                                    && std::io::Error::last_os_error().raw_os_error()
+                                        == Some(libc::ECHILD))
+                            {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        // The wrapper failed to shut down within its bounded
+                        // grace period. Force the executor-owned group down so
+                        // cancellation itself cannot hang indefinitely.
                         unsafe {
                             libc::kill(-pid, libc::SIGKILL);
                         }

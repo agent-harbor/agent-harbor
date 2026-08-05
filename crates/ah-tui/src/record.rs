@@ -4261,6 +4261,46 @@ impl Drop for SessionSocketServer {
 /// This function is public to allow direct invocation from main.rs for headless
 /// passthrough mode, bypassing expensive TuiDependencies initialization that isn't
 /// needed in this code path.
+#[cfg(unix)]
+fn spawn_passthrough_lifecycle_shutdown(
+    shutdown: ah_recorder::passthrough_recorder::PassthroughRecorderShutdown,
+    parent_lifetime_bound: bool,
+) -> Result<tokio::task::JoinHandle<()>> {
+    let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
+        .context("Failed to set up passthrough SIGINT handler")?;
+    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
+        .context("Failed to set up passthrough SIGTERM handler")?;
+    let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
+        .context("Failed to set up passthrough SIGHUP handler")?;
+    // SAFETY: getppid has no preconditions and only reads process metadata.
+    let initial_parent_pid = unsafe { libc::getppid() };
+
+    Ok(tokio::spawn(async move {
+        let parent_exit = async move {
+            if !parent_lifetime_bound {
+                return future::pending::<&'static str>().await;
+            }
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                // SAFETY: getppid has no preconditions and only reads process metadata.
+                let current_parent_pid = unsafe { libc::getppid() };
+                if current_parent_pid != initial_parent_pid {
+                    return "parent exit";
+                }
+            }
+        };
+
+        let reason = tokio::select! {
+            _ = sigint.recv() => "SIGINT",
+            _ = sigterm.recv() => "SIGTERM",
+            _ = sighup.recv() => "SIGHUP",
+            reason = parent_exit => reason,
+        };
+        info!(reason, "Stopping passthrough recorder process tree");
+        shutdown.shutdown();
+    }))
+}
+
 pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     info!(
         "Using PassthroughRecorder API for headless passthrough recording, task_manager_socket={:?}, session_id={:?}",
@@ -4429,6 +4469,10 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     let passthrough_session_id = args.session_id.clone();
     let passthrough_no_monitoring = args.no_monitoring;
     let passthrough_session_metadata = session_metadata_event(&args);
+    // REST/task-manager-owned recorders must not outlive their server parent.
+    // Standalone recordings retain their existing independent lifetime.
+    #[cfg(unix)]
+    let parent_lifetime_bound = args.task_manager_socket.is_some();
 
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
@@ -4583,8 +4627,22 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         }
     }
 
-    // Run until completion
-    let result = recorder.run().await?;
+    // Passthrough mode has its own event loop and therefore must install the
+    // same wrapper-signal lifecycle bridge as the foreground recorder path.
+    // The sendable shutdown handle wakes the recorder so it can terminate and
+    // reap its validated PTY child process group before this wrapper exits.
+    #[cfg(unix)]
+    let lifecycle_shutdown_task =
+        spawn_passthrough_lifecycle_shutdown(recorder.shutdown_handle(), parent_lifetime_bound)?;
+
+    // Run until completion.
+    let recorder_result = recorder.run().await;
+    #[cfg(unix)]
+    {
+        lifecycle_shutdown_task.abort();
+        let _ = lifecycle_shutdown_task.await;
+    }
+    let result = recorder_result?;
 
     // FM1 (passthrough): stop the watcher and let the forwarding task wind down
     // (its send loop breaks once the recorder's feed receiver is dropped).

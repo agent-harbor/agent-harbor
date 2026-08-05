@@ -18,6 +18,30 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, error, trace, warn};
 
+/// Portable-pty's Unix `ChildKiller` targets only the immediate child. PTY
+/// children are normally session leaders, so that would strand command
+/// helpers when the recorder shuts down. Resolve the validated PTY process
+/// group at signal time and terminate the whole child-owned group instead.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct PtyProcessGroupKiller {
+    child_pid: Option<u32>,
+}
+
+#[cfg(unix)]
+impl ChildKiller for PtyProcessGroupKiller {
+    fn kill(&mut self) -> std::io::Result<()> {
+        if let Some(child_pid) = self.child_pid {
+            crate::signal_pty_process(child_pid, libc::SIGHUP)?;
+        }
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        Box::new(self.clone())
+    }
+}
+
 /// Configuration for PTY session recording
 #[derive(Debug, Clone)]
 pub struct PtyRecorderConfig {
@@ -620,7 +644,14 @@ impl PtyRecorder {
         Box<dyn ChildKiller + Send + Sync>,
         PtyController,
     ) {
-        // Clone the killer before moving the child
+        // On Unix, terminate the validated PTY child process group so helper
+        // processes cannot survive recorder shutdown. Other platforms retain
+        // portable-pty's native child killer.
+        #[cfg(unix)]
+        let child_killer: Box<dyn ChildKiller + Send + Sync> = Box::new(PtyProcessGroupKiller {
+            child_pid: self.child.process_id(),
+        });
+        #[cfg(not(unix))]
         let child_killer = self.child.clone_killer();
         let controller = PtyController {
             master: self.master.clone(),
@@ -1284,6 +1315,89 @@ mod tests {
         }
 
         let _ = write_test_log("fast-child-output-is-delivered-before-exit", &log);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_child_killer_terminates_background_process_group_members() {
+        let temp = tempfile::TempDir::new().expect("create PTY process-group fixture");
+        let grandchild_pid_file = temp.path().join("grandchild.pid");
+        let mut config = PtyRecorderConfig::default();
+        config.env_vars.push((
+            "AH_TEST_GRANDCHILD_PID_FILE".to_string(),
+            grandchild_pid_file.to_string_lossy().into_owned(),
+        ));
+        let (recorder, _events) = PtyRecorder::spawn(
+            "sh",
+            &[
+                "-c".to_string(),
+                "sleep 300 & echo $! > \"$AH_TEST_GRANDCHILD_PID_FILE\"; wait".to_string(),
+            ],
+            config,
+        )
+        .expect("spawn PTY process-group fixture");
+        let child_pid = recorder.child_pid().expect("PTY child PID");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !grandchild_pid_file.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "PTY child did not report background process PID"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let grandchild_pid: i32 = std::fs::read_to_string(&grandchild_pid_file)
+            .expect("read PTY background process PID")
+            .trim()
+            .parse()
+            .expect("parse PTY background process PID");
+
+        let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
+        let signal_target = crate::validated_pty_signal_target(child_pid)
+            .expect("resolve child-owned PTY signal target");
+        assert_eq!(
+            signal_target,
+            crate::PtySignalTarget::ProcessGroup(child_pid as libc::pid_t),
+            "portable PTY child must own the process group exercised by this regression"
+        );
+        killer.kill().expect("terminate PTY child process group");
+        capture
+            .join()
+            .expect("PTY capture thread must not panic")
+            .expect("PTY capture must finish after process-group termination");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let grandchild_exited = loop {
+            // SAFETY: signal 0 only probes the dedicated fixture PID.
+            let alive = unsafe { libc::kill(grandchild_pid, 0) == 0 };
+            if !alive {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        if !grandchild_exited {
+            // SAFETY: fail-safe cleanup for the PID created by this test.
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+        }
+
+        let log = format!(
+            "pty_child_pid={child_pid}\ngrandchild_pid={grandchild_pid}\n\
+             signal_target={signal_target:?}\ngrandchild_exited={grandchild_exited}\n"
+        );
+        let log_path = write_test_log(
+            "pty-child-killer-terminates-background-process-group-members",
+            &log,
+        );
+        assert!(
+            grandchild_exited,
+            "PTY child killer left a background process alive; log={} ({} bytes)",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or_default()
+        );
     }
 
     #[test]
