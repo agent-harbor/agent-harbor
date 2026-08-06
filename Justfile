@@ -2813,7 +2813,7 @@ slint-tier1-screenshot-stories output="target/visual-captures/slint-tier1":
 
 # Build Storybook as a static site for deployment preview
 # Output: webui/app/storybook-static/
-webui-storybook-build:
+webui-storybook-build: webui-build-libs
     yarn workspace ah-webui-ssr-sidecar run build:storybook
 
 # Lint all WebUI projects
@@ -2981,7 +2981,7 @@ webui-test-failed:
 # Each story file is transformed into a test case run in a headless Playwright browser.
 # Usage: just webui-test-storybook              # Run all story tests
 #        just webui-test-storybook --junit      # Generate JUnit XML output for CI
-webui-test-storybook *args:
+webui-test-storybook *args: webui-build-libs
     ./scripts/webui-test-storybook.sh {{args}}
 
 # WebUI include patterns as a multiline string

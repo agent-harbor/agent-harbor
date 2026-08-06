@@ -74,7 +74,7 @@ jobs:
     with:
       label: WebUI Storybook
       cf_project: agent-harbor-webui-storybook
-      build_command: yarn workspace ah-webui-ssr-sidecar run build:storybook
+      build_command: just webui-storybook-build
       dist_path: webui/app/storybook-static
     permissions:
       contents: read
