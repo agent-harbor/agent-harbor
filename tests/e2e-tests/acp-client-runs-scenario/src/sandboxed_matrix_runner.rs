@@ -251,11 +251,35 @@ fn verify_captured_filesystem_evidence(
     result
 }
 
-fn matrix_acp_agent_command(agent: AgentType, opencode_config_path: Option<&Path>) -> String {
+fn matrix_acp_agent_command(
+    agent: AgentType,
+    opencode_config_path: Option<&Path>,
+    proxy_base_url: &str,
+) -> String {
     if agent == AgentType::OpenCode {
         let config_path =
             opencode_config_path.expect("OpenCode matrix command requires generated config path");
         return config_gen::opencode_acp_launch_command(config_path).to_command_string();
+    }
+
+    if agent == AgentType::Codex {
+        let base_url = format!("{}/v1", proxy_base_url.trim_end_matches('/'));
+        let provider = format!(
+            "model_providers.agent_harbor={{ name = \"agent_harbor\", base_url = \"{base_url}\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}"
+        );
+        return [
+            "codex-acp".to_string(),
+            "-c".to_string(),
+            format!("openai_base_url=\"{base_url}\""),
+            "-c".to_string(),
+            provider,
+            "-c".to_string(),
+            "model_provider=\"agent_harbor\"".to_string(),
+        ]
+        .into_iter()
+        .map(|arg| shell_escape::escape(arg.into()).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
     }
 
     let args = agent.acp_args();
@@ -264,6 +288,80 @@ fn matrix_acp_agent_command(agent: AgentType, opencode_config_path: Option<&Path
     } else {
         format!("{} {}", agent.binary_name(), args.join(" "))
     }
+}
+
+/// Build a per-cell user environment for real agents launched through REST.
+///
+/// The REST path launches an `ah` wrapper before the third-party agent, so the
+/// direct launcher's command-local HOME overrides do not apply. Without these
+/// explicit executor overrides, agents can consume developer credentials and
+/// version-specific configuration from the real user home, making the matrix
+/// non-hermetic and potentially sending fixture prompts to production APIs.
+fn hermetic_real_agent_env(agent: AgentType, source_path: &Path) -> Result<Vec<(String, String)>> {
+    let home = source_path.join(".ah-test-agent-home").join(agent.binary_name());
+    let xdg_config = home.join(".config");
+    let xdg_data = home.join(".local/share");
+    std::fs::create_dir_all(&xdg_config)
+        .with_context(|| format!("create hermetic agent config home {}", xdg_config.display()))?;
+    std::fs::create_dir_all(&xdg_data)
+        .with_context(|| format!("create hermetic agent data home {}", xdg_data.display()))?;
+
+    let mut env = vec![
+        ("HOME".to_string(), home.to_string_lossy().into_owned()),
+        (
+            "USERPROFILE".to_string(),
+            home.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_CONFIG_HOME".to_string(),
+            xdg_config.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_DATA_HOME".to_string(),
+            xdg_data.to_string_lossy().into_owned(),
+        ),
+    ];
+
+    if agent == AgentType::Codex {
+        let codex_home = home.join(".codex");
+        std::fs::create_dir_all(&codex_home)
+            .with_context(|| format!("create hermetic CODEX_HOME {}", codex_home.display()))?;
+        env.push((
+            "CODEX_HOME".to_string(),
+            codex_home.to_string_lossy().into_owned(),
+        ));
+    }
+
+    if agent == AgentType::ClaudeCode {
+        env.push((
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+            "1".to_string(),
+        ));
+        if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
+            if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
+                env.push((
+                    "CLAUDE_CODE_EXECUTABLE".to_string(),
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+    }
+
+    if agent == AgentType::Goose {
+        // Goose 1.28 starts an auxiliary model request to name each session.
+        // The simple-text fixture deliberately has one response, so that
+        // background request would race the actual prompt for it.
+        env.push((
+            "GOOSE_DISABLE_SESSION_NAMING".to_string(),
+            "true".to_string(),
+        ));
+        env.push((
+            "GOOSE_PROVIDER_SKIP_BACKOFF".to_string(),
+            "true".to_string(),
+        ));
+    }
+
+    Ok(env)
 }
 
 fn hermetic_antigravity_request_capture_routes(backend: &str) -> String {
@@ -2113,7 +2211,9 @@ async fn run_scenario_via_rest_api(
         // Build agent command with ACP args. OpenCode needs its generated config
         // passed through the REST-created ACP launch command, because the spawned
         // process may run in a provisioned workspace rather than `source_path`.
-        let agent_command = matrix_acp_agent_command(agent, opencode_config_path.as_deref());
+        let proxy_base_url = format!("http://{proxy_host}:{proxy_port}");
+        let agent_command =
+            matrix_acp_agent_command(agent, opencode_config_path.as_deref(), &proxy_base_url);
 
         // Create LLM provider config pointing to the proxy.
         // This tells the REST server to configure the agent with environment variables
@@ -2134,6 +2234,7 @@ async fn run_scenario_via_rest_api(
             api_key: "test-api-key".to_string(),
             model: match agent {
                 AgentType::OpenCode => Some(config_gen::OPENCODE_TEST_MODEL_ID.to_string()),
+                AgentType::Goose => Some("gpt-4o".to_string()),
                 AgentType::Grok => Some(config_gen::GROK_TEST_MODEL_ID.to_string()),
                 AgentType::AntiGravity => Some("agent-harbor-test".to_string()),
                 _ => None,
@@ -2150,13 +2251,20 @@ async fn run_scenario_via_rest_api(
             .snapshot_preference(snapshot_preference.to_vec())
             .llm_provider(llm_provider_config);
 
-        if !agent.supports_acp() {
-            builder = builder.agent_software(
-                AgentSoftware::try_from(agent)
-                    .map_err(anyhow::Error::msg)
-                    .context("map native matrix agent to production software")?,
-            );
+        for (name, value) in hermetic_real_agent_env(agent, source_path)? {
+            builder = builder.agent_env_override(name, value);
         }
+
+        // Keep the concrete software identity even when the session supplies
+        // an ACP launch command. AgentExecutor still selects the ACP bridge
+        // from that command, while the REST executor needs the real software
+        // type to publish its provider-specific environment contract (for
+        // example ANTHROPIC_BASE_URL for Claude and OPENAI_HOST for Goose).
+        builder = builder.agent_software(
+            AgentSoftware::try_from(agent)
+                .map_err(anyhow::Error::msg)
+                .context("map matrix agent to production software")?,
+        );
         if agent == AgentType::AntiGravity {
             let backend = format!("http://{proxy_host}:{proxy_port}");
             let request_capture_proxy =
@@ -2775,14 +2883,111 @@ mod tests {
     /// Test OpenCode matrix command propagates generated config through REST.
     #[test]
     fn test_matrix_opencode_command_includes_generated_config() {
+        let log_path = unique_sandbox_matrix_test_log("rest-opencode-generated-config");
         let config_path = Path::new("/tmp/opencode-matrix.jsonc");
-        let command = matrix_acp_agent_command(AgentType::OpenCode, Some(config_path));
+        let command =
+            matrix_acp_agent_command(AgentType::OpenCode, Some(config_path), "http://127.0.0.1:1");
+        std::fs::write(&log_path, format!("command={command}\n"))
+            .expect("write OpenCode command regression log");
+        let log_hint = sandbox_matrix_log_hint(&log_path);
 
-        assert!(command.contains("OPENCODE_CONFIG=/tmp/opencode-matrix.jsonc"));
-        assert!(command.contains("OPENCODE_DISABLE_PROJECT_CONFIG=true"));
-        assert!(command.contains("OPENCODE_DISABLE_MODELS_FETCH=true"));
-        assert!(command.contains("OPENCODE_DISABLE_DEFAULT_PLUGINS=true"));
-        assert!(command.contains("opencode-local acp"));
+        assert!(
+            command.contains("OPENCODE_CONFIG=/tmp/opencode-matrix.jsonc"),
+            "log={log_hint}"
+        );
+        assert!(
+            command.contains("OPENCODE_DISABLE_PROJECT_CONFIG=true"),
+            "log={log_hint}"
+        );
+        assert!(
+            command.contains("OPENCODE_DISABLE_MODELS_FETCH=true"),
+            "log={log_hint}"
+        );
+        assert!(
+            command.contains("OPENCODE_DISABLE_DEFAULT_PLUGINS=true"),
+            "log={log_hint}"
+        );
+        assert!(command.contains("opencode-local acp"), "log={log_hint}");
+    }
+
+    #[test]
+    fn rest_codex_command_pins_the_fixture_provider() {
+        let log_path = unique_sandbox_matrix_test_log("rest-codex-fixture-provider");
+        let command = matrix_acp_agent_command(AgentType::Codex, None, "http://127.0.0.1:43123");
+        let parsed = ah_domain_types::AcpLaunchCommand::from_command_string(&command)
+            .expect("parse generated Codex ACP command");
+        std::fs::write(&log_path, format!("command={command}\nparsed={parsed:?}\n"))
+            .expect("write Codex command regression log");
+        let log_hint = sandbox_matrix_log_hint(&log_path);
+
+        assert_eq!(parsed.binary, PathBuf::from("codex-acp"), "log={log_hint}");
+        assert!(
+            parsed
+                .args
+                .iter()
+                .any(|arg| arg == "openai_base_url=\"http://127.0.0.1:43123/v1\""),
+            "Codex command omitted the fixture base URL; log={log_hint}"
+        );
+        assert!(
+            parsed.args.iter().any(|arg| {
+                arg.contains("model_providers.agent_harbor=")
+                    && arg.contains("http://127.0.0.1:43123/v1")
+                    && arg.contains("wire_api = \"responses\"")
+            }),
+            "Codex command omitted the custom fixture provider; log={log_hint}"
+        );
+        assert!(
+            parsed.args.iter().any(|arg| arg == "model_provider=\"agent_harbor\""),
+            "Codex command did not select the fixture provider; log={log_hint}"
+        );
+    }
+
+    #[test]
+    fn rest_real_agents_use_hermetic_user_configuration() {
+        let log_path = unique_sandbox_matrix_test_log("rest-real-agent-hermetic-home");
+        let source = tempfile::tempdir().expect("create hermetic agent source");
+        let codex = hermetic_real_agent_env(AgentType::Codex, source.path())
+            .expect("build Codex environment");
+        let goose = hermetic_real_agent_env(AgentType::Goose, source.path())
+            .expect("build Goose environment");
+        let codex = codex.into_iter().collect::<std::collections::HashMap<_, _>>();
+        let goose = goose.into_iter().collect::<std::collections::HashMap<_, _>>();
+
+        std::fs::write(&log_path, format!("codex={codex:?}\ngoose={goose:?}\n"))
+            .expect("write hermetic environment regression log");
+        let log_hint = sandbox_matrix_log_hint(&log_path);
+        let real_home = std::env::var("HOME").unwrap_or_default();
+
+        for (agent, env) in [("Codex", &codex), ("Goose", &goose)] {
+            for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+                let value = env
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{agent} is missing {key}; log={log_hint}"));
+                assert!(
+                    value.starts_with(source.path().to_string_lossy().as_ref()),
+                    "{agent} {key} escaped the per-cell source: {value}; log={log_hint}"
+                );
+                assert_ne!(
+                    value, &real_home,
+                    "{agent} inherited the developer home; log={log_hint}"
+                );
+            }
+        }
+
+        let codex_home = PathBuf::from(codex.get("CODEX_HOME").expect("Codex has CODEX_HOME"));
+        assert!(
+            codex_home.is_dir(),
+            "CODEX_HOME must exist before launch; log={log_hint}"
+        );
+        assert!(
+            !goose.contains_key("CODEX_HOME"),
+            "Goose must not receive Codex-specific state; log={log_hint}"
+        );
+        assert_eq!(
+            goose.get("GOOSE_DISABLE_SESSION_NAMING").map(String::as_str),
+            Some("true"),
+            "Goose fixture must reserve its single response for the prompt; log={log_hint}"
+        );
     }
 
     #[test]

@@ -54,8 +54,15 @@ const LEGACY_HOSTED_ADDITIVE_FINGERPRINT: &str =
 // exist, while the hosted channel/scheduler parity relations do not yet exist.
 const PRE_PARITY_HOSTED_ADDITIVE_FINGERPRINT: &str =
     "2b11db9360f4ec11c0527bb0f7f7dbc6b97ce3c3cab6ab20ded6caefb8b144b0";
-const CURRENT_HOSTED_ADDITIVE_FINGERPRINT: &str =
+// Exact catalog produced by schema-only expansion before the rename migration.
+// Team-scope columns retain their rolling-upgrade ordinal positions.
+const EXPANDED_HOSTED_ADDITIVE_FINGERPRINT: &str =
     "577695a05c0cf0bc59f2040b368fbd9e5ef7d067dc8ba63dbda934f08b7acdbe";
+// Exact catalog produced by applying the complete current migration manifest
+// to a fresh or already-contracted org-only schema. The same columns are added
+// after the rename and therefore have different authenticated ordinals.
+const CONTRACTED_HOSTED_ADDITIVE_FINGERPRINT: &str =
+    "9d7152c3e537b167b12b50700d47cc3d41473332048309d6ee4338cb74a641e4";
 
 const HOSTED_ADDITIVE_TABLES: &[&str] = &[
     "api_keys",
@@ -988,7 +995,8 @@ pub(crate) async fn authenticate_hosted_current_additive_pre_state(
     if present == HOSTED_ADDITIVE_TABLES.len() as i64
         && functions == 1
         && team_columns == HOSTED_TEAM_SCOPE_TABLES.len() as i64
-        && fingerprint == CURRENT_HOSTED_ADDITIVE_FINGERPRINT
+        && (fingerprint == EXPANDED_HOSTED_ADDITIVE_FINGERPRINT
+            || fingerprint == CONTRACTED_HOSTED_ADDITIVE_FINGERPRINT)
     {
         return Ok(true);
     }

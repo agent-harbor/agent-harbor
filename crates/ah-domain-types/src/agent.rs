@@ -1627,6 +1627,7 @@ impl AcpLaunchCommand {
     fn split_windows_cmd(cmd: &str) -> Result<Vec<String>, String> {
         let mut result = Vec::new();
         let mut current = String::new();
+        let mut token_started = false;
         let mut in_double_quotes = false;
         let mut in_single_quotes = false;
 
@@ -1634,16 +1635,22 @@ impl AcpLaunchCommand {
             match ch {
                 '"' if !in_single_quotes => {
                     in_double_quotes = !in_double_quotes;
+                    token_started = true;
                 }
                 '\'' if !in_double_quotes => {
                     in_single_quotes = !in_single_quotes;
+                    token_started = true;
                 }
                 ' ' | '\t' if !in_double_quotes && !in_single_quotes => {
-                    if !current.is_empty() {
+                    if token_started {
                         result.push(std::mem::take(&mut current));
+                        token_started = false;
                     }
                 }
-                _ => current.push(ch),
+                _ => {
+                    current.push(ch);
+                    token_started = true;
+                }
             }
         }
 
@@ -1651,19 +1658,35 @@ impl AcpLaunchCommand {
             return Err(format!("Unclosed quote in command string: \"{cmd}\""));
         }
 
-        if !current.is_empty() {
+        if token_started {
             result.push(current);
         }
 
         Ok(result)
     }
 
-    /// Render the launch command as a whitespace-joined string (best-effort).
+    /// Render the launch command without losing argument boundaries.
+    ///
+    /// Tokens that contain shell separators are single-quoted. Embedded
+    /// single quotes use adjacent single- and double-quoted fragments, a
+    /// representation accepted by both `shell_words::split` and the Windows
+    /// parser above.
     pub fn to_command_string(&self) -> String {
         std::iter::once(self.binary.to_string_lossy().to_string())
             .chain(self.args.iter().cloned())
+            .map(|token| Self::quote_command_token(&token))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    fn quote_command_token(token: &str) -> String {
+        if !token.is_empty()
+            && !token.chars().any(|ch| ch.is_whitespace() || matches!(ch, '\'' | '"' | '\\'))
+        {
+            return token.to_string();
+        }
+
+        format!("'{}'", token.replace('\'', "'\"'\"'"))
     }
 }
 
@@ -1754,6 +1777,35 @@ impl AgentCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acp_launch_command_string_round_trips_all_argument_boundaries() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-domain-acp-command-roundtrip-{}.log",
+            std::process::id()
+        ));
+        let original = AcpLaunchCommand {
+            binary: PathBuf::from("/tmp/agent harbor/bin/agent"),
+            args: vec![
+                "--config".to_string(),
+                "model_providers.agent_harbor={ name = \"Agent Harbor\" }".to_string(),
+                r"C:\Users\agent\config.toml".to_string(),
+                "single'quote".to_string(),
+                String::new(),
+            ],
+        };
+
+        let rendered = original.to_command_string();
+        let parsed = AcpLaunchCommand::from_command_string(&rendered)
+            .expect("serialized ACP command should parse");
+        std::fs::write(
+            &log_path,
+            format!("rendered: {rendered}\nparsed: {parsed:#?}\n"),
+        )
+        .expect("test log should be written");
+
+        assert_eq!(parsed, original, "see {}", log_path.display());
+    }
 
     #[test]
     fn short_display_name_shortens_only_claude() {

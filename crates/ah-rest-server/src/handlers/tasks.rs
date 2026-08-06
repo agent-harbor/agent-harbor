@@ -254,13 +254,8 @@ async fn execute_hosted_byo_job(state: AppState, job: HostedByoExecutionJob) -> 
     let background_router =
         crate::executor_routing::DurableExecutorRouter::new(state.background_db.pool().clone());
     let result = match background_router.route_session(&job.session_id).await {
-        Some(route) => match route {
-            ExecutorRoute::Executor { client, .. } => client.call(job.request).await,
-            _ => Err(crate::executor_routing::PullClientError::Transport(
-                "durable hosted executor assignment is not routable".to_string(),
-            )),
-        },
-        None => Err(crate::executor_routing::PullClientError::Transport(
+        Some(ExecutorRoute::Executor { client, .. }) => client.call(job.request).await,
+        Some(_) | None => Err(crate::executor_routing::PullClientError::Transport(
             "durable hosted executor assignment is not routable".to_string(),
         )),
     };

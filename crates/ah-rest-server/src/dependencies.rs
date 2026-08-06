@@ -592,13 +592,10 @@ impl DefaultServerDependencies {
                 background_database_path,
             );
 
-        let background_session_store = if let Some(ref writers) = ahr_event_writers {
-            Arc::new(DatabaseSessionStore::with_ahr_writers(
-                Arc::clone(&background_db),
-                Arc::clone(writers),
-            ))
+        let background_session_store = if real_hosted {
+            Arc::new(session_store.with_shared_runtime_state(Arc::clone(&background_db)))
         } else {
-            Arc::new(DatabaseSessionStore::new(Arc::clone(&background_db)))
+            Arc::clone(&session_store)
         };
 
         let (task_controller, executor_abort_handle): (

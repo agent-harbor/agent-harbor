@@ -1279,7 +1279,7 @@ fn map_log_level(level: LogLevel) -> SessionLogLevel {
 /// Database-backed session store implementation
 pub struct DatabaseSessionStore {
     db: Arc<Database>,
-    events: tokio::sync::RwLock<HashMap<String, Vec<SessionEvent>>>,
+    events: Arc<tokio::sync::RwLock<HashMap<String, Vec<SessionEvent>>>>,
     /// Serializes the complete append path for each session.
     ///
     /// Event producers include the executor, native-session watchers, and
@@ -1289,25 +1289,25 @@ pub struct DatabaseSessionStore {
     /// AHR, and broadcast writes under the same per-session lock gives every
     /// representation one authoritative order without blocking unrelated
     /// sessions.
-    event_append_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    broadcasters: tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>,
+    event_append_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    broadcasters: Arc<tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
     /// In-memory storage for observed event timelines (for session forking support).
     ///
     /// Note: Currently stored in-memory; future iterations may persist to database.
-    observed_timelines: tokio::sync::RwLock<HashMap<String, ObservedEventTimeline>>,
+    observed_timelines: Arc<tokio::sync::RwLock<HashMap<String, ObservedEventTimeline>>>,
     /// In-memory cache for sessions to preserve fields not stored in DB (e.g., working_copy_mode).
     ///
     /// The database schema doesn't store all Session fields (like working_copy_mode/snapshot_provider).
     /// This cache preserves the original values from session creation so that get_session returns
     /// the correct configuration rather than hardcoded defaults.
-    sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
+    sessions: Arc<tokio::sync::RwLock<HashMap<String, InternalSession>>>,
     /// Task identity retained before the corresponding SQL row becomes visible.
     ///
     /// `insert_session` deliberately populates the live cache first. Keeping
     /// this small side index lets task-filtered monitoring preserve that
     /// create-race guarantee without adding task identity to the public
     /// `Session` contract.
-    session_task_ids: tokio::sync::RwLock<HashMap<String, String>>,
+    session_task_ids: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
     /// Authoritative owning-team metadata for every cache-published session.
     ///
     /// The outer map distinguishes a cache entry whose ownership was explicitly
@@ -1315,9 +1315,9 @@ pub struct DatabaseSessionStore {
     /// `None` is the intentional org-level scope. This side index closes the
     /// window before `sessions.team_id` is durable without suppressing the
     /// documented cache-only visibility guarantee.
-    session_team_ids: tokio::sync::RwLock<HashMap<String, Option<String>>>,
+    session_team_ids: Arc<tokio::sync::RwLock<HashMap<String, Option<String>>>>,
     /// Maps child_session_id -> parent_session_ids for event fan-out.
-    parent_registry: tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>,
+    parent_registry: Arc<tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>>,
     /// Optional AHR event writer for persisting events to AHR files.
     ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
     /// Controls whether the REST store mirrors session events into SQLite.
@@ -1328,14 +1328,14 @@ impl DatabaseSessionStore {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             db,
-            events: tokio::sync::RwLock::new(HashMap::new()),
-            event_append_locks: tokio::sync::Mutex::new(HashMap::new()),
-            broadcasters: tokio::sync::RwLock::new(HashMap::new()),
-            observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
-            sessions: tokio::sync::RwLock::new(HashMap::new()),
-            session_task_ids: tokio::sync::RwLock::new(HashMap::new()),
-            session_team_ids: tokio::sync::RwLock::new(HashMap::new()),
-            parent_registry: tokio::sync::RwLock::new(HashMap::new()),
+            events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            parent_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
         }
@@ -1349,16 +1349,40 @@ impl DatabaseSessionStore {
         let event_storage_policy = ahr_event_writers.policy();
         Self {
             db,
-            events: tokio::sync::RwLock::new(HashMap::new()),
-            event_append_locks: tokio::sync::Mutex::new(HashMap::new()),
-            broadcasters: tokio::sync::RwLock::new(HashMap::new()),
-            observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
-            sessions: tokio::sync::RwLock::new(HashMap::new()),
-            session_task_ids: tokio::sync::RwLock::new(HashMap::new()),
-            session_team_ids: tokio::sync::RwLock::new(HashMap::new()),
-            parent_registry: tokio::sync::RwLock::new(HashMap::new()),
+            events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            parent_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
+        }
+    }
+
+    /// Build a store for another database principal while retaining the same
+    /// process-local session runtime.
+    ///
+    /// Hosted serving and worker connections intentionally use different
+    /// PostgreSQL credentials. Their caches, append locks, parent fan-out, and
+    /// live event broadcasters must still be shared because they describe one
+    /// server process. Keeping only the database handle separate prevents a
+    /// worker event from disappearing between the executor and an SSE client.
+    pub fn with_shared_runtime_state(&self, db: Arc<Database>) -> Self {
+        Self {
+            db,
+            events: Arc::clone(&self.events),
+            event_append_locks: Arc::clone(&self.event_append_locks),
+            broadcasters: Arc::clone(&self.broadcasters),
+            observed_timelines: Arc::clone(&self.observed_timelines),
+            sessions: Arc::clone(&self.sessions),
+            session_task_ids: Arc::clone(&self.session_task_ids),
+            session_team_ids: Arc::clone(&self.session_team_ids),
+            parent_registry: Arc::clone(&self.parent_registry),
+            ahr_event_writers: self.ahr_event_writers.clone(),
+            event_storage_policy: self.event_storage_policy,
         }
     }
 
@@ -4421,6 +4445,43 @@ mod tests {
         log.record(format!(
             "persisted all {PRODUCER_COUNT} concurrent events in cache, SQLite, and AHR"
         ))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_runtime_state_delivers_worker_events_to_serving_subscribers()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("shared-runtime-worker-event-delivery")?;
+        let temp_dir = tempfile::tempdir()?;
+        let database_url = format!("sqlite:{}", temp_dir.path().join("state.sqlite").display());
+        let serving_db = Arc::new(Database::open(&database_url, &Default::default()).await?);
+        let worker_db = Arc::new(Database::open(&database_url, &Default::default()).await?);
+        let serving_store = DatabaseSessionStore::new(serving_db);
+        let worker_store = serving_store.with_shared_runtime_state(worker_db);
+
+        let session_id = serving_store
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("session id");
+        let mut receiver = serving_store
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("serving subscriber must observe the shared broadcaster");
+        log.record(format!("subscribed serving store to session {session_id}"))?;
+
+        let worker_event = SessionEvent::status(SessionStatus::Running, 1_234);
+        worker_store.add_session_event(&session_id, worker_event.clone()).await?;
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("worker event must reach the serving subscriber before timeout")?;
+        log.record(format!("received event from worker store: {received:?}"))?;
+
+        assert_eq!(received, worker_event);
+        assert!(
+            serving_store.get_session_events(&session_id).await?.contains(&worker_event),
+            "the serving cache must share the worker's appended event history"
+        );
         Ok(())
     }
 

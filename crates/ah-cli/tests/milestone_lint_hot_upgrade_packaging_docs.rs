@@ -212,6 +212,7 @@ fn known_platform_and_interpose_payloads_map_to_documented_components() {
         "nix/packages.nix",
         "`ah-rest-server`, `ah-admin-api`, `ah-access-pointd`, `ah-billing`",
     );
+    assert_known_component("ah-migrate", "nix/packages.nix", "`ah-migrate`");
 }
 
 #[test]
@@ -1001,6 +1002,10 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
                 "`ah-platform-access-point`",
                 "`ah-billing`",
             ],
+        },
+        "ah-migrate" | "ah-migrate-binary" => ComponentRequirement {
+            canonical: "`ah-migrate`",
+            aliases: &["`ah-migrate`"],
         },
         "onnxruntime" | "onnxruntime-portable" => ComponentRequirement {
             canonical: "ONNX Runtime dylib closure",

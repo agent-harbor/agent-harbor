@@ -117,12 +117,17 @@ const POSTGRES_RENAMED_TABLES: &[&str] = &[
 ];
 
 const POSTGRES_HOSTED_PARITY_TABLES: &[&str] = &[
+    "channel_messages",
     "channel_secrets",
     "channels",
+    "chat_rbac_mappings",
+    "chat_room_bindings",
+    "chat_user_bindings",
     "scheduled_task_run_extras",
     "scheduled_task_runs",
     "scheduled_tasks",
     "scheduled_tasks_wakeup_signals",
+    "start_token_uses",
     "tenant_data_keys",
 ];
 
