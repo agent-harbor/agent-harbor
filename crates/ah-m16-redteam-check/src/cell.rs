@@ -36,6 +36,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ah_auth::JwtConfig;
 use ah_platform_api::hosted_cell::{HostedCellConfig, boot_hosted_cell_in};
 use ah_platform_api::schema::PgNames;
+use ah_platform_api::security::OrgContextSigner;
 
 static INSTALL: Once = Once::new();
 
@@ -80,6 +81,8 @@ pub struct HostedCellUnderTest {
     pub request_role: AnyPool,
     /// The JWT config the cell was booted with.
     pub jwt: JwtConfig,
+    /// Explicit test-only signer shared by boot and every request transaction.
+    pub org_context_signer: OrgContextSigner,
     base_url: String,
 }
 
@@ -89,6 +92,8 @@ impl HostedCellUnderTest {
     pub async fn boot(url: &str) -> anyhow::Result<Self> {
         ensure_drivers();
         let names = PgNames::with_suffix(&uniq());
+        let org_context_signer =
+            ah_platform_api::test_support::org_context_signer_for_names(&names);
 
         // A bootstrap admin pool (no pinned search_path) runs the production boot
         // path, which itself pins the search_path per migration round-trip to the
@@ -108,6 +113,7 @@ impl HostedCellUnderTest {
             HostedCellConfig {
                 pool: bootstrap.clone(),
                 jwt_config: jwt_config(),
+                org_context_signer: org_context_signer.clone(),
             },
             &names,
         )
@@ -151,6 +157,7 @@ impl HostedCellUnderTest {
             admin,
             request_role,
             jwt: jwt_config(),
+            org_context_signer,
             base_url: url.to_string(),
         })
     }

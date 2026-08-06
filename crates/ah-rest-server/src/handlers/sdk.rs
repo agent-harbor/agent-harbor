@@ -728,7 +728,7 @@ async fn task_team_scope(
     tenant_ctx: &TenantContext,
     task_id: &str,
 ) -> ServerResult<Option<TeamId>> {
-    TaskStore::new(state.db.pool(), tenant_ctx)
+    TaskStore::for_database(state.db.as_ref(), tenant_ctx)
         .team_scope(&TaskId(task_id.to_string()))
         .await
         .map_err(|err| ServerError::Internal(format!("failed to resolve task team: {err}")))?
@@ -750,7 +750,7 @@ async fn task_record(
     tenant_ctx: &TenantContext,
     task_id: &str,
 ) -> ServerResult<ah_local_db::TaskRecord> {
-    TaskStore::new(state.db.pool(), tenant_ctx)
+    TaskStore::for_database(state.db.as_ref(), tenant_ctx)
         .get(&TaskId(task_id.to_string()))
         .await
         .map_err(|err| ServerError::Internal(format!("failed to load task: {err}")))?
@@ -1178,7 +1178,7 @@ mod tests {
         }
 
         let task_id = "sdk-team-a-task";
-        TaskStore::new(state.db.pool(), &tenant)
+        TaskStore::for_database(state.db.as_ref(), &tenant)
             .with_team(Some(team_a.clone()))
             .create(&CreateTaskParams {
                 id: Some(TaskId(task_id.to_string())),
@@ -1255,7 +1255,7 @@ mod tests {
             "the SDK child must inherit its task's owning team"
         );
         assert_eq!(
-            DbSessionStore::new(state.db.pool(), &tenant)
+            DbSessionStore::for_database(state.db.as_ref(), &tenant)
                 .get(&created.id)
                 .await
                 .unwrap()

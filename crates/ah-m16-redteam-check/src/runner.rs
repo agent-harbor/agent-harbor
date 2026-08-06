@@ -89,7 +89,7 @@ pub async fn run_probe(
 
     match brief.guarantee {
         Guarantee::CrossTenantDataPlane(plane) => {
-            attacks::cross_tenant::probe_plane(serving, plane, a, b).await
+            attacks::cross_tenant::probe_plane(serving, &cell.org_context_signer, plane, a, b).await
         }
         Guarantee::PrivilegeEscalation => attacks::privilege::probe_viewer_to_owner(cell, a).await,
         Guarantee::AdminPlaneReachability => attacks::privilege::probe_tenant_to_admin(cell).await,

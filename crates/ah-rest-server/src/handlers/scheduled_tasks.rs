@@ -64,8 +64,8 @@ use crate::state::AppState;
 // Helpers
 // ---------------------------------------------------------------------
 
-fn store(state: &AppState) -> ScheduledTasksStore<'_> {
-    ScheduledTasksStore::new(state.db.pool())
+fn store<'a>(state: &'a AppState, tenant_ctx: &'a TenantContext) -> ScheduledTasksStore<'a> {
+    ScheduledTasksStore::for_database(state.db.as_ref(), tenant_ctx)
 }
 
 fn db_error(err: ScheduledTasksDbError) -> axum::response::Response {
@@ -273,7 +273,7 @@ pub async fn create_scheduled_task(
         created_at: now,
         updated_at: now,
     };
-    match store(&state).create_task(&task).await {
+    match store(&state, &tenant_ctx).create_task(&task).await {
         Ok(()) => (
             StatusCode::CREATED,
             Json(serde_json::to_value(task).unwrap()),
@@ -302,7 +302,7 @@ pub async fn list_scheduled_tasks(
     Query(params): Query<ListScheduledTasksQuery>,
 ) -> impl IntoResponse {
     let org_id = tenant_ctx.org_id().as_str();
-    match store(&state).list_tasks(org_id, params.include_disabled).await {
+    match store(&state, &tenant_ctx).list_tasks(org_id, params.include_disabled).await {
         Ok(mut items) => {
             if let Some(want_paused) = params.paused {
                 items.retain(|t| {
@@ -333,7 +333,7 @@ pub async fn get_scheduled_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match store(&state).get_task(tenant_ctx.org_id().as_str(), &id).await {
+    match store(&state, &tenant_ctx).get_task(tenant_ctx.org_id().as_str(), &id).await {
         Ok(Some(task)) => {
             (StatusCode::OK, Json(serde_json::to_value(task).unwrap())).into_response()
         }
@@ -355,7 +355,7 @@ pub async fn patch_scheduled_task(
 ) -> impl IntoResponse {
     let org_id = tenant_ctx.org_id().as_str().to_string();
     // Load current row so we can apply the partial patch on top.
-    let mut current = match store(&state).get_task(&org_id, &id).await {
+    let mut current = match store(&state, &tenant_ctx).get_task(&org_id, &id).await {
         Ok(Some(t)) => t,
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
@@ -395,7 +395,7 @@ pub async fn patch_scheduled_task(
         current.notify_on_failure = notify_on_failure;
     }
     current.updated_at = Utc::now();
-    match store(&state).update_task(&current).await {
+    match store(&state, &tenant_ctx).update_task(&current).await {
         Ok(()) => {
             // Phase S.4 follow-on Wave B: cross-host wakeup.  Emit the
             // DB-backed signal FIRST so a Runner on a different host
@@ -410,7 +410,7 @@ pub async fn patch_scheduled_task(
             // `paused_until`, `concurrency_policy`, `timeout_secs`,
             // etc. equally invalidates the Runner's cached
             // `next_fire_at` / due-now decision.
-            if let Err(e) = store(&state)
+            if let Err(e) = store(&state, &tenant_ctx)
                 .emit_wakeup_signal(
                     &org_id,
                     Some(&current.id),
@@ -453,12 +453,12 @@ pub async fn delete_scheduled_task(
     let org_id = tenant_ctx.org_id().as_str();
     // Look up first so a missing row returns 404 rather than the
     // store's generic "not found in tenant" 500.
-    match store(&state).get_task(org_id, &id).await {
+    match store(&state, &tenant_ctx).get_task(org_id, &id).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
     }
-    match store(&state).delete_task(org_id, &id).await {
+    match store(&state, &tenant_ctx).delete_task(org_id, &id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => db_error(e),
     }
@@ -546,7 +546,7 @@ pub async fn next_fires(
     Query(params): Query<NextFiresQuery>,
 ) -> impl IntoResponse {
     let org_id = tenant_ctx.org_id().as_str();
-    let task = match store(&state).get_task(org_id, &id).await {
+    let task = match store(&state, &tenant_ctx).get_task(org_id, &id).await {
         Ok(Some(t)) => t,
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
@@ -630,7 +630,7 @@ pub async fn list_scheduled_task_runs(
 
     // Existence check first so unknown parent ids surface 404, not
     // an empty list.
-    match store(&state).get_task(org_id, &id).await {
+    match store(&state, &tenant_ctx).get_task(org_id, &id).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
@@ -649,7 +649,7 @@ pub async fn list_scheduled_task_runs(
 
     let limit = params.limit.unwrap_or(DEFAULT_RUNS_LIMIT).min(RUNS_LIMIT_CAP);
 
-    match store(&state)
+    match store(&state, &tenant_ctx)
         .list_runs_filtered(org_id, &id, params.since, state_filter, limit)
         .await
     {
@@ -679,13 +679,13 @@ pub async fn get_scheduled_task_run(
     let org_id = tenant_ctx.org_id().as_str();
 
     // Parent existence: 404 on unknown id (or cross-tenant).
-    match store(&state).get_task(org_id, &id).await {
+    match store(&state, &tenant_ctx).get_task(org_id, &id).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
     }
 
-    match store(&state).get_run(org_id, &run_id).await {
+    match store(&state, &tenant_ctx).get_run(org_id, &run_id).await {
         Ok(Some(run)) => {
             // Guard against a run row that belongs to a different
             // task within the same tenant -- the store treats the
@@ -720,8 +720,14 @@ fn wake_runner(state: &AppState) {
 /// host to drain on its next poll iteration.  Logged + swallowed on
 /// failure -- the in-process wake-up + the Runner's natural
 /// `poll_interval` are both fallbacks.
-async fn emit_db_wakeup(state: &AppState, org_id: &str, scheduled_task_id: &str, kind: WakeupKind) {
-    if let Err(e) = store(state)
+async fn emit_db_wakeup(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    org_id: &str,
+    scheduled_task_id: &str,
+    kind: WakeupKind,
+) {
+    if let Err(e) = store(state, tenant_ctx)
         .emit_wakeup_signal(org_id, Some(scheduled_task_id), kind, Utc::now())
         .await
     {
@@ -747,7 +753,7 @@ pub async fn pause_scheduled_task(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let org_id = tenant_ctx.org_id().as_str().to_string();
-    let mut task = match store(&state).get_task(&org_id, &id).await {
+    let mut task = match store(&state, &tenant_ctx).get_task(&org_id, &id).await {
         Ok(Some(t)) => t,
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
@@ -756,15 +762,15 @@ pub async fn pause_scheduled_task(
     // wake-up so a multi-host deployment observes the touch (cheap),
     // but skip the write to avoid churning updated_at.
     if matches!(task.status, ScheduledTaskStatus::Paused) {
-        emit_db_wakeup(&state, &org_id, &task.id, WakeupKind::Pause).await;
+        emit_db_wakeup(&state, &tenant_ctx, &org_id, &task.id, WakeupKind::Pause).await;
         wake_runner(&state);
         return (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response();
     }
     task.status = ScheduledTaskStatus::Paused;
     task.updated_at = Utc::now();
-    match store(&state).update_task(&task).await {
+    match store(&state, &tenant_ctx).update_task(&task).await {
         Ok(()) => {
-            emit_db_wakeup(&state, &org_id, &task.id, WakeupKind::Pause).await;
+            emit_db_wakeup(&state, &tenant_ctx, &org_id, &task.id, WakeupKind::Pause).await;
             wake_runner(&state);
             (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response()
         }
@@ -786,7 +792,7 @@ pub async fn resume_scheduled_task(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let org_id = tenant_ctx.org_id().as_str().to_string();
-    let mut task = match store(&state).get_task(&org_id, &id).await {
+    let mut task = match store(&state, &tenant_ctx).get_task(&org_id, &id).await {
         Ok(Some(t)) => t,
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
@@ -794,7 +800,7 @@ pub async fn resume_scheduled_task(
     // Idempotent: already-enabled is a no-op success.  See `pause`
     // above for the wake-up rationale.
     if matches!(task.status, ScheduledTaskStatus::Enabled) {
-        emit_db_wakeup(&state, &org_id, &task.id, WakeupKind::Resume).await;
+        emit_db_wakeup(&state, &tenant_ctx, &org_id, &task.id, WakeupKind::Resume).await;
         wake_runner(&state);
         return (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response();
     }
@@ -808,9 +814,9 @@ pub async fn resume_scheduled_task(
     let now = Utc::now();
     task.next_fire_at = next_fire(&task.schedule, now).ok();
     task.updated_at = now;
-    match store(&state).update_task(&task).await {
+    match store(&state, &tenant_ctx).update_task(&task).await {
         Ok(()) => {
-            emit_db_wakeup(&state, &org_id, &task.id, WakeupKind::Resume).await;
+            emit_db_wakeup(&state, &tenant_ctx, &org_id, &task.id, WakeupKind::Resume).await;
             wake_runner(&state);
             (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response()
         }
@@ -866,7 +872,7 @@ pub async fn trigger_scheduled_task(
     Json(payload): Json<TriggerScheduledTaskRequest>,
 ) -> impl IntoResponse {
     let org_id = tenant_ctx.org_id().as_str().to_string();
-    let task = match store(&state).get_task(&org_id, &id).await {
+    let task = match store(&state, &tenant_ctx).get_task(&org_id, &id).await {
         Ok(Some(t)) => t,
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
@@ -878,7 +884,7 @@ pub async fn trigger_scheduled_task(
     match task.concurrency_policy {
         ConcurrencyPolicy::Allow => {}
         ConcurrencyPolicy::Forbid => {
-            match store(&state).has_in_flight_run(&org_id, &task.id).await {
+            match store(&state, &tenant_ctx).has_in_flight_run(&org_id, &task.id).await {
                 Ok(true) => {
                     // Record a Skipped row carrying the structured
                     // ConcurrencyForbid reason so the run history
@@ -899,7 +905,7 @@ pub async fn trigger_scheduled_task(
                         metadata_json: Some(json!({ "trigger_origin": "rest" })),
                         created_at: now,
                     };
-                    if let Err(e) = store(&state).create_run(&skipped).await {
+                    if let Err(e) = store(&state, &tenant_ctx).create_run(&skipped).await {
                         // A DuplicateFire race (now == another fire's
                         // fire_at) is so unlikely we treat it as a
                         // generic store error.
@@ -921,7 +927,7 @@ pub async fn trigger_scheduled_task(
             }
         }
         ConcurrencyPolicy::Replace => {
-            match store(&state).list_in_flight_run_ids(&org_id, &task.id).await {
+            match store(&state, &tenant_ctx).list_in_flight_run_ids(&org_id, &task.id).await {
                 Ok(in_flight) => {
                     for (old_run_id, _target_task_id) in &in_flight {
                         // Flip the older in-flight run row to Replaced.
@@ -934,8 +940,9 @@ pub async fn trigger_scheduled_task(
                         // handling on its next iteration (the wake-up
                         // we send at the end of this handler triggers
                         // that pass).
-                        if let Err(e) =
-                            store(&state).mark_run_replaced(&org_id, old_run_id, now).await
+                        if let Err(e) = store(&state, &tenant_ctx)
+                            .mark_run_replaced(&org_id, old_run_id, now)
+                            .await
                         {
                             return db_error(e);
                         }
@@ -995,7 +1002,7 @@ pub async fn trigger_scheduled_task(
         metadata_json: metadata_json.clone(),
         created_at: now,
     };
-    if let Err(e) = store(&state).create_run(&new_run).await {
+    if let Err(e) = store(&state, &tenant_ctx).create_run(&new_run).await {
         return db_error(e);
     }
 
@@ -1004,7 +1011,7 @@ pub async fn trigger_scheduled_task(
     let mut final_metadata = metadata_json;
     if let Some((extras, _ptr)) = extras_pointer {
         let extras_id = extras.id.clone();
-        if let Err(e) = store(&state).create_run_extras(&extras).await {
+        if let Err(e) = store(&state, &tenant_ctx).create_run_extras(&extras).await {
             return db_error(e);
         }
         // Update the run row's metadata_json to include the extras
@@ -1014,7 +1021,9 @@ pub async fn trigger_scheduled_task(
             "labels": extras.labels,
             "trigger_origin": "rest",
         });
-        if let Err(e) = store(&state).set_run_metadata(&org_id, &run_id, &new_meta).await {
+        if let Err(e) =
+            store(&state, &tenant_ctx).set_run_metadata(&org_id, &run_id, &new_meta).await
+        {
             return db_error(e);
         }
         final_metadata = Some(new_meta);
@@ -1026,7 +1035,7 @@ pub async fn trigger_scheduled_task(
     // Phase S.4 Wave B: emit the DB-backed cross-host signal BEFORE
     // the in-process send so a Runner on a different host observes
     // the trigger via its next drain.
-    emit_db_wakeup(&state, &org_id, &task.id, WakeupKind::Trigger).await;
+    emit_db_wakeup(&state, &tenant_ctx, &org_id, &task.id, WakeupKind::Trigger).await;
     wake_runner(&state);
 
     let body_run = ScheduledTaskRun {
@@ -1067,12 +1076,12 @@ pub async fn cancel_scheduled_task_run(
 ) -> impl IntoResponse {
     let org_id = tenant_ctx.org_id().as_str().to_string();
     // Parent existence first.
-    match store(&state).get_task(&org_id, &id).await {
+    match store(&state, &tenant_ctx).get_task(&org_id, &id).await {
         Ok(Some(_)) => {}
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
     }
-    let run = match store(&state).get_run(&org_id, &run_id).await {
+    let run = match store(&state, &tenant_ctx).get_run(&org_id, &run_id).await {
         Ok(Some(r)) => {
             if r.scheduled_task_id != id {
                 return run_not_found(&run_id);
@@ -1108,14 +1117,14 @@ pub async fn cancel_scheduled_task_run(
     }
 
     let now = Utc::now();
-    if let Err(e) = store(&state)
+    if let Err(e) = store(&state, &tenant_ctx)
         .update_run_state(&org_id, &run_id, RunState::Cancelled, Some(now), None)
         .await
     {
         return db_error(e);
     }
     // Reload so the response carries the latest row shape.
-    match store(&state).get_run(&org_id, &run_id).await {
+    match store(&state, &tenant_ctx).get_run(&org_id, &run_id).await {
         Ok(Some(r)) => (StatusCode::OK, Json(serde_json::to_value(&r).unwrap())).into_response(),
         Ok(None) => run_not_found(&run_id),
         Err(e) => db_error(e),

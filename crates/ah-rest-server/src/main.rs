@@ -116,6 +116,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.platform.serving_database_url = Some(serving_url);
         config.platform.worker_database_url = Some(worker_url);
         config.platform.maintenance_database_url = Some(maintenance_url);
+
+        config.platform.org_context_signer = std::env::var("AH_ORG_CONTEXT_HMAC_KEY")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .and_then(|raw| ah_rest_server::config::decode_org_context_signer(&raw));
     } else if let Some(url) =
         std::env::var("AH_SERVING_DATABASE_URL").ok().filter(|s| !s.is_empty())
     {

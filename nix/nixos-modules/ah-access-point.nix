@@ -52,8 +52,9 @@ let
   # branch in ah-rest-server; the generated `database_path` remains a non-secret
   # marker and the binary injects the serving DSN. The secrets that gate it (SSO_SECRETS_KEK,
   # AH_JWT_SECRET, and the required request/worker/maintenance DSNs) arrive via
-  # the EnvironmentFile, never the config file; env values OVERRIDE these TOML
-  # keys.
+  # the EnvironmentFile, never the config file; AH_ORG_CONTEXT_HMAC_KEY is
+  # present in both disjoint one-shot and serving files so migration provisions
+  # exactly the verifier serving later proves. Env values override TOML keys.
   platformSection = lib.optionalAttrs cfg.settings.platform.enable (
     {
       enabled = true;
@@ -510,9 +511,10 @@ in
         - AH_API_KEY: API key for basic authentication
 
         Real-hosted callers instead use migrationSecretsFile (containing only
-        AH_MIGRATION_DATABASE_URL) and servingSecretsFile (including required
-        AH_SERVING_DATABASE_URL + AH_WORKER_DATABASE_URL +
-        AH_MAINTENANCE_DATABASE_URL). The preflight rejects aliases, unknown
+        AH_MIGRATION_DATABASE_URL + AH_ORG_CONTEXT_HMAC_KEY) and
+        servingSecretsFile (including required AH_SERVING_DATABASE_URL +
+        AH_WORKER_DATABASE_URL + AH_MAINTENANCE_DATABASE_URL +
+        AH_ORG_CONTEXT_HMAC_KEY). The preflight rejects aliases, unknown
         variables, and owner visibility before either unit starts.
       '';
     };
@@ -524,9 +526,10 @@ in
       default = null;
       description = ''
         Migration-only systemd EnvironmentFile. For real-hosted deployments it
-        must contain exactly `AH_MIGRATION_DATABASE_URL` and must be a different
-        file from `servingSecretsFile`. Its contents are never copied to the Nix
-        store by this module.
+        must contain exactly `AH_MIGRATION_DATABASE_URL` and the shared
+        `AH_ORG_CONTEXT_HMAC_KEY`, and must be a different file from
+        `servingSecretsFile`. Its contents are never copied to the Nix store by
+        this module.
       '';
     };
 
@@ -537,7 +540,8 @@ in
         Serving-only systemd EnvironmentFile for real-hosted deployments. It
         must contain distinct `AH_SERVING_DATABASE_URL`,
         `AH_WORKER_DATABASE_URL`, and `AH_MAINTENANCE_DATABASE_URL` identities
-        plus the hosted runtime secrets, and must not contain a migration/owner
+        plus the exact same `AH_ORG_CONTEXT_HMAC_KEY` used by the one-shot and
+        the hosted runtime secrets, and must not contain a migration/owner
         variable. Runtime keys such as SSO_SECRETS_KEK, AH_JWT_SECRET, executor
         identity paths, billing channel credentials, and SMTP credentials are
         accepted by the value-free allowlist preflight.

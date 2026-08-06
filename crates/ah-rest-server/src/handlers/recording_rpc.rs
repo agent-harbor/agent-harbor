@@ -87,7 +87,7 @@ async fn recording_redaction_policy(
     tenant_ctx: &TenantContext,
     session_id: &str,
     st_token: Option<&str>,
-) -> ServerResult<RedactionPolicy> {
+) -> ServerResult<(TenantContext, RedactionPolicy)> {
     match st_token {
         Some(token) => {
             // Reuse the sharing token-resolution/authorize helper: it resolves +
@@ -98,11 +98,11 @@ async fn recording_redaction_policy(
                     .await?;
             // Authorize session membership under the grant's owning tenant.
             require_tenant_session(state, &grant_tenant, session_id).await?;
-            Ok(policy)
+            Ok((grant_tenant, policy))
         }
         None => {
             require_tenant_session(state, tenant_ctx, session_id).await?;
-            Ok(RedactionPolicy::None)
+            Ok((tenant_ctx.clone(), RedactionPolicy::None))
         }
     }
 }
@@ -457,7 +457,7 @@ pub async fn recording_moments(
 ) -> ServerResult<Response> {
     // An external `?st=<token>` grant authorizes a redacted read; otherwise the
     // owner path (`require_tenant_session`, policy None) applies unchanged.
-    let policy = recording_redaction_policy(
+    let (route_tenant, policy) = recording_redaction_policy(
         &state,
         &tenant_ctx,
         &session_id,
@@ -467,7 +467,7 @@ pub async fn recording_moments(
     let local = load_local_recording(&state, &session_id)?;
 
     if !answer_from_local_aggregate(&state, &session_id, &local).await {
-        if let Some(route) = route_for_session(&state, &session_id).await {
+        if let Some(route) = route_for_session(&state, &route_tenant, &session_id).await {
             if let Some(resp) =
                 try_delegate_recording(&state, &session_id, &route, RecordingRpc::Moments, policy)
                     .await?
@@ -567,7 +567,7 @@ pub async fn recording_seek(
 ) -> ServerResult<Response> {
     // An external `?st=<token>` grant authorizes a redacted seek/replay;
     // otherwise the owner path (`require_tenant_session`, policy None) applies.
-    let policy = recording_redaction_policy(
+    let (route_tenant, policy) = recording_redaction_policy(
         &state,
         &tenant_ctx,
         &session_id,
@@ -577,7 +577,7 @@ pub async fn recording_seek(
     let local = load_local_recording(&state, &session_id)?;
 
     if !answer_from_local_aggregate(&state, &session_id, &local).await {
-        if let Some(route) = route_for_session(&state, &session_id).await {
+        if let Some(route) = route_for_session(&state, &route_tenant, &session_id).await {
             if let Some(resp) = try_delegate_recording(
                 &state,
                 &session_id,
@@ -638,7 +638,7 @@ pub async fn recording_history(
     let local = load_local_recording(&state, &session_id)?;
 
     if !answer_from_local_aggregate(&state, &session_id, &local).await {
-        if let Some(route) = route_for_session(&state, &session_id).await {
+        if let Some(route) = route_for_session(&state, &tenant_ctx, &session_id).await {
             // History is owner-only (no `st` path — see the handler doc); it never
             // redacts, so it delegates under `RedactionPolicy::None`.
             if let Some(resp) = try_delegate_recording(
@@ -837,8 +837,22 @@ async fn recording_finalized_locally(state: &AppState, session_id: &str) -> bool
 }
 
 /// Resolve the session's executor route through the optional router.
-async fn route_for_session(state: &AppState, session_id: &str) -> Option<ExecutorRoute> {
+/// Every caller has already authorized the session under `tenant_ctx`.
+/// Metadata-free static routes therefore retain their legacy test/local
+/// behavior, while a known foreign binding and hosted durable request routes
+/// remain fail-closed.
+async fn route_for_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> Option<ExecutorRoute> {
     let router = state.executor_session_router.as_ref()?;
+    if let Some(route) = router.route_session_for_tenant(tenant_ctx, session_id).await {
+        return Some(route);
+    }
+    if router.route_tenant_id(session_id).await.is_some() {
+        return None;
+    }
     router.route_session(session_id).await
 }
 

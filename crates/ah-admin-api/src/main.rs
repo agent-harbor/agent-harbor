@@ -14,23 +14,27 @@
 //! # Usage
 //!
 //! ```bash
-//! # Using environment variables (recommended for production)
-//! export DATABASE_URL="postgresql://user:pass@localhost/agent_harbor"
+//! # Hosted PostgreSQL uses a separately prepared request-role login and signer.
+//! export AH_SERVING_DATABASE_URL="postgresql://ah_request:pass@localhost/agent_harbor"
+//! export AH_ORG_CONTEXT_HMAC_KEY="<exact-32-byte-hex-or-base64-key>"
+//! export ADMIN_API_BEARER_TOKENS="<admin-token>"
 //! ah-admin-api --bind 0.0.0.0 --port 3001
 //!
-//! # Using command-line arguments
+//! # Explicit local/single-user compatibility mode
 //! ah-admin-api --database-url "sqlite:./admin.db" --port 3001
 //!
-//! # Additionally serve the tenant portal, authenticated by tenant API keys
-//! ah-admin-api --database-url "sqlite:./admin.db" --portal-accept-api-keys
+//! # The restricted hosted role supports explicitly org-bound portal sessions.
+//! export PORTAL_API_SESSION_TOKENS="<portal-token>=<org-uuid>"
 //! ```
 //!
 //! # Environment Variables
 //!
-//! - `DATABASE_URL`: Database connection URL (PostgreSQL or SQLite)
+//! - `AH_SERVING_DATABASE_URL`: Prepared request-role PostgreSQL URL
+//! - `AH_ORG_CONTEXT_HMAC_KEY`: Exact 32-byte hex/base64 org-context key
+//! - `AH_SECURITY_SCHEMA`: Prepared platform security schema (default: `ah_security`)
 //! - `ADMIN_API_BEARER_TOKENS`: Comma-separated admin bearer token(s)
 //! - `PORTAL_API_SESSION_TOKENS`: Comma-separated `token=org_id` portal sessions
-//! - `PORTAL_API_ACCEPT_API_KEYS`: Accept tenant API keys as portal credentials
+//! - `PORTAL_API_ACCEPT_API_KEYS`: Local compatibility mode only
 //! - `BIND_ADDRESS`: Address to bind to (default: 127.0.0.1)
 //! - `PORT`: Port to listen on (default: 3001)
 //! - `RUST_LOG`: Log level (default: info)
@@ -42,17 +46,52 @@ use ah_admin_api::{
     AdminApiState, AdminAuthConfig, PORT_ANNOUNCEMENT_PREFIX, PortalAuthConfig,
     create_admin_router_with_auth, create_portal_router_with_auth,
 };
-use ah_local_db::{Database, PoolConfig};
+use ah_local_db::{Database, PoolConfig, TenantTransactionContext};
+use ah_platform_api::security::OrgContextSigner;
+use async_trait::async_trait;
+use base64::Engine as _;
 use clap::Parser;
 use tokio::net::TcpListener;
 use tracing::info;
+
+#[derive(Debug)]
+struct PlatformTenantTransactionContext {
+    signer: OrgContextSigner,
+}
+
+#[async_trait]
+impl TenantTransactionContext for PlatformTenantTransactionContext {
+    async fn establish(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        org_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        ah_platform_api::security::set_org_context(tx, &self.signer, org_id).await
+    }
+}
+
+fn decode_org_context_signer(raw: &str) -> anyhow::Result<OrgContextSigner> {
+    let raw = raw.trim();
+    let bytes = hex::decode(raw).or_else(|_| {
+        base64::engine::general_purpose::STANDARD
+            .decode(raw)
+            .map_err(|_error| hex::FromHexError::InvalidStringLength)
+    });
+    let bytes = bytes.map_err(|_| {
+        anyhow::anyhow!("AH_ORG_CONTEXT_HMAC_KEY must be exact 32-byte hex or base64")
+    })?;
+    OrgContextSigner::new(&bytes)
+        .map_err(|error| anyhow::anyhow!("invalid AH_ORG_CONTEXT_HMAC_KEY: {error}"))
+}
 
 /// Agent Harbor Admin API Server
 ///
 /// REST API for administering multi-tenant Agent Harbor deployments.
 /// Provides endpoints for tenant management, quotas, API keys, usage stats,
 /// and audit logs.
-#[derive(Parser, Debug)]
+// Deliberately do not derive `Debug`: this structure owns the serving DSN,
+// HMAC key, bearer tokens, and portal sessions.
+#[derive(Parser)]
 #[command(name = "ah-admin-api")]
 #[command(author, version, about, long_about = None)]
 struct Args {
@@ -70,7 +109,7 @@ struct Args {
     /// Examples:
     /// - PostgreSQL: postgresql://user:pass@localhost/agent_harbor
     /// - SQLite: sqlite:./admin.db
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "AH_SERVING_DATABASE_URL")]
     database_url: String,
 
     /// Maximum database connections in pool
@@ -101,6 +140,14 @@ struct Args {
         default_missing_value = "true"
     )]
     portal_accept_api_keys: bool,
+
+    /// HMAC key used by the platform SECURITY DEFINER org-context setter.
+    #[arg(long, env = "AH_ORG_CONTEXT_HMAC_KEY")]
+    org_context_hmac_key: Option<String>,
+
+    /// Prepared platform security schema containing the org-context setter.
+    #[arg(long, env = "AH_SECURITY_SCHEMA", default_value = "ah_security")]
+    security_schema: String,
 }
 
 #[tokio::main]
@@ -130,12 +177,30 @@ async fn main() -> anyhow::Result<()> {
     };
 
     info!(database_url = %mask_password(&args.database_url), "Connecting to database");
-    // Database::open() automatically runs migrations via sqlx
-    let db = Database::open(&args.database_url, &pool_config).await?;
-    info!("Database connection established (migrations applied automatically)");
-
-    // Create application state
-    let state = Arc::new(AdminApiState::new(db));
+    let postgres =
+        args.database_url.starts_with("postgres:") || args.database_url.starts_with("postgresql:");
+    let state = if postgres {
+        let signer = args.org_context_hmac_key.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("PostgreSQL admin serving requires AH_ORG_CONTEXT_HMAC_KEY")
+        })?;
+        let signer = decode_org_context_signer(signer)?
+            .with_security_schema(&args.security_schema)
+            .map_err(|error| anyhow::anyhow!("invalid AH_SECURITY_SCHEMA: {error}"))?;
+        if args.portal_accept_api_keys {
+            anyhow::bail!(
+                "PORTAL_API_ACCEPT_API_KEYS is unavailable on the restricted request role; use authenticated portal sessions"
+            );
+        }
+        let db = Database::connect_existing_postgres(&args.database_url, &pool_config)
+            .await?
+            .with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext { signer }));
+        info!("Connected to prepared PostgreSQL catalog without running migrations");
+        Arc::new(AdminApiState::for_database(db))
+    } else {
+        let db = Database::open(&args.database_url, &pool_config).await?;
+        info!("Database connection established for explicit local compatibility mode");
+        Arc::new(AdminApiState::new(db))
+    };
     let auth_config = AdminAuthConfig::new(args.admin_bearer_tokens.clone())?;
 
     // Build the router

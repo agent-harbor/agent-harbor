@@ -4819,7 +4819,7 @@ test-hosted-serving-split-pg:
         {{CARGO_DEBUG_ENV}} \
         bash -c 'set -euo pipefail; \
           cargo nextest run -p ah-migrate --profile single; \
-          cargo nextest run -p ah-admin-api --profile single --test hosted_portal_pg; \
+          cargo nextest run -p ah-admin-api --profile single; \
           cargo nextest run -p ah-rest-server --profile single \
             --test hosted_boot_pg --test hosted_rls_boot'
 
@@ -4827,6 +4827,7 @@ test-hosted-serving-split-pg:
 # credential split. No credential contents or cloud access are required.
 test-hosted-credential-split-nix:
     nix eval --impure --raw -f nix-shell-tests/access-point-credential-split.nix
+    nix eval --impure --raw -f nix-shell-tests/admin-api-credential-boundary.nix
 
 # Credential-free hosted BYO executor gate: shared enrollment authority,
 # tenant-bound gateway placement, durable reconnect/failover, and real-PG

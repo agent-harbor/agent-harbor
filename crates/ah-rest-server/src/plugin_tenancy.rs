@@ -36,7 +36,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 use ah_local_db::{ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
@@ -175,12 +175,10 @@ async fn apply_and_reload() -> std::io::Result<()> {
 /// registered its [`Database`]: the fragment is the source of truth and the
 /// host file is a read-only projection, so enablement survives restart.
 ///
-/// The regeneration reads EVERY org that carries an `extras` fragment
-/// ([`ConfigFragmentsStore::list_org_ids_with_fragment`]) plus the just-touched
-/// `org` (so an org's first-ever enablement is included even before its
-/// fragment write is visible to the same read), so the projection preserves
-/// every other tenant's enablement rather than clobbering the file with a
-/// single-org view.
+/// The request path updates only its authenticated org and then serializes the
+/// already-hydrated in-memory projection. Cross-org enumeration is an internal
+/// worker/startup operation and is deliberately unreachable from HTTP request
+/// state.
 async fn persist_and_reload(db: &Database, org: &str, plugin: &str, enabled: bool) -> Response {
     if let Err(err) = set_plugin_enabled_in_config(db, org, plugin, enabled).await {
         return (
@@ -190,33 +188,31 @@ async fn persist_and_reload(db: &Database, org: &str, plugin: &str, enabled: boo
             .into_response();
     }
 
-    let store = ConfigFragmentsStore::new(db.pool());
-    let mut org_ids = match store
-        .list_org_ids_with_fragment(FragmentScope::Org, ah_extras::fragment::FRAGMENT_NAME)
-        .await
-    {
-        Ok(ids) => ids,
+    // Rehydrate only the authenticated org over its signed request
+    // transaction. This preserves restart recovery for the touched org without
+    // exposing the worker-only cross-org enumeration primitive to HTTP state.
+    let org_ids = [org.to_string()];
+    let projected = match projected_enablement(db, &org_ids).await {
+        Ok(projected) => projected,
         Err(err) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to enumerate orgs with an extras fragment: {err}"),
+                format!("failed to project authenticated org enablement: {err}"),
             )
                 .into_response();
         }
     };
-    if !org_ids.iter().any(|id| id == org) {
-        org_ids.push(org.to_string());
+    {
+        let mut enablement = ENABLEMENT.lock().expect("plugin enablement registry");
+        enablement.remove(org);
+        if let Some(enabled) = projected.get(org) {
+            enablement.insert(org.to_string(), enabled.iter().cloned().collect());
+        }
     }
 
-    if let Err(err) = regenerate_host_file_from_config(db, &org_ids).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to regenerate host enablement projection: {err}"),
-        )
-            .into_response();
+    if let Err(err) = apply_and_reload().await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
-
-    reload_host().await;
     StatusCode::OK.into_response()
 }
 
@@ -243,7 +239,7 @@ pub async fn set_plugin_enabled_in_config(
     plugin: &str,
     enabled: bool,
 ) -> ah_local_db::Result<()> {
-    let store = ConfigFragmentsStore::new(db.pool());
+    let store = ConfigFragmentsStore::for_database(db);
     let existing = store
         .get_fragment(
             org_id,
@@ -362,17 +358,24 @@ pub struct EnablementRequest {
 /// `POST /api/v1/plugin/enable` — enable `(tenant, plugin)` on the RUNNING host:
 /// record it, rewrite the host enablement file, and reload so the plugin goes live
 /// for that tenant (and only that tenant). `404` when `experimental.plugins` is off.
-pub async fn post_enable(Json(req): Json<EnablementRequest>) -> Response {
+pub async fn post_enable(
+    Extension(tenant): Extension<ah_local_db::TenantContext>,
+    Json(req): Json<EnablementRequest>,
+) -> Response {
     if !crate::plugin_frames::plugin_frames_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let authenticated_org = tenant.org_id().as_str();
+    if req.tenant != authenticated_org {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     // The in-memory registry remains an ephemeral cache; the durable source of
     // truth is the `extras` fragment when a database is registered (EX11).
-    enable(&req.tenant, &req.plugin);
-    info!(tenant = %req.tenant, plugin = %req.plugin, "enabling plugin for tenant; reloading host");
+    enable(authenticated_org, &req.plugin);
+    info!(tenant = %authenticated_org, plugin = %req.plugin, "enabling plugin for tenant; reloading host");
     match current_plugin_db() {
         Some(db) => {
-            let resp = persist_and_reload(&db, &req.tenant, &req.plugin, true).await;
+            let resp = persist_and_reload(&db, authenticated_org, &req.plugin, true).await;
             if resp.status() != StatusCode::OK {
                 return resp;
             }
@@ -394,17 +397,24 @@ pub async fn post_enable(Json(req): Json<EnablementRequest>) -> Response {
 /// drop the row, rewrite the file, reload. The plugin's frames stop for that tenant
 /// while continuing for every other tenant that still has it enabled. `404` when
 /// the framework is off.
-pub async fn post_disable(Json(req): Json<EnablementRequest>) -> Response {
+pub async fn post_disable(
+    Extension(tenant): Extension<ah_local_db::TenantContext>,
+    Json(req): Json<EnablementRequest>,
+) -> Response {
     if !crate::plugin_frames::plugin_frames_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let removed = disable(&req.tenant, &req.plugin);
-    info!(tenant = %req.tenant, plugin = %req.plugin, "disabling plugin for tenant; reloading host");
+    let authenticated_org = tenant.org_id().as_str();
+    if req.tenant != authenticated_org {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let removed = disable(authenticated_org, &req.plugin);
+    info!(tenant = %authenticated_org, plugin = %req.plugin, "disabling plugin for tenant; reloading host");
     match current_plugin_db() {
         Some(db) => {
             // Persist `extras.<plugin>.enabled = false` and reproject; the fragment
             // (source of truth) records the disablement so it survives restart.
-            let resp = persist_and_reload(&db, &req.tenant, &req.plugin, false).await;
+            let resp = persist_and_reload(&db, authenticated_org, &req.plugin, false).await;
             if resp.status() != StatusCode::OK {
                 return resp;
             }

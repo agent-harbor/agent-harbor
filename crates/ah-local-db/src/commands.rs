@@ -36,7 +36,7 @@
 
 use sqlx::{AnyPool, Row, Transaction};
 
-use crate::db_time::{backend_is_postgres, db_now, db_now_plus};
+use crate::db_time::{backend_is_postgres, db_now, db_now_conn, db_now_plus};
 use crate::dialect::{portable, portable_conn};
 
 /// Default retention window for completed/dead-lettered command rows + their
@@ -176,6 +176,8 @@ pub enum CommandError {
     Db(#[from] sqlx::Error),
     #[error("no command with id {0:?}")]
     NotFound(String),
+    #[error("command tenant context violation: {0}")]
+    TenantContext(String),
     /// A claim-fenced result transition lost the fence: the command is no longer
     /// `claimed`/`sent` under the caller's `claim_owner` (a peer reclaimed it
     /// after the claim expired and re-claimed). The update mutated nothing — the
@@ -192,6 +194,8 @@ pub type CommandResult<T> = std::result::Result<T, CommandError>;
 /// Durable command-queue store over the `commands` table.
 pub struct CommandStore<'a> {
     pool: &'a AnyPool,
+    database: Option<&'a crate::Database>,
+    org_id: Option<String>,
 }
 
 // Read-routing policy (§4): the command queue is claimed + redelivered
@@ -204,15 +208,55 @@ impl crate::connection::RoutedReads for CommandStore<'_> {
 
 impl<'a> CommandStore<'a> {
     pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            database: None,
+            org_id: None,
+        }
+    }
+
+    /// Construct a request-scoped command store fixed to an authenticated org.
+    /// Cross-org gateway claiming remains available only through [`Self::new`]
+    /// on the explicitly classified worker database.
+    pub fn for_database(database: &'a crate::Database, org_id: &str) -> Self {
+        Self {
+            pool: database.pool(),
+            database: Some(database),
+            org_id: Some(org_id.to_string()),
+        }
+    }
+
+    async fn begin_operation(&self) -> CommandResult<Transaction<'a, sqlx::Any>> {
+        if let (Some(database), Some(org_id)) = (self.database, self.org_id.as_deref()) {
+            database.begin_tenant_tx(org_id).await.map_err(|error| match error {
+                crate::Error::Database(error) => CommandError::Db(error),
+                other => CommandError::TenantContext(other.to_string()),
+            })
+        } else {
+            Ok(self.pool.begin().await?)
+        }
+    }
+
+    fn require_worker_scope(&self, operation: &str) -> CommandResult<()> {
+        if self.database.is_some() {
+            return Err(CommandError::TenantContext(format!(
+                "cross-org worker operation {operation:?} is unavailable to request-scoped stores"
+            )));
+        }
+        Ok(())
     }
 
     /// Enqueue a command as a standalone committed write (idempotent on
     /// `command_id`). A repeat is a no-op (never a duplicate row), so a workflow
     /// retrying after a crash does not double-enqueue.
     pub async fn enqueue(&self, cmd: &EnqueueCommand) -> CommandResult<()> {
-        let now = db_now(self.pool).await?;
-        let mut tx = self.pool.begin().await?;
+        if self.org_id.as_deref().is_some_and(|org_id| org_id != cmd.org_id) {
+            return Err(CommandError::TenantContext(
+                "enqueue org does not match authenticated tenant".to_string(),
+            ));
+        }
+        let mut tx = self.begin_operation().await?;
+        let now = db_now_conn(tx.as_mut()).await?;
         Self::enqueue_in_tx(&mut tx, cmd, &now).await?;
         tx.commit().await?;
         Ok(())
@@ -222,7 +266,7 @@ impl<'a> CommandStore<'a> {
     /// with the caller's session-workflow state change. Idempotent on
     /// `command_id`. `now` is the DB-time timestamp the caller computed before
     /// opening the txn.
-    pub async fn enqueue_in_tx(
+    pub(crate) async fn enqueue_in_tx(
         tx: &mut Transaction<'_, sqlx::Any>,
         cmd: &EnqueueCommand,
         now: &str,
@@ -289,6 +333,7 @@ impl<'a> CommandStore<'a> {
         owned_executors: &[String],
         claim_ttl_secs: i64,
     ) -> CommandResult<Option<ClaimedCommand>> {
+        self.require_worker_scope("claim_next_for")?;
         if owned_executors.is_empty() {
             return Ok(None);
         }
@@ -435,6 +480,7 @@ impl<'a> CommandStore<'a> {
     /// Fenced on `claim_owner` so only the holder advances it. Returns `true`
     /// when it applied.
     pub async fn mark_sent(&self, command_id: &str, gateway_node: &str) -> CommandResult<bool> {
+        self.require_worker_scope("mark_sent")?;
         let sql = portable(
             self.pool,
             r#"
@@ -520,6 +566,7 @@ impl<'a> CommandStore<'a> {
         result: Option<&str>,
         gateway_node: &str,
     ) -> CommandResult<CommandState> {
+        self.require_worker_scope("record_failure")?;
         let now = db_now(self.pool).await?;
         let next = add_secs_iso(&now, backoff_secs);
         // ONE conditional UPDATE folds the dead-letter-vs-requeue decision (so a
@@ -592,6 +639,7 @@ impl<'a> CommandStore<'a> {
     /// returns `false` for it, and the caller must enqueue a follow-up
     /// (compensating) command instead. Returns `true` when the cancel applied.
     pub async fn cancel(&self, command_id: &str) -> CommandResult<bool> {
+        self.require_worker_scope("cancel")?;
         let now = db_now(self.pool).await?;
         let sql = portable(
             self.pool,
@@ -614,6 +662,7 @@ impl<'a> CommandStore<'a> {
     /// Move every command past its `expires_at` (and still in flight) to
     /// `dead_letter` (§4 "Backpressure" → TTL → dead-letter). Returns the count.
     pub async fn dead_letter_expired(&self, now: &str) -> CommandResult<u64> {
+        self.require_worker_scope("dead_letter_expired")?;
         let sql = portable(
             self.pool,
             r#"
@@ -641,6 +690,7 @@ impl<'a> CommandStore<'a> {
     /// re-claim and REDELIVER them. The executor-side dedupe prevents double
     /// execution on redelivery. Returns the count.
     pub async fn reclaim_expired_claims(&self, now: &str) -> CommandResult<u64> {
+        self.require_worker_scope("reclaim_expired_claims")?;
         let sql = portable(
             self.pool,
             r#"
@@ -658,6 +708,7 @@ impl<'a> CommandStore<'a> {
     /// Retention purge (§4): delete completed/dead-lettered command rows older
     /// than `retention_secs` after `completed_at`. Returns the count deleted.
     pub async fn purge_retained(&self, retention_secs: i64) -> CommandResult<u64> {
+        self.require_worker_scope("purge_retained")?;
         let cutoff = db_now_plus(self.pool, -retention_secs).await?;
         let sql = portable(
             self.pool,
@@ -681,6 +732,7 @@ impl<'a> CommandStore<'a> {
         clear_claim: bool,
         owner: Option<&str>,
     ) -> CommandResult<()> {
+        self.require_worker_scope("set_terminal")?;
         let now = db_now(self.pool).await?;
         let claim_clause = if clear_claim {
             ", claim_owner = NULL, claim_deadline = NULL"
@@ -732,30 +784,53 @@ impl<'a> CommandStore<'a> {
 
     /// Read a command's state.
     pub async fn state_of(&self, command_id: &str) -> CommandResult<Option<CommandState>> {
-        let sql = portable(self.pool, "SELECT state FROM commands WHERE command_id = ?").await?;
-        let row = sqlx::query(&sql).bind(command_id).fetch_optional(self.pool).await?;
-        match row {
-            None => Ok(None),
-            Some(row) => Ok(CommandState::from_str(&row.try_get::<String, _>("state")?)),
+        let mut tx = self.begin_operation().await?;
+        let org_predicate = if self.org_id.is_some() {
+            " AND CAST(org_id AS TEXT) = ?"
+        } else {
+            ""
+        };
+        let template = format!("SELECT state FROM commands WHERE command_id = ?{org_predicate}");
+        let sql = portable_conn(tx.as_mut(), &template);
+        let mut query = sqlx::query(&sql).bind(command_id);
+        if let Some(org_id) = self.org_id.as_deref() {
+            query = query.bind(org_id);
         }
+        let row = query.fetch_optional(tx.as_mut()).await?;
+        let state = match row {
+            None => None,
+            Some(row) => CommandState::from_str(&row.try_get::<String, _>("state")?),
+        };
+        tx.commit().await?;
+        Ok(state)
     }
 
     /// Read a command's recorded result blob.
     pub async fn result_of(&self, command_id: &str) -> CommandResult<Option<String>> {
-        let sql = portable(
-            self.pool,
-            "SELECT result FROM commands WHERE command_id = ?",
-        )
-        .await?;
-        let row = sqlx::query(&sql).bind(command_id).fetch_optional(self.pool).await?;
-        match row {
-            None => Ok(None),
-            Some(row) => Ok(row.try_get::<Option<String>, _>("result")?),
+        let mut tx = self.begin_operation().await?;
+        let org_predicate = if self.org_id.is_some() {
+            " AND CAST(org_id AS TEXT) = ?"
+        } else {
+            ""
+        };
+        let template = format!("SELECT result FROM commands WHERE command_id = ?{org_predicate}");
+        let sql = portable_conn(tx.as_mut(), &template);
+        let mut query = sqlx::query(&sql).bind(command_id);
+        if let Some(org_id) = self.org_id.as_deref() {
+            query = query.bind(org_id);
         }
+        let row = query.fetch_optional(tx.as_mut()).await?;
+        let result = match row {
+            None => None,
+            Some(row) => row.try_get::<Option<String>, _>("result")?,
+        };
+        tx.commit().await?;
+        Ok(result)
     }
 
     /// Read a command's current attempt count (test/metrics support).
     pub async fn attempt_count_of(&self, command_id: &str) -> CommandResult<Option<i64>> {
+        self.require_worker_scope("attempt_count_of")?;
         let sql = portable(
             self.pool,
             "SELECT attempt_count FROM commands WHERE command_id = ?",
@@ -777,6 +852,7 @@ impl<'a> CommandStore<'a> {
         command_id: &str,
         offset_secs: i64,
     ) -> CommandResult<()> {
+        self.require_worker_scope("set_claim_deadline_for_test")?;
         let deadline = db_now_plus(self.pool, offset_secs).await?;
         let sql = portable(
             self.pool,
@@ -796,6 +872,7 @@ impl<'a> CommandStore<'a> {
         command_id: &str,
         offset_secs: i64,
     ) -> CommandResult<()> {
+        self.require_worker_scope("set_created_at_for_test")?;
         let ts = db_now_plus(self.pool, offset_secs).await?;
         let sql = portable(
             self.pool,
@@ -820,6 +897,7 @@ impl<'a> CommandStore<'a> {
         executor_id: &str,
         state: CommandState,
     ) -> CommandResult<i64> {
+        self.require_worker_scope("count_in_state")?;
         let sql = portable(
             self.pool,
             "SELECT COUNT(*) AS n FROM commands WHERE executor_id = ? AND state = ?",

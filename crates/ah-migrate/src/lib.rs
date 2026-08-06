@@ -11,14 +11,17 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::str::FromStr;
 
-use ah_platform_api::hosted_boot::{HostedMigrationParams, migrate_hosted_database};
+use ah_platform_api::hosted_boot::{HostedMigrationParams, decode_kek, migrate_hosted_database};
 use ah_platform_api::schema::PgNames;
+use ah_platform_api::security::OrgContextSigner;
 use serde::Serialize;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, Connection, PgPool};
 
 /// The only privileged database variable accepted by the migration process.
 pub const MIGRATION_DATABASE_URL_ENV: &str = "AH_MIGRATION_DATABASE_URL";
+/// Organization-context signing key required by both migration and serving.
+pub const ORG_CONTEXT_HMAC_KEY_ENV: &str = "AH_ORG_CONTEXT_HMAC_KEY";
 /// PostgreSQL application identity for the product half of the one-shot.
 pub const PRODUCT_MIGRATION_APPLICATION_NAME: &str = "ah-migrate-product";
 /// PostgreSQL application identity for the platform half of the one-shot.
@@ -66,6 +69,9 @@ pub struct MigrationConfig {
     /// Privileged product/platform schema-owner URL. Never logged or accepted
     /// on the command line.
     pub migration_database_url: String,
+    /// Exactly 32-byte organization-context signer. Its `Debug` implementation
+    /// redacts key material; the bytes cross only the migration API boundary.
+    pub org_context_signer: OrgContextSigner,
     /// Explicit OT8 migration phase.
     pub phase: MigrationPhase,
     /// Isolated platform names for integration tests. Production uses `None`.
@@ -85,8 +91,16 @@ impl MigrationConfig {
         if !is_postgres_url(&migration_database_url) {
             return Err(MigrationError::InvalidMigrationCredential);
         }
+        let raw_org_context_key = lookup(ORG_CONTEXT_HMAC_KEY_ENV)
+            .filter(|value| !value.is_empty())
+            .ok_or(MigrationError::MissingOrgContextKey)?;
+        let decoded =
+            decode_kek(&raw_org_context_key).ok_or(MigrationError::InvalidOrgContextKey)?;
+        let org_context_signer =
+            OrgContextSigner::new(&decoded).map_err(|_| MigrationError::InvalidOrgContextKey)?;
         Ok(Self {
             migration_database_url,
+            org_context_signer,
             phase,
             platform_names: None,
         })
@@ -105,6 +119,12 @@ pub enum MigrationError {
     /// The privileged URL did not select PostgreSQL.
     #[error("{MIGRATION_DATABASE_URL_ENV} must be a PostgreSQL URL")]
     InvalidMigrationCredential,
+    /// The one-shot environment did not contain the signer shared with serving.
+    #[error("{ORG_CONTEXT_HMAC_KEY_ENV} is required in the one-shot migration process")]
+    MissingOrgContextKey,
+    /// The signer secret was not an exactly 32-byte supported encoding.
+    #[error("{ORG_CONTEXT_HMAC_KEY_ENV} must decode to exactly 32 bytes")]
+    InvalidOrgContextKey,
     /// CLI phase spelling was unknown.
     #[error("migration phase must be explicitly set to schema-only-expansion or full-current")]
     InvalidPhase,
@@ -144,6 +164,7 @@ pub async fn run_migration(config: MigrationConfig) -> Result<(), MigrationError
 
     migrate_hosted_database(HostedMigrationParams {
         migration_url: platform_migration_url,
+        org_context_hmac_key: config.org_context_signer.key_bytes().to_vec(),
         names: config.platform_names,
     })
     .await
@@ -240,7 +261,7 @@ fn is_postgres_url(value: &str) -> bool {
     value.starts_with("postgres://") || value.starts_with("postgresql://")
 }
 
-const MIGRATION_ALLOWED: &[&str] = &[MIGRATION_DATABASE_URL_ENV];
+const MIGRATION_ALLOWED: &[&str] = &[MIGRATION_DATABASE_URL_ENV, ORG_CONTEXT_HMAC_KEY_ENV];
 const SERVING_ALLOWED: &[&str] = &[
     "AH_API_KEY",
     "AH_BILLING_API_TOKEN",
@@ -257,6 +278,7 @@ const SERVING_ALLOWED: &[&str] = &[
     "AH_JWT_ISSUER",
     "AH_JWT_SECRET",
     "AH_MAINTENANCE_DATABASE_URL",
+    "AH_ORG_CONTEXT_HMAC_KEY",
     "AH_MANAGED_EXECUTOR_ENABLED",
     "AH_MARKETING_ROOT",
     "AH_PUBLIC_BASE_URL",
@@ -276,6 +298,7 @@ const SERVING_REQUIRED: &[&str] = &[
     "AH_SERVING_DATABASE_URL",
     "AH_WORKER_DATABASE_URL",
     "AH_MAINTENANCE_DATABASE_URL",
+    ORG_CONTEXT_HMAC_KEY_ENV,
 ];
 const SERVING_FORBIDDEN: &[&str] = &[
     "DATABASE_URL",
@@ -470,6 +493,9 @@ mod tests {
     use std::fs::{File, OpenOptions};
     use std::io::Write as _;
 
+    const TEST_ORG_CONTEXT_KEY_HEX: &str =
+        "abababababababababababababababababababababababababababababababab";
+
     struct TestLog {
         path: std::path::PathBuf,
         file: File,
@@ -529,7 +555,10 @@ mod tests {
         let migration = env_file(
             &directory,
             "migration.env",
-            &format!("{MIGRATION_DATABASE_URL_ENV}=postgresql://owner:{secret}@db/app\n"),
+            &format!(
+                "{MIGRATION_DATABASE_URL_ENV}=postgresql://owner:{secret}@db/app\n\
+                 {ORG_CONTEXT_HMAC_KEY_ENV}={TEST_ORG_CONTEXT_KEY_HEX}\n"
+            ),
         );
         let serving = env_file(
             &directory,
@@ -538,6 +567,7 @@ mod tests {
                 "AH_SERVING_DATABASE_URL=postgresql://request:{secret}@db/app\n\
                  AH_WORKER_DATABASE_URL=postgresql://worker:{secret}@db/app\n\
                  AH_MAINTENANCE_DATABASE_URL=postgresql://jit:{secret}@db/app\n\
+                 {ORG_CONTEXT_HMAC_KEY_ENV}={TEST_ORG_CONTEXT_KEY_HEX}\n\
                  AH_JWT_SECRET={secret}\n"
             ),
         );
@@ -549,6 +579,7 @@ mod tests {
         assert!(rendered.contains("AH_SERVING_DATABASE_URL"));
         assert!(rendered.contains("AH_WORKER_DATABASE_URL"));
         assert!(rendered.contains("AH_MAINTENANCE_DATABASE_URL"));
+        assert!(rendered.contains(ORG_CONTEXT_HMAC_KEY_ENV));
         log.record("value-free report contained only expected variable names");
         log.pass();
     }
@@ -561,7 +592,10 @@ mod tests {
         let migration = env_file(
             &directory,
             "migration.env",
-            &format!("{MIGRATION_DATABASE_URL_ENV}=postgresql://owner@db/app\n"),
+            &format!(
+                "{MIGRATION_DATABASE_URL_ENV}=postgresql://owner@db/app\n\
+                 {ORG_CONTEXT_HMAC_KEY_ENV}={TEST_ORG_CONTEXT_KEY_HEX}\n"
+            ),
         );
         assert_eq!(
             preflight_credential_files(&migration, &migration),
@@ -574,6 +608,7 @@ mod tests {
             "AH_SERVING_DATABASE_URL=postgresql://request@db/app\n\
              AH_WORKER_DATABASE_URL=postgresql://worker@db/app\n\
              AH_MAINTENANCE_DATABASE_URL=postgresql://jit@db/app\n\
+             AH_ORG_CONTEXT_HMAC_KEY=abababababababababababababababababababababababababababababababab\n\
              DATABASE_URL=postgresql://owner@db/app\n",
         );
         assert_eq!(
@@ -631,6 +666,41 @@ mod tests {
             Err(MigrationError::InvalidPhase)
         );
         log.record("missing phase was rejected");
+        log.pass();
+    }
+
+    #[test]
+    fn migration_config_requires_exact_redacted_org_context_key() {
+        let log = TestLog::new("migration_config_requires_exact_redacted_org_context_key");
+        let lookup = |key: &str| match key {
+            MIGRATION_DATABASE_URL_ENV => Some("postgresql://owner@db/app".to_string()),
+            ORG_CONTEXT_HMAC_KEY_ENV => Some(TEST_ORG_CONTEXT_KEY_HEX.to_string()),
+            _ => None,
+        };
+        let config = MigrationConfig::from_lookup(MigrationPhase::FullCurrent, lookup)
+            .expect("exact 32-byte signer accepted");
+        let signer_debug = format!("{:?}", config.org_context_signer);
+        assert!(signer_debug.contains("[REDACTED]"));
+        assert!(!signer_debug.contains(TEST_ORG_CONTEXT_KEY_HEX));
+
+        let missing = match MigrationConfig::from_lookup(MigrationPhase::FullCurrent, |key| {
+            (key == MIGRATION_DATABASE_URL_ENV).then(|| "postgresql://owner@db/app".to_string())
+        }) {
+            Ok(_) => panic!("missing signer must fail closed"),
+            Err(error) => error,
+        };
+        assert_eq!(missing, MigrationError::MissingOrgContextKey);
+
+        let invalid =
+            match MigrationConfig::from_lookup(MigrationPhase::FullCurrent, |key| match key {
+                MIGRATION_DATABASE_URL_ENV => Some("postgresql://owner@db/app".to_string()),
+                ORG_CONTEXT_HMAC_KEY_ENV => Some("too-short".to_string()),
+                _ => None,
+            }) {
+                Ok(_) => panic!("wrong-length signer must fail closed"),
+                Err(error) => error,
+            };
+        assert_eq!(invalid, MigrationError::InvalidOrgContextKey);
         log.pass();
     }
 

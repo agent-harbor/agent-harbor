@@ -37,6 +37,7 @@ async fn sqlite_multitenant_hosted_plane_is_refused() {
             serving_database_url: Some("sqlite::memory:".to_string()),
             worker_database_url: Some("sqlite::memory:".to_string()),
             maintenance_database_url: Some("sqlite::memory:".to_string()),
+            org_context_signer: Some(ah_platform_api::test_support::org_context_signer_for_tests()),
             sso_secrets_kek: Some((vec![0x42u8; 32], "fail-closed-test-kek-v1".to_string())),
             ..Default::default()
         },

@@ -30,7 +30,8 @@ use reqwest::Client;
 use serde::Deserialize;
 use tokio::task::JoinHandle;
 
-const ORG: &str = "11111111-1111-1111-1111-111111111111";
+const ORG: &str = ah_local_db::DEFAULT_TENANT_ID;
+const FOREIGN_ORG: &str = "11111111-1111-1111-1111-111111111111";
 
 /// The on-disk shape the supervised host reads.
 #[derive(Debug, Deserialize, Default)]
@@ -89,9 +90,13 @@ async fn post_disable(base: &str, plugin: &str) -> reqwest::StatusCode {
 }
 
 async fn post(base: &str, action: &str, plugin: &str) -> reqwest::StatusCode {
+    post_for_org(base, action, ORG, plugin).await
+}
+
+async fn post_for_org(base: &str, action: &str, org: &str, plugin: &str) -> reqwest::StatusCode {
     Client::new()
         .post(format!("{base}/api/v1/plugin/{action}"))
-        .json(&serde_json::json!({ "tenant": ORG, "plugin": plugin }))
+        .json(&serde_json::json!({ "tenant": org, "plugin": plugin }))
         .send()
         .await
         .expect("plugin request")
@@ -129,6 +134,12 @@ async fn verify_plugin_enable_disable_persists_to_fragment() {
     std::env::set_var("AH_EXPERIMENTAL_PLUGINS", "1");
 
     let (base, _handle, state) = spawn_mock_server().await;
+
+    assert_eq!(
+        post_for_org(&base, "enable", FOREIGN_ORG, "foreign").await,
+        reqwest::StatusCode::FORBIDDEN,
+        "payload tenant must never override authenticated request org"
+    );
 
     // ENABLE — persists `extras.beacon.enabled = true` into the fragment and
     // projects it into the host file.

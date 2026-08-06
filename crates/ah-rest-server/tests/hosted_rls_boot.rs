@@ -169,6 +169,7 @@ async fn drop_test_database(admin_url: &str, dbname: &str) {
 async fn prepare_hosted_database(db_url: &str, names: &PgNames) -> (String, String, String) {
     run_migration(MigrationConfig {
         migration_database_url: db_url.to_string(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -253,6 +254,7 @@ fn hosted_config(
             serving_database_url: Some(serving_url.to_string()),
             worker_database_url: Some(worker_url.to_string()),
             maintenance_database_url: Some(maintenance_url.to_string()),
+            org_context_signer: Some(test_support::org_context_signer_for_tests()),
             // M15-G2 fail-closed: the real-hosted plane now requires a 32-byte KEK.
             // A fixed test KEK (NEVER production) satisfies the invariant.
             sso_secrets_kek: Some((vec![0x42u8; 32], "hosted-rls-boot-test-kek-v1".to_string())),

@@ -278,7 +278,7 @@ async fn ensure_task_not_terminal(
     tenant_ctx: &TenantContext,
     task_id: &str,
 ) -> Result<(), ServerError> {
-    let store = TaskStore::new(state.db.pool(), tenant_ctx);
+    let store = TaskStore::for_database(state.db.as_ref(), tenant_ctx);
     let Some(task) = store
         .get(&TaskId(task_id.to_string()))
         .await

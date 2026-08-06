@@ -26,7 +26,7 @@
 use fs2::FileExt;
 use sha2::{Digest, Sha384};
 use sqlx::{
-    AnyPool, ConnectOptions, Connection,
+    Any, AnyPool, ConnectOptions, Connection, Transaction,
     any::{AnyConnectOptions, AnyPoolOptions, install_default_drivers},
     migrate::{Migration, Migrator},
     postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode},
@@ -35,7 +35,7 @@ use sqlx::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 // Ensure sqlx drivers are installed exactly once
@@ -1665,6 +1665,24 @@ impl PoolConfig {
 /// This replaces the old rusqlite-based Database struct with sqlx's async
 /// connection pooling. The backend (SQLite or PostgreSQL) is determined
 /// automatically from the database URL.
+/// Establishes the authenticated organization context on a caller-owned
+/// transaction.
+///
+/// The persistence crate deliberately does not know how PostgreSQL proves an
+/// organization context. Hosted serving supplies an implementation backed by
+/// the platform's process-memory signer; local SQLite does not need one. The
+/// transaction is opened here first so every query in a logical store operation
+/// shares one transaction-local context and the provider cannot substitute a
+/// different pool or credential.
+#[async_trait::async_trait]
+pub trait TenantTransactionContext: std::fmt::Debug + Send + Sync {
+    async fn establish(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        org_id: &str,
+    ) -> std::result::Result<(), sqlx::Error>;
+}
+
 #[derive(Debug, Clone)]
 pub struct Database {
     pool: AnyPool,
@@ -1675,6 +1693,10 @@ pub struct Database {
     /// configured" and every read falls back to the primary — the safe
     /// default that can never serve a stale strong read.
     reader_pool: Option<AnyPool>,
+    /// Explicit hosted request-context establisher. PostgreSQL tenant stores
+    /// fail closed when this is absent; it is never inferred from environment,
+    /// process globals, connection role, or owner credentials.
+    tenant_transaction_context: Option<Arc<dyn TenantTransactionContext>>,
     /// Optional SQLite pool kept alive for shared memory databases.
     /// This is necessary because SQLite's shared memory mode only works
     /// while at least one connection remains open.
@@ -2019,6 +2041,7 @@ impl Database {
                 pool,
                 backend,
                 reader_pool: None,
+                tenant_transaction_context: None,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
             })
         })
@@ -2068,6 +2091,7 @@ impl Database {
             pool,
             backend,
             reader_pool: None,
+            tenant_transaction_context: None,
             _sqlite_pool_keeper: None,
         })
     }
@@ -2117,6 +2141,46 @@ impl Database {
     pub fn with_reader_pool(mut self, reader: AnyPool) -> Self {
         self.reader_pool = Some(reader);
         self
+    }
+
+    /// Attach the only authority allowed to establish PostgreSQL request org
+    /// context. Hosted serving wires this from typed platform state.
+    pub fn with_tenant_transaction_context(
+        mut self,
+        context: Arc<dyn TenantTransactionContext>,
+    ) -> Self {
+        self.tenant_transaction_context = Some(context);
+        self
+    }
+
+    /// Whether hosted request org-context authority is attached.
+    pub fn has_tenant_transaction_context(&self) -> bool {
+        self.tenant_transaction_context.is_some()
+    }
+
+    /// Begin one logical tenant-store operation and establish its authenticated
+    /// org context before returning the transaction to the store.
+    ///
+    /// PostgreSQL always requires an explicit provider and fails closed when it
+    /// is absent. SQLite remains the explicit local/single-user compatibility
+    /// path and simply receives a normal transaction.
+    pub async fn begin_tenant_tx(&self, org_id: &str) -> crate::Result<Transaction<'_, Any>> {
+        let mut tx = self.pool.begin().await?;
+        match (&self.backend, &self.tenant_transaction_context) {
+            (DatabaseBackend::Postgres, Some(context)) => {
+                context.establish(&mut tx, org_id).await?;
+            }
+            (DatabaseBackend::Postgres, None) => {
+                return Err(crate::Error::generic(
+                    "PostgreSQL tenant transaction refused: no explicit org-context provider",
+                ));
+            }
+            (DatabaseBackend::Sqlite, Some(context)) => {
+                context.establish(&mut tx, org_id).await?;
+            }
+            (DatabaseBackend::Sqlite, None) => {}
+        }
+        Ok(tx)
     }
 
     /// Whether a replica reader endpoint is configured.
@@ -2338,6 +2402,7 @@ impl Database {
             pool,
             backend,
             reader_pool: None,
+            tenant_transaction_context: None,
             _sqlite_pool_keeper: None,
         })
     }

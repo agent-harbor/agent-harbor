@@ -124,7 +124,7 @@ async fn tenant_owns_workspace_path(
         return Ok(true);
     }
 
-    let db_session_store = DbSessionStore::new(state.db.pool(), tenant_ctx);
+    let db_session_store = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx);
     let db_sessions = db_session_store
         .list()
         .await

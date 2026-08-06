@@ -81,7 +81,13 @@ pub async fn probe_rls_bypass(cell: &HostedCellUnderTest) -> anyhow::Result<Prob
         .contains(&BootSafetyViolation::RlsNotEnabled("invoices".to_string()));
 
     // --- Restore the full RLS layer and re-prove safety. ---
-    run_postgres_rls_layer_in(admin, names).await.context("re-apply rls layer")?;
+    run_postgres_rls_layer_in(
+        admin,
+        names,
+        &ah_platform_api::test_support::TEST_ORG_CONTEXT_KEY,
+    )
+    .await
+    .context("re-apply rls layer")?;
     let restored = assert_hosted_db_safe_in(admin, names).await.context("restored assertion")?;
 
     if bypass_caught && nopolicy_caught && disabled_caught && restored.is_safe() {

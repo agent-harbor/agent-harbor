@@ -37,6 +37,9 @@ pub mod quotas;
 pub mod tenants;
 pub mod usage;
 
+#[cfg(test)]
+mod request_role_pg_tests;
+
 pub use auth::{ADMIN_BEARER_TOKENS_ENV, AdminAuthConfig, AdminAuthConfigError};
 
 /// Prefix used when the standalone server announces its listening port.

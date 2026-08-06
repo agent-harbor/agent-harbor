@@ -163,19 +163,21 @@ pub(crate) async fn load_api_keys_for_org(
     state: &Arc<AdminApiState>,
     org_id: &str,
 ) -> Result<Vec<ApiKeyResponse>, AdminApiError> {
-    let sql = state
-        .portable_sql(
-            "SELECT id, CAST(org_id AS TEXT) AS org_id, description,
+    let mut tx = state.begin_tenant_operation(org_id).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT id, CAST(org_id AS TEXT) AS org_id, description,
                 key_prefix, expires_at, last_used_at,
                 revoked_at, created_at
          FROM api_keys
          WHERE CAST(org_id AS TEXT) = ?
          ORDER BY created_at DESC, id DESC",
-        )
-        .await?;
-    let rows = sqlx::query(&sql).bind(org_id).fetch_all(state.db.pool()).await?;
+    );
+    let rows = sqlx::query(&sql).bind(org_id).fetch_all(tx.as_mut()).await?;
 
-    Ok(rows.iter().map(api_key_response_from_row).collect())
+    let keys = rows.iter().map(api_key_response_from_row).collect();
+    tx.commit().await?;
+    Ok(keys)
 }
 
 /// Map an `api_keys` row onto the public response shape.
@@ -292,14 +294,14 @@ pub(crate) async fn insert_api_key(
     let key_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-    let sql = state
-        .portable_sql(
-            "INSERT INTO api_keys
+    let mut tx = state.begin_tenant_operation(org_id).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "INSERT INTO api_keys
              (id, org_id, description, key_prefix, key_hash, created_at,
               expires_at, last_used_at, revoked_at)
          VALUES (?, @UUID@, ?, ?, ?, ?, ?, NULL, NULL)",
-        )
-        .await?;
+    );
     sqlx::query(&sql)
         .bind(&key_id)
         .bind(org_id)
@@ -308,8 +310,9 @@ pub(crate) async fn insert_api_key(
         .bind(&key_hash)
         .bind(&now)
         .bind(&request.expires_at)
-        .execute(state.db.pool())
+        .execute(tx.as_mut())
         .await?;
+    tx.commit().await?;
 
     // Return the plaintext key (ONLY time it's shown!)
     Ok(CreateApiKeyResponse {
@@ -394,19 +397,16 @@ pub(crate) async fn revoke_api_key_scoped(
     org_id: &str,
     key_id: &str,
 ) -> Result<bool, AdminApiError> {
-    let sql = state
-        .portable_sql(
-            "SELECT revoked_at FROM api_keys \
+    let mut tx = state.begin_tenant_operation(org_id).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT revoked_at FROM api_keys \
              WHERE id = ? AND CAST(org_id AS TEXT) = ?",
-        )
-        .await?;
-    let row = sqlx::query(&sql)
-        .bind(key_id)
-        .bind(org_id)
-        .fetch_optional(state.db.pool())
-        .await?;
+    );
+    let row = sqlx::query(&sql).bind(key_id).bind(org_id).fetch_optional(tx.as_mut()).await?;
 
     let Some(row) = row else {
+        tx.commit().await?;
         return Ok(false);
     };
 
@@ -414,20 +414,20 @@ pub(crate) async fn revoke_api_key_scoped(
     let already_revoked: Option<String> = row.try_get("revoked_at").ok().flatten();
     if already_revoked.is_none() {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-        let sql = state
-            .portable_sql(
-                "UPDATE api_keys SET revoked_at = ?
+        let sql = state.portable_sql_conn(
+            tx.as_mut(),
+            "UPDATE api_keys SET revoked_at = ?
              WHERE id = ? AND CAST(org_id AS TEXT) = ? AND revoked_at IS NULL",
-            )
-            .await?;
+        );
         sqlx::query(&sql)
             .bind(&now)
             .bind(key_id)
             .bind(org_id)
-            .execute(state.db.pool())
+            .execute(tx.as_mut())
             .await?;
     }
 
+    tx.commit().await?;
     Ok(true)
 }
 

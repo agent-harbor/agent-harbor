@@ -275,7 +275,7 @@ async fn transition_removed_to_disabled(
 ) -> ServerResult<Option<ConfigReloadDisabledEntry>> {
     const REMOVED_REASON: &str = "removed-from-catalog";
 
-    let store = ConfigFragmentsStore::new(db.pool());
+    let store = ConfigFragmentsStore::for_database(db);
     let existing = store
         .get_fragment(
             org_id,
@@ -358,7 +358,7 @@ async fn transition_added_clears_disabled(
     org_id: &str,
     name: &str,
 ) -> ServerResult<()> {
-    let store = ConfigFragmentsStore::new(db.pool());
+    let store = ConfigFragmentsStore::for_database(db);
     let existing = store
         .get_fragment(
             org_id,

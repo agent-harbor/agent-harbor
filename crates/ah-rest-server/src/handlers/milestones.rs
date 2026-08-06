@@ -43,7 +43,7 @@ pub async fn get_task_milestones(
     debug!(task_id = %task_id, "Fetching milestone progress");
 
     // 1. Look up the task to get its workspace_path
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_id_typed = ah_local_db::TaskId(task_id.clone());
     let task = task_store
         .get(&task_id_typed)

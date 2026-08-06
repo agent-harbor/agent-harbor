@@ -71,7 +71,7 @@ async fn build_listing(
 ) -> ServerResult<Vec<ContextFile>> {
     // Verify the task exists. We use the database TaskStore so the
     // semantics line up with the rest of the task endpoints.
-    let task_store = TaskStore::new(state.db.pool(), tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), tenant_ctx);
     let task = task_store
         .get(&ah_local_db::TaskId(task_id.to_string()))
         .await

@@ -43,7 +43,7 @@
 //!     Extension(tenant_ctx): Extension<TenantContext>,
 //!     State(state): State<AppState>,
 //! ) -> Result<Json<TaskList>, ServerError> {
-//!     let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+//!     let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
 //!     let tasks = task_store.list(&Default::default()).await?;
 //!     Ok(Json(tasks))
 //! }

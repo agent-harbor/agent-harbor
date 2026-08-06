@@ -394,7 +394,7 @@ async fn feedback_content_root(
         return Err(ServerError::FeedbackNotFound(feedback_id.to_string()));
     }
 
-    let task_store = TaskStore::new(state.db.pool(), tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), tenant_ctx);
     let task = task_store
         .get(&TaskId(task_id.to_string()))
         .await?

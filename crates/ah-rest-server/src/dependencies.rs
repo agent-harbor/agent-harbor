@@ -22,7 +22,9 @@ use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::channel_registry::{ChannelRegistration, ChannelRegistry};
 use ah_core::communication::ChannelRouter;
 use ah_core::task_manager_wire::TaskManagerMessage;
-use ah_local_db::{Database, RecordingsIndexStore, TenantContext, TenantId};
+use ah_local_db::{
+    Database, RecordingsIndexStore, TenantContext, TenantId, TenantTransactionContext,
+};
 use ah_starting_point::branch_maintenance::BranchMaintenanceService;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -32,6 +34,25 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::broadcast;
+
+/// Product request-store adapter for the platform's signed PostgreSQL org
+/// context. The signer arrives through typed server configuration and is never
+/// rediscovered from environment or process-global state.
+#[derive(Debug)]
+struct PlatformTenantTransactionContext {
+    signer: ah_platform_api::security::OrgContextSigner,
+}
+
+#[async_trait]
+impl TenantTransactionContext for PlatformTenantTransactionContext {
+    async fn establish(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        org_id: &str,
+    ) -> std::result::Result<(), sqlx::Error> {
+        ah_platform_api::security::set_org_context(tx, &self.signer, org_id).await
+    }
+}
 
 /// Injectable renderer for converting deterministic conversation HTML into PDF bytes.
 ///
@@ -162,38 +183,14 @@ pub struct DefaultServerDependencies {
 // restricted worker connection in this slice. This is deliberately not a
 // claim that every product supervisor has been ported; the remaining global
 // supervisors are tracked as a production-readiness blocker.
-const REAL_HOSTED_PORTED_WORKER_RLS_TABLES: &[&str] = &[
-    "channels",
-    "channel_secrets",
-    "tenant_data_keys",
-    "channel_messages",
-    "chat_user_bindings",
-    "chat_room_bindings",
-    "chat_rbac_mappings",
-    "scheduled_tasks",
-    "scheduled_task_runs",
-    "scheduled_task_run_extras",
-    "scheduled_tasks_wakeup_signals",
-    "sessions",
-    "tasks",
-    "task_launch_params",
-    "starting_points",
-    "config_fragments",
-    "config_files",
-    "hosted_executor_assignments",
-    "commands",
-];
+const REAL_HOSTED_PORTED_WORKER_RLS_TABLES: &[&str] =
+    ah_platform_api::schema::OPTIONAL_WORKER_CROSS_ORG_RLS_TABLES;
 
 // These worker-consumed relations are intentionally not direct org-RLS roots:
 // they are keyed through an already-authorized session/agent or are immutable
 // recording indexes. They still require concrete worker grants and existence.
-const REAL_HOSTED_PORTED_WORKER_NON_RLS_TABLES: &[&str] = &[
-    "session_events",
-    "recordings_index",
-    // JTI consumption intentionally happens before a start token resolves to
-    // an org, so this replay-defense relation cannot carry org RLS.
-    "start_token_uses",
-];
+const REAL_HOSTED_PORTED_WORKER_NON_RLS_TABLES: &[&str] =
+    ah_platform_api::schema::OPTIONAL_WORKER_DIRECT_TABLES;
 
 /// Prove that the prepared worker catalog grants an explicit, auditable
 /// cross-org path for the tenant-global loops ported in this slice.
@@ -375,7 +372,26 @@ impl DefaultServerDependencies {
             // The real-hosted state database is an already-prepared schema
             // connection under the restricted request identity. This path is
             // deliberately incapable of running product migrations.
-            Arc::new(Database::connect_existing_postgres(serving_url, &Default::default()).await?)
+            let signer = config.platform.org_context_signer.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "real-hosted dependency construction requires an explicit org-context signer"
+                )
+            })?;
+            let security_schema = config
+                .hosted_pg_names
+                .as_ref()
+                .map(|names| names.sec_schema.as_str())
+                .unwrap_or("ah_security");
+            let signer = signer.with_security_schema(security_schema).map_err(|error| {
+                anyhow::anyhow!("invalid hosted security schema for org-context signer: {error}")
+            })?;
+            Arc::new(
+                Database::connect_existing_postgres(serving_url, &Default::default())
+                    .await?
+                    .with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext {
+                        signer,
+                    })),
+            )
         } else if config.database_path == ":memory:" {
             Arc::new(Database::open_in_memory().await?)
         } else {
@@ -572,13 +588,17 @@ impl DefaultServerDependencies {
             ))
         });
 
-        let session_store = if let Some(ref writers) = ahr_event_writers {
-            Arc::new(DatabaseSessionStore::with_ahr_writers(
+        let session_store = match (real_hosted, ahr_event_writers.as_ref()) {
+            (true, Some(writers)) => Arc::new(DatabaseSessionStore::with_ahr_writers_request(
                 Arc::clone(&db),
                 Arc::clone(writers),
-            ))
-        } else {
-            Arc::new(DatabaseSessionStore::new(Arc::clone(&db)))
+            )),
+            (true, None) => Arc::new(DatabaseSessionStore::new_request(Arc::clone(&db))),
+            (false, Some(writers)) => Arc::new(DatabaseSessionStore::with_ahr_writers(
+                Arc::clone(&db),
+                Arc::clone(writers),
+            )),
+            (false, None) => Arc::new(DatabaseSessionStore::new(Arc::clone(&db))),
         };
 
         // Both the maintenance builder and the executor's launch-time Layer-4
@@ -593,7 +613,7 @@ impl DefaultServerDependencies {
             );
 
         let background_session_store = if real_hosted {
-            Arc::new(session_store.with_shared_runtime_state(Arc::clone(&background_db)))
+            Arc::new(session_store.with_shared_runtime_state_background(Arc::clone(&background_db)))
         } else {
             Arc::clone(&session_store)
         };
@@ -628,29 +648,48 @@ impl DefaultServerDependencies {
         // Build the bot-manager primitives (master KEK, per-tenant DEK
         // manager, and the DB-backed channel store).
         let token_cipher = Arc::new(load_or_generate_token_cipher(&config)?);
-        let data_key_manager = Arc::new(TenantDataKeyManager::new(
-            Arc::clone(&db),
-            Arc::clone(&token_cipher),
-        ));
-        let channel_store: Arc<dyn ChannelStore> = Arc::new(DbChannelStore::new(
-            Arc::clone(&db),
-            Arc::clone(&data_key_manager),
-        ));
-        let background_data_key_manager = Arc::new(TenantDataKeyManager::new(
-            Arc::clone(&background_db),
-            Arc::clone(&token_cipher),
-        ));
-        let background_channel_store: Arc<dyn ChannelStore> = Arc::new(DbChannelStore::new(
-            Arc::clone(&background_db),
-            background_data_key_manager,
-        ));
+        let data_key_manager = if real_hosted {
+            Arc::new(TenantDataKeyManager::for_database(
+                Arc::clone(&db),
+                Arc::clone(&token_cipher),
+            ))
+        } else {
+            Arc::new(TenantDataKeyManager::new(
+                Arc::clone(&db),
+                Arc::clone(&token_cipher),
+            ))
+        };
+        let channel_store: Arc<dyn ChannelStore> = if real_hosted {
+            Arc::new(DbChannelStore::for_database(
+                Arc::clone(&db),
+                Arc::clone(&data_key_manager),
+            ))
+        } else {
+            Arc::new(DbChannelStore::new(
+                Arc::clone(&db),
+                Arc::clone(&data_key_manager),
+            ))
+        };
+        let background_channel_store: Arc<dyn ChannelStore> = if real_hosted {
+            let background_data_key_manager =
+                Arc::new(TenantDataKeyManager::for_background_database(
+                    Arc::clone(&background_db),
+                    Arc::clone(&token_cipher),
+                ));
+            Arc::new(DbChannelStore::for_background_database(
+                Arc::clone(&background_db),
+                background_data_key_manager,
+            ))
+        } else {
+            Arc::clone(&channel_store)
+        };
         let channel_router = if real_hosted {
             let registry = build_channel_registry_snapshot(background_channel_store.as_ref())
                 .await
                 .context("load real-hosted channel registry through worker database")?;
             Arc::new(build_outbound_only_router(&registry))
         } else {
-            build_initial_channel_router_from_store(channel_store.as_ref()).await
+            build_initial_channel_router_from_store(background_channel_store.as_ref()).await
         };
 
         // M2 (Telegram-Chat): build the platform-bot connector, binding
@@ -660,11 +699,45 @@ impl DefaultServerDependencies {
         // `platform_bot_token_source` unset and inject a
         // `MockTelegramApiClient` via `Server::with_platform_telegram_client`.
         let platform_telegram_client = build_platform_telegram_client(&config)?;
-        let chat_bindings = Arc::new(ah_bot_manager::ChatBindingStore::new(db.clone()));
-        let chat_room_bindings = Arc::new(ah_bot_manager::ChatRoomBindingStore::new(db.clone()));
-        let chat_rbac_store = Arc::new(ah_bot_manager::ChatRbacStore::new(db.clone()));
+        let (
+            chat_bindings,
+            background_chat_bindings,
+            chat_room_bindings,
+            background_chat_room_bindings,
+            chat_rbac_store,
+            background_chat_rbac_store,
+        ) = if real_hosted {
+            (
+                Arc::new(ah_bot_manager::ChatBindingStore::for_database(db.clone())),
+                Arc::new(ah_bot_manager::ChatBindingStore::for_background_database(
+                    background_db.clone(),
+                )),
+                Arc::new(ah_bot_manager::ChatRoomBindingStore::for_database(
+                    db.clone(),
+                )),
+                Arc::new(
+                    ah_bot_manager::ChatRoomBindingStore::for_background_database(
+                        background_db.clone(),
+                    ),
+                ),
+                Arc::new(ah_bot_manager::ChatRbacStore::for_database(db.clone())),
+                ah_bot_manager::ChatRbacStore::for_background_database(background_db.clone()),
+            )
+        } else {
+            let bindings = Arc::new(ah_bot_manager::ChatBindingStore::new(db.clone()));
+            let room_bindings = Arc::new(ah_bot_manager::ChatRoomBindingStore::new(db.clone()));
+            let rbac_store = Arc::new(ah_bot_manager::ChatRbacStore::new(db.clone()));
+            (
+                Arc::clone(&bindings),
+                bindings,
+                Arc::clone(&room_bindings),
+                room_bindings,
+                Arc::clone(&rbac_store),
+                (*rbac_store).clone(),
+            )
+        };
         let chat_rbac_policy = Some(Arc::new(crate::chat_rbac::ChatRbacPolicy::new(
-            (*chat_rbac_store).clone(),
+            background_chat_rbac_store,
         )));
         let chat_roles_lookup: Option<Arc<dyn crate::chat_rbac::PlatformRolesLookup>> =
             platform_telegram_client.as_ref().map(|api| {
@@ -675,7 +748,7 @@ impl DefaultServerDependencies {
             ah_bot_manager::StartTokenSigner::generate()
                 .map_err(|e| anyhow::anyhow!("failed to generate StartTokenSigner key: {e}"))?,
         );
-        let start_token_seen = Arc::new(ah_bot_manager::DbJtiSeenSet::new(db.clone()));
+        let start_token_seen = Arc::new(ah_bot_manager::DbJtiSeenSet::new(background_db.clone()));
 
         // Slack-Chat M1: store for `chat_org_installs` rows.  Empty
         // at boot — populated by M2's OAuth handler or by tests.
@@ -702,8 +775,8 @@ impl DefaultServerDependencies {
             Arc::new(crate::slack_inbound::ProductionSlackDispatcher::new(
                 db.clone(),
                 ah_local_db::TenantContext::default(),
-                chat_bindings.clone(),
-                chat_room_bindings.clone(),
+                background_chat_bindings.clone(),
+                background_chat_room_bindings.clone(),
                 start_token_signer.clone(),
                 start_token_seen.clone() as Arc<dyn ah_bot_manager::JtiSeenSet>,
                 slack_default_handler,
@@ -722,9 +795,8 @@ impl DefaultServerDependencies {
         let executor_session_router: Option<
             Arc<dyn crate::executor_routing::ExecutorSessionRouter>,
         > = config.platform.byo_executor_enabled.then(|| {
-            Arc::new(crate::executor_routing::DurableExecutorRouter::new(
-                db.pool().clone(),
-            )) as Arc<dyn crate::executor_routing::ExecutorSessionRouter>
+            Arc::new(crate::executor_routing::DurableExecutorRouter::for_database(Arc::clone(&db)))
+                as Arc<dyn crate::executor_routing::ExecutorSessionRouter>
         });
         // Org-Context M3 (Stage 2): the production grantee resolver reads the
         // authenticated principal + the workspace org.toml + DB chat bindings —
@@ -776,7 +848,9 @@ impl DefaultServerDependencies {
             data_key_manager,
             platform_telegram_client,
             chat_bindings,
+            background_chat_bindings,
             chat_room_bindings,
+            background_chat_room_bindings,
             chat_workspace_access: None,
             chat_workspace_list: None,
             chat_picker_state,
