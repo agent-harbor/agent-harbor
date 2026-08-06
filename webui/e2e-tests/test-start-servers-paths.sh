@@ -115,7 +115,23 @@ set -euo pipefail
 if [ "${1:-}" = "workspace" ] && [ "${2:-}" = "ah-webui-ssr-sidecar" ]; then
   printf 'ssr:%s\n' "$PWD" >>"$AH_HARNESS_EVENT_LOG"
   printf 'pid:ssr:%s\n' "$$" >>"$AH_HARNESS_EVENT_LOG"
-  echo "Local: http://localhost:41003/"
+  case "${AH_FAKE_SSR_OUTPUT:-plain}" in
+  plain)
+    echo "Local: http://localhost:41003/"
+    ;;
+  ansi-alternate)
+    # Representative Vinxi 0.5 output: colour before the label/URL, underline
+    # around the URL, and bold digits embedded between the colon and slash.
+    printf '\033[32m  ➜ Local:   \033[39m \033[36m\033[4mhttp://localhost:\033[1m41004\033[22m/\033[24m\033[39m\n'
+    ;;
+  invalid-exit)
+    echo "Local: http://localhost:not-a-port/"
+    exit 23
+    ;;
+  *)
+    exit 3
+    ;;
+  esac
   trap 'exit 0' TERM INT
   while :; do
     sleep 1
@@ -129,6 +145,7 @@ elif [ "${1:-}" = "workspace" ] && [ "${2:-}" = "ah-webui-e2e-tests" ]; then
   exit 0
 elif [ "${1:-}" = "test" ]; then
   printf 'tests:%s\n' "$PWD" >>"$AH_HARNESS_EVENT_LOG"
+  printf 'tests-base-url:%s\n' "${BASE_URL:-unset}" >>"$AH_HARNESS_EVENT_LOG"
   if [ "${AH_FAKE_REPLACE_LOCK_OWNER:-}" = "1" ]; then
     rm -rf -- "$AH_FAKE_LOCK_DIR"
     mkdir "$AH_FAKE_LOCK_DIR"
@@ -232,13 +249,26 @@ run_harness() {
   local admin_suffix="$5"
   local browser_mode="${6:-configured}"
   local lock_mode="${7:-owned}"
+  local ssr_output="${8:-plain}"
   local fixture_root="$TEST_ROOT/$case_name repo"
   local cargo_target cargo_target_env invocation_target
+  local expected_ssr_base_url
+  local expect_ssr_success=1
   local export_cargo_target=1
   local event_log="$fixture_root/events.log"
   local run_log="$fixture_root/harness.log"
   local lock_dir="$fixture_root/webui/app/.webui-build.lock"
   local status
+
+  case "$ssr_output" in
+  plain) expected_ssr_base_url="http://localhost:41003" ;;
+  ansi-alternate) expected_ssr_base_url="http://localhost:41004" ;;
+  invalid-exit)
+    expected_ssr_base_url=""
+    expect_ssr_success=0
+    ;;
+  *) fail "$case_name requested unknown SSR output mode $ssr_output" ;;
+  esac
 
   case "$target_kind" in
   default)
@@ -292,6 +322,7 @@ run_harness() {
     export PLAYWRIGHT_BROWSERS_PATH="$fixture_root/browsers"
     export AH_HARNESS_EVENT_LOG="$event_log"
     export AH_FAKE_LOCK_DIR="$lock_dir"
+    export AH_FAKE_SSR_OUTPUT="$ssr_output"
     if [ "$export_cargo_target" -eq 1 ]; then
       export CARGO_TARGET_DIR="$cargo_target_env"
     else
@@ -355,6 +386,23 @@ run_harness() {
     return
   fi
 
+  if [ "$expect_ssr_success" -eq 0 ]; then
+    if [ "$status" -eq 0 ]; then
+      fail "$case_name unexpectedly accepted an unusable SSR announcement"
+    fi
+    if ! grep -Fq "the SSR process exited before announcing its URL" "$run_log"; then
+      fail "$case_name did not report the failed SSR process"
+    fi
+    if grep -Fq "Using BASE_URL=" "$run_log" || grep -Fq "tests:" "$event_log"; then
+      fail "$case_name fell back to an unverified URL or launched Playwright"
+    fi
+    return
+  fi
+
+  if ! grep -Fq "Using BASE_URL=$expected_ssr_base_url" "$run_log"; then
+    fail "$case_name did not discover the $ssr_output SSR URL"
+  fi
+
   if [ "$browser_mode" = "managed-empty" ]; then
     if [ "$status" -eq 0 ]; then
       fail "$case_name unexpectedly succeeded without a browser in its managed bundle"
@@ -376,6 +424,9 @@ run_harness() {
   fi
   if ! grep -Fqx "tests:$fixture_root/webui/e2e-tests" "$event_log"; then
     fail "$case_name did not normalize its working directory before running tests"
+  fi
+  if ! grep -Fqx "tests-base-url:$expected_ssr_base_url" "$event_log"; then
+    fail "$case_name did not pass the discovered SSR URL to Playwright"
   fi
   if [ "$browser_mode" = "local-empty" ] && ! grep -Fq "harness-browser-install:" "$event_log"; then
     fail "$case_name did not install Chromium into its writable local browser cache"
@@ -502,6 +553,15 @@ run_harness default-target-local-browser yes default "" "" local-empty
 # Prove that a Cargo target relative to the repository (not the caller's CWD)
 # and .exe fallbacks for both Rust servers work in paths containing spaces.
 run_harness relative-both-exe yes relative ".exe" ".exe"
+
+# Vinxi may select a port other than PORT and writes ANSI style sequences in
+# the middle of the displayed URL. Exercise the real harness parser and prove
+# Playwright receives the discovered alternate URL rather than port 3002.
+run_harness ansi-alternate-ssr yes absolute "" "" configured owned ansi-alternate
+
+# An SSR process that exits after printing a non-URL must fail immediately.
+# The harness must neither fall back to the requested port nor launch Playwright.
+run_harness invalid-ssr-exit yes absolute "" "" configured owned invalid-exit
 
 # Git Bash may expose Cargo target paths in either drive-letter form. Execute
 # the real harness from an unrelated CWD for both patterns so neither can be

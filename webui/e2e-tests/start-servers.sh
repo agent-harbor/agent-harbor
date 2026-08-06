@@ -321,18 +321,37 @@ echo "Seeded admin fixtures: api-keys tenant=$AH_E2E_ADMIN_API_KEYS_TENANT_ID qu
 SSR_PID=$!
 echo "Started SSR server (PID: $SSR_PID)"
 
-# Detect the actual SSR URL from vinxi output. On Windows, a pre-existing
-# process may occupy 3002 and vinxi can auto-select a different port.
+# Detect the actual SSR URL from vinxi output. A pre-existing process may
+# occupy 3002 and vinxi can auto-select a different port. Vinxi decorates this
+# URL with ANSI CSI colour/underline sequences even when stdout is redirected,
+# including between the colon, port digits, and trailing slash. Strip those
+# control sequences before extracting the URL; otherwise a healthy alternate
+# port is silently missed.
 SSR_BASE_URL=""
 for _ in {1..60}; do
-  SSR_BASE_URL="$(sed -nE 's@.*(http://localhost:[0-9]+/).*@\1@p' "$TEST_RUN_DIR/ssr-server.log" | tail -1 || true)"
+  SSR_BASE_URL="$(
+    sed $'s/\033\\[[0-?]*[ -\/]*[@-~]//g' "$TEST_RUN_DIR/ssr-server.log" |
+      sed -nE 's@.*(http://localhost:[0-9]+/).*@\1@p' |
+      tail -1 || true
+  )"
   if [ -n "$SSR_BASE_URL" ]; then
+    break
+  fi
+  if ! kill -0 "$SSR_PID" 2>/dev/null; then
     break
   fi
   sleep 1
 done
 if [ -z "$SSR_BASE_URL" ]; then
-  SSR_BASE_URL="http://localhost:3002/"
+  echo "ERROR: SSR server did not announce a usable local URL." >&2
+  if ! kill -0 "$SSR_PID" 2>/dev/null; then
+    echo "ERROR: the SSR process exited before announcing its URL." >&2
+  else
+    echo "ERROR: the SSR process is alive but its output contains no http://localhost:<port>/ URL." >&2
+  fi
+  echo "--- ssr-server.log ---" >&2
+  tail -100 "$TEST_RUN_DIR/ssr-server.log" >&2 2>/dev/null || true
+  exit 1
 fi
 
 # Wait for SSR server to be ready with HTTP check.
