@@ -141,6 +141,9 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
 
+      - name: Test E2E harness paths and browser policy
+        run: just webui-test-harness-paths
+
       - name: Install JS deps
         run: yarn install --immutable
 
@@ -236,7 +239,7 @@ jobs:
       - name: Install JS deps
         run: yarn install --immutable
 
-      - name: Install Playwright browsers
+      - name: Resolve Playwright browsers
         run: just webui-install-browsers
 
       # The recipe starts its own Storybook on port 6099, waits for readiness,
