@@ -4,25 +4,66 @@
 
 set -euo pipefail
 
-TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-PLAYWRIGHT_CLI="../../node_modules/playwright/cli.js"
+case "${CARGO_TARGET_DIR:-}" in
+"") TARGET_ROOT="$REPO_ROOT/target" ;;
+/* | [A-Za-z]:[/\\]*) TARGET_ROOT="$CARGO_TARGET_DIR" ;;
+*) TARGET_ROOT="$REPO_ROOT/$CARGO_TARGET_DIR" ;;
+esac
+
+PLAYWRIGHT_CLI="$REPO_ROOT/node_modules/playwright/cli.js"
 
 # Cleanup function for graceful exit
-WEBUI_BUILD_LOCK="../../scripts/webui-build-lock.sh"
+WEBUI_BUILD_LOCK="$REPO_ROOT/scripts/webui-build-lock.sh"
+WEBUI_BUILD_LOCK_HELD=0
+WEBUI_BUILD_LOCK_OWNER="webui-test-e2e (pid $$)"
+WEBUI_BUILD_LOCK_OWNER_FILE="$REPO_ROOT/webui/app/.webui-build.lock/owner"
+TEST_RUN_DIR=""
 
+# shellcheck disable=SC2329 # Invoked indirectly by the EXIT-trap cleanup.
+stop_server() {
+  local pid="${1:-}"
+
+  if [ -z "$pid" ]; then
+    return
+  fi
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
+# shellcheck disable=SC2329 # Registered as the EXIT trap below.
 cleanup() {
+  local status=$?
+
+  trap - EXIT
+  set +e
   echo "Cleaning up servers..."
-  if [ -n "${SSR_PID:-}" ]; then kill $SSR_PID 2>/dev/null || true; fi
-  if [ -n "${MOCK_API_PID:-}" ]; then kill $MOCK_API_PID 2>/dev/null || true; fi
-  if [ -n "${ADMIN_API_PID:-}" ]; then kill $ADMIN_API_PID 2>/dev/null || true; fi
+  stop_server "${SSR_PID:-}"
+  stop_server "${MOCK_API_PID:-}"
+  stop_server "${ADMIN_API_PID:-}"
   # Release the WebUI build lock only after the dev server is gone, so a waiting
   # `just electron-build-webui` never swaps sources under a live dev server.
-  bash "$WEBUI_BUILD_LOCK" release || true
-  echo "Server log files preserved at: $TEST_RUN_DIR"
-  ls -la "$TEST_RUN_DIR"/*.log 2>/dev/null || echo "No server log files found"
+  if [ "$WEBUI_BUILD_LOCK_HELD" -eq 1 ]; then
+    if [ "$(cat "$WEBUI_BUILD_LOCK_OWNER_FILE" 2>/dev/null || true)" = "$WEBUI_BUILD_LOCK_OWNER" ]; then
+      bash "$WEBUI_BUILD_LOCK" release || true
+    else
+      echo "WARNING: refusing to release a WebUI build lock no longer owned by this harness." >&2
+    fi
+    WEBUI_BUILD_LOCK_HELD=0
+  fi
+  if [ -n "$TEST_RUN_DIR" ]; then
+    echo "Server log files preserved at: $TEST_RUN_DIR"
+    ls -la "$TEST_RUN_DIR"/*.log 2>/dev/null || echo "No server log files found"
+  fi
+  exit "$status"
 }
 trap cleanup EXIT
+
+# The harness uses paths relative to webui/e2e-tests below. Normalize the
+# starting directory so direct invocations are as reliable as the Just recipe.
+cd "$SCRIPT_DIR"
 
 # Take the checkout-scoped WebUI build lock for the lifetime of the dev server.
 #
@@ -31,13 +72,16 @@ trap cleanup EXIT
 # `build-csr.sh` mutates. Holding the lock here is what lets `just webui-test-e2e`
 # and `just electron-test-integration` run at the same time without either
 # corrupting the other. See scripts/webui-build-lock.sh.
-bash "$WEBUI_BUILD_LOCK" acquire "webui-test-e2e (pid $$)"
+bash "$WEBUI_BUILD_LOCK" acquire "$WEBUI_BUILD_LOCK_OWNER"
+WEBUI_BUILD_LOCK_HELD=1
 
 # Create timestamp for this test run.
 # Keep server logs outside Playwright's test-results tree because Playwright
 # may delete that directory at startup.
-export TEST_RUN_TIMESTAMP=$(date +"%Y-%m-%dT%H-%M-%S")
-export TEST_RUN_DIR="$(pwd)/.tmp/e2e-server-logs/test-run-${TEST_RUN_TIMESTAMP}"
+TEST_RUN_TIMESTAMP=$(date +"%Y-%m-%dT%H-%M-%S")
+export TEST_RUN_TIMESTAMP
+TEST_RUN_DIR="$(pwd)/.tmp/e2e-server-logs/test-run-${TEST_RUN_TIMESTAMP}"
+export TEST_RUN_DIR
 mkdir -p "$TEST_RUN_DIR"
 echo "DEBUG: Directory created, exists=$(test -d "$TEST_RUN_DIR" && echo yes || echo no)"
 
@@ -68,7 +112,11 @@ sleep 2
 echo "Starting Rust mock REST API server (dynamic port)..."
 # Go up to repo root (from webui/e2e-tests -> repo root is ../..)
 cd ../..
-"$TARGET_ROOT/debug/mock_server" \
+MOCK_SERVER_BIN="$TARGET_ROOT/debug/mock_server"
+if [ ! -x "$MOCK_SERVER_BIN" ] && [ -x "${MOCK_SERVER_BIN}.exe" ]; then
+  MOCK_SERVER_BIN="${MOCK_SERVER_BIN}.exe"
+fi
+"$MOCK_SERVER_BIN" \
   --bind 127.0.0.1:0 \
   --cors \
   --log-level info \
@@ -85,7 +133,7 @@ echo "DEBUG: Mock log file exists=$(test -f "$TEST_RUN_DIR/mock-api-server.log" 
 # (kept in sync with PORT_ANNOUNCEMENT_PREFIX in crates/ah-rest-server/src/server.rs)
 PORT_ANNOUNCEMENT_PREFIX="[ah-rest-server] Server listening on port "
 MOCK_API_PORT=""
-for i in {1..30}; do
+for _ in {1..30}; do
   # If the mock process we launched has already exited (e.g. it failed to bind),
   # stop immediately rather than waiting for an announcement that will never come.
   if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
@@ -126,7 +174,7 @@ echo "Mock REST API server bound on port $MOCK_API_PORT (MOCK_API_BASE_URL=$MOCK
 # requires an org_id query param (it 400s without one), so we pass a probe
 # org to elicit a clean 200.
 MOCK_READY=""
-for i in {1..10}; do
+for _ in {1..10}; do
   if ! kill -0 "$MOCK_API_PID" 2>/dev/null; then
     break
   fi
@@ -176,12 +224,16 @@ export ADMIN_API_BEARER_TOKEN="e2e-admin-bearer-token"
 
 echo "Starting admin/portal API server (dynamic port)..."
 cd ../..
-if [ ! -x "target/debug/ah-admin-api" ] && [ ! -x "target/debug/ah-admin-api.exe" ]; then
-  echo "ERROR: target/debug/ah-admin-api is missing." >&2
+ADMIN_API_BIN="$TARGET_ROOT/debug/ah-admin-api"
+if [ ! -x "$ADMIN_API_BIN" ] && [ -x "${ADMIN_API_BIN}.exe" ]; then
+  ADMIN_API_BIN="${ADMIN_API_BIN}.exe"
+fi
+if [ ! -x "$ADMIN_API_BIN" ]; then
+  echo "ERROR: $TARGET_ROOT/debug/ah-admin-api[.exe] is missing." >&2
   echo "       Build it first: cargo build -p ah-admin-api (or: just webui-build-mock)" >&2
   exit 1
 fi
-target/debug/ah-admin-api \
+"$ADMIN_API_BIN" \
   --bind 127.0.0.1 \
   --port 0 \
   --database-url "sqlite:${ADMIN_API_DB_REL}" \
@@ -197,7 +249,7 @@ echo "Started admin/portal API server (PID: $ADMIN_API_PID)"
 # (kept in sync with PORT_ANNOUNCEMENT_PREFIX in crates/ah-admin-api/src/lib.rs)
 ADMIN_API_PORT_ANNOUNCEMENT_PREFIX="[ah-admin-api] Server listening on port "
 ADMIN_API_PORT=""
-for i in {1..30}; do
+for _ in {1..30}; do
   if ! kill -0 "$ADMIN_API_PID" 2>/dev/null; then
     break
   fi
@@ -227,7 +279,7 @@ echo "Admin/portal API server bound on port $ADMIN_API_PORT (ADMIN_API_BASE_URL=
 
 # Wait for readiness on the server's own /healthz.
 ADMIN_API_READY=""
-for i in {1..15}; do
+for _ in {1..15}; do
   if ! kill -0 "$ADMIN_API_PID" 2>/dev/null; then
     break
   fi
@@ -272,7 +324,7 @@ echo "Started SSR server (PID: $SSR_PID)"
 # Detect the actual SSR URL from vinxi output. On Windows, a pre-existing
 # process may occupy 3002 and vinxi can auto-select a different port.
 SSR_BASE_URL=""
-for i in {1..60}; do
+for _ in {1..60}; do
   SSR_BASE_URL="$(sed -nE 's@.*(http://localhost:[0-9]+/).*@\1@p' "$TEST_RUN_DIR/ssr-server.log" | tail -1 || true)"
   if [ -n "$SSR_BASE_URL" ]; then
     break
@@ -286,7 +338,7 @@ fi
 # Wait for SSR server to be ready with HTTP check.
 # Dev server build + startup takes ~15-30s, so allow 60s total.
 echo "Waiting for SSR server to be ready at $SSR_BASE_URL..."
-for i in {1..60}; do
+for _ in {1..60}; do
   if curl -s -o /dev/null -w "%{http_code}" "$SSR_BASE_URL" | grep -q "200\|301\|302"; then
     echo "SSR server ready!"
     break
@@ -340,10 +392,23 @@ export TEST_RUN_DIR="$TEST_RUN_DIR"
 # Playwright browsers: Use Nix-provided browsers if available, otherwise fall back to local
 # The Nix flake sets PLAYWRIGHT_BROWSERS_PATH and PLAYWRIGHT_CHROMIUM_EXECUTABLE
 # If these are not set (e.g., running outside Nix shell), use local browsers
+PLAYWRIGHT_BROWSERS_PATH_IS_MANAGED=0
 if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
-  export PLAYWRIGHT_BROWSERS_PATH="$(pwd)/browsers"
+  PLAYWRIGHT_BROWSERS_PATH="$(pwd)/browsers"
+  export PLAYWRIGHT_BROWSERS_PATH
   echo "⚠️  Warning: PLAYWRIGHT_BROWSERS_PATH not set - using local browsers"
   echo "   For reproducible tests, run inside Nix dev shell (direnv allow)"
+else
+  # Nix store paths (and other read-only configured bundles) must never be
+  # passed to `playwright install`: its __dirlock write fails with EROFS and can
+  # mask the actual test result. A writable configured directory remains a
+  # supported local cache and may be populated below.
+  case "$PLAYWRIGHT_BROWSERS_PATH" in
+  /nix/store/*) PLAYWRIGHT_BROWSERS_PATH_IS_MANAGED=1 ;;
+  esac
+  if [ -d "$PLAYWRIGHT_BROWSERS_PATH" ] && [ ! -w "$PLAYWRIGHT_BROWSERS_PATH" ]; then
+    PLAYWRIGHT_BROWSERS_PATH_IS_MANAGED=1
+  fi
 fi
 
 # Handle environment variable naming differences between Nix flake versions
@@ -364,7 +429,7 @@ if [ "$(uname)" = "Darwin" ]; then
   # shell) crash with SIGBUS when rendering complex SolidJS pages. Firefox works
   # correctly. Set PLAYWRIGHT_FIREFOX_EXECUTABLE so the config can use Firefox
   # as the browser for all browser-based test projects on macOS.
-  FIREFOX_DIR=$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/firefox-*/firefox 2>/dev/null | head -1)
+  FIREFOX_DIR=$(find "$PLAYWRIGHT_BROWSERS_PATH" -mindepth 2 -maxdepth 2 -type d -path '*/firefox-*/firefox' -print -quit 2>/dev/null)
   if [ -n "$FIREFOX_DIR" ] && [ -d "$FIREFOX_DIR/Nightly.app" ]; then
     export PLAYWRIGHT_FIREFOX_EXECUTABLE="$FIREFOX_DIR/Nightly.app/Contents/MacOS/firefox"
     export PLAYWRIGHT_USE_FIREFOX=1
@@ -376,13 +441,31 @@ if [ "$(uname)" = "Darwin" ]; then
   unset PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH
 fi
 
+find_chromium_dir() {
+  local candidate
+
+  for candidate in "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-*; do
+    [ -d "$candidate" ] || continue
+    case "$(basename "$candidate")" in
+    *headless*) continue ;;
+    esac
+    printf '%s\n' "$candidate"
+    return
+  done
+  return 0
+}
+
 if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ]; then
   # On Linux, auto-detect the chromium executable
-  CHROMIUM_DIR="$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1 || true)"
+  CHROMIUM_DIR="$(find_chromium_dir)"
   if [ -z "$CHROMIUM_DIR" ]; then
-    echo "ℹ️  No local Playwright Chromium found. Installing Chromium..."
+    if [ "$PLAYWRIGHT_BROWSERS_PATH_IS_MANAGED" -eq 1 ]; then
+      echo "ERROR: configured read-only Playwright browser bundle contains no Chromium; refusing to modify $PLAYWRIGHT_BROWSERS_PATH" >&2
+      exit 1
+    fi
+    echo "ℹ️  No local Playwright Chromium found. Installing Chromium into $PLAYWRIGHT_BROWSERS_PATH..."
     node "$PLAYWRIGHT_CLI" install chromium
-    CHROMIUM_DIR="$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1 || true)"
+    CHROMIUM_DIR="$(find_chromium_dir)"
   fi
   if [ -n "$CHROMIUM_DIR" ]; then
     if [ -x "$CHROMIUM_DIR/chrome-linux64/chrome" ]; then

@@ -2767,8 +2767,8 @@ webui-build-static:
     WEBUI_BUILD_MODE=static yarn workspace ah-webui-ssr-sidecar run build
 
 # Build the Rust backends the E2E harness starts: the mock REST API and the
-# admin/portal API. start-servers.sh launches target/debug/mock_server and
-# target/debug/ah-admin-api; the latter serves /admin and /portal, which the
+# admin/portal API. start-servers.sh launches mock_server and ah-admin-api from
+# CARGO_TARGET_DIR (or target/); the latter serves /admin and /portal, which the
 # SolidStart dev server proxies to (see webui/app/app.config.ts).
 #
 # `ah` is built here too, even though start-servers.sh never launches it:
@@ -2782,6 +2782,11 @@ webui-build-mock:
     cargo build -p ah-rest-server --bin mock_server
     cargo build -p ah-admin-api --bin ah-admin-api
     cargo build -p ah-cli --bin ah
+
+# Exercise E2E harness path resolution, lock cleanup, and browser provisioning
+# policy without real browsers or live Rust backends.
+webui-test-harness-paths:
+    ./webui/e2e-tests/test-start-servers-paths.sh
 
 # Run WebUI development server
 webui-dev:
@@ -3045,9 +3050,14 @@ repomix-multi-os-fleets *args:
         --include "{{REPOMIX_MULTI_OS_FLEET_PATTERNS}}" \
         {{args}}
 
-# Install Playwright browsers for E2E tests
+# Use browsers supplied by Nix when present; otherwise install Playwright's
+# browser bundle for local non-Nix development.
 webui-install-browsers:
-    yarn workspace ah-webui-e2e-tests run install-browsers
+    if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && { [ "${PLAYWRIGHT_BROWSERS_PATH#/nix/store/}" != "$PLAYWRIGHT_BROWSERS_PATH" ] || { [ -d "$PLAYWRIGHT_BROWSERS_PATH" ] && [ ! -w "$PLAYWRIGHT_BROWSERS_PATH" ]; } || find "$PLAYWRIGHT_BROWSERS_PATH" -mindepth 1 -maxdepth 1 -name 'chromium-*' -print -quit 2>/dev/null | grep -q .; }; then \
+        echo "Using configured Playwright browsers from $PLAYWRIGHT_BROWSERS_PATH"; \
+    else \
+        yarn workspace ah-webui-e2e-tests run install-browsers; \
+    fi
 
 # Run all WebUI checks (lint, type-check, build, test)
 webui-check:
