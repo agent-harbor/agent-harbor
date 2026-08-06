@@ -41,6 +41,11 @@ use crate::session_watchers::{
 /// Poll interval while waiting for the agent's native session file to appear.
 const DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
+/// Maximum post-exit delay used to confirm that a newly discovered source has
+/// a stable filesystem identity. Some native agents create a session file and
+/// immediately replace that initial inode before appending the real transcript.
+const SOURCE_STABILITY_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Maximum time to let a watcher consume source data flushed at child exit.
 const WATCHER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -133,11 +138,26 @@ struct NativeSessionFileIdentity {
 /// The filesystem identity is intentionally private. Callers can pin the
 /// declared session ID and revalidate the complete proof before forwarding an
 /// event, but cannot accidentally compare only path text or timestamps.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct NativeSessionSourceProof {
     session_id: String,
     parent_session_id: Option<String>,
     identity: NativeSessionFileIdentity,
+}
+
+/// Require the same launch-owned source proof on consecutive discovery scans
+/// before opening a watcher. This keeps a native agent's initial atomic file
+/// replacement from being mistaken for a hostile replacement after pinning.
+/// Once a watcher is pinned, [`NativeSessionSourceProof::still_matches`]
+/// continues to reject every identity change.
+fn native_session_candidate_is_stable(
+    pending_sources: &mut HashMap<PathBuf, NativeSessionSourceProof>,
+    path: &Path,
+    source_proof: &NativeSessionSourceProof,
+) -> bool {
+    let stable = pending_sources.get(path) == Some(source_proof);
+    pending_sources.insert(path.to_path_buf(), source_proof.clone());
+    stable
 }
 
 impl NativeSessionSourceProof {
@@ -2002,9 +2022,11 @@ async fn run_watch_loop(
     );
 
     let mut watched_sources: HashMap<PathBuf, NativeSessionSourceProof> = HashMap::new();
+    let mut pending_sources: HashMap<PathBuf, NativeSessionSourceProof> = HashMap::new();
     let mut pinned_session_id: Option<String> = None;
     let fail_closed = Arc::new(AtomicBool::new(false));
     let mut forwarders = Vec::new();
+    let mut drain_discovery_started_at = None;
 
     'discovery: loop {
         if tx.is_closed() || fail_closed.load(Ordering::Relaxed) {
@@ -2067,6 +2089,8 @@ async fn run_watch_loop(
         }
 
         let mut candidates = Vec::new();
+        let mut unstable_candidate_paths = HashSet::new();
+        let mut observed_pending_sources = HashSet::new();
         for session_file in found {
             if watched_sources.contains_key(&session_file) {
                 continue;
@@ -2104,8 +2128,25 @@ async fn run_watch_loop(
                     continue;
                 }
             }
+            observed_pending_sources.insert(session_file.clone());
+            if !native_session_candidate_is_stable(
+                &mut pending_sources,
+                &session_file,
+                &source_proof,
+            ) {
+                unstable_candidate_paths.insert(session_file.clone());
+                debug!(
+                    ?agent,
+                    session_file = %session_file.display(),
+                    session_id,
+                    "recorder session watcher: waiting for native source identity to stabilize"
+                );
+            }
             candidates.push((session_file, session_id, source_proof));
         }
+        // Stability is consecutive: a source that disappears or temporarily
+        // ceases to satisfy launch ownership must start the proof again.
+        pending_sources.retain(|path, _| observed_pending_sources.contains(path));
 
         let candidate_lineage = candidates
             .iter()
@@ -2154,9 +2195,12 @@ async fn run_watch_loop(
                 tokio::time::sleep(DISCOVERY_POLL_INTERVAL).await;
                 continue;
             }
-            let root = remaining.remove(root_indices[0]);
-            accepted_session_ids.insert(root.1.clone());
-            selected.push(root);
+            let root_index = root_indices[0];
+            if !unstable_candidate_paths.contains(&remaining[root_index].0) {
+                let root = remaining.remove(root_index);
+                accepted_session_ids.insert(root.1.clone());
+                selected.push(root);
+            }
         }
 
         // Resolve descendants in lineage order. A grandchild can appear in the
@@ -2164,11 +2208,12 @@ async fn run_watch_loop(
         // connected to the accepted family. Unresolved children remain
         // unobserved and can be reconsidered on the next bounded scan.
         loop {
-            let Some(index) = remaining.iter().position(|(_, _, proof)| {
-                proof
-                    .parent_session_id
-                    .as_ref()
-                    .is_some_and(|parent| accepted_session_ids.contains(parent))
+            let Some(index) = remaining.iter().position(|(path, _, proof)| {
+                !unstable_candidate_paths.contains(path)
+                    && proof
+                        .parent_session_id
+                        .as_ref()
+                        .is_some_and(|parent| accepted_session_ids.contains(parent))
             }) else {
                 break;
             };
@@ -2209,6 +2254,7 @@ async fn run_watch_loop(
                     continue;
                 }
             };
+            pending_sources.remove(&session_file);
             pinned_session_id.get_or_insert_with(|| session_id.clone());
             let session_file_for_forwarder = session_file.clone();
             watched_sources.insert(session_file, source_proof.clone());
@@ -2241,10 +2287,18 @@ async fn run_watch_loop(
 
         // The recorded child has exited. The scan above is deliberately still
         // performed once so a file created between the previous poll and exit
-        // is discovered, then each watcher drains its post-exit source state.
+        // is discovered. A source first seen during that final scan receives a
+        // bounded extra pass so the consecutive identity proof remains valid,
+        // then each watcher drains its post-exit source state.
         if drain_requested {
+            let started = *drain_discovery_started_at.get_or_insert_with(tokio::time::Instant::now);
+            if !pending_sources.is_empty() && started.elapsed() < SOURCE_STABILITY_DRAIN_TIMEOUT {
+                tokio::time::sleep(DISCOVERY_POLL_INTERVAL).await;
+                continue;
+            }
             break;
         }
+        drain_discovery_started_at = None;
         tokio::time::sleep(DISCOVERY_POLL_INTERVAL).await;
     }
 
@@ -4679,6 +4733,93 @@ mod tests {
         anyhow::ensure!(
             invalid_metadata.is_none() && wrong_version_metadata.is_none(),
             "a Grok path without a production UUIDv7 session ID was accepted; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Grok may atomically replace the placeholder `chat_history.jsonl` it
+    /// creates at startup. The discovery loop must wait for the replacement to
+    /// remain stable instead of pinning the placeholder and then dropping all
+    /// structured events when the expected replacement arrives.
+    #[cfg(unix)]
+    #[test]
+    fn grok_initial_atomic_replacement_requires_consecutive_source_proof() -> Result<()> {
+        let log = RecorderIngestTestLog::new("grok-initial-atomic-replacement-stability")?;
+        let temp = tempfile::TempDir::new().context("create Grok replacement fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create Grok replacement workspace")?;
+        let launch_started_at = SystemTime::now();
+        let encoded_cwd = workspace.display().to_string().replace('/', "%2F");
+        let session_path = temp
+            .path()
+            .join(encoded_cwd)
+            .join(uuid::Uuid::now_v7().to_string())
+            .join("chat_history.jsonl");
+        let session_dir = session_path.parent().context("Grok session directory")?;
+        std::fs::create_dir_all(session_dir).context("create Grok session directory")?;
+        std::fs::write(&session_path, "{\"type\":\"system\"}\n")
+            .context("write Grok placeholder history")?;
+
+        let placeholder = native_session_file_source_proof(
+            &session_path,
+            &AgentType::Grok,
+            &workspace,
+            launch_started_at,
+        )
+        .context("prove Grok placeholder source")?;
+        let mut pending_sources = HashMap::new();
+        anyhow::ensure!(
+            !native_session_candidate_is_stable(&mut pending_sources, &session_path, &placeholder,),
+            "a source was accepted on its first observation; {}",
+            log.failure_hint()
+        );
+
+        let replacement_path = session_dir.join("chat_history.replacement.jsonl");
+        std::fs::write(
+            &replacement_path,
+            "{\"type\":\"assistant\",\"content\":\"replacement\"}\n",
+        )
+        .context("write Grok replacement history")?;
+        std::fs::rename(&replacement_path, &session_path)
+            .context("atomically replace Grok history")?;
+        let replacement = native_session_file_source_proof(
+            &session_path,
+            &AgentType::Grok,
+            &workspace,
+            launch_started_at,
+        )
+        .context("prove Grok replacement source")?;
+        log.append(format!(
+            "placeholder={placeholder:?} replacement={replacement:?}"
+        ))?;
+        anyhow::ensure!(
+            placeholder.identity != replacement.identity,
+            "replacement fixture reused the placeholder identity; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            !native_session_candidate_is_stable(&mut pending_sources, &session_path, &replacement,),
+            "the first observation of a replacement inherited placeholder stability; {}",
+            log.failure_hint()
+        );
+
+        let replacement_again = native_session_file_source_proof(
+            &session_path,
+            &AgentType::Grok,
+            &workspace,
+            launch_started_at,
+        )
+        .context("re-prove stable Grok replacement source")?;
+        anyhow::ensure!(
+            replacement == replacement_again
+                && native_session_candidate_is_stable(
+                    &mut pending_sources,
+                    &session_path,
+                    &replacement_again,
+                ),
+            "an unchanged replacement was not accepted on its consecutive observation; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;
