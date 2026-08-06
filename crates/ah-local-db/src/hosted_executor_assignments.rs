@@ -8,10 +8,10 @@
 //! gateway pool consumes the referenced durable command.  No live connection
 //! or load-balancer affinity is stored here.
 
-use sqlx::{AnyPool, Row};
+use sqlx::{Any, AnyPool, Row};
 
-use crate::db_time::db_now;
-use crate::dialect::portable;
+use crate::db_time::db_now_conn;
+use crate::dialect::portable_conn;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,27 +55,61 @@ pub struct NewHostedExecutorAssignment<'a> {
 
 pub struct HostedExecutorAssignmentStore<'a> {
     pool: &'a AnyPool,
+    database: Option<&'a crate::Database>,
+    org_id: Option<String>,
 }
 
 impl<'a> HostedExecutorAssignmentStore<'a> {
     pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            database: None,
+            org_id: None,
+        }
+    }
+
+    /// Construct a request-scoped assignment store. The authenticated tenant
+    /// is fixed at construction and cannot be selected by an assignment
+    /// payload or by rediscovering an owner from the tenant table itself.
+    pub fn for_database(database: &'a crate::Database, tenant: &crate::TenantContext) -> Self {
+        Self {
+            pool: database.pool(),
+            database: Some(database),
+            org_id: Some(tenant.org_id().as_str().to_string()),
+        }
+    }
+
+    async fn begin_operation(&self) -> Result<sqlx::Transaction<'a, Any>> {
+        if let (Some(database), Some(org_id)) = (self.database, self.org_id.as_deref()) {
+            database.begin_tenant_tx(org_id).await
+        } else {
+            Ok(self.pool.begin().await?)
+        }
     }
 
     /// Persist a new hosted-executor assignment in the `assigned` state.
     pub async fn assign(&self, assignment: NewHostedExecutorAssignment<'_>) -> Result<()> {
-        let now = db_now(self.pool).await.map_err(Error::Database)?;
-        let sql = portable(
-            self.pool,
+        if self.org_id.as_deref().is_some_and(|org_id| org_id != assignment.org_id) {
+            return Err(Error::generic(
+                "hosted executor assignment org does not match authenticated tenant",
+            ));
+        }
+        let mut tx = self.begin_operation().await?;
+        let now = db_now_conn(tx.as_mut()).await.map_err(Error::Database)?;
+        let org_id_expression = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            "CAST(? AS UUID)"
+        } else {
+            "?"
+        };
+        let template = format!(
             r#"
             INSERT INTO hosted_executor_assignments (
                 session_id, org_id, team_id, executor_id, executor_session_id,
                 command_id, request_payload, status, assigned_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'assigned', ?, ?)
+            ) VALUES (?, {org_id_expression}, ?, ?, ?, ?, ?, 'assigned', ?, ?)
             "#,
-        )
-        .await
-        .map_err(Error::Database)?;
+        );
+        let sql = portable_conn(tx.as_mut(), &template);
         sqlx::query(&sql)
             .bind(assignment.session_id)
             .bind(assignment.org_id)
@@ -86,36 +120,52 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
             .bind(assignment.request_payload)
             .bind(&now)
             .bind(&now)
-            .execute(self.pool)
+            .execute(tx.as_mut())
             .await
             .map_err(Error::Database)?;
+        tx.commit().await.map_err(Error::Database)?;
         Ok(())
     }
 
     pub async fn get(&self, session_id: &str) -> Result<Option<HostedExecutorAssignment>> {
-        let sql = portable(
-            self.pool,
+        let mut tx = self.begin_operation().await?;
+        let org_predicate = if self.org_id.is_some() {
+            " AND CAST(org_id AS TEXT) = ?"
+        } else {
+            ""
+        };
+        let template = format!(
             r#"
             SELECT session_id, org_id, team_id, executor_id, executor_session_id,
                    command_id, request_payload, status, assigned_at, updated_at
               FROM hosted_executor_assignments
-             WHERE session_id = ?
+             WHERE session_id = ?{org_predicate}
             "#,
-        )
-        .await
-        .map_err(Error::Database)?;
-        sqlx::query(&sql)
-            .bind(session_id)
-            .fetch_optional(self.pool)
+        );
+        let sql = portable_conn(tx.as_mut(), &template);
+        let mut query = sqlx::query(&sql).bind(session_id);
+        if let Some(org_id) = self.org_id.as_deref() {
+            query = query.bind(org_id);
+        }
+        let assignment = query
+            .fetch_optional(tx.as_mut())
             .await
             .map_err(Error::Database)?
             .map(|row| row_to_assignment(&row))
-            .transpose()
+            .transpose()?;
+        tx.commit().await.map_err(Error::Database)?;
+        Ok(assignment)
     }
 
     pub async fn list_incomplete(&self) -> Result<Vec<HostedExecutorAssignment>> {
-        let sql = portable(
-            self.pool,
+        if self.database.is_some() {
+            return Err(Error::generic(
+                "cross-org assignment recovery is unavailable to request-scoped stores",
+            ));
+        }
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             SELECT session_id, org_id, team_id, executor_id, executor_session_id,
                    command_id, request_payload, status, assigned_at, updated_at
@@ -123,38 +173,40 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
              WHERE status IN ('assigned', 'running')
              ORDER BY assigned_at, session_id
             "#,
-        )
-        .await
-        .map_err(Error::Database)?;
-        sqlx::query(&sql)
-            .fetch_all(self.pool)
+        );
+        let assignments = sqlx::query(&sql)
+            .fetch_all(tx.as_mut())
             .await
             .map_err(Error::Database)?
             .iter()
             .map(row_to_assignment)
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit().await.map_err(Error::Database)?;
+        Ok(assignments)
     }
 
     pub async fn set_status(&self, session_id: &str, status: &str) -> Result<bool> {
-        let now = db_now(self.pool).await.map_err(Error::Database)?;
-        let sql = portable(
-            self.pool,
+        let mut tx = self.begin_operation().await?;
+        let now = db_now_conn(tx.as_mut()).await.map_err(Error::Database)?;
+        let org_predicate = if self.org_id.is_some() {
+            " AND CAST(org_id AS TEXT) = ?"
+        } else {
+            ""
+        };
+        let template = format!(
             r#"
             UPDATE hosted_executor_assignments
                SET status = ?, updated_at = ?
-             WHERE session_id = ?
+             WHERE session_id = ?{org_predicate}
             "#,
-        )
-        .await
-        .map_err(Error::Database)?;
-        let affected = sqlx::query(&sql)
-            .bind(status)
-            .bind(&now)
-            .bind(session_id)
-            .execute(self.pool)
-            .await
-            .map_err(Error::Database)?
-            .rows_affected();
+        );
+        let sql = portable_conn(tx.as_mut(), &template);
+        let mut query = sqlx::query(&sql).bind(status).bind(&now).bind(session_id);
+        if let Some(org_id) = self.org_id.as_deref() {
+            query = query.bind(org_id);
+        }
+        let affected = query.execute(tx.as_mut()).await.map_err(Error::Database)?.rows_affected();
+        tx.commit().await.map_err(Error::Database)?;
         Ok(affected > 0)
     }
 }

@@ -45,6 +45,26 @@ pub async fn db_now(pool: &AnyPool) -> Result<String, sqlx::Error> {
     db_now_plus(pool, 0).await
 }
 
+/// Render database time on a caller-owned transaction connection, preserving
+/// the transaction's snapshot and avoiding an unsigned side-pool query during
+/// a tenant-scoped logical operation.
+pub async fn db_now_conn(conn: &mut sqlx::AnyConnection) -> Result<String, sqlx::Error> {
+    use sqlx::Row;
+    let row = if conn_is_postgres(conn) {
+        sqlx::query(
+            "SELECT to_char(transaction_timestamp() AT TIME ZONE 'UTC', \
+             'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS now",
+        )
+        .fetch_one(&mut *conn)
+        .await?
+    } else {
+        sqlx::query("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS now")
+            .fetch_one(&mut *conn)
+            .await?
+    };
+    row.try_get::<String, _>("now")
+}
+
 /// Render `db_now + offset_secs` as an ISO-8601 millisecond UTC string,
 /// evaluated inside the database. A negative `offset_secs` is allowed (used by
 /// tests that need a deadline already in the past in DB time).

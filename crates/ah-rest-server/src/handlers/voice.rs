@@ -1012,7 +1012,7 @@ async fn build_context_snapshot(
 
     let mut memory = Vec::new();
     if let Some(task_id) = focus.task_id.as_deref() {
-        let task_exists = TaskStore::new(state.db.pool(), tenant_ctx)
+        let task_exists = TaskStore::for_database(state.db.as_ref(), tenant_ctx)
             .get(&TaskId(task_id.to_string()))
             .await
             .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?

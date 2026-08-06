@@ -56,9 +56,12 @@ async fn setup_db(db_name: &str) -> AnyPool {
         .connect(&shared_url)
         .await
         .expect("any pool connect");
-    ah_platform_api::schema::run_migrations(&any_pool)
-        .await
-        .expect("run platform sqlite migrations");
+    ah_platform_api::schema::run_migrations(
+        &any_pool,
+        &ah_platform_api::test_support::TEST_ORG_CONTEXT_KEY,
+    )
+    .await
+    .expect("run platform sqlite migrations");
     std::mem::forget(sqlite_pool);
     any_pool
 }
@@ -66,6 +69,7 @@ async fn setup_db(db_name: &str) -> AnyPool {
 #[tokio::test]
 async fn verify_live_metering_attributes_team() {
     let pool = setup_db("ot7_live_metering_team").await;
+    let signer = ah_platform_api::test_support::org_context_signer_for_tests();
 
     let org = "org-live-metering";
     sqlx::query("INSERT INTO orgs (id, name, slug, status, plan) VALUES ($1, 'Live', 'live', 'active', 'team')")
@@ -82,6 +86,7 @@ async fn verify_live_metering_attributes_team() {
     // executor's OT5 `team_id`.
     accrue_executor_seconds_for_team(
         &pool,
+        &signer,
         org,
         Some("team-a"),
         "exec-a",
@@ -96,6 +101,7 @@ async fn verify_live_metering_attributes_team() {
     .expect("accrue team-a");
     accrue_executor_seconds_for_team(
         &pool,
+        &signer,
         org,
         Some("team-b"),
         "exec-b",
@@ -109,7 +115,7 @@ async fn verify_live_metering_attributes_team() {
     .await
     .expect("accrue team-b");
     accrue_executor_seconds_for_team(
-        &pool, org, None, // org-level / unattributed host
+        &pool, &signer, org, None, // org-level / unattributed host
         "exec-c", "standard", "x86_64", ps, pe, 1800, 139,
     )
     .await

@@ -288,7 +288,7 @@ pub async fn handle_cross_agent_request(
     // (its co-sessions) rather than every session the tenant can see.
     let task_id = {
         use ah_local_db::models::SessionStore as DbSessionStore;
-        DbSessionStore::new(state.db.pool(), tenant_ctx)
+        DbSessionStore::for_database(state.db.as_ref(), tenant_ctx)
             .get(session_id)
             .await
             .ok()

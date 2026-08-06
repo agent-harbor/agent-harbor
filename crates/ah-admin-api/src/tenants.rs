@@ -14,7 +14,11 @@ use crate::{
         TenantStatus, UpdateTenantRequest,
     },
 };
-use ah_local_db::{Database, TenantId, db_time::backend_is_postgres, dialect::portable};
+use ah_local_db::{
+    Database, TenantId,
+    db_time::{backend_is_postgres, conn_is_postgres},
+    dialect::{portable, portable_conn},
+};
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
@@ -35,12 +39,37 @@ use validator::Validate;
 pub struct AdminApiState {
     /// Database connection pool
     pub db: Database,
+    request_scoped: bool,
 }
 
 impl AdminApiState {
     /// Create a new AdminApiState.
     pub fn new(db: Database) -> Self {
-        Self { db }
+        Self {
+            db,
+            request_scoped: false,
+        }
+    }
+
+    /// Construct production request state. Tenant-owned product relations must
+    /// use [`Self::begin_tenant_operation`] so PostgreSQL fails closed unless
+    /// the caller injected the platform org-context signer into `db`.
+    pub fn for_database(db: Database) -> Self {
+        Self {
+            db,
+            request_scoped: true,
+        }
+    }
+
+    pub(crate) async fn begin_tenant_operation(
+        &self,
+        org_id: &str,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Any>, AdminApiError> {
+        if self.request_scoped {
+            Ok(self.db.begin_tenant_tx(org_id).await?)
+        } else {
+            Ok(self.db.pool().begin().await?)
+        }
     }
 
     /// Adapt shared admin/portal SQL to the active `sqlx::Any` backend.
@@ -65,6 +94,26 @@ impl AdminApiState {
             sql.to_string()
         };
         portable(self.db.pool(), &sql).await
+    }
+
+    /// Adapt SQL on the same caller-owned tenant transaction that will execute
+    /// it. This avoids an unsigned side-pool probe and keeps typed bind markers
+    /// portable between local SQLite and hosted PostgreSQL.
+    pub(crate) fn portable_sql_conn(&self, conn: &mut sqlx::AnyConnection, sql: &str) -> String {
+        let sql = if sql.contains("@UUID@")
+            || sql.contains("@JSON@")
+            || sql.contains("@TIMESTAMP@")
+            || sql.contains("@BIGINT@")
+        {
+            let postgres = conn_is_postgres(conn);
+            sql.replace("@UUID@", if postgres { "?::uuid" } else { "?" })
+                .replace("@JSON@", if postgres { "?::jsonb" } else { "?" })
+                .replace("@TIMESTAMP@", if postgres { "?::timestamptz" } else { "?" })
+                .replace("@BIGINT@", if postgres { "?::bigint" } else { "?" })
+        } else {
+            sql.to_string()
+        };
+        portable_conn(conn, &sql)
     }
 }
 

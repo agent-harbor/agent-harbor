@@ -77,7 +77,10 @@ use ah_platform_api::hosted_boot::{
     migrate_hosted_database,
 };
 use ah_platform_api::hosted_cell::HostedCell;
-use ah_platform_api::schema::PgNames;
+use ah_platform_api::schema::{
+    OPTIONAL_TENANT_SCOPED_TABLES, OPTIONAL_WORKER_CROSS_ORG_RLS_TABLES,
+    OPTIONAL_WORKER_DIRECT_TABLES, PgNames,
+};
 use ah_platform_api::test_support;
 use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
 use ah_rest_server::config::PlatformConfig;
@@ -130,28 +133,6 @@ fn postgres_url() -> Option<String> {
 
 const TEST_JWT_SECRET: &str = "hosted-boot-pg-test-secret-long-enough-for-hmac-256-bits";
 const TEST_WORKER_PASSWORD: &str = "ah_worker_test_pw";
-const WORKER_RLS_TABLES: &[&str] = &[
-    "channels",
-    "channel_secrets",
-    "tenant_data_keys",
-    "channel_messages",
-    "chat_user_bindings",
-    "chat_room_bindings",
-    "chat_rbac_mappings",
-    "scheduled_tasks",
-    "scheduled_task_runs",
-    "scheduled_task_run_extras",
-    "scheduled_tasks_wakeup_signals",
-    "sessions",
-    "tasks",
-    "task_launch_params",
-    "starting_points",
-    "config_fragments",
-    "config_files",
-    "hosted_executor_assignments",
-    "commands",
-];
-const WORKER_NON_RLS_TABLES: &[&str] = &["session_events", "recordings_index", "start_token_uses"];
 
 fn trusted_jwt() -> JwtConfig {
     JwtConfig {
@@ -227,8 +208,8 @@ async fn seed_live_byo_gateway(
 /// Exercise the product stores whose PostgreSQL schema is added during the
 /// schema-only rolling-compatibility phase. This uses an already-migrated
 /// owner connection only to prove the shared `sqlx::Any` stores issue valid
-/// PostgreSQL SQL; request-role isolation is covered after the platform RLS
-/// allowlist has been expanded for these relations.
+/// PostgreSQL SQL. It is not request-role evidence; the production server
+/// routes and explicit registered-store tests cover signed request transactions.
 async fn assert_hosted_parity_store_paths(url: &str, org_id: &str) {
     let database = Arc::new(
         Database::connect_existing_postgres(url, &PoolConfig::default())
@@ -478,15 +459,11 @@ fn shared_public_names() -> PgNames {
     names
 }
 
-/// Install the intended product worker contract as a test fixture. The pinned
-/// platform migration currently supplies this cross-org policy only for
-/// `commands`; this helper deliberately does not suggest otherwise.
-async fn prepare_product_worker_fixture(
-    admin: &AnyPool,
-    url: &str,
-    names: &PgNames,
-    force_rls: bool,
-) -> String {
+/// Turn the platform-created restricted worker role into a direct test login.
+/// The authoritative migration itself owns every relation-local policy, grant,
+/// sequence grant, and default-ACL revocation; this helper must not repair or
+/// broaden that catalog contract.
+async fn prepare_product_worker_login(admin: &AnyPool, url: &str, names: &PgNames) -> String {
     sqlx::raw_sql(&format!(
         "ALTER ROLE {worker} LOGIN PASSWORD '{password}'; \
          ALTER ROLE {worker} SET search_path = {schema}, public;",
@@ -498,44 +475,186 @@ async fn prepare_product_worker_fixture(
     .await
     .expect("make the exact worker role a direct restricted login");
 
-    for table in WORKER_RLS_TABLES {
-        let rls = if force_rls {
-            format!(
-                "ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY; ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;"
-            )
-        } else {
-            String::new()
-        };
-        sqlx::raw_sql(&format!(
-            "{rls} \
-             GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.{table} TO {worker}; \
-             DROP POLICY IF EXISTS ah_product_worker_global ON public.{table}; \
-             CREATE POLICY ah_product_worker_global ON public.{table} \
-               AS PERMISSIVE FOR ALL TO {worker} USING (true) WITH CHECK (true);",
-            worker = names.worker,
-        ))
-        .execute(admin)
-        .await
-        .unwrap_or_else(|error| panic!("install worker fixture for {table}: {error}"));
-    }
-    for table in WORKER_NON_RLS_TABLES {
-        sqlx::raw_sql(&format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.{table} TO {worker};",
-            worker = names.worker,
-        ))
-        .execute(admin)
-        .await
-        .unwrap_or_else(|error| panic!("install direct worker grant for {table}: {error}"));
-    }
-    sqlx::raw_sql(&format!(
-        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}",
-        names.worker
-    ))
-    .execute(admin)
-    .await
-    .expect("grant worker access to product sequences");
-
     url_with_login(url, &names.worker, TEST_WORKER_PASSWORD)
+}
+
+/// Assert the platform migration interpreted the authentic product catalog via
+/// its exact explicit registries. This is product-side integration coverage:
+/// every registered relation must actually exist in the current product
+/// schema, rather than being an optional platform-only fixture.
+async fn assert_exact_product_rls_registry(admin: &AnyPool, names: &PgNames) {
+    assert_eq!(OPTIONAL_TENANT_SCOPED_TABLES.len(), 21);
+    assert_eq!(OPTIONAL_WORKER_CROSS_ORG_RLS_TABLES.len(), 19);
+    assert_eq!(OPTIONAL_WORKER_DIRECT_TABLES.len(), 3);
+
+    for table in OPTIONAL_TENANT_SCOPED_TABLES {
+        let posture: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT c.relrowsecurity, c.relforcerowsecurity \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = 'public' AND c.relname = $1 AND c.relkind IN ('r', 'p')",
+        )
+        .bind(*table)
+        .fetch_optional(admin)
+        .await
+        .unwrap_or_else(|error| panic!("inspect product tenant relation {table}: {error}"));
+        assert_eq!(
+            posture,
+            Some((true, true)),
+            "registered product tenant relation {table} must exist with ENABLE+FORCE RLS"
+        );
+        let (exact_policy_count, applicable_policy_count): (i64, i64) = sqlx::query_as(
+            "SELECT \
+               COUNT(*) FILTER (WHERE p.polname = 'ah_tenant_isolation' \
+                 AND p.polcmd = '*' AND p.polpermissive \
+                 AND p.polroles = '{0}'::oid[] \
+                 AND translate(pg_get_expr(p.polqual, p.polrelid), ' ()', '') \
+                   IN (format('org_id::text=%s.current_org_id', $3), \
+                       format('org_id=%s.current_org_id', $3)) \
+                 AND translate(pg_get_expr(p.polwithcheck, p.polrelid), ' ()', '') \
+                   IN (format('org_id::text=%s.current_org_id', $3), \
+                       format('org_id=%s.current_org_id', $3)))::bigint, \
+               COUNT(*) FILTER (WHERE p.polroles = '{0}'::oid[] \
+                 OR EXISTS (SELECT 1 FROM unnest(p.polroles) policy_role \
+                   WHERE pg_has_role(($2::name)::regrole::oid, policy_role, 'MEMBER')))::bigint \
+             FROM pg_policy p WHERE p.polrelid = to_regclass('public.' || $1)",
+        )
+        .bind(*table)
+        .bind(&names.request)
+        .bind(&names.sec_schema)
+        .fetch_one(admin)
+        .await
+        .expect("inspect exact request policy cardinality");
+        assert_eq!(
+            exact_policy_count, 1,
+            "{table} must carry exactly one exact PUBLIC tenant policy"
+        );
+        assert_eq!(
+            applicable_policy_count, 1,
+            "{table} must expose only the exact tenant policy to the request role"
+        );
+    }
+
+    for table in OPTIONAL_WORKER_CROSS_ORG_RLS_TABLES {
+        let exact_policy: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_policy p \
+             WHERE p.polrelid = to_regclass('public.' || $1) \
+               AND p.polname = 'ah_worker_cross_org' \
+               AND p.polpermissive AND p.polcmd = '*' \
+               AND p.polroles = ARRAY[($2::name)::regrole::oid] \
+               AND COALESCE(pg_get_expr(p.polqual, p.polrelid), '') IN ('true', '(true)') \
+               AND COALESCE(pg_get_expr(p.polwithcheck, p.polrelid), '') IN ('true', '(true)')",
+        )
+        .bind(*table)
+        .bind(&names.worker)
+        .fetch_one(admin)
+        .await
+        .expect("inspect exact worker policy");
+        assert_eq!(
+            exact_policy, 1,
+            "{table} must carry the exact worker policy"
+        );
+        for privilege in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
+            let granted: bool =
+                sqlx::query_scalar("SELECT has_table_privilege($1, 'public.' || $2, $3)")
+                    .bind(&names.worker)
+                    .bind(*table)
+                    .bind(privilege)
+                    .fetch_one(admin)
+                    .await
+                    .expect("inspect worker table privilege");
+            assert!(granted, "worker lacks {privilege} on {table}");
+        }
+
+        let sequences: Vec<String> = sqlx::query_scalar(
+            "SELECT CAST(sequence_class.relname AS TEXT) \
+             FROM pg_class table_class \
+             JOIN pg_namespace table_namespace ON table_namespace.oid = table_class.relnamespace \
+             JOIN pg_attrdef column_default ON column_default.adrelid = table_class.oid \
+             JOIN pg_depend dependency ON dependency.classid = 'pg_attrdef'::regclass \
+               AND dependency.objid = column_default.oid \
+               AND dependency.refclassid = 'pg_class'::regclass \
+             JOIN pg_class sequence_class ON sequence_class.oid = dependency.refobjid \
+               AND sequence_class.relkind = 'S' \
+             WHERE table_namespace.nspname = 'public' AND table_class.relname = $1 \
+             ORDER BY sequence_class.relname",
+        )
+        .bind(*table)
+        .fetch_all(admin)
+        .await
+        .expect("inspect relation-owned sequences");
+        for sequence in sequences {
+            for privilege in ["USAGE", "SELECT"] {
+                let granted: bool =
+                    sqlx::query_scalar("SELECT has_sequence_privilege($1, 'public.' || $2, $3)")
+                        .bind(&names.worker)
+                        .bind(&sequence)
+                        .bind(privilege)
+                        .fetch_one(admin)
+                        .await
+                        .expect("inspect worker sequence privilege");
+                assert!(
+                    granted,
+                    "worker lacks {privilege} on owned sequence {sequence}"
+                );
+            }
+        }
+    }
+
+    for table in OPTIONAL_WORKER_DIRECT_TABLES {
+        let rls_enabled: bool = sqlx::query_scalar(
+            "SELECT c.relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = 'public' AND c.relname = $1",
+        )
+        .bind(*table)
+        .fetch_one(admin)
+        .await
+        .unwrap_or_else(|error| panic!("inspect direct worker relation {table}: {error}"));
+        assert!(
+            !rls_enabled,
+            "direct worker relation {table} unexpectedly carries RLS"
+        );
+        for privilege in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
+            let granted: bool =
+                sqlx::query_scalar("SELECT has_table_privilege($1, 'public.' || $2, $3)")
+                    .bind(&names.worker)
+                    .bind(*table)
+                    .bind(privilege)
+                    .fetch_one(admin)
+                    .await
+                    .expect("inspect direct worker privilege");
+            assert!(
+                granted,
+                "worker lacks {privilege} on direct relation {table}"
+            );
+        }
+    }
+
+    let worker_sequences: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT CAST(sequence_class.relname AS TEXT), CAST(table_class.relname AS TEXT) \
+         FROM pg_class sequence_class \
+         JOIN pg_namespace sequence_namespace ON sequence_namespace.oid = sequence_class.relnamespace \
+         LEFT JOIN pg_depend dependency ON dependency.refclassid = 'pg_class'::regclass \
+           AND dependency.refobjid = sequence_class.oid \
+           AND dependency.classid = 'pg_attrdef'::regclass \
+         LEFT JOIN pg_attrdef column_default ON column_default.oid = dependency.objid \
+         LEFT JOIN pg_class table_class ON table_class.oid = column_default.adrelid \
+         WHERE sequence_namespace.nspname = 'public' AND sequence_class.relkind = 'S' \
+           AND (has_sequence_privilege($1, sequence_class.oid, 'USAGE') \
+             OR has_sequence_privilege($1, sequence_class.oid, 'SELECT')) \
+         ORDER BY sequence_class.relname",
+    )
+    .bind(&names.worker)
+    .fetch_all(admin)
+    .await
+    .expect("inspect complete worker sequence authority");
+    for (sequence, owner_table) in worker_sequences {
+        assert!(
+            owner_table
+                .as_deref()
+                .is_some_and(|table| OPTIONAL_WORKER_CROSS_ORG_RLS_TABLES.contains(&table)),
+            "worker has unexpected authority on sequence {sequence} owned by {owner_table:?}"
+        );
+    }
 }
 
 fn distinct_worker_config(
@@ -555,12 +674,30 @@ fn distinct_worker_config(
             serving_database_url: Some(request_url.to_string()),
             worker_database_url: worker_url,
             maintenance_database_url: Some(maintenance_url.to_string()),
+            org_context_signer: Some(test_support::org_context_signer_for_tests()),
             sso_secrets_kek: Some(test_sso_kek()),
             ..Default::default()
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
     }
+}
+
+async fn assert_no_restricted_backends(admin: &AnyPool, names: &PgNames, operation: &str) {
+    let restricted_backends: i64 = sqlx::query_scalar::<sqlx::Any, i64>(
+        "SELECT COUNT(*) FROM pg_stat_activity \
+         WHERE datname = current_database() AND usename IN ($1, $2, $3)",
+    )
+    .bind(&names.request)
+    .bind(&names.worker)
+    .bind(test_support::maintenance_login_name(names))
+    .fetch_one(admin)
+    .await
+    .unwrap_or_else(|error| panic!("inspect restricted backends after {operation}: {error}"));
+    assert_eq!(
+        restricted_backends, 0,
+        "{operation} must release request, worker, and maintenance pools"
+    );
 }
 
 /// Create a fresh, empty database for one test and return its connection URL.
@@ -1077,6 +1214,7 @@ fn test_sso_kek() -> (Vec<u8>, String) {
 async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
     migrate_hosted_database(HostedMigrationParams {
         migration_url: url.to_string(),
+        org_context_hmac_key: test_support::TEST_ORG_CONTEXT_KEY.to_vec(),
         names: Some(names.clone()),
     })
     .await
@@ -1090,6 +1228,7 @@ async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
     let params = PreparedHostedServingParams {
         serving_url,
         maintenance_url,
+        org_context_hmac_key: test_support::TEST_ORG_CONTEXT_KEY.to_vec(),
         jwt_config: trusted_jwt(),
         sso_kek: test_sso_kek(),
         names: Some(names.clone()),
@@ -1150,9 +1289,9 @@ fn due_worker_task(
     }
 }
 
-// This is deliberately a dependency-boot proof, not a claim that request-role
-// product RLS is complete. Current platform request RLS is covered by part (a)
-// below; transaction-local product org context remains a deployment blocker.
+// This proves the registered tenant-global background boundary. It is not a
+// claim that currently unregistered product/Admin tables are production-ready;
+// those remain a separate catalog and authority milestone.
 #[tokio::test(flavor = "multi_thread")]
 async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     let admin_url = postgres_url().expect(
@@ -1170,15 +1309,43 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
         .expect("prepare authentic pre-rename product catalog");
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
         platform_names: Some(names.clone()),
     })
     .await
     .expect("prepare additive product catalog and platform roles");
+    assert_exact_product_rls_registry(&admin, &names).await;
 
     let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
     let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
-    let worker_url = prepare_product_worker_fixture(&admin, &url, &names, true).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+
+    let wrong_key_error = match boot_prepared_hosted_serving_cell(PreparedHostedServingParams {
+        serving_url: request_url.clone(),
+        maintenance_url: maintenance_url.clone(),
+        org_context_hmac_key: vec![0x7f; 32],
+        jwt_config: trusted_jwt(),
+        sso_kek: test_sso_kek(),
+        names: Some(names.clone()),
+        accrual_interval: Duration::from_secs(60),
+        drain_interval: Duration::from_secs(60),
+        billing_client_override: None,
+    })
+    .await
+    {
+        Ok(cell) => {
+            cell.shutdown().await.expect("unexpected cell shutdown");
+            panic!("prepared serving accepted a signer that differs from migration")
+        }
+        Err(error) => error,
+    };
+    assert!(
+        wrong_key_error
+            .to_string()
+            .contains("signer does not match the prepared database verifier"),
+        "wrong key did not fail closed precisely: {wrong_key_error}"
+    );
 
     let missing_error = match DefaultServerDependencies::new(distinct_worker_config(
         &names,
@@ -1212,7 +1379,7 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
         "request-as-worker failure was not explicit: {aliased_error:#}"
     );
 
-    sqlx::raw_sql("DROP POLICY ah_product_worker_global ON public.channels")
+    sqlx::raw_sql("DROP POLICY ah_worker_cross_org ON public.channels")
         .execute(&admin)
         .await
         .expect("remove one required worker policy");
@@ -1232,7 +1399,14 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
             && policy_error.to_string().contains("explicit ALL"),
         "missing worker policy failure was not explicit: {policy_error:#}"
     );
-    prepare_product_worker_fixture(&admin, &url, &names, true).await;
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("authoritative migration repairs missing exact worker policy");
 
     sqlx::raw_sql(&format!(
         "REVOKE SELECT ON TABLE public.start_token_uses FROM {}",
@@ -1256,7 +1430,14 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
         grant_error.to_string().contains("start_token_uses"),
         "missing worker grant failure was not explicit: {grant_error:#}"
     );
-    prepare_product_worker_fixture(&admin, &url, &names, true).await;
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("authoritative migration repairs missing exact direct grant");
 
     let dependencies = DefaultServerDependencies::new(distinct_worker_config(
         &names,
@@ -1325,12 +1506,66 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     for handle in &abort_handles {
         handle.abort();
     }
-    tokio::task::yield_now().await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    state.background_db.pool().close().await;
-    state.db.pool().close().await;
+    let request_close = state.db.pool().close();
+    let worker_close = state.background_db.pool().close();
+    tokio::join!(request_close, worker_close);
     drop(state);
     drop(admin);
+    drop_test_database(&admin_url, &dbname).await;
+    drop_test_roles(&admin_url, &names).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn real_hosted_bind_failure_structurally_shuts_down_owned_cell() {
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedbindfail_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+
+    pre_rename_migrator()
+        .run(&admin)
+        .await
+        .expect("prepare authentic pre-rename product catalog");
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::SchemaOnlyExpansion,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare product catalog and authoritative restricted-role policy");
+
+    let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve a listener that forces the production bind error path");
+    let occupied_addr = occupied.local_addr().expect("reserved listener address");
+    let mut config =
+        distinct_worker_config(&names, &request_url, Some(worker_url), &maintenance_url);
+    config.bind_addr = occupied_addr;
+
+    let server = Server::new(config)
+        .await
+        .expect("real-hosted server composes before the deliberate bind failure");
+    let bind_error = match server.bind().await {
+        Ok(_) => panic!("server unexpectedly bound over an occupied address"),
+        Err(error) => error,
+    };
+    assert!(
+        bind_error.to_string().contains("IO error"),
+        "occupied listener must surface the primary bind error: {bind_error}"
+    );
+    assert_no_restricted_backends(&admin, &names, "failed production bind").await;
+
+    drop(occupied);
+    teardown(&admin, &names).await;
+    admin.close().await;
     drop_test_database(&admin_url, &dbname).await;
     drop_test_roles(&admin_url, &names).await;
 }
@@ -1448,6 +1683,7 @@ async fn rest_server_forced_rls_bites_through_served_platform_router() {
     );
 
     drop(seed);
+    cell.shutdown().await.expect("hosted cell structured shutdown");
     teardown(&admin, &names).await;
 }
 
@@ -1468,7 +1704,7 @@ async fn rest_server_front_door_enforces_worker_contract() {
         .await
         .unwrap();
 
-    let (app, _cell) = boot_unified_app(&url, &names).await;
+    let (app, cell) = boot_unified_app(&url, &names).await;
 
     // (b1) Alias host → 308 redirect to the canonical origin.
     let alias = app
@@ -1575,6 +1811,7 @@ async fn rest_server_front_door_enforces_worker_contract() {
         credentialed.status()
     );
 
+    cell.shutdown().await.expect("hosted cell structured shutdown");
     teardown(&admin, &names).await;
 }
 
@@ -1608,6 +1845,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
         .expect("apply the exact pre-rename product manifest");
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
         platform_names: Some(names.clone()),
     })
@@ -1619,11 +1857,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
         .expect("exact pre-rename manifest must restart after schema-only preparation");
     let serving_url = test_support::prepare_request_login(&admin, &url, &names).await;
     let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
-    // Full product request-side RLS is intentionally deferred; install the exact
-    // worker policy/grant contract without forcing the remaining product tables
-    // in this broad WebUI compatibility test. The focused worker test above
-    // exercises the same 19 policies under FORCE RLS.
-    let worker_url = prepare_product_worker_fixture(&admin, &url, &names, false).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
     let browser_e2e = std::env::var_os("AHPR_BROWSER_E2E").is_some();
     if browser_e2e {
         let webui_dir = std::env::var("AH_WEBUI_DIR")
@@ -1803,6 +2037,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             serving_database_url: Some(serving_url),
             worker_database_url: Some(worker_url),
             maintenance_database_url: Some(maintenance_url),
+            org_context_signer: Some(test_support::org_context_signer_for_tests()),
             sso_secrets_kek: Some(test_sso_kek()),
             canonical_origin: None,
             front_door_origin_hosts: Vec::new(),
@@ -1865,8 +2100,13 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
     let bound = server.bind().await.expect("bind unified hosted server");
     let addr = bound.local_addr();
     let base = format!("http://{addr}");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
-        let _ = bound.serve().await;
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
     });
 
     let client = reqwest::Client::builder()
@@ -1876,29 +2116,18 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
 
     // `/api/v1/version` is a public agent-execution route: the front-door passes
     // `/api/*` through; the handler answers 200. It is NOT bounced.
-    let mut version_ok = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(resp) = client.get(format!("{base}/api/v1/version")).send().await {
-            // The front-door must not redirect an /api/* route.
-            assert!(
-                !resp.status().is_redirection(),
-                "/api/v1/version must not be redirected by the front-door"
-            );
-            if resp.status().is_success() {
-                version_ok = true;
-                break;
-            }
-        }
-        if tokio::time::Instant::now() > deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let version = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.get(format!("{base}/api/v1/version")).send(),
+    )
+    .await
+    .expect("version request timed out")
+    .expect("version request reaches the already-bound listener");
     assert!(
-        version_ok,
-        "the agent-execution `/api/v1/version` route must stay reachable on the unified hosted server",
+        !version.status().is_redirection(),
+        "/api/v1/version must not be redirected by the front-door"
     );
+    assert!(version.status().is_success());
 
     let unauthenticated_me = client
         .get(format!("{base}/api/v1/user/me"))
@@ -2925,9 +3154,12 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
         "the agent-execution /vm-sessions/launch route must still be mounted (reachable)",
     );
 
-    handle.abort();
-    let join_error = handle.await.expect_err("aborted hosted server task must report cancellation");
-    assert!(join_error.is_cancelled());
+    shutdown_tx.send(()).expect("signal production server shutdown");
+    handle
+        .await
+        .expect("hosted server task joins")
+        .expect("production structured shutdown succeeds");
+    assert_no_restricted_backends(&admin, &names, "normal production shutdown").await;
     teardown(&admin, &names).await;
     admin.close().await;
     drop_test_database(&admin_url, &dbname).await;

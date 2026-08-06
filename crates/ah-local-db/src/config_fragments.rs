@@ -30,11 +30,11 @@
 //! [`delete_fragment`]: ConfigFragmentsStore::delete_fragment
 
 use serde_json::Value as J;
-use sqlx::{AnyPool, Row};
+use sqlx::{Any, AnyPool, Row};
 
 use crate::Result;
-use crate::db_time::{backend_is_postgres, db_now};
-use crate::dialect::portable;
+use crate::db_time::db_now_conn;
+use crate::dialect::{portable, portable_conn};
 
 /// A database configuration **layer** — the position a fragment occupies in the
 /// cross-layer precedence order (Configuration.md §"Database layers"). Org and
@@ -131,12 +131,31 @@ pub struct NewConfigFragment {
 #[derive(Clone)]
 pub struct ConfigFragmentsStore<'a> {
     pool: &'a AnyPool,
+    database: Option<&'a crate::Database>,
 }
 
 impl<'a> ConfigFragmentsStore<'a> {
     /// Create a new store over the given pool.
     pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            database: None,
+        }
+    }
+
+    pub fn for_database(database: &'a crate::Database) -> Self {
+        Self {
+            pool: database.pool(),
+            database: Some(database),
+        }
+    }
+
+    async fn begin_operation(&self, org_id: &str) -> Result<sqlx::Transaction<'a, Any>> {
+        if let Some(database) = self.database {
+            database.begin_tenant_tx(org_id).await
+        } else {
+            Ok(self.pool.begin().await?)
+        }
     }
 
     /// The value placeholder for a JSON column, cast to `jsonb` on Postgres so a
@@ -144,12 +163,12 @@ impl<'a> ConfigFragmentsStore<'a> {
     /// SQLite (whose `document`/`enforced` columns are TEXT). The whole SQL is
     /// then routed through [`portable`] which renumbers every `?` (including the
     /// one inside `?::jsonb`) to `$n` on Postgres.
-    async fn json_placeholder(&self) -> Result<&'static str> {
-        Ok(if backend_is_postgres(self.pool).await? {
+    fn json_placeholder(conn: &mut sqlx::AnyConnection) -> &'static str {
+        if crate::db_time::conn_is_postgres(conn) {
             "?::jsonb"
         } else {
             "?"
-        })
+        }
     }
 
     /// Fetch a single named fragment by its full identity, if present.
@@ -160,10 +179,11 @@ impl<'a> ConfigFragmentsStore<'a> {
         scope_key: &str,
         fragment_name: &str,
     ) -> Result<Option<ConfigFragment>> {
+        let mut tx = self.begin_operation(org_id).await?;
         // Read the JSON columns back as text on both backends: `CAST(x AS TEXT)`
         // is a no-op on SQLite and the canonical jsonb→text render on Postgres.
-        let sql = portable(
-            self.pool,
+        let sql = portable_conn(
+            tx.as_mut(),
             "SELECT org_id, scope, scope_key, fragment_name, \
                     CAST(document AS TEXT) AS document, \
                     CAST(enforced AS TEXT) AS enforced, \
@@ -171,19 +191,17 @@ impl<'a> ConfigFragmentsStore<'a> {
              FROM config_fragments \
              WHERE org_id = ? AND scope = ? AND scope_key = ? AND fragment_name = ? \
              LIMIT 1",
-        )
-        .await?;
+        );
         let row = sqlx::query(&sql)
             .bind(org_id)
             .bind(scope.as_str())
             .bind(scope_key)
             .bind(fragment_name)
-            .fetch_optional(self.pool)
+            .fetch_optional(tx.as_mut())
             .await?;
-        match row {
-            Some(row) => Ok(Some(row_to_fragment(&row)?)),
-            None => Ok(None),
-        }
+        let fragment = row.as_ref().map(row_to_fragment).transpose()?;
+        tx.commit().await?;
+        Ok(fragment)
     }
 
     /// List every fragment for one layer `(org_id, scope, scope_key)`, ordered
@@ -196,8 +214,9 @@ impl<'a> ConfigFragmentsStore<'a> {
         scope: FragmentScope,
         scope_key: &str,
     ) -> Result<Vec<ConfigFragment>> {
-        let sql = portable(
-            self.pool,
+        let mut tx = self.begin_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             "SELECT org_id, scope, scope_key, fragment_name, \
                     CAST(document AS TEXT) AS document, \
                     CAST(enforced AS TEXT) AS enforced, \
@@ -205,15 +224,16 @@ impl<'a> ConfigFragmentsStore<'a> {
              FROM config_fragments \
              WHERE org_id = ? AND scope = ? AND scope_key = ? \
              ORDER BY fragment_name",
-        )
-        .await?;
+        );
         let rows = sqlx::query(&sql)
             .bind(org_id)
             .bind(scope.as_str())
             .bind(scope_key)
-            .fetch_all(self.pool)
+            .fetch_all(tx.as_mut())
             .await?;
-        rows.iter().map(row_to_fragment).collect()
+        let fragments = rows.iter().map(row_to_fragment).collect::<Result<Vec<_>>>()?;
+        tx.commit().await?;
+        Ok(fragments)
     }
 
     /// List every distinct `org_id` that has a fragment named `fragment_name` at
@@ -249,8 +269,9 @@ impl<'a> ConfigFragmentsStore<'a> {
     /// `updated_at` refreshed; the identity `(org_id, scope, scope_key,
     /// fragment_name)` is preserved.
     pub async fn upsert_fragment(&self, org_id: &str, frag: &NewConfigFragment) -> Result<()> {
-        let now = db_now(self.pool).await?;
-        let ph = self.json_placeholder().await?;
+        let mut tx = self.begin_operation(org_id).await?;
+        let now = db_now_conn(tx.as_mut()).await?;
+        let ph = Self::json_placeholder(tx.as_mut());
         let document = serde_json::to_string(&frag.document)
             .map_err(|e| crate::Error::generic(format!("serialize fragment document: {e}")))?;
         let enforced = serde_json::to_string(&frag.enforced)
@@ -258,8 +279,8 @@ impl<'a> ConfigFragmentsStore<'a> {
 
         // EXCLUDED references the values proposed for insert, so each JSON value
         // is bound exactly once. version starts at 1 and increments on conflict.
-        let sql = portable(
-            self.pool,
+        let sql = portable_conn(
+            tx.as_mut(),
             &format!(
                 "INSERT INTO config_fragments \
                     (org_id, scope, scope_key, fragment_name, document, enforced, \
@@ -272,8 +293,7 @@ impl<'a> ConfigFragmentsStore<'a> {
                     updated_by = EXCLUDED.updated_by, \
                     updated_at = EXCLUDED.updated_at"
             ),
-        )
-        .await?;
+        );
         sqlx::query(&sql)
             .bind(org_id)
             .bind(frag.scope.as_str())
@@ -283,8 +303,9 @@ impl<'a> ConfigFragmentsStore<'a> {
             .bind(&enforced)
             .bind(&frag.updated_by)
             .bind(&now)
-            .execute(self.pool)
+            .execute(tx.as_mut())
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -297,20 +318,22 @@ impl<'a> ConfigFragmentsStore<'a> {
         scope_key: &str,
         fragment_name: &str,
     ) -> Result<bool> {
-        let sql = portable(
-            self.pool,
+        let mut tx = self.begin_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             "DELETE FROM config_fragments \
              WHERE org_id = ? AND scope = ? AND scope_key = ? AND fragment_name = ?",
-        )
-        .await?;
+        );
         let result = sqlx::query(&sql)
             .bind(org_id)
             .bind(scope.as_str())
             .bind(scope_key)
             .bind(fragment_name)
-            .execute(self.pool)
+            .execute(tx.as_mut())
             .await?;
-        Ok(result.rows_affected() > 0)
+        let deleted = result.rows_affected() > 0;
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     /// Assemble a database layer's **effective document**: the

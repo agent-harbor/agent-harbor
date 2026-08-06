@@ -2432,6 +2432,10 @@ pub struct AppState {
     /// from `telegram_bindings` in M6.
     pub chat_bindings: Arc<ah_bot_manager::ChatBindingStore>,
 
+    /// Cross-tenant inbound-dispatcher binding store backed by the restricted
+    /// worker database role. Never use this from authenticated REST handlers.
+    pub background_chat_bindings: Arc<ah_bot_manager::ChatBindingStore>,
+
     /// M7 (Telegram-Chat initiative) — Slice 1: per-room workspace
     /// pinning store.  Backs the group-room dispatcher path
     /// (`channel_inbound.rs::handle_group_inbound`) and the
@@ -2439,6 +2443,10 @@ pub struct AppState {
     /// `(channel_type, platform_chat_id)` with at most one active row
     /// per room.
     pub chat_room_bindings: Arc<ah_bot_manager::ChatRoomBindingStore>,
+
+    /// Cross-tenant inbound-dispatcher room store backed by the restricted
+    /// worker database role. Never use this from authenticated REST handlers.
+    pub background_chat_room_bindings: Arc<ah_bot_manager::ChatRoomBindingStore>,
 
     /// M7 (Telegram-Chat initiative) — Slice 1: workspace-level access
     /// check, called at `/connect <token>` consume time to re-verify

@@ -270,7 +270,9 @@ async fn spawn_m2_server_with_recordings_dir(
         platform_telegram_client: m2_state_for_test.0.clone(),
 
         chat_bindings: m2_state_for_test.1.clone(),
+        background_chat_bindings: m2_state_for_test.1.clone(),
         chat_room_bindings: chat_room_bindings_for_test.clone(),
+        background_chat_room_bindings: chat_room_bindings_for_test.clone(),
         chat_workspace_access: None,
         chat_workspace_list: None,
         chat_picker_state: ah_rest_server::channel_inbound::PickerState::new(),

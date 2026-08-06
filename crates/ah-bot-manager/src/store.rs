@@ -17,12 +17,12 @@
 //! that decrypts plaintext, and it's intended to be called only by the
 //! per-bot supervisor worker at startup (and by audited admin tooling).
 
-use ah_local_db::dialect::portable;
+use ah_local_db::dialect::portable_conn;
 use ah_local_db::{Database, TenantContext};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{Any, AnyConnection, Row};
 use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -390,12 +390,57 @@ pub struct ChannelStats {
 pub struct DbChannelStore {
     db: Arc<Database>,
     dek_manager: Arc<TenantDataKeyManager>,
+    request_scoped: bool,
 }
 
 impl DbChannelStore {
     /// Construct a new store.
     pub fn new(db: Arc<Database>, dek_manager: Arc<TenantDataKeyManager>) -> Self {
-        Self { db, dek_manager }
+        Self {
+            db,
+            dek_manager,
+            request_scoped: false,
+        }
+    }
+
+    /// Construct the request-side channel store. Every tenant operation is
+    /// established through the authenticated org-context provider.
+    pub fn for_database(db: Arc<Database>, dek_manager: Arc<TenantDataKeyManager>) -> Self {
+        Self {
+            db,
+            dek_manager,
+            request_scoped: true,
+        }
+    }
+
+    /// Construct the explicitly background-scoped supervisor store.
+    pub fn for_background_database(
+        db: Arc<Database>,
+        dek_manager: Arc<TenantDataKeyManager>,
+    ) -> Self {
+        Self::new(db, dek_manager)
+    }
+
+    async fn begin_tenant_operation(
+        &self,
+        tenant: &TenantContext,
+    ) -> Result<sqlx::Transaction<'_, Any>, ChannelStoreError> {
+        if self.request_scoped {
+            Ok(self.db.begin_tenant_tx(tenant.org_id().as_str()).await?)
+        } else {
+            Ok(self.db.pool().begin().await?)
+        }
+    }
+
+    async fn begin_worker_operation(
+        &self,
+    ) -> Result<sqlx::Transaction<'_, Any>, ChannelStoreError> {
+        if self.request_scoped {
+            return Err(ChannelStoreError::Manager(BotManagerError::other(
+                "cross-tenant channel lookup refused on request-scoped store",
+            )));
+        }
+        Ok(self.db.pool().begin().await?)
     }
 
     /// Mask a plaintext token the same way the REST handler does.
@@ -411,13 +456,14 @@ impl DbChannelStore {
         }
     }
 
-    async fn fetch_masked(
+    async fn fetch_masked_in_tx(
         &self,
+        conn: &mut AnyConnection,
         tenant: &TenantContext,
         id: &str,
     ) -> Result<Option<MaskedChannel>, ChannelStoreError> {
-        let sql = portable(
-            self.db.pool(),
+        let sql = portable_conn(
+            conn,
             r#"
             SELECT id, channel_type, chat_id, purpose, status, agent,
                    workspace_path, model, config_json, created_at, updated_at,
@@ -426,25 +472,25 @@ impl DbChannelStore {
             FROM channels
             WHERE id = ? AND org_id = ?
             "#,
-        )
-        .await?;
+        );
         let row = sqlx::query(&sql)
             .bind(id)
             .bind(tenant.org_id().as_str())
-            .fetch_optional(self.db.pool())
+            .fetch_optional(&mut *conn)
             .await?;
 
         let Some(row) = row else { return Ok(None) };
         let record = Self::row_to_record(&row)?;
-        let token_masked = self.compute_masked_token(tenant, &record.id).await?;
+        let token_masked = self.compute_masked_token_in_tx(conn, tenant, &record.id).await?;
         Ok(Some(MaskedChannel {
             record,
             token_masked,
         }))
     }
 
-    async fn compute_masked_token(
+    async fn compute_masked_token_in_tx(
         &self,
+        conn: &mut AnyConnection,
         tenant: &TenantContext,
         id: &str,
     ) -> Result<String, ChannelStoreError> {
@@ -453,7 +499,7 @@ impl DbChannelStore {
         // trivial for operators to confirm "yes that's the right bot" via
         // the manager UI without ever exposing the plaintext to network
         // serialization.
-        match self.reveal_token_inner(tenant, id).await? {
+        match self.reveal_token_in_tx(conn, tenant, id).await? {
             Some(plaintext) => Ok(Self::mask_token(&plaintext)),
             None => Ok(String::new()),
         }
@@ -492,30 +538,33 @@ impl DbChannelStore {
         })
     }
 
-    async fn reveal_token_inner(
+    async fn reveal_token_in_tx(
         &self,
+        conn: &mut AnyConnection,
         tenant: &TenantContext,
         id: &str,
     ) -> Result<Option<String>, ChannelStoreError> {
-        let sql = portable(
-            self.db.pool(),
+        let sql = portable_conn(
+            conn,
             r#"
             SELECT nonce, ciphertext
             FROM channel_secrets
             WHERE channel_id = ? AND org_id = ?
             "#,
-        )
-        .await?;
+        );
         let row = sqlx::query(&sql)
             .bind(id)
             .bind(tenant.org_id().as_str())
-            .fetch_optional(self.db.pool())
+            .fetch_optional(&mut *conn)
             .await?;
         let Some(row) = row else { return Ok(None) };
         let nonce: Vec<u8> = row.try_get("nonce")?;
         let ciphertext: Vec<u8> = row.try_get("ciphertext")?;
         let wrapped = crate::cipher::WrappedSecret { nonce, ciphertext };
-        let plaintext = self.dek_manager.decrypt_for_tenant(tenant, &wrapped).await?;
+        let plaintext = self
+            .dek_manager
+            .decrypt_for_tenant_in_tx(conn, tenant.org_id().as_str(), &wrapped)
+            .await?;
         let s = String::from_utf8(plaintext).map_err(|e| {
             ChannelStoreError::Manager(BotManagerError::other(format!(
                 "channel_secrets row for {id} is not valid UTF-8: {e}"
@@ -540,10 +589,11 @@ impl ChannelStore for DbChannelStore {
         let id = params.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let now = Utc::now().to_rfc3339();
         let config_json = serde_json::to_string(&params.config)?;
+        let mut tx = self.begin_tenant_operation(tenant).await?;
 
         let transport = params.transport.clone().unwrap_or_else(|| "long_poll".to_string());
-        let sql = portable(
-            self.db.pool(),
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             INSERT INTO channels
                 (id, org_id, channel_type, chat_id, purpose, status,
@@ -551,8 +601,7 @@ impl ChannelStore for DbChannelStore {
                  created_at, updated_at, transport, production)
             VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
-        )
-        .await?;
+        );
         sqlx::query(&sql)
             .bind(&id)
             .bind(tenant.org_id().as_str())
@@ -567,18 +616,21 @@ impl ChannelStore for DbChannelStore {
             .bind(&now)
             .bind(&transport)
             .bind(if params.production { 1i64 } else { 0i64 })
-            .execute(self.db.pool())
+            .execute(tx.as_mut())
             .await?;
 
         if let Some(plaintext) = params.token.as_deref() {
-            self.set_token(tenant, &id, Some(plaintext)).await?;
+            self.set_token_in_tx(tx.as_mut(), tenant, &id, Some(plaintext)).await?;
         }
 
-        self.fetch_masked(tenant, &id).await?.ok_or_else(|| {
-            ChannelStoreError::Manager(BotManagerError::other(format!(
-                "create: channel {id} not visible after INSERT"
-            )))
-        })
+        let channel =
+            self.fetch_masked_in_tx(tx.as_mut(), tenant, &id).await?.ok_or_else(|| {
+                ChannelStoreError::Manager(BotManagerError::other(format!(
+                    "create: channel {id} not visible after INSERT"
+                )))
+            })?;
+        tx.commit().await?;
+        Ok(channel)
     }
 
     async fn get(
@@ -586,12 +638,16 @@ impl ChannelStore for DbChannelStore {
         tenant: &TenantContext,
         id: &str,
     ) -> Result<Option<MaskedChannel>, ChannelStoreError> {
-        self.fetch_masked(tenant, id).await
+        let mut tx = self.begin_tenant_operation(tenant).await?;
+        let channel = self.fetch_masked_in_tx(tx.as_mut(), tenant, id).await?;
+        tx.commit().await?;
+        Ok(channel)
     }
 
     async fn list(&self, tenant: &TenantContext) -> Result<Vec<MaskedChannel>, ChannelStoreError> {
-        let sql = portable(
-            self.db.pool(),
+        let mut tx = self.begin_tenant_operation(tenant).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             SELECT id, channel_type, chat_id, purpose, status, agent,
                    workspace_path, model, config_json, created_at, updated_at,
@@ -601,22 +657,20 @@ impl ChannelStore for DbChannelStore {
             WHERE org_id = ?
             ORDER BY created_at ASC, id ASC
             "#,
-        )
-        .await?;
-        let rows = sqlx::query(&sql)
-            .bind(tenant.org_id().as_str())
-            .fetch_all(self.db.pool())
-            .await?;
+        );
+        let rows = sqlx::query(&sql).bind(tenant.org_id().as_str()).fetch_all(tx.as_mut()).await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows.iter() {
             let record = Self::row_to_record(row)?;
-            let token_masked = self.compute_masked_token(tenant, &record.id).await?;
+            let token_masked =
+                self.compute_masked_token_in_tx(tx.as_mut(), tenant, &record.id).await?;
             out.push(MaskedChannel {
                 record,
                 token_masked,
             });
         }
+        tx.commit().await?;
         Ok(out)
     }
 
@@ -628,8 +682,9 @@ impl ChannelStore for DbChannelStore {
     ) -> Result<MaskedChannel, ChannelStoreError> {
         // Load the existing row so we can merge `config_merge` and only
         // overwrite the columns the caller mentioned.
+        let mut tx = self.begin_tenant_operation(tenant).await?;
         let existing = self
-            .fetch_masked(tenant, id)
+            .fetch_masked_in_tx(tx.as_mut(), tenant, id)
             .await?
             .ok_or_else(|| ChannelStoreError::NotFound(id.to_string()))?
             .record;
@@ -653,8 +708,8 @@ impl ChannelStore for DbChannelStore {
         let config_json = serde_json::to_string(&merged_config)?;
 
         let now = Utc::now().to_rfc3339();
-        let sql = portable(
-            self.db.pool(),
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             UPDATE channels
             SET channel_type = ?,
@@ -672,8 +727,7 @@ impl ChannelStore for DbChannelStore {
                 production = ?
             WHERE id = ? AND org_id = ?
             "#,
-        )
-        .await?;
+        );
         sqlx::query(&sql)
             .bind(&channel_type)
             .bind(&chat_id)
@@ -690,14 +744,16 @@ impl ChannelStore for DbChannelStore {
             .bind(if production { 1i64 } else { 0i64 })
             .bind(id)
             .bind(tenant.org_id().as_str())
-            .execute(self.db.pool())
+            .execute(tx.as_mut())
             .await?;
 
-        self.fetch_masked(tenant, id).await?.ok_or_else(|| {
+        let channel = self.fetch_masked_in_tx(tx.as_mut(), tenant, id).await?.ok_or_else(|| {
             ChannelStoreError::Manager(BotManagerError::other(format!(
                 "update: channel {id} vanished after UPDATE"
             )))
-        })
+        })?;
+        tx.commit().await?;
+        Ok(channel)
     }
 
     async fn delete(&self, tenant: &TenantContext, id: &str) -> Result<(), ChannelStoreError> {
@@ -705,30 +761,30 @@ impl ChannelStore for DbChannelStore {
         // for SQLite when foreign_keys=ON.  We DELETE the secret row
         // explicitly as well to keep behaviour consistent across backends
         // and across PRAGMA states.
-        let delete_secret_sql = portable(
-            self.db.pool(),
+        let mut tx = self.begin_tenant_operation(tenant).await?;
+        let delete_secret_sql = portable_conn(
+            tx.as_mut(),
             "DELETE FROM channel_secrets WHERE channel_id = ? AND org_id = ?",
-        )
-        .await?;
+        );
         sqlx::query(&delete_secret_sql)
             .bind(id)
             .bind(tenant.org_id().as_str())
-            .execute(self.db.pool())
+            .execute(tx.as_mut())
             .await?;
 
-        let delete_channel_sql = portable(
-            self.db.pool(),
+        let delete_channel_sql = portable_conn(
+            tx.as_mut(),
             "DELETE FROM channels WHERE id = ? AND org_id = ?",
-        )
-        .await?;
+        );
         let result = sqlx::query(&delete_channel_sql)
             .bind(id)
             .bind(tenant.org_id().as_str())
-            .execute(self.db.pool())
+            .execute(tx.as_mut())
             .await?;
         if result.rows_affected() == 0 {
             return Err(ChannelStoreError::NotFound(id.to_string()));
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -738,63 +794,9 @@ impl ChannelStore for DbChannelStore {
         id: &str,
         plaintext: Option<&str>,
     ) -> Result<(), ChannelStoreError> {
-        // Confirm the channel exists in this tenant before touching the secret.
-        let exists_sql = portable(
-            self.db.pool(),
-            "SELECT COUNT(*) FROM channels WHERE id = ? AND org_id = ?",
-        )
-        .await?;
-        let exists: (i64,) = sqlx::query_as(&exists_sql)
-            .bind(id)
-            .bind(tenant.org_id().as_str())
-            .fetch_one(self.db.pool())
-            .await?;
-        if exists.0 == 0 {
-            return Err(ChannelStoreError::NotFound(id.to_string()));
-        }
-
-        match plaintext {
-            None => {
-                let sql = portable(
-                    self.db.pool(),
-                    "DELETE FROM channel_secrets WHERE channel_id = ? AND org_id = ?",
-                )
-                .await?;
-                sqlx::query(&sql)
-                    .bind(id)
-                    .bind(tenant.org_id().as_str())
-                    .execute(self.db.pool())
-                    .await?;
-            }
-            Some(pt) => {
-                let wrapped = self.dek_manager.encrypt_for_tenant(tenant, pt.as_bytes()).await?;
-                let now = Utc::now().to_rfc3339();
-                // UPSERT-style: SQLite + Postgres both support
-                // ON CONFLICT DO UPDATE for this purpose.
-                let sql = portable(
-                    self.db.pool(),
-                    r#"
-                    INSERT INTO channel_secrets
-                        (channel_id, org_id, nonce, ciphertext, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(channel_id) DO UPDATE SET
-                        nonce = excluded.nonce,
-                        ciphertext = excluded.ciphertext,
-                        updated_at = excluded.updated_at
-                    "#,
-                )
-                .await?;
-                sqlx::query(&sql)
-                    .bind(id)
-                    .bind(tenant.org_id().as_str())
-                    .bind(&wrapped.nonce)
-                    .bind(&wrapped.ciphertext)
-                    .bind(&now)
-                    .bind(&now)
-                    .execute(self.db.pool())
-                    .await?;
-            }
-        }
+        let mut tx = self.begin_tenant_operation(tenant).await?;
+        self.set_token_in_tx(tx.as_mut(), tenant, id, plaintext).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -803,12 +805,16 @@ impl ChannelStore for DbChannelStore {
         tenant: &TenantContext,
         id: &str,
     ) -> Result<Option<String>, ChannelStoreError> {
-        self.reveal_token_inner(tenant, id).await
+        let mut tx = self.begin_tenant_operation(tenant).await?;
+        let plaintext = self.reveal_token_in_tx(tx.as_mut(), tenant, id).await?;
+        tx.commit().await?;
+        Ok(plaintext)
     }
 
     async fn list_for_supervisor(&self) -> Result<Vec<SupervisorChannelRow>, ChannelStoreError> {
-        let sql = portable(
-            self.db.pool(),
+        let mut tx = self.begin_worker_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             SELECT id, org_id, channel_type, chat_id, purpose, status, agent,
                    workspace_path, model, config_json,
@@ -817,9 +823,8 @@ impl ChannelStore for DbChannelStore {
             WHERE status = 'active'
             ORDER BY created_at ASC, id ASC
             "#,
-        )
-        .await?;
-        let rows = sqlx::query(&sql).fetch_all(self.db.pool()).await?;
+        );
+        let rows = sqlx::query(&sql).fetch_all(tx.as_mut()).await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows.iter() {
@@ -849,6 +854,7 @@ impl ChannelStore for DbChannelStore {
                 production,
             });
         }
+        tx.commit().await?;
         Ok(out)
     }
 
@@ -858,9 +864,10 @@ impl ChannelStore for DbChannelStore {
         id: &str,
         reason: &str,
     ) -> Result<(), ChannelStoreError> {
+        let mut tx = self.begin_tenant_operation(tenant).await?;
         let now = Utc::now().to_rfc3339();
-        let sql = portable(
-            self.db.pool(),
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             UPDATE channels
             SET last_error = ?,
@@ -868,19 +875,19 @@ impl ChannelStore for DbChannelStore {
                 updated_at = ?
             WHERE id = ? AND org_id = ?
             "#,
-        )
-        .await?;
+        );
         let result = sqlx::query(&sql)
             .bind(reason)
             .bind(&now)
             .bind(&now)
             .bind(id)
             .bind(tenant.org_id().as_str())
-            .execute(self.db.pool())
+            .execute(tx.as_mut())
             .await?;
         if result.rows_affected() == 0 {
             return Err(ChannelStoreError::NotFound(id.to_string()));
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -888,23 +895,21 @@ impl ChannelStore for DbChannelStore {
         &self,
         tenant: &TenantContext,
     ) -> Result<u32, ChannelStoreError> {
-        // Branded = telegram + NOT(purpose = 'platform').  NULL purpose
-        // (rare; legacy rows that pre-date the column) is treated as
-        // "branded" so it counts toward the cap — fail-closed.
-        let sql = portable(
-            self.db.pool(),
+        let mut tx = self.begin_tenant_operation(tenant).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             SELECT COUNT(*) FROM channels
             WHERE org_id = ?
               AND channel_type = 'telegram'
               AND (purpose IS NULL OR purpose != 'platform')
             "#,
-        )
-        .await?;
+        );
         let count: (i64,) = sqlx::query_as(&sql)
             .bind(tenant.org_id().as_str())
-            .fetch_one(self.db.pool())
+            .fetch_one(tx.as_mut())
             .await?;
+        tx.commit().await?;
         Ok(count.0.max(0) as u32)
     }
 
@@ -915,8 +920,9 @@ impl ChannelStore for DbChannelStore {
         if secret.is_empty() {
             return Ok(None);
         }
-        let sql = portable(
-            self.db.pool(),
+        let mut tx = self.begin_worker_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             SELECT id, org_id, channel_type, chat_id, purpose, status, agent,
                    workspace_path, model, config_json,
@@ -924,10 +930,12 @@ impl ChannelStore for DbChannelStore {
             FROM channels
             WHERE webhook_secret = ?
             "#,
-        )
-        .await?;
-        let row = sqlx::query(&sql).bind(secret).fetch_optional(self.db.pool()).await?;
-        let Some(row) = row else { return Ok(None) };
+        );
+        let row = sqlx::query(&sql).bind(secret).fetch_optional(tx.as_mut()).await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
         let config_json: String = row.try_get("config_json")?;
         let config: HashMap<String, String> = if config_json.is_empty() {
             HashMap::new()
@@ -937,7 +945,7 @@ impl ChannelStore for DbChannelStore {
         let production = row.try_get::<bool, _>("production").unwrap_or_else(|_| {
             row.try_get::<i64, _>("production").map(|n| n != 0).unwrap_or(false)
         });
-        Ok(Some(SupervisorChannelRow {
+        let channel = SupervisorChannelRow {
             id: row.try_get("id")?,
             org_id: row.try_get("org_id")?,
             channel_type: row.try_get("channel_type")?,
@@ -952,7 +960,9 @@ impl ChannelStore for DbChannelStore {
             webhook_secret: row.try_get("webhook_secret")?,
             webhook_url: row.try_get("webhook_url")?,
             production,
-        }))
+        };
+        tx.commit().await?;
+        Ok(Some(channel))
     }
 
     async fn list_stats(
@@ -960,19 +970,17 @@ impl ChannelStore for DbChannelStore {
         tenant: &TenantContext,
     ) -> Result<Vec<ChannelStats>, ChannelStoreError> {
         let org_id = tenant.org_id().as_str();
-        // Step 1: load every channel row for the tenant with the
-        // metadata needed by the observability surface.
-        let sql = portable(
-            self.db.pool(),
+        let mut tx = self.begin_tenant_operation(tenant).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             SELECT id, org_id, channel_type, status, last_error, last_error_at
             FROM channels
             WHERE org_id = ?
             ORDER BY created_at ASC, id ASC
             "#,
-        )
-        .await?;
-        let rows = sqlx::query(&sql).bind(org_id).fetch_all(self.db.pool()).await?;
+        );
+        let rows = sqlx::query(&sql).bind(org_id).fetch_all(tx.as_mut()).await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows.iter() {
@@ -982,23 +990,18 @@ impl ChannelStore for DbChannelStore {
             let last_error: Option<String> = row.try_get("last_error").ok();
             let last_error_at: Option<String> = row.try_get("last_error_at").ok();
 
-            // Step 2: roll up per-channel message counts and the latest
-            // message timestamp.  Scoped by (org_id, channel_type) so
-            // each row's stats reflect what the dispatcher persisted via
-            // ChannelMessageStore for that channel transport.
-            let agg_sql = portable(
-                self.db.pool(),
+            let agg_sql = portable_conn(
+                tx.as_mut(),
                 r#"
                 SELECT COUNT(*) AS msg_count, MAX(timestamp) AS last_ts
                 FROM channel_messages
                 WHERE org_id = ? AND channel_type = ?
                 "#,
-            )
-            .await?;
+            );
             let agg = sqlx::query(&agg_sql)
                 .bind(org_id)
                 .bind(&channel_type)
-                .fetch_one(self.db.pool())
+                .fetch_one(tx.as_mut())
                 .await?;
             let message_count: i64 = agg.try_get("msg_count").unwrap_or(0);
             let last_message_at: Option<i64> = agg.try_get("last_ts").ok();
@@ -1014,7 +1017,77 @@ impl ChannelStore for DbChannelStore {
                 last_error_at,
             });
         }
+        tx.commit().await?;
         Ok(out)
+    }
+}
+
+impl DbChannelStore {
+    async fn set_token_in_tx(
+        &self,
+        conn: &mut AnyConnection,
+        tenant: &TenantContext,
+        id: &str,
+        plaintext: Option<&str>,
+    ) -> Result<(), ChannelStoreError> {
+        // Confirm the channel exists in this tenant before touching the secret.
+        let exists_sql = portable_conn(
+            conn,
+            "SELECT COUNT(*) FROM channels WHERE id = ? AND org_id = ?",
+        );
+        let exists: (i64,) = sqlx::query_as(&exists_sql)
+            .bind(id)
+            .bind(tenant.org_id().as_str())
+            .fetch_one(&mut *conn)
+            .await?;
+        if exists.0 == 0 {
+            return Err(ChannelStoreError::NotFound(id.to_string()));
+        }
+
+        match plaintext {
+            None => {
+                let sql = portable_conn(
+                    conn,
+                    "DELETE FROM channel_secrets WHERE channel_id = ? AND org_id = ?",
+                );
+                sqlx::query(&sql)
+                    .bind(id)
+                    .bind(tenant.org_id().as_str())
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            Some(pt) => {
+                let wrapped = self
+                    .dek_manager
+                    .encrypt_for_tenant_in_tx(conn, tenant.org_id().as_str(), pt.as_bytes())
+                    .await?;
+                let now = Utc::now().to_rfc3339();
+                // UPSERT-style: SQLite + Postgres both support
+                // ON CONFLICT DO UPDATE for this purpose.
+                let sql = portable_conn(
+                    conn,
+                    r#"
+                    INSERT INTO channel_secrets
+                        (channel_id, org_id, nonce, ciphertext, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(channel_id) DO UPDATE SET
+                        nonce = excluded.nonce,
+                        ciphertext = excluded.ciphertext,
+                        updated_at = excluded.updated_at
+                    "#,
+                );
+                sqlx::query(&sql)
+                    .bind(id)
+                    .bind(tenant.org_id().as_str())
+                    .bind(&wrapped.nonce)
+                    .bind(&wrapped.ciphertext)
+                    .bind(&now)
+                    .bind(&now)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1023,6 +1096,7 @@ mod tests {
     use super::*;
     use crate::TokenCipher;
     use ah_local_db::TenantId;
+    use ah_local_db::dialect::portable;
 
     async fn fresh_store() -> (DbChannelStore, Arc<TenantDataKeyManager>, Arc<Database>) {
         let db = Arc::new(Database::open_in_memory().await.expect("open db"));

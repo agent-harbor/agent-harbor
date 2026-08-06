@@ -762,9 +762,13 @@ version = "0.4.0"
 dependencies = [
  "ah-domain-types",
  "ah-local-db",
+ "ah-migrate",
+ "ah-platform-api",
  "anyhow",
  "argon2",
+ "async-trait",
  "axum 0.7.9",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "hex",
@@ -2493,6 +2497,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "hex",
+ "hmac",
  "http-body-util",
  "jsonwebtoken 9.3.1",
  "lettre",
@@ -2508,6 +2513,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "url",
  "uuid",
 ]
 

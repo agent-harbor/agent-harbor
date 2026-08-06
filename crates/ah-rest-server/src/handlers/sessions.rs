@@ -1197,7 +1197,7 @@ pub(crate) async fn require_tenant_session(
         // the placeholder.
         let db_workspace_path = {
             use ah_local_db::models::SessionStore as DbSessionStore;
-            DbSessionStore::new(state.db.pool(), tenant_ctx)
+            DbSessionStore::for_database(state.db.as_ref(), tenant_ctx)
                 .get(session_id)
                 .await
                 .ok()
@@ -1215,6 +1215,28 @@ pub(crate) async fn require_tenant_session(
     }
 
     Err(ServerError::SessionNotFound(session_id.to_string()))
+}
+
+/// Resolve an executor route after the caller has already established that
+/// `tenant_ctx` owns `session_id` through [`require_tenant_session`].
+///
+/// Older in-memory routers do not carry route-level tenant metadata. Their
+/// route is still safe to use here because the session row is the authority.
+/// A router that does carry ownership metadata never gets the legacy fallback,
+/// so a conflicting or foreign binding remains fail-closed.
+async fn route_verified_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> Option<crate::executor_routing::ExecutorRoute> {
+    let router = state.executor_session_router.as_ref()?;
+    if let Some(route) = router.route_session_for_tenant(tenant_ctx, session_id).await {
+        return Some(route);
+    }
+    if router.route_tenant_id(session_id).await.is_some() {
+        return None;
+    }
+    router.route_session(session_id).await
 }
 
 async fn require_tenant_parent_sessions(
@@ -2692,7 +2714,7 @@ pub async fn create_session(
     }
 
     if let Some(task_id) = task_id.as_ref() {
-        let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+        let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
         if task_store
             .get(&TaskId(task_id.clone()))
             .await
@@ -2709,8 +2731,8 @@ pub async fn create_session(
     // Create the session record using the tenant context from the request.
     // Org-Team OT4: stamp the active team so team-scoped dashboards can filter
     // this session; `team = None` leaves it org-level.
-    let session_store =
-        DbSessionStore::new(state.db.pool(), &tenant_ctx).with_team(team_ctx.team().cloned());
+    let session_store = DbSessionStore::for_database(state.db.as_ref(), &tenant_ctx)
+        .with_team(team_ctx.team().cloned());
 
     // Serialize sandbox config alongside runtime config for later retrieval.
     // We use a wrapper structure that includes both runtime and sandbox configs.
@@ -2796,7 +2818,7 @@ pub async fn create_session(
 
     // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
     // This record is required by the TaskExecutor to get the prompt and other launch params.
-    let task_store = TaskLaunchParamsStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_launch_params = TaskLaunchParamsRecord {
         id: 0, // Will be set by database
         session_id: session_id.clone(),
@@ -3476,7 +3498,7 @@ async fn create_session_branch_from_request(
         fleet_assignment: None,
     };
 
-    let db_session_store = DbSessionStore::new(state.db.pool(), tenant_ctx);
+    let db_session_store = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx);
     let parent_record = db_session_store
         .get(parent_session_id)
         .await?
@@ -4195,13 +4217,11 @@ async fn get_session_diff_scoped(
     // or `Some(Local)` both fall through to the existing local-only
     // implementation; `Some(Executor)` either dispatches the RPC or
     // surfaces the `executor_unreachable` 503.
-    if let Some(router) = state.executor_session_router.as_ref() {
-        if let Some(route) = router.route_session(&session_id).await {
-            if let Some(response) =
-                try_dispatch_session_diff(state, &session_id, &route, policy).await?
-            {
-                return Ok(response);
-            }
+    if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
+        if let Some(response) =
+            try_dispatch_session_diff(state, &session_id, &route, policy).await?
+        {
+            return Ok(response);
         }
     }
 
@@ -4540,13 +4560,11 @@ async fn list_session_files_scoped(
 ) -> ServerResult<Response> {
     require_tenant_session(state, tenant_ctx, &session_id).await?;
     if query.snapshot_id.is_none() {
-        if let Some(router) = state.executor_session_router.as_ref() {
-            if let Some(route) = router.route_session(&session_id).await {
-                if let Some(response) =
-                    try_dispatch_session_files(state, &session_id, &route, &query).await?
-                {
-                    return Ok(redacted_json_response(response, policy));
-                }
+        if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
+            if let Some(response) =
+                try_dispatch_session_files(state, &session_id, &route, &query).await?
+            {
+                return Ok(redacted_json_response(response, policy));
             }
         }
     }
@@ -4956,14 +4974,12 @@ pub async fn get_session_file_metadata(
     let requested_path = normalize_session_request_path(&path)?;
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     if query.snapshot_id.is_none() {
-        if let Some(router) = state.executor_session_router.as_ref() {
-            if let Some(route) = router.route_session(&session_id).await {
-                if let Some(metadata) =
-                    try_dispatch_session_file_metadata(&state, &session_id, &requested_path, &route)
-                        .await?
-                {
-                    return Ok(Json(metadata));
-                }
+        if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
+            if let Some(metadata) =
+                try_dispatch_session_file_metadata(&state, &session_id, &requested_path, &route)
+                    .await?
+            {
+                return Ok(Json(metadata));
             }
         }
     }
@@ -5086,19 +5102,17 @@ async fn read_session_file_content_scoped(
     // AgentFS snapshot path below, which IS redacted — an un-redacted body never
     // reaches an external audience.
     if query.snapshot_id.is_none() && policy == RedactionPolicy::None {
-        if let Some(router) = state.executor_session_router.as_ref() {
-            if let Some(route) = router.route_session(&session_id).await {
-                if let Some(response) = try_dispatch_session_file_content(
-                    state,
-                    &session_id,
-                    &requested_path,
-                    &route,
-                    headers.clone(),
-                )
-                .await?
-                {
-                    return Ok(response);
-                }
+        if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
+            if let Some(response) = try_dispatch_session_file_content(
+                state,
+                &session_id,
+                &requested_path,
+                &route,
+                headers.clone(),
+            )
+            .await?
+            {
+                return Ok(response);
             }
         }
     }
@@ -5182,19 +5196,12 @@ async fn get_session_file_diff_scoped(
     let requested_path = normalize_session_request_path(&path)?;
     require_tenant_session(state, tenant_ctx, &session_id).await?;
     if query.snapshot_id.is_none() {
-        if let Some(router) = state.executor_session_router.as_ref() {
-            if let Some(route) = router.route_session(&session_id).await {
-                if let Some(diff) = try_dispatch_session_file_diff(
-                    state,
-                    &session_id,
-                    &requested_path,
-                    &route,
-                    &query,
-                )
-                .await?
-                {
-                    return Ok(redacted_json_response(diff, policy));
-                }
+        if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
+            if let Some(diff) =
+                try_dispatch_session_file_diff(state, &session_id, &requested_path, &route, &query)
+                    .await?
+            {
+                return Ok(redacted_json_response(diff, policy));
             }
         }
     }
@@ -6654,11 +6661,9 @@ pub async fn get_session_logs(
 ) -> ServerResult<Response> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
-    if let Some(router) = state.executor_session_router.as_ref() {
-        if let Some(route) = router.route_session(&session_id).await {
-            if let Some(response) = try_dispatch_session_logs(&state, &route, &query).await? {
-                return Ok(response);
-            }
+    if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
+        if let Some(response) = try_dispatch_session_logs(&state, &route, &query).await? {
+            return Ok(response);
         }
     }
 

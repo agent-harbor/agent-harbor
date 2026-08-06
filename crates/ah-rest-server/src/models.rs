@@ -1277,8 +1277,15 @@ fn map_log_level(level: LogLevel) -> SessionLogLevel {
 }
 
 /// Database-backed session store implementation
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionDatabaseAccess {
+    Request,
+    BackgroundWorker,
+}
+
 pub struct DatabaseSessionStore {
     db: Arc<Database>,
+    database_access: SessionDatabaseAccess,
     events: Arc<tokio::sync::RwLock<HashMap<String, Vec<SessionEvent>>>>,
     /// Serializes the complete append path for each session.
     ///
@@ -1325,9 +1332,26 @@ pub struct DatabaseSessionStore {
 }
 
 impl DatabaseSessionStore {
+    /// Construct the local/self-hosted store.
+    ///
+    /// This preserves the historical ID-driven behavior needed by the
+    /// co-resident executor and by single-user deployments. Hosted request
+    /// state must use [`Self::new_request`] instead.
     pub fn new(db: Arc<Database>) -> Self {
+        Self::new_with_access(db, SessionDatabaseAccess::BackgroundWorker)
+    }
+
+    /// Construct the hosted request-side store. ID-only operations that would
+    /// have to discover an org before establishing signed transaction context
+    /// fail closed on this variant.
+    pub fn new_request(db: Arc<Database>) -> Self {
+        Self::new_with_access(db, SessionDatabaseAccess::Request)
+    }
+
+    fn new_with_access(db: Arc<Database>, database_access: SessionDatabaseAccess) -> Self {
         Self {
             db,
+            database_access,
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -1341,14 +1365,41 @@ impl DatabaseSessionStore {
         }
     }
 
-    /// Create a new database session store with AHR event recording.
+    /// Construct the explicitly broad background-worker variant. This is never
+    /// installed as the request-facing AppState session store in hosted mode.
+    pub fn new_background(db: Arc<Database>) -> Self {
+        Self::new(db)
+    }
+
+    /// Create a local/self-hosted database session store with AHR recording.
     pub fn with_ahr_writers(
         db: Arc<Database>,
         ahr_event_writers: Arc<AhrEventWriterRegistry>,
     ) -> Self {
+        Self::with_ahr_writers_and_access(
+            db,
+            ahr_event_writers,
+            SessionDatabaseAccess::BackgroundWorker,
+        )
+    }
+
+    /// Create a hosted request-side database session store with AHR recording.
+    pub fn with_ahr_writers_request(
+        db: Arc<Database>,
+        ahr_event_writers: Arc<AhrEventWriterRegistry>,
+    ) -> Self {
+        Self::with_ahr_writers_and_access(db, ahr_event_writers, SessionDatabaseAccess::Request)
+    }
+
+    fn with_ahr_writers_and_access(
+        db: Arc<Database>,
+        ahr_event_writers: Arc<AhrEventWriterRegistry>,
+        database_access: SessionDatabaseAccess,
+    ) -> Self {
         let event_storage_policy = ahr_event_writers.policy();
         Self {
             db,
+            database_access,
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -1370,9 +1421,10 @@ impl DatabaseSessionStore {
     /// live event broadcasters must still be shared because they describe one
     /// server process. Keeping only the database handle separate prevents a
     /// worker event from disappearing between the executor and an SSE client.
-    pub fn with_shared_runtime_state(&self, db: Arc<Database>) -> Self {
+    pub fn with_shared_runtime_state_background(&self, db: Arc<Database>) -> Self {
         Self {
             db,
+            database_access: SessionDatabaseAccess::BackgroundWorker,
             events: Arc::clone(&self.events),
             event_append_locks: Arc::clone(&self.event_append_locks),
             broadcasters: Arc::clone(&self.broadcasters),
@@ -1383,6 +1435,20 @@ impl DatabaseSessionStore {
             parent_registry: Arc::clone(&self.parent_registry),
             ahr_event_writers: self.ahr_event_writers.clone(),
             event_storage_policy: self.event_storage_policy,
+        }
+    }
+
+    fn db_session_store(&self, tenant: &TenantContext) -> DbSessionStore {
+        match self.database_access {
+            SessionDatabaseAccess::Request => DbSessionStore::for_database(&self.db, tenant),
+            SessionDatabaseAccess::BackgroundWorker => DbSessionStore::new(self.db.pool(), tenant),
+        }
+    }
+
+    fn db_task_store<'a>(&'a self, tenant: &'a TenantContext) -> DbTaskStore<'a> {
+        match self.database_access {
+            SessionDatabaseAccess::Request => DbTaskStore::for_database(&self.db, tenant),
+            SessionDatabaseAccess::BackgroundWorker => DbTaskStore::new(self.db.pool(), tenant),
         }
     }
 
@@ -1713,11 +1779,11 @@ impl DatabaseSessionStore {
         session_id: &str,
         tenant: &TenantContext,
     ) -> anyhow::Result<Option<InternalSession>> {
-        let session_store = DbSessionStore::new(self.db.pool(), tenant);
+        let session_store = self.db_session_store(tenant);
         let Some(record) = session_store.get(session_id).await? else {
             return Ok(None);
         };
-        let task_store = DbTaskStore::new(self.db.pool(), tenant);
+        let task_store = self.db_task_store(tenant);
         let task_record = task_store.get_by_session(session_id).await?;
         Ok(Some(Self::record_to_internal_session(record, task_record)))
     }
@@ -1875,8 +1941,16 @@ impl DatabaseSessionStore {
             return Self::tenant_context_for_optional_tenant_id(Some(org_id));
         }
 
-        let org_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
-        Self::tenant_context_for_optional_tenant_id(org_id.as_deref())
+        match self.database_access {
+            SessionDatabaseAccess::Request => Err(anyhow::anyhow!(
+                "request session operation for {session_id} has no authenticated organization authority"
+            )),
+            SessionDatabaseAccess::BackgroundWorker => {
+                let org_id =
+                    DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
+                Self::tenant_context_for_optional_tenant_id(org_id.as_deref())
+            }
+        }
     }
 
     async fn event_append_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -2206,8 +2280,8 @@ impl SessionStore for DatabaseSessionStore {
                     let tenant =
                         Self::tenant_context_for_optional_tenant_id(request.org_id.as_deref())?;
                     let session_store =
-                        DbSessionStore::new(self.db.pool(), &tenant).with_team(owning_team.clone());
-                    let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+                        self.db_session_store(&tenant).with_team(owning_team.clone());
+                    let task_store = self.db_task_store(&tenant);
 
                     let session_record = SessionRecord {
                         id: session_id.clone(),
@@ -2324,8 +2398,8 @@ impl SessionStore for DatabaseSessionStore {
 
         let tenant =
             Self::tenant_context_for_optional_tenant_id(session.session.org_id.as_deref())?;
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant).with_team(team.cloned());
-        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let session_store = self.db_session_store(&tenant).with_team(team.cloned());
+        let task_store = self.db_task_store(&tenant);
         let mut record = Self::internal_session_to_record(&session);
         record.task_id = task_id;
         record.workspace_path = Some(session.session.workspace.mount_path.clone());
@@ -2480,14 +2554,9 @@ impl SessionStore for DatabaseSessionStore {
         };
 
         let tenant = Self::tenant_context(org_id)?;
-        let durable_store = DbSessionStore::new(self.db.pool(), &tenant);
-        let ids = durable_store.existing_ids(&[session_id.to_string()]).await?;
-        if ids.contains(session_id) {
-            // The durable row is authoritative once present. The helper returns
-            // None for its intentional `team_id IS NULL` scope.
-            return Ok(Some(
-                DbSessionStore::team_id_for_session(self.db.pool(), session_id).await?,
-            ));
+        let durable_store = self.db_session_store(&tenant);
+        if let Some(scope) = durable_store.team_scope(session_id).await? {
+            return Ok(Some(scope));
         }
 
         // Cache-before-DB window: outer absence is not org-level. It indicates
@@ -2531,7 +2600,7 @@ impl SessionStore for DatabaseSessionStore {
 
         let record = Self::internal_session_to_record(session);
         {
-            let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+            let session_store = self.db_session_store(&tenant);
             let mut record = record;
             if let Some(existing) = session_store.get(session_id).await? {
                 record.task_id = existing.task_id;
@@ -2612,7 +2681,7 @@ impl SessionStore for DatabaseSessionStore {
         let tenant = self
             .tenant_context_for_session_record(session_id, removed_session.as_ref())
             .await?;
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let session_store = self.db_session_store(&tenant);
         session_store.delete(session_id).await?;
         Ok(())
     }
@@ -2629,8 +2698,8 @@ impl SessionStore for DatabaseSessionStore {
         // When filtering by task_id, first get the set of session IDs belonging to
         // that task from the DB, then restrict both cache and DB lookups to that set.
         let tenant = ah_local_db::TenantContext::default();
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
-        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let session_store = self.db_session_store(&tenant);
+        let task_store = self.db_task_store(&tenant);
 
         let session_records = if let Some(ref task_id) = filters.task_id {
             session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?
@@ -2687,15 +2756,14 @@ impl SessionStore for DatabaseSessionStore {
         // invalid team id is treated as org-level (fail-open to org, never a
         // cross-org scope — org isolation is enforced by the tenant context).
         let active_team = team.and_then(|t| ah_local_db::TeamId::new(t).ok());
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant).with_team(active_team);
-        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let session_store = self.db_session_store(&tenant).with_team(active_team);
+        let task_store = self.db_task_store(&tenant);
         let cached_sessions = self.cached_sessions_by_id().await;
         let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
         // A persisted row outside the selected team is absent from the scoped
         // query by design. Classify against the whole organization before
         // merging so a warm cache copy cannot be mistaken for cache-only.
-        let persisted_cached_ids =
-            DbSessionStore::new(self.db.pool(), &tenant).existing_ids(&cached_ids).await?;
+        let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
         let mut cache_only_sessions = cached_sessions
             .into_iter()
             .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
@@ -2763,8 +2831,8 @@ impl SessionStore for DatabaseSessionStore {
         }
         let tenant = Self::tenant_context(org_id)?;
         let active_team = team.and_then(|team| ah_local_db::TeamId::new(team).ok());
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant).with_team(active_team);
-        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let session_store = self.db_session_store(&tenant).with_team(active_team);
+        let task_store = self.db_task_store(&tenant);
         let cached_sessions = self.cached_sessions_by_id().await;
         let cached_team_scopes = self.session_team_ids.read().await.clone();
         let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
@@ -2773,8 +2841,7 @@ impl SessionStore for DatabaseSessionStore {
         // row owned by team A is absent from team B's scoped existence query by
         // design; treating that absence as "cache only" would re-add team A's
         // warm entry after the correctly scoped SQL query filtered it out.
-        let persisted_cached_ids =
-            DbSessionStore::new(self.db.pool(), &tenant).existing_ids(&cached_ids).await?;
+        let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
         let cache_only_sessions = cached_sessions
             .into_iter()
             .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
@@ -2851,7 +2918,8 @@ impl SessionStore for DatabaseSessionStore {
         }
         let tenant = Self::tenant_context(org_id)?;
         let active_team = team.and_then(|team| ah_local_db::TeamId::new(team).ok());
-        let mut existing = DbSessionStore::new(self.db.pool(), &tenant)
+        let mut existing = self
+            .db_session_store(&tenant)
             .with_team(active_team)
             .existing_ids(session_ids)
             .await?;
@@ -4457,7 +4525,7 @@ mod tests {
         let serving_db = Arc::new(Database::open(&database_url, &Default::default()).await?);
         let worker_db = Arc::new(Database::open(&database_url, &Default::default()).await?);
         let serving_store = DatabaseSessionStore::new(serving_db);
-        let worker_store = serving_store.with_shared_runtime_state(worker_db);
+        let worker_store = serving_store.with_shared_runtime_state_background(worker_db);
 
         let session_id = serving_store
             .create_session(&test_request(None))

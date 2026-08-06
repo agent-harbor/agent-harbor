@@ -1061,7 +1061,8 @@ pub async fn create_task(
     // below) so team-scoped dashboards can filter them. `team = None` leaves the
     // rows org-level (no behavior change for non-team flows).
     let active_team = team_ctx.team().cloned();
-    let task_store_db = TaskStore::new(state.db.pool(), &tenant_ctx).with_team(active_team.clone());
+    let task_store_db =
+        TaskStore::for_database(state.db.as_ref(), &tenant_ctx).with_team(active_team.clone());
     let workspace_path = request
         .workspace_path
         .clone()
@@ -1096,9 +1097,10 @@ pub async fn create_task(
         );
     }
 
-    let db_session_store =
-        ah_local_db::SessionStore::new(state.db.pool(), &tenant_ctx).with_team(active_team.clone());
-    let task_launch_params_store = TaskLaunchParamsStore::new(state.db.pool(), &tenant_ctx);
+    let db_session_store = ah_local_db::SessionStore::for_database(state.db.as_ref(), &tenant_ctx)
+        .with_team(active_team.clone());
+    let task_launch_params_store =
+        TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant_ctx);
 
     // Use the polymorphic SessionStore from state for session creation.
     // This enables agent spawning when using AcpBridgeSessionStore (in E2E tests),
@@ -1352,7 +1354,8 @@ pub async fn create_task(
                 )
                 .await;
 
-                let task_store = TaskStore::new(state_for_bg.db.pool(), &tenant_ctx_for_bg);
+                let task_store =
+                    TaskStore::for_database(state_for_bg.db.as_ref(), &tenant_ctx_for_bg);
                 if let Err(err) = task_store
                     .update(
                         &TaskId(task_id_for_bg.clone()),
@@ -1556,7 +1559,8 @@ pub async fn create_task(
                 )
                 .await;
 
-                let task_store = TaskStore::new(state_for_bg.db.pool(), &tenant_ctx_for_bg);
+                let task_store =
+                    TaskStore::for_database(state_for_bg.db.as_ref(), &tenant_ctx_for_bg);
                 if let Err(err) = task_store
                     .update(
                         &TaskId(task_id_for_bg.clone()),
@@ -1670,7 +1674,7 @@ pub async fn create_task(
             let request_payload = serde_json::to_string(&job.request).map_err(|err| {
                 ServerError::Internal(format!("Failed to encode hosted BYO command: {err}"))
             })?;
-            HostedExecutorAssignmentStore::new(state.db.pool())
+            HostedExecutorAssignmentStore::for_database(state.db.as_ref(), &tenant_ctx)
                 .assign(NewHostedExecutorAssignment {
                     session_id,
                     org_id: tenant_ctx.org_id().as_ref(),
@@ -1923,7 +1927,7 @@ pub async fn list_tasks(
     // Org-Team OT4: scope the task list to the active team (org-level rows stay
     // visible). `team = None` preserves org-level behavior.
     let task_store =
-        TaskStore::new(state.db.pool(), &tenant_ctx).with_team(team_ctx.team().cloned());
+        TaskStore::for_database(state.db.as_ref(), &tenant_ctx).with_team(team_ctx.team().cloned());
     validate_task_list_pagination(filters.limit, filters.offset)?;
 
     let count_filter = TaskFilter {
@@ -2040,7 +2044,7 @@ pub async fn get_task(
 ) -> ServerResult<Json<LongHorizonTaskResponse>> {
     tracing::debug!(task_id = %task_id, "Fetching task details");
 
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_id_typed = ah_local_db::TaskId(task_id.clone());
     let task = task_store
         .get(&task_id_typed)
@@ -2163,7 +2167,7 @@ async fn task_sessions_for_task_events(
     tenant_ctx: &TenantContext,
     task_id: &str,
 ) -> ServerResult<Vec<Session>> {
-    let task_store = TaskStore::new(state.db.pool(), tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), tenant_ctx);
     let task = task_store
         .get(&ah_local_db::TaskId(task_id.to_string()))
         .await
@@ -3104,7 +3108,7 @@ async fn task_lifecycle_fanout(
     task_id: String,
     operation: TaskLifecycleOperation,
 ) -> ServerResult<(StatusCode, Json<TaskControlResponse>)> {
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task = task_store
         .get(&ah_local_db::TaskId(task_id.clone()))
         .await
@@ -3273,7 +3277,7 @@ pub async fn get_task_sessions(
 ) -> ServerResult<Json<TaskSessionsResponse>> {
     use ah_rest_api_contract::{FilterQuery, TaskSessionInfo};
 
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task = task_store
         .get(&ah_local_db::TaskId(task_id.clone()))
         .await
@@ -3544,7 +3548,7 @@ pub async fn get_task_diff(
     tracing::debug!(task_id = %task_id, "Fetching task diff");
 
     // 1. Look up the task to get its workspace_path
-    let task_store = ah_local_db::TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = ah_local_db::TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_id_typed = ah_local_db::TaskId(task_id.clone());
     let task = task_store
         .get(&task_id_typed)
@@ -3835,7 +3839,7 @@ pub async fn get_research_threads(
     tracing::debug!(task_id = %task_id, "Fetching research threads");
 
     // Verify the task exists
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_id_typed = ah_local_db::TaskId(task_id.clone());
     let _task = task_store
         .get(&task_id_typed)
@@ -3851,7 +3855,7 @@ pub async fn get_research_threads(
 
     // Look up prompts and map sessions to research threads
     let task_launch_params_store =
-        ah_local_db::TaskLaunchParamsStore::new(state.db.pool(), &tenant_ctx);
+        ah_local_db::TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant_ctx);
 
     let mut threads = Vec::with_capacity(sessions.len());
     for session in &sessions {
@@ -3896,7 +3900,7 @@ pub async fn get_features(
     tracing::debug!(task_id = %task_id, "Fetching feature catalog");
 
     // Verify the task exists
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_id_typed = ah_local_db::TaskId(task_id.clone());
     let task = task_store
         .get(&task_id_typed)

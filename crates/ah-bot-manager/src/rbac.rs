@@ -26,10 +26,10 @@
 //! Backed by the cheap `org_id+workspace_id+channel_type` index
 //! installed by the M7 Slice 1 migration.
 
-use ah_local_db::{Database, dialect::portable};
+use ah_local_db::{Database, dialect::portable_conn};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{Any, AnyConnection, Row};
 use std::sync::Arc;
 
 /// One row in the `chat_rbac_mappings` table.
@@ -79,6 +79,12 @@ pub enum ChatRbacError {
     /// Bubbled up from the DB layer.
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+    /// Authenticated tenant-context establishment failed.
+    #[error(transparent)]
+    LocalDb(#[from] ah_local_db::Error),
+    /// A cross-tenant operation was attempted through a request store.
+    #[error("{0}")]
+    Scope(String),
 }
 
 /// CRUD store for chat RBAC mappings.  Cheap to clone (holds an
@@ -86,12 +92,49 @@ pub enum ChatRbacError {
 #[derive(Clone)]
 pub struct ChatRbacStore {
     db: Arc<Database>,
+    request_scoped: bool,
 }
 
 impl ChatRbacStore {
     /// Construct a new store backed by `db`.
     pub fn new(db: Arc<Database>) -> Self {
-        Self { db }
+        Self {
+            db,
+            request_scoped: false,
+        }
+    }
+
+    /// Construct the request-side store backed by authenticated org context.
+    pub fn for_database(db: Arc<Database>) -> Self {
+        Self {
+            db,
+            request_scoped: true,
+        }
+    }
+
+    /// Construct the explicitly background-scoped policy store.
+    pub fn for_background_database(db: Arc<Database>) -> Self {
+        Self::new(db)
+    }
+
+    async fn begin_tenant_operation(
+        &self,
+        org_id: &str,
+    ) -> Result<sqlx::Transaction<'_, Any>, ChatRbacError> {
+        if self.request_scoped {
+            Ok(self.db.begin_tenant_tx(org_id).await?)
+        } else {
+            Ok(self.db.pool().begin().await?)
+        }
+    }
+
+    async fn begin_worker_operation(&self) -> Result<sqlx::Transaction<'_, Any>, ChatRbacError> {
+        if self.request_scoped {
+            return Err(ChatRbacError::Scope(
+                "cross-tenant chat-RBAC operation refused on request-scoped store".into(),
+            ));
+        }
+        Ok(self.db.pool().begin().await?)
     }
 
     /// Insert a new mapping row.  Returns the inserted record (re-read
@@ -99,35 +142,32 @@ impl ChatRbacStore {
     /// AnyPool backends).
     pub async fn insert(&self, m: NewRbacMapping) -> Result<RbacMapping, ChatRbacError> {
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
-            &portable(
-                self.db.pool(),
-                r#"
+        let mut tx = self.begin_tenant_operation(&m.org_id).await?;
+        sqlx::query(&portable_conn(
+            tx.as_mut(),
+            r#"
             INSERT INTO chat_rbac_mappings
                 (org_id, workspace_id, channel_type, platform_role,
                  ah_workspace_role, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             "#,
-            )
-            .await?,
-        )
+        ))
         .bind(&m.org_id)
         .bind(m.workspace_id.as_deref())
         .bind(&m.channel_type)
         .bind(&m.platform_role)
         .bind(&m.ah_workspace_role)
         .bind(&now)
-        .execute(self.db.pool())
+        .execute(tx.as_mut())
         .await?;
 
         // Re-read the most recently created row for this composite key
         // — matches the pattern used elsewhere in this crate
         // (`ChatBindingStore::upsert`, etc.) to dodge AnyPool's
         // backend-specific last_insert_id semantics.
-        let row = sqlx::query(
-            &portable(
-                self.db.pool(),
-                r#"
+        let row = sqlx::query(&portable_conn(
+            tx.as_mut(),
+            r#"
             SELECT id, org_id, workspace_id, channel_type, platform_role,
                    ah_workspace_role, created_at
             FROM chat_rbac_mappings
@@ -140,9 +180,7 @@ impl ChatRbacStore {
             ORDER BY id DESC
             LIMIT 1
             "#,
-            )
-            .await?,
-        )
+        ))
         .bind(&m.org_id)
         .bind(m.workspace_id.as_deref())
         .bind(m.workspace_id.as_deref())
@@ -150,20 +188,48 @@ impl ChatRbacStore {
         .bind(&m.platform_role)
         .bind(&m.ah_workspace_role)
         .bind(&now)
-        .fetch_one(self.db.pool())
+        .fetch_one(tx.as_mut())
         .await?;
-        Ok(row_to_mapping(row))
+        let mapping = row_to_mapping(row);
+        tx.commit().await?;
+        Ok(mapping)
     }
 
     /// Delete a mapping by primary key.  Returns [`ChatRbacError::NotFound`]
     /// when no row with `id` exists.
     pub async fn delete(&self, id: i64) -> Result<(), ChatRbacError> {
-        let sql = portable(
-            self.db.pool(),
-            "DELETE FROM chat_rbac_mappings WHERE id = ?",
-        )
-        .await?;
-        let res = sqlx::query(&sql).bind(id).execute(self.db.pool()).await?;
+        let mut tx = self.begin_worker_operation().await?;
+        self.delete_in_tx(tx.as_mut(), id, None).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Request-safe delete constrained by authenticated tenant.
+    pub async fn delete_for_tenant(&self, id: i64, org_id: &str) -> Result<(), ChatRbacError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        self.delete_in_tx(tx.as_mut(), id, Some(org_id)).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn delete_in_tx(
+        &self,
+        conn: &mut AnyConnection,
+        id: i64,
+        org_id: Option<&str>,
+    ) -> Result<(), ChatRbacError> {
+        let org_predicate = if org_id.is_some() {
+            " AND org_id = ?"
+        } else {
+            ""
+        };
+        let template = format!("DELETE FROM chat_rbac_mappings WHERE id = ?{org_predicate}");
+        let sql = portable_conn(conn, &template);
+        let mut query = sqlx::query(&sql).bind(id);
+        if let Some(org_id) = org_id {
+            query = query.bind(org_id);
+        }
+        let res = query.execute(&mut *conn).await?;
         if res.rows_affected() == 0 {
             return Err(ChatRbacError::NotFound(id));
         }
@@ -172,22 +238,22 @@ impl ChatRbacStore {
 
     /// Fetch one mapping row by primary key.
     pub async fn get_by_id(&self, id: i64) -> Result<Option<RbacMapping>, ChatRbacError> {
-        let row = sqlx::query(
-            &portable(
-                self.db.pool(),
-                r#"
-            SELECT id, org_id, workspace_id, channel_type, platform_role,
-                   ah_workspace_role, created_at
-            FROM chat_rbac_mappings
-            WHERE id = ?
-            "#,
-            )
-            .await?,
-        )
-        .bind(id)
-        .fetch_optional(self.db.pool())
-        .await?;
-        Ok(row.map(row_to_mapping))
+        let mut tx = self.begin_worker_operation().await?;
+        let mapping = self.get_by_id_in_tx(tx.as_mut(), id, None).await?;
+        tx.commit().await?;
+        Ok(mapping)
+    }
+
+    /// Request-safe primary-key lookup constrained by authenticated tenant.
+    pub async fn get_by_id_for_tenant(
+        &self,
+        id: i64,
+        org_id: &str,
+    ) -> Result<Option<RbacMapping>, ChatRbacError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let mapping = self.get_by_id_in_tx(tx.as_mut(), id, Some(org_id)).await?;
+        tx.commit().await?;
+        Ok(mapping)
     }
 
     /// List all mappings scoped to `(org_id, workspace_id?)`.
@@ -213,12 +279,12 @@ impl ChatRbacStore {
         workspace_id: Option<&str>,
         channel_type: Option<&str>,
     ) -> Result<Vec<RbacMapping>, ChatRbacError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
         let rows = if let Some(ws) = workspace_id {
             if let Some(ct) = channel_type {
-                sqlx::query(
-                    &portable(
-                        self.db.pool(),
-                        r#"
+                sqlx::query(&portable_conn(
+                    tx.as_mut(),
+                    r#"
                     SELECT id, org_id, workspace_id, channel_type, platform_role,
                            ah_workspace_role, created_at
                     FROM chat_rbac_mappings
@@ -227,19 +293,16 @@ impl ChatRbacStore {
                       AND channel_type = ?
                     ORDER BY id ASC
                     "#,
-                    )
-                    .await?,
-                )
+                ))
                 .bind(org_id)
                 .bind(ws)
                 .bind(ct)
-                .fetch_all(self.db.pool())
+                .fetch_all(tx.as_mut())
                 .await?
             } else {
-                sqlx::query(
-                    &portable(
-                        self.db.pool(),
-                        r#"
+                sqlx::query(&portable_conn(
+                    tx.as_mut(),
+                    r#"
                     SELECT id, org_id, workspace_id, channel_type, platform_role,
                            ah_workspace_role, created_at
                     FROM chat_rbac_mappings
@@ -247,19 +310,16 @@ impl ChatRbacStore {
                       AND (workspace_id = ? OR workspace_id IS NULL)
                     ORDER BY id ASC
                     "#,
-                    )
-                    .await?,
-                )
+                ))
                 .bind(org_id)
                 .bind(ws)
-                .fetch_all(self.db.pool())
+                .fetch_all(tx.as_mut())
                 .await?
             }
         } else if let Some(ct) = channel_type {
-            sqlx::query(
-                &portable(
-                    self.db.pool(),
-                    r#"
+            sqlx::query(&portable_conn(
+                tx.as_mut(),
+                r#"
                 SELECT id, org_id, workspace_id, channel_type, platform_role,
                        ah_workspace_role, created_at
                 FROM chat_rbac_mappings
@@ -268,18 +328,15 @@ impl ChatRbacStore {
                   AND channel_type = ?
                 ORDER BY id ASC
                 "#,
-                )
-                .await?,
-            )
+            ))
             .bind(org_id)
             .bind(ct)
-            .fetch_all(self.db.pool())
+            .fetch_all(tx.as_mut())
             .await?
         } else {
-            sqlx::query(
-                &portable(
-                    self.db.pool(),
-                    r#"
+            sqlx::query(&portable_conn(
+                tx.as_mut(),
+                r#"
                 SELECT id, org_id, workspace_id, channel_type, platform_role,
                        ah_workspace_role, created_at
                 FROM chat_rbac_mappings
@@ -287,15 +344,40 @@ impl ChatRbacStore {
                   AND workspace_id IS NULL
                 ORDER BY id ASC
                 "#,
-                )
-                .await?,
-            )
+            ))
             .bind(org_id)
-            .fetch_all(self.db.pool())
+            .fetch_all(tx.as_mut())
             .await?
         };
 
-        Ok(rows.into_iter().map(row_to_mapping).collect())
+        let mappings = rows.into_iter().map(row_to_mapping).collect();
+        tx.commit().await?;
+        Ok(mappings)
+    }
+
+    async fn get_by_id_in_tx(
+        &self,
+        conn: &mut AnyConnection,
+        id: i64,
+        org_id: Option<&str>,
+    ) -> Result<Option<RbacMapping>, ChatRbacError> {
+        let org_predicate = if org_id.is_some() {
+            " AND org_id = ?"
+        } else {
+            ""
+        };
+        let template = format!(
+            "SELECT id, org_id, workspace_id, channel_type, platform_role, \
+                    ah_workspace_role, created_at \
+             FROM chat_rbac_mappings WHERE id = ?{org_predicate}"
+        );
+        let sql = portable_conn(conn, &template);
+        let mut query = sqlx::query(&sql).bind(id);
+        if let Some(org_id) = org_id {
+            query = query.bind(org_id);
+        }
+        let row = query.fetch_optional(&mut *conn).await?;
+        Ok(row.map(row_to_mapping))
     }
 }
 

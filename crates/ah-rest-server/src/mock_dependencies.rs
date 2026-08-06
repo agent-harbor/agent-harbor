@@ -323,9 +323,15 @@ impl MockServerDependencies {
             chat_bindings: Arc::new(ah_bot_manager::ChatBindingStore::new(Arc::clone(
                 &db_for_m2,
             ))),
+            background_chat_bindings: Arc::new(ah_bot_manager::ChatBindingStore::new(Arc::clone(
+                &db_for_m2,
+            ))),
             chat_room_bindings: Arc::new(ah_bot_manager::ChatRoomBindingStore::new(Arc::clone(
                 &db_for_m2,
             ))),
+            background_chat_room_bindings: Arc::new(ah_bot_manager::ChatRoomBindingStore::new(
+                Arc::clone(&db_for_m2),
+            )),
             chat_workspace_access: None,
             chat_workspace_list: None,
             chat_picker_state: crate::channel_inbound::PickerState::new(),
@@ -1896,9 +1902,15 @@ impl RealAgentDependencies {
             chat_bindings: Arc::new(ah_bot_manager::ChatBindingStore::new(Arc::clone(
                 &db_for_m2,
             ))),
+            background_chat_bindings: Arc::new(ah_bot_manager::ChatBindingStore::new(Arc::clone(
+                &db_for_m2,
+            ))),
             chat_room_bindings: Arc::new(ah_bot_manager::ChatRoomBindingStore::new(Arc::clone(
                 &db_for_m2,
             ))),
+            background_chat_room_bindings: Arc::new(ah_bot_manager::ChatRoomBindingStore::new(
+                Arc::clone(&db_for_m2),
+            )),
             chat_workspace_access: None,
             chat_workspace_list: None,
             chat_picker_state: crate::channel_inbound::PickerState::new(),

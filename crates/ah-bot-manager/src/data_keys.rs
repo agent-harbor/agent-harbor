@@ -17,10 +17,10 @@
 //! that tenant's `channel_secrets` rows only, leaving other tenants
 //! untouched.
 
-use ah_local_db::dialect::{portable, portable_conn};
+use ah_local_db::dialect::portable_conn;
 use ah_local_db::{Database, TenantContext};
 use chrono::Utc;
-use sqlx::{Row, any::AnyRow};
+use sqlx::{Any, AnyConnection, Row};
 
 use crate::cipher::{KEY_LEN, TokenCipher, WrappedSecret};
 use crate::error::{BotManagerError, BotManagerResult};
@@ -34,19 +34,63 @@ use aes_gcm::aead::{OsRng, rand_core::RngCore};
 pub struct TenantDataKeyManager {
     db: std::sync::Arc<Database>,
     cipher: std::sync::Arc<TokenCipher>,
+    request_scoped: bool,
 }
 
 impl TenantDataKeyManager {
     /// Create a new manager wired against a database and master KEK.
     pub fn new(db: std::sync::Arc<Database>, cipher: std::sync::Arc<TokenCipher>) -> Self {
-        Self { db, cipher }
+        Self {
+            db,
+            cipher,
+            request_scoped: false,
+        }
+    }
+
+    /// Create a request-side manager that establishes authenticated org
+    /// context on every tenant transaction.
+    pub fn for_database(db: std::sync::Arc<Database>, cipher: std::sync::Arc<TokenCipher>) -> Self {
+        Self {
+            db,
+            cipher,
+            request_scoped: true,
+        }
+    }
+
+    /// Create an explicitly background-scoped manager. Background workers
+    /// discover tenants from durable routing state and therefore use the
+    /// separately restricted worker database role rather than request RLS.
+    pub fn for_background_database(
+        db: std::sync::Arc<Database>,
+        cipher: std::sync::Arc<TokenCipher>,
+    ) -> Self {
+        Self::new(db, cipher)
+    }
+
+    async fn begin_operation(&self, org_id: &str) -> BotManagerResult<sqlx::Transaction<'_, Any>> {
+        if self.request_scoped {
+            Ok(self.db.begin_tenant_tx(org_id).await?)
+        } else {
+            Ok(self.db.pool().begin().await?)
+        }
     }
 
     /// Look up the DEK for `tenant`, lazily creating a fresh one if none
     /// exists yet.  The returned `Vec<u8>` is the raw 32-byte DEK.
     pub async fn get_or_create_dek(&self, tenant: &TenantContext) -> BotManagerResult<Vec<u8>> {
         let org_id = tenant.org_id().as_str();
-        if let Some(dek) = self.fetch_dek(org_id).await? {
+        let mut tx = self.begin_operation(org_id).await?;
+        let dek = self.get_or_create_dek_in_tx(tx.as_mut(), org_id).await?;
+        tx.commit().await?;
+        Ok(dek)
+    }
+
+    pub(crate) async fn get_or_create_dek_in_tx(
+        &self,
+        conn: &mut AnyConnection,
+        org_id: &str,
+    ) -> BotManagerResult<Vec<u8>> {
+        if let Some(dek) = self.fetch_dek_in_tx(conn, org_id).await? {
             return Ok(dek);
         }
 
@@ -59,29 +103,28 @@ impl TenantDataKeyManager {
         let wrapped = self.cipher.wrap(&dek)?;
         let now = Utc::now().to_rfc3339();
 
-        let sql = portable(
-            self.db.pool(),
+        let sql = portable_conn(
+            conn,
             r#"
             INSERT INTO tenant_data_keys
                 (org_id, wrapped_dek_nonce, wrapped_dek_ciphertext, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(org_id) DO NOTHING
             "#,
-        )
-        .await?;
+        );
         sqlx::query(&sql)
             .bind(org_id)
             .bind(&wrapped.nonce)
             .bind(&wrapped.ciphertext)
             .bind(&now)
             .bind(&now)
-            .execute(self.db.pool())
+            .execute(&mut *conn)
             .await?;
 
         // Re-fetch.  If a concurrent insert won the race we now read its
         // wrapper (and discard the one we generated, which never reached
         // any persistent storage).
-        self.fetch_dek(org_id).await?.ok_or_else(|| {
+        self.fetch_dek_in_tx(conn, org_id).await?.ok_or_else(|| {
             BotManagerError::TenantDataKey(format!(
                 "DEK insert succeeded but readback returned NULL for tenant {org_id}"
             ))
@@ -95,7 +138,20 @@ impl TenantDataKeyManager {
         tenant: &TenantContext,
         plaintext: &[u8],
     ) -> BotManagerResult<WrappedSecret> {
-        let dek = self.get_or_create_dek(tenant).await?;
+        let org_id = tenant.org_id().as_str();
+        let mut tx = self.begin_operation(org_id).await?;
+        let wrapped = self.encrypt_for_tenant_in_tx(tx.as_mut(), org_id, plaintext).await?;
+        tx.commit().await?;
+        Ok(wrapped)
+    }
+
+    pub(crate) async fn encrypt_for_tenant_in_tx(
+        &self,
+        conn: &mut AnyConnection,
+        org_id: &str,
+        plaintext: &[u8],
+    ) -> BotManagerResult<WrappedSecret> {
+        let dek = self.get_or_create_dek_in_tx(conn, org_id).await?;
         let dek_cipher = TokenCipher::from_key_bytes(&dek)?;
         dek_cipher.wrap(plaintext)
     }
@@ -109,10 +165,23 @@ impl TenantDataKeyManager {
         tenant: &TenantContext,
         wrapped: &WrappedSecret,
     ) -> BotManagerResult<Vec<u8>> {
-        let dek = self.fetch_dek(tenant.org_id().as_str()).await?.ok_or_else(|| {
+        let org_id = tenant.org_id().as_str();
+        let mut tx = self.begin_operation(org_id).await?;
+        let plaintext = self.decrypt_for_tenant_in_tx(tx.as_mut(), org_id, wrapped).await?;
+        tx.commit().await?;
+        Ok(plaintext)
+    }
+
+    pub(crate) async fn decrypt_for_tenant_in_tx(
+        &self,
+        conn: &mut AnyConnection,
+        org_id: &str,
+        wrapped: &WrappedSecret,
+    ) -> BotManagerResult<Vec<u8>> {
+        let dek = self.fetch_dek_in_tx(conn, org_id).await?.ok_or_else(|| {
             BotManagerError::TenantDataKey(format!(
                 "no DEK exists for tenant {} — cannot decrypt",
-                tenant.org_id().as_str()
+                org_id
             ))
         })?;
         let dek_cipher = TokenCipher::from_key_bytes(&dek)?;
@@ -130,7 +199,8 @@ impl TenantDataKeyManager {
     /// previous DEK and the secrets remain decryptable.
     pub async fn rotate_tenant_key(&self, tenant: &TenantContext) -> BotManagerResult<()> {
         let org_id = tenant.org_id().as_str().to_string();
-        let old_dek = self.get_or_create_dek(tenant).await?;
+        let mut tx = self.begin_operation(&org_id).await?;
+        let old_dek = self.get_or_create_dek_in_tx(tx.as_mut(), &org_id).await?;
         let old_cipher = TokenCipher::from_key_bytes(&old_dek)?;
 
         let mut new_dek = vec![0u8; KEY_LEN];
@@ -138,25 +208,23 @@ impl TenantDataKeyManager {
         let new_cipher = TokenCipher::from_key_bytes(&new_dek)?;
 
         let now = Utc::now().to_rfc3339();
-        let mut tx = self.db.pool().begin().await?;
-
         // Read every channel_secrets row for this tenant.  We hold the
         // transaction open across the re-wrap loop to prevent concurrent
         // mutations.  `channel_secrets` is the only table whose rows are
         // ciphertext-under-DEK; rotating any other table is M-future
         // scope.
         let select_sql = portable_conn(
-            &mut tx,
+            tx.as_mut(),
             r#"
             SELECT channel_id, nonce, ciphertext
             FROM channel_secrets
             WHERE org_id = ?
             "#,
         );
-        let rows = sqlx::query(&select_sql).bind(&org_id).fetch_all(&mut *tx).await?;
+        let rows = sqlx::query(&select_sql).bind(&org_id).fetch_all(tx.as_mut()).await?;
 
         let update_secret_sql = portable_conn(
-            &mut tx,
+            tx.as_mut(),
             r#"
             UPDATE channel_secrets
             SET nonce = ?, ciphertext = ?, updated_at = ?
@@ -182,7 +250,7 @@ impl TenantDataKeyManager {
                 .bind(&now)
                 .bind(&channel_id)
                 .bind(&org_id)
-                .execute(&mut *tx)
+                .execute(tx.as_mut())
                 .await?;
         }
 
@@ -192,7 +260,7 @@ impl TenantDataKeyManager {
         // `channel_secrets` was empty in that case too.
         let new_wrapped_dek = self.cipher.wrap(&new_dek)?;
         let update_dek_sql = portable_conn(
-            &mut tx,
+            tx.as_mut(),
             r#"
             UPDATE tenant_data_keys
             SET wrapped_dek_nonce = ?, wrapped_dek_ciphertext = ?, updated_at = ?
@@ -204,7 +272,7 @@ impl TenantDataKeyManager {
             .bind(&new_wrapped_dek.ciphertext)
             .bind(&now)
             .bind(&org_id)
-            .execute(&mut *tx)
+            .execute(tx.as_mut())
             .await?;
 
         tx.commit().await?;
@@ -213,18 +281,20 @@ impl TenantDataKeyManager {
 
     /// Internal: read the wrapped DEK row, decrypt it under the master KEK,
     /// and return the raw DEK bytes.  Returns `None` when the row is missing.
-    async fn fetch_dek(&self, org_id: &str) -> BotManagerResult<Option<Vec<u8>>> {
-        let sql = portable(
-            self.db.pool(),
+    async fn fetch_dek_in_tx(
+        &self,
+        conn: &mut AnyConnection,
+        org_id: &str,
+    ) -> BotManagerResult<Option<Vec<u8>>> {
+        let sql = portable_conn(
+            conn,
             r#"
             SELECT wrapped_dek_nonce, wrapped_dek_ciphertext
             FROM tenant_data_keys
             WHERE org_id = ?
             "#,
-        )
-        .await?;
-        let row: Option<AnyRow> =
-            sqlx::query(&sql).bind(org_id).fetch_optional(self.db.pool()).await?;
+        );
+        let row = sqlx::query(&sql).bind(org_id).fetch_optional(&mut *conn).await?;
         let Some(row) = row else { return Ok(None) };
         let nonce: Vec<u8> = row.try_get("wrapped_dek_nonce")?;
         let ciphertext: Vec<u8> = row.try_get("wrapped_dek_ciphertext")?;

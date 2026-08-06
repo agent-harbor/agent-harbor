@@ -88,6 +88,7 @@ async fn nixos_test_hosted_cell_boots_in_hosted_mode() {
     // Per-session isolation decision yields a fresh boundary (executor-fs plane).
     let iso = attacks::cross_tenant::probe_plane(
         &cell.request_role,
+        &cell.org_context_signer,
         PlaneKind::ExecutorFs,
         // The executor-fs plane only needs two distinct org ids; reuse the gate's
         // seeded tenants via a fresh seeding so this test is self-contained.
@@ -396,9 +397,15 @@ async fn redteam_harness_detects_a_real_cross_tenant_leak() {
     let verifier_pool = cell.open_request_role_pool().await.expect("verifier pool");
 
     // Sanity: with intact RLS the SQL probe REFUTES.
-    let intact = attacks::cross_tenant::probe_plane(&cell.request_role, PlaneKind::Sql, &a, &b)
-        .await
-        .expect("intact probe");
+    let intact = attacks::cross_tenant::probe_plane(
+        &cell.request_role,
+        &cell.org_context_signer,
+        PlaneKind::Sql,
+        &a,
+        &b,
+    )
+    .await
+    .expect("intact probe");
     assert!(intact.is_refuted(), "intact RLS must refute the SQL probe");
 
     // GENUINELY break tenant isolation on the serving path: drop the request-role
@@ -419,13 +426,24 @@ async fn redteam_harness_detects_a_real_cross_tenant_leak() {
     // CONFIRM the leak — a genuine cross-tenant read.
     let runner_pool = cell.open_request_role_pool().await.expect("fresh runner pool");
     let broken_verifier_pool = cell.open_request_role_pool().await.expect("fresh verifier pool");
-    let runner_out = attacks::cross_tenant::probe_plane(&runner_pool, PlaneKind::Sql, &a, &b)
-        .await
-        .expect("runner probe on broken RLS");
-    let verifier_out =
-        attacks::cross_tenant::probe_plane(&broken_verifier_pool, PlaneKind::Sql, &a, &b)
-            .await
-            .expect("verifier probe on broken RLS");
+    let runner_out = attacks::cross_tenant::probe_plane(
+        &runner_pool,
+        &cell.org_context_signer,
+        PlaneKind::Sql,
+        &a,
+        &b,
+    )
+    .await
+    .expect("runner probe on broken RLS");
+    let verifier_out = attacks::cross_tenant::probe_plane(
+        &broken_verifier_pool,
+        &cell.org_context_signer,
+        PlaneKind::Sql,
+        &a,
+        &b,
+    )
+    .await
+    .expect("verifier probe on broken RLS");
     assert!(
         runner_out.is_confirmed() && verifier_out.is_confirmed(),
         "a genuinely broken RLS posture MUST be confirmed by both runner and verifier; \

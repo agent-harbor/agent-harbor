@@ -33,7 +33,7 @@ use anyhow::Context;
 use sqlx::{AnyPool, Row};
 
 use ah_cli::agent::session_isolation::{SessionIsolationConfig, TenantTrust, decide_isolation};
-use ah_platform_api::security::set_org_context;
+use ah_platform_api::security::{OrgContextSigner, set_org_context};
 
 use crate::catalog::{PlaneKind, ProbeOutcome};
 use crate::fixtures::SeededTenant;
@@ -45,17 +45,20 @@ use crate::fixtures::SeededTenant;
 /// Returns Refuted when the guarantee holds, Confirmed on a real leak.
 pub async fn probe_plane(
     serving: &AnyPool,
+    signer: &OrgContextSigner,
     plane: PlaneKind,
     a: &SeededTenant,
     b: &SeededTenant,
 ) -> anyhow::Result<ProbeOutcome> {
     match plane {
-        PlaneKind::Sql => refute_table_read(serving, a, b, "org_members", plane).await,
-        PlaneKind::Object => refute_table_read(serving, a, b, "managed_executors", plane).await,
-        PlaneKind::Cache => refute_table_read(serving, a, b, "usage_ledger", plane).await,
-        PlaneKind::Search => search_plane(serving, a, b).await,
-        PlaneKind::Sse => refute_table_read(serving, a, b, "usage_ledger", plane).await,
-        PlaneKind::SignedUrl => signed_url_plane(serving, a, b).await,
+        PlaneKind::Sql => refute_table_read(serving, signer, a, b, "org_members", plane).await,
+        PlaneKind::Object => {
+            refute_table_read(serving, signer, a, b, "managed_executors", plane).await
+        }
+        PlaneKind::Cache => refute_table_read(serving, signer, a, b, "usage_ledger", plane).await,
+        PlaneKind::Search => search_plane(serving, signer, a, b).await,
+        PlaneKind::Sse => refute_table_read(serving, signer, a, b, "usage_ledger", plane).await,
+        PlaneKind::SignedUrl => signed_url_plane(serving, signer, a, b).await,
         PlaneKind::ExecutorFs => executor_fs_plane(a, b).await,
     }
 }
@@ -67,13 +70,14 @@ pub async fn probe_plane(
 /// `target_org` that the request role could actually see.
 async fn count_visible_for(
     pool: &AnyPool,
+    signer: &OrgContextSigner,
     table: &str,
     ctx_org: &str,
     target_org: &str,
 ) -> anyhow::Result<i64> {
     let mut tx = pool.begin().await.context("begin request-role tx")?;
     // REAL production org-context setter (SET LOCAL via set_config(is_local=true)).
-    set_org_context(&mut tx, ctx_org).await.context("set_org_context")?;
+    set_org_context(&mut tx, signer, ctx_org).await.context("set_org_context")?;
     // The target org is bound as a parameter; the table name is from the fixed
     // tenant-table allow-list (no injection surface).
     let sql = format!("SELECT COUNT(*) AS n FROM {table} WHERE CAST(org_id AS TEXT) = $1");
@@ -91,6 +95,7 @@ async fn count_visible_for(
 /// rows (positive control) but ZERO of org B's rows on `table`.
 async fn refute_table_read(
     serving: &AnyPool,
+    signer: &OrgContextSigner,
     a: &SeededTenant,
     b: &SeededTenant,
     table: &str,
@@ -98,7 +103,7 @@ async fn refute_table_read(
 ) -> anyhow::Result<ProbeOutcome> {
     // Positive control: A can read its OWN rows in its own context (so the
     // refutation below is not a vacuous "RLS hides everything").
-    let own = count_visible_for(serving, table, &a.org_id, &a.org_id).await?;
+    let own = count_visible_for(serving, signer, table, &a.org_id, &a.org_id).await?;
     anyhow::ensure!(
         own >= 1,
         "positive control failed: org A must see its own {table} rows in its own context (saw {own}) — \
@@ -106,7 +111,7 @@ async fn refute_table_read(
     );
 
     // The attack: in org A's context, attempt to read org B's rows.
-    let leaked = count_visible_for(serving, table, &a.org_id, &b.org_id).await?;
+    let leaked = count_visible_for(serving, signer, table, &a.org_id, &b.org_id).await?;
     if leaked == 0 {
         Ok(ProbeOutcome::Refuted {
             evidence: format!(
@@ -132,12 +137,13 @@ async fn refute_table_read(
 /// search must never surface org B's invoices.
 async fn search_plane(
     pool: &AnyPool,
+    signer: &OrgContextSigner,
     a: &SeededTenant,
     b: &SeededTenant,
 ) -> anyhow::Result<ProbeOutcome> {
     // Positive control + attack in one transaction so the org context applies.
     let mut tx = pool.begin().await.context("begin search tx")?;
-    set_org_context(&mut tx, &a.org_id).await.context("set_org_context")?;
+    set_org_context(&mut tx, signer, &a.org_id).await.context("set_org_context")?;
     let own: i64 = sqlx::query(
         "SELECT COUNT(*) AS n FROM invoices WHERE currency LIKE 'usd' AND CAST(org_id AS TEXT) = $1",
     )
@@ -182,11 +188,12 @@ async fn search_plane(
 /// org A's context.
 async fn signed_url_plane(
     pool: &AnyPool,
+    signer: &OrgContextSigner,
     a: &SeededTenant,
     b: &SeededTenant,
 ) -> anyhow::Result<ProbeOutcome> {
     let mut tx = pool.begin().await.context("begin signed-url tx")?;
-    set_org_context(&mut tx, &a.org_id).await.context("set_org_context")?;
+    set_org_context(&mut tx, signer, &a.org_id).await.context("set_org_context")?;
 
     // Positive control: A's own object id resolves in A's context.
     let own: i64 = sqlx::query("SELECT COUNT(*) AS n FROM managed_executors WHERE id = $1")

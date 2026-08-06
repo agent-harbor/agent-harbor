@@ -56,7 +56,10 @@ async fn hosted_boot_installs_the_commercial_share_backends() {
     // The hosted-boot path builds `ShareBackends` over the (real-hosted) serving
     // pool; here we build them over the server's own pool since the install only
     // moves the Arcs. This mirrors `Server::with_state`'s real-hosted branch.
-    let backends = ShareBackends::new(state.db.pool().clone());
+    let backends = ShareBackends::new(
+        state.db.pool().clone(),
+        ah_platform_api::test_support::org_context_signer_for_tests(),
+    );
     install_share_backends(&mut state, &backends);
 
     assert!(

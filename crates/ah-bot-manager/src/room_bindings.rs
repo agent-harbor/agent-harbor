@@ -22,10 +22,10 @@
 //! [`crate::ChatBindingStore`] (per-user bindings), which allows the
 //! same platform user to bind to multiple tenants.
 
-use ah_local_db::{Database, dialect::portable};
+use ah_local_db::{Database, dialect::portable_conn};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{Any, AnyConnection, Row};
 use std::sync::Arc;
 
 /// One row in the `chat_room_bindings` table.
@@ -79,6 +79,12 @@ pub enum ChatRoomBindingError {
     /// Bubbled up from the DB layer.
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+    /// Authenticated tenant-context establishment failed.
+    #[error(transparent)]
+    LocalDb(#[from] ah_local_db::Error),
+    /// A cross-tenant dispatcher operation was attempted through a request store.
+    #[error("{0}")]
+    Scope(String),
 }
 
 /// Filter for [`ChatRoomBindingStore::list`].
@@ -104,12 +110,51 @@ pub struct ListFilter {
 #[derive(Clone)]
 pub struct ChatRoomBindingStore {
     db: Arc<Database>,
+    request_scoped: bool,
 }
 
 impl ChatRoomBindingStore {
     /// Construct a new store backed by `db`.
     pub fn new(db: Arc<Database>) -> Self {
-        Self { db }
+        Self {
+            db,
+            request_scoped: false,
+        }
+    }
+
+    /// Construct the request-side store backed by authenticated org context.
+    pub fn for_database(db: Arc<Database>) -> Self {
+        Self {
+            db,
+            request_scoped: true,
+        }
+    }
+
+    /// Construct the explicitly background-scoped dispatcher store.
+    pub fn for_background_database(db: Arc<Database>) -> Self {
+        Self::new(db)
+    }
+
+    async fn begin_tenant_operation(
+        &self,
+        org_id: &str,
+    ) -> Result<sqlx::Transaction<'_, Any>, ChatRoomBindingError> {
+        if self.request_scoped {
+            Ok(self.db.begin_tenant_tx(org_id).await?)
+        } else {
+            Ok(self.db.pool().begin().await?)
+        }
+    }
+
+    async fn begin_worker_operation(
+        &self,
+    ) -> Result<sqlx::Transaction<'_, Any>, ChatRoomBindingError> {
+        if self.request_scoped {
+            return Err(ChatRoomBindingError::Scope(
+                "cross-tenant room-binding operation refused on request-scoped store".into(),
+            ));
+        }
+        Ok(self.db.pool().begin().await?)
     }
 
     /// Create or refresh an active binding for the given room.
@@ -129,30 +174,27 @@ impl ChatRoomBindingStore {
         bound_by_ah_user_id: &str,
     ) -> Result<ChatRoomBinding, ChatRoomBindingError> {
         let now = Utc::now().to_rfc3339();
+        let mut tx = self.begin_tenant_operation(org_id).await?;
 
-        let existing = sqlx::query(
-            &portable(
-                self.db.pool(),
-                r#"
+        let existing = sqlx::query(&portable_conn(
+            tx.as_mut(),
+            r#"
             SELECT id FROM chat_room_bindings
             WHERE channel_type = ? AND platform_chat_id = ?
             ORDER BY (revoked_at IS NULL) DESC, bound_at DESC
             LIMIT 1
             "#,
-            )
-            .await?,
-        )
+        ))
         .bind(channel_type)
         .bind(platform_chat_id)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(tx.as_mut())
         .await?;
 
         if let Some(row) = existing {
             let id: i64 = row.try_get("id").unwrap_or(0);
-            sqlx::query(
-                &portable(
-                    self.db.pool(),
-                    r#"
+            sqlx::query(&portable_conn(
+                tx.as_mut(),
+                r#"
                 UPDATE chat_room_bindings
                 SET org_id = ?,
                     workspace_id = ?,
@@ -161,46 +203,49 @@ impl ChatRoomBindingStore {
                     revoked_at = NULL
                 WHERE id = ?
                 "#,
-                )
-                .await?,
-            )
+            ))
             .bind(org_id)
             .bind(workspace_id)
             .bind(bound_by_ah_user_id)
             .bind(&now)
             .bind(id)
-            .execute(self.db.pool())
+            .execute(tx.as_mut())
             .await?;
-            return self.get_by_id(id).await?.ok_or(ChatRoomBindingError::NotFoundById(id));
+            let binding = self
+                .get_by_id_in_tx(tx.as_mut(), id, Some(org_id))
+                .await?
+                .ok_or(ChatRoomBindingError::NotFoundById(id))?;
+            tx.commit().await?;
+            return Ok(binding);
         }
 
-        sqlx::query(
-            &portable(
-                self.db.pool(),
-                r#"
+        sqlx::query(&portable_conn(
+            tx.as_mut(),
+            r#"
             INSERT INTO chat_room_bindings
                 (channel_type, platform_chat_id, org_id, workspace_id,
                  bound_by_ah_user_id, bound_at, revoked_at)
             VALUES (?, ?, ?, ?, ?, ?, NULL)
             "#,
-            )
-            .await?,
-        )
+        ))
         .bind(channel_type)
         .bind(platform_chat_id)
         .bind(org_id)
         .bind(workspace_id)
         .bind(bound_by_ah_user_id)
         .bind(&now)
-        .execute(self.db.pool())
+        .execute(tx.as_mut())
         .await?;
 
-        self.get_active(channel_type, platform_chat_id).await?.ok_or_else(|| {
-            ChatRoomBindingError::NotFound {
+        let binding = self
+            .get_active_in_tx(tx.as_mut(), channel_type, platform_chat_id, Some(org_id))
+            .await?
+            .ok_or_else(|| ChatRoomBindingError::NotFound {
                 channel_type: channel_type.to_string(),
                 platform_chat_id: platform_chat_id.to_string(),
-            }
-        })
+            })?;
+        tx.commit().await?;
+        Ok(binding)
     }
 
     /// Fetch one binding row by primary key.
@@ -208,22 +253,22 @@ impl ChatRoomBindingStore {
         &self,
         id: i64,
     ) -> Result<Option<ChatRoomBinding>, ChatRoomBindingError> {
-        let row = sqlx::query(
-            &portable(
-                self.db.pool(),
-                r#"
-            SELECT id, channel_type, platform_chat_id, org_id, workspace_id,
-                   bound_by_ah_user_id, bound_at, revoked_at
-            FROM chat_room_bindings
-            WHERE id = ?
-            "#,
-            )
-            .await?,
-        )
-        .bind(id)
-        .fetch_optional(self.db.pool())
-        .await?;
-        Ok(row.map(row_to_binding))
+        let mut tx = self.begin_worker_operation().await?;
+        let binding = self.get_by_id_in_tx(tx.as_mut(), id, None).await?;
+        tx.commit().await?;
+        Ok(binding)
+    }
+
+    /// Request-safe primary-key lookup constrained by authenticated tenant.
+    pub async fn get_by_id_for_tenant(
+        &self,
+        id: i64,
+        org_id: &str,
+    ) -> Result<Option<ChatRoomBinding>, ChatRoomBindingError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let binding = self.get_by_id_in_tx(tx.as_mut(), id, Some(org_id)).await?;
+        tx.commit().await?;
+        Ok(binding)
     }
 
     /// Fetch the most-recent binding for the given
@@ -236,25 +281,26 @@ impl ChatRoomBindingStore {
         channel_type: &str,
         platform_chat_id: &str,
     ) -> Result<Option<ChatRoomBinding>, ChatRoomBindingError> {
-        let row = sqlx::query(
-            &portable(
-                self.db.pool(),
-                r#"
-            SELECT id, channel_type, platform_chat_id, org_id, workspace_id,
-                   bound_by_ah_user_id, bound_at, revoked_at
-            FROM chat_room_bindings
-            WHERE channel_type = ? AND platform_chat_id = ?
-            ORDER BY (revoked_at IS NULL) DESC, bound_at DESC
-            LIMIT 1
-            "#,
-            )
-            .await?,
-        )
-        .bind(channel_type)
-        .bind(platform_chat_id)
-        .fetch_optional(self.db.pool())
-        .await?;
-        Ok(row.map(row_to_binding))
+        let mut tx = self.begin_worker_operation().await?;
+        let binding =
+            self.get_active_in_tx(tx.as_mut(), channel_type, platform_chat_id, None).await?;
+        tx.commit().await?;
+        Ok(binding)
+    }
+
+    /// Request-safe room lookup constrained by authenticated tenant.
+    pub async fn get_active_for_tenant(
+        &self,
+        channel_type: &str,
+        platform_chat_id: &str,
+        org_id: &str,
+    ) -> Result<Option<ChatRoomBinding>, ChatRoomBindingError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let binding = self
+            .get_active_in_tx(tx.as_mut(), channel_type, platform_chat_id, Some(org_id))
+            .await?;
+        tx.commit().await?;
+        Ok(binding)
     }
 
     /// List bindings matching all populated filter fields.  Ordered by
@@ -263,6 +309,11 @@ impl ChatRoomBindingStore {
         &self,
         filter: ListFilter,
     ) -> Result<Vec<ChatRoomBinding>, ChatRoomBindingError> {
+        let mut tx = if let Some(org_id) = filter.org_id.as_deref() {
+            self.begin_tenant_operation(org_id).await?
+        } else {
+            self.begin_worker_operation().await?
+        };
         // sqlx::Any doesn't support dynamic optional binds trivially;
         // build the query explicitly per filter combination.  We compose
         // the predicate string, then bind each present parameter in
@@ -291,7 +342,7 @@ impl ChatRoomBindingStore {
         }
         sql.push_str(" ORDER BY bound_at ASC, id ASC");
 
-        let sql = portable(self.db.pool(), &sql).await?;
+        let sql = portable_conn(tx.as_mut(), &sql);
         let mut query = sqlx::query(&sql);
         if let Some(v) = filter.ah_user_id.as_deref() {
             query = query.bind(v);
@@ -306,8 +357,10 @@ impl ChatRoomBindingStore {
             query = query.bind(v);
         }
 
-        let rows = query.fetch_all(self.db.pool()).await?;
-        Ok(rows.into_iter().map(row_to_binding).collect())
+        let rows = query.fetch_all(tx.as_mut()).await?;
+        let bindings = rows.into_iter().map(row_to_binding).collect();
+        tx.commit().await?;
+        Ok(bindings)
     }
 
     /// Mark a binding revoked by composite key.  Returns the updated
@@ -317,60 +370,166 @@ impl ChatRoomBindingStore {
         channel_type: &str,
         platform_chat_id: &str,
     ) -> Result<ChatRoomBinding, ChatRoomBindingError> {
+        let mut tx = self.begin_worker_operation().await?;
+        let binding = self.revoke_in_tx(tx.as_mut(), channel_type, platform_chat_id, None).await?;
+        tx.commit().await?;
+        Ok(binding)
+    }
+
+    /// Request-safe revoke constrained by authenticated tenant.
+    pub async fn revoke_for_tenant(
+        &self,
+        channel_type: &str,
+        platform_chat_id: &str,
+        org_id: &str,
+    ) -> Result<ChatRoomBinding, ChatRoomBindingError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let binding = self
+            .revoke_in_tx(tx.as_mut(), channel_type, platform_chat_id, Some(org_id))
+            .await?;
+        tx.commit().await?;
+        Ok(binding)
+    }
+
+    async fn revoke_in_tx(
+        &self,
+        conn: &mut AnyConnection,
+        channel_type: &str,
+        platform_chat_id: &str,
+        org_id: Option<&str>,
+    ) -> Result<ChatRoomBinding, ChatRoomBindingError> {
         let now = Utc::now().to_rfc3339();
-        let result = sqlx::query(
-            &portable(
-                self.db.pool(),
-                r#"
-            UPDATE chat_room_bindings
-            SET revoked_at = COALESCE(revoked_at, ?)
-            WHERE channel_type = ? AND platform_chat_id = ?
-            "#,
-            )
-            .await?,
-        )
-        .bind(&now)
-        .bind(channel_type)
-        .bind(platform_chat_id)
-        .execute(self.db.pool())
-        .await?;
+        let org_predicate = if org_id.is_some() {
+            " AND org_id = ?"
+        } else {
+            ""
+        };
+        let template = format!(
+            "UPDATE chat_room_bindings SET revoked_at = COALESCE(revoked_at, ?) \
+             WHERE channel_type = ? AND platform_chat_id = ?{org_predicate}"
+        );
+        let sql = portable_conn(conn, &template);
+        let mut query = sqlx::query(&sql).bind(&now).bind(channel_type).bind(platform_chat_id);
+        if let Some(org_id) = org_id {
+            query = query.bind(org_id);
+        }
+        let result = query.execute(&mut *conn).await?;
         if result.rows_affected() == 0 {
             return Err(ChatRoomBindingError::NotFound {
                 channel_type: channel_type.to_string(),
                 platform_chat_id: platform_chat_id.to_string(),
             });
         }
-        self.get_active(channel_type, platform_chat_id).await?.ok_or_else(|| {
-            ChatRoomBindingError::NotFound {
+        self.get_active_in_tx(conn, channel_type, platform_chat_id, org_id)
+            .await?
+            .ok_or_else(|| ChatRoomBindingError::NotFound {
                 channel_type: channel_type.to_string(),
                 platform_chat_id: platform_chat_id.to_string(),
-            }
-        })
+            })
     }
 
     /// Mark a binding revoked by primary key.  Returns the updated row.
     /// Idempotent.
     pub async fn revoke_by_id(&self, id: i64) -> Result<ChatRoomBinding, ChatRoomBindingError> {
+        let mut tx = self.begin_worker_operation().await?;
+        let binding = self.revoke_by_id_in_tx(tx.as_mut(), id, None).await?;
+        tx.commit().await?;
+        Ok(binding)
+    }
+
+    /// Request-safe primary-key revoke constrained by authenticated tenant.
+    pub async fn revoke_by_id_for_tenant(
+        &self,
+        id: i64,
+        org_id: &str,
+    ) -> Result<ChatRoomBinding, ChatRoomBindingError> {
+        let mut tx = self.begin_tenant_operation(org_id).await?;
+        let binding = self.revoke_by_id_in_tx(tx.as_mut(), id, Some(org_id)).await?;
+        tx.commit().await?;
+        Ok(binding)
+    }
+
+    async fn revoke_by_id_in_tx(
+        &self,
+        conn: &mut AnyConnection,
+        id: i64,
+        org_id: Option<&str>,
+    ) -> Result<ChatRoomBinding, ChatRoomBindingError> {
         let now = Utc::now().to_rfc3339();
-        let result = sqlx::query(
-            &portable(
-                self.db.pool(),
-                r#"
-            UPDATE chat_room_bindings
-            SET revoked_at = COALESCE(revoked_at, ?)
-            WHERE id = ?
-            "#,
-            )
-            .await?,
-        )
-        .bind(&now)
-        .bind(id)
-        .execute(self.db.pool())
-        .await?;
+        let org_predicate = if org_id.is_some() {
+            " AND org_id = ?"
+        } else {
+            ""
+        };
+        let template = format!(
+            "UPDATE chat_room_bindings SET revoked_at = COALESCE(revoked_at, ?) \
+             WHERE id = ?{org_predicate}"
+        );
+        let sql = portable_conn(conn, &template);
+        let mut query = sqlx::query(&sql).bind(&now).bind(id);
+        if let Some(org_id) = org_id {
+            query = query.bind(org_id);
+        }
+        let result = query.execute(&mut *conn).await?;
         if result.rows_affected() == 0 {
             return Err(ChatRoomBindingError::NotFoundById(id));
         }
-        self.get_by_id(id).await?.ok_or(ChatRoomBindingError::NotFoundById(id))
+        self.get_by_id_in_tx(conn, id, org_id)
+            .await?
+            .ok_or(ChatRoomBindingError::NotFoundById(id))
+    }
+
+    async fn get_by_id_in_tx(
+        &self,
+        conn: &mut AnyConnection,
+        id: i64,
+        org_id: Option<&str>,
+    ) -> Result<Option<ChatRoomBinding>, ChatRoomBindingError> {
+        let org_predicate = if org_id.is_some() {
+            " AND org_id = ?"
+        } else {
+            ""
+        };
+        let template = format!(
+            "SELECT id, channel_type, platform_chat_id, org_id, workspace_id, \
+                    bound_by_ah_user_id, bound_at, revoked_at \
+             FROM chat_room_bindings WHERE id = ?{org_predicate}"
+        );
+        let sql = portable_conn(conn, &template);
+        let mut query = sqlx::query(&sql).bind(id);
+        if let Some(org_id) = org_id {
+            query = query.bind(org_id);
+        }
+        let row = query.fetch_optional(&mut *conn).await?;
+        Ok(row.map(row_to_binding))
+    }
+
+    async fn get_active_in_tx(
+        &self,
+        conn: &mut AnyConnection,
+        channel_type: &str,
+        platform_chat_id: &str,
+        org_id: Option<&str>,
+    ) -> Result<Option<ChatRoomBinding>, ChatRoomBindingError> {
+        let org_predicate = if org_id.is_some() {
+            " AND org_id = ?"
+        } else {
+            ""
+        };
+        let template = format!(
+            "SELECT id, channel_type, platform_chat_id, org_id, workspace_id, \
+                    bound_by_ah_user_id, bound_at, revoked_at \
+             FROM chat_room_bindings \
+             WHERE channel_type = ? AND platform_chat_id = ?{org_predicate} \
+             ORDER BY (revoked_at IS NULL) DESC, bound_at DESC LIMIT 1"
+        );
+        let sql = portable_conn(conn, &template);
+        let mut query = sqlx::query(&sql).bind(channel_type).bind(platform_chat_id);
+        if let Some(org_id) = org_id {
+            query = query.bind(org_id);
+        }
+        let row = query.fetch_optional(&mut *conn).await?;
+        Ok(row.map(row_to_binding))
     }
 }
 

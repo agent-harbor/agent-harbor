@@ -572,6 +572,7 @@ async fn migrator_schema_only_preserves_old_manifest_and_prepares_platform_catal
     let names = platform_names_in_product_schema(&uniq());
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
         platform_names: Some(names.clone()),
     })
@@ -585,6 +586,7 @@ async fn migrator_schema_only_preserves_old_manifest_and_prepares_platform_catal
     // those platform-owned properties and must remain stable and idempotent.
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
         platform_names: Some(names.clone()),
     })
@@ -640,6 +642,7 @@ async fn migrator_schema_only_preserves_old_manifest_and_prepares_platform_catal
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names),
     })
@@ -675,6 +678,7 @@ async fn migrator_full_current_is_explicit_and_records_rename() {
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names),
     })
@@ -734,6 +738,7 @@ async fn migrator_full_current_accepts_authentic_current_pre_parity_catalog() {
     let names = platform_names_in_product_schema(&uniq());
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names),
     })
@@ -780,6 +785,7 @@ async fn migrator_failure_closes_privileged_pool_and_does_not_prepare_platform()
     let names = PgNames::with_suffix(&uniq());
     let error = run_migration(MigrationConfig {
         migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
         platform_names: Some(names.clone()),
     })
@@ -987,6 +993,7 @@ async fn migrator_hostile_partial_additive_shape_rolls_back_org_expansion_and_pl
     let names = PgNames::with_suffix(&uniq());
     let error = run_migration(MigrationConfig {
         migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
         platform_names: Some(names.clone()),
     })
@@ -1072,6 +1079,7 @@ async fn migrator_hostile_complete_additive_shape_blocks_full_current_without_pa
     let names = platform_names_in_product_schema(&uniq());
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
         platform_names: Some(names.clone()),
     })
@@ -1089,6 +1097,7 @@ async fn migrator_hostile_complete_additive_shape_blocks_full_current_without_pa
 
     let error = run_migration(MigrationConfig {
         migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names),
     })

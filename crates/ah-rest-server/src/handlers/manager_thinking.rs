@@ -743,7 +743,7 @@ async fn persist_report_entry(
     let Some(task_id) = assistant.task_id.as_deref() else {
         return Ok(Vec::new());
     };
-    let task = TaskStore::new(state.db.pool(), tenant_ctx)
+    let task = TaskStore::for_database(state.db.as_ref(), tenant_ctx)
         .get(&TaskId(task_id.to_string()))
         .await
         .map_err(|err| ServerError::Internal(format!("failed to load task: {err}")))?

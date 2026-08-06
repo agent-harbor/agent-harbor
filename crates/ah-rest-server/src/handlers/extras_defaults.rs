@@ -203,7 +203,7 @@ async fn build_defaults_response(
     let (frag_scope, scope_key) = resolve_scope(scope, team_ctx, workspace_id, repo_id)?;
 
     // The enabled set AT this scope: the single scope fragment, read directly.
-    let store = ConfigFragmentsStore::new(db.pool());
+    let store = ConfigFragmentsStore::for_database(db);
     let at_scope_doc = store
         .get_fragment(&org_id, frag_scope, &scope_key, FRAGMENT_NAME)
         .await
@@ -329,7 +329,7 @@ pub async fn set_extra_defaults(
     // pins (or an empty `extras` document), mutate only the touched per-extra
     // keys, and upsert. This is the same seam the plugin-enablement control plane
     // and the EX16 reload use — no second extras store.
-    let store = ConfigFragmentsStore::new(state.db.pool());
+    let store = ConfigFragmentsStore::for_database(state.db.as_ref());
     let existing = store
         .get_fragment(&org_id, frag_scope, &scope_key, FRAGMENT_NAME)
         .await

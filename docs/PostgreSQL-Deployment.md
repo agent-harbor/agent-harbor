@@ -57,17 +57,23 @@ terminated before the migration process exits.
 The combined `DATABASE_URL` path is retained for ordinary self-hosted
 deployments. The managed real-hosted plane uses a stricter process boundary:
 
-| Process                  | Required database variable(s)                                                          |
-| ------------------------ | -------------------------------------------------------------------------------------- |
-| `ah-migrate` one-shot    | `AH_MIGRATION_DATABASE_URL` only                                                       |
-| `ah-rest-server` serving | `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL`, and `AH_MAINTENANCE_DATABASE_URL` |
+| Process                  | Required variables                                                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `ah-migrate` one-shot    | `AH_MIGRATION_DATABASE_URL` and `AH_ORG_CONTEXT_HMAC_KEY`                                                                 |
+| `ah-rest-server` serving | `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL`, `AH_MAINTENANCE_DATABASE_URL`, and `AH_ORG_CONTEXT_HMAC_KEY`         |
+| `ah-admin-api` serving   | `AH_SERVING_DATABASE_URL`, `AH_ORG_CONTEXT_HMAC_KEY`, `ADMIN_API_BEARER_TOKENS`, and optional `PORTAL_API_SESSION_TOKENS` |
 
 `DATABASE_URL`, `AH_DATABASE_URL`, and every migration/owner alias are forbidden
 in the real-hosted serving process. The serving URL authenticates directly as
 the request role, the worker URL as the tenant-global background role, and the
 maintenance URL as a distinct non-owner JIT login. No database DSN is accepted
 in `ah-migrate` command-line arguments or rendered by the hosted NixOS module
-into the Nix store.
+into the Nix store. Both disjoint environment files must carry the same exactly
+32-byte organization-context HMAC key (hex or base64). Migration installs the
+database verifier for that key; prepared serving rejects a different key before
+binding. The key is never read from TOML or logged through configuration debug
+output. The Admin API consumes its request-role identity and keys from its own
+runtime `servingSecretsFile`; its NixOS module does not accept or render a DSN.
 
 ### Connection URL Format
 
@@ -174,26 +180,41 @@ phase with no default:
   select it only after old rollback targets are retired, or for a fresh install
   with no old fleet.
 
-> **Current rollout blockers:** merged platform revision
-> `5f94e0cb75064a2e54505a3a3a5e2783e505fcfb` accepts the pre-rename `users`
-> shape, and the product migration now materializes the 13 missing hosted
-> channel, binding, scheduler, JTI, and recording relations. Deployment is still
-> blocked until the product establishes transaction-local organization context
-> for every request-role PostgreSQL transaction through the required
-> HMAC-verifying `SECURITY DEFINER` setter (raw request/worker `SET LOCAL` is not
-> an acceptable trust boundary) and the platform applies and
-> attests complete forced-RLS request policies plus explicit tenant-global worker
-> grants/policies for the audited product relations. The pinned platform migration
-> currently supplies cross-org worker policy only for `commands`; the 19-relation
-> policy set exercised by the product integration fixture is the intended contract,
-> not current migration output. The remaining product stores
-> must also receive PostgreSQL-dialect coverage before claiming full WebUI parity.
-> The credential split is therefore a fail-closed foundation, not functional
-> hosted parity. Real-hosted startup keeps the not-yet-ported GitHub, WhatsApp, and
-> auto-approval global supervisors disabled; optional-install and other missing-
-> catalog loops remain unavailable until their schema/policy/store contracts land.
-> After those changes, repin the platform and rerun the mandatory restricted-role
-> boot/runtime suite with no permission, missing-relation, or detached-task errors.
+> **Current rollout blockers:** reviewed platform revision
+> `e361ab35b174267b8068da48b1c18e7ab78fdd7c` includes pre-rename `users`
+> compatibility and now owns the exact product security registries: 21 optional
+> tenant-scoped relations, 19 explicit cross-org worker RLS relations, and three
+> justified direct non-RLS worker relations. The product one-shot applies and
+> attests that authoritative policy/grant layer, and migration plus prepared
+> serving consume the same explicit HMAC key. Prepared boot fails closed on a
+> wrong key. Normal server exit and post-composition bind failures also close the
+> product pools, invoke the platform cell's structured shutdown, and join its
+> sweepers.
+>
+> Signed transaction propagation is complete for that exact 21/19/3 registry.
+> Registered request stores derive organization authority from authenticated or
+> resource-parent context, open one transaction, and install context only through
+> the typed platform signer and HMAC-verifying `SECURITY DEFINER` setter.
+> Registered supervisors use explicitly separate background stores; request
+> stores cannot invoke their cross-org operations. PostgreSQL without a signer
+> fails closed, and no store rediscovers authority from process globals, payload
+> tenant identifiers, raw `SET LOCAL`, or unsigned custom GUCs.
+>
+> Deployment is still blocked on the next catalog/authority slice. The Admin
+> portal's required `audit_events` write and its tenant/quota/usage reads, plus
+> global admin operations, still use raw-pool tables that have not been ported.
+> The mandatory
+> `hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed` test is
+> owner-backed SQL-portability evidence, not proof of the production
+> `AdminApiState::for_database` constructor. A separate mandatory request-role
+> test proves only the two registered Admin relations (`api_keys` and
+> `support_tickets`) and deliberately stops before the audit write that has not
+> been ported.
+> Broader product stores and the disabled GitHub, WhatsApp, auto-approval, and
+> optional-install supervisors also remain unavailable until their schema,
+> signed-transaction, policy, dialect, and restricted-role contracts land.
+> After those changes, rerun the complete restricted-role boot/runtime suite
+> with no permission, missing-relation, or detached-task errors.
 >
 > Mixed-version evidence remains separate: execute the exact pinned pre-rename
 > and current serving binaries against the same expanded catalog before rollout.

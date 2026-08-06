@@ -92,6 +92,18 @@ pub fn decode_sso_kek(raw: &str) -> Option<Vec<u8>> {
     ah_platform_api::hosted_boot::decode_kek(raw)
 }
 
+/// Decode and validate the deployment key used to authenticate PostgreSQL
+/// transaction-local organization context.
+///
+/// The accepted operator encodings intentionally match the existing SSO KEK
+/// contract (hex or standard base64), but the returned value is the platform's
+/// redacting signer rather than raw bytes. This keeps the secret out of derived
+/// `Debug` output while making the exactly-32-byte boundary explicit.
+pub fn decode_org_context_signer(raw: &str) -> Option<ah_platform_api::security::OrgContextSigner> {
+    let bytes = ah_platform_api::hosted_boot::decode_kek(raw)?;
+    ah_platform_api::security::OrgContextSigner::new(&bytes).ok()
+}
+
 /// Parse the comma-separated origin-ingress host list used by the hosted
 /// front-door layer.
 ///
@@ -147,6 +159,13 @@ pub struct PlatformConfig {
     /// authenticate as a login distinct from the request login and may assume
     /// only the platform maintenance role.
     pub maintenance_database_url: Option<String>,
+
+    /// Required signer for the HMAC-authenticated PostgreSQL organization
+    /// context. Sourced only from `AH_ORG_CONTEXT_HMAC_KEY`; never from TOML,
+    /// database owner credentials, or a process-global registry. Its custom
+    /// `Debug` implementation redacts the key material.
+    #[serde(skip)]
+    pub org_context_signer: Option<ah_platform_api::security::OrgContextSigner>,
 
     /// The enterprise-SSO key-encryption key (KEK) `(kek_bytes, kek_id)` used to
     /// envelope-encrypt per-org SSO client secrets (M15-G2). Decoded from
@@ -1016,7 +1035,7 @@ pub async fn assemble_db_injected_layers(
     db: &Database,
     selectors: &DbLayerSelectors<'_>,
 ) -> ah_local_db::Result<Vec<InjectedLayer>> {
-    let store = ConfigFragmentsStore::new(db.pool());
+    let store = ConfigFragmentsStore::for_database(db);
     let mut layers = Vec::new();
     // (scope, scope_key) in foundation-first order. The org layer always
     // applies with the empty scope_key; the rest apply only when selected.
@@ -1119,20 +1138,20 @@ mod tests {
     };
     use uuid::Uuid;
 
-    struct TestLog {
+    pub(super) struct TestLog {
         path: PathBuf,
         file: File,
     }
 
     impl TestLog {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let mut path = std::env::temp_dir();
             path.push(format!("ah-rest-server-{}-{}.log", name, Uuid::new_v4()));
             let file = File::create(&path).expect("create log file");
             Self { path, file }
         }
 
-        fn record(&mut self, msg: &str) {
+        pub(super) fn record(&mut self, msg: &str) {
             writeln!(self.file, "{}", msg).expect("write log line");
         }
     }
@@ -1612,6 +1631,26 @@ pub enum ConfigError {
 #[cfg(test)]
 mod toml_tests {
     use super::*;
+
+    #[test]
+    fn org_context_secret_is_exact_and_redacted_from_platform_debug() {
+        let mut log = super::tests::TestLog::new(
+            "org_context_secret_is_exact_and_redacted_from_platform_debug",
+        );
+        let sentinel_hex = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        let signer = decode_org_context_signer(sentinel_hex).expect("32-byte hex signer");
+        let config = PlatformConfig {
+            org_context_signer: Some(signer),
+            ..Default::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains(sentinel_hex));
+        assert!(decode_org_context_signer("too-short").is_none());
+        assert!(decode_org_context_signer(&"00".repeat(31)).is_none());
+        assert!(decode_org_context_signer(&"00".repeat(33)).is_none());
+        log.record("validated exact key length and redacted Debug rendering");
+    }
 
     #[test]
     fn real_hosted_database_environment_rejects_owner_visibility_before_resolution() {
