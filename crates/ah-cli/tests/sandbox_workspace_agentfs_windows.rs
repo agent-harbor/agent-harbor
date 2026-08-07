@@ -63,6 +63,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Deadline-bounded child waits, shared with the cross-platform path-class suite.
+#[path = "common/bounded_command.rs"]
+mod bounded_command;
+
 /// Path to the `ah.exe` integration tests should drive. Cargo populates
 /// `CARGO_BIN_EXE_ah` automatically for integration tests in the
 /// ah-cli crate (the test sees the same binary nextest just built),
@@ -292,11 +296,16 @@ fn run_sandbox_with_env(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let output = cmd.output().expect("ah agent sandbox spawn");
+    // Bounded: a plain `output()` waits forever, so a sandbox child blocked on
+    // a wedged AgentFS mount would hang this test until nextest's per-test
+    // `terminate-after` killed it with no diagnostic — which is exactly how
+    // this binary spent ~4 hours of a full-suite run. See
+    // `tests/common/bounded_command.rs`.
+    let output = bounded_command::output_bounded(cmd);
     (
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status_code.unwrap_or(-1),
+        output.stdout,
+        output.stderr,
     )
 }
 
@@ -1814,27 +1823,15 @@ fn run_sandbox_with_log(
     bash_cmd: &str,
     control_path: &std::path::Path,
 ) -> (i32, String, String) {
-    let bash = resolve_test_bash();
-    let output = Command::new(ah)
-        .args([
-            "agent",
-            "sandbox",
-            "--fs-snapshots",
-            provider,
-            "--",
-            &bash,
-            "-c",
-            bash_cmd,
-        ])
-        .env("AGENTFS_CONTROL_PATH", control_path)
-        .env("AGENTFS_INTERPOSE_LOG", "1")
-        .current_dir(cwd)
-        .output()
-        .expect("ah agent sandbox spawn");
-    (
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
+    // Delegates to `run_sandbox_with_env` so the argv shape, `current_dir`
+    // and the bounded child wait all stay defined in exactly one place.
+    run_sandbox_with_env(
+        ah,
+        cwd,
+        provider,
+        bash_cmd,
+        control_path,
+        &[("AGENTFS_INTERPOSE_LOG", std::ffi::OsStr::new("1"))],
     )
 }
 

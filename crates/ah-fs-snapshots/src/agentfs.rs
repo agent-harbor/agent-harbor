@@ -388,57 +388,79 @@ fn interpose_preload_configured() -> bool {
     std::env::var_os(ENV_INTERPOSE_PRELOADED).is_some() || std::env::var_os("LD_PRELOAD").is_some()
 }
 
-// Phase 1 of Auto-Daemonization.md (Windows): the WinFsp host that owns
-// the per-user AgentFS mount is held as a process-singleton so a single
-// `ah` invocation that touches AgentFS more than once reuses one mount.
-// The `Drop` impl on `WinFspHost` terminates the host on process exit.
-// Phase 2 lifts this ownership into `ah daemon serve`'s Windows path so
-// the host persists across `ah` invocations under the unified daemon's
+// Phase 1 of Auto-Daemonization.md (Windows): make the per-user AgentFS
+// WinFsp mount available to this process, spawning its host if nobody has
+// yet.  Phase 2 lifts ownership into `ah daemon serve`'s Windows path so the
+// host persists across `ah` invocations under the unified daemon's
 // idle-timeout.
+//
+// ## Ownership
+//
+// The mount at `%LOCALAPPDATA%\AgentHarbor\agentfs` is SHARED: any concurrent
+// `ah` process may reuse it the moment its control file appears.  This used to
+// be modelled as a process-singleton `OnceLock<WinFspHost>` whose `Drop` killed
+// the host — which meant the first `ah.exe` to touch AgentFS owned a resource
+// everyone else depended on, and tore it down on exit even while other
+// processes were mid-operation on it.  Observed directly: a second sandbox
+// reusing the first's host lost the mount when the first exited and leaked its
+// branch with `failed to open AgentFS control file …: The system cannot find
+// the path specified. (os error 3)`; when the teardown lands *during* the
+// host's death the call blocks in the WinFsp driver instead, which is where
+// `sandbox_workspace_agentfs_windows`'s 720-second nextest timeouts came from.
+//
+// Ownership is therefore a SHARED, named kill-on-close job
+// (`crate::winfsp_mount_lease::SharedMountJob`): every user of the mount holds
+// a handle to it, and the kernel terminates the host only when the LAST such
+// handle closes — not when whichever process arrived first happens to exit.
+//
+// Note the job handle, not a `Drop` impl, is what carries the lifetime. `ah`
+// parks its mount state in a `static`, and Rust never drops statics; the
+// previous "the `Drop` impl on `WinFspHost` terminates the host on process
+// exit" comment was untrue — the kernel's handle cleanup was doing that work.
+// Handle closure happens on every exit path, so the reap is robust in a way a
+// `Drop` could not be.
 #[cfg(target_os = "windows")]
 fn ensure_process_winfsp_host(workspace_root: &Path) -> anyhow::Result<()> {
+    use crate::winfsp_mount_lease::SharedMountJob;
     use std::sync::OnceLock;
-    static WINFSP_HOST: OnceLock<std::sync::Mutex<Option<crate::winfsp_host::WinFspHost>>> =
-        OnceLock::new();
-    let slot = WINFSP_HOST.get_or_init(|| std::sync::Mutex::new(None));
-    let mut guard = slot.lock().expect("WinFsp host singleton poisoned");
+
+    static MOUNT_JOB: OnceLock<std::sync::Mutex<Option<SharedMountJob>>> = OnceLock::new();
+    let slot = MOUNT_JOB.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = slot.lock().expect("WinFsp shared mount job slot poisoned");
     if guard.is_some() {
         return Ok(());
     }
 
-    // Cross-process serialization: when `just test-rust` runs many
-    // AgentFS-touching tests concurrently, each test's `ah.exe` reaches
-    // `ensure_process_winfsp_host` at nearly the same moment.  The
-    // existence check at the call site (`!control_path.exists()`) is
-    // racy — two processes can both observe "no host" and try to mount
-    // the same per-user path, with one losing to
-    // STATUS_OBJECT_NAME_COLLISION (NTSTATUS 0xD0000035) and tearing
-    // down the directory the winning process is already mid-mount on.
-    // Take an exclusive `fslock` on a per-user sentinel before
-    // re-checking the control file and spawning, so only one process
-    // is inside the spawn critical section at a time.  The first to
-    // acquire creates the mount; subsequent acquirers see the control
-    // file present and skip the spawn entirely.  `fslock` releases on
-    // Drop, so a process crash inside the section never deadlocks.
     let mount_point = ah_domain_types::get_default_mount_point();
     let control_path = mount_point.join(".agentfs").join("control");
-    let lock_path = mount_point
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("agentfs-spawn.lock");
-    if let Some(parent) = lock_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut spawn_lock = fslock::LockFile::open(&lock_path)
-        .map_err(|e| anyhow::anyhow!("opening WinFsp spawn lock {}: {e}", lock_path.display()))?;
-    spawn_lock
-        .lock()
-        .map_err(|e| anyhow::anyhow!("acquiring WinFsp spawn lock: {e}"))?;
 
-    // Re-check: another process may have spawned the host while we
-    // were waiting for the lock.  In that case its `WinFspHost`
-    // singleton holds the child; we just need a working mount.
-    if control_path.exists() {
+    // Join the shared job BEFORE looking at the mount, so the host cannot be
+    // reaped in the window between our check and our use of it.
+    let mount_job = SharedMountJob::open(&mount_point)?;
+
+    // The probe is bounded: `Path::exists` on a mount whose host stopped
+    // answering never returns (see `crate::mount_probe`).
+    if crate::winfsp_host::probe_control_file(&control_path)? {
+        *guard = Some(mount_job);
+        return Ok(());
+    }
+
+    // Cross-process serialization of the *spawn*: when `just test-rust` runs
+    // many AgentFS-touching tests concurrently, each test's `ah.exe` reaches
+    // this point at nearly the same moment.  The existence check above is
+    // racy on its own — two processes can both observe "no host" and try to
+    // mount the same per-user path, with one losing to
+    // STATUS_OBJECT_NAME_COLLISION (NTSTATUS 0xD0000035) and tearing down the
+    // directory the winning process is already mid-mount on.  Hold an
+    // exclusive, mount-keyed, time-bounded lock across the re-check and the
+    // spawn so only one process is inside the critical section; the first to
+    // acquire creates the mount and everyone else sees the control file.
+    let spawn_lock = crate::winfsp_mount_lease::acquire_spawn_lock(
+        &mount_point,
+        crate::winfsp_host::SPAWN_LOCK_TIMEOUT,
+    )?;
+    if crate::winfsp_host::probe_control_file(&control_path)? {
+        *guard = Some(mount_job);
         return Ok(());
     }
 
@@ -449,9 +471,13 @@ fn ensure_process_winfsp_host(workspace_root: &Path) -> anyhow::Result<()> {
     // bench-nim regression: workspace on `D:\...\bench-repos\nim-bootstrap`
     // whose ancestor `D:\ah\dev` holds several sibling VCS roots, so the
     // detector picks `D:\ah\dev` and every in-branch `/koch.nim` read
-    // misses).  See `WinFspHost::start_at_default_for_workspace`.
-    let host = crate::winfsp_host::WinFspHost::start_at_default_for_workspace(workspace_root)?;
-    *guard = Some(host);
+    // misses).  See `WinFspHost::start_shared_at_default_for_workspace`.
+    crate::winfsp_host::WinFspHost::start_shared_at_default_for_workspace(
+        workspace_root,
+        &mount_job,
+    )?;
+    drop(spawn_lock);
+    *guard = Some(mount_job);
     Ok(())
 }
 
@@ -1222,19 +1248,27 @@ impl FsSnapshotProvider for AgentFsProvider {
                 control_path = %control_path.display(),
                 "AgentFS Windows: using control endpoint (override via AGENTFS_CONTROL_PATH)"
             );
-            // If the control file is not present, lazily spawn an
-            // `agentfs-winfsp-host.exe` for the canonical default mount
-            // point.  The host is held by a process-singleton
-            // `OnceLock<WinFspHost>` so subsequent AgentFS workspace
-            // requests reuse the same mount; its Drop kills the child
-            // on process exit.  This is the Phase 1 plumbing per
+            // Join the shared per-user mount, lazily spawning an
+            // `agentfs-winfsp-host.exe` for the canonical default mount point
+            // if nobody has yet.  This is the Phase 1 plumbing per
             // Auto-Daemonization.md; Phase 2 moves ownership into
-            // `ah daemon serve`'s Windows path so the host outlives a
-            // single CLI invocation.  When AGENTFS_CONTROL_PATH is
-            // set the override is honored as-is — tests and manual
-            // bench runs that point at a foreign mount must continue
-            // to work without spawning a competing host.
-            if !control_path.exists() && std::env::var_os("AGENTFS_CONTROL_PATH").is_none() {
+            // `ah daemon serve`'s Windows path so the host outlives a single
+            // CLI invocation.
+            //
+            // This call is UNCONDITIONAL — `ensure_process_winfsp_host` does
+            // its own (bounded) control-file probe and returns early when a
+            // host is already serving the mount.  It used to be guarded here
+            // by `!control_path.exists()`, which meant a process that *reused*
+            // an existing host never registered as a user of it: it skipped
+            // the whole function, never joined the shared kill-on-close job,
+            // and so the spawner's exit tore the mount down underneath it.
+            // That is the defect behind the `sandbox_workspace_agentfs_windows`
+            // timeouts; see `crate::winfsp_mount_lease`.
+            //
+            // When AGENTFS_CONTROL_PATH is set the override is honored as-is —
+            // tests and manual bench runs that point at a foreign mount must
+            // continue to work without spawning or joining anything.
+            if std::env::var_os("AGENTFS_CONTROL_PATH").is_none() {
                 ensure_process_winfsp_host(repo)
                     .map_err(|e| Error::provider(format!("starting agentfs-winfsp-host: {e}")))?;
             }
@@ -3881,9 +3915,76 @@ mod fuse {
         }
     }
 
+    /// Perform the raw request/response ioctl exchange against `control_path`.
+    ///
+    /// Split out of [`ControlClient::send_request`] so it can run on the
+    /// watchdog thread that bounds it: both the `open` and the ioctl block
+    /// indefinitely against a mount whose filesystem host has stopped
+    /// answering, and a thread parked there cannot be reclaimed from user
+    /// space.  Owning all of its inputs (an owned `PathBuf` is passed by the
+    /// caller's clone, and `frame` is moved in) is what lets the caller
+    /// abandon it safely on timeout.
+    ///
+    /// Returns the buffer with the response written over the request.
+    fn control_ioctl_exchange(control_path: &Path, mut frame: Vec<u8>) -> Result<Vec<u8>> {
+        let buffer_len = frame.len();
+        let file = OpenOptions::new().read(true).write(true).open(control_path).map_err(|err| {
+            Error::provider(format!(
+                "failed to open AgentFS control file {}: {}",
+                control_path.display(),
+                err
+            ))
+        })?;
+
+        #[cfg(unix)]
+        let result = {
+            let fd = file.as_raw_fd();
+            unsafe {
+                libc::ioctl(
+                    fd,
+                    AGENTFS_IOCTL_CMD as _,
+                    frame.as_mut_ptr() as *mut libc::c_void,
+                )
+            }
+        };
+
+        #[cfg(target_os = "windows")]
+        let result = {
+            let mut bytes_returned = 0u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle() as HANDLE,
+                    AGENTFS_IOCTL_CMD,
+                    frame.as_mut_ptr() as *mut core::ffi::c_void,
+                    buffer_len as u32,
+                    frame.as_mut_ptr() as *mut core::ffi::c_void,
+                    buffer_len as u32,
+                    &mut bytes_returned as *mut u32,
+                    core::ptr::null_mut(),
+                )
+            };
+            if ok == 0 { -1 } else { 0 }
+        };
+        drop(file);
+
+        if result < 0 {
+            return Err(Error::provider(format!(
+                "AgentFS ioctl failed for {}: {}",
+                control_path.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(frame)
+    }
+
     impl ControlClient {
         pub(super) fn new(control_path: PathBuf) -> Result<Self> {
-            if !control_path.exists() {
+            // Bounded: the control file lives ON the mount, so this predicate
+            // is a synchronous round-trip into the filesystem driver and hangs
+            // forever when the host stops answering (see `crate::mount_probe`).
+            let present = crate::mount_probe::path_exists_bounded(&control_path)
+                .map_err(|e| Error::provider(e.to_string()))?;
+            if !present {
                 return Err(Error::provider(format!(
                     "AgentFS control file missing at {}",
                     control_path.display()
@@ -3910,53 +4011,24 @@ mod fuse {
             frame.extend_from_slice(&payload);
             frame.resize(IOCTL_BUFFER_SIZE, 0); // Ensure buffer is large enough for response
 
-            let file = OpenOptions::new().read(true).write(true).open(&self.control_path).map_err(
-                |err| {
-                    Error::provider(format!(
-                        "failed to open AgentFS control file {}: {}",
-                        self.control_path.display(),
-                        err
-                    ))
-                },
-            )?;
-            #[cfg(unix)]
-            let result = {
-                let fd = file.as_raw_fd();
-                unsafe {
-                    libc::ioctl(
-                        fd,
-                        AGENTFS_IOCTL_CMD as _,
-                        frame.as_mut_ptr() as *mut libc::c_void,
-                    )
-                }
-            };
-
-            #[cfg(target_os = "windows")]
-            let result = {
-                let mut bytes_returned = 0u32;
-                let ok = unsafe {
-                    DeviceIoControl(
-                        file.as_raw_handle() as HANDLE,
-                        AGENTFS_IOCTL_CMD,
-                        frame.as_mut_ptr() as *mut core::ffi::c_void,
-                        IOCTL_BUFFER_SIZE as u32,
-                        frame.as_mut_ptr() as *mut core::ffi::c_void,
-                        IOCTL_BUFFER_SIZE as u32,
-                        &mut bytes_returned as *mut u32,
-                        core::ptr::null_mut(),
-                    )
-                };
-                if ok == 0 { -1 } else { 0 }
-            };
-            drop(file);
-
-            if result < 0 {
-                return Err(Error::provider(format!(
-                    "AgentFS ioctl failed for {}: {}",
-                    self.control_path.display(),
-                    io::Error::last_os_error()
-                )));
-            }
+            // Run the blocking open+ioctl exchange under a deadline.  Both
+            // halves are synchronous round-trips into the filesystem driver
+            // serving the mount, so when the host behind that mount stops
+            // answering — killed mid-request, suspended, deadlocked — they
+            // never return and this process parks in the kernel until
+            // something external kills it.  That is precisely how the
+            // `sandbox_workspace_agentfs_windows` cases turned into ~20
+            // anonymous 720-second nextest timeouts.  The macOS FSKit client
+            // below already guards its equivalent exchange the same way; this
+            // is the FUSE/WinFsp sibling.  See `crate::mount_probe`.
+            let control_path = self.control_path.clone();
+            let frame = crate::mount_probe::run_bounded(
+                "AgentFS control RPC",
+                &self.control_path,
+                crate::mount_probe::control_rpc_timeout(),
+                move || control_ioctl_exchange(&control_path, frame),
+            )
+            .map_err(|e| Error::provider(e.to_string()))??;
 
             if frame.len() < 4 {
                 return Err(Error::provider(

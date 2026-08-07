@@ -66,6 +66,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+/// Deadline-bounded child waits, shared with the per-OS sandbox suites.
+#[path = "common/bounded_command.rs"]
+mod bounded_command;
+
 // ===== Cross-platform fixtures =====
 
 /// The canonical fs-snapshots provider for the host OS.
@@ -267,11 +271,15 @@ fn run_sandbox(workspace: &Path, extra_flags: &[(&str, &str)], bash_cmd: &str) -
     c.arg("--");
     c.arg(&bash).arg("-c").arg(bash_cmd);
     c.current_dir(workspace);
-    let out = c.output().expect("spawn ah agent sandbox");
+    // Bounded: a plain `output()` waits forever, so a sandbox child blocked on
+    // a wedged AgentFS mount would hang this test until nextest's per-test
+    // `terminate-after` killed it with no diagnostic. See
+    // `tests/common/bounded_command.rs`.
+    let out = bounded_command::output_bounded(c);
     SandboxOutput {
-        status_code: out.status.code(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        status_code: out.status_code,
+        stdout: out.stdout,
+        stderr: out.stderr,
     }
 }
 

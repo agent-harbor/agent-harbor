@@ -87,9 +87,27 @@ store-failure-output = true
 # once. Queue them before process start so the strict POSIX assertions stay
 # meaningful.
 agentfs-shared-mount = { max-threads = 1 }
-# macOS AgentFS interpose tests share a singleton daemon status endpoint and
-# mutable preload/socket state. `serial_test` only coordinates within a single
-# test binary, so nextest must serialize the cross-binary interpose family.
+# Every test that drives the ONE AgentFS mount the host OS can have per user.
+#
+# macOS interpose tests share a singleton daemon status endpoint and mutable
+# preload/socket state. On Windows the shared resource is the per-user WinFsp
+# mount at `%LOCALAPPDATA%\AgentHarbor\agentfs`: one kernel mount point, one
+# `agentfs-winfsp-host.exe`, one branch namespace. It genuinely cannot be
+# multiplied — `FspFileSystemSetMountPoint` rejects a second mount at the same
+# path with STATUS_OBJECT_NAME_COLLISION, and the tests assert on
+# post-teardown state of that shared namespace, so a sibling binary creating
+# and deleting branches concurrently is visible to them.
+#
+# The cross-process *safety* of sharing that mount is fixed in code
+# (`ah-fs-snapshots::winfsp_mount_lease` — a shared, named kill-on-close Job
+# Object, so the host dies only when the LAST user leaves rather than when the
+# process that happened to spawn it exits; and `ah-fs-snapshots::mount_probe` —
+# bounded waits so a wedged mount fails fast with a named error instead of
+# hanging). This group exists for what code cannot fix: the *namespace* is
+# singular, so the binaries that assert on it must not interleave.
+#
+# `serial_test` only coordinates within a single test binary, so nextest is the
+# only place cross-binary serialization can be expressed.
 agentfs-interpose-singleton = { max-threads = 1 }
 # Serialize tests that invoke nested Cargo/Just commands at runtime. These tests
 # contend on Cargo cache and build-directory locks under workspace-wide load.
@@ -327,18 +345,46 @@ filter = 'package(ah-cli) & binary(complete_rest_m18_cli)'
 test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
+# The one heavy outlier in the AgentFS sandbox family:
+# `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
+# does a full csources_v3 git fetch + mingw gcc compile inside the sandbox and
+# takes ~200s in isolation, so it needs a budget nothing else in the family
+# does. It MUST precede the family override below — nextest applies the first
+# matching override per setting, so a later entry would never be consulted.
+[[profile.default.overrides]]
+filter = '''
+package(ah-cli)
+& binary(sandbox_workspace_agentfs_windows)
+& test(e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises)
+'''
+test-group = 'agentfs-interpose-singleton'
+slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
+
+# Everything that drives the single shared AgentFS mount. `sandbox_path_classes`
+# belongs here for the same reason as its per-OS siblings: on Windows it runs
+# `ah agent sandbox --fs-snapshots agentfs`, which mounts (or reuses) the very
+# same per-user WinFsp mount the `sandbox_workspace_agentfs_*` binaries assert
+# on. It was previously left ungrouped, so it ran fully parallel against them —
+# an `ah.exe` from this binary would spawn the shared host, and its exit tore
+# that host down underneath the sibling binary's in-flight tests.
+#
+# 120s x 3 = 360s. Sized for real work, not for the pathology it replaces: the
+# 30 cases in `sandbox_workspace_agentfs_windows` run in ~200s TOTAL when
+# serialized (median well under 10s), and the one genuinely heavy case has its
+# own override above. The previous 180s x 4 = 720s budget was sized for an
+# unbounded wait — a wedged AgentFS mount blocked these tests in the kernel
+# forever, so every one of them died at exactly the ceiling. That wait is now
+# bounded in code (`ah-fs-snapshots::mount_probe`, ~15s) and in the tests
+# (`crates/ah-cli/tests/common/bounded_command.rs`), so the budget only has to
+# cover real work plus full-suite contention headroom.
 [[profile.default.overrides]]
 filter = '''
 package(fs-snapshots-test-harness) & binary(smoke) & test(/agentfs_.*provider_matrix_runs_successfully/)
 | package(ah-cli) & binary(/sandbox_workspace_agentfs/)
+| package(ah-cli) & binary(sandbox_path_classes)
 '''
 test-group = 'agentfs-interpose-singleton'
-# 180s x 4 = 720s.  Bumped from 120s x 3 = 360s because
-# `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
-# does a full csources_v3 git fetch + mingw gcc compile inside the sandbox;
-# under full-suite parallelism it competes for cores with everything else
-# and crosses the 360s ceiling even though it runs in ~200s in isolation.
-slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
+slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 
 [[profile.default.overrides]]
 # `repo_init_runs_agent_session_with_mock_provider` drives three pseudo-terminal
@@ -636,10 +682,22 @@ package(ah-remote-session)
 '''
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
+# Mirrors the default profile: the csources-fetching outlier first (nextest
+# takes the first matching override), then the rest of the shared-mount family.
+[[profile.single.overrides]]
+filter = '''
+package(ah-cli)
+& binary(sandbox_workspace_agentfs_windows)
+& test(e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises)
+'''
+test-group = 'agentfs-interpose-singleton'
+slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
+
 [[profile.single.overrides]]
 filter = '''
 package(fs-snapshots-test-harness) & binary(smoke) & test(/agentfs_.*provider_matrix_runs_successfully/)
 | package(ah-cli) & binary(/sandbox_workspace_agentfs/)
+| package(ah-cli) & binary(sandbox_path_classes)
 '''
 test-group = 'agentfs-interpose-singleton'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
@@ -1031,16 +1089,15 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 filter = 'package(ah-sandbox-windows-e2e-tests)'
 test-group = 'windows-sandbox-e2e'
 
-# Serialize the ah-cli sandbox_workspace_agentfs_windows integration tests
-# under the same group.  Without this, two tests in this binary can run in
-# parallel and share the per-process WinFsp host singleton spawned by Phase 1
-# of the AgentFS auto-daemonization work — interfering with each other's
-# Detours payload state in the parent-spawned-child path.  Manifested as
-# intermittent failure of `e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink`
-# (passes in isolation, fails under concurrent run).
-[[profile.default.overrides]]
-filter = 'package(ah-cli) & binary(sandbox_workspace_agentfs_windows)'
-test-group = 'windows-sandbox-e2e'
+# NOTE: `ah-cli::sandbox_workspace_agentfs_windows` used to be assigned to
+# `windows-sandbox-e2e` here as well. That assignment was DEAD CONFIG: nextest
+# applies the FIRST matching override per setting, and the
+# `binary(/sandbox_workspace_agentfs/)` override much earlier in this file
+# already claims the binary's `test-group`. It therefore ran in
+# `agentfs-interpose-singleton` — which is the correct group for it, since the
+# resource it contends on is the shared AgentFS mount rather than the residue
+# scanner's named pipes. The serialization it needs is expressed there; do not
+# re-add a second assignment here, it would silently do nothing.
 
 [[profile.default.overrides]]
 # Keep this before the broad PTY override because nextest applies the first

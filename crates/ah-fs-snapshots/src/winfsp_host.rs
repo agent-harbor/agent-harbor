@@ -13,11 +13,26 @@
 //!     ([`ah_domain_types::get_default_mount_point`]) so callers that
 //!     probe the default `.agentfs\control` path find it;
 //!   * waits up to a configurable deadline for the control file to
-//!     appear before declaring the mount ready;
-//!   * holds the child handle behind a `Drop` guard that terminates the
-//!     process when the helper is dropped — used in Phase 1 as a
-//!     `OnceLock` process-singleton inside `agentfs.rs`, and in Phase 2
-//!     by `ah daemon serve`'s Windows path.
+//!     appear before declaring the mount ready, probing through
+//!     [`crate::mount_probe`] so a wedged mount cannot make that
+//!     "deadline" infinite;
+//!   * places the host in one of three kill-on-close Job Object regimes
+//!     ([`HostJob`]), which is what actually decides its lifetime.
+//!
+//! ## Lifetime: pick the regime, not a `Drop` impl
+//!
+//! A *private* mount point belongs to its caller, so [`HostJob::Private`]
+//! ties the host to that process. The *shared* per-user mount does not:
+//! any `ah` process may reuse it the moment its control file appears, so
+//! it uses [`HostJob::Shared`] — a named job every user holds a handle to,
+//! which the kernel reaps only when the last handle closes. Getting this
+//! backwards is what let a transient `ah.exe` tear down a mount other
+//! processes were mid-operation on; see [`crate::winfsp_mount_lease`].
+//!
+//! Note that `Drop` is deliberately *not* the lifetime mechanism. `ah`
+//! parks its mount state in a `static`, and Rust never drops statics — the
+//! kernel's handle cleanup is what has always done the work, on every exit
+//! path including crashes.
 //!
 //! Per Auto-Daemonization.md, ownership of this lifecycle eventually
 //! moves to the unified `ah daemon serve` process; the helper itself
@@ -39,9 +54,13 @@ use anyhow::{Context, Result, bail};
 /// `scripts/start-agentfs-winfsp-host-ci.ps1`'s `$ReadyTimeoutSeconds`.
 pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Drop-guarded handle to a running `agentfs-winfsp-host.exe`.  Killing
-/// the child on drop releases the WinFsp mount; the operating system
-/// then reclaims the mount point.
+/// Drop-guarded handle to a host running on a **private** mount point.
+/// Killing the child on drop releases the WinFsp mount; the operating
+/// system then reclaims the mount point.
+///
+/// There is deliberately no `WinFspHost` value for the *shared* per-user
+/// mount: no single process is entitled to kill that host, so its lifetime
+/// is a [`HostJob::Shared`] handle rather than a guard object.
 pub struct WinFspHost {
     child: Option<ChildHandle>,
     mount_point: PathBuf,
@@ -65,10 +84,10 @@ pub struct WinFspHost {
 /// Before this, `spawn_host_isolated` closed the process handle returned
 /// by `CreateProcessW` immediately after spawning.  Only the PID was
 /// retained, and `Drop` killed via `OpenProcess(PROCESS_TERMINATE) +
-/// TerminateProcess`.  That works for *orderly* exits — the singleton
-/// `OnceLock<WinFspHost>` is dropped when `ah.exe` returns from `main`,
-/// invoking `kill_child_silent`.  It does NOT work when the parent dies
-/// without unwinding: `Ctrl+C` without an installed handler, an unhandled
+/// TerminateProcess`.  That works only for *orderly* exits of a scope that
+/// actually unwinds — and not even then for the shared mount, whose state
+/// lives in a `static` that Rust never drops.  It does NOT work when the
+/// parent dies without unwinding either: `Ctrl+C` without a handler, an unhandled
 /// SEH exception, a `cargo nextest` timeout that calls `TerminateProcess`
 /// on the test harness, or a panic in a non-Drop scope all bypass `Drop`.
 /// Each of those left an `agentfs-winfsp-host.exe` running indefinitely
@@ -167,25 +186,7 @@ impl WinFspHost {
 
     fn start_at_default_with_workspace(workspace_override: Option<&Path>) -> Result<Self> {
         let mount_point = ah_domain_types::get_default_mount_point();
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let workspace = resolve_host_workspace_root(workspace_override, &cwd);
-        let mut extra: Vec<OsString> = Vec::new();
-        if let Some(ws) = workspace {
-            extra.push(OsString::from("--workspace-root"));
-            extra.push(ws.into_os_string());
-        }
-        if let Ok(v) = std::env::var("AH_AGENTFS_BACKSTORE") {
-            extra.push(OsString::from("--backstore"));
-            extra.push(OsString::from(v));
-        }
-        if let Ok(v) = std::env::var("AH_AGENTFS_BACKSTORE_ROOT") {
-            extra.push(OsString::from("--backstore-root"));
-            extra.push(OsString::from(v));
-        }
-        if let Ok(v) = std::env::var("AH_AGENTFS_MATERIALIZATION") {
-            extra.push(OsString::from("--materialization-mode"));
-            extra.push(OsString::from(v));
-        }
+        let extra = default_host_args(workspace_override);
         Self::start_with_args(&mount_point, DEFAULT_READY_TIMEOUT, &extra)
     }
 
@@ -207,53 +208,60 @@ impl WinFspHost {
         ready_timeout: Duration,
         extra_args: &[OsString],
     ) -> Result<Self> {
-        let host_exe = locate_host_binary().context("locating agentfs-winfsp-host.exe")?;
-        prepare_mount_point(mount_point)
-            .with_context(|| format!("preparing mount point {}", mount_point.display()))?;
-
-        let winfsp_bin = locate_winfsp_bin_dir()?;
-
-        let child_path = compose_child_path(&winfsp_bin);
-        let log_path = host_log_path(&host_exe);
-        let (child_pid, job_handle) = spawn_host_isolated(
-            &host_exe,
-            mount_point.as_os_str(),
-            &log_path,
-            child_path.as_deref(),
-            extra_args,
-            // use_job_object=true: ah.exe's auto-spawn owns the host's lifetime;
-            // when ah.exe dies (orderly OR abnormally) the kernel reaps the host.
-            true,
-        )
-        .with_context(|| format!("spawning {}", host_exe.display()))?;
-        let child = ChildHandle::new(child_pid, job_handle);
-
-        wait_for_control_file(mount_point, ready_timeout, child.id()).map_err(|e| {
-            // Best-effort cleanup if the mount never came up.
-            let _ = kill_child_silent(child.id());
-            // Surface the host's stderr tail so the caller has
-            // something actionable.
-            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
-            let tail = tail.lines().rev().take(20).collect::<Vec<_>>();
-            let mut tail = tail;
-            tail.reverse();
-            anyhow::anyhow!(
-                "{e}\nagentfs-winfsp-host stderr (tail) — full log: {}\n{}",
-                log_path.display(),
-                tail.join("\n")
-            )
-        })?;
-
-        tracing::info!(
-            mount = %mount_point.display(),
-            host_exe = %host_exe.display(),
-            "AgentFS WinFsp host ready"
-        );
+        // `HostJob::Private`: this entry point mounts a mount point whose
+        // lifetime belongs to the caller alone, so tying the host to the
+        // caller's process (orderly OR abnormal exit) is correct.  The SHARED
+        // per-user mount deliberately does not come through here — see
+        // `start_shared_at_default_for_workspace` and `winfsp_mount_lease`
+        // for why a *private* kill-on-close job is the wrong ownership model
+        // for a resource other processes may be using.
+        let (child_pid, job_handle) =
+            spawn_host_and_wait(mount_point, ready_timeout, extra_args, HostJob::Private)?;
 
         Ok(Self {
-            child: Some(child),
+            child: Some(ChildHandle::new(child_pid, job_handle)),
             mount_point: mount_point.to_path_buf(),
         })
+    }
+
+    /// Start the host serving the **shared** per-user mount point, placing it
+    /// in the shared job `mount_job` so its lifetime follows the last user out
+    /// rather than this process.
+    ///
+    /// The caller must already hold `mount_job` and must have established,
+    /// under the spawn lock, that no host is currently serving the mount.
+    ///
+    /// Unlike [`WinFspHost::start_with_args`] the host does NOT go into a
+    /// private kill-on-close job. The shared mount is a published, per-user
+    /// resource that any other `ah` process may reuse the moment its control
+    /// file appears, and a private job would let this (entirely transient)
+    /// process tear it down underneath those users — the defect documented in
+    /// [`crate::winfsp_mount_lease`].
+    ///
+    /// Returns nothing: there is deliberately no `WinFspHost` guard for the
+    /// shared host, because no single process is entitled to kill it.
+    pub fn start_shared_at_default_for_workspace(
+        workspace_root: &Path,
+        mount_job: &crate::winfsp_mount_lease::SharedMountJob,
+    ) -> Result<()> {
+        let mount_point = mount_job.mount_point().to_path_buf();
+        let extra = default_host_args(Some(workspace_root));
+        let (child_pid, job_handle) = spawn_host_and_wait(
+            &mount_point,
+            DEFAULT_READY_TIMEOUT,
+            &extra,
+            HostJob::Shared(mount_job),
+        )?;
+        debug_assert!(
+            job_handle.is_none(),
+            "the shared mount's job is owned by the caller, not by the spawn"
+        );
+        tracing::debug!(
+            mount = %mount_point.display(),
+            child_pid,
+            "AgentFS WinFsp host joined the shared mount job"
+        );
+        Ok(())
     }
 
     /// Mount point this host was spawned at.
@@ -295,7 +303,24 @@ impl WinFspHost {
     pub fn spawn_detached_for_tests_at_default() -> Result<()> {
         let mount_point = ah_domain_types::get_default_mount_point();
         let control_path = mount_point.join(".agentfs").join("control");
-        if control_path.exists() {
+
+        // The host serving this mount — whether we are about to spawn it or
+        // one is already there — must be PERMANENT for the rest of the run.
+        // Clearing kill-on-close on the shared mount job opts it out of the
+        // last-user-out reap, so an unrelated `ah.exe` that reuses this mount
+        // and then exits cannot take the test daemon down with it.
+        if let Err(error) =
+            crate::winfsp_mount_lease::SharedMountJob::make_host_permanent(&mount_point)
+        {
+            tracing::warn!(
+                mount = %mount_point.display(),
+                %error,
+                "could not make the shared AgentFS host permanent; \
+                 a departing `ah` process may reap the test daemon"
+            );
+        }
+
+        if probe_control_file(&control_path)? {
             return Ok(());
         }
 
@@ -303,81 +328,34 @@ impl WinFspHost {
         // process, and several `resolve_agentfs_control_path()` calls
         // race into this function simultaneously.  Exactly the same
         // pattern as `ensure_process_winfsp_host()` and Linux's
-        // `ensure_test_agentfs_daemon()` — fslock + re-check, so only
+        // `ensure_test_agentfs_daemon()` — lock + re-check, so only
         // the first acquirer spawns; everyone else sees the control
         // file already present after the lock releases.
-        let lock_path = mount_point
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join("agentfs-spawn.lock");
-        if let Some(parent) = lock_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let mut spawn_lock = fslock::LockFile::open(&lock_path)
-            .with_context(|| format!("opening WinFsp spawn lock {}", lock_path.display()))?;
-        spawn_lock.lock().context("acquiring WinFsp spawn lock")?;
-        if control_path.exists() {
+        let spawn_lock =
+            crate::winfsp_mount_lease::acquire_spawn_lock(&mount_point, SPAWN_LOCK_TIMEOUT)?;
+        if probe_control_file(&control_path)? {
             return Ok(());
         }
 
-        let host_exe = locate_host_binary().context("locating agentfs-winfsp-host.exe")?;
-        prepare_mount_point(&mount_point)
-            .with_context(|| format!("preparing mount point {}", mount_point.display()))?;
-
-        let winfsp_bin = locate_winfsp_bin_dir()?;
-        let child_path = compose_child_path(&winfsp_bin);
-        let log_path = host_log_path(&host_exe);
-
-        // Match `start_at_default`'s extra-args composition so the
-        // detached test daemon picks up the same `--workspace-root` and
-        // bench-overrides the per-process host would have.  Detection
-        // walks up from CWD; combined with the self-nesting guard in
-        // `agentfs-core/src/vfs.rs::apply_materialization`, an in-tree
-        // CWD safely falls back to lazy semantics (no upfront copy of
-        // the workspace into its own `.ah/backstore`).
-        let mut extra: Vec<OsString> = Vec::new();
-        if let Some(ws) = agentfs_core::workspace::detect_workspace_root(
-            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-        ) {
-            extra.push(OsString::from("--workspace-root"));
-            extra.push(ws.into_os_string());
-        }
-
-        let (child_pid, job_handle) = spawn_host_isolated(
-            &host_exe,
-            mount_point.as_os_str(),
-            &log_path,
-            child_path.as_deref(),
-            &extra,
-            // use_job_object=false: this is the whole point of the
-            // detached path.  The host MUST survive when the calling
-            // test process exits, the way the Linux setsid pattern
-            // already lets `ah-fs-snapshots-daemon` survive its
-            // spawner.
-            false,
-        )
-        .with_context(|| format!("spawning {}", host_exe.display()))?;
-        debug_assert!(
-            job_handle.is_none(),
-            "use_job_object=false must return None"
-        );
-
-        wait_for_control_file(&mount_point, DEFAULT_READY_TIMEOUT, child_pid).map_err(|e| {
-            let _ = kill_child_silent(child_pid);
-            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
-            let tail_lines: Vec<&str> = tail.lines().rev().take(20).collect();
-            let mut tail_lines = tail_lines;
-            tail_lines.reverse();
-            anyhow::anyhow!(
-                "{e}\nagentfs-winfsp-host stderr (tail) — full log: {}\n{}",
-                log_path.display(),
-                tail_lines.join("\n")
-            )
-        })?;
+        // `HostJob::None`: this is the whole point of the detached path.
+        // The host MUST survive when the calling test process exits, the way
+        // the Linux setsid pattern already lets `ah-fs-snapshots-daemon`
+        // survive its spawner.
+        //
+        // Args match `start_at_default`'s composition so the detached test
+        // daemon picks up the same `--workspace-root` and bench overrides
+        // the per-process host would have.  Detection walks up from CWD;
+        // combined with the self-nesting guard in
+        // `agentfs-core/src/vfs.rs::apply_materialization`, an in-tree CWD
+        // safely falls back to lazy semantics (no upfront copy of the
+        // workspace into its own `.ah/backstore`).
+        let extra = default_host_args(None);
+        let (child_pid, _job) =
+            spawn_host_and_wait(&mount_point, DEFAULT_READY_TIMEOUT, &extra, HostJob::None)?;
+        drop(spawn_lock);
 
         tracing::info!(
             mount = %mount_point.display(),
-            host_exe = %host_exe.display(),
             child_pid,
             "AgentFS WinFsp host ready (detached for tests)"
         );
@@ -393,6 +371,135 @@ impl Drop for WinFspHost {
             let _ = kill_child_silent(child.id());
         }
     }
+}
+
+/// Which kill-on-close Job Object regime a freshly spawned host joins.
+///
+/// The regime is the host's lifetime contract, and picking the wrong one is
+/// what produced the `sandbox_workspace_agentfs_windows` hangs: a host serving
+/// a *shared* mount was put in a *private* job, so the first transient
+/// `ah.exe` to exit killed a mount other processes were still using.
+pub(crate) enum HostJob<'a> {
+    /// No job at all — the host outlives its spawner until reboot or a manual
+    /// kill. Used by the deliberately permanent test daemon.
+    None,
+    /// An anonymous job owned solely by this process: the host dies when this
+    /// process does, orderly or not. Correct for a *private* mount point whose
+    /// lifetime nobody else shares.
+    Private,
+    /// The shared, named job for a per-user mount. The host dies when the LAST
+    /// process holding a handle to that job exits — see
+    /// [`crate::winfsp_mount_lease`].
+    Shared(&'a crate::winfsp_mount_lease::SharedMountJob),
+}
+
+/// Upper bound on acquiring the WinFsp spawn critical section.
+///
+/// Generous relative to the work it protects (one `CreateProcessW` plus the
+/// readiness poll), but finite: the previous `fslock` acquisition had no
+/// deadline at all, so one process wedged inside the section stalled every
+/// AgentFS-touching process on the machine until nextest's 12-minute
+/// `terminate-after` killed them one by one with no diagnostic.
+pub(crate) const SPAWN_LOCK_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Compose the `agentfs-winfsp-host` arguments the default mount point uses.
+///
+/// Shared by every spawner of the canonical mount (`start_at_default*`, the
+/// leased shared-mount path, and the detached test daemon) so they cannot
+/// drift apart — they must configure the host identically or a host spawned
+/// by one and reused by another silently has the wrong overlay lower-root.
+///
+/// Env overrides (`AH_AGENTFS_BACKSTORE`, `AH_AGENTFS_BACKSTORE_ROOT`,
+/// `AH_AGENTFS_MATERIALIZATION`) are intended for the bench harness and are
+/// not part of any stable API.
+fn default_host_args(workspace_override: Option<&Path>) -> Vec<OsString> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut extra: Vec<OsString> = Vec::new();
+    if let Some(ws) = resolve_host_workspace_root(workspace_override, &cwd) {
+        extra.push(OsString::from("--workspace-root"));
+        extra.push(ws.into_os_string());
+    }
+    for (env_key, flag) in [
+        ("AH_AGENTFS_BACKSTORE", "--backstore"),
+        ("AH_AGENTFS_BACKSTORE_ROOT", "--backstore-root"),
+        ("AH_AGENTFS_MATERIALIZATION", "--materialization-mode"),
+    ] {
+        if let Ok(v) = std::env::var(env_key) {
+            extra.push(OsString::from(flag));
+            extra.push(OsString::from(v));
+        }
+    }
+    extra
+}
+
+/// Locate the host binary, prepare the mount point, spawn the host and wait
+/// for its control file.  Returns `(pid, job_handle)`.
+///
+/// The single spawn implementation behind every entry point, so the three
+/// callers cannot drift in mount preparation, PATH composition, log-file
+/// placement or failure diagnostics.  `use_job_object` is the only axis on
+/// which they legitimately differ (see the callers for why).
+fn spawn_host_and_wait(
+    mount_point: &Path,
+    ready_timeout: Duration,
+    extra_args: &[OsString],
+    job: HostJob<'_>,
+) -> Result<(u32, Option<usize>)> {
+    let host_exe = locate_host_binary().context("locating agentfs-winfsp-host.exe")?;
+    prepare_mount_point(mount_point)
+        .with_context(|| format!("preparing mount point {}", mount_point.display()))?;
+
+    let winfsp_bin = locate_winfsp_bin_dir()?;
+    let child_path = compose_child_path(&winfsp_bin);
+    let log_path = host_log_path(&host_exe);
+
+    let owns_private_job = matches!(job, HostJob::Private);
+    let (child_pid, job_handle) = spawn_host_isolated(
+        &host_exe,
+        mount_point.as_os_str(),
+        &log_path,
+        child_path.as_deref(),
+        extra_args,
+        job,
+    )
+    .with_context(|| format!("spawning {}", host_exe.display()))?;
+    debug_assert!(
+        job_handle.is_none() || owns_private_job,
+        "only the private regime hands back an owned job handle"
+    );
+
+    wait_for_control_file(mount_point, ready_timeout, child_pid).map_err(|e| {
+        // Best-effort cleanup if the mount never came up, plus the host's
+        // stderr tail so the caller has something actionable.
+        let _ = kill_child_silent(child_pid);
+        let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let mut tail_lines: Vec<&str> = tail.lines().rev().take(20).collect();
+        tail_lines.reverse();
+        anyhow::anyhow!(
+            "{e}\nagentfs-winfsp-host stderr (tail) — full log: {}\n{}",
+            log_path.display(),
+            tail_lines.join("\n")
+        )
+    })?;
+
+    tracing::info!(
+        mount = %mount_point.display(),
+        host_exe = %host_exe.display(),
+        child_pid,
+        "AgentFS WinFsp host ready"
+    );
+    Ok((child_pid, job_handle))
+}
+
+/// Bounded existence check for a control file that lives *on* the mount.
+///
+/// `Path::exists` against a mount whose host has stopped answering never
+/// returns — reproduced by suspending `agentfs-winfsp-host.exe` and watching
+/// a fresh `ah agent sandbox` sit silently past 100 s at exactly this call.
+/// Routing it through [`crate::mount_probe`] converts that into a prompt,
+/// named error. See that module for the full rationale.
+pub(crate) fn probe_control_file(control_path: &Path) -> Result<bool> {
+    crate::mount_probe::path_exists_bounded(control_path).map_err(anyhow::Error::from)
 }
 
 /// Resolve the overlay lower-root the WinFsp host should be pinned to.
@@ -683,12 +790,36 @@ fn is_drive_letter(path: &Path) -> bool {
     matches!(bytes, [c, b':'] | [c, b':', b'\\'] | [c, b':', b'/'] if c.is_ascii_alphabetic())
 }
 
+/// Poll for `<mount_point>\.agentfs\control` until it appears, the host dies,
+/// or `timeout` elapses.
+///
+/// The probe is deliberately NOT a bare `Path::exists`. A poll loop that
+/// checks a wall-clock deadline *between* iterations is only bounded if each
+/// iteration is bounded — and `exists()` against a mount whose host has
+/// stopped answering never returns, so the deadline check is never reached
+/// and the "60 s" wait becomes infinite. Each probe therefore gets its own
+/// slice of the remaining budget via [`crate::mount_probe`].
 fn wait_for_control_file(mount_point: &Path, timeout: Duration, child_pid: u32) -> Result<()> {
     let control_path = mount_point.join(".agentfs").join("control");
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if control_path.exists() {
-            return Ok(());
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        // Cap a single probe so a wedged mount cannot consume the whole
+        // budget in one uninterruptible call, while never exceeding it.
+        let slice = remaining.min(Duration::from_secs(5));
+        match crate::mount_probe::path_exists_within(&control_path, slice) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(probe_timeout) => {
+                // The mount answered nothing for a whole slice. Keep polling
+                // until the overall deadline — a host that is still starting
+                // up can legitimately stall a probe — but remember the last
+                // diagnostic so the final error explains what happened.
+                tracing::debug!(%probe_timeout, "AgentFS control-file probe stalled");
+            }
         }
         if !is_pid_alive(child_pid) {
             bail!(
@@ -697,12 +828,15 @@ fn wait_for_control_file(mount_point: &Path, timeout: Duration, child_pid: u32) 
                 control_path.display()
             );
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(250).min(remaining));
     }
     bail!(
-        "AgentFS WinFsp mount did not become ready within {:?}: control file {} did not appear",
+        "AgentFS WinFsp mount did not become ready within {:?}: control file {} did not appear \
+         (host pid {} is still running — it may be wedged; check for a stale \
+         agentfs-winfsp-host.exe holding the mount point)",
         timeout,
-        control_path.display()
+        control_path.display(),
+        child_pid,
     )
 }
 
@@ -765,12 +899,10 @@ fn spawn_host_isolated(
     stderr_log: &Path,
     child_path_override: Option<&OsStr>,
     extra_args: &[OsString],
-    // When true: create a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job and
-    // assign the child to it under `CREATE_SUSPENDED` — the host dies
-    // with its spawner (orderly or abnormal).  Used by `ah agent sandbox`.
-    // When false: skip the job entirely; the host lives until reboot or
-    // manual kill.  Used by `spawn_detached_for_tests_at_default`.
-    use_job_object: bool,
+    // Which `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` regime the child joins.
+    // See [`HostJob`] — the choice is the difference between "dies with my
+    // process" and "dies when the LAST user of the shared mount leaves".
+    job: HostJob<'_>,
 ) -> Result<(u32, Option<usize>)> {
     use std::iter::once;
     use std::os::windows::ffi::OsStrExt;
@@ -965,30 +1097,42 @@ fn spawn_host_isolated(
         // The `use_job_object` flag opts out entirely: the test-detached
         // spawn path needs the host to survive the calling test process,
         // exactly the lifecycle the kill-on-close job would prevent.
+        // `assign_to` is the job the still-suspended child will be put in;
+        // `owned_job` is the handle THIS call must hand back to the caller
+        // (only the private regime creates a job of its own — the shared one
+        // is owned by the `SharedMountJob` the caller already holds).
+        let mut assign_to: Option<HANDLE> = None;
         let mut job_handle: Option<usize> = None;
-        if use_job_object {
-            let job: HANDLE = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-            if !job.is_null() {
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                if SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    &info as *const _ as _,
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                ) == 0
-                {
-                    let err = std::io::Error::last_os_error();
-                    tracing::warn!(
-                        "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed; child may orphan on abnormal exit: {err}"
-                    );
-                    CloseHandle(job);
+        match job {
+            HostJob::None => {}
+            HostJob::Shared(shared) => {
+                assign_to = Some(shared.raw());
+            }
+            HostJob::Private => {
+                let job: HANDLE = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if !job.is_null() {
+                    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    if SetInformationJobObject(
+                        job,
+                        JobObjectExtendedLimitInformation,
+                        &info as *const _ as _,
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    ) == 0
+                    {
+                        let err = std::io::Error::last_os_error();
+                        tracing::warn!(
+                            "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed; child may orphan on abnormal exit: {err}"
+                        );
+                        CloseHandle(job);
+                    } else {
+                        assign_to = Some(job);
+                        job_handle = Some(job as usize);
+                    }
                 } else {
-                    job_handle = Some(job as usize);
+                    let err = std::io::Error::last_os_error();
+                    tracing::warn!("CreateJobObjectW failed; child may orphan on abnormal exit: {err}");
                 }
-            } else {
-                let err = std::io::Error::last_os_error();
-                tracing::warn!("CreateJobObjectW failed; child may orphan on abnormal exit: {err}");
             }
         }
 
@@ -1013,7 +1157,7 @@ fn spawn_host_isolated(
                 // the window between CreateProcessW and
                 // AssignProcessToJobObject, and those grandchildren
                 // would escape the job — see "Nested Jobs" in MSDN.
-                | if job_handle.is_some() { CREATE_SUSPENDED } else { 0 },
+                | if assign_to.is_some() { CREATE_SUSPENDED } else { 0 },
             env_block_w.as_ptr() as _,
             std::ptr::null(),
             &mut sinfo as *mut _ as _,
@@ -1033,14 +1177,15 @@ fn spawn_host_isolated(
         // somehow already in an incompatible job), keep going without the
         // job — the host still runs; only the orphan-on-crash protection
         // is lost for this instance.
-        if let Some(j) = job_handle {
-            if AssignProcessToJobObject(j as _, pinfo.hProcess) == 0 {
+        if let Some(j) = assign_to {
+            if AssignProcessToJobObject(j, pinfo.hProcess) == 0 {
                 let err = std::io::Error::last_os_error();
                 tracing::warn!(
                     "AssignProcessToJobObject failed; child may orphan on abnormal exit: {err}"
                 );
-                CloseHandle(j as _);
-                job_handle = None;
+                if let Some(owned) = job_handle.take() {
+                    CloseHandle(owned as _);
+                }
             }
             // ResumeThread returns the previous suspend count; <=0 is
             // expected here (we created with one suspend).  -1 means

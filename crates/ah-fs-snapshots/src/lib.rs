@@ -42,8 +42,24 @@ pub mod cleanup;
 
 mod agentfs;
 
+/// Deadline-bounded execution for operations that touch a live AgentFS mount.
+///
+/// Anything that resolves a path served by a user-mode filesystem host — even
+/// `Path::exists` — blocks forever when that host stops answering. This module
+/// turns such a wedge into a prompt, named error instead of an anonymous hang.
+pub mod mount_probe;
+
 #[cfg(target_os = "windows")]
 pub mod winfsp_host;
+
+/// Cross-process ownership of the shared per-user AgentFS WinFsp mount.
+///
+/// The mount is shared by every `ah` process on the machine, so its lifetime
+/// cannot belong to whichever transient process happened to spawn it. This
+/// module implements the shared/exclusive last-user-out protocol that governs
+/// it instead.
+#[cfg(target_os = "windows")]
+pub mod winfsp_mount_lease;
 
 #[cfg(all(feature = "zfs", unix))]
 mod zfs;
