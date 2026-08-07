@@ -129,14 +129,43 @@ pub fn validated_pty_signal_target(child_pid: u32) -> io::Result<PtySignalTarget
 /// diagnostics and tests.
 pub fn signal_pty_process(child_pid: u32, signal: libc::c_int) -> io::Result<PtySignalTarget> {
     let target = validated_pty_signal_target(child_pid)?;
+    signal_pty_target(target, signal)?;
+    Ok(target)
+}
+
+/// Signal a previously validated PTY destination.
+///
+/// Capturing the destination while the child is alive avoids a teardown race:
+/// the process-group leader may exit before the recorder shuts down while its
+/// descendants continue to hold the PTY and other session resources. The
+/// caller's own process group and session are checked again at signal time so a
+/// stale or malformed target can never signal the recorder itself.
+pub(crate) fn signal_pty_target(target: PtySignalTarget, signal: libc::c_int) -> io::Result<()> {
+    let caller_pid = unsafe { libc::getpid() };
+    let caller_pgid = unsafe { libc::getpgrp() };
+    let caller_sid = unsafe { libc::getsid(0) };
+    if caller_sid == -1 {
+        return Err(io::Error::last_os_error());
+    }
+
     let raw_target = match target {
-        PtySignalTarget::ProcessGroup(pgid) => -pgid,
-        PtySignalTarget::Process(pid) => pid,
+        PtySignalTarget::ProcessGroup(pgid)
+            if pgid > 1 && pgid != caller_pgid && pgid != caller_sid =>
+        {
+            -pgid
+        }
+        PtySignalTarget::Process(pid) if pid > 1 && pid != caller_pid => pid,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing unsafe PTY signal target {target:?}"),
+            ));
+        }
     };
     if unsafe { libc::kill(raw_target, signal) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    Ok(target)
+    Ok(())
 }
 
 /// A PTY pair consisting of master and slave file descriptors.

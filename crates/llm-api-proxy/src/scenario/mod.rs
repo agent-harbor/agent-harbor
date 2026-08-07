@@ -534,6 +534,42 @@ fn extract_system_prompt_from_request(request: &ProxyRequest) -> Option<String> 
     None
 }
 
+/// Extract the concrete workspace AntiGravity reports in its live system prompt.
+///
+/// The REST executor can provision a worktree after the scenario proxy starts,
+/// so the proxy's configured `workspace_root` is not authoritative for this
+/// client. AntiGravity includes its active URI-to-corpus mapping in every model
+/// request; use the URI side of that mapping and require an absolute local path.
+fn antigravity_workspace_root_from_request(request: &ProxyRequest) -> Option<PathBuf> {
+    const MAPPING_MARKER: &str =
+        "The mapping is shown as follows in the format [URI] -> [CorpusName]:";
+
+    let system_prompt = extract_system_prompt_from_request(request)?;
+    let (_, mappings) = system_prompt.split_once(MAPPING_MARKER)?;
+    let mut mapping_section_started = false;
+
+    for line in mappings.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if mapping_section_started {
+                break;
+            }
+            continue;
+        }
+        mapping_section_started = true;
+
+        let Some((uri, _corpus_name)) = line.split_once(" -> ") else {
+            break;
+        };
+        let workspace_root = PathBuf::from(uri.trim());
+        if workspace_root.is_absolute() {
+            return Some(workspace_root);
+        }
+    }
+
+    None
+}
+
 fn extract_prompt_candidates_from_request(request: &ProxyRequest) -> Vec<String> {
     if let Some(prompt) = request.headers.get("x-scenario-prompt") {
         return vec![prompt.clone()];
@@ -4666,7 +4702,7 @@ impl ScenarioSession {
                 }
                 ResponsePart::ToolUse(tool_data) => {
                     let tool_data = self.resolve_tool_use_dynamic_args(tool_data, request)?;
-                    let call = self.map_response_tool_call(&tool_data);
+                    let call = self.map_response_tool_call(&tool_data, request);
                     if let Some(call) = call {
                         aggregate.tool_calls.push(call);
                     }
@@ -4688,6 +4724,29 @@ impl ScenarioSession {
                             lines_removed: simple.lines_removed,
                         }],
                     };
+
+                    // AntiGravity's native command validator requires an
+                    // absolute active-workspace Cwd. A REST-provisioned
+                    // worktree can differ from the root known when the proxy
+                    // was spawned, so derive a request-scoped profile from the
+                    // client's live workspace declaration.
+                    let live_tool_profiles = if self.agent_type
+                        == tool_profiles::AgentSoftware::AntiGravity
+                    {
+                        let workspace_root = request
+                            .and_then(antigravity_workspace_root_from_request)
+                            .ok_or_else(|| Error::Scenario {
+                                message: "AntiGravity file edit requires an absolute active workspace in the live request"
+                                    .to_string(),
+                            })?;
+                        Some(tool_profiles::ToolProfiles::with_workspace_root(
+                            workspace_root,
+                        ))
+                    } else {
+                        None
+                    };
+                    let active_tool_profiles =
+                        live_tool_profiles.as_ref().unwrap_or(self.tool_profiles.as_ref());
 
                     // Generate a tool call for each file edit
                     for spec in specs {
@@ -4715,7 +4774,7 @@ impl ScenarioSession {
                             );
                         }
 
-                        if let Some(call) = self.tool_profiles.map_tool_call_for_declared(
+                        if let Some(call) = active_tool_profiles.map_tool_call_for_declared(
                             self.agent_type,
                             "agentEdits",
                             &args,
@@ -4742,8 +4801,19 @@ impl ScenarioSession {
     /// through an otherwise unknown tool when the live request declared that
     /// exact name. This supports third-party custom tools without adding them
     /// to an agent-family profile or changing existing argument reconciliation.
-    fn map_response_tool_call(&self, tool_data: &ToolUseData) -> Option<ToolCall> {
-        self.tool_profiles
+    fn map_response_tool_call(
+        &self,
+        tool_data: &ToolUseData,
+        request: Option<&ProxyRequest>,
+    ) -> Option<ToolCall> {
+        let request_scoped_profiles = (self.agent_type
+            == tool_profiles::AgentSoftware::AntiGravity)
+            .then(|| request.and_then(antigravity_workspace_root_from_request))
+            .flatten()
+            .map(tool_profiles::ToolProfiles::with_workspace_root);
+        let profiles = request_scoped_profiles.as_ref().unwrap_or(self.tool_profiles.as_ref());
+
+        profiles
             .map_tool_call_for_declared(
                 self.agent_type,
                 &tool_data.tool_name,
@@ -7548,19 +7618,22 @@ timeline:
             tool_profiles::DeclaredTools::from_request_payload(&custom_catalog);
         nonstreaming_session.declared_custom_tools = declared_custom_tool_names(&custom_catalog);
         let direct_exec = nonstreaming_session
-            .map_response_tool_call(&ToolUseData {
-                tool_name: "exec".to_string(),
-                args: HashMap::from([(
-                    "input".to_string(),
-                    serde_yaml::Value::String("text('third-party')".to_string()),
-                )]),
-                tool_call_id: Some("third-party-exec".to_string()),
-                progress: None,
-                result: None,
-                status: None,
-                tool_execution: None,
-                meta: None,
-            })
+            .map_response_tool_call(
+                &ToolUseData {
+                    tool_name: "exec".to_string(),
+                    args: HashMap::from([(
+                        "input".to_string(),
+                        serde_yaml::Value::String("text('third-party')".to_string()),
+                    )]),
+                    tool_call_id: Some("third-party-exec".to_string()),
+                    progress: None,
+                    result: None,
+                    status: None,
+                    tool_execution: None,
+                    meta: None,
+                },
+                None,
+            )
             .expect("an exact live custom declaration should pass through for any agent family");
         let nonstreaming_response = nonstreaming_session
             .generate_api_response(
@@ -7597,19 +7670,22 @@ timeline:
             tool_profiles::DeclaredTools::from_request_payload(&function_catalog);
         nonstreaming_session.declared_custom_tools = declared_custom_tool_names(&function_catalog);
         let function_exec = nonstreaming_session
-            .map_response_tool_call(&ToolUseData {
-                tool_name: "exec".to_string(),
-                args: HashMap::from([(
-                    "input".to_string(),
-                    serde_yaml::Value::String("not freeform".to_string()),
-                )]),
-                tool_call_id: Some("function-exec".to_string()),
-                progress: None,
-                result: None,
-                status: None,
-                tool_execution: None,
-                meta: None,
-            })
+            .map_response_tool_call(
+                &ToolUseData {
+                    tool_name: "exec".to_string(),
+                    args: HashMap::from([(
+                        "input".to_string(),
+                        serde_yaml::Value::String("not freeform".to_string()),
+                    )]),
+                    tool_call_id: Some("function-exec".to_string()),
+                    progress: None,
+                    result: None,
+                    status: None,
+                    tool_execution: None,
+                    meta: None,
+                },
+                None,
+            )
             .expect("an exact live function declaration should pass through");
         let function_response = nonstreaming_session
             .generate_api_response(
@@ -7639,19 +7715,22 @@ timeline:
         );
         mapped_session.declared_tools = tool_profiles::DeclaredTools::from_names(["shell_command"]);
         let mapped_shell = mapped_session
-            .map_response_tool_call(&ToolUseData {
-                tool_name: "runCmd".to_string(),
-                args: HashMap::from([(
-                    "cmd".to_string(),
-                    serde_yaml::Value::String("printf mapped".to_string()),
-                )]),
-                tool_call_id: Some("existing-shell-mapping".to_string()),
-                progress: None,
-                result: None,
-                status: None,
-                tool_execution: None,
-                meta: None,
-            })
+            .map_response_tool_call(
+                &ToolUseData {
+                    tool_name: "runCmd".to_string(),
+                    args: HashMap::from([(
+                        "cmd".to_string(),
+                        serde_yaml::Value::String("printf mapped".to_string()),
+                    )]),
+                    tool_call_id: Some("existing-shell-mapping".to_string()),
+                    progress: None,
+                    result: None,
+                    status: None,
+                    tool_execution: None,
+                    meta: None,
+                },
+                None,
+            )
             .expect("existing Codex runCmd mapping should win over declared pass-through");
         writeln!(log.file, "existing mapped call:\n{mapped_shell:#?}")
             .expect("write existing mapping log");
@@ -11226,6 +11305,102 @@ timeline:
         };
         let result = extract_system_prompt_from_request(&request);
         assert_eq!(result, Some("You are a sub-agent helper.".to_string()));
+    }
+
+    #[test]
+    fn antigravity_file_edit_uses_live_workspace_instead_of_stale_proxy_root() {
+        let mut log =
+            TestLog::new("antigravity_file_edit_uses_live_workspace_instead_of_stale_proxy_root");
+        let stale_root = "/tmp/stale-source-workspace";
+        let live_root = "/tmp/visible-rest-workspace/agent-harbor-task";
+        let mut session = ScenarioSession::new(
+            "antigravity-live-workspace".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::with_workspace_root(stale_root)),
+            tool_profiles::AgentSoftware::AntiGravity,
+            "1.0.15".to_string(),
+            None,
+        );
+        session.declared_tools = tool_profiles::DeclaredTools::from_names(["write_to_file"]);
+
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [{
+                    "role": "system",
+                    "content": format!(
+                        "The user has 1 active workspaces, each defined by a URI and a CorpusName. \
+                         Multiple URIs potentially map to the same CorpusName. \
+                         The mapping is shown as follows in the format [URI] -> [CorpusName]:\n\
+                         {live_root} -> {live_root}\n\
+                         Code relating to the user's requests should be written there."
+                    )
+                }]
+            }),
+            headers: HashMap::new(),
+            request_id: "antigravity-live-workspace-request".to_string(),
+            streaming: false,
+        };
+        let edit_data: AgentEditsData = serde_yaml::from_str(
+            r#"
+files:
+  - path: .fs_test_marker
+    content: written_by_antigravity
+    mode: create
+verifyWrite: true
+"#,
+        )
+        .expect("parse AntiGravity file edit fixture");
+
+        let aggregate = session
+            .process_response_parts(
+                vec![ResponsePart::FileEdit(edit_data.clone())],
+                Some(&request),
+            )
+            .expect("live AntiGravity workspace should produce a native file tool call");
+        log.record("aggregate", &aggregate);
+        assert_eq!(aggregate.tool_calls.len(), 1, "log={}", log.path.display());
+        let call = &aggregate.tool_calls[0];
+        assert_eq!(call.name, "write_to_file", "log={}", log.path.display());
+        let expected_target = format!("{live_root}/.fs_test_marker");
+        assert_eq!(
+            call.args.get("TargetFile").and_then(serde_yaml::Value::as_str),
+            Some(expected_target.as_str()),
+            "log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            call.args.get("CodeContent").and_then(serde_yaml::Value::as_str),
+            Some("written_by_antigravity"),
+            "log={}",
+            log.path.display()
+        );
+        assert_eq!(
+            call.args.get("Overwrite").and_then(serde_yaml::Value::as_bool),
+            Some(true),
+            "log={}",
+            log.path.display()
+        );
+
+        let missing_mapping = ProxyRequest {
+            payload: serde_json::json!({
+                "messages": [{"role": "system", "content": "No active workspace declared."}]
+            }),
+            request_id: "antigravity-missing-workspace-request".to_string(),
+            ..request
+        };
+        let error = session
+            .process_response_parts(
+                vec![ResponsePart::FileEdit(edit_data)],
+                Some(&missing_mapping),
+            )
+            .expect_err("AntiGravity file edits must fail closed without a live workspace");
+        log.record("missing_workspace_error", &error.to_string());
+        assert!(
+            error.to_string().contains("absolute active workspace"),
+            "unexpected failure: {error}; log={}",
+            log.path.display()
+        );
     }
 
     #[test]

@@ -3,18 +3,15 @@
 
 # NixOS module for Agent Harbor Admin API service
 #
-# This module provides a production-ready systemd service for running the
-# Agent Harbor Admin Dashboard Backend API (ah-admin-api) for managing
-# tenants, quotas, API keys, usage statistics, and audit logs.
+# This module secures the systemd credential boundary for ah-admin-api. It is
+# not evidence that every Admin/WebUI operation is ready for a restricted
+# production role: the remaining catalog and authority work is tracked in
+# specs/Public/Org-Team.milestones.org OT8.
 #
 # Features:
-# - Tenant CRUD operations for multi-tenant management
-# - Quota configuration and enforcement
-# - API key generation with Argon2 hashing
-# - Usage statistics and audit log querying
-# - OpenAPI/Swagger documentation
+# - Runtime-only request-role DSN, org-context signer, and auth credentials
+# - Explicit bind address and port
 # - Security hardening with systemd sandboxing
-# - Secrets management via sops-nix
 #
 # See specs/Public/Multi-Tenant-Access-Point.status.org M14-M16 for design details.
 
@@ -27,41 +24,6 @@
 
 let
   cfg = config.services.agent-harbor.admin-api;
-
-  # Generate TOML configuration file from Nix options
-  configFile = pkgs.writeText "ah-admin-api.toml" (
-    lib.generators.toINI { } {
-      server = {
-        port = cfg.settings.port;
-        database_url = cfg.settings.databaseUrl;
-      }
-      // lib.optionalAttrs (cfg.settings.bindAddress != null) {
-        bind_addr = cfg.settings.bindAddress;
-      };
-
-      security = {
-        require_admin_role = cfg.settings.security.requireAdminRole;
-        jwt_issuer = cfg.settings.security.jwtIssuer;
-      }
-      // lib.optionalAttrs (cfg.settings.security.allowedOrigins != [ ]) {
-        allowed_origins = cfg.settings.security.allowedOrigins;
-      };
-
-      rate_limit = {
-        requests_per_second = cfg.settings.rateLimit.requestsPerSecond;
-        burst_size = cfg.settings.rateLimit.burstSize;
-      };
-
-      audit = {
-        enabled = cfg.settings.audit.enable;
-        retention_days = cfg.settings.audit.retentionDays;
-      };
-    }
-  );
-
-  # Environment variables for runtime configuration
-  # Secrets should be injected via environment variables, not config files
-  environmentFile = if cfg.secretsFile != null then cfg.secretsFile else null;
 
 in
 {
@@ -96,9 +58,10 @@ in
       bindAddress = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        example = "0.0.0.0:3001";
+        example = "0.0.0.0";
         description = ''
-          Full bind address for the Admin API server.
+          Host address for the Admin API server. The port is configured
+          separately by settings.port.
 
           If null, the server binds to 127.0.0.1:port (localhost only).
           For production, the admin API should typically only be accessible
@@ -106,145 +69,29 @@ in
         '';
       };
 
-      databaseUrl = lib.mkOption {
-        type = lib.types.str;
-        default = "postgresql://agent-harbor@/agent_harbor?host=/run/pgbouncer";
-        example = "postgresql://admin:pass@localhost:5432/agent_harbor";
-        description = ''
-          PostgreSQL database connection URL.
-
-          The Admin API requires PostgreSQL for multi-tenant data storage.
-          SQLite is not supported for the admin API as it requires
-          full ACID compliance for tenant operations.
-
-          Security: For production, use secretsFile to inject credentials
-          via environment variable AH_ADMIN_DATABASE_URL instead of storing
-          them in the Nix configuration.
-        '';
-      };
-
-      security = {
-        requireAdminRole = lib.mkOption {
-          type = lib.types.bool;
-          default = true;
-          description = ''
-            Require admin role in JWT claims to access the API.
-
-            When true (default): Only users with 'admin' role can access endpoints.
-            When false: Any authenticated user can access (development only).
-
-            Warning: Never disable this in production deployments.
-          '';
-        };
-
-        jwtIssuer = lib.mkOption {
-          type = lib.types.str;
-          default = "agent-harbor";
-          description = ''
-            Expected JWT issuer claim for token validation.
-
-            Tokens with a different issuer will be rejected.
-            Must match the issuer configured in your identity provider.
-          '';
-        };
-
-        allowedOrigins = lib.mkOption {
-          type = lib.types.listOf lib.types.str;
-          default = [ ];
-          example = [ "https://admin.example.com" ];
-          description = ''
-            Allowed CORS origins for the Admin API.
-
-            When empty (default): Only same-origin requests are allowed.
-            When set: These origins are allowed for cross-origin requests.
-
-            For production, set this to the admin dashboard URL only.
-          '';
-        };
-      };
-
-      rateLimit = {
-        requestsPerSecond = lib.mkOption {
-          type = lib.types.int;
-          default = 10;
-          description = ''
-            Maximum requests per second per authenticated user.
-
-            Default: 10 req/s (higher than tenant API since admin operations
-            are less frequent but may involve batch operations).
-
-            This protects the server from abuse while allowing efficient
-            administrative workflows.
-          '';
-        };
-
-        burstSize = lib.mkOption {
-          type = lib.types.int;
-          default = 50;
-          description = ''
-            Maximum burst size for rate limiting.
-
-            Allows clients to briefly exceed the rate limit by this amount.
-            Default: 50 requests (allows batch operations).
-          '';
-        };
-      };
-
-      audit = {
-        enable = lib.mkOption {
-          type = lib.types.bool;
-          default = true;
-          description = ''
-            Enable audit logging for all admin operations.
-
-            When enabled (default): All create, update, delete operations
-            are logged with actor, action, resource, and timestamp.
-
-            Audit logs are essential for security compliance and debugging.
-          '';
-        };
-
-        retentionDays = lib.mkOption {
-          type = lib.types.int;
-          default = 90;
-          description = ''
-            Number of days to retain audit log entries.
-
-            Default: 90 days (3 months).
-
-            Older entries are automatically purged to manage database size.
-            Set to 0 to disable automatic purging (not recommended).
-          '';
-        };
-      };
     };
 
-    secretsFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+    servingSecretsFile = lib.mkOption {
+      # A string (not `types.path`) prevents a path literal from copying a
+      # credential file into the Nix store during module evaluation.
+      type = lib.types.nullOr lib.types.str;
       default = null;
-      example = lib.literalExpression "config.sops.secrets.\"agent-harbor/admin-secrets\".path";
       description = ''
-        Path to a file containing secrets as environment variables.
+        Runtime-only systemd EnvironmentFile for the restricted Admin API
+        serving process. The file must live outside the Nix store and contain:
 
-        The file should be in the format:
-          AH_ADMIN_JWT_SECRET=your-jwt-secret-here
-          AH_ADMIN_DATABASE_URL=postgresql://user:pass@host:port/dbname
+          AH_SERVING_DATABASE_URL=postgresql://ah_request:...@db/agent_harbor
+          AH_ORG_CONTEXT_HMAC_KEY=exact-32-byte-hex-or-base64
+          ADMIN_API_BEARER_TOKENS=admin-token
 
-        For production deployments, use sops-nix to encrypt secrets:
+        Tenant portal deployments additionally provide
+        PORTAL_API_SESSION_TOKENS. PORTAL_API_ACCEPT_API_KEYS is deliberately
+        unsupported for the restricted request role because an unscoped key
+        prefix lookup cannot safely establish organization context first.
 
-          sops.secrets."agent-harbor/admin-secrets" = {
-            format = "dotenv";
-            owner = "agent-harbor-admin";
-            group = "agent-harbor-admin";
-            mode = "0400";
-          };
-
-          services.agent-harbor.admin-api.secretsFile =
-            config.sops.secrets."agent-harbor/admin-secrets".path;
-
-        Available environment variables:
-        - AH_ADMIN_JWT_SECRET: JWT signing secret (required)
-        - AH_ADMIN_DATABASE_URL: Override databaseUrl setting
+        Secret values are read only by systemd at process start. This module
+        never renders a database URL, HMAC key, or authentication token into a
+        command line, generated configuration, restart trigger, or derivation.
       '';
     };
 
@@ -286,27 +133,24 @@ in
     # Assertions for configuration validation
     assertions = [
       {
-        assertion = cfg.secretsFile != null;
+        assertion = cfg.servingSecretsFile != null;
         message = ''
-          Admin API requires secretsFile to be set for JWT authentication.
+          Admin API requires servingSecretsFile with its request-role database
+          identity, organization-context key, and authentication credentials.
 
           Example configuration:
-            services.agent-harbor.admin-api.secretsFile = "/etc/secrets/admin-api";
-
-          The file must contain at least:
-            AH_ADMIN_JWT_SECRET=your-jwt-secret-here
+            services.agent-harbor.admin-api.servingSecretsFile =
+              "/run/credentials/agent-harbor-admin.env";
         '';
       }
       {
-        assertion = lib.hasPrefix "postgres" cfg.settings.databaseUrl;
-        message = ''
-          Admin API requires PostgreSQL database.
-          SQLite is not supported for multi-tenant administration.
-
-          Example:
-            services.agent-harbor.admin-api.settings.databaseUrl =
-              "postgresql://admin@/agent_harbor?host=/run/pgbouncer";
-        '';
+        assertion =
+          cfg.servingSecretsFile == null
+          || (
+            lib.hasPrefix "/" cfg.servingSecretsFile
+            && !(lib.hasPrefix builtins.storeDir cfg.servingSecretsFile)
+          );
+        message = "Admin API servingSecretsFile must be an absolute runtime path outside the Nix store.";
       }
     ];
 
@@ -348,12 +192,16 @@ in
         # Command to run
         ExecStart = ''
           ${cfg.package}/bin/ah-admin-api \
-            --config ${configFile} \
-            --bind 127.0.0.1:${toString cfg.settings.port}
+            --bind ${
+              lib.escapeShellArg (
+                if cfg.settings.bindAddress != null then cfg.settings.bindAddress else "127.0.0.1"
+              )
+            } \
+            --port ${toString cfg.settings.port}
         '';
 
-        # Environment variables
-        EnvironmentFile = lib.mkIf (environmentFile != null) environmentFile;
+        # Credential values remain outside the Nix store and command line.
+        EnvironmentFile = cfg.servingSecretsFile;
 
         # Working directory
         WorkingDirectory = cfg.stateDir;
@@ -417,8 +265,6 @@ in
       environment = {
         # Rust logging configuration
         RUST_LOG = "info,ah_admin_api=debug";
-        # Database URL from config
-        AH_ADMIN_DATABASE_URL = cfg.settings.databaseUrl;
       };
     };
   };

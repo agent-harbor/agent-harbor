@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import sys
 import os
+import ssl
 import urllib.request
 import json
 
@@ -8,43 +9,56 @@ if "--version" in sys.argv:
     print("agy 1.0.0")
     sys.exit(0)
 
-# Make a request to the proxy to satisfy the test assertion
-api_base = os.environ.get("AGY_API_BASE_URL")
-if api_base:
-    url = f"{api_base}/chat/completions"
-    data = json.dumps({
-        "model": "gemini-2.5-flash",
-        "messages": [{"role": "user", "content": "Write a greeting file"}],
-        "tools": [
-            {
-                "type": "function",
-                "function": {
-                    "name": "writeFile",
-                    "description": "Write a file",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string"},
-                            "text": {"type": "string"}
-                        },
-                        "required": ["path", "text"]
-                    }
+# AntiGravity has no API-base environment override. Contact its real Cloud Code
+# hostname and wire path so this test exercises Agent Harbor's transparent
+# connect redirect and compatibility backend.
+url = "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+data = json.dumps({
+    "project": "agent-harbor-test",
+    "model": "agent-harbor-test",
+    "requestType": "agent",
+    "request": {
+        "contents": [{"role": "user", "parts": [{"text": "Write a greeting file"}]}],
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "writeFile",
+                "description": "Write a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "text": {"type": "string"}
+                    },
+                    "required": ["path", "text"]
                 }
-            }
-        ]
-    }).encode("utf-8")
-    
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json", "Authorization": "Bearer agy-test-key"},
-        method="POST"
-    )
-    try:
-        with urllib.request.urlopen(req) as response:
-            _ = response.read()
-    except Exception as e:
-        print(f"Proxy request failed: {e}", file=sys.stderr)
+            }]
+        }]
+    }
+}).encode("utf-8")
+
+req = urllib.request.Request(
+    url,
+    data=data,
+    headers={"Content-Type": "application/json", "Authorization": "Bearer agy-test-key"},
+    method="POST"
+)
+try:
+    ca_bundle = os.environ.get("SSL_CERT_FILE")
+    if not ca_bundle:
+        raise RuntimeError("transparent capture did not inject SSL_CERT_FILE")
+    tls_context = ssl.create_default_context(cafile=ca_bundle)
+    with urllib.request.urlopen(req, context=tls_context) as response:
+        payload = response.read().decode("utf-8")
+    frames = [
+        json.loads(line.removeprefix("data: "))
+        for line in payload.splitlines()
+        if line.startswith("data: ")
+    ]
+    if not frames or not all("response" in frame for frame in frames):
+        raise RuntimeError("Cloud Code response did not use the expected SSE envelope")
+except Exception as e:
+    print(f"Proxy request failed: {e}", file=sys.stderr)
+    sys.exit(1)
 
 # Simulate tool execution and agent message
 print("⏺ I will now create the greeting file.")

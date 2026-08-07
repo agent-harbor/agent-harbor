@@ -1050,7 +1050,7 @@ pub async fn image_gc_status(
     State(state): State<AppState>,
     Extension(tenant_ctx): Extension<TenantContext>,
 ) -> ServerResult<Json<StartingPointImageGcStatusResponse>> {
-    let store = StartingPointStore::new(state.db.pool(), &tenant_ctx);
+    let store = StartingPointStore::for_database(state.db.as_ref(), &tenant_ctx);
     let records = store.list_all().await?;
     let groups = group_image_artifacts(records);
     let active_image_artifact_count = groups.iter().map(|group| group.count).sum();

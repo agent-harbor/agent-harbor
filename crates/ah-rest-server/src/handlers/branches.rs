@@ -15,7 +15,6 @@ use crate::{
         tenant_id_string,
     },
     handlers::file_content::raw_file_response,
-    handlers::sessions::require_tenant_session,
     handlers::tasks::validate_workspace_path,
     state::AppState,
 };
@@ -228,14 +227,16 @@ pub async fn read_branch_file(
     Path((id, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    require_branch_file_route_access(&state, &tenant_ctx, &id).await?;
+    let route = authorized_branch_file_route(&state, &tenant_ctx, &id).await?;
 
     // M15: if the branch is on a remote executor, dispatch the
     // ReadBranchFile RPC over the enrollment QUIC channel. We do the
     // access check before the routing check so a global executor route
     // cannot be used as an IDOR capability for another tenant's branch.
-    if let Some(response) = try_dispatch_read_branch_file(&state, &id, &path).await? {
-        return Ok(response);
+    if let Some(route) = route.as_ref() {
+        if let Some(response) = try_dispatch_read_branch_file(&state, &id, &path, route).await? {
+            return Ok(response);
+        }
     }
 
     let file = state.agentfs_snapshots.read_branch_file(&id, &path)?;
@@ -259,13 +260,15 @@ pub async fn write_branch_file(
     headers: HeaderMap,
     body: Bytes,
 ) -> ServerResult<Response> {
-    require_branch_file_route_access(&state, &tenant_ctx, &id).await?;
+    let route = authorized_branch_file_route(&state, &tenant_ctx, &id).await?;
 
     // M15: dispatch to the executor if the branch lives there.
-    if let Some(response) =
-        try_dispatch_write_branch_file(&state, &id, &path, body.as_ref()).await?
-    {
-        return Ok(response);
+    if let Some(route) = route.as_ref() {
+        if let Some(response) =
+            try_dispatch_write_branch_file(&state, &id, &path, body.as_ref(), route).await?
+        {
+            return Ok(response);
+        }
     }
 
     mutation_response(state.agentfs_snapshots.write_branch_file(
@@ -276,56 +279,54 @@ pub async fn write_branch_file(
     )?)
 }
 
-async fn require_branch_file_route_access(
+async fn authorized_branch_file_route(
     state: &AppState,
     tenant_ctx: &TenantContext,
     branch_id: &str,
-) -> ServerResult<()> {
-    match require_agentfs_branch_access(state, tenant_ctx, branch_id) {
-        Ok(()) => Ok(()),
-        Err(local_error) => {
-            let Some(router) = state.executor_session_router.as_ref() else {
-                return Err(local_error);
-            };
-            if router.route_branch(branch_id).await.is_none() {
-                return Err(local_error);
-            }
-            let org_id = tenant_id_string(tenant_ctx);
-            if let Some(owner) = router.route_tenant_id(branch_id).await {
-                return if owner == org_id {
-                    Ok(())
-                } else {
-                    Err(local_error)
-                };
-            }
-            if allow_unscoped_agentfs(state)
-                || require_tenant_session(state, tenant_ctx, branch_id).await.is_ok()
-            {
-                Ok(())
-            } else {
-                Err(local_error)
-            }
-        }
+) -> ServerResult<Option<crate::executor_routing::ExecutorRoute>> {
+    let local_access = require_agentfs_branch_access(state, tenant_ctx, branch_id);
+    let Some(router) = state.executor_session_router.as_ref() else {
+        return local_access.map(|()| None);
+    };
+
+    if let Some(route) = router.route_branch_for_tenant(tenant_ctx, branch_id).await {
+        return Ok(Some(route));
+    }
+
+    // A route carrying ownership metadata cannot use the compatibility path:
+    // the tenant-aware lookup above is authoritative and a mismatch stays
+    // hidden. Metadata-free static routes are accepted only when either the
+    // tenant-scoped AgentFS branch or its backing session row proves ownership.
+    if router.route_tenant_id(branch_id).await.is_some() {
+        return local_access.map(|()| None);
+    }
+    let legacy_route = router.route_branch(branch_id).await;
+    if legacy_route.is_none() {
+        return local_access.map(|()| None);
+    }
+    if local_access.is_ok()
+        || crate::handlers::sessions::require_tenant_session(state, tenant_ctx, branch_id)
+            .await
+            .is_ok()
+    {
+        Ok(legacy_route)
+    } else {
+        local_access.map(|()| None)
     }
 }
 
 /// M15 helper: dispatch `ReadBranchFile` over the executor's QUIC channel
-/// when the branch is executor-resident, or return `Ok(None)` for the
-/// local fallback. Returns the structured `503 executor_unreachable`
-/// response when the executor's presence is `Lost`/`Reaped`.
+/// when the branch lives on the authorized route, or return `Ok(None)` for the
+/// local fallback. Returns the structured `503 executor_unreachable` response
+/// when the executor's presence is `Lost`/`Reaped`.
 async fn try_dispatch_read_branch_file(
     state: &AppState,
     branch_id: &str,
     path: &str,
+    route: &crate::executor_routing::ExecutorRoute,
 ) -> ServerResult<Option<Response>> {
     use crate::executor_routing::{DispatchDecision, current_presence, resolve_executor_dispatch};
-    let Some(router) = state.executor_session_router.as_ref() else {
-        return Ok(None);
-    };
-    let Some(route) = router.route_branch(branch_id).await else {
-        return Ok(None);
-    };
-    let executor_id_for_presence = match &route {
+    let executor_id_for_presence = match route {
         crate::executor_routing::ExecutorRoute::Executor { executor_id, .. } => {
             Some(executor_id.clone())
         }
@@ -335,7 +336,7 @@ async fn try_dispatch_read_branch_file(
         Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
         None => None,
     };
-    let decision = resolve_executor_dispatch(&route, presence.as_ref());
+    let decision = resolve_executor_dispatch(route, presence.as_ref());
 
     match decision {
         DispatchDecision::LocalFallback => Ok(None),
@@ -389,15 +390,10 @@ async fn try_dispatch_write_branch_file(
     branch_id: &str,
     path: &str,
     body: &[u8],
+    route: &crate::executor_routing::ExecutorRoute,
 ) -> ServerResult<Option<Response>> {
     use crate::executor_routing::{DispatchDecision, current_presence, resolve_executor_dispatch};
-    let Some(router) = state.executor_session_router.as_ref() else {
-        return Ok(None);
-    };
-    let Some(route) = router.route_branch(branch_id).await else {
-        return Ok(None);
-    };
-    let executor_id_for_presence = match &route {
+    let executor_id_for_presence = match route {
         crate::executor_routing::ExecutorRoute::Executor { executor_id, .. } => {
             Some(executor_id.clone())
         }
@@ -407,7 +403,7 @@ async fn try_dispatch_write_branch_file(
         Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
         None => None,
     };
-    let decision = resolve_executor_dispatch(&route, presence.as_ref());
+    let decision = resolve_executor_dispatch(route, presence.as_ref());
 
     match decision {
         DispatchDecision::LocalFallback => Ok(None),

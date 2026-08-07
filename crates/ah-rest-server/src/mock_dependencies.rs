@@ -254,6 +254,7 @@ impl MockServerDependencies {
         let channel_store: Arc<dyn ah_bot_manager::ChannelStore> = Arc::new(
             ah_bot_manager::DbChannelStore::new(Arc::clone(&db), Arc::clone(&data_key_manager)),
         );
+        let background_channel_store = Arc::clone(&channel_store);
         let channel_router =
             crate::dependencies::build_initial_channel_router_from_store(channel_store.as_ref())
                 .await;
@@ -274,9 +275,11 @@ impl MockServerDependencies {
         );
         let state = AppState {
             db,
+            background_db: Arc::clone(&db_for_m2),
             config,
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
-            session_store,
+            session_store: session_store.clone(),
+            background_session_store: Arc::clone(&session_store),
             agentfs_snapshots: Arc::new(crate::agentfs_snapshots::AgentFsSnapshotService::new()),
             task_controller: Some(Arc::new(MockTaskController::with_terminal_bridge(
                 mock_control_state.terminal_bridge(),
@@ -314,14 +317,21 @@ impl MockServerDependencies {
             hosted_platform: Arc::new(crate::state::HostedPlatformStore::new()),
             channel_router,
             channel_store,
+            background_channel_store,
             data_key_manager,
             platform_telegram_client: None,
             chat_bindings: Arc::new(ah_bot_manager::ChatBindingStore::new(Arc::clone(
                 &db_for_m2,
             ))),
+            background_chat_bindings: Arc::new(ah_bot_manager::ChatBindingStore::new(Arc::clone(
+                &db_for_m2,
+            ))),
             chat_room_bindings: Arc::new(ah_bot_manager::ChatRoomBindingStore::new(Arc::clone(
                 &db_for_m2,
             ))),
+            background_chat_room_bindings: Arc::new(ah_bot_manager::ChatRoomBindingStore::new(
+                Arc::clone(&db_for_m2),
+            )),
             chat_workspace_access: None,
             chat_workspace_list: None,
             chat_picker_state: crate::channel_inbound::PickerState::new(),
@@ -1832,6 +1842,7 @@ impl RealAgentDependencies {
         let channel_store: Arc<dyn ah_bot_manager::ChannelStore> = Arc::new(
             ah_bot_manager::DbChannelStore::new(Arc::clone(&db), Arc::clone(&data_key_manager)),
         );
+        let background_channel_store = Arc::clone(&channel_store);
         let channel_router =
             crate::dependencies::build_initial_channel_router_from_store(channel_store.as_ref())
                 .await;
@@ -1845,9 +1856,11 @@ impl RealAgentDependencies {
         );
         let state = AppState {
             db,
+            background_db: Arc::clone(&db_for_m2),
             config,
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
+            background_session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
             agentfs_snapshots: Arc::new(crate::agentfs_snapshots::AgentFsSnapshotService::new()),
             task_controller: Some(Arc::new(MockTaskController::default())),
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
@@ -1883,14 +1896,21 @@ impl RealAgentDependencies {
             hosted_platform: Arc::new(crate::state::HostedPlatformStore::new()),
             channel_router,
             channel_store,
+            background_channel_store,
             data_key_manager,
             platform_telegram_client: None,
             chat_bindings: Arc::new(ah_bot_manager::ChatBindingStore::new(Arc::clone(
                 &db_for_m2,
             ))),
+            background_chat_bindings: Arc::new(ah_bot_manager::ChatBindingStore::new(Arc::clone(
+                &db_for_m2,
+            ))),
             chat_room_bindings: Arc::new(ah_bot_manager::ChatRoomBindingStore::new(Arc::clone(
                 &db_for_m2,
             ))),
+            background_chat_room_bindings: Arc::new(ah_bot_manager::ChatRoomBindingStore::new(
+                Arc::clone(&db_for_m2),
+            )),
             chat_workspace_access: None,
             chat_workspace_list: None,
             chat_picker_state: crate::channel_inbound::PickerState::new(),

@@ -803,7 +803,7 @@ async fn forget_executor_session_route(
         return;
     };
     let parent_route_session_ids: Vec<String> =
-        match state.session_store.get_session(session_id).await {
+        match state.background_session_store.get_session(session_id).await {
             Ok(Some(internal)) => {
                 let mut parents: Vec<String> = Vec::new();
                 for parent_session_id in &internal.session.parent_session_ids {
@@ -1004,7 +1004,15 @@ async fn record_vm_session_state(
     } = update;
     let now = Utc::now();
     let timestamp = now.timestamp_millis().max(0) as u64;
-    match state.session_store.get_session(session_id).await {
+    let current_session = if matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::SingleUser
+    ) {
+        state.session_store.get_session(session_id).await
+    } else {
+        state.session_store.get_session_for_tenant(session_id, org_id, false).await
+    };
+    match current_session {
         Ok(Some(mut existing)) => {
             existing.session.org_id = tenant_id_for_session_metadata(org_id);
             existing.session.project_id = project_id.map(ToString::to_string);
@@ -1334,7 +1342,7 @@ async fn verified_task_id_for_request(
         ));
     };
     let tenant_ctx = TenantContext::new(org_id);
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
 
     match task_store.team_scope(&TaskId(requested.clone())).await {
         Ok(Some(task_team)) if task_team.as_ref() == owning_team => Ok(Some(requested)),
@@ -1987,7 +1995,7 @@ mod tests {
             .unwrap();
         }
         let task_id = "vm-team-a-task";
-        TaskStore::new(state.db.pool(), &tenant)
+        TaskStore::for_database(state.db.as_ref(), &tenant)
             .with_team(Some(team_a.clone()))
             .create(&CreateTaskParams {
                 id: Some(TaskId(task_id.to_string())),
@@ -2025,7 +2033,7 @@ mod tests {
             "the VM session row must be stamped with the selected team"
         );
         assert_eq!(
-            DbSessionStore::new(state.db.pool(), &tenant)
+            DbSessionStore::for_database(state.db.as_ref(), &tenant)
                 .get(session_id)
                 .await
                 .unwrap()

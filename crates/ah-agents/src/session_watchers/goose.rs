@@ -71,12 +71,23 @@ use crate::goose::{GooseContentBlock, GooseHeader, GooseMessage};
 pub struct GooseSessionWatcher {
     /// Path to the session file being watched
     session_path: PathBuf,
+    /// Session selected by launch ownership checks for a shared SQLite store.
+    session_id: Option<String>,
     /// Whether the watcher is currently running
     running: Arc<AtomicBool>,
     /// Current byte offset in the file
     offset: Arc<AtomicU64>,
+    /// Whether the latest complete SQLite scan found no new events.
+    caught_up: Arc<AtomicBool>,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
+}
+
+#[derive(Clone)]
+struct GooseSqliteWatchState {
+    running: Arc<AtomicBool>,
+    events_seen: Arc<AtomicU64>,
+    caught_up: Arc<AtomicBool>,
 }
 
 impl GooseSessionWatcher {
@@ -86,10 +97,21 @@ impl GooseSessionWatcher {
     ///
     /// * `session_path` - Path to the session JSONL file to watch
     pub fn new(session_path: PathBuf) -> Self {
+        Self::new_with_session_id(session_path, None)
+    }
+
+    /// Create a watcher pinned to one session in Goose's shared SQLite store.
+    pub fn new_pinned(session_path: PathBuf, session_id: String) -> Self {
+        Self::new_with_session_id(session_path, Some(session_id))
+    }
+
+    fn new_with_session_id(session_path: PathBuf, session_id: Option<String>) -> Self {
         Self {
             session_path,
+            session_id,
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
+            caught_up: Arc::new(AtomicBool::new(false)),
             shutdown_tx: None,
         }
     }
@@ -328,6 +350,7 @@ impl GooseSessionWatcher {
     /// `sessions.db`, emitting only blocks not seen in a previous poll.
     fn read_latest_sqlite_events(
         db_path: &Path,
+        pinned_session_id: Option<&str>,
         seen_blocks: &mut HashSet<String>,
         start_from_end: bool,
         event_index: &mut u64,
@@ -335,14 +358,17 @@ impl GooseSessionWatcher {
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
-        let session_id = match conn.query_row(
-            "SELECT id FROM sessions ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
-            [],
-            |row| row.get::<_, String>(0),
-        ) {
-            Ok(id) => id,
-            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Vec::new()),
-            Err(e) => return Err(SessionWatcherError::Io(std::io::Error::other(e))),
+        let session_id = match pinned_session_id {
+            Some(session_id) => session_id.to_owned(),
+            None => match conn.query_row(
+                "SELECT id FROM sessions ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(id) => id,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Vec::new()),
+                Err(e) => return Err(SessionWatcherError::Io(std::io::Error::other(e))),
+            },
         };
 
         let mut stmt = conn
@@ -404,22 +430,22 @@ impl GooseSessionWatcher {
     /// blocks as [`SessionFileEvent`]s. Mirrors the OpenCode SQLite watch loop.
     async fn watch_loop_sqlite(
         db_path: PathBuf,
-        running: Arc<AtomicBool>,
-        events_seen: Arc<AtomicU64>,
+        pinned_session_id: Option<String>,
+        state: GooseSqliteWatchState,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
     ) {
         let mut seen_blocks: HashSet<String> = HashSet::new();
-        let mut event_index = events_seen.load(Ordering::Relaxed);
+        let mut event_index = state.events_seen.load(Ordering::Relaxed);
         let mut first_read = true;
 
         loop {
-            if !running.load(Ordering::Relaxed) {
+            if !state.running.load(Ordering::Relaxed) {
                 return;
             }
             if shutdown_rx.try_recv().is_ok() {
-                running.store(false, Ordering::Relaxed);
+                state.running.store(false, Ordering::Relaxed);
                 return;
             }
             if !db_path.exists() {
@@ -428,21 +454,25 @@ impl GooseSessionWatcher {
             }
 
             let skip_existing = start_from_end && first_read;
+            state.caught_up.store(false, Ordering::Relaxed);
             match Self::read_latest_sqlite_events(
                 &db_path,
+                pinned_session_id.as_deref(),
                 &mut seen_blocks,
                 skip_existing,
                 &mut event_index,
             ) {
                 Ok(events) => {
                     first_read = false;
+                    let emitted = events.len();
                     for event in events {
                         if event_tx.send(event).await.is_err() {
-                            running.store(false, Ordering::Relaxed);
+                            state.running.store(false, Ordering::Relaxed);
                             return;
                         }
-                        events_seen.store(event_index, Ordering::Relaxed);
+                        state.events_seen.store(event_index, Ordering::Relaxed);
                     }
+                    state.caught_up.store(emitted == 0, Ordering::Relaxed);
                 }
                 Err(e) => {
                     trace!(
@@ -468,8 +498,10 @@ impl GooseSessionWatcher {
     ) {
         let watcher = GooseSessionWatcher {
             session_path: session_path.clone(),
+            session_id: None,
             running: running.clone(),
             offset: offset.clone(),
+            caught_up: Arc::new(AtomicBool::new(false)),
             shutdown_tx: None,
         };
 
@@ -631,8 +663,10 @@ impl SessionFileWatcher for GooseSessionWatcher {
         self.shutdown_tx = Some(shutdown_tx);
 
         let session_path = self.session_path.clone();
+        let session_id = self.session_id.clone();
         let running = self.running.clone();
         let offset = self.offset.clone();
+        let caught_up = self.caught_up.clone();
 
         // Current Goose persists a SQLite `sessions.db`; older releases used
         // per-session JSONL files. Dispatch on the extension so both formats are
@@ -644,8 +678,12 @@ impl SessionFileWatcher for GooseSessionWatcher {
             if is_sqlite {
                 Self::watch_loop_sqlite(
                     session_path,
-                    running,
-                    offset,
+                    session_id,
+                    GooseSqliteWatchState {
+                        running,
+                        events_seen: offset,
+                        caught_up,
+                    },
                     event_tx,
                     shutdown_rx,
                     start_from_end,
@@ -695,6 +733,17 @@ impl SessionFileWatcher for GooseSessionWatcher {
 
     fn current_offset(&self) -> u64 {
         self.offset.load(Ordering::Relaxed)
+    }
+
+    fn is_caught_up(&self) -> bool {
+        if self.session_path.extension().is_some_and(|ext| ext == "db") {
+            return self.caught_up.load(Ordering::Relaxed);
+        }
+        match std::fs::metadata(&self.session_path) {
+            Ok(metadata) => self.current_offset() >= metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
     }
 }
 
@@ -1042,5 +1091,101 @@ mod tests {
         ));
 
         watcher.stop().await.expect("Failed to stop");
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_watcher_pins_session_across_concurrent_updates() {
+        let temp_dir = TempDir::new().expect("create Goose SQLite fixture");
+        let db_path = temp_dir.path().join("sessions.db");
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/goose-session-watcher");
+        std::fs::create_dir_all(&log_dir).expect("create Goose watcher log directory");
+        let log_path = log_dir.join(format!(
+            "sqlite-pinning-{}-{}.log",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::write(&log_path, "test=sqlite-pinning\n").expect("initialize Goose watcher log");
+
+        let conn = Connection::open(&db_path).expect("create Goose database");
+        conn.execute_batch(
+            "CREATE TABLE sessions (\
+                 id TEXT PRIMARY KEY, working_dir TEXT NOT NULL, \
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL\
+             );\
+             CREATE TABLE messages (\
+                 id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, \
+                 content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL\
+             );",
+        )
+        .expect("create Goose schema");
+        conn.execute(
+            "INSERT INTO sessions (id, working_dir, created_at, updated_at) \
+             VALUES ('target', '/workspace', '2026-08-01 12:00:00', '2026-08-01 12:00:00'), \
+                    ('foreign', '/foreign', '2026-08-01 12:00:01', '2026-08-01 12:00:02')",
+            [],
+        )
+        .expect("insert Goose sessions");
+        conn.execute(
+            "INSERT INTO messages (id, session_id, role, content_json, created_timestamp) \
+             VALUES (1, 'target', 'assistant', ?1, 1), \
+                    (2, 'foreign', 'assistant', ?2, 2)",
+            rusqlite::params![
+                r#"[{"type":"text","text":"TARGET_INITIAL"}]"#,
+                r#"[{"type":"text","text":"FOREIGN_INITIAL"}]"#,
+            ],
+        )
+        .expect("insert initial Goose messages");
+
+        let mut watcher = GooseSessionWatcher::new_pinned(db_path, "target".to_string());
+        let mut rx = watcher.start(false).await.expect("start pinned Goose watcher");
+        let first = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("target initial event timeout")
+            .expect("Goose watcher closed");
+
+        conn.execute(
+            "UPDATE sessions SET updated_at = '2026-08-01 12:00:03' WHERE id = 'foreign'",
+            [],
+        )
+        .expect("make foreign session newest");
+        conn.execute(
+            "INSERT INTO messages (id, session_id, role, content_json, created_timestamp) \
+             VALUES (3, 'foreign', 'assistant', ?1, 3), \
+                    (4, 'target', 'assistant', ?2, 4)",
+            rusqlite::params![
+                r#"[{"type":"text","text":"FOREIGN_NEWEST"}]"#,
+                r#"[{"type":"text","text":"TARGET_APPENDED"}]"#,
+            ],
+        )
+        .expect("insert concurrent Goose updates");
+        let second = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("target appended event timeout")
+            .expect("Goose watcher closed");
+        timeout(Duration::from_secs(2), async {
+            while !watcher.is_caught_up() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("pinned Goose watcher did not report caught up");
+        watcher.stop().await.expect("stop pinned Goose watcher");
+
+        let rendered = format!(
+            "first={first:?}\nsecond={second:?}\ncaught_up={}\n",
+            watcher.is_caught_up()
+        );
+        std::fs::write(&log_path, &rendered).expect("write Goose watcher log");
+        assert!(
+            rendered.contains("TARGET_INITIAL") && rendered.contains("TARGET_APPENDED"),
+            "pinned target events were not preserved; log={}",
+            log_path.display()
+        );
+        assert!(
+            !rendered.contains("FOREIGN"),
+            "a newer foreign Goose session took over the pinned watcher; log={}",
+            log_path.display()
+        );
     }
 }

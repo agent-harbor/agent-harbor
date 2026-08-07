@@ -300,7 +300,7 @@
       description: With the language_server's endpoints overridden to the LLM API Proxy, a canary prompt appears in a proxy-captured model request.
       status: pending
       file: tests/e2e-tests/acp-client-runs-scenario/tests/live_agy.rs
-      notes: Implemented with a skip guard (AH_RUN_GATED_DESKTOP_TESTS=1 plus an Antigravity install). NOT RUN — the conversation lives inside the running app, so there is no headless path.
+      notes: NOT IMPLEMENTED. The removed placeholder never started the app, proxy, or language_server and asserted nothing. The conversation lives inside the running app, so the future E2E harness must drive the GUI and prove the canary reaches a proxy-captured request.
     - test_name: verify_contract_suite_against_fake_agentapi
       description: The AG3 surface passes against a fake agentapi with no Antigravity present — including agentapi's error shape, which arrives on stdout with a ZERO exit status and would otherwise read as success.
       status: passing

@@ -109,11 +109,27 @@ async fn send_request(
         }
         _ => "hello from shimmed child".to_string(),
     };
-    let body = serde_json::to_vec(&serde_json::json!({
-        "model": "shim-mitm-test-model",
-        "messages": [{"role": "user", "content": user_content}]
-    }))
-    .context("encode request body")?;
+    let payload = if request_path.contains("/v1internal:") {
+        // AntiGravity speaks the Cloud Code wrapper protocol rather than bare
+        // Gemini or OpenAI. Keep this provider-shaped fixture aligned with the
+        // real transparent-capture path so nested message accounting and secret
+        // shielding are exercised end to end.
+        serde_json::json!({
+            "model": "shim-mitm-test-model",
+            "request": {
+                "contents": [{
+                    "role": "user",
+                    "parts": [{"text": user_content}]
+                }]
+            }
+        })
+    } else {
+        serde_json::json!({
+            "model": "shim-mitm-test-model",
+            "messages": [{"role": "user", "content": user_content}]
+        })
+    };
+    let body = serde_json::to_vec(&payload).context("encode request body")?;
     let request = format!(
         "POST {request_path} HTTP/1.1\r\n\
          host: {origin_host}\r\n\

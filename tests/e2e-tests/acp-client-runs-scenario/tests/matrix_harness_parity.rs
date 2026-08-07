@@ -1221,10 +1221,11 @@ async fn matrix_harness_parity_grok_acp_and_native_tui() -> Result<()> {
     Ok(())
 }
 
-/// M20: AntiGravity CLI harness parity across ACP and Native TUI delivery.
+/// M20: AntiGravity CLI delivery contract through its supported Native TUI harness.
 ///
-/// Ensures both AntiGravity harnesses execute the same local-proxy scenario without
-/// skip/failure and both emit assistant text.
+/// AntiGravity has no ACP protocol mode; capability tests cover that rejection
+/// before launch. This matrix therefore contains only executable cells and must
+/// finish without skips or internally tolerated failures.
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_harness_parity_agy() -> Result<()> {
     init_logging();
@@ -1249,7 +1250,7 @@ async fn matrix_harness_parity_agy() -> Result<()> {
         scenario_file.display()
     );
 
-    let harness_types = vec![HarnessType::AcpClient, HarnessType::NativeTui];
+    let harness_types = vec![HarnessType::NativeTui];
     let results =
         run_harness_matrix_test(AgentType::AntiGravity, &harness_types, &scenario_file).await?;
 
@@ -1261,39 +1262,37 @@ async fn matrix_harness_parity_agy() -> Result<()> {
 
     assert!(
         !results.has_skips(),
-        "AntiGravity M20 harness parity must not pass via skipped cells: {:?}",
+        "AntiGravity M20 delivery contract must not pass via skipped cells: {:?}",
         results.skipped
     );
     assert!(
         !results.has_failures(),
-        "AntiGravity M20 harness parity had failed cells: {:?}",
+        "AntiGravity M20 delivery contract had failed cells: {:?}",
         results.failed
     );
     assert_eq!(
         results.success_count(),
         harness_types.len(),
-        "AntiGravity M20 harness parity must pass ACP and NativeTui cells"
+        "AntiGravity M20 must complete its supported NativeTui cell"
     );
 
-    for harness in harness_types {
-        let events = results
-            .harness_events
-            .iter()
-            .find(|(actual, _)| *actual == harness)
-            .map(|(_, events)| events)
-            .unwrap_or_else(|| panic!("missing successful AntiGravity {harness:?} events"));
-        let assistant_text: String = events
-            .iter()
-            .filter_map(|event| match event {
-                TestEvent::Text { content, .. } => Some(content.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            assistant_text.contains("The answer is 4"),
-            "AntiGravity {harness:?} harness did not emit the expected assistant text: {assistant_text:?}"
-        );
-    }
+    let events = results
+        .harness_events
+        .iter()
+        .find(|(actual, _)| *actual == HarnessType::NativeTui)
+        .map(|(_, events)| events)
+        .expect("missing successful AntiGravity NativeTui events");
+    let assistant_text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            TestEvent::Text { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        assistant_text.contains("The answer is 4"),
+        "AntiGravity NativeTui harness did not emit the expected assistant text: {assistant_text:?}"
+    );
 
     Ok(())
 }

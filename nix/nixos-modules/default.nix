@@ -33,9 +33,8 @@
 #     enable = true;
 #     settings = {
 #       port = 3001;
-#       databaseUrl = "postgresql://agent-harbor-admin@/agent_harbor?host=/run/pgbouncer";
 #     };
-#     secretsFile = config.sops.secrets."agent-harbor/admin-secrets".path;
+#     servingSecretsFile = "/run/credentials/agent-harbor-admin.env";
 #   };
 #
 #   # WebUI (Admin Dashboard + Tenant Portal) (M15-M16)

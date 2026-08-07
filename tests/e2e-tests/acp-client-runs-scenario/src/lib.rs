@@ -87,6 +87,7 @@ pub mod sandbox_verification;
 pub mod sandboxed_matrix_runner;
 pub mod session_seeding;
 pub mod terminal;
+mod test_credentials;
 #[doc(hidden)]
 pub mod test_daemon;
 pub mod test_event_matcher;

@@ -26,14 +26,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ah_local_db::{TenantContext, TenantId};
 use ah_rest_server::plugin_frames::routes as frame_routes;
 use ah_rest_server::plugin_host_supervisor::{PluginHostConfig, PluginHostSupervisor};
 use ah_rest_server::plugin_install::register_host_supervisor;
 use ah_rest_server::plugin_tenancy;
 use ah_rest_server::plugin_tenancy::routes as tenancy_routes;
 use axum::Router;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+const TENANT_A: &str = "11111111-1111-1111-1111-111111111111";
+const TENANT_B: &str = "22222222-2222-2222-2222-222222222222";
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -80,12 +88,30 @@ fn host_config() -> PluginHostConfig {
     }
 }
 
+/// Resolve the test request's selected tenant into the same authoritative
+/// [`TenantContext`] extension that production authentication installs. The
+/// production handlers still enforce that the requested tenant matches it.
+async fn inject_authenticated_tenant(mut req: Request, next: Next) -> Response {
+    let Some(raw_tenant) = req.headers().get("X-AH-Tenant").and_then(|value| value.to_str().ok())
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(tenant_id) = TenantId::new(raw_tenant) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    req.extensions_mut().insert(TenantContext::new(tenant_id));
+    next.run(req).await
+}
+
 /// Mount the REAL production routes: the per-tenant frame/inbox SSE (X7a/X8a/X9b-2)
-/// AND the X9b-2 enable/disable endpoints, exactly as `server.rs` merges them.
+/// AND the X9b-2 enable/disable endpoints, exactly as `server.rs` merges them,
+/// behind an authenticated-tenant-equivalent layer.
 async fn spawn_routes() -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = Router::<()>::new().nest("/api/v1", frame_routes().merge(tenancy_routes()));
+    let app = Router::<()>::new()
+        .nest("/api/v1", frame_routes().merge(tenancy_routes()))
+        .layer(axum::middleware::from_fn(inject_authenticated_tenant));
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -113,10 +139,10 @@ async fn open_sse(addr: std::net::SocketAddr, path: &str, tenant: &str) -> TcpSt
 /// POST `body` (JSON) to `path` over a fresh TCP connection and return the raw
 /// response. Real HTTP, not a Rust call — the enable/disable endpoint reloads the
 /// host and only responds once the fresh child is up.
-async fn post_json(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+async fn post_json(addr: std::net::SocketAddr, path: &str, tenant: &str, body: &str) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nX-AH-Tenant: {tenant}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(req.as_bytes()).await.unwrap();
@@ -213,10 +239,10 @@ async fn test_deployed_per_tenant_enablement_isolation() {
 
     // Subscribe A and B to BOTH frames + inbox BEFORE the plugin is enabled, so the
     // per-tenant broadcast (no replay to late joiners) reaches their channels.
-    let mut a_frames = open_sse(addr, "/api/v1/plugin/frames", "tenant-a").await;
-    let mut b_frames = open_sse(addr, "/api/v1/plugin/frames", "tenant-b").await;
-    let mut a_inbox = open_sse(addr, "/api/v1/plugin/inbox", "tenant-a").await;
-    let mut b_inbox = open_sse(addr, "/api/v1/plugin/inbox", "tenant-b").await;
+    let mut a_frames = open_sse(addr, "/api/v1/plugin/frames", TENANT_A).await;
+    let mut b_frames = open_sse(addr, "/api/v1/plugin/frames", TENANT_B).await;
+    let mut a_inbox = open_sse(addr, "/api/v1/plugin/inbox", TENANT_A).await;
+    let mut b_inbox = open_sse(addr, "/api/v1/plugin/inbox", TENANT_B).await;
 
     // Spawn + supervise the REAL host (idle: nothing enabled yet) and register it so
     // the enable/disable endpoints can reload it.
@@ -229,17 +255,14 @@ async fn test_deployed_per_tenant_enablement_isolation() {
 
     // ENABLE the plugin for tenant A ONLY, over the real HTTP endpoint. The endpoint
     // rewrites the enablement file + reloads the host, responding once it is back up.
-    let resp = post_json(
-        addr,
-        "/api/v1/plugin/enable",
-        r#"{"tenant":"tenant-a","plugin":"tenant-beacon"}"#,
-    )
-    .await;
+    let enable_a = format!(r#"{{"tenant":"{TENANT_A}","plugin":"tenant-beacon"}}"#);
+    let resp = post_json(addr, "/api/v1/plugin/enable", TENANT_A, &enable_a).await;
     assert!(resp.contains("HTTP/1.1 200"), "enable(A) failed: {resp}");
 
     // A's feed shows the plugin LIVE — content produced by the running host, tagged
     // for tenant A, on A's channel.
-    let a_body = read_until(&mut a_frames, "tenant: tenant-a", Duration::from_secs(30)).await;
+    let tenant_a_marker = format!("tenant: {TENANT_A}");
+    let a_body = read_until(&mut a_frames, &tenant_a_marker, Duration::from_secs(30)).await;
     assert!(
         a_body.contains("event: plugin.panel.web.frame") && a_body.contains("Tenant Beacon"),
         "tenant A must see the live plugin panel, got: {}",
@@ -252,8 +275,13 @@ async fn test_deployed_per_tenant_enablement_isolation() {
             .rev()
             .collect::<String>()
     );
-    let a_inbox_body =
-        read_until(&mut a_inbox, "Beacon for tenant-a", Duration::from_secs(30)).await;
+    let tenant_a_inbox_marker = format!("Beacon for {TENANT_A}");
+    let a_inbox_body = read_until(
+        &mut a_inbox,
+        &tenant_a_inbox_marker,
+        Duration::from_secs(30),
+    )
+    .await;
     assert!(
         a_inbox_body.contains("event: plugin.inbox.state"),
         "tenant A must see the live plugin inbox item"
@@ -274,31 +302,24 @@ async fn test_deployed_per_tenant_enablement_isolation() {
     );
 
     // ENABLE for tenant B too — now it appears on B's feed as well.
-    let resp = post_json(
-        addr,
-        "/api/v1/plugin/enable",
-        r#"{"tenant":"tenant-b","plugin":"tenant-beacon"}"#,
-    )
-    .await;
+    let enable_b = format!(r#"{{"tenant":"{TENANT_B}","plugin":"tenant-beacon"}}"#);
+    let resp = post_json(addr, "/api/v1/plugin/enable", TENANT_B, &enable_b).await;
     assert!(resp.contains("HTTP/1.1 200"), "enable(B) failed: {resp}");
-    let b_body = read_until(&mut b_frames, "tenant: tenant-b", Duration::from_secs(30)).await;
+    let tenant_b_marker = format!("tenant: {TENANT_B}");
+    let b_body = read_until(&mut b_frames, &tenant_b_marker, Duration::from_secs(30)).await;
     assert!(
         b_body.contains("Tenant Beacon"),
         "tenant B must now see the plugin after being enabled"
     );
     // And B NEVER saw tenant A's tenant-tagged content on its channel.
     assert!(
-        !b_body.contains("tenant: tenant-a"),
+        !b_body.contains(&tenant_a_marker),
         "tenant B must NEVER receive tenant A's tenant-tier frames"
     );
 
     // DISABLE for tenant A — its frames stop for A while continuing for B.
-    let resp = post_json(
-        addr,
-        "/api/v1/plugin/disable",
-        r#"{"tenant":"tenant-a","plugin":"tenant-beacon"}"#,
-    )
-    .await;
+    let disable_a = format!(r#"{{"tenant":"{TENANT_A}","plugin":"tenant-beacon"}}"#);
+    let resp = post_json(addr, "/api/v1/plugin/disable", TENANT_A, &disable_a).await;
     assert!(resp.contains("HTTP/1.1 200"), "disable(A) failed: {resp}");
 
     // Flush any pre-reload residual on A, then measure a fresh window: A is quiet.
@@ -326,13 +347,13 @@ async fn test_deployed_shared_tier_broadcasts_tenant_tier_isolated() {
     set_host_env();
     plugin_tenancy::reset().expect("write initial empty enablement file");
     // Pre-enable the hybrid plugin for BOTH tenants before the host comes up.
-    plugin_tenancy::enable("tenant-a", "hybrid-beacon");
-    plugin_tenancy::enable("tenant-b", "hybrid-beacon");
+    plugin_tenancy::enable(TENANT_A, "hybrid-beacon");
+    plugin_tenancy::enable(TENANT_B, "hybrid-beacon");
     plugin_tenancy::sync_to_host_file().expect("write enablement file");
 
     let addr = spawn_routes().await;
-    let mut a_frames = open_sse(addr, "/api/v1/plugin/frames", "tenant-a").await;
-    let mut b_frames = open_sse(addr, "/api/v1/plugin/frames", "tenant-b").await;
+    let mut a_frames = open_sse(addr, "/api/v1/plugin/frames", TENANT_A).await;
+    let mut b_frames = open_sse(addr, "/api/v1/plugin/frames", TENANT_B).await;
 
     let sup = Arc::new(
         PluginHostSupervisor::spawn_if_enabled(host_config())
@@ -356,23 +377,25 @@ async fn test_deployed_shared_tier_broadcasts_tenant_tier_isolated() {
 
     // The tenant tier is isolated: A sees only its own tenant-view frame, B only its
     // own — neither ever carries the other's tenant-tagged content.
-    let a_tenant = read_until(&mut a_frames, "tenant: tenant-a", Duration::from_secs(30)).await;
+    let tenant_a_marker = format!("tenant: {TENANT_A}");
+    let a_tenant = read_until(&mut a_frames, &tenant_a_marker, Duration::from_secs(30)).await;
     assert!(
         a_tenant.contains("Tenant View"),
         "tenant A must see its own tenant-tier panel"
     );
-    let b_tenant = read_until(&mut b_frames, "tenant: tenant-b", Duration::from_secs(30)).await;
+    let tenant_b_marker = format!("tenant: {TENANT_B}");
+    let b_tenant = read_until(&mut b_frames, &tenant_b_marker, Duration::from_secs(30)).await;
     assert!(
         b_tenant.contains("Tenant View"),
         "tenant B must see its own tenant-tier panel"
     );
     // Prove cross-tenant absence over a fresh window on each feed.
-    let a_cross = count_in_window(&mut a_frames, "tenant: tenant-b", Duration::from_secs(2)).await;
+    let a_cross = count_in_window(&mut a_frames, &tenant_b_marker, Duration::from_secs(2)).await;
     assert_eq!(
         a_cross, 0,
         "tenant A must NEVER receive tenant B's tenant-tier frames"
     );
-    let b_cross = count_in_window(&mut b_frames, "tenant: tenant-a", Duration::from_secs(2)).await;
+    let b_cross = count_in_window(&mut b_frames, &tenant_a_marker, Duration::from_secs(2)).await;
     assert_eq!(
         b_cross, 0,
         "tenant B must NEVER receive tenant A's tenant-tier frames"

@@ -173,9 +173,9 @@ const TRANSPARENT_AHR_CASES: &[AhrCaptureCase] = &[
     },
     AhrCaptureCase {
         agent: "agy",
-        origin_host: "antigravity.googleapis.com",
-        request_path: "/v1/responses",
-        response_body: r#"{"id":"resp_agy","object":"response","model":"antigravity-1.0","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":31,"output_tokens":12,"total_tokens":43}}"#,
+        origin_host: "cloudcode-pa.googleapis.com",
+        request_path: "/v1internal:streamGenerateContent",
+        response_body: r#"{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":31,"candidatesTokenCount":12,"totalTokenCount":43}},"traceId":"","metadata":{}}"#,
         expected_input_tokens: 31,
         expected_output_tokens: 12,
         expected_total_tokens: 43,
@@ -271,9 +271,9 @@ async fn transparent_request_capture_ahr_matrix_agy() {
 
     let case = AhrCaptureCase {
         agent: "agy",
-        origin_host: "antigravity.googleapis.com",
-        request_path: "/v1/responses",
-        response_body: r#"{"id":"resp_agy","object":"response","model":"antigravity-1.0","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":31,"output_tokens":12,"total_tokens":43}}"#,
+        origin_host: "cloudcode-pa.googleapis.com",
+        request_path: "/v1internal:streamGenerateContent",
+        response_body: r#"{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":31,"candidatesTokenCount":12,"totalTokenCount":43}},"traceId":"","metadata":{}}"#,
         expected_input_tokens: 31,
         expected_output_tokens: 12,
         expected_total_tokens: 43,

@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Re-verify M11/M12/M17/M19/M20 against the corrected adapter. The ACP-dependent scope (M7, M11) is CANCELLED — `agy` has no ACP transport. Live-provider and native-TUI coverage (M12, M20) is implemented but gated and unrun on developer hardware.
+  :next_steps: Re-verify M11/M12/M17/M19/M20 against the corrected adapter. The ACP-dependent scope (M7, M11) is CANCELLED — `agy` has no ACP transport. The native-TUI adapter includes AntiGravity, but M12's required simple-text execution test remains unimplemented; M20's live provider coverage remains gated and unrun on developer hardware.
   :last_updated: 2026-08-01
   :guide_sync: docs/contributors/how-to-add-support-for-new-agents.md refreshed 2026-06-29
   :current_milestone: M11
@@ -405,8 +405,7 @@
 
 ** M12: Native TUI Harness Matrix Extension
    :PROPERTIES:
-   :status: done
-   :completed: 2026-07-16
+   :status: partially_completed
    :depends_on: M8 M9 M10
    :END:
 
@@ -414,13 +413,15 @@
 
 *** Deliverables
     - [X] Add AntiGravity to `matrix_native_tui.rs` agent vectors.
-    - [X] Verify session watcher + output matcher event parity in native mode.
+    - [ ] Verify session watcher + output matcher event parity in native mode —
+      NOT IMPLEMENTED for AntiGravity. Existing simple-text coverage targets
+      Grok, while the removed AntiGravity placeholder invoked no harness.
 
 *** Verification
     - test_name: matrix_native_tui_simple_text_agy
       description: Native TUI harness captures AntiGravity session events for simple_text
       status: pending
-      notes: Implemented with an explicit skip guard. agy exposes no endpoint override, so the mock provider is reachable only through the recorder two-hop's transparent connect-redirect, which needs a real agy, a PTY, and AH_RUN_LIVE_AGENT_TESTS=1. NOT RUN on developer hardware.
+      notes: NOT IMPLEMENTED. The removed placeholder invoked no harness and asserted nothing. agy exposes no endpoint override, so the test must exercise the recorder two-hop's transparent connect-redirect with a real agy and a PTY.
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:

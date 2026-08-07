@@ -369,7 +369,7 @@ pub async fn get_room(
 ) -> Result<Json<RoomView>, ServerError> {
     let binding = state
         .chat_room_bindings
-        .get_by_id(id)
+        .get_by_id_for_tenant(id, tenant.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("get room binding: {e}")))?;
     let Some(binding) = binding else {
@@ -377,9 +377,6 @@ pub async fn get_room(
     };
     // Privacy preservation matching the M2 pattern: cross-tenant rows
     // are surfaced as 404, not 403, so the caller cannot probe row ids.
-    if binding.org_id != tenant.org_id().as_str() {
-        return Err(ServerError::NotFound("room binding not found".to_string()));
-    }
     Ok(Json(RoomView::from(binding)))
 }
 
@@ -391,18 +388,15 @@ pub async fn delete_room(
 ) -> Result<StatusCode, ServerError> {
     let binding = state
         .chat_room_bindings
-        .get_by_id(id)
+        .get_by_id_for_tenant(id, tenant.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("get room binding: {e}")))?;
-    let Some(binding) = binding else {
+    let Some(_binding) = binding else {
         return Err(ServerError::NotFound("room binding not found".to_string()));
     };
-    if binding.org_id != tenant.org_id().as_str() {
-        return Err(ServerError::NotFound("room binding not found".to_string()));
-    }
     state
         .chat_room_bindings
-        .revoke_by_id(id)
+        .revoke_by_id_for_tenant(id, tenant.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("revoke room binding: {e}")))?;
     Ok(StatusCode::NO_CONTENT)

@@ -133,10 +133,10 @@ pub async fn list_api_keys(
     info!("Listing API keys for tenant: {}", id);
 
     // Check if tenant exists
-    let tenant = sqlx::query("SELECT id FROM orgs WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
+    let sql = state
+        .portable_sql("SELECT CAST(id AS TEXT) AS id FROM orgs WHERE CAST(id AS TEXT) = ?")
         .await?;
+    let tenant = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
 
     if tenant.is_none() {
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
@@ -163,18 +163,21 @@ pub(crate) async fn load_api_keys_for_org(
     state: &Arc<AdminApiState>,
     org_id: &str,
 ) -> Result<Vec<ApiKeyResponse>, AdminApiError> {
-    let rows = sqlx::query(
-        "SELECT id, org_id, description, key_prefix, expires_at, last_used_at,
+    let mut tx = state.begin_tenant_operation(org_id).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT id, CAST(org_id AS TEXT) AS org_id, description,
+                key_prefix, expires_at, last_used_at,
                 revoked_at, created_at
          FROM api_keys
-         WHERE org_id = ?
+         WHERE CAST(org_id AS TEXT) = ?
          ORDER BY created_at DESC, id DESC",
-    )
-    .bind(org_id)
-    .fetch_all(state.db.pool())
-    .await?;
+    );
+    let rows = sqlx::query(&sql).bind(org_id).fetch_all(tx.as_mut()).await?;
 
-    Ok(rows.iter().map(api_key_response_from_row).collect())
+    let keys = rows.iter().map(api_key_response_from_row).collect();
+    tx.commit().await?;
+    Ok(keys)
 }
 
 /// Map an `api_keys` row onto the public response shape.
@@ -242,10 +245,10 @@ pub async fn create_api_key(
     info!("Creating API key for tenant: {}", id);
 
     // Check if tenant exists
-    let tenant = sqlx::query("SELECT id FROM orgs WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(state.db.pool())
+    let sql = state
+        .portable_sql("SELECT CAST(id AS TEXT) AS id FROM orgs WHERE CAST(id AS TEXT) = ?")
         .await?;
+    let tenant = sqlx::query(&sql).bind(&id).fetch_optional(state.db.pool()).await?;
 
     if tenant.is_none() {
         return Err(AdminApiError::NotFound(format!("Tenant {} not found", id)));
@@ -291,21 +294,25 @@ pub(crate) async fn insert_api_key(
     let key_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-    sqlx::query(
+    let mut tx = state.begin_tenant_operation(org_id).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
         "INSERT INTO api_keys
              (id, org_id, description, key_prefix, key_hash, created_at,
               expires_at, last_used_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
-    )
-    .bind(&key_id)
-    .bind(org_id)
-    .bind(&request.description)
-    .bind(&key_prefix)
-    .bind(&key_hash)
-    .bind(&now)
-    .bind(&request.expires_at)
-    .execute(state.db.pool())
-    .await?;
+         VALUES (?, @UUID@, ?, ?, ?, ?, ?, NULL, NULL)",
+    );
+    sqlx::query(&sql)
+        .bind(&key_id)
+        .bind(org_id)
+        .bind(&request.description)
+        .bind(&key_prefix)
+        .bind(&key_hash)
+        .bind(&now)
+        .bind(&request.expires_at)
+        .execute(tx.as_mut())
+        .await?;
+    tx.commit().await?;
 
     // Return the plaintext key (ONLY time it's shown!)
     Ok(CreateApiKeyResponse {
@@ -390,13 +397,16 @@ pub(crate) async fn revoke_api_key_scoped(
     org_id: &str,
     key_id: &str,
 ) -> Result<bool, AdminApiError> {
-    let row = sqlx::query("SELECT revoked_at FROM api_keys WHERE id = ? AND org_id = ?")
-        .bind(key_id)
-        .bind(org_id)
-        .fetch_optional(state.db.pool())
-        .await?;
+    let mut tx = state.begin_tenant_operation(org_id).await?;
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "SELECT revoked_at FROM api_keys \
+             WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+    );
+    let row = sqlx::query(&sql).bind(key_id).bind(org_id).fetch_optional(tx.as_mut()).await?;
 
     let Some(row) = row else {
+        tx.commit().await?;
         return Ok(false);
     };
 
@@ -404,17 +414,20 @@ pub(crate) async fn revoke_api_key_scoped(
     let already_revoked: Option<String> = row.try_get("revoked_at").ok().flatten();
     if already_revoked.is_none() {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-        sqlx::query(
+        let sql = state.portable_sql_conn(
+            tx.as_mut(),
             "UPDATE api_keys SET revoked_at = ?
-             WHERE id = ? AND org_id = ? AND revoked_at IS NULL",
-        )
-        .bind(&now)
-        .bind(key_id)
-        .bind(org_id)
-        .execute(state.db.pool())
-        .await?;
+             WHERE id = ? AND CAST(org_id AS TEXT) = ? AND revoked_at IS NULL",
+        );
+        sqlx::query(&sql)
+            .bind(&now)
+            .bind(key_id)
+            .bind(org_id)
+            .execute(tx.as_mut())
+            .await?;
     }
 
+    tx.commit().await?;
     Ok(true)
 }
 

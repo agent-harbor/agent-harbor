@@ -106,18 +106,14 @@ pub async fn ensure_audit_log_reap_seeded_for_tenant(
     retention_days: u32,
 ) -> Result<bool, String> {
     let store = ScheduledTasksStore::new(pool);
-    // Check for an existing row keyed on the canonical id.  We swallow
-    // get_task errors as "not found" because a fresh database may not
-    // have the table yet during early-boot ordering.
+    // Check for an existing row keyed on the canonical id. The one-shot
+    // migrator must have prepared this relation before serving starts, so a
+    // permission or relation error is a startup failure rather than "not found".
     match store.get_task(org_id, AUDIT_LOG_REAP_TASK_ID).await {
         Ok(Some(_)) => return Ok(false),
         Ok(None) => {}
         Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "audit-log reaper seed: get_task failed; skipping seeding"
-            );
-            return Ok(false);
+            return Err(format!("audit-log reaper seed lookup failed: {err}"));
         }
     }
     let now = Utc::now();

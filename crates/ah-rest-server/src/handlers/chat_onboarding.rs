@@ -1109,12 +1109,19 @@ pub async fn list_bindings(
     Query(query): Query<ListBindingsQuery>,
 ) -> Result<Json<ListBindingsResponse>, ServerError> {
     let ah_user_id = tenant.org_id().as_str();
+    if let Some(org_id) = query.org_id.as_deref() {
+        if org_id != tenant.org_id().as_str() {
+            return Err(ServerError::Forbidden(format!(
+                "cannot list chat bindings for tenant '{org_id}'"
+            )));
+        }
+    }
     let bindings = state
         .chat_bindings
         .list_for_user(
             ah_user_id,
             query.network.as_deref(),
-            query.org_id.as_deref(),
+            Some(tenant.org_id().as_str()),
         )
         .await
         .map_err(|e| ServerError::Internal(format!("list bindings: {e}")))?;
@@ -1131,7 +1138,7 @@ pub async fn get_binding(
 ) -> Result<Json<BindingView>, ServerError> {
     let binding = state
         .chat_bindings
-        .get_by_id(id)
+        .get_by_id_for_tenant(id, tenant.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("get binding: {e}")))?;
     let Some(binding) = binding else {
@@ -1153,7 +1160,7 @@ pub async fn delete_binding(
 ) -> Result<StatusCode, ServerError> {
     let binding = state
         .chat_bindings
-        .get_by_id(id)
+        .get_by_id_for_tenant(id, tenant.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("get binding: {e}")))?;
     let Some(binding) = binding else {
@@ -1164,7 +1171,7 @@ pub async fn delete_binding(
     }
     state
         .chat_bindings
-        .revoke_by_id(id)
+        .revoke_by_id_for_tenant(id, tenant.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("revoke binding: {e}")))?;
     Ok(StatusCode::NO_CONTENT)

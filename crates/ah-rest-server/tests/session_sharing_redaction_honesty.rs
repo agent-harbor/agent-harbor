@@ -110,7 +110,10 @@ fn create_jwt_token(org_id: &str) -> String {
         aud: None,
         org_id: Some(org_id.to_string()),
         project_id: None,
-        roles: vec!["user".to_string()],
+        // JWT roles are an unordered set. Keep a compatibility role first so
+        // these end-to-end owner/operator paths regress order-independent
+        // principal resolution at the real HTTP boundary.
+        roles: vec!["user".to_string(), "operator".to_string()],
     };
     encode(
         &Header::default(),
@@ -540,12 +543,13 @@ async fn external_share_token_reaches_redacted_surfaces() {
             .send()
             .await
             .expect("grantee conversation");
-        assert_eq!(
-            resp.status(),
-            reqwest::StatusCode::OK,
-            "external grant must reach /conversation (200) under the grant's tenant"
-        );
+        let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        assert_eq!(
+            status,
+            reqwest::StatusCode::OK,
+            "external grant must reach /conversation (200) under the grant's tenant; body={body}"
+        );
         assert!(
             !leaks(&body),
             "SECURITY: external /conversation MUST scrub the planted secrets; got {body}"

@@ -145,6 +145,10 @@ members = [
   "crates/ah-macos-launcher",
   # Manager-agent tool runtime (Wave-E follow-on; registry holder for the manager-agent LLM)
   "crates/ah-manager-agent",
+  # One-shot hosted database migrator and credential-file preflight. The
+  # executable owns privileged credentials; serving binaries cannot link a
+  # migration URL into their prepared-serving parameter type.
+  "crates/ah-migrate",
   "crates/ah-mutagen-sync",
   "crates/ah-mux",
   "crates/ah-mux-ah",

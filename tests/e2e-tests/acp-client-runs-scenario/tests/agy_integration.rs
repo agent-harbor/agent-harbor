@@ -82,7 +82,11 @@ fn test_agent_capabilities_agy() {
         !ah_domain_types::AgentSoftware::AntiGravity.supports_acp(),
         "AntiGravity must not claim ACP support"
     );
-    assert_eq!(AgentType::AntiGravity.proxy_agent_type(), "antigravity");
+    assert!(
+        !AgentType::AntiGravity.supports_acp(),
+        "the harness capability must match the production registry"
+    );
+    assert_eq!(AgentType::AntiGravity.proxy_agent_type(), "agy");
     assert!(AgentType::AntiGravity.requires_proxy());
     assert!(!AgentType::AntiGravity.requires_scenario_arg());
     assert!(AgentType::AntiGravity.supports_native_tui());

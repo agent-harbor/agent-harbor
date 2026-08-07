@@ -343,8 +343,11 @@ impl AgentExecutor for CopilotAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting GitHub Copilot CLI version");
 
-        let output =
-            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
+        let output = crate::binary_resolver::agent_command(&self.binary_path)
+            .arg("--version")
+            .output()
+            .await
+            .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {
@@ -774,8 +777,8 @@ impl AgentExecutor for CopilotAgent {
 
 #[cfg(test)]
 mod tests {
-    use tokio::process::Command;
     use ah_domain_types::AgentOutputConfig;
+    use tokio::process::Command;
 
     use super::*;
     use std::fs;

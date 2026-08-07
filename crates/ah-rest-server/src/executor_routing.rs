@@ -53,8 +53,8 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 
 use ah_local_db::{
-    AnyPool, CommandState, CommandStore, DEFAULT_CELL_ID, EnqueueCommand, HostedExecutorAssignment,
-    HostedExecutorAssignmentStore, shard_id_for,
+    AnyPool, CommandState, CommandStore, DEFAULT_CELL_ID, Database, EnqueueCommand,
+    HostedExecutorAssignment, HostedExecutorAssignmentStore, TenantContext, shard_id_for,
 };
 
 use crate::executor_presence::{ExecutorPresence, ExecutorPresenceRegistry};
@@ -91,12 +91,37 @@ pub trait ExecutorSessionRouter: Send + Sync {
     /// "yes, this session is server-resident".)
     async fn route_session(&self, session_id: &str) -> Option<ExecutorRoute>;
 
+    /// Resolve a route under caller-supplied authenticated tenant authority.
+    /// Hosted request routers override this to establish signed PostgreSQL
+    /// context before reading the assignment. The default preserves the
+    /// in-memory/local router contract while refusing a known foreign binding.
+    async fn route_session_for_tenant(
+        &self,
+        tenant: &ah_local_db::TenantContext,
+        session_id: &str,
+    ) -> Option<ExecutorRoute> {
+        let owner = self.route_tenant_id(session_id).await?;
+        if owner != tenant.org_id().as_str() {
+            return None;
+        }
+        self.route_session(session_id).await
+    }
+
     /// Resolve a branch_id the same way. The default forwards to
     /// `route_session(branch_id)` because the M15 routing table is keyed
     /// by string; production implementations can override to share a
     /// branch → session lookup with their session table.
     async fn route_branch(&self, branch_id: &str) -> Option<ExecutorRoute> {
         self.route_session(branch_id).await
+    }
+
+    /// Tenant-authoritative counterpart of [`Self::route_branch`].
+    async fn route_branch_for_tenant(
+        &self,
+        tenant: &ah_local_db::TenantContext,
+        branch_id: &str,
+    ) -> Option<ExecutorRoute> {
+        self.route_session_for_tenant(tenant, branch_id).await
     }
 
     /// SC9: register `session_id` as executor-resident on `executor_id`,
@@ -278,6 +303,7 @@ pub trait ExecutorPullClient: Send + Sync {
 /// caller is waiting without invalidating the route or duplicating the command.
 pub struct DurableExecutorRouter {
     pool: AnyPool,
+    request_database: Option<Arc<Database>>,
     command_timeout: std::time::Duration,
     execution_timeout: std::time::Duration,
 }
@@ -286,6 +312,20 @@ impl DurableExecutorRouter {
     pub fn new(pool: AnyPool) -> Self {
         Self {
             pool,
+            request_database: None,
+            command_timeout: std::time::Duration::from_secs(120),
+            execution_timeout: std::time::Duration::from_secs(24 * 60 * 60),
+        }
+    }
+
+    /// Construct the hosted HTTP request router. Unlike [`Self::new`], every
+    /// assignment/command operation requires an authenticated tenant supplied
+    /// to [`ExecutorSessionRouter::route_session_for_tenant`]. Calling the
+    /// legacy ID-only route methods on this router fails closed.
+    pub fn for_database(database: Arc<Database>) -> Self {
+        Self {
+            pool: database.pool().clone(),
+            request_database: Some(database),
             command_timeout: std::time::Duration::from_secs(120),
             execution_timeout: std::time::Duration::from_secs(24 * 60 * 60),
         }
@@ -300,10 +340,25 @@ impl DurableExecutorRouter {
         self.execution_timeout = execution_timeout;
         self
     }
+
+    fn executor_route(&self, assignment: HostedExecutorAssignment) -> ExecutorRoute {
+        ExecutorRoute::Executor {
+            executor_id: assignment.executor_id.clone(),
+            executor_session_id: assignment.executor_session_id.clone(),
+            client: Arc::new(DurableExecutorPullClient {
+                pool: self.pool.clone(),
+                request_database: self.request_database.clone(),
+                assignment,
+                command_timeout: self.command_timeout,
+                execution_timeout: self.execution_timeout,
+            }),
+        }
+    }
 }
 
 struct DurableExecutorPullClient {
     pool: AnyPool,
+    request_database: Option<Arc<Database>>,
     assignment: HostedExecutorAssignment,
     command_timeout: std::time::Duration,
     execution_timeout: std::time::Duration,
@@ -330,7 +385,11 @@ impl ExecutorPullClient for DurableExecutorPullClient {
         let idempotent = !execute_agent;
         let verb = request.method_name().to_string();
         let payload = serde_json::json!({ "request": request }).to_string();
-        let store = CommandStore::new(&self.pool);
+        let store = if let Some(database) = self.request_database.as_deref() {
+            CommandStore::for_database(database, &self.assignment.org_id)
+        } else {
+            CommandStore::new(&self.pool)
+        };
         store
             .enqueue(&EnqueueCommand {
                 command_id: command_id.clone(),
@@ -412,24 +471,35 @@ impl ExecutorPullClient for DurableExecutorPullClient {
 #[async_trait]
 impl ExecutorSessionRouter for DurableExecutorRouter {
     async fn route_session(&self, session_id: &str) -> Option<ExecutorRoute> {
+        if self.request_database.is_some() {
+            return None;
+        }
         let assignment = HostedExecutorAssignmentStore::new(&self.pool)
             .get(session_id)
             .await
             .ok()
             .flatten()?;
-        Some(ExecutorRoute::Executor {
-            executor_id: assignment.executor_id.clone(),
-            executor_session_id: assignment.executor_session_id.clone(),
-            client: Arc::new(DurableExecutorPullClient {
-                pool: self.pool.clone(),
-                assignment,
-                command_timeout: self.command_timeout,
-                execution_timeout: self.execution_timeout,
-            }),
-        })
+        Some(self.executor_route(assignment))
+    }
+
+    async fn route_session_for_tenant(
+        &self,
+        tenant: &TenantContext,
+        session_id: &str,
+    ) -> Option<ExecutorRoute> {
+        let database = self.request_database.as_deref()?;
+        let assignment = HostedExecutorAssignmentStore::for_database(database, tenant)
+            .get(session_id)
+            .await
+            .ok()
+            .flatten()?;
+        Some(self.executor_route(assignment))
     }
 
     async fn route_tenant_id(&self, id: &str) -> Option<String> {
+        if self.request_database.is_some() {
+            return None;
+        }
         HostedExecutorAssignmentStore::new(&self.pool)
             .get(id)
             .await

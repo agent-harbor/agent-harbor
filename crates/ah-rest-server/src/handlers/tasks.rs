@@ -20,7 +20,7 @@
 
 use crate::config::{DeploymentMode, ExecutionConfig};
 use crate::error::{ServerError, ServerResult};
-use crate::executor_routing::ExecutorRoute;
+use crate::executor_routing::{ExecutorRoute, ExecutorSessionRouter};
 use crate::fleet_assignment::{
     AvailableHost, FleetAssignmentError, HostRegistry, MockHostRegistry, assign_fleet,
 };
@@ -221,7 +221,7 @@ async fn append_hosted_byo_log(
         return;
     }
     if let Err(err) = state
-        .session_store
+        .background_session_store
         .add_session_event(
             session_id,
             SessionEvent::log(
@@ -238,28 +238,25 @@ async fn append_hosted_byo_log(
 }
 
 async fn execute_hosted_byo_job(state: AppState, job: HostedByoExecutionJob) -> bool {
-    let assignment_store = HostedExecutorAssignmentStore::new(state.db.pool());
+    let assignment_store = HostedExecutorAssignmentStore::new(state.background_db.pool());
     if let Err(err) = assignment_store.set_status(&job.session_id, "running").await {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted BYO assignment running");
         return false;
     }
     if let Err(err) =
-        update_lifecycle_session_status(&state, &job.session_id, SessionStatus::Running).await
+        update_background_session_status(&state, &job.session_id, SessionStatus::Running).await
     {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted BYO session running");
         let _ = assignment_store.set_status(&job.session_id, "failed").await;
         return false;
     }
 
-    let result = match state.executor_session_router.as_ref() {
-        Some(router) => match router.route_session(&job.session_id).await {
-            Some(ExecutorRoute::Executor { client, .. }) => client.call(job.request).await,
-            _ => Err(crate::executor_routing::PullClientError::Transport(
-                "durable hosted executor assignment is not routable".to_string(),
-            )),
-        },
-        None => Err(crate::executor_routing::PullClientError::Transport(
-            "durable hosted executor router is disabled".to_string(),
+    let background_router =
+        crate::executor_routing::DurableExecutorRouter::new(state.background_db.pool().clone());
+    let result = match background_router.route_session(&job.session_id).await {
+        Some(ExecutorRoute::Executor { client, .. }) => client.call(job.request).await,
+        Some(_) | None => Err(crate::executor_routing::PullClientError::Transport(
+            "durable hosted executor assignment is not routable".to_string(),
         )),
     };
 
@@ -312,7 +309,7 @@ async fn execute_hosted_byo_job(state: AppState, job: HostedByoExecutionJob) -> 
         SessionStatus::Failed
     };
     if let Err(err) =
-        update_lifecycle_session_status(&state, &job.session_id, terminal_status).await
+        update_background_session_status(&state, &job.session_id, terminal_status).await
     {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to persist hosted BYO session outcome");
     }
@@ -344,7 +341,7 @@ async fn execute_hosted_byo_jobs(
     } else {
         "failed"
     };
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::new(state.background_db.pool(), &tenant_ctx);
     match task_store.get(&TaskId(task_id.clone())).await {
         Ok(Some(task)) if task.status == "cancelled" => {
             tracing::info!(task_id, "leaving cancelled hosted BYO task terminal");
@@ -373,14 +370,16 @@ async fn execute_hosted_byo_jobs(
 /// assignment contains both the typed request and command id, so recovery is
 /// safe on every replica: enqueue is idempotent and terminal updates converge.
 pub(crate) async fn recover_hosted_byo_jobs(state: AppState) {
-    let assignments =
-        match HostedExecutorAssignmentStore::new(state.db.pool()).list_incomplete().await {
-            Ok(assignments) => assignments,
-            Err(err) => {
-                tracing::error!(error = %err, "failed to load hosted BYO recovery assignments");
-                return;
-            }
-        };
+    let assignments = match HostedExecutorAssignmentStore::new(state.background_db.pool())
+        .list_incomplete()
+        .await
+    {
+        Ok(assignments) => assignments,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to load hosted BYO recovery assignments");
+            return;
+        }
+    };
     let mut groups: BTreeMap<(String, String), (TenantContext, Vec<HostedByoExecutionJob>)> =
         BTreeMap::new();
     for assignment in assignments {
@@ -397,7 +396,7 @@ pub(crate) async fn recover_hosted_byo_jobs(state: AppState) {
             }
         };
         let tenant_ctx = TenantContext::new(org_id);
-        let session = match ah_local_db::SessionStore::new(state.db.pool(), &tenant_ctx)
+        let session = match ah_local_db::SessionStore::new(state.background_db.pool(), &tenant_ctx)
             .get(&assignment.session_id)
             .await
         {
@@ -416,13 +415,15 @@ pub(crate) async fn recover_hosted_byo_jobs(state: AppState) {
             continue;
         };
         if matches!(
-            TaskStore::new(state.db.pool(), &tenant_ctx)
+            TaskStore::new(state.background_db.pool(), &tenant_ctx)
                 .get(&TaskId(task_id.clone()))
                 .await,
             Ok(Some(task)) if task.status == "cancelled"
         ) {
-            let _ = CommandStore::new(state.db.pool()).cancel(&assignment.command_id).await;
-            let _ = HostedExecutorAssignmentStore::new(state.db.pool())
+            let _ = CommandStore::new(state.background_db.pool())
+                .cancel(&assignment.command_id)
+                .await;
+            let _ = HostedExecutorAssignmentStore::new(state.background_db.pool())
                 .set_status(&assignment.session_id, "cancelled")
                 .await;
             continue;
@@ -431,7 +432,7 @@ pub(crate) async fn recover_hosted_byo_jobs(state: AppState) {
             Ok(request) => request,
             Err(err) => {
                 tracing::error!(session_id = %assignment.session_id, error = %err, "hosted BYO recovery request is invalid");
-                let _ = HostedExecutorAssignmentStore::new(state.db.pool())
+                let _ = HostedExecutorAssignmentStore::new(state.background_db.pool())
                     .set_status(&assignment.session_id, "failed")
                     .await;
                 continue;
@@ -1060,7 +1061,8 @@ pub async fn create_task(
     // below) so team-scoped dashboards can filter them. `team = None` leaves the
     // rows org-level (no behavior change for non-team flows).
     let active_team = team_ctx.team().cloned();
-    let task_store_db = TaskStore::new(state.db.pool(), &tenant_ctx).with_team(active_team.clone());
+    let task_store_db =
+        TaskStore::for_database(state.db.as_ref(), &tenant_ctx).with_team(active_team.clone());
     let workspace_path = request
         .workspace_path
         .clone()
@@ -1095,9 +1097,10 @@ pub async fn create_task(
         );
     }
 
-    let db_session_store =
-        ah_local_db::SessionStore::new(state.db.pool(), &tenant_ctx).with_team(active_team.clone());
-    let task_launch_params_store = TaskLaunchParamsStore::new(state.db.pool(), &tenant_ctx);
+    let db_session_store = ah_local_db::SessionStore::for_database(state.db.as_ref(), &tenant_ctx)
+        .with_team(active_team.clone());
+    let task_launch_params_store =
+        TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant_ctx);
 
     // Use the polymorphic SessionStore from state for session creation.
     // This enables agent spawning when using AcpBridgeSessionStore (in E2E tests),
@@ -1351,7 +1354,8 @@ pub async fn create_task(
                 )
                 .await;
 
-                let task_store = TaskStore::new(state_for_bg.db.pool(), &tenant_ctx_for_bg);
+                let task_store =
+                    TaskStore::for_database(state_for_bg.db.as_ref(), &tenant_ctx_for_bg);
                 if let Err(err) = task_store
                     .update(
                         &TaskId(task_id_for_bg.clone()),
@@ -1555,7 +1559,8 @@ pub async fn create_task(
                 )
                 .await;
 
-                let task_store = TaskStore::new(state_for_bg.db.pool(), &tenant_ctx_for_bg);
+                let task_store =
+                    TaskStore::for_database(state_for_bg.db.as_ref(), &tenant_ctx_for_bg);
                 if let Err(err) = task_store
                     .update(
                         &TaskId(task_id_for_bg.clone()),
@@ -1669,7 +1674,7 @@ pub async fn create_task(
             let request_payload = serde_json::to_string(&job.request).map_err(|err| {
                 ServerError::Internal(format!("Failed to encode hosted BYO command: {err}"))
             })?;
-            HostedExecutorAssignmentStore::new(state.db.pool())
+            HostedExecutorAssignmentStore::for_database(state.db.as_ref(), &tenant_ctx)
                 .assign(NewHostedExecutorAssignment {
                     session_id,
                     org_id: tenant_ctx.org_id().as_ref(),
@@ -1922,7 +1927,7 @@ pub async fn list_tasks(
     // Org-Team OT4: scope the task list to the active team (org-level rows stay
     // visible). `team = None` preserves org-level behavior.
     let task_store =
-        TaskStore::new(state.db.pool(), &tenant_ctx).with_team(team_ctx.team().cloned());
+        TaskStore::for_database(state.db.as_ref(), &tenant_ctx).with_team(team_ctx.team().cloned());
     validate_task_list_pagination(filters.limit, filters.offset)?;
 
     let count_filter = TaskFilter {
@@ -2039,7 +2044,7 @@ pub async fn get_task(
 ) -> ServerResult<Json<LongHorizonTaskResponse>> {
     tracing::debug!(task_id = %task_id, "Fetching task details");
 
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_id_typed = ah_local_db::TaskId(task_id.clone());
     let task = task_store
         .get(&task_id_typed)
@@ -2162,7 +2167,7 @@ async fn task_sessions_for_task_events(
     tenant_ctx: &TenantContext,
     task_id: &str,
 ) -> ServerResult<Vec<Session>> {
-    let task_store = TaskStore::new(state.db.pool(), tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), tenant_ctx);
     let task = task_store
         .get(&ah_local_db::TaskId(task_id.to_string()))
         .await
@@ -3053,6 +3058,23 @@ async fn update_lifecycle_session_status(
     Ok(status)
 }
 
+async fn update_background_session_status(
+    state: &AppState,
+    session_id: &str,
+    status: SessionStatus,
+) -> anyhow::Result<SessionStatus> {
+    let Some(mut session) = state.background_session_store.get_session(session_id).await? else {
+        anyhow::bail!("session disappeared during background lifecycle fan-out");
+    };
+
+    session.session.status = status.clone();
+    if is_terminal_session_status(&status) {
+        session.session.ended_at = Some(chrono::Utc::now());
+    }
+    state.background_session_store.update_session(session_id, &session).await?;
+    Ok(status)
+}
+
 async fn current_session_status(state: &AppState, session_id: &str) -> Option<SessionStatus> {
     state
         .session_store
@@ -3086,7 +3108,7 @@ async fn task_lifecycle_fanout(
     task_id: String,
     operation: TaskLifecycleOperation,
 ) -> ServerResult<(StatusCode, Json<TaskControlResponse>)> {
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task = task_store
         .get(&ah_local_db::TaskId(task_id.clone()))
         .await
@@ -3255,7 +3277,7 @@ pub async fn get_task_sessions(
 ) -> ServerResult<Json<TaskSessionsResponse>> {
     use ah_rest_api_contract::{FilterQuery, TaskSessionInfo};
 
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task = task_store
         .get(&ah_local_db::TaskId(task_id.clone()))
         .await
@@ -3526,7 +3548,7 @@ pub async fn get_task_diff(
     tracing::debug!(task_id = %task_id, "Fetching task diff");
 
     // 1. Look up the task to get its workspace_path
-    let task_store = ah_local_db::TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = ah_local_db::TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_id_typed = ah_local_db::TaskId(task_id.clone());
     let task = task_store
         .get(&task_id_typed)
@@ -3817,7 +3839,7 @@ pub async fn get_research_threads(
     tracing::debug!(task_id = %task_id, "Fetching research threads");
 
     // Verify the task exists
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_id_typed = ah_local_db::TaskId(task_id.clone());
     let _task = task_store
         .get(&task_id_typed)
@@ -3833,7 +3855,7 @@ pub async fn get_research_threads(
 
     // Look up prompts and map sessions to research threads
     let task_launch_params_store =
-        ah_local_db::TaskLaunchParamsStore::new(state.db.pool(), &tenant_ctx);
+        ah_local_db::TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant_ctx);
 
     let mut threads = Vec::with_capacity(sessions.len());
     for session in &sessions {
@@ -3878,7 +3900,7 @@ pub async fn get_features(
     tracing::debug!(task_id = %task_id, "Fetching feature catalog");
 
     // Verify the task exists
-    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_id_typed = ah_local_db::TaskId(task_id.clone());
     let task = task_store
         .get(&task_id_typed)

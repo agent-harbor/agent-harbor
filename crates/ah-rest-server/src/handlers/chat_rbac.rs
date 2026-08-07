@@ -185,19 +185,15 @@ pub async fn delete_mapping(
     // chat_rooms.rs pattern.
     let existing = state
         .chat_rbac_store
-        .get_by_id(id)
+        .get_by_id_for_tenant(id, tenant.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("get rbac mapping: {e}")))?;
-    let Some(existing) = existing else {
+    let Some(_existing) = existing else {
         return Err(ServerError::NotFound("rbac mapping not found".to_string()));
     };
-    if existing.org_id != tenant.org_id().as_str() {
-        return Err(ServerError::NotFound("rbac mapping not found".to_string()));
-    }
-
     state
         .chat_rbac_store
-        .delete(id)
+        .delete_for_tenant(id, tenant.org_id().as_str())
         .await
         .map_err(|e| ServerError::Internal(format!("delete rbac mapping: {e}")))?;
     Ok(StatusCode::NO_CONTENT)

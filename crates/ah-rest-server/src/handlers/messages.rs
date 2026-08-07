@@ -58,7 +58,7 @@ pub async fn list_messages(
     State(state): State<AppState>,
     Query(params): Query<ListMessagesQuery>,
 ) -> ServerResult<Json<Vec<ChannelMessageDto>>> {
-    let store = ChannelMessageStore::new(state.db.pool(), &tenant_ctx);
+    let store = ChannelMessageStore::for_database(state.db.as_ref(), &tenant_ctx);
     let filter = ChannelMessageFilter {
         channel_type: params.channel,
         conversation_id: params.conversation_id,

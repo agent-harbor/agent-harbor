@@ -12,7 +12,7 @@
 # - TLS/ACME integration for HTTPS endpoints
 # - Security hardening with systemd sandboxing
 # - Health check integration with systemd watchdog
-# - Secrets management via sops-nix
+# - Provider-agnostic runtime EnvironmentFile secret boundaries
 # - Agent Client Protocol (ACP) gateway support
 #
 # See specs/Public/Multi-Tenant-Access-Point.status.org for design details.
@@ -26,6 +26,11 @@
 
 let
   cfg = config.services.agent-harbor.access-point;
+
+  realHosted =
+    cfg.settings.platform.enable
+    && cfg.settings.deploymentMode == "multi-tenant"
+    && !cfg.settings.platform.localIdentityFixturesEnabled;
 
   tomlFormat = pkgs.formats.toml { };
 
@@ -42,11 +47,14 @@ let
     };
 
   # The `[platform]` section drives the real hosted surface (platform_router +
-  # front-door). `enabled = true` + multi-tenant + a PostgreSQL `database_path`
-  # + `local_identity_fixtures_enabled = false` selects the real-hosted boot
-  # branch in ah-rest-server. The secrets that gate it (SSO_SECRETS_KEK,
-  # AH_JWT_SECRET, and optionally AH_SERVING_DATABASE_URL) arrive via the
-  # EnvironmentFile, never the config file; env values OVERRIDE these TOML keys.
+  # front-door). `enabled = true` + multi-tenant +
+  # `local_identity_fixtures_enabled = false` selects the real-hosted boot
+  # branch in ah-rest-server; the generated `database_path` remains a non-secret
+  # marker and the binary injects the serving DSN. The secrets that gate it (SSO_SECRETS_KEK,
+  # AH_JWT_SECRET, and the required request/worker/maintenance DSNs) arrive via
+  # the EnvironmentFile, never the config file; AH_ORG_CONTEXT_HMAC_KEY is
+  # present in both disjoint one-shot and serving files so migration provisions
+  # exactly the verifier serving later proves. Env values override TOML keys.
   platformSection = lib.optionalAttrs cfg.settings.platform.enable (
     {
       enabled = true;
@@ -57,7 +65,7 @@ let
     // lib.optionalAttrs (cfg.settings.platform.billingServiceUrl != null) {
       billing_service_url = cfg.settings.platform.billingServiceUrl;
     }
-    // lib.optionalAttrs (cfg.settings.servingDatabaseUrl != null) {
+    // lib.optionalAttrs (!realHosted && cfg.settings.servingDatabaseUrl != null) {
       serving_database_url = cfg.settings.servingDatabaseUrl;
     }
   );
@@ -73,7 +81,10 @@ let
     {
       server = {
         port = cfg.settings.port;
-        database_path = cfg.settings.databaseUrl;
+        # In real-hosted mode the binary replaces this non-secret backend marker
+        # with AH_SERVING_DATABASE_URL before constructing dependencies. No DSN
+        # is rendered into the Nix store.
+        database_path = if realHosted then "hosted-serving-environment" else cfg.settings.databaseUrl;
         cors = cfg.settings.enableCors;
         deployment_mode =
           if cfg.settings.deploymentMode == "multi-tenant" then "multi_tenant" else "single_user";
@@ -115,9 +126,13 @@ let
     // lib.optionalAttrs (platformSection != { }) { platform = platformSection; }
   );
 
-  # Environment variables for runtime configuration
-  # Secrets should be injected via environment variables, not config files
-  environmentFile = if cfg.secretsFile != null then cfg.secretsFile else null;
+  servingEnvironmentFile =
+    if realHosted then
+      cfg.servingSecretsFile
+    else if cfg.secretsFile != null then
+      cfg.secretsFile
+    else
+      null;
 
 in
 {
@@ -133,6 +148,17 @@ in
 
         By default, uses the ah-rest-server package from nixpkgs.
         You can override this to use a custom build or specific version.
+      '';
+    };
+
+    migratePackage = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.ah-migrate;
+      defaultText = lib.literalExpression "pkgs.ah-migrate";
+      description = ''
+        Package providing the one-shot `ah-migrate` executable. Hosted
+        production uses this in isolated preflight and migration units; the
+        serving unit never receives its credential file.
       '';
     };
 
@@ -174,9 +200,9 @@ in
           Note: The database path must be writable by the service user.
           For PostgreSQL, create the database and user beforehand.
 
-          Security: For production, use secretsFile to inject credentials
-          via environment variable AH_DATABASE_URL instead of storing them
-          in the Nix configuration.
+          Real-hosted production ignores this value and requires the non-secret
+          default: database identities are injected only through disjoint
+          migrationSecretsFile and servingSecretsFile runtime paths.
         '';
       };
 
@@ -219,7 +245,8 @@ in
             - Full JWT authentication required for all tenant-scoped endpoints
             - Tenant ID is extracted from JWT claims
             - Requests without valid JWT are rejected with 401 Unauthorized
-            - Requires jwtSecret configuration (via secretsFile)
+            - Requires JWT secret configuration through the selected runtime
+              EnvironmentFile
 
           See specs/Public/Multi-Tenant-Access-Point.status.org for details.
         '';
@@ -259,13 +286,13 @@ in
           plane runs traffic through, so forced-RLS binds against a
           non-superuser, non-owner role distinct from the migration role.
 
-          Rendered to `AH_SERVING_DATABASE_URL`. When null, the server reuses
-          the migration-capable databaseUrl for serving (the boot assertion
-          still verifies the forced-RLS posture, so isolation is never weakened).
+          Compatibility option for non-production/self-hosted deployments.
+          Real-hosted production requires this to be null and injects
+          `AH_SERVING_DATABASE_URL` from `servingSecretsFile`; no DSN may enter
+          the generated TOML or Nix store.
 
-          Security: prefer injecting the DSN via secretsFile (the env value
-          overrides this config value) so credentials are not stored in the Nix
-          store.
+          This option is rejected for real-hosted production so credentials
+          cannot enter the Nix store.
         '';
       };
 
@@ -298,9 +325,12 @@ in
           front-door over forced-RLS PostgreSQL).
 
           When enabled together with deploymentMode = "multi-tenant", a
-          PostgreSQL databaseUrl, and platform.localIdentityFixturesEnabled =
-          false, ah-rest-server boots the REAL hosted serving plane. That branch
-          REQUIRES a valid 32-byte SSO_SECRETS_KEK in the secretsFile and the
+          deploymentMode = "multi-tenant" and
+          platform.localIdentityFixturesEnabled = false, ah-rest-server boots
+          the REAL hosted serving plane. That branch REQUIRES distinct request
+          request, tenant-global worker, and maintenance/JIT DSNs plus a valid
+          32-byte SSO_SECRETS_KEK in the
+          servingSecretsFile and the
           four forced-RLS roles to be provisioned on the database; the server
           fail-closes otherwise (validation lives in the binary).
         '';
@@ -467,50 +497,70 @@ in
     secretsFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      example = lib.literalExpression "config.sops.secrets.\"agent-harbor/secrets\".path";
+      example = "/run/credentials/agent-harbor.env";
       description = ''
-        Path to a file containing secrets as environment variables.
+        Compatibility EnvironmentFile for single-user, fixture, and non-hosted
+        deployments. Real-hosted production rejects this combined file.
 
         The file should be in the format:
           AH_JWT_SECRET=your-secret-key-here
           AH_API_KEY=your-api-key-here
-          AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
-          AH_SERVING_DATABASE_URL=postgresql://ah_request:pass@host:port/dbname
-          SSO_SECRETS_KEK=<base64-or-hex of exactly 32 bytes>
-          SSO_SECRETS_KEK_ID=sso-kek-v1
-
-        For production deployments, use sops-nix to encrypt secrets:
-
-          sops.secrets."agent-harbor/secrets" = {
-            format = "dotenv";
-            owner = "agent-harbor";
-            group = "agent-harbor";
-            mode = "0400";
-          };
-
-          services.agent-harbor.access-point.secretsFile =
-            config.sops.secrets."agent-harbor/secrets".path;
 
         Available environment variables:
         - AH_JWT_SECRET: JWT signing secret (REQUIRED for multi-tenant mode)
         - AH_API_KEY: API key for basic authentication
-        - AH_DATABASE_URL: Override databaseUrl setting (migration-role DSN)
-        - AH_SERVING_DATABASE_URL: request-role (ah_request) serving DSN; falls
-          back to AH_DATABASE_URL when unset. Overrides settings.servingDatabaseUrl.
-        - SSO_SECRETS_KEK: REQUIRED in the real hosted plane
-          (platform.enable + multi-tenant + PostgreSQL +
-          localIdentityFixturesEnabled = false). A 32-byte key encoded as
-          base64 or hex, used to envelope-encrypt per-org SSO client secrets.
-          The server REFUSES to boot if it is absent or not exactly 32 bytes.
-        - SSO_SECRETS_KEK_ID: optional identifier for the active KEK
-          (defaults to "sso-kek-env-v1").
-        - AH_CANONICAL_ORIGIN / AH_MARKETING_ROOT: optionally override the
-          settings.canonicalOrigin / settings.marketingRoot values.
 
-        The hosted plane requires the DB to already have the four forced-RLS
-        roles (ah_schema_owner / ah_request / ah_worker / ah_maintenance)
-        provisioned; role creation is owned by the database bootstrap, not this
-        module.
+        Real-hosted callers instead use migrationSecretsFile (containing only
+        AH_MIGRATION_DATABASE_URL + AH_ORG_CONTEXT_HMAC_KEY) and
+        servingSecretsFile (including required AH_SERVING_DATABASE_URL +
+        AH_WORKER_DATABASE_URL + AH_MAINTENANCE_DATABASE_URL +
+        AH_ORG_CONTEXT_HMAC_KEY). The preflight rejects aliases, unknown
+        variables, and owner visibility before either unit starts.
+      '';
+    };
+
+    migrationSecretsFile = lib.mkOption {
+      # A string (not `types.path`) prevents callers from accidentally copying a
+      # credential file into the Nix store by supplying a path literal.
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Migration-only systemd EnvironmentFile. For real-hosted deployments it
+        must contain exactly `AH_MIGRATION_DATABASE_URL` and the shared
+        `AH_ORG_CONTEXT_HMAC_KEY`, and must be a different file from
+        `servingSecretsFile`. Its contents are never copied to the Nix store by
+        this module.
+      '';
+    };
+
+    servingSecretsFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Serving-only systemd EnvironmentFile for real-hosted deployments. It
+        must contain distinct `AH_SERVING_DATABASE_URL`,
+        `AH_WORKER_DATABASE_URL`, and `AH_MAINTENANCE_DATABASE_URL` identities
+        plus the exact same `AH_ORG_CONTEXT_HMAC_KEY` used by the one-shot and
+        the hosted runtime secrets, and must not contain a migration/owner
+        variable. Runtime keys such as SSO_SECRETS_KEK, AH_JWT_SECRET, executor
+        identity paths, billing channel credentials, and SMTP credentials are
+        accepted by the value-free allowlist preflight.
+      '';
+    };
+
+    migrationPhase = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "schema-only-expansion"
+          "full-current"
+        ]
+      );
+      default = null;
+      description = ''
+        Explicit OT8 product migration phase. `schema-only-expansion` preserves
+        old-manifest restart/rollback by leaving rename metadata absent;
+        `full-current` records the rename and applies later migrations. There is
+        deliberately no default.
       '';
     };
 
@@ -579,14 +629,69 @@ in
     # Assertions for configuration validation
     assertions = [
       {
-        assertion = cfg.settings.deploymentMode == "single-user" || cfg.secretsFile != null;
+        assertion =
+          cfg.settings.deploymentMode == "single-user"
+          || (if realHosted then cfg.servingSecretsFile != null else cfg.secretsFile != null);
         message = ''
-          Multi-tenant deployment mode requires secretsFile to be set.
-          JWT authentication needs AH_JWT_SECRET environment variable.
+          Multi-tenant deployment mode requires a serving credential file.
+          Real-hosted deployments use servingSecretsFile; compatibility
+          deployments use secretsFile.
 
           Example configuration:
             services.agent-harbor.access-point.secretsFile = "/etc/secrets/agent-harbor";
         '';
+      }
+      {
+        assertion = !realHosted || cfg.migrationSecretsFile != null;
+        message = "Real-hosted deployment requires migrationSecretsFile for the isolated ah-migrate unit.";
+      }
+      {
+        assertion = !realHosted || cfg.servingSecretsFile != null;
+        message = "Real-hosted deployment requires servingSecretsFile for request/worker/maintenance identities.";
+      }
+      {
+        assertion =
+          !realHosted
+          || cfg.migrationSecretsFile == null
+          || (
+            lib.hasPrefix "/" cfg.migrationSecretsFile
+            && !lib.hasPrefix "${builtins.storeDir}/" cfg.migrationSecretsFile
+          );
+        message = "migrationSecretsFile must be an absolute runtime path outside the Nix store.";
+      }
+      {
+        assertion =
+          !realHosted
+          || cfg.servingSecretsFile == null
+          || (
+            lib.hasPrefix "/" cfg.servingSecretsFile
+            && !lib.hasPrefix "${builtins.storeDir}/" cfg.servingSecretsFile
+          );
+        message = "servingSecretsFile must be an absolute runtime path outside the Nix store.";
+      }
+      {
+        assertion =
+          !realHosted
+          || cfg.migrationSecretsFile == null
+          || cfg.servingSecretsFile == null
+          || toString cfg.migrationSecretsFile != toString cfg.servingSecretsFile;
+        message = "migrationSecretsFile and servingSecretsFile must be distinct files.";
+      }
+      {
+        assertion = !realHosted || cfg.migrationPhase != null;
+        message = "Real-hosted deployment requires an explicit migrationPhase; no rollback-sensitive default is permitted.";
+      }
+      {
+        assertion = !realHosted || cfg.secretsFile == null;
+        message = "Real-hosted deployment forbids the legacy combined secretsFile; use disjoint migrationSecretsFile and servingSecretsFile.";
+      }
+      {
+        assertion = !realHosted || cfg.settings.servingDatabaseUrl == null;
+        message = "Real-hosted servingDatabaseUrl must come from servingSecretsFile, not Nix configuration.";
+      }
+      {
+        assertion = !realHosted || cfg.settings.databaseUrl == "/var/lib/agent-harbor/db.sqlite";
+        message = "Real-hosted databaseUrl must remain at its non-secret default; the serving and migration DSNs belong only in their disjoint EnvironmentFiles.";
       }
       {
         assertion = !cfg.tls.enable || cfg.tls.acmeHost != null;
@@ -628,6 +733,86 @@ in
       "d ${cfg.stateDir}/logs 0750 ${cfg.user} ${cfg.group} -"
     ];
 
+    # Credential-free release gate. It reads only variable names, proves the two
+    # files do not alias (including symlinks), and emits a value-free JSON
+    # allowlist/provenance report. Both migration and serving require success.
+    systemd.services.agent-harbor-access-point-preflight = lib.mkIf realHosted {
+      description = "Agent Harbor hosted credential separation preflight";
+      before = [
+        "agent-harbor-migrate.service"
+        "agent-harbor-access-point.service"
+      ];
+      restartTriggers = [
+        cfg.migratePackage
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        User = "root";
+        Group = "root";
+        ExecStart = ''
+          ${cfg.migratePackage}/bin/ah-migrate preflight \
+            --migration-environment-file ${cfg.migrationSecretsFile} \
+            --serving-environment-file ${cfg.servingSecretsFile}
+        '';
+        RemainAfterExit = true;
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        CapabilityBoundingSet = "";
+        StandardOutput = "journal";
+        StandardError = "journal";
+        SyslogIdentifier = "agent-harbor-access-point-preflight";
+      };
+    };
+
+    # Privileged one-shot migration. Its EnvironmentFile is never inherited by
+    # the serving unit. A failed phase/preflight is a hard Requires dependency,
+    # so the release cannot degrade into a serving crash loop.
+    systemd.services.agent-harbor-migrate = lib.mkIf realHosted {
+      description = "Agent Harbor hosted database migration";
+      requires = [ "agent-harbor-access-point-preflight.service" ];
+      after = [
+        "agent-harbor-access-point-preflight.service"
+        "network-online.target"
+      ]
+      ++ lib.optional (lib.hasPrefix "postgres" cfg.settings.databaseUrl) "postgresql.service";
+      before = [ "agent-harbor-access-point.service" ];
+      wants = [ "network-online.target" ];
+      restartTriggers = [
+        cfg.migratePackage
+        cfg.package
+        configFile
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        User = cfg.user;
+        Group = cfg.group;
+        ExecStart = "${cfg.migratePackage}/bin/ah-migrate run --phase ${cfg.migrationPhase}";
+        EnvironmentFile = cfg.migrationSecretsFile;
+        WorkingDirectory = cfg.stateDir;
+        RemainAfterExit = true;
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
+        CapabilityBoundingSet = "";
+        StandardOutput = "journal";
+        StandardError = "journal";
+        SyslogIdentifier = "agent-harbor-migrate";
+      };
+    };
+
     # Main systemd service
     systemd.services.agent-harbor-access-point = {
       description = "Agent Harbor Access Point";
@@ -636,7 +821,13 @@ in
       after = [
         "network.target"
       ]
-      ++ lib.optional (lib.hasPrefix "postgres" cfg.settings.databaseUrl) "postgresql.service";
+      ++ lib.optional (lib.hasPrefix "postgres" cfg.settings.databaseUrl) "postgresql.service"
+      ++ lib.optional realHosted "agent-harbor-access-point-preflight.service"
+      ++ lib.optional realHosted "agent-harbor-migrate.service";
+      requires = lib.optionals realHosted [
+        "agent-harbor-access-point-preflight.service"
+        "agent-harbor-migrate.service"
+      ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
 
@@ -654,7 +845,7 @@ in
         '';
 
         # Environment variables
-        EnvironmentFile = lib.mkIf (environmentFile != null) environmentFile;
+        EnvironmentFile = lib.mkIf (servingEnvironmentFile != null) servingEnvironmentFile;
 
         # Working directory
         WorkingDirectory = cfg.stateDir;
@@ -723,7 +914,9 @@ in
       environment = {
         # Rust logging configuration
         RUST_LOG = "info,ah_rest_server=debug";
-        # Ensure the service uses the correct database path
+      }
+      // lib.optionalAttrs (!realHosted) {
+        # Compatibility/local deployments retain the historical database path.
         AH_DATABASE_PATH = cfg.settings.databaseUrl;
       };
     };

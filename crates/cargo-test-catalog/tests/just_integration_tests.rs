@@ -426,6 +426,79 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies that result inspection follows nextest's workspace-local report
+/// location even when Cargo build artifacts live outside the workspace.
+#[test]
+fn parse_test_results_ignores_relocated_cargo_artifact_dir() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let workspace_root = find_workspace_root()?;
+    let log_dir = workspace_root.join("target").join("test-logs").join("cargo-test-catalog");
+    fs::create_dir_all(&log_dir)?;
+    let log = log_dir.join(format!(
+        "parse-test-results-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+    ));
+
+    let fake_workspace = tmp.path().join("workspace");
+    let fake_script_dir = fake_workspace.join("scripts");
+    let workspace_report = fake_workspace.join("target/nextest/single/junit.xml");
+    let platform_report = fake_workspace.join("platform/target/nextest/platform/junit.xml");
+    let external_target = tmp.path().join("external-cargo-target");
+    fs::create_dir_all(&fake_script_dir)?;
+    fs::create_dir_all(workspace_report.parent().expect("workspace report parent"))?;
+    fs::create_dir_all(platform_report.parent().expect("platform report parent"))?;
+    fs::create_dir_all(external_target.join("nextest/single"))?;
+    fs::copy(
+        workspace_root.join("scripts/parse-test-results.py"),
+        fake_script_dir.join("parse-test-results.py"),
+    )?;
+
+    let passing_report = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><testsuite name="fixture"><testcase classname="fixture" name="passes" time="0.01"/></testsuite></testsuites>
+"#;
+    fs::write(&workspace_report, passing_report)?;
+    fs::write(&platform_report, passing_report)?;
+    fs::write(
+        external_target.join("nextest/single/junit.xml"),
+        "not valid XML and must never be selected",
+    )?;
+
+    for profile in ["single", "platform"] {
+        let output = Command::new("python3")
+            .arg(fake_script_dir.join("parse-test-results.py"))
+            .args(["--profile", profile, "summary"])
+            .env("CARGO_TARGET_DIR", &external_target)
+            .current_dir(&fake_workspace)
+            .output()?;
+        append_to_log(
+            &log,
+            &format!(
+                "profile={profile}\nstatus={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )?;
+
+        assert!(
+            output.status.success(),
+            "result parser must read the {profile} workspace report when CARGO_TARGET_DIR is external; log={} ({} bytes)",
+            log.display(),
+            fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+        let stdout = String::from_utf8(output.stdout)?;
+        assert!(
+            stdout.contains("Total : 1") && stdout.contains("Passed: 1"),
+            "result parser selected the wrong {profile} report; log={} ({} bytes)",
+            log.display(),
+            fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+    }
+
+    Ok(())
+}
+
 /// Verifies the pre-commit hook runner used by Justfile recipes matches the
 /// Nix-managed developer environment, which packages `prek` rather than the
 /// Python `pre-commit` executable.

@@ -101,7 +101,7 @@ pub async fn search_messages(
     Json(req): Json<SearchMessagesRequest>,
 ) -> Result<Json<SearchMessagesResponse>, ServerError> {
     let limit = req.limit.unwrap_or(50).clamp(1, 500);
-    let store = ChannelMessageStore::new(state.db.pool(), &tenant);
+    let store = ChannelMessageStore::for_database(state.db.as_ref(), &tenant);
 
     // For Slice 2 we list with the structured filters that the store
     // supports natively (channel_type, conversation_id, since), then
@@ -177,7 +177,7 @@ pub struct GetUserResponse {
 /// `POST /api/v1/chat/tools/get-user`.
 pub async fn get_user(
     State(state): State<AppState>,
-    Extension(_tenant): Extension<TenantContext>,
+    Extension(tenant): Extension<TenantContext>,
     Json(req): Json<GetUserRequest>,
 ) -> Result<Json<GetUserResponse>, ServerError> {
     if req.network != "telegram" {
@@ -209,7 +209,11 @@ pub async fn get_user(
     // Enrich with AH binding status.
     let binding = state
         .chat_bindings
-        .get_active(&req.network, &req.platform_user_id)
+        .get_active_for_tenant(
+            &req.network,
+            &req.platform_user_id,
+            tenant.org_id().as_str(),
+        )
         .await
         .map_err(|e| ServerError::Internal(format!("chat_bindings lookup: {e}")))?
         .filter(|b| b.is_active());
@@ -276,7 +280,7 @@ pub struct ListRoomMembersResponse {
 /// `POST /api/v1/chat/tools/list-room-members`.
 pub async fn list_room_members(
     State(state): State<AppState>,
-    Extension(_tenant): Extension<TenantContext>,
+    Extension(tenant): Extension<TenantContext>,
     Json(req): Json<ListRoomMembersRequest>,
 ) -> Result<Json<ListRoomMembersResponse>, ServerError> {
     if req.network != "telegram" {
@@ -305,7 +309,7 @@ pub async fn list_room_members(
         let user_view = chat_user_view_from_member(&member);
         let binding = state
             .chat_bindings
-            .get_active(&req.network, &platform_user_id)
+            .get_active_for_tenant(&req.network, &platform_user_id, tenant.org_id().as_str())
             .await
             .map_err(|e| ServerError::Internal(format!("chat_bindings lookup: {e}")))?
             .filter(|b| b.is_active());
@@ -366,7 +370,7 @@ pub async fn recent_history(
     Json(req): Json<RecentHistoryRequest>,
 ) -> Result<Json<RecentHistoryResponse>, ServerError> {
     let limit = req.n.unwrap_or(20).clamp(1, 200);
-    let store = ChannelMessageStore::new(state.db.pool(), &tenant);
+    let store = ChannelMessageStore::for_database(state.db.as_ref(), &tenant);
     let filter = ChannelMessageFilter {
         channel_type: req.channel_type.clone(),
         conversation_id: Some(req.room_id.clone()),

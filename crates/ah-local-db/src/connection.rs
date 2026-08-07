@@ -26,7 +26,7 @@
 use fs2::FileExt;
 use sha2::{Digest, Sha384};
 use sqlx::{
-    AnyPool, ConnectOptions, Connection,
+    Any, AnyPool, ConnectOptions, Connection, Transaction,
     any::{AnyConnectOptions, AnyPoolOptions, install_default_drivers},
     migrate::{Migration, Migrator},
     postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode},
@@ -35,7 +35,7 @@ use sqlx::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 // Ensure sqlx drivers are installed exactly once
@@ -1052,6 +1052,19 @@ async fn repair_e7d_tenant_to_org_metadata_for_postgres(
             "failed to inspect PostgreSQL isolation root for e7d62955a compatibility: {error}"
         ))
     })?;
+    if isolation_roots == (1, 1) {
+        // The additive tenants/orgs rollout is authenticated by
+        // `expand_legacy_org_schema` immediately after this narrowly-scoped
+        // historical repair. A valid dual schema intentionally carries the
+        // rename record after contract authorization, which the older
+        // org-only repair must not misclassify as a corrupt isolation root.
+        transaction.rollback().await.map_err(|error| {
+            crate::Error::migration(format!(
+                "failed to close no-op PostgreSQL e7d62955a compatibility transaction: {error}"
+            ))
+        })?;
+        return Ok(());
+    }
     let Some(repair) = build_short_lived_schema_repair(
         &migrator,
         E7D_POSTGRES_CHECKSUM_MANIFEST,
@@ -1230,7 +1243,30 @@ async fn repair_e7d_tenant_to_org_metadata_for_postgres(
     Ok(())
 }
 
-async fn run_postgres_migrations(pool: &PgPool) -> crate::Result<()> {
+/// Migrate an already-open PostgreSQL database through the complete current
+/// product migration manifest.
+///
+/// Hosted production callers must invoke this only from the dedicated
+/// migration process. In particular, this path records the tenants-to-orgs
+/// rename metadata and is therefore deliberately distinct from
+/// [`crate::expand_postgres_org_schema`], which leaves that metadata absent for
+/// the OT8 old-binary restart/rollback window.
+///
+/// The caller owns the pool lifetime. Keeping pool construction outside this
+/// function lets a one-shot migrator close and verify its privileged sessions
+/// on success and every failure without ever passing a connection URL here.
+async fn run_current_postgres_migration_manifest(
+    connection: &mut sqlx::PgConnection,
+) -> crate::Result<()> {
+    let mut migrator = sqlx::migrate!("./migrations/postgres");
+    migrator.set_locking(false);
+    migrator
+        .run_direct(connection)
+        .await
+        .map_err(|error| crate::Error::migration(format!("Failed to run migrations: {error}")))
+}
+
+pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
     use sqlx::migrate::Migrate;
 
     let mut connection = pool.acquire().await.map_err(|error| {
@@ -1245,14 +1281,18 @@ async fn run_postgres_migrations(pool: &PgPool) -> crate::Result<()> {
     })?;
 
     let migration_result = async {
+        crate::org_schema_compatibility::authenticate_hosted_current_additive_pre_state(
+            &mut connection,
+        )
+        .await?;
         repair_known_migration_checksums_for_postgres(&mut connection).await?;
         repair_e7d_tenant_to_org_metadata_for_postgres(&mut connection).await?;
-        let mut migrator = sqlx::migrate!("./migrations/postgres");
-        migrator.set_locking(false);
-        migrator
-            .run_direct(&mut *connection)
-            .await
-            .map_err(|error| crate::Error::migration(format!("Failed to run migrations: {error}")))
+        crate::org_schema_compatibility::expand_legacy_org_schema(
+            &mut connection,
+            crate::org_schema_compatibility::ExpandMode::RecordRename,
+        )
+        .await?;
+        run_current_postgres_migration_manifest(&mut connection).await
     }
     .await;
 
@@ -1625,6 +1665,24 @@ impl PoolConfig {
 /// This replaces the old rusqlite-based Database struct with sqlx's async
 /// connection pooling. The backend (SQLite or PostgreSQL) is determined
 /// automatically from the database URL.
+/// Establishes the authenticated organization context on a caller-owned
+/// transaction.
+///
+/// The persistence crate deliberately does not know how PostgreSQL proves an
+/// organization context. Hosted serving supplies an implementation backed by
+/// the platform's process-memory signer; local SQLite does not need one. The
+/// transaction is opened here first so every query in a logical store operation
+/// shares one transaction-local context and the provider cannot substitute a
+/// different pool or credential.
+#[async_trait::async_trait]
+pub trait TenantTransactionContext: std::fmt::Debug + Send + Sync {
+    async fn establish(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        org_id: &str,
+    ) -> std::result::Result<(), sqlx::Error>;
+}
+
 #[derive(Debug, Clone)]
 pub struct Database {
     pool: AnyPool,
@@ -1635,6 +1693,10 @@ pub struct Database {
     /// configured" and every read falls back to the primary — the safe
     /// default that can never serve a stale strong read.
     reader_pool: Option<AnyPool>,
+    /// Explicit hosted request-context establisher. PostgreSQL tenant stores
+    /// fail closed when this is absent; it is never inferred from environment,
+    /// process globals, connection role, or owner credentials.
+    tenant_transaction_context: Option<Arc<dyn TenantTransactionContext>>,
     /// Optional SQLite pool kept alive for shared memory databases.
     /// This is necessary because SQLite's shared memory mode only works
     /// while at least one connection remains open.
@@ -1894,7 +1956,7 @@ impl Database {
                         ))
                     })?;
 
-                run_postgres_migrations(&pg_pool).await?;
+                migrate_postgres_to_current(&pg_pool).await?;
 
                 pg_pool.close().await;
                 None
@@ -1979,6 +2041,7 @@ impl Database {
                 pool,
                 backend,
                 reader_pool: None,
+                tenant_transaction_context: None,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
             })
         })
@@ -2028,6 +2091,7 @@ impl Database {
             pool,
             backend,
             reader_pool: None,
+            tenant_transaction_context: None,
             _sqlite_pool_keeper: None,
         })
     }
@@ -2077,6 +2141,46 @@ impl Database {
     pub fn with_reader_pool(mut self, reader: AnyPool) -> Self {
         self.reader_pool = Some(reader);
         self
+    }
+
+    /// Attach the only authority allowed to establish PostgreSQL request org
+    /// context. Hosted serving wires this from typed platform state.
+    pub fn with_tenant_transaction_context(
+        mut self,
+        context: Arc<dyn TenantTransactionContext>,
+    ) -> Self {
+        self.tenant_transaction_context = Some(context);
+        self
+    }
+
+    /// Whether hosted request org-context authority is attached.
+    pub fn has_tenant_transaction_context(&self) -> bool {
+        self.tenant_transaction_context.is_some()
+    }
+
+    /// Begin one logical tenant-store operation and establish its authenticated
+    /// org context before returning the transaction to the store.
+    ///
+    /// PostgreSQL always requires an explicit provider and fails closed when it
+    /// is absent. SQLite remains the explicit local/single-user compatibility
+    /// path and simply receives a normal transaction.
+    pub async fn begin_tenant_tx(&self, org_id: &str) -> crate::Result<Transaction<'_, Any>> {
+        let mut tx = self.pool.begin().await?;
+        match (&self.backend, &self.tenant_transaction_context) {
+            (DatabaseBackend::Postgres, Some(context)) => {
+                context.establish(&mut tx, org_id).await?;
+            }
+            (DatabaseBackend::Postgres, None) => {
+                return Err(crate::Error::generic(
+                    "PostgreSQL tenant transaction refused: no explicit org-context provider",
+                ));
+            }
+            (DatabaseBackend::Sqlite, Some(context)) => {
+                context.establish(&mut tx, org_id).await?;
+            }
+            (DatabaseBackend::Sqlite, None) => {}
+        }
+        Ok(tx)
     }
 
     /// Whether a replica reader endpoint is configured.
@@ -2265,7 +2369,7 @@ impl Database {
         // session_event_cursors) plus the vault/device/pkce schema, all in
         // portable TEXT/INTEGER types so the `Any`-driver stores bind
         // identically across both backends.
-        run_postgres_migrations(&pg_pool).await?;
+        migrate_postgres_to_current(&pg_pool).await?;
 
         // Convert PgPool to AnyPool for uniform interface
         // We need to close the PgPool and reopen as AnyPool
@@ -2298,6 +2402,7 @@ impl Database {
             pool,
             backend,
             reader_pool: None,
+            tenant_transaction_context: None,
             _sqlite_pool_keeper: None,
         })
     }

@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Enter the project flake before Just evaluates the Justfile. The Justfile's
+# recipe shell also enters Nix, but that happens too late for values evaluated
+# by Just itself, such as CARGO_TARGET_DIR. Sandboxed agents intentionally get
+# a compact runtime environment, so this launcher restores the complete build
+# environment without passing the supervisor's large Nix/direnv state through
+# the third-party agent process.
+
+set -euo pipefail
+
+self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+real_just() {
+  local dir candidate
+  local IFS=':'
+  for dir in $PATH; do
+    [[ -n "$dir" ]] || dir='.'
+    candidate="$dir/just"
+    if [[ "$dir" != "$self_dir" && -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  printf 'ERROR: could not find the real just binary in PATH\n' >&2
+  return 127
+}
+
+REAL_JUST="$(real_just)"
+
+if [[ -n "${IN_NIX_SHELL:-}" ]]; then
+  exec "$REAL_JUST" "$@"
+fi
+
+repo_root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+flags=(--accept-flake-config)
+[[ "${NIX_IMPURE:-}" == 1 ]] && flags+=(--impure)
+
+exec nix --extra-experimental-features 'nix-command flakes' \
+  develop "$repo_root" "${flags[@]}" --command "$REAL_JUST" "$@"

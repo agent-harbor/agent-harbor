@@ -13,7 +13,7 @@ pub mod process;
 mod tests;
 
 pub use namespaces::{NamespaceConfig, NamespaceManager};
-pub use process::{AgentFsOverlayConfig, ProcessConfig, ProcessManager};
+pub use process::{AgentFsOverlayConfig, ProcessConfig, ProcessEnvironmentPolicy, ProcessManager};
 
 #[cfg(feature = "cgroups")]
 pub use sandbox_cgroups::{
@@ -41,6 +41,7 @@ pub struct Sandbox {
     namespace_manager: namespaces::NamespaceManager,
     process_config: process::ProcessConfig,
     process_manager: process::ProcessManager,
+    process_environment_policy: process::ProcessEnvironmentPolicy,
     #[cfg(feature = "cgroups")]
     cgroup_config: Option<sandbox_cgroups::CgroupConfig>,
     #[cfg(feature = "cgroups")]
@@ -98,6 +99,7 @@ impl Sandbox {
             namespace_manager,
             process_config,
             process_manager,
+            process_environment_policy: process::ProcessEnvironmentPolicy::Inherit,
             #[cfg(feature = "cgroups")]
             cgroup_config: None,
             #[cfg(feature = "cgroups")]
@@ -129,6 +131,7 @@ impl Sandbox {
             namespace_manager,
             process_config,
             process_manager,
+            process_environment_policy: process::ProcessEnvironmentPolicy::Inherit,
             #[cfg(feature = "cgroups")]
             cgroup_config: None,
             #[cfg(feature = "cgroups")]
@@ -153,7 +156,22 @@ impl Sandbox {
     /// Set the process configuration for this sandbox
     pub fn with_process_config(mut self, config: process::ProcessConfig) -> Self {
         self.process_config = config;
-        self.process_manager = process::ProcessManager::with_config(self.process_config.clone());
+        self.process_manager = process::ProcessManager::with_config(self.process_config.clone())
+            .with_environment_policy(self.process_environment_policy);
+        self
+    }
+
+    /// Select how the target process obtains its initial environment.
+    ///
+    /// Callers selecting [`process::ProcessEnvironmentPolicy::Clear`] must put
+    /// every required runtime variable in [`process::ProcessConfig::env`].
+    pub fn with_process_environment_policy(
+        mut self,
+        policy: process::ProcessEnvironmentPolicy,
+    ) -> Self {
+        self.process_environment_policy = policy;
+        self.process_manager = process::ProcessManager::with_config(self.process_config.clone())
+            .with_environment_policy(policy);
         self
     }
 
@@ -402,7 +420,8 @@ impl Sandbox {
         // Create a process manager with namespace configuration
         // The namespace creation will happen in the forked child process
         let mut process_manager = process::ProcessManager::with_config(self.process_config.clone())
-            .with_namespace_config(self.namespace_config.clone());
+            .with_namespace_config(self.namespace_config.clone())
+            .with_environment_policy(self.process_environment_policy);
 
         // Pass filesystem configuration to the process manager for bind mounts.
         // This is critical for ZFS/Btrfs/Git snapshot providers that create mounts

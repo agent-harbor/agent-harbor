@@ -2,8 +2,9 @@
 
 Status: RESEARCH — derived empirically from `agy` 1.1.5 on macOS by decoding a
 real installation (44,481 transcript entries across 30 conversations, plus the
-SQLite trajectory stores). Nothing here is taken from vendor documentation;
-`agy` publishes none. Re-run the extraction in
+SQLite trajectory stores), and from isolated headless 1.0.15/1.1.10 sessions on
+Linux. Nothing here is taken from vendor documentation; `agy` publishes none.
+Re-run the extraction in
 `PoC/antigravity-spike/` after every `agy` version bump.
 
 > [!IMPORTANT]
@@ -21,6 +22,8 @@ SQLite trajectory stores). Nothing here is taken from vendor documentation;
 | ------------------------------------------------------------------------------------------- | -------------------------------------------------- |
 | `~/.gemini/antigravity-cli/antigravity-oauth-token`                                         | Credentials (see below)                            |
 | `~/.gemini/antigravity-cli/history.jsonl`                                                   | Cross-conversation prompt history                  |
+| `~/.gemini/antigravity-cli/cache/conversation_metadata.json`                                | Conversation-to-workspace metadata                 |
+| `~/.gemini/antigravity-cli/agy[-<AH-session-id>].log`                                       | CLI diagnostics and conversation/project binding   |
 | `~/.gemini/antigravity-cli/conversations/<conversation-id>.db`                              | SQLite trajectory store (authoritative)            |
 | `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` | Plain-text transcript mirror (what AH parses)      |
 | `~/.gemini/antigravity-cli/cache/onboarding.json`                                           | Onboarding completion flags                        |
@@ -32,6 +35,17 @@ SQLite trajectory stores). Nothing here is taken from vendor documentation;
 directory — unlike Claude Code or Grok, `agy` does not encode the cwd into the
 session path. The cwd association is recorded inside the trajectory instead
 (`history.jsonl` carries a `workspace` field per prompt).
+
+Headless behavior differs from the GUI and has varied by release. In isolated
+`--print` runs, both `agy` 1.0.15 and 1.1.10 wrote the transcript but omitted
+`history.jsonl` and `cache/conversation_metadata.json`. They did write an exact
+conversation UUID → project UUID transition to the configured `--log-file`, and
+the corresponding `config/projects/<project-uuid>.json` records the workspace
+URI. Recorder ownership therefore uses a bounded, stability-checked chain from
+the transcript UUID through that log transition to the project registry. It can
+also use the metadata cache or prompt history when a release writes them; all
+vendor-owned sources that are present must agree. A recent transcript timestamp
+or a model-supplied tool `Cwd` is never accepted as ownership proof.
 
 ## Two representations of the same session
 
@@ -132,7 +146,7 @@ One JSON object per line, appended in step order. Full key set observed across
 | `USER_INPUT`           | 122    | USER_EXPLICIT | User turn                                                   |
 | `CHECKPOINT`           | 116    | SYSTEM        | Context-truncation summary                                  |
 | `CONVERSATION_HISTORY` | 86     | SYSTEM        | Prior-conversation digest                                   |
-| `ERROR_MESSAGE`        | 36     | SYSTEM        | Tool/model error, with `error`                              |
+| `ERROR_MESSAGE`        | 36     | SYSTEM        | Internal model-retry diagnostic, with `error`               |
 | `FIND`                 | 35     | MODEL         | Tool result — find-by-name                                  |
 | `INVOKE_SUBAGENT`      | 28     | MODEL         | Sub-agent dispatch                                          |
 | `SEARCH_WEB`           | 7      | MODEL         | Tool result — web search                                    |
@@ -165,8 +179,10 @@ Two properties matter for the adapter:
   carries one, and 8 of 7,909 entries emit multiple calls in a single
   `PLANNER_RESPONSE`. Correlation is therefore **positional**: a
   `PLANNER_RESPONSE` at `step_index` N is followed by its result entries in
-  call order. `EventFusionBuffer` correlation for `agy` uses a synthesized
-  `agy:<conversation-id>:<step_index>:<call-ordinal>` key, not a native id.
+  call order. The ownership-pinned watcher synthesizes
+  `agy:<step_index>:<call-ordinal>` within that session file, and each REST/VM
+  projector scopes its correlation state to the file rather than treating this
+  synthetic value as a globally unique native id.
 
 Observed tool names: `view_file` (2,516), `run_command` (2,112),
 `grep_search` (1,532), `manage_task` (469), `schedule` (453),
@@ -211,11 +227,19 @@ absent (or `unspecified`) while `status` is `RUNNING`.
 
 ## Credentials
 
-`~/.gemini/antigravity-cli/antigravity-oauth-token` is a JSON object with
-exactly two keys:
+`~/.gemini/antigravity-cli/antigravity-oauth-token` is a JSON object with a
+recognized `auth_method` (`consumer` or `gcp`) and a structured OAuth token:
 
 ```json
-{ "auth_method": "...", "token": "..." }
+{
+  "auth_method": "consumer",
+  "token": {
+    "access_token": "...",
+    "token_type": "Bearer",
+    "refresh_token": "...",
+    "expiry": "2099-01-01T00:00:00Z"
+  }
+}
 ```
 
 There is no `auth.json`, and the binary exposes no `AGY_API_KEY` /
@@ -232,7 +256,7 @@ plus one **undocumented** subcommand, `agentapi` (below).
 Session-relevant flags:
 
 | Flag                              | Effect                                                                |
-| --------------------------------- | --------------------------------------------------------------------- | ------ | ------ |
+| --------------------------------- | --------------------------------------------------------------------- |
 | `-p`, `--print`, `--prompt`       | Run one prompt non-interactively and print the response               |
 | `--output-format`                 | Output format for print mode: `text` (default), `json`, `stream-json` |
 | `--print-timeout`                 | Timeout for print mode (default `5m0s`)                               |
@@ -241,14 +265,23 @@ Session-relevant flags:
 | `--conversation <ID>`             | Resume a conversation by id                                           |
 | `--project <ID>`, `--new-project` | Bind the session to a project                                         |
 | `--model <ID>`                    | Model for the session (`agy models` lists the catalog)                |
-| `--effort`                        | Reasoning effort (`low                                                | medium | high`) |
+| `--effort`                        | Reasoning effort (`low`, `medium`, or `high`)                         |
 | `--dangerously-skip-permissions`  | Auto-approve tool permission prompts                                  |
 | `--add-dir`                       | Add a directory to the workspace (repeatable)                         |
 | `--sandbox`                       | Run with terminal restrictions                                        |
+| `--log-file`                      | Write native diagnostics to an explicit path                          |
 
 There is **no** `--non-interactive` flag (the headless switch is `--print`) and
 no endpoint override of any kind: no `--api-base-url`, and the binary carries
 no `AGY_API_BASE_URL`.
+
+Agent Harbor combines `--new-project` with `--add-dir <workspace>` for each
+managed launch. The working directory alone does not register an active
+AntiGravity workspace. For headless execution, the isolated Gemini home also
+sets `toolPermission` to `always-proceed`; observed `agy` versions do not apply
+`--dangerously-skip-permissions` to the `--print` approval path reliably. AH
+uses a session-specific `--log-file` when `AH_SESSION_ID` is available so
+concurrent launches cannot interleave their ownership records.
 
 ## The undocumented `agentapi` subcommand
 

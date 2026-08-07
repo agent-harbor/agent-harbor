@@ -105,6 +105,10 @@ static SESSION_SOCKET_BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(unix)]
 const EXTERNAL_PTY_IDLE_RETRY_DELAY: Duration = Duration::from_millis(10);
 
+/// Bound native semantic events queued ahead of the recorder's fusion loop.
+/// Backpressure is preferable to allowing a fast watcher to exhaust memory.
+const SESSION_EVENT_FEED_CAPACITY: usize = 512;
+
 #[cfg(unix)]
 async fn wait_before_external_pty_retry() {
     tokio::time::sleep(EXTERNAL_PTY_IDLE_RETRY_DELAY).await;
@@ -1141,7 +1145,11 @@ pub struct PassthroughRecorder {
     /// `None` until a caller installs a sender via
     /// [`Self::session_event_feed_sender`] before [`Self::run`]; the headless
     /// launcher installs it when the per-agent session watcher is active.
-    session_event_rx: Option<mpsc::UnboundedReceiver<SessionEventFeed>>,
+    session_event_rx: Option<mpsc::Receiver<SessionEventFeed>>,
+    /// Optional shutdown signal for the producer feeding `session_event_rx`.
+    /// When installed, the spawned recorder sets it as soon as the child exits
+    /// and waits for the producer to close the feed before finalizing the AHR.
+    session_event_source_stop: Option<Arc<AtomicBool>>,
     /// Session-Sharing M16: externally-injected terminal snapshot-moments
     /// (in-VM AgentFS-snapshot correlation). `None` until a caller installs a
     /// receiver via [`PassthroughRecorder::set_snapshot_receiver`] before
@@ -1274,6 +1282,7 @@ impl PassthroughRecorder {
             resize_rx,
             snapshot_rx: None,
             session_event_rx: None,
+            session_event_source_stop: None,
             running,
             shutdown_notify,
         })
@@ -1306,9 +1315,31 @@ impl PassthroughRecorder {
     ///
     /// The caller owns the sender's lifetime: dropping it (e.g. when the
     /// per-agent watcher stops) closes the drain arm cleanly.
-    pub fn session_event_feed_sender(&mut self) -> mpsc::UnboundedSender<SessionEventFeed> {
-        let (tx, rx) = mpsc::unbounded_channel::<SessionEventFeed>();
+    pub fn session_event_feed_sender(&mut self) -> mpsc::Sender<SessionEventFeed> {
+        self.install_session_event_feed(None)
+    }
+
+    /// Install a native-session feed whose producer is stopped and drained as
+    /// part of recorder finalization.
+    ///
+    /// The recorder sets `source_stop` immediately after the recorded child
+    /// exits, then waits for the producer to finish its bounded catch-up and
+    /// close the feed. This ordering prevents late native events from arriving
+    /// after the AHR writer has already been finalized.
+    pub fn session_event_feed_sender_with_source_stop(
+        &mut self,
+        source_stop: Arc<AtomicBool>,
+    ) -> mpsc::Sender<SessionEventFeed> {
+        self.install_session_event_feed(Some(source_stop))
+    }
+
+    fn install_session_event_feed(
+        &mut self,
+        source_stop: Option<Arc<AtomicBool>>,
+    ) -> mpsc::Sender<SessionEventFeed> {
+        let (tx, rx) = mpsc::channel::<SessionEventFeed>(SESSION_EVENT_FEED_CAPACITY);
         self.session_event_rx = Some(rx);
+        self.session_event_source_stop = source_stop;
         tx
     }
 
@@ -1318,11 +1349,15 @@ impl PassthroughRecorder {
     /// Used by the headless launcher to persist the monitoring-capabilities
     /// profile (carrying `event_fusion = "full"` when the session watcher is
     /// active) into the passthrough AHR, mirroring the foreground
-    /// `write_monitoring_capabilities_event` on the `execute()` path. Only the
-    /// spawned-command source carries a local `RecordingSession`; for other
-    /// sources this is a no-op.
+    /// `write_monitoring_capabilities_event` on the `execute()` path. Spawned
+    /// and remote-command sources both carry a host-owned `RecordingSession`;
+    /// external PTY sources remain a no-op.
     pub fn write_session_info_record(&self, event_idx: u32, payload: Vec<u8>) -> Result<()> {
-        if let Some(PtySource::Spawned(session)) = self.pty_source.as_ref() {
+        let session = match self.pty_source.as_ref() {
+            Some(PtySource::Spawned(session) | PtySource::Remote { session, .. }) => Some(session),
+            _ => None,
+        };
+        if let Some(session) = session {
             session.append_record(crate::Record::AgentEvent(
                 crate::format::RecAgentEvent::new(
                     crate::now_ns(),
@@ -1574,6 +1609,7 @@ impl PassthroughRecorder {
             resize_rx,
             snapshot_rx: None,
             session_event_rx: None,
+            session_event_source_stop: None,
             running,
             shutdown_notify,
         })
@@ -1751,6 +1787,7 @@ impl PassthroughRecorder {
             resize_rx,
             snapshot_rx: None,
             session_event_rx: None,
+            session_event_source_stop: None,
             running,
             shutdown_notify,
         })
@@ -1823,6 +1860,7 @@ impl PassthroughRecorder {
         // it mutably; `None` when no watcher is active (parity with the
         // pre-FM1 passthrough behavior — nothing to drain, no regression).
         let mut session_event_rx = self.session_event_rx.take();
+        let session_event_source_stop = self.session_event_source_stop.take();
         let session_feed_active = session_event_rx.is_some();
         // Periodically flush fusion items whose correlated snapshot never
         // arrived (e.g. a read-only ToolUse with no shim snapshot), mirroring
@@ -2030,16 +2068,28 @@ impl PassthroughRecorder {
             }
         }
 
-        // FM1 (passthrough): drain any native session-file events the caller's
-        // watcher produced after the recorded process exited (agents often
-        // flush their session file at the very end of a turn), feeding them into
-        // the fusion buffer before the final flush — mirroring the foreground
-        // `execute()` end-of-session drain. Bounded by a short deadline so a
-        // still-running watcher cannot delay finalize indefinitely.
+        // FM1 (passthrough): ask a coordinated native watcher to perform its
+        // post-exit catch-up before finalizing the AHR. The watcher owns the feed
+        // sender and closes it after its bounded drain, so channel closure is the
+        // only reliable proof that no valid late event can still arrive.
+        if let Some(stop) = session_event_source_stop.as_ref() {
+            stop.store(true, Ordering::SeqCst);
+        }
         if let Some(rx) = session_event_rx.as_mut() {
-            let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+            let coordinated = session_event_source_stop.is_some();
+            let drain_deadline = tokio::time::Instant::now()
+                + if coordinated {
+                    Duration::from_secs(12)
+                } else {
+                    Duration::from_millis(750)
+                };
             while tokio::time::Instant::now() < drain_deadline {
-                match tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+                let receive_timeout = if coordinated {
+                    drain_deadline.saturating_duration_since(tokio::time::Instant::now())
+                } else {
+                    Duration::from_millis(150)
+                };
+                match tokio::time::timeout(receive_timeout, rx.recv()).await {
                     Ok(Some(feed)) => {
                         if let Err(e) = session.feed_session_event(
                             feed.tool_use_id.as_deref(),
@@ -2054,7 +2104,14 @@ impl PassthroughRecorder {
                         }
                     }
                     Ok(None) => break,
-                    Err(_) => break,
+                    Err(_) => {
+                        if coordinated {
+                            warn!(
+                                "Timed out waiting for native session watcher to close recorder feed"
+                            );
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -2545,6 +2602,92 @@ mod tests {
         assert!(
             timer_fired.load(Ordering::SeqCst),
             "recorder monopolized the current-thread runtime while follower channels were closed"
+        );
+    }
+
+    /// A native watcher can need a final polling pass after the child exits.
+    /// Recorder finalization must request that catch-up and wait for channel
+    /// closure instead of treating a brief idle period as end-of-stream.
+    #[tokio::test]
+    async fn coordinated_session_feed_drains_before_ahr_finalization() {
+        use crate::{AhrEvent, AhrReader};
+
+        let mut log = TestLog::new("coordinated-session-feed-drains-before-finalization");
+        let temp = tempfile::tempdir().expect("create recorder test directory");
+        let ahr_path = temp.path().join("events.ahr");
+        let sentinel = br#"{"kind":"late-native-event","value":"catch-up-sentinel"}"#.to_vec();
+        let (command, args) = if cfg!(windows) {
+            (
+                "cmd.exe".to_owned(),
+                vec!["/C".to_owned(), "exit 0".to_owned()],
+            )
+        } else {
+            ("sh".to_owned(), vec!["-c".to_owned(), "exit 0".to_owned()])
+        };
+        let config = PassthroughRecorderConfig {
+            command,
+            args,
+            out_file: Some(ahr_path.clone()),
+            session_socket_path: None,
+            session_socket_grace_period_ms: 0,
+            ..Default::default()
+        };
+
+        let mut recorder =
+            PassthroughRecorder::start(config).await.expect("start passthrough recorder");
+        let source_stop = Arc::new(AtomicBool::new(false));
+        let feed_tx = recorder.session_event_feed_sender_with_source_stop(Arc::clone(&source_stop));
+        assert_eq!(
+            feed_tx.max_capacity(),
+            SESSION_EVENT_FEED_CAPACITY,
+            "native event feed must remain bounded"
+        );
+        let producer_payload = sentinel.clone();
+        let producer = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !source_stop.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("recorder did not request native watcher shutdown");
+
+            // This exceeds the old 150 ms idle receive window and models a
+            // polling watcher completing one last source scan.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            feed_tx
+                .send(SessionEventFeed {
+                    tool_use_id: None,
+                    event_kind_tag: crate::format::EVENT_TAG_AGENT_MESSAGE,
+                    payload: producer_payload,
+                    expects_snapshot: false,
+                })
+                .await
+                .expect("recorder finalized before late native event arrived");
+        });
+
+        let result = tokio::time::timeout(Duration::from_secs(8), recorder.run())
+            .await
+            .expect("recorder timed out")
+            .expect("recorder run failed");
+        producer.await.expect("native event producer panicked");
+        log.record(format!("exit_status={:?}", result.exit_status.code));
+
+        let mut reader = AhrReader::new(&ahr_path).expect("open finalized AHR");
+        let events = reader.read_all_events().expect("read finalized AHR");
+        let matching = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    AhrEvent::AgentEvent { payload, .. } if payload == &sentinel
+                )
+            })
+            .count();
+        log.record(format!("sentinel_events={matching}"));
+        assert_eq!(
+            matching, 1,
+            "the finalized AHR must contain exactly one late native event"
         );
     }
 
@@ -3317,6 +3460,7 @@ mod tests {
             resize_rx,
             snapshot_rx: None,
             session_event_rx: None,
+            session_event_source_stop: None,
             running,
             shutdown_notify: Arc::new(Notify::new()),
         };

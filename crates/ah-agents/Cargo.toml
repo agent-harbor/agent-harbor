@@ -54,6 +54,7 @@ async-trait = "0.1"
 chrono = "0.4"
 dirs = "5.0"
 flate2 = "1.0"
+fs2 = { workspace = true }
 futures = { workspace = true }
 regex = "1.10"
 reqwest = { workspace = true, features = ["json"] }
@@ -72,6 +73,7 @@ tokio-util = { version = "0.7", features = ["compat", "codec"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 ureq = "2.9"
+url = { workspace = true }
 uuid = { workspace = true }
 vt100 = { workspace = true }
 which = "6.0"

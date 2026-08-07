@@ -184,7 +184,7 @@ impl LiveDirectorySources {
         let tenant = ah_local_db::TenantContext::new(
             ah_local_db::TenantId::new(self.org_id.clone()).unwrap_or_default(),
         );
-        let store = DbSessionStore::new(self.db.pool(), &tenant);
+        let store = DbSessionStore::for_database(&self.db, &tenant);
         // (a) The executor id is itself a running session (the self-hosted /
         //     capability-advertising-session case): use it directly.
         if let Ok(Some(record)) = store.get(executor_id).await {

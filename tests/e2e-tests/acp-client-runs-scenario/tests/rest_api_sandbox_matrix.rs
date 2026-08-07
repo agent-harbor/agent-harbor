@@ -2384,6 +2384,10 @@ async fn test_real_agents_via_rest_api_inner() -> Result<()> {
     // agents to fail without failing the whole test.
     const REAL_AGENT_REST_CELL_TIMEOUT: Duration = Duration::from_secs(60);
 
+    let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("target/test-logs/acp-client-runs-scenario")
+        .join(format!("real-agents-rest-{}", uuid::Uuid::new_v4()));
     let config = SandboxedMatrixConfig {
         agents: agents_to_test.clone(),
         working_copy_modes: vec!["in_place".to_string()], // Focus on REST API path, not FS modes
@@ -2391,7 +2395,7 @@ async fn test_real_agents_via_rest_api_inner() -> Result<()> {
         timeout: REAL_AGENT_REST_CELL_TIMEOUT,
         execution_modes: vec![ExecutionMode::RestApi],
         snapshot_preference: Vec::new(),
-        log_dir: None, // Enable if debugging: Some(PathBuf::from("/tmp/rest-api-real-agents"))
+        log_dir: Some(log_dir),
     };
 
     let results = run_sandboxed_matrix_test(&scenario_path, &config).await?;
@@ -2399,18 +2403,19 @@ async fn test_real_agents_via_rest_api_inner() -> Result<()> {
     // Print detailed results
     info!("{}", results.detailed_report());
 
-    // Log failures as warnings (individual agents may fail due to incompatibilities
-    // like Codex requiring /v1/models), but only fail the test if no agents pass.
+    // Every selected agent passed the pre-flight compatibility probe, so any
+    // failed cell is a production REST-path regression rather than optional
+    // coverage. Keep this fail-closed: a partial green matrix would hide broken
+    // agent configuration, event delivery, or terminal-state propagation.
     if results.has_failures() {
-        warn!(
-            "Some agents failed via REST API (may be expected): {}",
+        anyhow::bail!(
+            "Real agents failed via REST API: {}",
             results.detailed_report()
         );
     }
-
-    if results.passed_count() == 0 {
+    if results.passed_count() != agents_to_test.len() || results.skipped_count() != 0 {
         anyhow::bail!(
-            "No agents passed via REST API: {}",
+            "Real-agent REST matrix did not execute every selected cell: {}",
             results.detailed_report()
         );
     }

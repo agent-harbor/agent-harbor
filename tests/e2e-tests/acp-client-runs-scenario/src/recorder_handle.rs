@@ -240,20 +240,36 @@ fn surviving_processes(identities: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
 }
 
 #[cfg(unix)]
-fn process_identity_is_current(identity: &ProcessIdentity) -> bool {
+std::thread_local! {
+    #[cfg(test)]
+    static PROCESS_SYSTEM_SNAPSHOT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(unix)]
+fn process_system_snapshot() -> System {
+    #[cfg(test)]
+    PROCESS_SYSTEM_SNAPSHOT_COUNT.with(|count| count.set(count.get() + 1));
+    System::new_all()
+}
+
+#[cfg(unix)]
+fn process_identity_is_current(system: &System, identity: &ProcessIdentity) -> bool {
     let caller_pid = std::process::id();
     if identity.pid <= 1 || identity.pid == caller_pid {
         return false;
     }
-    let system = System::new_all();
     system.process(SysPid::from_u32(identity.pid)).is_some_and(|process| {
         process.start_time() == identity.start_time && process.status() != ProcessStatus::Zombie
     })
 }
 
 #[cfg(unix)]
-fn signal_process_identity(identity: &ProcessIdentity, signal: libc::c_int) -> bool {
-    if !process_identity_is_current(identity) {
+fn signal_process_identity_with_system(
+    system: &System,
+    identity: &ProcessIdentity,
+    signal: libc::c_int,
+) -> bool {
+    if !process_identity_is_current(system, identity) {
         return false;
     }
 
@@ -272,10 +288,20 @@ fn signal_process_identity(identity: &ProcessIdentity, signal: libc::c_int) -> b
     unsafe { libc::kill(pid, signal) == 0 }
 }
 
+#[cfg(all(unix, test))]
+fn signal_process_identity(identity: &ProcessIdentity, signal: libc::c_int) -> bool {
+    let system = process_system_snapshot();
+    signal_process_identity_with_system(&system, identity, signal)
+}
+
 #[cfg(unix)]
 fn signal_processes(identities: &[ProcessIdentity], signal: libc::c_int) {
+    // sysinfo refreshes every process and substantial metadata. A recorder can
+    // own hundreds of descendants, so validate the whole batch against one
+    // coherent snapshot instead of repeating that host-wide scan per PID.
+    let system = process_system_snapshot();
     for identity in identities {
-        if !signal_process_identity(identity, signal) {
+        if !signal_process_identity_with_system(&system, identity, signal) {
             debug!(
                 pid = identity.pid,
                 signal, "Tracked process was not signalled"
@@ -1274,6 +1300,40 @@ mod tests {
         anyhow::ensure!(
             child_survived,
             "stale identity killed the owned fixture; {}",
+            hint()
+        );
+        Ok(())
+    }
+
+    /// Batch teardown must perform one host process-table refresh regardless of
+    /// descendant count. Repeating `System::new_all()` per PID made a failed agy
+    /// run spend almost a minute rejecting already-dead descendants.
+    #[cfg(unix)]
+    #[test]
+    fn test_signal_processes_reuses_one_process_snapshot() -> Result<()> {
+        use std::fs::OpenOptions;
+
+        let (log_path, _) = recorder_output_log_paths()?;
+        let hint = || output_log_hint(&log_path);
+        let caller_pid = std::process::id();
+        let system = System::new_all();
+        let caller = system
+            .process(SysPid::from_u32(caller_pid))
+            .with_context(|| format!("capture caller identity; {}", hint()))?;
+        let identities = vec![process_identity(caller_pid, caller.start_time(), 0); 256];
+
+        PROCESS_SYSTEM_SNAPSHOT_COUNT.with(|count| count.set(0));
+        signal_processes(&identities, libc::SIGTERM);
+        let snapshot_count = PROCESS_SYSTEM_SNAPSHOT_COUNT.with(std::cell::Cell::get);
+        writeln!(
+            OpenOptions::new().append(true).open(&log_path)?,
+            "identity_count={}\nsnapshot_count={snapshot_count}",
+            identities.len()
+        )?;
+
+        anyhow::ensure!(
+            snapshot_count == 1,
+            "batch signaling refreshed the process table {snapshot_count} times; {}",
             hint()
         );
         Ok(())

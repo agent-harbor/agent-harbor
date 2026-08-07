@@ -406,8 +406,11 @@ impl AgentExecutor for OpenCode {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting OpenCode version");
 
-        let output =
-            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
+        let output = crate::binary_resolver::agent_command(&self.binary_path)
+            .arg("--version")
+            .output()
+            .await
+            .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {
@@ -738,9 +741,9 @@ impl AgentExecutor for OpenCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::process::Command;
     use ah_domain_types::{AgentOutputConfig, AgentUiStyle, OutputFormat};
     use tempfile::TempDir;
+    use tokio::process::Command;
 
     fn test_config(home: &Path, work: &Path) -> AgentLaunchConfig {
         AgentLaunchConfig {

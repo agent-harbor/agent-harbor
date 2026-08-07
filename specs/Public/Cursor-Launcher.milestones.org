@@ -25,8 +25,10 @@
   Linux-only, so every automation verb it called was hardcoded to fail.
 
   Since then: the launcher is Rust, `ah desktop` has a macOS provider, and the
-  hermetic tests exist and pass. The gated real-Cursor tests are implemented
-  with explicit skip guards and have NOT been run. Statuses below say which.
+  hermetic tests exist and pass. Three former "gated" real-Cursor tests returned
+  successfully without exercising or asserting the claimed behavior; those
+  placeholders were removed. Statuses below distinguish implemented coverage
+  from pending work.
 
   Cursor is the second GUI-class agent after Antigravity, but with an
   inverted shape: Antigravity has a programmatic conversation API and
@@ -168,7 +170,7 @@
       description: On a gated runner, `ah cursor-gui "canary prompt"` leaves the composer of the fresh branch-workspace window containing exactly the canary before submit; a focused decoy window aborts the run.
       status: pending
       file: crates/ah-agents/tests/cursor_gui.rs
-      notes: Implemented with a skip guard (AH_RUN_GATED_DESKTOP_TESTS=1 plus a Cursor install). NOT RUN. Composer read-back is the remaining unimplemented step — the launcher verifies the window and re-verifies focus before submitting, but does not yet read the composer's contents back.
+      notes: NOT IMPLEMENTED. The removed placeholder either skipped or delivered a prompt without reading the composer back or exercising the decoy-window assertion. The launcher verifies the window and re-verifies focus before submitting, but the required read-back and full E2E harness remain outstanding.
     - test_name: verify_filter_pre_check_and_typing_fallback
       description: A prompt mentioning .env routes to the typing fallback without firing a deeplink; a >10 kB prompt is rejected before any URL is constructed.
       status: passing
@@ -176,7 +178,7 @@
 
 ** CU3: Headless Adapter — cursor-agent
    :PROPERTIES:
-   :status: done
+   :status: partially_completed
    :depends_on: CU0
    :complexity: medium
    :END:
@@ -198,9 +200,11 @@
       workspace with `--trust` and explicit model mapping.
     - [x] stream-json parser → AH session events (assistant text, tool
       calls, completion, errors), with captured-fixture coverage.
-    - [x] chatId persisted in the session record; follow-ups via
+    - [ ] chatId persisted in the session record; follow-ups via
       `--resume`; `create-chat` used when a chat must exist before the
-      first prompt.
+      first prompt — NOT IMPLEMENTED. Captured fixtures prove that
+      create-chat exposes an id, but the current launch configuration
+      and session prompt path do not persist or consume it.
     - [x] Credential handling: CURSOR_API_KEY / login state via the
       standard credentials surface; never echoed into logs.
     - [x] Interactive pickup documented (cursor-agent resume; GUI per
@@ -211,11 +215,15 @@
       description: A fake cursor-agent replaying the CU0 stream-json fixtures drives the adapter — thinking, tool calls with decoded arguments, and assistant text map to session events, and protocol framing does not leak as agent output.
       status: passing
       file: crates/ah-agents/tests/cursor_agent_adapter.rs
+    - test_name: verify_cursor_agent_launch_passes_starting_prompt
+      description: The real adapter launches a fake cursor-agent in the configured workspace with headless/trust flags, stream-json output, and the starting prompt as one positional argument.
+      status: passing
+      file: crates/ah-agents/tests/cursor_agent_adapter.rs
     - test_name: verify_headless_session_resumable
       description: On a gated runner with a real cursor-agent login, a session started by the adapter is resumable.
       status: pending
       file: crates/ah-agents/tests/cursor_agent_adapter.rs
-      notes: Implemented with a skip guard (AH_RUN_LIVE_AGENT_TESTS=1 plus an installed, logged-in cursor-agent). NOT RUN — cursor-agent's backend is hardcoded to api2.cursor.sh with no override, so a genuine resume cannot be exercised hermetically.
+      notes: NOT IMPLEMENTED. No test body exists until AH persists chatId and maps a follow-up to --resume; the removed placeholder asserted nothing. cursor-agent's backend is hardcoded to api2.cursor.sh, so final E2E validation also needs an installed, logged-in cursor-agent.
 
 ** CU4: Testing Strategy — Capture, Contracts, Drift
    :PROPERTIES:
@@ -252,7 +260,7 @@
       description: With TLS capture interposed, a headless run with a canary prompt produces a captured api2.cursor.sh request containing the canary.
       status: pending
       file: crates/ah-agents/tests/cursor_agent_adapter.rs
-      notes: Implemented with a skip guard (AH_RUN_LIVE_AGENT_TESTS=1 and AH_RUN_TLS_CAPTURE_TESTS=1). NOT RUN — needs a real account.
+      notes: NOT IMPLEMENTED. The observe-only capture harness remains outstanding; the removed placeholder asserted nothing and performed no capture.
     - test_name: verify_hermetic_suite_needs_no_cursor_install
       description: The contract suite (deeplink builder, fake cursor-agent, window matching) passes with no Cursor installed.
       status: passing

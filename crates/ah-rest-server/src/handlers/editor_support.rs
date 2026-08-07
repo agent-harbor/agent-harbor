@@ -275,7 +275,7 @@ async fn resolve_editor_scope(
     state: &AppState,
     id: &str,
 ) -> ServerResult<EditorScope> {
-    let task_store = TaskStore::new(state.db.pool(), tenant_ctx);
+    let task_store = TaskStore::for_database(state.db.as_ref(), tenant_ctx);
     if let Some(task) = task_store.get(&TaskId::from_string(id)).await? {
         let sessions = state
             .session_store
@@ -309,7 +309,7 @@ async fn resolve_editor_scope(
         .session_store
         .get_session_for_tenant(id, tenant_ctx.org_id().as_ref(), false)
         .await?;
-    let db_session_store = DbSessionStore::new(state.db.pool(), tenant_ctx);
+    let db_session_store = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx);
     let db_session = db_session_store.get(id).await?;
 
     if let Some(internal_session) = internal_session {

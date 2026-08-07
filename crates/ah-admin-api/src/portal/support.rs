@@ -69,45 +69,9 @@ pub async fn create_support_ticket(
 ) -> Result<impl IntoResponse, AdminApiError> {
     request.validate()?;
 
-    let ticket_id = uuid::Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-
-    let mut ticket_number = None;
-    for _ in 0..TICKET_NUMBER_ATTEMPTS {
-        let candidate = generate_ticket_number();
-        let taken: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM support_tickets WHERE ticket_number = ?")
-                .bind(&candidate)
-                .fetch_one(state.db.pool())
-                .await?;
-        if taken == 0 {
-            ticket_number = Some(candidate);
-            break;
-        }
-    }
-
-    let ticket_number = ticket_number.ok_or_else(|| {
-        AdminApiError::BadRequest("Could not allocate a ticket number, please retry".to_string())
-    })?;
-
-    sqlx::query(
-        "INSERT INTO support_tickets
-             (id, org_id, ticket_number, subject, description, priority, category,
-              contact_email, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
-    )
-    .bind(&ticket_id)
-    .bind(actor.org_id())
-    .bind(&ticket_number)
-    .bind(&request.subject)
-    .bind(&request.description)
-    .bind(request.priority.as_str())
-    .bind(request.category.as_str())
-    .bind(&request.contact_email)
-    .bind(&now)
-    .bind(&now)
-    .execute(state.db.pool())
-    .await?;
+    let response = persist_support_ticket(&state, actor.org_id(), &request).await?;
+    let ticket_id = response.id.clone();
+    let ticket_number = response.ticket_number.clone();
 
     info!("Portal: opened support ticket {}", ticket_number);
 
@@ -120,22 +84,76 @@ pub async fn create_support_ticket(
         "create_support_ticket",
         format!("portal:support_ticket:{}", ticket_id),
         serde_json::json!({
-            "support_ticket_id": ticket_id.clone(),
+            "support_ticket_id": ticket_id,
             "priority": request.priority.as_str(),
             "category": request.category.as_str(),
         }),
     )
     .await?;
 
-    let response = CreateSupportTicketResponse {
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// Persist one support ticket inside the caller's signed organization
+/// transaction. Auditing remains a separate required step in the HTTP handler:
+/// the real-hosted request-role test exercises this registered relation without
+/// granting or pretending support for the still-unported `audit_events` table.
+pub(crate) async fn persist_support_ticket(
+    state: &Arc<AdminApiState>,
+    org_id: &str,
+    request: &CreateSupportTicketRequest,
+) -> Result<CreateSupportTicketResponse, AdminApiError> {
+    let ticket_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let mut tx = state.begin_tenant_operation(org_id).await?;
+
+    let mut ticket_number = None;
+    for _ in 0..TICKET_NUMBER_ATTEMPTS {
+        let candidate = generate_ticket_number();
+        let sql = state.portable_sql_conn(
+            tx.as_mut(),
+            "SELECT COUNT(*) FROM support_tickets WHERE ticket_number = ?",
+        );
+        let taken: i64 = sqlx::query_scalar(&sql).bind(&candidate).fetch_one(tx.as_mut()).await?;
+        if taken == 0 {
+            ticket_number = Some(candidate);
+            break;
+        }
+    }
+
+    let ticket_number = ticket_number.ok_or_else(|| {
+        AdminApiError::BadRequest("Could not allocate a ticket number, please retry".to_string())
+    })?;
+
+    let sql = state.portable_sql_conn(
+        tx.as_mut(),
+        "INSERT INTO support_tickets
+             (id, org_id, ticket_number, subject, description, priority, category,
+              contact_email, status, created_at, updated_at)
+         VALUES (?, @UUID@, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
+    );
+    sqlx::query(&sql)
+        .bind(&ticket_id)
+        .bind(org_id)
+        .bind(&ticket_number)
+        .bind(&request.subject)
+        .bind(&request.description)
+        .bind(request.priority.as_str())
+        .bind(request.category.as_str())
+        .bind(&request.contact_email)
+        .bind(&now)
+        .bind(&now)
+        .execute(tx.as_mut())
+        .await?;
+    tx.commit().await?;
+
+    Ok(CreateSupportTicketResponse {
         id: ticket_id,
         ticket_number,
         message: "Your support ticket has been received. Our team will follow up by email."
             .to_string(),
         estimated_response_time: request.priority.estimated_response_time().to_string(),
-    };
-
-    Ok((StatusCode::CREATED, Json(response)))
+    })
 }
 
 #[cfg(test)]

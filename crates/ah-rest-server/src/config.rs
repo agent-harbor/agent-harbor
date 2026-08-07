@@ -92,6 +92,18 @@ pub fn decode_sso_kek(raw: &str) -> Option<Vec<u8>> {
     ah_platform_api::hosted_boot::decode_kek(raw)
 }
 
+/// Decode and validate the deployment key used to authenticate PostgreSQL
+/// transaction-local organization context.
+///
+/// The accepted operator encodings intentionally match the existing SSO KEK
+/// contract (hex or standard base64), but the returned value is the platform's
+/// redacting signer rather than raw bytes. This keeps the secret out of derived
+/// `Debug` output while making the exactly-32-byte boundary explicit.
+pub fn decode_org_context_signer(raw: &str) -> Option<ah_platform_api::security::OrgContextSigner> {
+    let bytes = ah_platform_api::hosted_boot::decode_kek(raw)?;
+    ah_platform_api::security::OrgContextSigner::new(&bytes).ok()
+}
+
 /// Parse the comma-separated origin-ingress host list used by the hosted
 /// front-door layer.
 ///
@@ -134,14 +146,26 @@ pub struct PlatformConfig {
     /// and capacity have been explicitly deployed.
     pub managed_executor_enabled: bool,
 
-    /// The request-role serving PostgreSQL DSN (`ah_request`) the real hosted
-    /// platform plane runs traffic through, so forced-RLS genuinely binds against
-    /// a non-superuser, non-owner role. Sourced from `AH_SERVING_DATABASE_URL`.
-    /// When `None`, the migration-capable `database_path` is reused for serving
-    /// (single-identity deployments); the boot assertion still verifies the RLS
-    /// posture, so isolation is never weakened. Only consulted on the real-hosted
-    /// boot branch (`enabled && MultiTenant && !local_identity_fixtures && PG`).
+    /// The required direct request-role serving PostgreSQL DSN (`ah_request`).
+    /// There is no owner/migration fallback on the real-hosted branch.
     pub serving_database_url: Option<String>,
+
+    /// Required direct background-worker PostgreSQL DSN (`ah_worker`). This
+    /// identity is used only by tenant-global schedulers, channel supervisors,
+    /// and executor/session workers; request handlers never receive its pool.
+    pub worker_database_url: Option<String>,
+
+    /// The required dedicated non-owner maintenance/JIT PostgreSQL DSN. It must
+    /// authenticate as a login distinct from the request login and may assume
+    /// only the platform maintenance role.
+    pub maintenance_database_url: Option<String>,
+
+    /// Required signer for the HMAC-authenticated PostgreSQL organization
+    /// context. Sourced only from `AH_ORG_CONTEXT_HMAC_KEY`; never from TOML,
+    /// database owner credentials, or a process-global registry. Its custom
+    /// `Debug` implementation redacts the key material.
+    #[serde(skip)]
+    pub org_context_signer: Option<ah_platform_api::security::OrgContextSigner>,
 
     /// The enterprise-SSO key-encryption key (KEK) `(kek_bytes, kek_id)` used to
     /// envelope-encrypt per-org SSO client secrets (M15-G2). Decoded from
@@ -192,6 +216,86 @@ pub struct PlatformConfig {
     /// Disabled by default and enabled only after the separate gateway and
     /// shared-identity deployment gates have closed.
     pub byo_executor_enabled: bool,
+}
+
+/// Environment keys that can carry a legacy migration/owner credential and are
+/// therefore forbidden in the real-hosted serving process.
+pub const FORBIDDEN_HOSTED_SERVING_DATABASE_ENV: &[&str] = &[
+    "DATABASE_URL",
+    "AH_DATABASE_URL",
+    "AH_MIGRATION_DATABASE_URL",
+    "MIGRATION_DATABASE_URL",
+    "OWNER_DATABASE_URL",
+    "PGDATABASE",
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPASSFILE",
+    "PGPASSWORD",
+    "PGPORT",
+    "PGSERVICE",
+    "PGSERVICEFILE",
+    "PGUSER",
+];
+
+/// Return true for every environment key that could introduce a hidden
+/// migration/owner database identity into the real-hosted serving process.
+pub fn is_forbidden_hosted_serving_database_environment_name(name: &str) -> bool {
+    // libpq accepts a broad and evolving PG* environment surface (including
+    // TLS key/cert paths and PGOPTIONS). Real-hosted DSNs must be self-contained,
+    // so fail closed for the prefix instead of maintaining a partial allowlist.
+    name.starts_with("PG")
+        || FORBIDDEN_HOSTED_SERVING_DATABASE_ENV.contains(&name)
+        || (name.ends_with("DATABASE_URL")
+            && name != "AH_SERVING_DATABASE_URL"
+            && name != "AH_WORKER_DATABASE_URL"
+            && name != "AH_MAINTENANCE_DATABASE_URL")
+}
+
+/// Pure fail-closed resolver for the real-hosted serving database boundary.
+///
+/// Keeping this independent of process globals lets regression tests prove the
+/// rejection happens before `Server::new` can open a connection.
+pub fn resolve_real_hosted_database_urls<I, S>(
+    visible_forbidden: I,
+    configured_database_path: &str,
+    configured_restricted_urls_present: bool,
+    serving_url: Option<String>,
+    worker_url: Option<String>,
+    maintenance_url: Option<String>,
+) -> Result<(String, String, String), String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    if let Some(variable) = visible_forbidden.into_iter().next() {
+        let variable = variable.as_ref();
+        return Err(format!(
+            "{variable} must not be present in a real-hosted serving process; use the separate one-shot ah-migrate unit"
+        ));
+    }
+    if is_postgres(configured_database_path) {
+        return Err(
+            "real-hosted server configuration must not contain a PostgreSQL database_path; inject the request URL only through AH_SERVING_DATABASE_URL"
+                .to_string(),
+        );
+    }
+    if configured_restricted_urls_present {
+        return Err(
+            "real-hosted serving, worker, and maintenance database URLs must not be stored in TOML; inject them through the serving-only EnvironmentFile"
+                .to_string(),
+        );
+    }
+    let serving_url = serving_url.filter(|value| !value.is_empty()).ok_or_else(|| {
+        "AH_SERVING_DATABASE_URL is required for real-hosted serving; there is no migration credential fallback"
+            .to_string()
+    })?;
+    let worker_url = worker_url.filter(|value| !value.is_empty()).ok_or_else(|| {
+        "AH_WORKER_DATABASE_URL is required for real-hosted background work".to_string()
+    })?;
+    let maintenance_url = maintenance_url.filter(|value| !value.is_empty()).ok_or_else(|| {
+        "AH_MAINTENANCE_DATABASE_URL is required for real-hosted serving".to_string()
+    })?;
+    Ok((serving_url, worker_url, maintenance_url))
 }
 
 /// Server configuration
@@ -931,7 +1035,7 @@ pub async fn assemble_db_injected_layers(
     db: &Database,
     selectors: &DbLayerSelectors<'_>,
 ) -> ah_local_db::Result<Vec<InjectedLayer>> {
-    let store = ConfigFragmentsStore::new(db.pool());
+    let store = ConfigFragmentsStore::for_database(db);
     let mut layers = Vec::new();
     // (scope, scope_key) in foundation-first order. The org layer always
     // applies with the empty scope_key; the rest apply only when selected.
@@ -1034,20 +1138,20 @@ mod tests {
     };
     use uuid::Uuid;
 
-    struct TestLog {
+    pub(super) struct TestLog {
         path: PathBuf,
         file: File,
     }
 
     impl TestLog {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let mut path = std::env::temp_dir();
             path.push(format!("ah-rest-server-{}-{}.log", name, Uuid::new_v4()));
             let file = File::create(&path).expect("create log file");
             Self { path, file }
         }
 
-        fn record(&mut self, msg: &str) {
+        pub(super) fn record(&mut self, msg: &str) {
             writeln!(self.file, "{}", msg).expect("write log line");
         }
     }
@@ -1250,6 +1354,11 @@ pub struct TomlPlatformConfig {
     /// from the environment); the serving DSN / origin / marketing root are
     /// operational config and may be set in TOML.
     pub serving_database_url: Option<String>,
+
+    /// Dedicated non-owner maintenance/JIT PostgreSQL DSN for the real hosted
+    /// plane. Production NixOS deployments inject it through the serving-only
+    /// environment file rather than rendering it into TOML.
+    pub maintenance_database_url: Option<String>,
 
     /// The canonical authenticated front-door origin (default
     /// `https://agent-harbor.com`).
@@ -1457,6 +1566,10 @@ impl ServerConfig {
             config.platform.serving_database_url = Some(url.clone());
         }
 
+        if let Some(url) = &toml.platform.maintenance_database_url {
+            config.platform.maintenance_database_url = Some(url.clone());
+        }
+
         if let Some(origin) = &toml.platform.canonical_origin {
             config.platform.canonical_origin = Some(origin.clone());
         }
@@ -1518,6 +1631,130 @@ pub enum ConfigError {
 #[cfg(test)]
 mod toml_tests {
     use super::*;
+
+    #[test]
+    fn org_context_secret_is_exact_and_redacted_from_platform_debug() {
+        let mut log = super::tests::TestLog::new(
+            "org_context_secret_is_exact_and_redacted_from_platform_debug",
+        );
+        let sentinel_hex = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        let signer = decode_org_context_signer(sentinel_hex).expect("32-byte hex signer");
+        let config = PlatformConfig {
+            org_context_signer: Some(signer),
+            ..Default::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains(sentinel_hex));
+        assert!(decode_org_context_signer("too-short").is_none());
+        assert!(decode_org_context_signer(&"00".repeat(31)).is_none());
+        assert!(decode_org_context_signer(&"00".repeat(33)).is_none());
+        log.record("validated exact key length and redacted Debug rendering");
+    }
+
+    #[test]
+    fn real_hosted_database_environment_rejects_owner_visibility_before_resolution() {
+        for variable in FORBIDDEN_HOSTED_SERVING_DATABASE_ENV {
+            let error = resolve_real_hosted_database_urls(
+                [*variable],
+                "hosted-serving-environment",
+                false,
+                Some("postgresql://request:secret@db/app".to_string()),
+                Some("postgresql://worker:secret@db/app".to_string()),
+                Some("postgresql://jit:secret@db/app".to_string()),
+            )
+            .expect_err("every owner/migration variable must be rejected");
+            assert!(error.contains(*variable));
+            assert!(!error.contains("secret"));
+        }
+        assert!(is_forbidden_hosted_serving_database_environment_name(
+            "UNEXPECTED_OWNER_DATABASE_URL"
+        ));
+        for variable in ["PGSSLKEY", "PGSSLCERT", "PGOPTIONS", "PGNEWLIBPQSETTING"] {
+            assert!(is_forbidden_hosted_serving_database_environment_name(
+                variable
+            ));
+            let error = resolve_real_hosted_database_urls(
+                [variable],
+                "hosted-serving-environment",
+                false,
+                Some("postgresql://request:secret@db/app".to_string()),
+                Some("postgresql://worker:secret@db/app".to_string()),
+                Some("postgresql://jit:secret@db/app".to_string()),
+            )
+            .expect_err("every ambient PG* variable must be rejected");
+            assert!(error.contains(variable));
+            assert!(!error.contains("secret"));
+        }
+        assert!(!is_forbidden_hosted_serving_database_environment_name(
+            "AH_SERVING_DATABASE_URL"
+        ));
+        assert!(!is_forbidden_hosted_serving_database_environment_name(
+            "AH_WORKER_DATABASE_URL"
+        ));
+        assert!(!is_forbidden_hosted_serving_database_environment_name(
+            "AH_MAINTENANCE_DATABASE_URL"
+        ));
+    }
+
+    #[test]
+    fn real_hosted_database_environment_requires_both_restricted_urls() {
+        let missing_request = resolve_real_hosted_database_urls(
+            std::iter::empty::<&str>(),
+            "hosted-serving-environment",
+            false,
+            None,
+            Some("postgresql://worker@db/app".into()),
+            Some("postgresql://jit@db/app".into()),
+        )
+        .expect_err("request DSN is mandatory");
+        assert!(missing_request.contains("AH_SERVING_DATABASE_URL"));
+
+        let missing_maintenance = resolve_real_hosted_database_urls(
+            std::iter::empty::<&str>(),
+            "hosted-serving-environment",
+            false,
+            Some("postgresql://request@db/app".into()),
+            Some("postgresql://worker@db/app".into()),
+            None,
+        )
+        .expect_err("maintenance DSN is mandatory");
+        assert!(missing_maintenance.contains("AH_MAINTENANCE_DATABASE_URL"));
+
+        let missing_worker = resolve_real_hosted_database_urls(
+            std::iter::empty::<&str>(),
+            "hosted-serving-environment",
+            false,
+            Some("postgresql://request@db/app".into()),
+            None,
+            Some("postgresql://jit@db/app".into()),
+        )
+        .expect_err("worker DSN is mandatory");
+        assert!(missing_worker.contains("AH_WORKER_DATABASE_URL"));
+
+        let configured_owner = resolve_real_hosted_database_urls(
+            std::iter::empty::<&str>(),
+            "postgresql://owner:secret@db/app",
+            false,
+            Some("postgresql://request@db/app".into()),
+            Some("postgresql://worker@db/app".into()),
+            Some("postgresql://jit@db/app".into()),
+        )
+        .expect_err("a configured PostgreSQL owner/serving DSN is forbidden");
+        assert!(configured_owner.contains("database_path"));
+        assert!(!configured_owner.contains("secret"));
+
+        let configured_restricted = resolve_real_hosted_database_urls(
+            std::iter::empty::<&str>(),
+            "hosted-serving-environment",
+            true,
+            Some("postgresql://request@db/app".into()),
+            Some("postgresql://worker@db/app".into()),
+            Some("postgresql://jit@db/app".into()),
+        )
+        .expect_err("restricted URLs must stay out of TOML too");
+        assert!(configured_restricted.contains("must not be stored in TOML"));
+    }
 
     #[test]
     fn test_load_toml_execution_config() {

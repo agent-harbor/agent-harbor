@@ -25,8 +25,9 @@ pub const AGY_STATE_SUBDIR: &str = ".gemini/antigravity-cli";
 /// Credential paths relative to `AgentLaunchConfig::home_dir`.
 ///
 /// `antigravity-oauth-token` is a JSON object of the form
-/// `{"auth_method": "...", "token": "..."}`. `config/config.json` carries the
-/// user settings that keep a projected home from re-running onboarding.
+/// `{"auth_method":"consumer","token":{"access_token":"...",...}}` (the
+/// other observed method is `gcp`). `config/config.json` carries the user
+/// settings that keep a projected home from re-running onboarding.
 pub fn credential_paths() -> Vec<PathBuf> {
     vec![
         PathBuf::from(".gemini/antigravity-cli/antigravity-oauth-token"),
@@ -69,6 +70,20 @@ impl AntiGravityAgent {
         config.home_dir.join(AGY_STATE_SUBDIR)
     }
 
+    fn session_log_file(config: &AgentLaunchConfig) -> PathBuf {
+        let session_id = config
+            .env_vars
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "AH_SESSION_ID")
+            .and_then(|(_, value)| uuid::Uuid::parse_str(value.trim()).ok())
+            .filter(|id| id.get_version() == Some(uuid::Version::Random));
+        let file_name = session_id
+            .map(|id| format!("agy-{id}.log"))
+            .unwrap_or_else(|| "agy.log".to_owned());
+        Self::antigravity_home(config).join(file_name)
+    }
+
     fn process_env(key: &str) -> Option<String> {
         std::env::var(key).ok().filter(|value| !value.trim().is_empty())
     }
@@ -91,9 +106,10 @@ impl AntiGravityAgent {
 
     /// Read and validate `antigravity-oauth-token`.
     ///
-    /// The file is `{"auth_method": "...", "token": "..."}`. A file that parses
-    /// as JSON but carries no `token` is rejected here rather than being stored
-    /// as a credential that silently fails at launch.
+    /// The file carries a recognized auth method and an OAuth token object. A
+    /// file that parses as JSON but does not carry a usable access token is
+    /// rejected here rather than being stored as a credential that silently
+    /// fails at launch.
     async fn read_oauth_token(auth_path: &Path) -> AgentResult<serde_json::Value> {
         let content = tokio::fs::read_to_string(auth_path).await.map_err(|e| {
             AgentError::CredentialCopyFailed(format!(
@@ -109,19 +125,29 @@ impl AntiGravityAgent {
             ))
         })?;
 
-        if value
-            .get("token")
-            .and_then(|t| t.as_str())
-            .is_none_or(|t| t.trim().is_empty())
-        {
+        if Self::oauth_access_token(&value).is_none() {
             return Err(AgentError::CredentialCopyFailed(format!(
-                "AntiGravity OAuth token at {:?} has no non-empty `token` field; \
+                "AntiGravity OAuth token at {:?} must use auth_method `consumer` or `gcp` \
+                 and contain a non-empty `token.access_token`; \
                  run `agy` once and sign in to populate it",
                 auth_path
             )));
         }
 
         Ok(value)
+    }
+
+    fn oauth_access_token(value: &serde_json::Value) -> Option<&str> {
+        let auth_method = value.get("auth_method")?.as_str()?;
+        if !matches!(auth_method, "consumer" | "gcp") {
+            return None;
+        }
+
+        value
+            .get("token")?
+            .get("access_token")?
+            .as_str()
+            .filter(|token| !token.trim().is_empty())
     }
 
     async fn prepare_session_home(&self, config: &AgentLaunchConfig) -> AgentResult<()> {
@@ -154,12 +180,25 @@ impl AntiGravityAgent {
         if let Err(e) = tokio::fs::create_dir_all(&gemini_cli_dir).await {
             debug!("Failed to create gemini cli settings dir: {e}");
         } else {
-            let settings_json = format!(
-                r#"{{"enableTelemetry":false,"model":"Gemini 3.5 Flash (Medium)","trustedWorkspaces":[{:?}]}}"#,
-                config.working_dir.to_string_lossy()
-            );
-            if let Err(e) =
-                tokio::fs::write(gemini_cli_dir.join("settings.json"), settings_json).await
+            // Persist the non-interactive policy in the task-scoped home so a
+            // headless tool call cannot remain waiting for an approval prompt
+            // that has no reader. Agent Harbor owns the process sandbox for the
+            // complete agent tree, so AntiGravity's additional terminal policy
+            // stays disabled rather than creating a second, conflicting policy
+            // boundary around commands.
+            let settings = serde_json::json!({
+                "enableTelemetry": false,
+                "enableTerminalSandbox": false,
+                "model": "Gemini 3.5 Flash (Medium)",
+                "toolPermission": "always-proceed",
+                "trustedWorkspaces": [config.working_dir.to_string_lossy()],
+            });
+            if let Err(e) = tokio::fs::write(
+                gemini_cli_dir.join("settings.json"),
+                serde_json::to_vec_pretty(&settings)
+                    .expect("serializing a static AntiGravity settings object cannot fail"),
+            )
+            .await
             {
                 debug!("Failed to write settings.json: {e}");
             }
@@ -244,6 +283,19 @@ impl AgentExecutor for AntiGravityAgent {
 
         let mut cmd = Command::new(&self.binary_path);
         cmd.arg("--dangerously-skip-permissions");
+        // AH already confines this entire process tree according to the selected
+        // sandbox profile. Disable AntiGravity's optional terminal containment
+        // so there is one policy owner. Its internal command transport may still
+        // use an exebox helper even when this vendor policy is disabled.
+        cmd.arg("--sandbox=false");
+
+        // The CLI otherwise prints only a generic termination message for
+        // bootstrap and tool failures. Keep its detailed native log in the
+        // task-scoped managed home so operators can diagnose a failed session
+        // without exposing or mutating the user's global AntiGravity state.
+        // Recorded launches use a session-specific name, preventing concurrent
+        // workspaces in one projected home from interleaving ownership records.
+        cmd.arg("--log-file").arg(Self::session_log_file(&config));
 
         cmd.env("HOME", &config.home_dir);
         cmd.env("USERPROFILE", &config.home_dir);
@@ -253,6 +305,11 @@ impl AgentExecutor for AntiGravityAgent {
         cmd.env("GEMINI_DIR", config.home_dir.join(".gemini"));
         cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
         cmd.current_dir(&config.working_dir);
+        // `agy` does not infer an active project or workspace from the process
+        // cwd. `--new-project` binds this isolated session to a fresh project and
+        // `--add-dir` registers its only workspace root. Without both, command
+        // tools reject every Cwd and leave headless tool calls waiting forever.
+        cmd.arg("--new-project").arg("--add-dir").arg(&config.working_dir);
 
         // Model selection is a flag, not an env var.
         if let Some(model) = config.model.as_deref().filter(|m| !m.trim().is_empty()) {
@@ -317,8 +374,7 @@ impl AgentExecutor for AntiGravityAgent {
         };
         Ok(serde_json::from_str::<serde_json::Value>(&content)
             .ok()
-            .and_then(|value| value.get("token").and_then(|t| t.as_str()).map(str::to_string))
-            .filter(|token| !token.trim().is_empty()))
+            .and_then(|value| Self::oauth_access_token(&value).map(str::to_string)))
     }
 
     async fn export_session(&self, home_dir: &Path) -> AgentResult<PathBuf> {
@@ -446,18 +502,95 @@ mod tests {
         assert_eq!(paths[1], PathBuf::from(".gemini/config/config.json"));
     }
 
-    /// A token file with no `token` field must be rejected rather than stored
-    /// as a credential that fails silently at launch time.
+    /// A token file must match the structured credential schema written by agy;
+    /// accepting the older invented string shape would provision a credential
+    /// that the real binary rejects at launch time.
     #[tokio::test]
-    async fn test_agy_rejects_oauth_token_without_token_field() {
+    async fn test_agy_validates_structured_oauth_token() {
+        let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-agents/antigravity");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "oauth-token-validation-{}-{nonce}.log",
+            std::process::id()
+        ));
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("antigravity-oauth-token");
-        tokio::fs::write(&path, r#"{"auth_method":"oauth"}"#).await.unwrap();
+        let invalid_cases = [
+            (
+                "missing-auth-method",
+                r#"{"token":{"access_token":"token"}}"#,
+            ),
+            (
+                "unknown-auth-method",
+                r#"{"auth_method":"oauth","token":{"access_token":"token"}}"#,
+            ),
+            ("missing-token", r#"{"auth_method":"consumer"}"#),
+            (
+                "string-token",
+                r#"{"auth_method":"consumer","token":"token"}"#,
+            ),
+            (
+                "missing-access-token",
+                r#"{"auth_method":"consumer","token":{"refresh_token":"refresh"}}"#,
+            ),
+            (
+                "empty-access-token",
+                r#"{"auth_method":"consumer","token":{"access_token":"  \t"}}"#,
+            ),
+        ];
+        let mut diagnostics = String::new();
+        let mut outcomes = Vec::new();
 
-        let err = AntiGravityAgent::read_oauth_token(&path).await.unwrap_err();
+        for (name, content) in invalid_cases {
+            tokio::fs::write(&path, content).await.unwrap();
+            let result = AntiGravityAgent::read_oauth_token(&path).await;
+            diagnostics.push_str(&format!("case={name} result={result:?}\n"));
+            outcomes.push((name, result));
+        }
+
+        tokio::fs::write(
+            &path,
+            r#"{"auth_method":"consumer","token":{"access_token":" valid-token ","token_type":"Bearer","refresh_token":"refresh","expiry":"2099-01-01T00:00:00Z"}}"#,
+        )
+        .await
+        .unwrap();
+        let valid = AntiGravityAgent::read_oauth_token(&path).await;
+        diagnostics.push_str(&format!("case=valid result={valid:?}\n"));
+        std::fs::write(&log_path, diagnostics).unwrap();
+
+        for (name, outcome) in outcomes {
+            let err = outcome.expect_err("invalid token must be rejected");
+            assert!(
+                err.to_string().contains("non-empty `token.access_token`"),
+                "unexpected error for {name}: {err}; log={} size={} bytes",
+                log_path.display(),
+                std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+            );
+        }
         assert!(
-            err.to_string().contains("no non-empty `token` field"),
-            "unexpected error: {err}"
+            valid.is_ok(),
+            "agy's structured token must be accepted; log={} size={} bytes",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
+        );
+        assert_eq!(
+            valid.as_ref().ok().and_then(AntiGravityAgent::oauth_access_token),
+            Some(" valid-token "),
+            "validated credential must expose its OAuth access token"
+        );
+
+        let gcp = serde_json::json!({
+            "auth_method": "gcp",
+            "token": { "access_token": "gcp-token" }
+        });
+        assert_eq!(
+            AntiGravityAgent::oauth_access_token(&gcp),
+            Some("gcp-token")
         );
     }
 
@@ -478,29 +611,31 @@ mod tests {
         );
     }
 
-    /// Headless launches must use agy's real flag (`--print`), point GEMINI_DIR
-    /// at the projected home, and carry no invented AGY_* environment.
+    /// Headless launches must use agy's real flag (`--print`), register the
+    /// session workspace, point GEMINI_DIR at the projected home, and carry no
+    /// invented AGY_* environment.
     #[tokio::test]
     async fn test_agy_prepare_launch_noninteractive() {
         let agent = AntiGravityAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
         let config = AgentLaunchConfig::new(temp_dir.path())
+            .working_dir(workspace_dir.path())
             .prompt("hello world")
-            .model("gemini-3.6-flash-medium".to_string());
+            .model("gemini-3.6-flash-medium".to_string())
+            .env("AH_SESSION_ID", "550e8400-e29b-41d4-a716-446655440000");
 
         let cmd = agent.prepare_launch(config).await.expect("prepare_launch");
         let std_cmd = cmd.as_std();
 
+        let settings_path = temp_dir.path().join(AGY_STATE_SUBDIR).join("settings.json");
+        let settings: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&settings_path).expect("read task-scoped AntiGravity settings"),
+        )
+        .expect("parse task-scoped AntiGravity settings");
+
         let args: Vec<String> =
             std_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert!(args.contains(&"--print".to_string()), "args: {args:?}");
-        assert!(args.contains(&"hello world".to_string()), "args: {args:?}");
-        assert!(args.contains(&"--model".to_string()), "args: {args:?}");
-        assert!(
-            args.contains(&"gemini-3.6-flash-medium".to_string()),
-            "args: {args:?}"
-        );
-
         let envs: std::collections::HashMap<String, Option<String>> = std_cmd
             .get_envs()
             .map(|(k, v)| {
@@ -510,14 +645,78 @@ mod tests {
                 )
             })
             .collect();
+        let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-agents/antigravity");
+        std::fs::create_dir_all(&log_dir).expect("create AntiGravity launch test log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after UNIX epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "headless-launch-{}-{unique}.log",
+            std::process::id()
+        ));
+        std::fs::write(
+            &log_path,
+            format!("args={args:#?}\nenvs={envs:#?}\nsettings={settings:#?}\n"),
+        )
+        .expect("write AntiGravity launch test log");
+        let log_context = format!("log={}", log_path.display());
+
+        assert!(args.contains(&"--print".to_string()), "{log_context}");
+        assert!(
+            args.contains(&"--sandbox=false".to_string()),
+            "AH must remain the sole process-sandbox owner; {log_context}"
+        );
+        assert!(args.contains(&"hello world".to_string()), "{log_context}");
+        assert!(args.contains(&"--model".to_string()), "{log_context}");
+        assert!(
+            args.contains(&"gemini-3.6-flash-medium".to_string()),
+            "{log_context}"
+        );
+        assert!(
+            args.contains(&"--new-project".to_string()),
+            "the isolated session must be bound to a project; {log_context}"
+        );
+        assert!(
+            args.windows(2).any(|pair| {
+                pair[0] == "--add-dir" && Path::new(&pair[1]) == workspace_dir.path()
+            }),
+            "the session workspace must be registered explicitly; {log_context}"
+        );
+        assert!(
+            args.windows(2).any(|pair| {
+                pair[0] == "--log-file"
+                    && Path::new(&pair[1])
+                        == temp_dir
+                            .path()
+                            .join(AGY_STATE_SUBDIR)
+                            .join("agy-550e8400-e29b-41d4-a716-446655440000.log")
+            }),
+            "native diagnostics must stay in the task-scoped home; {log_context}"
+        );
         assert_eq!(
             envs.get("GEMINI_DIR").cloned().flatten(),
-            Some(temp_dir.path().join(".gemini").to_string_lossy().into_owned())
+            Some(temp_dir.path().join(".gemini").to_string_lossy().into_owned()),
+            "{log_context}"
+        );
+        assert_eq!(
+            settings["toolPermission"], "always-proceed",
+            "headless agy must not wait for an unreadable approval prompt; {log_context}"
+        );
+        assert_eq!(
+            settings["enableTerminalSandbox"], false,
+            "AH must disable AntiGravity's nested terminal sandbox; {log_context}"
+        );
+        assert_eq!(
+            settings["trustedWorkspaces"],
+            serde_json::json!([workspace_dir.path().to_string_lossy()]),
+            "the trusted workspace must match the task workspace exactly; {log_context}"
         );
         for invented in ["AGY_API_KEY", "AGY_API_BASE_URL", "ANTIGRAVITY_HOME"] {
             assert!(
                 !envs.contains_key(invented),
-                "{invented} is not part of agy's environment surface"
+                "{invented} is not part of agy's environment surface; {log_context}"
             );
         }
     }

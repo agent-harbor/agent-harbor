@@ -86,6 +86,7 @@ use crate::sandbox_verification::{SandboxVerificationResult, SandboxVerifier};
 use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilities};
 use crate::test_harness::{TestEvent, TestHarness};
 
+use ah_domain_types::AgentSoftware;
 use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
 
 /// Select a host address that a slirp-backed sandbox can reach. UDP `connect`
@@ -250,11 +251,35 @@ fn verify_captured_filesystem_evidence(
     result
 }
 
-fn matrix_acp_agent_command(agent: AgentType, opencode_config_path: Option<&Path>) -> String {
+fn matrix_acp_agent_command(
+    agent: AgentType,
+    opencode_config_path: Option<&Path>,
+    proxy_base_url: &str,
+) -> String {
     if agent == AgentType::OpenCode {
         let config_path =
             opencode_config_path.expect("OpenCode matrix command requires generated config path");
         return config_gen::opencode_acp_launch_command(config_path).to_command_string();
+    }
+
+    if agent == AgentType::Codex {
+        let base_url = format!("{}/v1", proxy_base_url.trim_end_matches('/'));
+        let provider = format!(
+            "model_providers.agent_harbor={{ name = \"agent_harbor\", base_url = \"{base_url}\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}"
+        );
+        return [
+            "codex-acp".to_string(),
+            "-c".to_string(),
+            format!("openai_base_url=\"{base_url}\""),
+            "-c".to_string(),
+            provider,
+            "-c".to_string(),
+            "model_provider=\"agent_harbor\"".to_string(),
+        ]
+        .into_iter()
+        .map(|arg| shell_escape::escape(arg.into()).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
     }
 
     let args = agent.acp_args();
@@ -263,6 +288,95 @@ fn matrix_acp_agent_command(agent: AgentType, opencode_config_path: Option<&Path
     } else {
         format!("{} {}", agent.binary_name(), args.join(" "))
     }
+}
+
+/// Build a per-cell user environment for real agents launched through REST.
+///
+/// The REST path launches an `ah` wrapper before the third-party agent, so the
+/// direct launcher's command-local HOME overrides do not apply. Without these
+/// explicit executor overrides, agents can consume developer credentials and
+/// version-specific configuration from the real user home, making the matrix
+/// non-hermetic and potentially sending fixture prompts to production APIs.
+fn hermetic_real_agent_env(agent: AgentType, source_path: &Path) -> Result<Vec<(String, String)>> {
+    let home = source_path.join(".ah-test-agent-home").join(agent.binary_name());
+    let xdg_config = home.join(".config");
+    let xdg_data = home.join(".local/share");
+    std::fs::create_dir_all(&xdg_config)
+        .with_context(|| format!("create hermetic agent config home {}", xdg_config.display()))?;
+    std::fs::create_dir_all(&xdg_data)
+        .with_context(|| format!("create hermetic agent data home {}", xdg_data.display()))?;
+
+    let mut env = vec![
+        ("HOME".to_string(), home.to_string_lossy().into_owned()),
+        (
+            "USERPROFILE".to_string(),
+            home.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_CONFIG_HOME".to_string(),
+            xdg_config.to_string_lossy().into_owned(),
+        ),
+        (
+            "XDG_DATA_HOME".to_string(),
+            xdg_data.to_string_lossy().into_owned(),
+        ),
+    ];
+
+    if agent == AgentType::Codex {
+        let codex_home = home.join(".codex");
+        std::fs::create_dir_all(&codex_home)
+            .with_context(|| format!("create hermetic CODEX_HOME {}", codex_home.display()))?;
+        env.push((
+            "CODEX_HOME".to_string(),
+            codex_home.to_string_lossy().into_owned(),
+        ));
+    }
+
+    if agent == AgentType::ClaudeCode {
+        env.push((
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+            "1".to_string(),
+        ));
+        if std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
+            if let Some(path) = crate::agent_launcher::find_compatible_claude_binary() {
+                env.push((
+                    "CLAUDE_CODE_EXECUTABLE".to_string(),
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+    }
+
+    if agent == AgentType::Goose {
+        // Goose 1.28 starts an auxiliary model request to name each session.
+        // The simple-text fixture deliberately has one response, so that
+        // background request would race the actual prompt for it.
+        env.push((
+            "GOOSE_DISABLE_SESSION_NAMING".to_string(),
+            "true".to_string(),
+        ));
+        env.push((
+            "GOOSE_PROVIDER_SKIP_BACKOFF".to_string(),
+            "true".to_string(),
+        ));
+    }
+
+    Ok(env)
+}
+
+fn hermetic_antigravity_request_capture_routes(backend: &str) -> String {
+    AgentSoftware::AntiGravity
+        .provider_model()
+        .connect_redirect_hosts()
+        .iter()
+        // The scenario server is the unconditional upstream in hermetic cells.
+        // Using it only as the inference backend would leave any newly added
+        // bootstrap path pointed at Google until the proxy learned to classify
+        // that path, turning a deterministic fixture failure into a firewall
+        // timeout.
+        .map(|provider_host| format!("{}={backend}", provider_host.host))
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// Execution mode for running scenarios.
@@ -339,12 +453,13 @@ pub struct SandboxedMatrixConfig {
 
     /// Base directory for logs.
     ///
-    /// When set, each cell creates a subdirectory named after the configuration:
-    /// `{log_dir}/{agent}_{mode}_{profile}_{exec_mode}/`
+    /// When set, each invocation creates a unique run directory, then each cell
+    /// creates a subdirectory named after the configuration:
+    /// `{log_dir}/run-{uuid}/{agent}_{mode}_{profile}_{exec_mode}/`
     ///
     /// Components write debug-level logs to files within this directory:
     /// - `mock-agent.log` - Mock agent logs
-    /// - `rest-server.log` - REST server logs (captured stderr)
+    /// - `agent-runtime.log` - `ah agent start` and request-capture logs
     /// - `llm-api-proxy-requests.jsonl` - LLM API Proxy request/response logs
     ///
     /// On test failure, the log directory path is printed for debugging.
@@ -453,7 +568,7 @@ impl SandboxedMatrixConfig {
     ///
     /// When set, each matrix cell creates a subdirectory with debug-level logs:
     /// - `mock-agent.log` - Mock agent logs
-    /// - `rest-server.log` - REST server logs
+    /// - `agent-runtime.log` - `ah agent start` and request-capture logs
     /// - `llm-api-proxy-requests.jsonl` - LLM API Proxy request/response logs
     ///
     /// On test failure, the log directory path is printed for debugging.
@@ -532,7 +647,7 @@ pub struct SandboxedCellResult {
     ///
     /// When set, contains:
     /// - `mock-agent.log` - Mock agent debug logs
-    /// - `rest-server.log` - REST server logs
+    /// - `agent-runtime.log` - `ah agent start` and request-capture logs
     /// - `llm-api-proxy-requests.jsonl` - Request/response logs
     pub log_dir: Option<PathBuf>,
 }
@@ -828,6 +943,7 @@ pub async fn run_sandboxed_matrix_test(
     caps.log_capabilities();
 
     let mut results = SandboxedMatrixResults::new(config.clone());
+    let run_log_dir = config.log_dir.as_deref().map(create_matrix_run_log_dir).transpose()?;
 
     for agent in &config.agents {
         for mode in &config.working_copy_modes {
@@ -842,7 +958,7 @@ pub async fn run_sandboxed_matrix_test(
                         *exec_mode,
                         &caps,
                         &config.snapshot_preference,
-                        config.log_dir.as_deref(),
+                        run_log_dir.as_deref(),
                     )
                     .await;
 
@@ -856,6 +972,22 @@ pub async fn run_sandboxed_matrix_test(
     debug!("{}", results.detailed_report());
 
     Ok(results)
+}
+
+/// Create an invocation-specific log directory so repeated matrix runs never
+/// append current evidence to artifacts left by an earlier run.
+fn create_matrix_run_log_dir(base: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(base)
+        .with_context(|| format!("Failed to create matrix log root: {}", base.display()))?;
+
+    let run_dir = base.join(format!("run-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&run_dir).with_context(|| {
+        format!(
+            "Failed to create matrix run log directory: {}",
+            run_dir.display()
+        )
+    })?;
+    Ok(run_dir)
 }
 
 /// Run a single matrix cell.
@@ -979,8 +1111,9 @@ async fn run_matrix_cell(
     // mount because the provider discovers its control endpoint by walking up the
     // directory tree looking for `.agentfs/control`.
     //
-    // For other modes (in_place, git_worktree), we use the system's default temp
-    // directory which is faster and doesn't require special setup.
+    // For other modes (in_place, git_worktree), use a repository-owned visible
+    // temp root. The suite-level TMPDIR intentionally lives below `.aht-*`, but
+    // AntiGravity rejects any workspace with a hidden path component.
     let native_cow_provider = snapshot_preference
         .first()
         .map(String::as_str)
@@ -1621,24 +1754,17 @@ async fn run_matrix_cell(
 /// a unique name. This is essential for snapshot mode testing where directories
 /// must be within the ZFS pool or Btrfs filesystem created by `just create-test-filesystems`.
 ///
-/// When `base_path` is None, uses the system's default temp directory via
-/// `tempfile::TempDir::new()`.
+/// Names intentionally do not begin with `.`. Some real agents reject hidden
+/// directories as workspaces, including tempfile's default `.tmp*` names and
+/// the suite's hidden TMPDIR root. When `base_path` is None, use a visible,
+/// repository-owned test root instead of the process TMPDIR.
 fn create_temp_dir_in(base_path: Option<&Path>, prefix: &str) -> Result<TempDir> {
+    let visible_prefix = format!("{prefix}-");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&visible_prefix);
+
     match base_path {
         Some(base) => {
-            // Create a unique subdirectory within the test filesystem
-            let unique_name = format!(
-                "{}_{}_{}",
-                prefix,
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            );
-            let dir_path = base.join(unique_name);
-
-            // Ensure parent exists
             if !base.exists() {
                 anyhow::bail!(
                     "Test filesystem root does not exist: {}. \
@@ -1647,16 +1773,7 @@ fn create_temp_dir_in(base_path: Option<&Path>, prefix: &str) -> Result<TempDir>
                 );
             }
 
-            // Create the directory
-            std::fs::create_dir_all(&dir_path).with_context(|| {
-                format!(
-                    "Failed to create temp directory in test filesystem: {}",
-                    dir_path.display()
-                )
-            })?;
-
-            // Use TempDir::new_in to get automatic cleanup
-            tempfile::TempDir::new_in(base).with_context(|| {
+            builder.tempdir_in(base).with_context(|| {
                 format!(
                     "Failed to create TempDir in test filesystem: {}",
                     base.display()
@@ -1664,10 +1781,43 @@ fn create_temp_dir_in(base_path: Option<&Path>, prefix: &str) -> Result<TempDir>
             })
         }
         None => {
-            // Use system default temp directory
-            tempfile::TempDir::new().context("Failed to create temp directory")
+            let root = default_matrix_temp_root();
+            if has_hidden_path_component(&root) {
+                anyhow::bail!(
+                    "Default matrix temp root contains a hidden path component rejected by some \
+                     agents: {}",
+                    root.display()
+                );
+            }
+            std::fs::create_dir_all(&root).with_context(|| {
+                format!(
+                    "Failed to create default matrix temp root: {}",
+                    root.display()
+                )
+            })?;
+            builder.tempdir_in(&root).with_context(|| {
+                format!(
+                    "Failed to create TempDir in matrix temp root: {}",
+                    root.display()
+                )
+            })
         }
     }
+}
+
+fn default_matrix_temp_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("acp-client-runs-scenario must remain below the workspace root")
+        .join("target/matrix-test-workspaces")
+}
+
+fn has_hidden_path_component(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        std::path::Component::Normal(name) => name.to_string_lossy().starts_with('.'),
+        _ => false,
+    })
 }
 
 /// Get the HEAD commit hash from a git repository.
@@ -1998,7 +2148,7 @@ async fn run_scenario_via_rest_api(
     );
 
     // For real agents, we need to spawn the LLM API Proxy first
-    let (mut harness, _proxy_handle) = if agent.requires_proxy() {
+    let (mut harness, mut proxy_orchestrator) = if agent.requires_proxy() {
         info!(
             "Spawning LLM API Proxy with dynamic port for {} agent",
             agent.binary_name()
@@ -2061,7 +2211,9 @@ async fn run_scenario_via_rest_api(
         // Build agent command with ACP args. OpenCode needs its generated config
         // passed through the REST-created ACP launch command, because the spawned
         // process may run in a provisioned workspace rather than `source_path`.
-        let agent_command = matrix_acp_agent_command(agent, opencode_config_path.as_deref());
+        let proxy_base_url = format!("http://{proxy_host}:{proxy_port}");
+        let agent_command =
+            matrix_acp_agent_command(agent, opencode_config_path.as_deref(), &proxy_base_url);
 
         // Create LLM provider config pointing to the proxy.
         // This tells the REST server to configure the agent with environment variables
@@ -2082,7 +2234,9 @@ async fn run_scenario_via_rest_api(
             api_key: "test-api-key".to_string(),
             model: match agent {
                 AgentType::OpenCode => Some(config_gen::OPENCODE_TEST_MODEL_ID.to_string()),
+                AgentType::Goose => Some("gpt-4o".to_string()),
                 AgentType::Grok => Some(config_gen::GROK_TEST_MODEL_ID.to_string()),
+                AgentType::AntiGravity => Some("agent-harbor-test".to_string()),
                 _ => None,
             },
         };
@@ -2096,6 +2250,45 @@ async fn run_scenario_via_rest_api(
             .working_copy_mode(working_copy_mode)
             .snapshot_preference(snapshot_preference.to_vec())
             .llm_provider(llm_provider_config);
+
+        for (name, value) in hermetic_real_agent_env(agent, source_path)? {
+            builder = builder.agent_env_override(name, value);
+        }
+
+        // Keep the concrete software identity even when the session supplies
+        // an ACP launch command. AgentExecutor still selects the ACP bridge
+        // from that command, while the REST executor needs the real software
+        // type to publish its provider-specific environment contract (for
+        // example ANTHROPIC_BASE_URL for Claude and OPENAI_HOST for Goose).
+        builder = builder.agent_software(
+            AgentSoftware::try_from(agent)
+                .map_err(anyhow::Error::msg)
+                .context("map matrix agent to production software")?,
+        );
+        if agent == AgentType::AntiGravity {
+            let backend = format!("http://{proxy_host}:{proxy_port}");
+            let request_capture_proxy =
+                crate::workspace_binaries::resolve_or_build_binary("llm-api-proxy")
+                    .context("resolve workspace llm-api-proxy for AntiGravity REST capture")?;
+            builder = builder
+                .agent_env_override("AH_REQUEST_CAPTURE", "required")
+                .agent_env_override("AH_REQUEST_CAPTURE_BACKEND", &backend)
+                .agent_env_override(
+                    "AH_REQUEST_CAPTURE_ROUTES",
+                    hermetic_antigravity_request_capture_routes(&backend),
+                )
+                .agent_env_override("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443")
+                .agent_env_override(
+                    "AH_LLM_API_PROXY_BIN",
+                    request_capture_proxy.to_string_lossy().into_owned(),
+                );
+            if let Some(dir) = log_dir {
+                builder = builder.agent_env_override(
+                    "AH_REQUEST_CAPTURE_OUT_DIR",
+                    dir.to_string_lossy().into_owned(),
+                );
+            }
+        }
 
         // Add commit hash for workspace provisioning (required by TaskExecutor)
         if let Some(hash) = commit_hash {
@@ -2120,7 +2313,10 @@ async fn run_scenario_via_rest_api(
             .build()
             .await
             .context("Failed to build REST task harness for real agent")?;
-        (harness, Some(proxy))
+        // Keep the orchestrator alive so it remains the sole lifecycle owner
+        // and can perform its asynchronous process cleanup after REST stops.
+        drop(proxy);
+        (harness, Some(orchestrator))
     } else {
         // MockAgent: use simulation mode (no proxy needed)
         info!("Using simulation mode with mock-agent");
@@ -2155,7 +2351,7 @@ async fn run_scenario_via_rest_api(
         }
 
         let harness = builder.build().await.context("Failed to build REST task harness")?;
-        (harness, None::<crate::proxy_handle::ProxyHandle>)
+        (harness, None::<TestOrchestrator>)
     };
 
     // Use send_prompt which internally:
@@ -2198,7 +2394,21 @@ async fn run_scenario_via_rest_api(
     // starts. The executor owns cleanup tokens for locally provisioned
     // workspaces and releases them on this explicit stop; evidence captured at
     // the task-completion boundary remains available for content assertions.
-    let shutdown_result = harness.shutdown_runtime().await;
+    let rest_shutdown_result = harness.shutdown_runtime().await;
+    let proxy_shutdown_result = match proxy_orchestrator.as_mut() {
+        Some(orchestrator) => {
+            orchestrator.cleanup().await.context("Failed to shut down REST scenario proxy")
+        }
+        None => Ok(()),
+    };
+    let shutdown_result = match (rest_shutdown_result, proxy_shutdown_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(rest_error), Ok(())) => Err(rest_error),
+        (Ok(()), Err(proxy_error)) => Err(proxy_error),
+        (Err(rest_error), Err(proxy_error)) => Err(rest_error).context(format!(
+            "REST harness shutdown failed and proxy cleanup also failed: {proxy_error:#}"
+        )),
+    };
     let (events, effective_workspace, captured_fs_evidence) =
         match (execution_result, shutdown_result) {
             (Ok(result), Ok(())) => result,
@@ -2540,17 +2750,269 @@ mod tests {
         assert!(!config.sandbox_profiles.is_empty());
     }
 
+    #[test]
+    fn matrix_temp_dirs_use_visible_names_and_cleanup() {
+        let log_path = unique_sandbox_matrix_test_log("matrix-visible-temp-dirs");
+        let default_dir =
+            create_temp_dir_in(None, "source").expect("create default matrix tempdir");
+        let default_name = default_dir
+            .path()
+            .file_name()
+            .expect("default matrix tempdir has a file name")
+            .to_string_lossy()
+            .into_owned();
+        let default_root = default_matrix_temp_root();
+
+        let base = tempfile::Builder::new()
+            .prefix("matrix-base-")
+            .tempdir()
+            .expect("create explicit matrix temp root");
+        let explicit_dir = create_temp_dir_in(Some(base.path()), "workspace")
+            .expect("create nested matrix tempdir");
+        let explicit_path = explicit_dir.path().to_path_buf();
+        let explicit_name = explicit_path
+            .file_name()
+            .expect("nested matrix tempdir has a file name")
+            .to_string_lossy()
+            .into_owned();
+        drop(explicit_dir);
+        let remaining_entries = std::fs::read_dir(base.path())
+            .expect("read explicit matrix temp root")
+            .collect::<std::io::Result<Vec<_>>>()
+            .expect("collect explicit matrix temp root entries");
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "default_root={}\ndefault={}\ndefault_has_hidden_component={}\nexplicit={}\nexplicit_exists_after_drop={}\nremaining_entries={}\n",
+                default_root.display(),
+                default_dir.path().display(),
+                has_hidden_path_component(default_dir.path()),
+                explicit_path.display(),
+                explicit_path.exists(),
+                remaining_entries.len()
+            ),
+        )
+        .expect("write visible matrix tempdir regression log");
+        let log_hint = sandbox_matrix_log_hint(&log_path);
+
+        assert!(
+            default_name.starts_with("source-") && !default_name.starts_with('.'),
+            "default matrix tempdir must have an agent-visible name; log={log_hint}"
+        );
+        assert!(
+            default_dir.path().starts_with(&default_root)
+                && !has_hidden_path_component(default_dir.path()),
+            "default matrix tempdir must avoid the suite's hidden TMPDIR; log={log_hint}"
+        );
+        assert!(
+            explicit_name.starts_with("workspace-") && !explicit_name.starts_with('.'),
+            "nested matrix tempdir must have an agent-visible name; log={log_hint}"
+        );
+        assert!(
+            !explicit_path.exists(),
+            "nested matrix tempdir must be removed on drop; log={log_hint}"
+        );
+        assert!(
+            remaining_entries.is_empty(),
+            "matrix tempdir creation must not leak an unused sibling; log={log_hint}"
+        );
+    }
+
+    #[test]
+    fn matrix_log_runs_are_unique_per_invocation() {
+        let log_path = unique_sandbox_matrix_test_log("matrix-unique-run-logs");
+        let base = tempfile::tempdir().expect("create matrix log root");
+        let first = create_matrix_run_log_dir(base.path()).expect("create first matrix run log");
+        let second = create_matrix_run_log_dir(base.path()).expect("create second matrix run log");
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "base={}\nfirst={}\nsecond={}\n",
+                base.path().display(),
+                first.display(),
+                second.display()
+            ),
+        )
+        .expect("write unique matrix run log regression output");
+        let log_hint = sandbox_matrix_log_hint(&log_path);
+
+        assert_ne!(
+            first, second,
+            "matrix invocations must not reuse logs; log={log_hint}"
+        );
+        assert!(
+            first.is_dir(),
+            "first matrix log directory is missing; log={log_hint}"
+        );
+        assert!(
+            second.is_dir(),
+            "second matrix log directory is missing; log={log_hint}"
+        );
+        assert!(
+            first.file_name().is_some_and(|name| name.to_string_lossy().starts_with("run-")),
+            "matrix run log directory must expose its invocation boundary; log={log_hint}"
+        );
+    }
+
+    #[test]
+    fn matrix_log_setup_fails_closed() {
+        let log_path = unique_sandbox_matrix_test_log("matrix-log-setup-fails-closed");
+        let fixture = tempfile::tempdir().expect("create matrix log fixture");
+        let invalid_root = fixture.path().join("not-a-directory");
+        std::fs::write(&invalid_root, b"occupied by a regular file")
+            .expect("create invalid matrix log root");
+
+        let result = create_matrix_run_log_dir(&invalid_root);
+        std::fs::write(
+            &log_path,
+            format!(
+                "invalid_root={}\nresult={result:?}\n",
+                invalid_root.display()
+            ),
+        )
+        .expect("write fail-closed matrix log regression output");
+        assert!(
+            result.is_err(),
+            "matrix execution must not continue without its requested evidence directory; log={}",
+            sandbox_matrix_log_hint(&log_path)
+        );
+    }
+
     /// Test OpenCode matrix command propagates generated config through REST.
     #[test]
     fn test_matrix_opencode_command_includes_generated_config() {
+        let log_path = unique_sandbox_matrix_test_log("rest-opencode-generated-config");
         let config_path = Path::new("/tmp/opencode-matrix.jsonc");
-        let command = matrix_acp_agent_command(AgentType::OpenCode, Some(config_path));
+        let command =
+            matrix_acp_agent_command(AgentType::OpenCode, Some(config_path), "http://127.0.0.1:1");
+        std::fs::write(&log_path, format!("command={command}\n"))
+            .expect("write OpenCode command regression log");
+        let log_hint = sandbox_matrix_log_hint(&log_path);
 
-        assert!(command.contains("OPENCODE_CONFIG=/tmp/opencode-matrix.jsonc"));
-        assert!(command.contains("OPENCODE_DISABLE_PROJECT_CONFIG=true"));
-        assert!(command.contains("OPENCODE_DISABLE_MODELS_FETCH=true"));
-        assert!(command.contains("OPENCODE_DISABLE_DEFAULT_PLUGINS=true"));
-        assert!(command.contains("opencode-local acp"));
+        assert!(
+            command.contains("OPENCODE_CONFIG=/tmp/opencode-matrix.jsonc"),
+            "log={log_hint}"
+        );
+        assert!(
+            command.contains("OPENCODE_DISABLE_PROJECT_CONFIG=true"),
+            "log={log_hint}"
+        );
+        assert!(
+            command.contains("OPENCODE_DISABLE_MODELS_FETCH=true"),
+            "log={log_hint}"
+        );
+        assert!(
+            command.contains("OPENCODE_DISABLE_DEFAULT_PLUGINS=true"),
+            "log={log_hint}"
+        );
+        assert!(command.contains("opencode-local acp"), "log={log_hint}");
+    }
+
+    #[test]
+    fn rest_codex_command_pins_the_fixture_provider() {
+        let log_path = unique_sandbox_matrix_test_log("rest-codex-fixture-provider");
+        let command = matrix_acp_agent_command(AgentType::Codex, None, "http://127.0.0.1:43123");
+        let parsed = ah_domain_types::AcpLaunchCommand::from_command_string(&command)
+            .expect("parse generated Codex ACP command");
+        std::fs::write(&log_path, format!("command={command}\nparsed={parsed:?}\n"))
+            .expect("write Codex command regression log");
+        let log_hint = sandbox_matrix_log_hint(&log_path);
+
+        assert_eq!(parsed.binary, PathBuf::from("codex-acp"), "log={log_hint}");
+        assert!(
+            parsed
+                .args
+                .iter()
+                .any(|arg| arg == "openai_base_url=\"http://127.0.0.1:43123/v1\""),
+            "Codex command omitted the fixture base URL; log={log_hint}"
+        );
+        assert!(
+            parsed.args.iter().any(|arg| {
+                arg.contains("model_providers.agent_harbor=")
+                    && arg.contains("http://127.0.0.1:43123/v1")
+                    && arg.contains("wire_api = \"responses\"")
+            }),
+            "Codex command omitted the custom fixture provider; log={log_hint}"
+        );
+        assert!(
+            parsed.args.iter().any(|arg| arg == "model_provider=\"agent_harbor\""),
+            "Codex command did not select the fixture provider; log={log_hint}"
+        );
+    }
+
+    #[test]
+    fn rest_real_agents_use_hermetic_user_configuration() {
+        let log_path = unique_sandbox_matrix_test_log("rest-real-agent-hermetic-home");
+        let source = tempfile::tempdir().expect("create hermetic agent source");
+        let codex = hermetic_real_agent_env(AgentType::Codex, source.path())
+            .expect("build Codex environment");
+        let goose = hermetic_real_agent_env(AgentType::Goose, source.path())
+            .expect("build Goose environment");
+        let codex = codex.into_iter().collect::<std::collections::HashMap<_, _>>();
+        let goose = goose.into_iter().collect::<std::collections::HashMap<_, _>>();
+
+        std::fs::write(&log_path, format!("codex={codex:?}\ngoose={goose:?}\n"))
+            .expect("write hermetic environment regression log");
+        let log_hint = sandbox_matrix_log_hint(&log_path);
+        let real_home = std::env::var("HOME").unwrap_or_default();
+
+        for (agent, env) in [("Codex", &codex), ("Goose", &goose)] {
+            for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+                let value = env
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{agent} is missing {key}; log={log_hint}"));
+                assert!(
+                    value.starts_with(source.path().to_string_lossy().as_ref()),
+                    "{agent} {key} escaped the per-cell source: {value}; log={log_hint}"
+                );
+                assert_ne!(
+                    value, &real_home,
+                    "{agent} inherited the developer home; log={log_hint}"
+                );
+            }
+        }
+
+        let codex_home = PathBuf::from(codex.get("CODEX_HOME").expect("Codex has CODEX_HOME"));
+        assert!(
+            codex_home.is_dir(),
+            "CODEX_HOME must exist before launch; log={log_hint}"
+        );
+        assert!(
+            !goose.contains_key("CODEX_HOME"),
+            "Goose must not receive Codex-specific state; log={log_hint}"
+        );
+        assert_eq!(
+            goose.get("GOOSE_DISABLE_SESSION_NAMING").map(String::as_str),
+            Some("true"),
+            "Goose fixture must reserve its single response for the prompt; log={log_hint}"
+        );
+    }
+
+    #[test]
+    fn antigravity_hermetic_routes_cover_auth_inference_and_unleash() {
+        let log_path = unique_sandbox_matrix_test_log("antigravity-hermetic-routes");
+        let routes = hermetic_antigravity_request_capture_routes("http://192.0.2.10:18081");
+        std::fs::write(&log_path, format!("{routes}\n")).expect("write route regression log");
+
+        for host in [
+            "cloudcode-pa.googleapis.com",
+            "antigravity-unleash.goog",
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+        ] {
+            assert!(
+                routes.contains(&format!("{host}=http://192.0.2.10:18081")),
+                "missing hermetic route for {host}; log={}",
+                sandbox_matrix_log_hint(&log_path)
+            );
+        }
+        assert!(
+            !routes.contains("https://"),
+            "hermetic routes must not retain a production upstream; routes={routes}; log={}",
+            sandbox_matrix_log_hint(&log_path)
+        );
     }
 
     /// Test cell count calculation.

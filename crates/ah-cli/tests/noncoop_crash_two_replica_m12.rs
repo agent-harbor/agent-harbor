@@ -49,7 +49,10 @@
 //!    store; binding an in-container replica's OWN crash-recovery loop to that
 //!    shared Postgres is a product change (the daemon runtime's loop is
 //!    sqlite-per-replica by design — see `crates/ah-cli/src/daemon/runtime.rs`) and
-//!    is documented, not wired here.
+//!    is documented, not wired here. The two backbone gates use a cross-process
+//!    file lock because a production reconcile pass scans every active lease in
+//!    the deployment; unique row ids cannot isolate concurrent nextest processes
+//!    that intentionally share one ephemeral Postgres database.
 //!
 //! Respects `AH_TEST_RESOURCE_GUARD=1`: when set, the live rung is skipped even
 //! if `AH_M12_RUN_LIVE=1`, so a resource-guarded CI shard never boots a VM.
@@ -624,6 +627,7 @@ async fn run_live_two_replica_cell(gate: &str) -> Result<bool, String> {
 /// stale by BOTH the real `ExecutorEpochStore` (server level) AND the real
 /// `SessionEpochStore` (session level) — no split-brain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::file_serial(noncoop_crash_two_replica_m12)]
 async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
     // The backbone runs against REAL Postgres when DATABASE_URL names one (the
     // "HA-Postgres" half of the §9 cell), else in-memory sqlite. All DB-keyed ids
@@ -806,6 +810,7 @@ async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
 /// an agent that re-heartbeats within the salvage window is re-adopted (renewed,
 /// NOT reaped) while one still unreachable past it is recovered (reaped + fenced).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::file_serial(noncoop_crash_two_replica_m12)]
 async fn e2e_noncoop_crash_salvages_reconnecting_agents_live_cell() {
     let db = open_db().await;
     let pool: AnyPool = db.pool().clone();

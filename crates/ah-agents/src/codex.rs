@@ -1310,8 +1310,11 @@ impl AgentExecutor for CodexAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Codex CLI version");
 
-        let output =
-            crate::binary_resolver::agent_command(&self.binary_path).arg("--version").output().await.map_err(|e| {
+        let output = crate::binary_resolver::agent_command(&self.binary_path)
+            .arg("--version")
+            .output()
+            .await
+            .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {

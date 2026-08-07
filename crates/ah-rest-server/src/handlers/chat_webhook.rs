@@ -507,7 +507,7 @@ async fn handle_slack_block_actions(
             .unwrap_or_else(|_| format!("D_PLACEHOLDER_{user_id}"));
 
         if let Err(err) = state
-            .chat_bindings
+            .background_chat_bindings
             .upsert(
                 "slack",
                 &user_id,
@@ -638,7 +638,7 @@ async fn handle_slack_ah_room_bind(
 
     // Insert the binding row.
     if let Err(err) = state
-        .chat_room_bindings
+        .background_chat_room_bindings
         .upsert(
             "slack",
             channel_id,
@@ -1342,20 +1342,21 @@ async fn handle_github_flow_b_open_picker(
     // adapter binds users by login since the numeric id isn't carried
     // on the comment payload).  We also try the canonical numeric-id
     // fallback by checking both shapes.
-    let user_binding = match state.chat_bindings.get_active("github", &event.commenter).await {
-        Ok(Some(b)) if b.is_active() => Some(b),
-        Ok(_) => {
-            // Also try matching on `platform_chat_id == commenter`
-            // (where the OAuth path stored the login).  Look up by
-            // scanning the listing for the channel_type — the install's
-            // org_id is the authoritative scope here.
-            None
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "chat_webhook/github: chat_bindings lookup failed");
-            None
-        }
-    };
+    let user_binding =
+        match state.background_chat_bindings.get_active("github", &event.commenter).await {
+            Ok(Some(b)) if b.is_active() => Some(b),
+            Ok(_) => {
+                // Also try matching on `platform_chat_id == commenter`
+                // (where the OAuth path stored the login).  Look up by
+                // scanning the listing for the channel_type — the install's
+                // org_id is the authoritative scope here.
+                None
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "chat_webhook/github: chat_bindings lookup failed");
+                None
+            }
+        };
     let Some(binding) = user_binding else {
         let _ = post_github_comment_reply(
             &client,
@@ -2124,14 +2125,15 @@ async fn handle_gitlab_flow_b_open_picker(
     }
 
     let commenter_id_str = event.commenter_id.to_string();
-    let user_binding = match state.chat_bindings.get_active("gitlab", &commenter_id_str).await {
-        Ok(Some(b)) if b.is_active() => Some(b),
-        Ok(_) => None,
-        Err(err) => {
-            tracing::warn!(error = %err, "chat_webhook/gitlab: chat_bindings lookup failed");
-            None
-        }
-    };
+    let user_binding =
+        match state.background_chat_bindings.get_active("gitlab", &commenter_id_str).await {
+            Ok(Some(b)) if b.is_active() => Some(b),
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "chat_webhook/gitlab: chat_bindings lookup failed");
+                None
+            }
+        };
     let Some(binding) = user_binding else {
         let _ = post_gitlab_note_reply(
             &client,
@@ -2698,14 +2700,15 @@ async fn handle_linear_flow_b_open_picker(
         return ok_empty_json();
     }
 
-    let user_binding = match state.chat_bindings.get_active("linear", &event.actor_id).await {
-        Ok(Some(b)) if b.is_active() => Some(b),
-        Ok(_) => None,
-        Err(err) => {
-            tracing::warn!(error = %err, "chat_webhook/linear: chat_bindings lookup failed");
-            None
-        }
-    };
+    let user_binding =
+        match state.background_chat_bindings.get_active("linear", &event.actor_id).await {
+            Ok(Some(b)) if b.is_active() => Some(b),
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "chat_webhook/linear: chat_bindings lookup failed");
+                None
+            }
+        };
     let Some(binding) = user_binding else {
         let _ = post_linear_comment_reply(
             &client,

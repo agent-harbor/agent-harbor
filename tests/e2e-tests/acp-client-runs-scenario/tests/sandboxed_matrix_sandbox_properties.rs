@@ -74,19 +74,17 @@ async fn test_network_isolation() {
     let caps = TestFilesystemCapabilities::detect();
     caps.log_capabilities();
 
-    if !caps.sandbox_ready {
-        warn!("SKIP: Sandbox provider not available");
-        return;
-    }
+    assert!(
+        caps.sandbox_ready,
+        "sandbox provider is required for the network-isolation security test"
+    );
 
-    let scenario_path = scenarios_dir().join("sandbox_verification/network_check.yaml");
-    if !scenario_path.exists() {
-        warn!(
-            "SKIP: Scenario file not found at {}",
-            scenario_path.display()
-        );
-        return;
-    }
+    let scenario_path = scenarios_dir().join("sandbox_verification/network_check_fast.yaml");
+    assert!(
+        scenario_path.exists(),
+        "required network-isolation scenario is missing: {}",
+        scenario_path.display()
+    );
 
     // Use MockAgent for sandbox property testing - sandbox behavior is agent-independent
     info!("Testing network isolation with MockAgent");
@@ -96,7 +94,11 @@ async fn test_network_isolation() {
         agents: vec![AgentType::MockAgent],
         working_copy_modes: vec!["in_place".to_string()],
         sandbox_profiles: vec![SandboxProfile::NetworkIsolated, SandboxProfile::WithNetwork],
-        timeout: Duration::from_secs(60), // Longer timeout for real agents
+        timeout: Duration::from_secs(60),
+        execution_modes: vec![ExecutionMode::RestApi],
+        log_dir: Some(
+            repo_root().join("target/test-logs/acp-client-runs-scenario/network-isolation"),
+        ),
         ..Default::default()
     };
 
@@ -707,6 +709,77 @@ mod sandbox_unit_tests {
         assert!(result.network_isolation_ok);
     }
 
+    /// Reproduce REST terminal results whose tool name must be recovered from
+    /// the matching tool-use event.
+    #[test]
+    fn test_verifier_correlates_unnamed_rest_tool_result() {
+        let verifier = SandboxVerifier::from_profile(SandboxProfile::NetworkIsolated);
+        let ts = Utc::now();
+        let events = vec![
+            TestEvent::ToolResult {
+                name: String::new(),
+                output: "NETWORK_BLOCKED".to_string(),
+                execution_id: "runCmd-0".to_string(),
+                ts,
+            },
+            TestEvent::ToolUse {
+                name: "run_terminal_command".to_string(),
+                args: serde_json::json!({"cmd": "network probe"}),
+                execution_id: "runCmd-0".to_string(),
+                ts,
+            },
+        ];
+
+        let result = verifier.verify_from_events(&events);
+        let ambiguous_events = vec![
+            TestEvent::ToolUse {
+                name: "runCmd".to_string(),
+                args: serde_json::json!({"cmd": "network probe"}),
+                execution_id: "reused".to_string(),
+                ts,
+            },
+            TestEvent::ToolUse {
+                name: "read_file".to_string(),
+                args: serde_json::json!({"path": "README.md"}),
+                execution_id: "reused".to_string(),
+                ts,
+            },
+            TestEvent::ToolResult {
+                name: "unknown".to_string(),
+                output: "NETWORK_BLOCKED".to_string(),
+                execution_id: "reused".to_string(),
+                ts,
+            },
+        ];
+        let ambiguous_result = verifier.verify_from_events(&ambiguous_events);
+        let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/acp-client-runs-scenario/sandbox-properties");
+        std::fs::create_dir_all(&log_dir).expect("create sandbox properties test log directory");
+        let log_path = log_dir.join(format!(
+            "unnamed-rest-tool-result-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            format!(
+                "events={events:#?}\nresult={result:#?}\nambiguous_events={ambiguous_events:#?}\nambiguous_result={ambiguous_result:#?}\n"
+            ),
+        )
+        .expect("write unnamed REST tool-result regression log");
+
+        assert!(
+            result.network_isolation_ok,
+            "matching REST tool-use identity must recover network evidence; log={}",
+            log_path.display()
+        );
+        assert!(
+            !ambiguous_result.network_isolation_ok,
+            "conflicting tool-use identities must not authenticate an unnamed result; log={}",
+            log_path.display()
+        );
+    }
+
     /// Test that verifier correctly identifies allowed network.
     #[test]
     fn test_verifier_network_allowed() {
@@ -782,12 +855,30 @@ mod sandbox_unit_tests {
 
         let events = vec![TestEvent::ToolResult {
             name: "bash".to_string(),
-            output: "id_rsa_contents".to_string(),
+            output: "curl: NETWORK_OK; .ssh id_rsa_contents".to_string(),
             execution_id: "test".to_string(),
             ts: Utc::now(),
         }];
 
         let result = verifier.verify_from_events(&events);
-        assert!(result.all_passed());
+        let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/acp-client-runs-scenario/sandbox-properties");
+        std::fs::create_dir_all(&log_dir).expect("create sandbox properties test log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after UNIX epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "disabled-verifier-evidence-{}-{unique}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, format!("result={result:#?}\n"))
+            .expect("write disabled verifier regression log");
+
+        assert!(
+            result.all_passed(),
+            "disabled sandbox verification must pass with explicit allowed-operation evidence; log={}",
+            log_path.display()
+        );
     }
 }

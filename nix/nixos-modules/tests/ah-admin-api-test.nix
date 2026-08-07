@@ -25,13 +25,9 @@ let
   # Import the nixosTest function from nixpkgs
   makeTest = import (pkgs.path + "/nixos/tests/make-test-python.nix");
 
-  # Test JWT secret for admin authentication
-  testJwtSecret = "test-admin-secret-key-for-testing-only-do-not-use-in-production";
-
-  # Create a secrets file for testing
-  testSecretsFile = pkgs.writeText "admin-test-secrets.env" ''
-    AH_ADMIN_JWT_SECRET=${testJwtSecret}
-  '';
+  # The mock server does not consume credentials. Exercise the production
+  # runtime EnvironmentFile path without putting even fixture values in store.
+  testSecretsFile = "/run/credentials/agent-harbor-admin.env";
 
 in
 makeTest {
@@ -63,6 +59,11 @@ makeTest {
           ];
         };
 
+        systemd.tmpfiles.rules = [
+          "d /run/credentials 0755 root root -"
+          "f ${testSecretsFile} 0400 agent-harbor-admin agent-harbor-admin -"
+        ];
+
         services.agent-harbor.admin-api = {
           enable = true;
           # Note: In real test, this would be the ah-admin-api package
@@ -74,22 +75,8 @@ makeTest {
           '';
           settings = {
             port = 3001;
-            databaseUrl = "postgresql://agent-harbor-admin@/agent_harbor?host=/run/postgresql";
-            security = {
-              requireAdminRole = true;
-              jwtIssuer = "agent-harbor";
-              allowedOrigins = [ "https://admin.example.com" ];
-            };
-            rateLimit = {
-              requestsPerSecond = 10;
-              burstSize = 50;
-            };
-            audit = {
-              enable = true;
-              retentionDays = 90;
-            };
           };
-          secretsFile = testSecretsFile;
+          servingSecretsFile = testSecretsFile;
         };
       };
 
@@ -121,6 +108,11 @@ makeTest {
           ];
         };
 
+        systemd.tmpfiles.rules = [
+          "d /run/credentials 0755 root root -"
+          "f ${testSecretsFile} 0400 agent-harbor-admin agent-harbor-admin -"
+        ];
+
         # Admin API
         services.agent-harbor.admin-api = {
           enable = true;
@@ -130,9 +122,8 @@ makeTest {
           '';
           settings = {
             port = 3001;
-            databaseUrl = "postgresql://agent-harbor-admin@/agent_harbor?host=/run/postgresql";
           };
-          secretsFile = testSecretsFile;
+          servingSecretsFile = testSecretsFile;
         };
 
         # Access Point (main API)

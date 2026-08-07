@@ -11,10 +11,7 @@ use crate::starting_point_image_launcher::{
     ProviderNativeImageLaunchHandoff, ProviderNativeImageLaunchOutcome,
     ProviderNativeImageLaunchRequest, ProviderNativeImageLauncher,
 };
-use ah_agents::{
-    CommandTraceBridge, CommandTraceBridgeConfig,
-    session_watchers::{SessionEntryType, SessionFileEvent, SessionFileWatcher},
-};
+use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
 use ah_command_trace_proto::messages::{
     CommandChunk as ProtoCommandChunk, CommandEnd as ProtoCommandEnd,
     CommandStart as ProtoCommandStart, FileWrite as ProtoFileWrite,
@@ -69,13 +66,8 @@ use tracing::{debug, error, info, warn};
 use uuid;
 
 const OPENCODE_REST_PROVIDER_ID: &str = "agent-harbor";
-const NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS: usize = 16 * 1024;
 const REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const REMOTE_REST_HANDOFF_CLEANUP_COMPLETED_KIND: &str = "remote_rest_handoff_cleanup_completed";
-const NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
-const NATIVE_SESSION_WATCHER_JOIN_TIMEOUT: Duration = Duration::from_secs(25);
-const NATIVE_SESSION_ROOT_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const NATIVE_SESSION_WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 async fn abort_and_join_agent_process_task(
     session_id: &str,
@@ -222,6 +214,10 @@ struct ProvisionedWorkspaceCleanup {
     exec_path: PathBuf,
     cleanup_token: String,
     provider: String,
+    /// Cache root used by providers whose cleanup token resolves paths relative
+    /// to process configuration. AntiGravity needs this to retain the visible
+    /// worktree root selected during provisioning.
+    workspace_cache_home: Option<PathBuf>,
 }
 
 impl ProvisionedWorkspaceCleanup {
@@ -230,6 +226,7 @@ impl ProvisionedWorkspaceCleanup {
             exec_path: output.exec_path.clone(),
             cleanup_token: cleanup_token.clone(),
             provider: output.provider.clone(),
+            workspace_cache_home: None,
         })
     }
 }
@@ -996,10 +993,6 @@ pub struct TaskExecutor {
     /// Cleanup ownership returned by local workspace provisioning, retained
     /// until an explicit stop/cancel releases the task's isolated workspace.
     provisioned_workspace_cleanups: Arc<Mutex<HashMap<String, ProvisionedWorkspaceCleanup>>>,
-    /// Native session-file importers keyed by the agent session they enrich.
-    /// Cleanup awaits these before publishing the terminal session status so a
-    /// completed session's history cannot omit the agent's final tool events.
-    session_file_watcher_tasks: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     max_concurrent_tasks: usize,
     /// The starting point provider for workspace provisioning and snapshot management.
     /// This replaces the old SnapshotCache and provides a unified API for creating,
@@ -1067,8 +1060,8 @@ pub struct TaskExecutor {
     expected_events_socket_path: Option<PathBuf>,
     /// Environment variables injected into spawned agent processes.
     ///
-    /// Native session-file watchers consult the same overrides so per-test
-    /// agent homes can be resolved without reading process-global environment.
+    /// Workspace provisioning and the launched recorder/agent process receive
+    /// the same task-scoped overrides.
     agent_env_overrides: Vec<(String, String)>,
     /// Whether the proxy -> AHR tool-event bridge is enabled
     /// (Agent-Test-Matrix-Completion M4).
@@ -1078,7 +1071,7 @@ pub struct TaskExecutor {
     /// proxy-observed tool calls, and — at session end, only when no
     /// authoritative source already wrote tool events — mirrors them into the
     /// AHR as `ToolUse` events. This is the sole tool-boundary source for a
-    /// non-ACP agent with no native session-file watcher (gemini/qwen/copilot).
+    /// non-ACP agent with no recorder-supported native source (gemini/qwen/copilot).
     enable_proxy_ahr_tool_bridge: bool,
     /// Proxy-observed tool calls buffered per session, keyed by session ID.
     ///
@@ -1187,7 +1180,6 @@ impl TaskExecutor {
             session_store,
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
             provisioned_workspace_cleanups: Arc::new(Mutex::new(HashMap::new())),
-            session_file_watcher_tasks: Arc::new(Mutex::new(HashMap::new())),
             max_concurrent_tasks: 5, // Default max concurrent tasks
             starting_point_provider,
             launch_layer4_build_service: None,
@@ -1235,13 +1227,13 @@ impl TaskExecutor {
     }
 
     /// Enable the proxy -> AHR tool-event bridge for a non-ACP agent that has
-    /// no native session-file watcher (Agent-Test-Matrix-Completion M4).
+    /// no recorder-supported native source (Agent-Test-Matrix-Completion M4).
     ///
     /// When `socket_path` is `Some`, the executor connects to the LLM proxy's
     /// expected-events notification socket for every session and, at session
     /// end, mirrors the proxy-observed tool calls into the AHR — but only when
-    /// no authoritative source (ACP bridge / native session-file watcher) has
-    /// already written tool events, so ACP and native-file agents are left
+    /// no authoritative source (ACP bridge / recorder-owned native ingestion) has
+    /// already written tool events, so agents with native recordings are left
     /// untouched (no double-emit). `None` leaves the bridge disabled (the
     /// default), so production and unrelated tests are unaffected.
     pub fn with_expected_events_bridge(mut self, socket_path: Option<PathBuf>) -> Self {
@@ -1337,7 +1329,6 @@ impl TaskExecutor {
             session_store: Arc::clone(&self.session_store),
             running_tasks: Arc::clone(&self.running_tasks),
             provisioned_workspace_cleanups: Arc::clone(&self.provisioned_workspace_cleanups),
-            session_file_watcher_tasks: Arc::clone(&self.session_file_watcher_tasks),
             max_concurrent_tasks: self.max_concurrent_tasks,
             starting_point_provider: Arc::clone(&self.starting_point_provider),
             launch_layer4_build_service: self.launch_layer4_build_service.clone(),
@@ -2988,7 +2979,6 @@ impl TaskExecutor {
                 .await?;
         }
 
-        let session_file_env = env_vars.clone();
         let handle = self
             .agent_executor
             .spawn_agent_process_with_env(
@@ -3012,27 +3002,10 @@ impl TaskExecutor {
         // Store the running task handle
         self.running_tasks.write().await.insert(session_id.to_string(), handle);
 
-        // Start session file watcher alongside the agent.
-        // This watches the agent's native session file (e.g., Claude Code's .jsonl)
-        // and emits SessionFileEvents to the session store.
-        let workspace_path = PathBuf::from(&internal_session.session.workspace.mount_path);
-        let agent_software = internal_session.session.agent.agent.software;
-        if let Err(e) = self
-            .start_session_file_watcher(
-                session_id,
-                &agent_software,
-                &workspace_path,
-                &session_file_env,
-            )
-            .await
-        {
-            // Non-fatal: session watcher is supplementary to PTY/shim-based detection
-            warn!(
-                session_id = %session_id,
-                error = %e,
-                "Failed to start session file watcher, continuing without it"
-            );
-        }
+        // Native discovery is owned exclusively by the recorder process. It
+        // forwards the same ownership-proven event to AHR fusion and this
+        // server's task-manager stream; the REST server must not scan native
+        // agent homes independently.
 
         // Proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion M4).
         // Connect to the LLM proxy's notification socket NOW — before the agent
@@ -4078,6 +4051,10 @@ impl TaskExecutor {
         //
         // Unknown values are passed through to the CLI which will validate them.
         let cli_mode = cli_working_copy_mode(&working_copy_mode);
+        let workspace_cache_home = antigravity_workspace_cache_home(
+            &session.agent.agent.software,
+            &self.agent_env_overrides,
+        )?;
 
         // Select the appropriate filesystem snapshot provider for the working copy mode.
         // Without an explicit provider, auto-detection picks the highest-scoring provider
@@ -4111,6 +4088,13 @@ impl TaskExecutor {
         // Build the branch-create command (M17: supersedes `agent workspace prepare`)
         let mut cmd = tokio::process::Command::new(&ah_path);
         apply_agent_env_overrides(&mut cmd, &self.agent_env_overrides);
+        if let Some(cache_home) = workspace_cache_home.as_ref() {
+            cmd.env("AH_CACHE_HOME", cache_home);
+            info!(
+                cache_home = %cache_home.display(),
+                "Using a visible workspace cache for AntiGravity provisioning"
+            );
+        }
         cmd.arg("branch")
             .arg("create")
             .arg("--json")
@@ -4157,7 +4141,10 @@ impl TaskExecutor {
             workspace_output.provider
         );
 
-        let cleanup = ProvisionedWorkspaceCleanup::from_output(&workspace_output);
+        let mut cleanup = ProvisionedWorkspaceCleanup::from_output(&workspace_output);
+        if let Some(cleanup) = cleanup.as_mut() {
+            cleanup.workspace_cache_home = workspace_cache_home;
+        }
         Ok(WorkspaceProvisioningOutcome::local_with_cleanup(
             Some(workspace_output.exec_path),
             cleanup,
@@ -4264,12 +4251,10 @@ impl TaskExecutor {
                     format!("agent process task ended without a normal outcome: {err}"),
                 ),
             };
-            self.await_session_file_watcher(&session_id).await;
-
             // Proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion M4):
-            // now that the native session-file watcher has drained, mirror any
-            // proxy-observed tool calls into the AHR — but only when no
-            // authoritative source already wrote tool events (no double-emit).
+            // The recorder has exited and drained its ownership-proven native
+            // events. Mirror proxy-observed calls only when no authoritative
+            // source already wrote tool events (no double-emit).
             self.flush_proxy_tool_events_to_ahr(&session_id).await;
 
             self.cleanup_session_socket(&session_id).await;
@@ -4418,6 +4403,9 @@ impl TaskExecutor {
             })?;
             let mut command = tokio::process::Command::new(ah_path);
             apply_agent_env_overrides(&mut command, &self.agent_env_overrides);
+            if let Some(cache_home) = cleanup.workspace_cache_home.as_ref() {
+                command.env("AH_CACHE_HOME", cache_home);
+            }
             let output = command
                 .arg("agent")
                 .arg("workspace")
@@ -4505,7 +4493,6 @@ impl TaskExecutor {
         if let Some(handle) = running_task {
             abort_and_join_agent_process_task(session_id, handle).await;
         }
-        self.await_session_file_watcher(session_id).await;
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
@@ -4565,7 +4552,6 @@ impl TaskExecutor {
         if let Some(handle) = running_task {
             abort_and_join_agent_process_task(session_id, handle).await;
         }
-        self.await_session_file_watcher(session_id).await;
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
@@ -4938,16 +4924,16 @@ impl TaskExecutor {
     /// the no-double-emit guard (Agent-Test-Matrix-Completion M4).
     ///
     /// The LLM proxy is the only tool-boundary observer for a non-ACP agent
-    /// that has no native session-file watcher (gemini/qwen/copilot). For those
+    /// that has no recorder-supported native source (gemini/qwen/copilot). For those
     /// agents the AHR would otherwise carry only lifecycle events. This method
     /// writes one `ToolUse` `SessionEvent` per proxy-observed tool call, in the
     /// proxy's observed order, so the AHR reproduces the agent's tool sequence.
     ///
     /// No-double-emit guard: if the AHR already carries ANY `ToolUse` event, an
-    /// authoritative source (the ACP bridge or a native session-file watcher)
+    /// authoritative source (the ACP bridge or recorder-owned native ingestion)
     /// has already recorded the agent's tool activity, so the bridge stays
     /// silent. This keeps ACP agents (claude/codex/opencode/goose) and
-    /// native-file agents (grok) untouched. Matching by `tool_use_id` is not
+    /// agents with native recordings (grok) untouched. Matching by `tool_use_id` is not
     /// reliable across the proxy and a native session file (their ids differ),
     /// so presence-of-any-authoritative-tool-event is the correct, safe guard
     /// for the REST path.
@@ -4987,8 +4973,8 @@ impl TaskExecutor {
         let has_user_input = events.iter().any(|event| matches!(event, SessionEvent::UserInput(_)));
 
         // No-double-emit guard: an AHR that already carries tool events was fed
-        // by an authoritative source (the ACP bridge, or a native session-file
-        // watcher). Such an agent (claude/codex/opencode/goose/grok) already
+        // by an authoritative source (the ACP bridge or recorder-owned native
+        // ingestion). Such an agent (claude/codex/opencode/goose/grok) already
         // records its own tools AND user turns, so the bridge stays silent for
         // BOTH — leaving those agents completely untouched. Matching by
         // tool_use_id is unreliable across the proxy and a native session file
@@ -5004,7 +4990,7 @@ impl TaskExecutor {
         }
 
         // Reaching here means NO authoritative source wrote any tool event — a
-        // non-ACP agent with no native session-file watcher (gemini/qwen/
+        // non-ACP agent with no recorder-supported native source (gemini/qwen/
         // copilot). Mirror the initial task prompt as a UserInput event (only
         // ACP agents add it directly, and only a watcher forwards native user
         // messages), so the AHR carries the user turn the ScenarioExpectation
@@ -5060,470 +5046,6 @@ impl TaskExecutor {
             emitted,
             "Proxy -> AHR tool-event bridge wrote proxy-observed tool events"
         );
-    }
-
-    /// Start a session file watcher for the given agent.
-    ///
-    /// Determines the agent's native session file location based on the agent
-    /// software type and workspace path, then spawns a background task that:
-    /// 1. Waits for the session directory to appear while the agent is running
-    /// 2. Watches for new session files (e.g., `.jsonl` files)
-    /// 3. Starts the appropriate [`SessionFileWatcher`] on the first file found
-    /// 4. Forwards [`SessionFileEvent`]s to the session store as structured API
-    ///    events when possible, falling back to log events for non-structured
-    ///    native entries
-    ///
-    /// The watcher terminates when the event channel closes (agent process exits
-    /// and the watcher has nothing more to read) or when the running_tasks entry
-    /// for this session is removed.
-    ///
-    /// [`SessionFileWatcher`]: ah_agents::session_watchers::SessionFileWatcher
-    /// [`SessionFileEvent`]: ah_agents::session_watchers::SessionFileEvent
-    async fn start_session_file_watcher(
-        &self,
-        session_id: &str,
-        agent_software: &AgentSoftware,
-        workspace_path: &Path,
-        agent_env: &[(String, String)],
-    ) -> Result<()> {
-        // Determine the native agent home the same way `ah agent start` does.
-        // The child agent receives this path as HOME, so watching the parent
-        // process HOME misses isolated AH_HOME runs.
-        let native_home = match native_agent_home_dir(agent_software, agent_env) {
-            Some(path) => path,
-            None => {
-                debug!(
-                    session_id = %session_id,
-                    agent = ?agent_software,
-                    "No session file watcher available for this agent type"
-                );
-                return Ok(());
-            }
-        };
-
-        let Some(session_root) =
-            native_session_watch_root(&native_home, agent_software, workspace_path)
-        else {
-            return Ok(());
-        };
-
-        let session_id_owned = session_id.to_string();
-        let session_store = Arc::clone(&self.session_store) as Arc<dyn SessionStore>;
-        let running_tasks = Arc::clone(&self.running_tasks);
-        let agent_sw = *agent_software;
-
-        let watcher_task = tokio::spawn(async move {
-            debug!(
-                session_id = %session_id_owned,
-                session_root = %session_root.display(),
-                "Session file watcher: waiting for session directory"
-            );
-
-            // Phase 1: Keep waiting as long as the agent is alive. Loaded hosts can
-            // delay an agent's first native write beyond an arbitrary wall-clock
-            // deadline, while task cleanup already provides the lifecycle bound.
-            if !wait_for_native_session_root_while_task_runs(
-                &session_id_owned,
-                &session_root,
-                &running_tasks,
-            )
-            .await
-            {
-                return;
-            }
-
-            if agent_uses_multi_session_file_watcher(agent_sw) {
-                let mut watched_files = HashSet::new();
-                let mut watchers: Vec<(PathBuf, Box<dyn SessionFileWatcher>)> = Vec::new();
-                let mut forwarding_tasks = Vec::new();
-                let seen_user_messages = Arc::new(Mutex::new(HashSet::new()));
-
-                loop {
-                    let task_running = running_tasks.read().await.contains_key(&session_id_owned);
-
-                    for session_file in find_native_session_files(&session_root, agent_sw) {
-                        if !watched_files.insert(session_file.clone()) {
-                            continue;
-                        }
-
-                        info!(
-                            session_id = %session_id_owned,
-                            session_file = %session_file.display(),
-                            agent = ?agent_sw,
-                            "Session file watcher: found native session file, starting watcher"
-                        );
-
-                        let mut watcher: Box<dyn SessionFileWatcher> = match agent_sw {
-                            AgentSoftware::Claude => Box::new(
-                                ah_agents::session_watchers::ClaudeCodeSessionWatcher::new(
-                                    session_file.clone(),
-                                ),
-                            ),
-                            AgentSoftware::Codex => {
-                                Box::new(ah_agents::session_watchers::CodexSessionWatcher::new(
-                                    session_file.clone(),
-                                ))
-                            }
-                            _ => return,
-                        };
-                        let mut rx = match watcher.start(false).await {
-                            Ok(rx) => rx,
-                            Err(e) => {
-                                warn!(
-                                    session_id = %session_id_owned,
-                                    error = %e,
-                                    agent = ?agent_sw,
-                                    "Session file watcher: failed to start watcher"
-                                );
-                                continue;
-                            }
-                        };
-
-                        let session_id_for_events = session_id_owned.clone();
-                        let session_store_for_events = Arc::clone(&session_store);
-                        let seen_user_messages_for_events = Arc::clone(&seen_user_messages);
-                        let forwarding_task = tokio::spawn(async move {
-                            while let Some(session_event) = rx.recv().await {
-                                {
-                                    let mut seen_user_messages =
-                                        seen_user_messages_for_events.lock().await;
-                                    if !should_forward_multi_file_session_event(
-                                        agent_sw,
-                                        &session_event,
-                                        &mut seen_user_messages,
-                                    ) {
-                                        continue;
-                                    }
-                                }
-                                if let Some(api_event) =
-                                    session_file_event_to_api_event(&session_event)
-                                {
-                                    if let Err(error) = session_store_for_events
-                                        .add_session_event(&session_id_for_events, api_event)
-                                        .await
-                                    {
-                                        warn!(
-                                            session_id = %session_id_for_events,
-                                            agent = ?agent_sw,
-                                            error = %error,
-                                            "Session file watcher: failed to persist native session event"
-                                        );
-                                    }
-                                }
-                            }
-                        });
-                        watchers.push((session_file, watcher));
-                        forwarding_tasks.push(forwarding_task);
-                    }
-
-                    // Always scan once before honoring task completion. This closes
-                    // the race where the agent publishes its JSONL between the last
-                    // 200 ms poll and process exit.
-                    if !task_running {
-                        break;
-                    }
-
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-
-                // A newly discovered watcher starts from the beginning of its
-                // source. Wait until each one has consumed everything the source
-                // held after process exit before stopping it, then join the
-                // forwarding tasks so persistence is a barrier for the terminal
-                // session status.
-                //
-                // Ask each watcher whether it is caught up rather than comparing
-                // offsets to file lengths here: only the watcher knows what unit
-                // its progress is measured in (see
-                // `SessionFileWatcher::is_caught_up`).
-                let drain_deadline =
-                    tokio::time::Instant::now() + NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT;
-                loop {
-                    let all_caught_up = watchers.iter().all(|(_, watcher)| watcher.is_caught_up());
-                    if all_caught_up || tokio::time::Instant::now() >= drain_deadline {
-                        if !all_caught_up {
-                            warn!(
-                                session_id = %session_id_owned,
-                                agent = ?agent_sw,
-                                watcher_count = watchers.len(),
-                                "Session file watcher: timed out draining native session files"
-                            );
-                        }
-                        break;
-                    }
-                    tokio::time::sleep(NATIVE_SESSION_WATCHER_POLL_INTERVAL).await;
-                }
-
-                for (_, watcher) in &mut watchers {
-                    if let Err(e) = watcher.stop().await {
-                        debug!(
-                            session_id = %session_id_owned,
-                            error = %e,
-                            agent = ?agent_sw,
-                            "Session file watcher: error stopping watcher"
-                        );
-                    }
-                }
-
-                let forwarding_deadline =
-                    tokio::time::Instant::now() + NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT;
-                for mut forwarding_task in forwarding_tasks {
-                    let remaining =
-                        forwarding_deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        forwarding_task.abort();
-                        warn!(
-                            session_id = %session_id_owned,
-                            agent = ?agent_sw,
-                            "Session file watcher: timed out persisting drained native events"
-                        );
-                        continue;
-                    }
-                    match tokio::time::timeout(remaining, &mut forwarding_task).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => warn!(
-                            session_id = %session_id_owned,
-                            agent = ?agent_sw,
-                            error = %error,
-                            "Session file watcher: native event forwarder failed"
-                        ),
-                        Err(_) => {
-                            forwarding_task.abort();
-                            warn!(
-                                session_id = %session_id_owned,
-                                agent = ?agent_sw,
-                                "Session file watcher: timed out persisting drained native events"
-                            );
-                        }
-                    }
-                }
-                return;
-            }
-
-            // Phase 2: Watch for a new session file to appear in the directory
-            let session_file = loop {
-                if let Some(path) = find_newest_native_session_file(&session_root, agent_sw) {
-                    break path;
-                }
-
-                if !running_tasks.read().await.contains_key(&session_id_owned) {
-                    return;
-                }
-
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            };
-
-            info!(
-                session_id = %session_id_owned,
-                session_file = %session_file.display(),
-                "Session file watcher: found session file, starting watcher"
-            );
-
-            // Phase 3: Create and start the appropriate watcher
-            let mut watcher: Box<dyn SessionFileWatcher> = match agent_sw {
-                AgentSoftware::Claude => {
-                    Box::new(ah_agents::session_watchers::ClaudeCodeSessionWatcher::new(
-                        session_file.clone(),
-                    ))
-                }
-                AgentSoftware::Codex => Box::new(
-                    ah_agents::session_watchers::CodexSessionWatcher::new(session_file.clone()),
-                ),
-                AgentSoftware::Goose => Box::new(
-                    ah_agents::session_watchers::GooseSessionWatcher::new(session_file.clone()),
-                ),
-                AgentSoftware::Opencode => Box::new(
-                    ah_agents::session_watchers::OpenCodeSessionWatcher::new(session_file.clone()),
-                ),
-                AgentSoftware::Grok => Box::new(
-                    ah_agents::session_watchers::GrokSessionWatcher::new(session_file.clone()),
-                ),
-                AgentSoftware::AntiGravity => {
-                    Box::new(ah_agents::session_watchers::AntiGravitySessionWatcher::new(
-                        session_file.clone(),
-                    ))
-                }
-                _ => return,
-            };
-
-            let mut rx = match watcher.start(false).await {
-                Ok(rx) => rx,
-                Err(e) => {
-                    warn!(
-                        session_id = %session_id_owned,
-                        error = %e,
-                        "Session file watcher: failed to start watcher"
-                    );
-                    return;
-                }
-            };
-
-            // Phase 4: Forward events to the session store. Once the process
-            // exits, keep receiving until the watcher reports it has consumed
-            // everything its source held at that boundary; a watcher's progress
-            // advances only after all events from a read have entered this
-            // channel.
-            let mut task_running = true;
-            let mut drain_deadline = None;
-            loop {
-                if !task_running {
-                    // The watcher decides; see `SessionFileWatcher::is_caught_up`
-                    // for why this cannot be an offset-vs-file-length check here.
-                    if watcher.is_caught_up() {
-                        break;
-                    }
-                    let deadline = drain_deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now() + NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT
-                    });
-                    if tokio::time::Instant::now() >= *deadline {
-                        warn!(
-                            session_id = %session_id_owned,
-                            agent = ?agent_sw,
-                            session_file = %session_file.display(),
-                            "Session file watcher: timed out draining native session file"
-                        );
-                        break;
-                    }
-                }
-
-                tokio::select! {
-                    event = rx.recv() => {
-                        match event {
-                            Some(session_event) => {
-                                if let Some(api_event) = session_file_event_to_api_event(&session_event) {
-                                    if let Err(error) = session_store
-                                        .add_session_event(&session_id_owned, api_event)
-                                        .await
-                                    {
-                                        warn!(
-                                            session_id = %session_id_owned,
-                                            agent = ?agent_sw,
-                                            error = %error,
-                                            "Session file watcher: failed to persist native session event"
-                                        );
-                                    }
-                                }
-                            }
-                            None => {
-                                debug!(
-                                    session_id = %session_id_owned,
-                                    "Session file watcher: event channel closed"
-                                );
-                                break;
-                            }
-                        }
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(200)) => {
-                        task_running = running_tasks.read().await.contains_key(&session_id_owned);
-                        if !task_running {
-                            debug!(
-                                session_id = %session_id_owned,
-                                "Session file watcher: task completed, draining watcher"
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Clean up
-            if let Err(e) = watcher.stop().await {
-                debug!(
-                    session_id = %session_id_owned,
-                    error = %e,
-                    "Session file watcher: error stopping watcher"
-                );
-            }
-
-            // `stop()` wakes the watcher, which drops its sender after any
-            // already-enqueued events. Drain those buffered events and wait for
-            // channel closure so persistence completes before this task joins.
-            let forwarding_deadline =
-                tokio::time::Instant::now() + NATIVE_SESSION_WATCHER_DRAIN_TIMEOUT;
-            loop {
-                let remaining =
-                    forwarding_deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    warn!(
-                        session_id = %session_id_owned,
-                        agent = ?agent_sw,
-                        "Session file watcher: timed out persisting drained native events"
-                    );
-                    break;
-                }
-                match tokio::time::timeout(remaining, rx.recv()).await {
-                    Ok(Some(session_event)) => {
-                        if let Some(api_event) = session_file_event_to_api_event(&session_event) {
-                            if let Err(error) =
-                                session_store.add_session_event(&session_id_owned, api_event).await
-                            {
-                                warn!(
-                                    session_id = %session_id_owned,
-                                    agent = ?agent_sw,
-                                    error = %error,
-                                    "Session file watcher: failed to persist drained native session event"
-                                );
-                            }
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        warn!(
-                            session_id = %session_id_owned,
-                            agent = ?agent_sw,
-                            "Session file watcher: timed out waiting for native event channel closure"
-                        );
-                        break;
-                    }
-                }
-            }
-        });
-
-        if let Some(stale_task) = self
-            .session_file_watcher_tasks
-            .lock()
-            .await
-            .insert(session_id.to_string(), watcher_task)
-        {
-            stale_task.abort();
-            warn!(
-                session_id = %session_id,
-                "Replaced stale native session file watcher task"
-            );
-        }
-
-        info!(
-            session_id = %session_id,
-            "Session file watcher task spawned"
-        );
-        Ok(())
-    }
-
-    /// Wait for a native session watcher to perform its final scan and persist
-    /// every event it already read. This must happen after removing the agent
-    /// from `running_tasks` and before publishing a terminal session status.
-    async fn await_session_file_watcher(&self, session_id: &str) {
-        let Some(mut watcher_task) =
-            self.session_file_watcher_tasks.lock().await.remove(session_id)
-        else {
-            return;
-        };
-
-        match tokio::time::timeout(NATIVE_SESSION_WATCHER_JOIN_TIMEOUT, &mut watcher_task).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!(
-                session_id = %session_id,
-                error = %error,
-                "Native session file watcher task failed during cleanup"
-            ),
-            Err(_) => {
-                watcher_task.abort();
-                warn!(
-                    session_id = %session_id,
-                    timeout = ?NATIVE_SESSION_WATCHER_JOIN_TIMEOUT,
-                    "Timed out waiting for native session file watcher cleanup"
-                );
-            }
-        }
     }
 
     /// Check if an observed event should trigger a snapshot using the filtered policy.
@@ -6145,9 +5667,23 @@ async fn handle_recorder_connection(
                 // to the correct card.
                 let link_event =
                     link_resolver.as_ref().and_then(|r| thought_link_spans_event(r, &event));
-                let _ = session_store.add_session_event(&session_id, event).await;
+                if let Err(error) = session_store.add_session_event(&session_id, event).await {
+                    warn!(
+                        %session_id,
+                        %error,
+                        "Task manager socket: failed to persist SessionEvent"
+                    );
+                }
                 if let Some(link_event) = link_event {
-                    let _ = session_store.add_session_event(&session_id, link_event).await;
+                    if let Err(error) =
+                        session_store.add_session_event(&session_id, link_event).await
+                    {
+                        warn!(
+                            %session_id,
+                            %error,
+                            "Task manager socket: failed to persist thought link event"
+                        );
+                    }
                 }
             }
             Ok(TaskManagerMessage::InjectInput(_)) => {
@@ -6206,7 +5742,7 @@ async fn handle_recorder_connection(
                 debug!(session = %session_id, code, "Recorder sent exit status frame (ignored by executor)");
             }
             Ok(TaskManagerMessage::SessionFileEvent(event)) => {
-                debug!(session = %session_id, "Received session file event (forwarded by watcher): {:?}", event);
+                debug!(session = %session_id, "Received legacy session file event: {:?}", event);
             }
             Ok(TaskManagerMessage::RegisterSession(_)) => {
                 // The REST server's recorder hub uses a leading length-prefixed
@@ -6410,43 +5946,6 @@ async fn ingest_event_frame(
     }
 }
 
-/// Convert an ah_core::task_manager::SessionEvent to an ah_rest_api_contract::SessionEvent.
-///
-/// This conversion is needed because the CommandTraceBridge emits events using the
-/// core task manager types, but the REST server session store uses the API contract types.
-///
-/// Command trace events (CommandStart, CommandChunk, CommandEnd) are converted to
-/// Log events for SSE streaming to clients.
-/// Truncate a string to at most `max_len` characters, appending "..." if truncated.
-fn truncate_str(s: &str, max_len: usize) -> String {
-    let mut chars = s.chars();
-    let truncated: String = chars.by_ref().take(max_len).collect();
-    if chars.next().is_some() {
-        format!("{truncated}...")
-    } else {
-        truncated
-    }
-}
-
-fn truncate_native_session_tool_output(value: &str) -> String {
-    let mut chars = value.chars();
-    let truncated: String = chars.by_ref().take(NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS).collect();
-    if chars.next().is_some() {
-        format!(
-            "{truncated}\n\n[... truncated native session tool output to {NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS} characters ...]"
-        )
-    } else {
-        truncated
-    }
-}
-
-fn env_override<'a>(env_vars: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    env_vars
-        .iter()
-        .rev()
-        .find_map(|(name, value)| (name == key && !value.is_empty()).then_some(value.as_str()))
-}
-
 /// Apply the server's configured child environment to workspace provisioning.
 ///
 /// Provisioning is performed by a nested `ah branch create` process before the
@@ -6460,280 +5959,70 @@ fn apply_agent_env_overrides(
     command.envs(agent_env_overrides.iter().map(|(name, value)| (name, value)));
 }
 
-fn native_agent_home_dir(
-    agent_software: &AgentSoftware,
-    agent_env: &[(String, String)],
-) -> Option<PathBuf> {
-    let base_dir = env_override(agent_env, "AH_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("AH_HOME").map(PathBuf::from))
-        .unwrap_or_else(|| {
-            let home = env_override(agent_env, "HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-                .unwrap_or_else(|| PathBuf::from("/tmp"));
-            home.join(".agent-harbor")
-        });
+const ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV: &str = "AH_ANTIGRAVITY_WORKSPACE_CACHE_HOME";
 
-    let agent_name = match agent_software {
-        AgentSoftware::Claude => "claude",
-        AgentSoftware::Codex => "codex",
-        AgentSoftware::CursorCli => "cursor-cli",
-        AgentSoftware::Copilot => "copilot",
-        AgentSoftware::Gemini => "gemini",
-        AgentSoftware::Goose => "goose",
-        AgentSoftware::Acp => "acp",
-        AgentSoftware::Opencode => "opencode",
-        AgentSoftware::Grok => "grok",
-        AgentSoftware::AntiGravity => "agy",
-        _ => return None,
+/// Resolve a persistent workspace cache whose lexical path AntiGravity accepts.
+///
+/// AntiGravity rejects project resources with any dot-prefixed path component.
+/// Linux's normal `~/.cache/ah/git-worktrees` location therefore produces a
+/// project with no active workspace, and a headless command tool waits forever.
+/// Keep provider semantics unchanged by overriding `AH_CACHE_HOME` only for the
+/// provisioning and cleanup subprocesses that belong to this agent.
+fn antigravity_workspace_cache_home(
+    software: &AgentSoftware,
+    agent_env_overrides: &[(String, String)],
+) -> Result<Option<PathBuf>> {
+    if !matches!(
+        software,
+        AgentSoftware::AntiGravity | AgentSoftware::Antigravity
+    ) {
+        return Ok(None);
+    }
+
+    let configured = agent_env_overrides
+        .iter()
+        .rev()
+        .find(|(name, _)| name == ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV)
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var(ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV).ok());
+    let cache_home = match configured {
+        Some(value) if value.trim().is_empty() => {
+            anyhow::bail!("{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must not be empty")
+        }
+        Some(value) => PathBuf::from(value),
+        None => dirs::home_dir()
+            .context("resolve home directory for AntiGravity's visible workspace cache")?
+            .join("AgentHarborWorkspaces"),
     };
 
-    Some(base_dir.join("agents").join(agent_name))
-}
-
-async fn wait_for_native_session_root_while_task_runs(
-    session_id: &str,
-    session_root: &Path,
-    running_tasks: &Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
-) -> bool {
-    loop {
-        // Check the filesystem before the running-task flag. Some agents create
-        // or atomically publish their native session directory as the process
-        // exits, and cleanup removes the running-task entry at that same
-        // boundary. The existing directory still deserves one final scan.
-        if session_root.exists() {
-            return true;
-        }
-
-        if !running_tasks.read().await.contains_key(session_id) {
-            debug!(
-                session_id,
-                session_root = %session_root.display(),
-                "Session file watcher: task ended before creating session directory"
-            );
+    if !cache_home.is_absolute() {
+        anyhow::bail!(
+            "{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must be an absolute path, got {}",
+            cache_home.display()
+        );
+    }
+    if cache_home.components().any(|component| {
+        let std::path::Component::Normal(name) = component else {
             return false;
-        }
-
-        tokio::time::sleep(NATIVE_SESSION_ROOT_POLL_INTERVAL).await;
-    }
-}
-
-fn agent_uses_multi_session_file_watcher(agent_software: AgentSoftware) -> bool {
-    matches!(agent_software, AgentSoftware::Claude | AgentSoftware::Codex)
-}
-
-fn should_forward_multi_file_session_event(
-    agent_software: AgentSoftware,
-    session_event: &SessionFileEvent,
-    seen_user_messages: &mut HashSet<String>,
-) -> bool {
-    if agent_software != AgentSoftware::Codex {
-        return true;
-    }
-
-    let SessionEntryType::UserMessage { content } = &session_event.entry_type else {
-        return true;
-    };
-
-    seen_user_messages.insert(content.clone())
-}
-
-fn native_session_watch_root(
-    native_home: &Path,
-    agent_software: &AgentSoftware,
-    _workspace_path: &Path,
-) -> Option<PathBuf> {
-    match agent_software {
-        AgentSoftware::Claude => {
-            // Claude Code may canonicalize macOS `/var` workspaces to
-            // `/private/var` before encoding the project directory. Watching the
-            // projects root and finding the newest JSONL recursively handles
-            // both spellings without losing isolation to the agent HOME.
-            Some(native_home.join(".claude").join("projects"))
-        }
-        AgentSoftware::Codex => {
-            // Codex writes rollouts under .codex/sessions/YYYY/MM/DD, but the
-            // date is based on the CLI's local-time behavior and can differ
-            // from UTC near midnight. Watch the stable root and recurse.
-            Some(native_home.join(".codex").join("sessions"))
-        }
-        AgentSoftware::Goose => {
-            // Goose: $AGENT_HOME/.local/share/goose/sessions/
-            Some(native_home.join(".local").join("share").join("goose").join("sessions"))
-        }
-        AgentSoftware::Opencode => {
-            // OpenCode 1.1.x uses nested JSON under storage/session; 1.2.x
-            // writes SQLite DBs directly below this data root.
-            Some(native_home.join(".local").join("share").join("opencode"))
-        }
-        AgentSoftware::Grok => {
-            // Grok writes chat histories under .grok/sessions/<encoded-cwd>/<uuid>/.
-            Some(native_home.join(".grok").join("sessions"))
-        }
-        AgentSoftware::AntiGravity => {
-            // agy writes transcripts under its brain dir, one directory per
-            // conversation id: brain/<id>/.system_generated/logs/transcript.jsonl.
-            Some(native_home.join(".gemini").join("antigravity-cli").join("brain"))
-        }
-        _ => None,
-    }
-}
-
-fn find_newest_native_session_file(root: &Path, agent_software: AgentSoftware) -> Option<PathBuf> {
-    find_native_session_files(root, agent_software).into_iter().max_by_key(|path| {
-        std::fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-    })
-}
-
-fn find_native_session_files(root: &Path, agent_software: AgentSoftware) -> Vec<PathBuf> {
-    fn visit(dir: &Path, agent_software: AgentSoftware, files: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
         };
-
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-
-            if metadata.is_dir() {
-                visit(&path, agent_software, files);
-                continue;
-            }
-
-            if !is_native_session_file(&path, agent_software) {
-                continue;
-            }
-
-            files.push(path);
-        }
+        name.to_string_lossy().starts_with('.')
+    }) {
+        anyhow::bail!(
+            "{ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV} must not contain dot-prefixed path components; \
+             AntiGravity rejects hidden workspace roots: {}",
+            cache_home.display()
+        );
     }
 
-    let mut files = Vec::new();
-    visit(root, agent_software, &mut files);
-    files.sort();
-    files
+    Ok(Some(cache_home))
 }
 
-fn is_native_session_file(path: &Path, agent_software: AgentSoftware) -> bool {
-    let path_str = path.to_string_lossy();
-    match agent_software {
-        AgentSoftware::Claude => path.extension().is_some_and(|ext| ext == "jsonl"),
-        AgentSoftware::Goose => {
-            // Current Goose (1.2x+) persists sessions to a SQLite `sessions.db`;
-            // older releases used per-session JSONL files. Match both so the
-            // watcher works across the version window.
-            path.extension().is_some_and(|ext| ext == "db" || ext == "jsonl")
-        }
-        AgentSoftware::Codex => is_codex_native_session_file(path),
-        AgentSoftware::Opencode => {
-            path.extension().is_some_and(|ext| ext == "db")
-                || (path.extension().is_some_and(|ext| ext == "json")
-                    && path_str.replace('\\', "/").contains("/storage/session/"))
-        }
-        AgentSoftware::Grok => path.file_name().is_some_and(|name| name == "chat_history.jsonl"),
-        AgentSoftware::AntiGravity => {
-            path.file_name().is_some_and(|name| name == "transcript.jsonl")
-        }
-        _ => false,
-    }
-}
-
-fn is_codex_native_session_file(path: &Path) -> bool {
-    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-
-    // Codex 0.125+ writes `rollout-<timestamp>-<session>.jsonl`.
-    // Older Agent Harbor fixtures used `<session>.rollout.jsonl`.
-    (file_name.starts_with("rollout-") && file_name.ends_with(".jsonl"))
-        || file_name.ends_with(".rollout.jsonl")
-}
-
-fn split_session_file_tool_result_id(tool_id: &str) -> (String, String) {
-    if let Some((tool_name, execution_id)) = tool_id.split_once(':') {
-        if !tool_name.is_empty() && !execution_id.is_empty() {
-            return (tool_name.to_string(), execution_id.to_string());
-        }
-    }
-
-    ("unknown".to_string(), tool_id.to_string())
-}
-
-fn session_file_event_to_api_event(session_event: &SessionFileEvent) -> Option<SessionEvent> {
-    let ts = session_event.detected_at.timestamp_millis() as u64;
-
-    match &session_event.entry_type {
-        SessionEntryType::UserMessage { content } => Some(SessionEvent::user_input(
-            content.clone(),
-            "text",
-            None,
-            Some("native-session".into()),
-            ts,
-        )),
-        SessionEntryType::ToolUse {
-            tool_name,
-            tool_id,
-            args,
-        } => Some(SessionEvent::tool_use(
-            tool_name.clone(),
-            args.to_string(),
-            tool_id.clone().unwrap_or_else(|| session_event.event_id.clone()),
-            SessionToolStatus::Started,
-            ts,
-        )),
-        SessionEntryType::ToolResult {
-            tool_id,
-            content,
-            is_error,
-        } => {
-            let (tool_name, execution_id) = split_session_file_tool_result_id(tool_id);
-            let status = if *is_error {
-                SessionToolStatus::Failed
-            } else {
-                SessionToolStatus::Completed
-            };
-            let tool_output = truncate_native_session_tool_output(content);
-            Some(SessionEvent::tool_result(
-                tool_name,
-                tool_output,
-                execution_id,
-                status,
-                ts,
-            ))
-        }
-        SessionEntryType::AgentMessage {
-            content,
-            is_thinking,
-        } => {
-            if content.trim().is_empty() {
-                return None;
-            }
-            let message = if *is_thinking {
-                format!("[session-file:thinking] {}", truncate_str(content, 200))
-            } else {
-                format!("[session-file:agent] {}", truncate_str(content, 200))
-            };
-            Some(SessionEvent::log(
-                ah_rest_api_contract::SessionLogLevel::Info,
-                message,
-                None,
-                ts,
-            ))
-        }
-        SessionEntryType::SessionHeader {
-            session_id: _,
-            cwd: _,
-            metadata: _,
-        } => None,
-        SessionEntryType::Unknown { description: _ } => None,
-    }
-}
-
+/// Convert an ah_core::task_manager::SessionEvent to an ah_rest_api_contract::SessionEvent.
+///
+/// This conversion is needed because the CommandTraceBridge emits events using the
+/// core task manager types, but the REST server session store uses the API contract types.
+/// Command trace events (CommandStart, CommandChunk, CommandEnd) are converted to
+/// Log events for SSE streaming to clients.
 fn convert_core_event_to_api_event(
     core_event: &ah_core::task_manager::SessionEvent,
 ) -> Option<SessionEvent> {
@@ -7907,6 +7196,67 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_workspace_provisioning_uses_visible_cache_root() -> anyhow::Result<()> {
+        let log_path = m64_log_path("antigravity_workspace_provisioning_uses_visible_cache_root")?;
+        #[cfg(windows)]
+        let visible_root = PathBuf::from(r"C:\AgentHarborTests\AntiGravityWorkspaces");
+        #[cfg(not(windows))]
+        let visible_root = PathBuf::from("/tmp/AgentHarborTests/AntiGravityWorkspaces");
+        let overrides = vec![(
+            ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV.to_string(),
+            visible_root.to_string_lossy().into_owned(),
+        )];
+
+        let resolved = antigravity_workspace_cache_home(&AgentSoftware::AntiGravity, &overrides)?;
+        let unrelated = antigravity_workspace_cache_home(&AgentSoftware::Codex, &overrides)?;
+        std::fs::write(
+            &log_path,
+            format!(
+                "visible_root={}\nresolved={resolved:?}\nunrelated={unrelated:?}\n",
+                visible_root.display()
+            ),
+        )?;
+
+        assert_eq!(
+            resolved.as_deref(),
+            Some(visible_root.as_path()),
+            "AntiGravity must use the explicit visible cache root; log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            unrelated,
+            None,
+            "other agents must retain the standard provider cache; log: {}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_workspace_cache_rejects_hidden_root() -> anyhow::Result<()> {
+        let log_path = m64_log_path("antigravity_workspace_cache_rejects_hidden_root")?;
+        #[cfg(windows)]
+        let hidden_root = PathBuf::from(r"C:\Users\developer\.cache\ah");
+        #[cfg(not(windows))]
+        let hidden_root = PathBuf::from("/home/developer/.cache/ah");
+        let overrides = vec![(
+            ANTIGRAVITY_WORKSPACE_CACHE_HOME_ENV.to_string(),
+            hidden_root.to_string_lossy().into_owned(),
+        )];
+
+        let error = antigravity_workspace_cache_home(&AgentSoftware::AntiGravity, &overrides)
+            .expect_err("a hidden AntiGravity workspace cache must fail before launch");
+        std::fs::write(&log_path, format!("error={error:#}\n"))?;
+
+        assert!(
+            error.to_string().contains("dot-prefixed path components"),
+            "the validation error must explain AntiGravity's restriction; log: {}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn workspace_provisioning_retains_cleanup_ownership() -> anyhow::Result<()> {
         let log_path = m64_log_path("workspace_provisioning_retains_cleanup_ownership")?;
         let output = ah_domain_types::WorkspacePrepareOutput {
@@ -7927,6 +7277,7 @@ mod tests {
         assert_eq!(cleanup.exec_path, output.exec_path);
         assert_eq!(cleanup.cleanup_token, output.cleanup_token.unwrap());
         assert_eq!(cleanup.provider, "zfs");
+        assert_eq!(cleanup.workspace_cache_home, None);
 
         Ok(())
     }
@@ -8078,396 +7429,6 @@ mod tests {
         assert_eq!(
             normalize_opencode_model_for_llm_provider("test-model", None),
             "test-model"
-        );
-    }
-
-    #[test]
-    fn session_file_agent_message_truncation_is_utf8_safe() {
-        let truncated = truncate_str(&"é".repeat(201), 200);
-
-        assert!(truncated.ends_with("..."));
-        assert_eq!(truncated.chars().count(), 203);
-    }
-
-    #[test]
-    fn claude_session_watcher_uses_projects_root_for_canonicalized_workspace_paths() {
-        let native_home = PathBuf::from("/tmp/ah-home/agents/claude");
-        let workspace = PathBuf::from("/var/folders/test/workspace");
-
-        let root = native_session_watch_root(&native_home, &AgentSoftware::Claude, &workspace)
-            .expect("Claude should have a native session watch root");
-
-        assert_eq!(root, native_home.join(".claude").join("projects"));
-        assert!(
-            !root.to_string_lossy().contains("-var-folders-test-workspace"),
-            "Claude watch root must not depend on a possibly non-canonical encoded workspace"
-        );
-    }
-
-    #[test]
-    fn claude_session_file_discovery_includes_sub_agent_jsonl_files() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let projects_root = temp_dir.path().join(".claude").join("projects");
-        let project_dir = projects_root.join("-tmp-workspace");
-        std::fs::create_dir_all(&project_dir).expect("create project dir");
-
-        let parent = project_dir.join("parent.jsonl");
-        let sub_agent = project_dir.join("sub-agent.jsonl");
-        let ignored = project_dir.join("notes.txt");
-        std::fs::write(&parent, "{}\n").expect("write parent session");
-        std::fs::write(&sub_agent, "{}\n").expect("write sub-agent session");
-        std::fs::write(&ignored, "not a session").expect("write ignored file");
-
-        let files = find_native_session_files(&projects_root, AgentSoftware::Claude);
-
-        assert_eq!(files, vec![parent, sub_agent]);
-    }
-
-    #[test]
-    fn codex_session_file_discovery_accepts_current_rollout_filenames() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let sessions_root = temp_dir.path().join(".codex").join("sessions");
-        let session_dir = sessions_root.join("2026").join("05").join("07");
-        std::fs::create_dir_all(&session_dir).expect("create session dir");
-
-        let current = session_dir.join("rollout-2026-05-07T02-15-00-019e0000-0000-7000-8000.jsonl");
-        let legacy = session_dir.join("019e0000-0000-7000-8000.rollout.jsonl");
-        let ignored = session_dir.join("history.jsonl");
-        std::fs::write(&current, "{}\n").expect("write current session");
-        std::fs::write(&legacy, "{}\n").expect("write legacy session");
-        std::fs::write(&ignored, "{}\n").expect("write ignored file");
-
-        let files = find_native_session_files(&sessions_root, AgentSoftware::Codex);
-
-        assert_eq!(files, vec![legacy, current]);
-    }
-
-    #[test]
-    fn codex_session_watcher_tracks_multiple_rollout_files() {
-        assert!(agent_uses_multi_session_file_watcher(AgentSoftware::Codex));
-        assert!(agent_uses_multi_session_file_watcher(AgentSoftware::Claude));
-        assert!(!agent_uses_multi_session_file_watcher(AgentSoftware::Grok));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn native_session_root_wait_survives_slow_first_agent_write() -> anyhow::Result<()> {
-        let log_path = m64_log_path("native_session_root_wait_survives_slow_first_agent_write")?;
-        std::fs::write(
-            &log_path,
-            "starting native-session root lifecycle regression\n",
-        )?;
-
-        let workspace = tempfile::tempdir()?;
-        let session_root = workspace.path().join(".codex").join("sessions");
-        let session_id = "slow-native-session";
-        let running_tasks: Arc<
-            RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>,
-        > = Arc::new(RwLock::new(HashMap::new()));
-        running_tasks.write().await.insert(
-            session_id.to_string(),
-            tokio::spawn(async { std::future::pending::<AgentProcessOutcome>().await }),
-        );
-
-        let root_for_wait = session_root.clone();
-        let tasks_for_wait = Arc::clone(&running_tasks);
-        let wait = tokio::spawn(async move {
-            wait_for_native_session_root_while_task_runs(
-                session_id,
-                &root_for_wait,
-                &tasks_for_wait,
-            )
-            .await
-        });
-
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(61)).await;
-        assert!(
-            !wait.is_finished(),
-            "watcher must remain alive past the former 60-second deadline; log={}",
-            log_path.display()
-        );
-
-        std::fs::create_dir_all(&session_root)?;
-        tokio::time::advance(NATIVE_SESSION_ROOT_POLL_INTERVAL).await;
-        assert!(
-            timeout(Duration::from_secs(1), wait).await.map_err(|_| anyhow::anyhow!(
-                "native-session root wait did not finish; log={}",
-                log_path.display()
-            ))??,
-            "watcher must discover a root created after 61 seconds; log={}",
-            log_path.display()
-        );
-
-        if let Some(agent_task) = running_tasks.write().await.remove(session_id) {
-            agent_task.abort();
-        }
-        std::fs::write(
-            &log_path,
-            "starting native-session root lifecycle regression\nadvanced=61s\nroot_created=true\nroot_discovered=true\n",
-        )?;
-        Ok(())
-    }
-
-    #[test]
-    fn codex_multi_rollout_watcher_deduplicates_replayed_user_messages() {
-        let mut seen = HashSet::new();
-        let first = SessionFileEvent::new(
-            "first".to_string(),
-            SessionEntryType::UserMessage {
-                content: "Create tests".to_string(),
-            },
-            0,
-            AgentType::Codex,
-        );
-        let duplicate = SessionFileEvent::new(
-            "duplicate".to_string(),
-            SessionEntryType::UserMessage {
-                content: "Create tests".to_string(),
-            },
-            0,
-            AgentType::Codex,
-        );
-        let tool = SessionFileEvent::new(
-            "tool".to_string(),
-            SessionEntryType::ToolUse {
-                tool_name: "exec_command".to_string(),
-                tool_id: Some("tool-1".to_string()),
-                args: serde_json::json!({"cmd": "cargo test"}),
-            },
-            0,
-            AgentType::Codex,
-        );
-
-        assert!(should_forward_multi_file_session_event(
-            AgentSoftware::Codex,
-            &first,
-            &mut seen
-        ));
-        assert!(!should_forward_multi_file_session_event(
-            AgentSoftware::Codex,
-            &duplicate,
-            &mut seen
-        ));
-        assert!(should_forward_multi_file_session_event(
-            AgentSoftware::Codex,
-            &tool,
-            &mut seen
-        ));
-
-        let mut claude_seen = HashSet::new();
-        assert!(should_forward_multi_file_session_event(
-            AgentSoftware::Claude,
-            &first,
-            &mut claude_seen
-        ));
-        assert!(should_forward_multi_file_session_event(
-            AgentSoftware::Claude,
-            &duplicate,
-            &mut claude_seen
-        ));
-    }
-
-    #[test]
-    fn codex_session_watcher_uses_sessions_root_across_local_date_rollover() {
-        let native_home = PathBuf::from("/tmp/ah-home/agents/codex");
-        let workspace = PathBuf::from("/tmp/workspace");
-
-        let root = native_session_watch_root(&native_home, &AgentSoftware::Codex, &workspace)
-            .expect("Codex should have a native session watch root");
-
-        assert_eq!(root, native_home.join(".codex").join("sessions"));
-    }
-
-    #[test]
-    fn grok_session_watcher_uses_sessions_root() {
-        let native_home = PathBuf::from("/tmp/ah-home/agents/grok");
-        let workspace = PathBuf::from("/tmp/workspace");
-
-        let root = native_session_watch_root(&native_home, &AgentSoftware::Grok, &workspace)
-            .expect("Grok should have a native session watch root");
-
-        assert_eq!(root, native_home.join(".grok").join("sessions"));
-    }
-
-    #[test]
-    fn grok_session_file_discovery_finds_chat_history_files() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let sessions_root = temp_dir.path().join(".grok").join("sessions");
-        let session_dir = sessions_root.join("%2Ftmp%2Fworkspace").join("019e0000-session");
-        std::fs::create_dir_all(&session_dir).expect("create session dir");
-
-        let history = session_dir.join("chat_history.jsonl");
-        let ignored_jsonl = session_dir.join("other.jsonl");
-        let ignored_summary = session_dir.join("summary.json");
-        std::fs::write(&history, "{}\n").expect("write Grok history");
-        std::fs::write(&ignored_jsonl, "{}\n").expect("write ignored jsonl");
-        std::fs::write(&ignored_summary, "{}\n").expect("write ignored summary");
-
-        let files = find_native_session_files(&sessions_root, AgentSoftware::Grok);
-
-        assert_eq!(files, vec![history]);
-    }
-
-    #[test]
-    fn native_agent_home_prefers_explicit_agent_env() {
-        let env = vec![
-            ("HOME".to_string(), "/tmp/ignored-home".to_string()),
-            ("AH_HOME".to_string(), "/tmp/isolated-ah-home".to_string()),
-        ];
-
-        let home = native_agent_home_dir(&AgentSoftware::Codex, &env)
-            .expect("Codex should have a native session home");
-
-        assert_eq!(
-            home,
-            PathBuf::from("/tmp/isolated-ah-home").join("agents").join("codex")
-        );
-    }
-
-    #[test]
-    fn session_file_user_and_tool_events_convert_to_structured_api_events() {
-        use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
-
-        let user_event = SessionFileEvent::new(
-            "native-user".to_string(),
-            SessionEntryType::UserMessage {
-                content: "Create a helper module".to_string(),
-            },
-            0,
-            AgentType::OpenCode,
-        );
-        let api_user_event =
-            session_file_event_to_api_event(&user_event).expect("user event should convert");
-        match api_user_event {
-            SessionEvent::UserInput(user_input) => {
-                assert_eq!(
-                    String::from_utf8(user_input.content).expect("utf8 content"),
-                    "Create a helper module"
-                );
-                assert_eq!(
-                    user_input
-                        .user_name
-                        .map(|name| String::from_utf8(name).expect("utf8 user name")),
-                    Some("native-session".to_string())
-                );
-            }
-            other => panic!("expected UserInput event, got {other:?}"),
-        }
-
-        let tool_event = SessionFileEvent::new(
-            "native-tool".to_string(),
-            SessionEntryType::ToolResult {
-                tool_id: "read:call_abc".to_string(),
-                content: "file contents".to_string(),
-                is_error: false,
-            },
-            1,
-            AgentType::OpenCode,
-        );
-        let api_tool_event =
-            session_file_event_to_api_event(&tool_event).expect("tool event should convert");
-        match api_tool_event {
-            SessionEvent::ToolResult(tool_result) => {
-                assert_eq!(
-                    String::from_utf8(tool_result.tool_name).expect("utf8 tool name"),
-                    "read"
-                );
-                assert_eq!(
-                    String::from_utf8(tool_result.tool_execution_id).expect("utf8 execution id"),
-                    "call_abc"
-                );
-                assert_eq!(tool_result.status, SessionToolStatus::Completed);
-            }
-            other => panic!("expected ToolResult event, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn session_file_tool_result_payload_is_bounded_for_rest_replay() {
-        use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
-
-        let hidden_tail = "SECRET_AFTER_REST_REPLAY_CAP";
-        let content = format!(
-            "{}{}",
-            "x".repeat(NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS + 4096),
-            hidden_tail
-        );
-        let tool_event = SessionFileEvent::new(
-            "large-native-tool".to_string(),
-            SessionEntryType::ToolResult {
-                tool_id: "read:call-large".to_string(),
-                content: content.clone(),
-                is_error: false,
-            },
-            1,
-            AgentType::OpenCode,
-        );
-
-        let api_tool_event =
-            session_file_event_to_api_event(&tool_event).expect("tool event should convert");
-        let SessionEvent::ToolResult(tool_result) = api_tool_event else {
-            panic!("expected ToolResult event");
-        };
-        let output =
-            String::from_utf8(tool_result.tool_output).expect("tool output should remain utf8");
-        assert!(
-            output.len() < content.len(),
-            "REST replay should cap large native tool outputs before storing them"
-        );
-        assert!(
-            output.contains("truncated native session tool output"),
-            "truncated output should make the loss explicit"
-        );
-        assert!(
-            !output.contains(hidden_tail),
-            "bounded REST replay payload must not include content past the cap"
-        );
-    }
-
-    #[test]
-    fn session_file_metadata_and_empty_agent_rows_do_not_become_rest_events() {
-        use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
-
-        let unknown_event = SessionFileEvent::new(
-            "native-unknown".to_string(),
-            SessionEntryType::Unknown {
-                description: "Unknown entry type: queue-operation".to_string(),
-            },
-            0,
-            AgentType::ClaudeCode,
-        );
-        assert!(
-            session_file_event_to_api_event(&unknown_event).is_none(),
-            "Claude metadata rows should stay out of user-visible REST timelines"
-        );
-
-        let header_event = SessionFileEvent::new(
-            "native-header".to_string(),
-            SessionEntryType::SessionHeader {
-                session_id: "session-123".to_string(),
-                cwd: "/workspace".to_string(),
-                metadata: serde_json::json!({"model": "claude"}),
-            },
-            1,
-            AgentType::ClaudeCode,
-        );
-        assert!(
-            session_file_event_to_api_event(&header_event).is_none(),
-            "session headers are already represented by session metadata"
-        );
-
-        let empty_agent_event = SessionFileEvent::new(
-            "native-empty-agent".to_string(),
-            SessionEntryType::AgentMessage {
-                content: "   \n".to_string(),
-                is_thinking: false,
-            },
-            2,
-            AgentType::ClaudeCode,
-        );
-        assert!(
-            session_file_event_to_api_event(&empty_agent_event).is_none(),
-            "empty assistant block rows should not render as blank activity cards"
         );
     }
 

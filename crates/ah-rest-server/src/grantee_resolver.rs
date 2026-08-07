@@ -160,7 +160,11 @@ impl DefaultGranteeResolver {
     /// pairs, scoped to the request's tenant. A lookup failure logs and yields an
     /// empty set (fail-closed: no binding match rather than an error).
     async fn binding_pairs(&self, sub: &str, tenant: &TenantContext) -> Vec<(String, String)> {
-        let store = ah_bot_manager::ChatBindingStore::new(self.db.clone());
+        // This resolver runs in the authenticated request path. In hosted
+        // PostgreSQL, using the background/raw constructor here would bypass
+        // the only hook that establishes the signed transaction-local org
+        // context and would make every legitimate binding lookup fail closed.
+        let store = ah_bot_manager::ChatBindingStore::for_database(self.db.clone());
         match store.list_for_user(sub, None, Some(tenant.org_id().as_str())).await {
             Ok(rows) => rows
                 .into_iter()
@@ -385,6 +389,64 @@ impl GranteeResolver for StubGranteeResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        fs::{File, metadata},
+        io::Write,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use uuid::Uuid;
+
+    struct TestLog {
+        path: PathBuf,
+        file: File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            path.push(format!("ah-rest-server-{name}-{}.log", Uuid::new_v4()));
+            let file = File::create(&path).expect("create test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: &str) {
+            writeln!(self.file, "{message}").expect("write test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                if let Ok(meta) = metadata(&self.path) {
+                    tracing::info!(
+                        "test log available at {} ({} bytes)",
+                        self.path.display(),
+                        meta.len()
+                    );
+                } else {
+                    tracing::info!("test log available at {}", self.path.display());
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingTenantTransactionContext {
+        established: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ah_local_db::TenantTransactionContext for CountingTenantTransactionContext {
+        async fn establish(
+            &self,
+            _tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+            _org_id: &str,
+        ) -> Result<(), sqlx::Error> {
+            self.established.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
 
     fn tenant(id: &str) -> TenantContext {
         TenantContext::new(ah_local_db::TenantId::new(id.to_string()).expect("tenant id"))
@@ -542,6 +604,44 @@ mod tests {
         assert_eq!(role, WorkspaceRole::Operator);
         assert!(auth.bound_identity, "the binding resolved a bound person");
         assert!(auth.holds(RequestCategory::TaskSteer));
+    }
+
+    /// Regression: the production resolver's chat-binding fallback is a
+    /// request operation and therefore must establish the typed tenant context.
+    /// A raw/background store can return the same row on SQLite, so the provider
+    /// count is the assertion that distinguishes the secure constructor path.
+    #[tokio::test]
+    async fn binding_fallback_establishes_typed_tenant_context() {
+        let mut log = TestLog::new("binding_fallback_establishes_typed_tenant_context");
+        let established = Arc::new(AtomicUsize::new(0));
+        let db = Arc::new(
+            ah_local_db::Database::open_in_memory()
+                .await
+                .expect("db")
+                .with_tenant_transaction_context(Arc::new(CountingTenantTransactionContext {
+                    established: Arc::clone(&established),
+                })),
+        );
+        let org_id = "22222222-2222-2222-2222-222222222223";
+        ah_bot_manager::ChatBindingStore::new(Arc::clone(&db))
+            .upsert("slack", "U0SAM", "C0SAM", org_id, "acct-sam")
+            .await
+            .expect("seed binding outside the request path");
+
+        let pairs =
+            DefaultGranteeResolver::new(db).binding_pairs("acct-sam", &tenant(org_id)).await;
+        log.record(&format!(
+            "pairs={} tenant_context_establishments={}",
+            pairs.len(),
+            established.load(Ordering::SeqCst)
+        ));
+
+        assert_eq!(pairs, vec![("slack".to_string(), "U0SAM".to_string())]);
+        assert_eq!(
+            established.load(Ordering::SeqCst),
+            1,
+            "binding resolution must use exactly one tenant-scoped transaction"
+        );
     }
 
     // (e) authenticated non-owner (a bound person WITHOUT task.steer) ⇒ Viewer,

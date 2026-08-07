@@ -165,6 +165,7 @@ pub async fn boot_and_serve(url: &str) -> anyhow::Result<()> {
         HostedCellConfig {
             pool: admin.clone(),
             jwt_config: jwt_config(),
+            org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         },
         &names,
     )
@@ -183,7 +184,11 @@ pub async fn boot_and_serve(url: &str) -> anyhow::Result<()> {
     // pool (RLS genuinely enforced against it), composed over the already-
     // migrated + verified DB.
     let serving_pool = request_role_pool(url, &names, 2).await?;
-    let cell = compose_hosted_cell(serving_pool.clone(), jwt_config());
+    let cell = compose_hosted_cell(
+        serving_pool.clone(),
+        jwt_config(),
+        ah_platform_api::test_support::org_context_signer_for_tests(),
+    );
 
     let status = probe_catalog(&cell.router).await;
     anyhow::ensure!(
@@ -237,7 +242,11 @@ pub async fn failover_recheck(url: &str) -> anyhow::Result<()> {
     say("failover-recheck: forced-RLS posture re-proven on the promoted primary");
 
     // The API replica keeps serving the public catalog route after the failover.
-    let cell = compose_hosted_cell(serving_pool.clone(), jwt_config());
+    let cell = compose_hosted_cell(
+        serving_pool.clone(),
+        jwt_config(),
+        ah_platform_api::test_support::org_context_signer_for_tests(),
+    );
     let status = probe_catalog(&cell.router).await;
     anyhow::ensure!(
         status == StatusCode::OK,

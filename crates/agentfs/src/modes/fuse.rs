@@ -117,23 +117,97 @@ mod fuse_impl {
         Daemon(DaemonState),
     }
 
-    /// Find the agentfs-fuse-host binary path.
+    fn is_executable_file(path: &Path) -> bool {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    pub(super) fn target_root(workspace: &Path, configured: std::ffi::OsString) -> PathBuf {
+        let configured = PathBuf::from(configured);
+        if configured.is_absolute() {
+            configured
+        } else {
+            workspace.join(configured)
+        }
+    }
+
+    /// Find the `agentfs-fuse-host` binary used by standalone mounts.
+    ///
+    /// Nix relocates Cargo output through `CARGO_TARGET_DIR`, so consulting only
+    /// the source tree's `target/` directory can silently launch an obsolete
+    /// binary. Prefer Cargo's explicit binary/target paths, then a packaged
+    /// sibling and `PATH`, with the source-tree target retained as a final
+    /// compatibility fallback.
     pub fn find_fuse_host_path() -> Result<PathBuf, AgentFsError> {
         let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join(&profile);
+        let workspace = workspace_root();
+        let binary_name = if cfg!(windows) {
+            "agentfs-fuse-host.exe"
+        } else {
+            "agentfs-fuse-host"
+        };
 
-        let host_path = root.join("agentfs-fuse-host");
-        if host_path.exists() {
-            return Ok(host_path);
+        if let Some(explicit) = std::env::var_os("AGENTFS_FUSE_HOST_BINARY") {
+            let explicit = PathBuf::from(explicit);
+            if is_executable_file(&explicit) {
+                return Ok(explicit);
+            }
+            return Err(AgentFsError::DaemonError(format!(
+                "AGENTFS_FUSE_HOST_BINARY does not name an executable file: {}",
+                explicit.display()
+            )));
         }
 
+        let mut candidates = Vec::new();
+        if let Some(cargo_binary) = std::env::var_os("CARGO_BIN_EXE_agentfs-fuse-host") {
+            candidates.push(PathBuf::from(cargo_binary));
+        }
+        if let Some(configured_target) = std::env::var_os("CARGO_TARGET_DIR") {
+            candidates
+                .push(target_root(&workspace, configured_target).join(&profile).join(binary_name));
+        }
+        if let Ok(current_exe) = std::env::current_exe() {
+            if let Some(parent) = current_exe.parent() {
+                candidates.push(parent.join(binary_name));
+                if parent.file_name().is_some_and(|name| name == "deps") {
+                    if let Some(profile_dir) = parent.parent() {
+                        candidates.push(profile_dir.join(binary_name));
+                    }
+                }
+            }
+        }
+        candidates.push(workspace.join("target").join(&profile).join(binary_name));
+        if let Some(path) = std::env::var_os("PATH") {
+            candidates.extend(std::env::split_paths(&path).map(|dir| dir.join(binary_name)));
+        }
+
+        if let Some(path) = candidates.iter().find(|path| is_executable_file(path)) {
+            return Ok(path.clone());
+        }
+        let searched = candidates
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         Err(AgentFsError::DaemonError(format!(
-            "agentfs-fuse-host binary not found at {}. Build with: cargo build -p agentfs-fuse-host",
-            host_path.display()
+            "agentfs-fuse-host binary not found (searched: {searched}). Build with: cargo build -p agentfs-fuse-host --features fuse"
         )))
     }
 
@@ -1069,14 +1143,38 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_find_fuse_host_binary() {
-        // This test may fail if the binary isn't built, which is acceptable
-        match fuse_impl::find_fuse_host_path() {
-            Ok(path) => {
-                assert!(path.exists(), "FUSE host path exists: {}", path.display());
-            }
-            Err(_) => {
-                // Binary not built yet - acceptable during development
-            }
+        let path = fuse_impl::find_fuse_host_path()
+            .expect("the test bootstrap must build an executable FUSE host");
+        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/agentfs");
+        std::fs::create_dir_all(&log_dir).expect("create AgentFS test log directory");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after Unix epoch")
+            .as_nanos();
+        let log = log_dir.join(format!(
+            "test-find-fuse-host-binary-{}-{nonce}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log, format!("resolved={}\n", path.display()))
+            .expect("write FUSE host discovery log");
+
+        assert!(
+            path.is_file(),
+            "FUSE host path exists: {}; log={}",
+            path.display(),
+            log.display()
+        );
+        if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
+            let workspace = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let target = fuse_impl::target_root(&workspace, target);
+            assert!(
+                path.starts_with(&target),
+                "FUSE host must come from CARGO_TARGET_DIR when configured; resolved={} target={} log={}",
+                path.display(),
+                target.display(),
+                log.display()
+            );
         }
     }
 

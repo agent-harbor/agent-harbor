@@ -36,6 +36,63 @@
       agentVersions = import ../agent-versions.nix;
       agentPlatformKey = "${pkgs.stdenv.hostPlatform.node.platform}-${pkgs.stdenv.hostPlatform.node.arch}";
 
+      # nextest 0.9.133 can segfault in `Filterset::matches_test` while applying
+      # this repository's overrides to the full 20k+ test inventory. Keep the
+      # runner independently pinned so a test-infrastructure fix does not
+      # require updating every package supplied by the Nixpkgs input.
+      cargoNextestVersion = "0.9.143";
+      cargoNextestSource =
+        {
+          "x86_64-linux" = {
+            target = "x86_64-unknown-linux-musl";
+            sha256 = "6d891c18105ec2d33f6e441a4f92b7ccab47ba263e22055c8bb66884243f3389";
+          };
+          "aarch64-linux" = {
+            target = "aarch64-unknown-linux-musl";
+            sha256 = "0560ce0ce017f368c54b5db86588370fc03b470985490fa81200e62a657dda05";
+          };
+          "x86_64-darwin" = {
+            target = "universal-apple-darwin";
+            sha256 = "4830d430411148d17602a75cc880bfb4dc8dac153dea59a48a2ef4cc93577f07";
+          };
+          "aarch64-darwin" = {
+            target = "universal-apple-darwin";
+            sha256 = "4830d430411148d17602a75cc880bfb4dc8dac153dea59a48a2ef4cc93577f07";
+          };
+        }
+        .${system} or (throw "cargo-nextest ${cargoNextestVersion} has no artifact for ${system}");
+      cargoNextest = pkgs.stdenvNoCC.mkDerivation {
+        pname = "cargo-nextest";
+        version = cargoNextestVersion;
+        src = pkgs.fetchurl {
+          url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${cargoNextestVersion}/cargo-nextest-${cargoNextestVersion}-${cargoNextestSource.target}.tar.gz";
+          inherit (cargoNextestSource) sha256;
+        };
+        sourceRoot = ".";
+        dontBuild = true;
+        dontStrip = true;
+        strictDeps = true;
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 cargo-nextest "$out/bin/cargo-nextest"
+          runHook postInstall
+        '';
+        doInstallCheck = true;
+        installCheckPhase = ''
+          actual="$($out/bin/cargo-nextest --version)"
+          case "$actual" in
+            *"${cargoNextestVersion}"*) ;;
+            *)
+              echo "expected cargo-nextest ${cargoNextestVersion}, got: $actual" >&2
+              exit 1
+              ;;
+          esac
+        '';
+        meta = pkgs.cargo-nextest.meta // {
+          sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
+        };
+      };
+
       mkClaudeCodeVersionEntry =
         version:
         if version == pkgs.claude-code.version then
@@ -243,6 +300,85 @@
       grok-default-package =
         assert builtins.elem agentVersions.grok-default agentVersions.grok;
         grok-versions.${agentVersions.grok-default};
+
+      # AntiGravity's release archives contain one prebuilt binary named
+      # `antigravity`. Package it as `agy`, the public CLI name used by Agent
+      # Harbor, and patch its Linux runtime dependencies into the Nix store.
+      agyAssetPlatform =
+        if system == "x86_64-linux" then
+          "linux_x64"
+        else if system == "aarch64-linux" then
+          "linux_arm64"
+        else if system == "x86_64-darwin" then
+          "mac_x64"
+        else if system == "aarch64-darwin" then
+          "mac_arm64"
+        else
+          throw "unsupported system for AntiGravity packaging: ${system}";
+
+      mkAgyVersionEntry =
+        version:
+        let
+          checksum =
+            agentVersions.agy-sha256.${version}.${agentPlatformKey} or (throw ''
+              AntiGravity CLI ${version} has no ${agentPlatformKey} checksum in
+              nix/agent-versions.nix
+            '');
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "google-antigravity-cli";
+          inherit version;
+          src = pkgs.fetchurl {
+            url = "https://github.com/google-antigravity/antigravity-cli/releases/download/${version}/agy_cli_${agyAssetPlatform}.tar.gz";
+            sha256 = checksum;
+          };
+          sourceRoot = ".";
+          dontConfigure = true;
+          dontBuild = true;
+          dontStrip = true;
+          strictDeps = true;
+          nativeBuildInputs = lib.optionals isLinux [ pkgs.autoPatchelfHook ];
+          buildInputs = lib.optionals isLinux [
+            pkgs.stdenv.cc.cc.lib
+            pkgs.glibc
+          ];
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 antigravity "$out/bin/agy"
+            runHook postInstall
+          '';
+          doInstallCheck = true;
+          installCheckPhase = ''
+            export HOME="$TMPDIR/home"
+            mkdir -p "$HOME"
+            actual="$($out/bin/agy --version)"
+            case "$actual" in
+              *"${version}"*) ;;
+              *)
+                echo "expected AntiGravity ${version}, got: $actual" >&2
+                exit 1
+                ;;
+            esac
+          '';
+          passthru.agentHarborVersionOverride = true;
+          meta = {
+            description = "Google AntiGravity coding-agent CLI";
+            homepage = "https://github.com/google-antigravity/antigravity-cli";
+            license = lib.licenses.unfree;
+            mainProgram = "agy";
+            platforms = lib.platforms.unix;
+          };
+        };
+
+      agy-versions = builtins.listToAttrs (
+        map (version: {
+          name = version;
+          value = mkAgyVersionEntry version;
+        }) agentVersions.agy
+      );
+      agy-default-package =
+        assert builtins.elem agentVersions.agy-default agentVersions.agy;
+        agy-versions.${agentVersions.agy-default};
 
       # ─────────────────────────────────────────────────────────────────────
       # Rolling multi-version support for additional third-party agents.
@@ -848,15 +984,6 @@
         exit 1
       '';
 
-      agy-install-note = pkgs.writeShellScriptBin "agy-install-note" ''
-        cat >&2 <<'EOF'
-        AntiGravity CLI (`agy`) is not packaged in this nixpkgs pin.
-        Install AntiGravity CLI into your user profile so `agy --version` works
-        before running AntiGravity launcher or health checks.
-        EOF
-        exit 1
-      '';
-
       # ─────────────────────────────────────────────────────────────────────
       # Rolling multi-version compatibility (Multi-Version-Agent-Compatibility
       # M3). Version lists mirror DIY_CLAUDE_CODE_VERSIONS /
@@ -935,6 +1062,7 @@
               ampVersions = amp-versions;
               cursorVersions = cursor-versions;
               grokVersions = grok-versions;
+              agyVersions = agy-versions;
             };
           }
           ''
@@ -949,6 +1077,7 @@
             ${mkAgentVersionSymlinkBlock "amp" amp-versions}
             ${mkAgentVersionSymlinkBlock "cursor-agent" cursor-versions}
             ${mkAgentVersionSymlinkBlock "grok" grok-versions}
+            ${mkAgentVersionSymlinkBlock "agy" agy-versions}
           '';
 
       # Build-time regression check for the exact failure mode that otherwise
@@ -987,6 +1116,17 @@
             "${codex-versions.${version}}/bin/codex"
           printf '%s\n' "$codex_actual" > "$out/codex-${version}-version"
         '') agentVersions.codex}
+        ${lib.concatMapStringsSep "\n" (version: ''
+          agy_actual="$(${agy-versions.${version}}/bin/agy --version)"
+          case "$agy_actual" in
+            *"${version}"*) ;;
+            *)
+              echo "expected AntiGravity ${version}, got: $agy_actual" >&2
+              exit 1
+              ;;
+          esac
+          printf '%s\n' "$agy_actual" > "$out/agy-${version}-version"
+        '') agentVersions.agy}
       '';
 
     in
@@ -1008,6 +1148,8 @@
           amp-versions
           cursor-versions
           grok-versions
+          agy-versions
+          agy-default-package
           agentVersionSymlinks
           agentVersionMatrix
           ;
@@ -1030,6 +1172,7 @@
             pkgs.qwen-code
             cursor-default-package
             codex-default-package
+            agy-default-package
             claude-with-playwright
             pkgs.github-copilot-cli
             # The REAL Sourcegraph coding agent (`bin/amp`), NOT `pkgs.amp` — that
@@ -1043,9 +1186,7 @@
             pkgs.codex-acp
           ]
           ++ lib.optional (grok-build != null) grok-build
-          ++ lib.optional (grok-build == null) grok-install-note
-          ++ lib.optional (pkgs ? agy) pkgs.agy
-          ++ lib.optional (!(pkgs ? agy)) agy-install-note;
+          ++ lib.optional (grok-build == null) grok-install-note;
 
         # AI-powered coding assistants and related tools
         # Prefer nixpkgs packages so flake input bumps reuse the official binary
@@ -1206,7 +1347,7 @@
         # Cargo/Rust development tools
         cargoTools = [
           pkgs.cargo-outdated
-          pkgs.cargo-nextest
+          cargoNextest
           pkgs.cargo-insta
         ];
 

@@ -72,18 +72,15 @@ is_agent_harbor_tempdir() {
   [[ -e "$dir/agent-requests" ]] && return 0
   [[ -e "$dir/workspace/.opencode" ]] && return 0
   [[ -e "$dir/workspace/.git/opencode" ]] && return 0
-  # `compgen -G` is a bash builtin that answers "does this glob match any
-  # existing path?" with the same truth value as the previous
-  # `find … -print -quit | grep -q .`, but WITHOUT forking. That matters a
-  # lot here: this predicate runs once per candidate `.tmp*` directory, and a
-  # developer's temp root routinely accumulates thousands of them (tempfile's
-  # `.tmpXXXXXX` naming is shared by every Rust crate in the workspace, and
-  # only the small subset carrying an Agent Harbor marker is ever removed, so
-  # the non-matching majority is rescanned on every run and grows forever).
-  # At two forks per directory and ~40 ms per fork on Windows/MSYS, 6 500
-  # leftover directories turned this pre-flight pass into a ~10-minute tax on
-  # EVERY `just test-*` invocation — measured at 10 min to reclaim 3.4 MiB.
-  compgen -G "$dir/ah-recording-*.ahr" >/dev/null 2>&1
+  # Test the recording glob with shell expansion instead of `compgen`. Some
+  # minimal Bash builds (including the one in the project Nix shell) omit that
+  # optional builtin. This remains fork-free, which matters because the
+  # predicate runs once for every `.tmp*` directory in the temp root.
+  local recording
+  for recording in "$dir"/ah-recording-*.ahr; do
+    [[ -e "$recording" ]] && return 0
+  done
+  return 1
 }
 
 find_stale_dirs() {

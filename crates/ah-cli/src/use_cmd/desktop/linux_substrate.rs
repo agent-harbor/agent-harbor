@@ -823,8 +823,11 @@ mod tests {
 
     #[test]
     fn test_attach_local_preserves_host_runtime_without_owning_it() {
+        let log_path = test_log_path("test_attach_local_preserves_host_runtime_without_owning_it");
         let host_runtime = tempfile::tempdir().expect("host runtime");
         let runtime_path = host_runtime.path().to_path_buf();
+        let sentinel = runtime_path.join("host-sentinel");
+        std::fs::write(&sentinel, "host-owned").expect("host sentinel");
         let substrate = LinuxSubstrate::attach_local_from_environment(
             Some("wayland-host".to_string()),
             None,
@@ -844,6 +847,17 @@ mod tests {
 
         let mut command = Command::new("true");
         substrate.apply_env(&mut command);
+        std::fs::write(
+            &log_path,
+            format!(
+                "runtime={}\nowned={}\nwayland={:?}\ndbus={:?}\n",
+                runtime_path.display(),
+                substrate.runtime_dir.is_some(),
+                explicit_env(&command, "WAYLAND_DISPLAY"),
+                explicit_env(&command, "DBUS_SESSION_BUS_ADDRESS"),
+            ),
+        )
+        .expect("write log");
         assert_eq!(
             explicit_env_value(&command, "XDG_RUNTIME_DIR").as_deref(),
             Some(runtime_path.to_string_lossy().as_ref())
@@ -855,8 +869,10 @@ mod tests {
 
         drop(substrate);
         assert!(
-            runtime_path.exists(),
-            "dropping a local attachment must preserve the host runtime"
+            runtime_path.exists() && sentinel.exists(),
+            "dropping a local attachment must preserve the host runtime; log={} size={} bytes",
+            log_path.display(),
+            std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0)
         );
     }
 

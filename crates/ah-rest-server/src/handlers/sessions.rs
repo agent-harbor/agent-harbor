@@ -22,7 +22,7 @@ use crate::error::ServerError;
 use crate::handlers::agentfs::{require_agentfs_branch_access, require_agentfs_snapshot_access};
 use crate::handlers::file_content::raw_file_response;
 use crate::handlers::tasks::validate_workspace_path;
-use crate::middleware::tenant::AuthenticatedTenantPrincipal;
+use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::models::{InternalSession, sort_sessions_newest_first};
 use crate::state::AppState;
 use ah_core::AgentType as CoreAgentType;
@@ -51,7 +51,7 @@ use axum::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
     },
     http::{
-        HeaderMap, HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, Method, StatusCode,
         header::{CONTENT_DISPOSITION, CONTENT_TYPE},
     },
     response::sse::{Event, KeepAlive, Sse},
@@ -159,6 +159,86 @@ fn org_level_session_role_allowed(principal: &AuthenticatedTenantPrincipal) -> b
     }
 }
 
+/// Resolve custom organization roles against the same merged org context used
+/// by share and steering authorization.
+///
+/// Hosted installations can name their operator role `founder`, `maintainer`,
+/// or another project-specific identifier. The compatibility principal stores
+/// only that name, so hard-coding canonical role strings would deny an
+/// authenticated wildcard or `task.steer` holder after they created an
+/// org-level session. Canonical roles and non-JWT deployments retain their
+/// existing fast path; custom JWT roles must be bound by the authoritative org
+/// configuration and resolve to a role that may operate/mint shares.
+async fn org_level_session_authorized(
+    state: &AppState,
+    principal: &AuthenticatedTenantPrincipal,
+    request_principal: &RequestPrincipal,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<bool> {
+    if org_level_session_role_allowed(principal) {
+        return Ok(true);
+    }
+    let Some(claims) = request_principal.0.as_ref() else {
+        return Ok(false);
+    };
+
+    let session = require_tenant_session(state, tenant_ctx, session_id).await?;
+    let workspace_root = FsPath::new(session.session.workspace.mount_path.as_str());
+    let project = claims.project_id.as_deref();
+    let (role, authority) = state
+        .grantee_resolver
+        .resolve(Some(claims), tenant_ctx, project, Some(workspace_root))
+        .await;
+
+    Ok(role.can_mint_share() && authority.authenticated && authority.bound_identity)
+}
+
+/// Extract the one capability token accepted by a share-aware session route.
+///
+/// The selected-team middleware runs before handlers. A cross-tenant grantee
+/// therefore cannot be authorized against the caller's [`TenantContext`]; the
+/// token-bearing handlers intentionally resolve the owning tenant from the
+/// grant instead. Keep that exception constrained to the exact read surfaces
+/// that repeat the same token validation and redaction decision downstream.
+fn session_share_capability_token(
+    method: &Method,
+    matched_path: &str,
+    query: Option<&str>,
+) -> Option<String> {
+    let share_aware = matches!(
+        (method, matched_path),
+        (
+            &Method::GET | &Method::HEAD,
+            "/api/v1/sessions/:id/diff"
+                | "/api/v1/sessions/:id/diff/*path"
+                | "/api/v1/sessions/:id/files"
+                | "/api/v1/sessions/:id/files/content/*path"
+                | "/api/v1/sessions/:id/conversation"
+                | "/api/v1/sessions/:id/recording/moments",
+        ) | (
+            &Method::POST,
+            "/api/v1/sessions/:id/recording/seek" | "/api/v1/sessions/:id/suggestions"
+        )
+    );
+    if !share_aware {
+        return None;
+    }
+
+    let mut tokens = query
+        .into_iter()
+        .flat_map(|query| url::form_urlencoded::parse(query.as_bytes()))
+        .filter_map(|(key, value)| (key == "st").then_some(value.into_owned()));
+    let token = tokens.next()?;
+    // Do not let the boundary and handler choose different values from an
+    // ambiguous query. Falling through preserves the caller-owned check and
+    // cannot widen access.
+    if tokens.next().is_some() {
+        return None;
+    }
+    Some(token)
+}
+
 /// Enforce the selected-team ownership contract before any session handler.
 ///
 /// This lives at the HTTP boundary rather than in selected handlers so native
@@ -204,6 +284,27 @@ pub(crate) async fn session_team_scope_middleware(
         Ok(None) => return next.run(req).await,
         Err(error) => return error.into_response(),
     };
+
+    if let Some(token) =
+        session_share_capability_token(req.method(), matched_path.as_str(), req.uri().query())
+    {
+        let grant_tenant =
+            match crate::handlers::sharing::resolve_share_view_policy(&state, &session_id, &token)
+                .await
+            {
+                Ok((grant_tenant, _policy)) => grant_tenant,
+                Err(error) => return error.into_response(),
+            };
+        // Validate that the token's persisted owning tenant still owns the
+        // addressed session before handing off. The handler repeats this check
+        // while deriving its redaction policy, keeping the authorization valid
+        // across any intervening state change.
+        if let Err(error) = require_tenant_session(&state, &grant_tenant, &session_id).await {
+            return error.into_response();
+        }
+        return next.run(req).await;
+    }
+
     let Some(tenant_ctx) = req.extensions().get::<TenantContext>().cloned() else {
         return ServerError::Internal(
             "TenantContext is unavailable for session authorization".to_string(),
@@ -227,6 +328,7 @@ pub(crate) async fn session_team_scope_middleware(
         .get::<AuthenticatedTenantPrincipal>()
         .cloned()
         .unwrap_or_default();
+    let request_principal = req.extensions().get::<RequestPrincipal>().cloned().unwrap_or_default();
 
     let scope = match state
         .session_store
@@ -267,7 +369,18 @@ pub(crate) async fn session_team_scope_middleware(
         Some(Some(owning_team)) => {
             team_ctx.team().is_some_and(|selected| selected.as_str() == owning_team)
         }
-        Some(None) => org_level_session_role_allowed(&principal),
+        Some(None) => match org_level_session_authorized(
+            &state,
+            &principal,
+            &request_principal,
+            &tenant_ctx,
+            &session_id,
+        )
+        .await
+        {
+            Ok(authorized) => authorized,
+            Err(error) => return error.into_response(),
+        },
     };
     if !authorized {
         tracing::warn!(
@@ -1084,7 +1197,7 @@ pub(crate) async fn require_tenant_session(
         // the placeholder.
         let db_workspace_path = {
             use ah_local_db::models::SessionStore as DbSessionStore;
-            DbSessionStore::new(state.db.pool(), tenant_ctx)
+            DbSessionStore::for_database(state.db.as_ref(), tenant_ctx)
                 .get(session_id)
                 .await
                 .ok()
@@ -1102,6 +1215,28 @@ pub(crate) async fn require_tenant_session(
     }
 
     Err(ServerError::SessionNotFound(session_id.to_string()))
+}
+
+/// Resolve an executor route after the caller has already established that
+/// `tenant_ctx` owns `session_id` through [`require_tenant_session`].
+///
+/// Older in-memory routers do not carry route-level tenant metadata. Their
+/// route is still safe to use here because the session row is the authority.
+/// A router that does carry ownership metadata never gets the legacy fallback,
+/// so a conflicting or foreign binding remains fail-closed.
+async fn route_verified_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> Option<crate::executor_routing::ExecutorRoute> {
+    let router = state.executor_session_router.as_ref()?;
+    if let Some(route) = router.route_session_for_tenant(tenant_ctx, session_id).await {
+        return Some(route);
+    }
+    if router.route_tenant_id(session_id).await.is_some() {
+        return None;
+    }
+    router.route_session(session_id).await
 }
 
 async fn require_tenant_parent_sessions(
@@ -1967,10 +2102,10 @@ fn merge_session_event_sources(
     ahr_events: Vec<SessionEvent>,
 ) -> Vec<SessionEvent> {
     if sql_events.is_empty() {
-        return ahr_events;
+        return chronologically_sorted_session_events(ahr_events);
     }
     if ahr_events.is_empty() {
-        return sql_events;
+        return chronologically_sorted_session_events(sql_events);
     }
 
     let mut sql_status_counts = status_counts(&sql_events);
@@ -1997,7 +2132,15 @@ fn merge_session_event_sources(
         }
         merged.push(event);
     }
-    merged
+    chronologically_sorted_session_events(merged)
+}
+
+fn chronologically_sorted_session_events(mut events: Vec<SessionEvent>) -> Vec<SessionEvent> {
+    // `sort_by_key` is stable, so events with identical timestamps retain their
+    // durable source order while mixed SQL/AHR history satisfies the REST
+    // contract's timestamp ordering requirement.
+    events.sort_by_key(SessionEvent::timestamp);
+    events
 }
 
 fn status_counts(events: &[SessionEvent]) -> Vec<(SessionStatus, usize)> {
@@ -2571,7 +2714,7 @@ pub async fn create_session(
     }
 
     if let Some(task_id) = task_id.as_ref() {
-        let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+        let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
         if task_store
             .get(&TaskId(task_id.clone()))
             .await
@@ -2588,8 +2731,8 @@ pub async fn create_session(
     // Create the session record using the tenant context from the request.
     // Org-Team OT4: stamp the active team so team-scoped dashboards can filter
     // this session; `team = None` leaves it org-level.
-    let session_store =
-        DbSessionStore::new(state.db.pool(), &tenant_ctx).with_team(team_ctx.team().cloned());
+    let session_store = DbSessionStore::for_database(state.db.as_ref(), &tenant_ctx)
+        .with_team(team_ctx.team().cloned());
 
     // Serialize sandbox config alongside runtime config for later retrieval.
     // We use a wrapper structure that includes both runtime and sandbox configs.
@@ -2675,7 +2818,7 @@ pub async fn create_session(
 
     // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
     // This record is required by the TaskExecutor to get the prompt and other launch params.
-    let task_store = TaskLaunchParamsStore::new(state.db.pool(), &tenant_ctx);
+    let task_store = TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_launch_params = TaskLaunchParamsRecord {
         id: 0, // Will be set by database
         session_id: session_id.clone(),
@@ -3355,7 +3498,7 @@ async fn create_session_branch_from_request(
         fleet_assignment: None,
     };
 
-    let db_session_store = DbSessionStore::new(state.db.pool(), tenant_ctx);
+    let db_session_store = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx);
     let parent_record = db_session_store
         .get(parent_session_id)
         .await?
@@ -4074,13 +4217,11 @@ async fn get_session_diff_scoped(
     // or `Some(Local)` both fall through to the existing local-only
     // implementation; `Some(Executor)` either dispatches the RPC or
     // surfaces the `executor_unreachable` 503.
-    if let Some(router) = state.executor_session_router.as_ref() {
-        if let Some(route) = router.route_session(&session_id).await {
-            if let Some(response) =
-                try_dispatch_session_diff(state, &session_id, &route, policy).await?
-            {
-                return Ok(response);
-            }
+    if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
+        if let Some(response) =
+            try_dispatch_session_diff(state, &session_id, &route, policy).await?
+        {
+            return Ok(response);
         }
     }
 
@@ -4419,13 +4560,11 @@ async fn list_session_files_scoped(
 ) -> ServerResult<Response> {
     require_tenant_session(state, tenant_ctx, &session_id).await?;
     if query.snapshot_id.is_none() {
-        if let Some(router) = state.executor_session_router.as_ref() {
-            if let Some(route) = router.route_session(&session_id).await {
-                if let Some(response) =
-                    try_dispatch_session_files(state, &session_id, &route, &query).await?
-                {
-                    return Ok(redacted_json_response(response, policy));
-                }
+        if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
+            if let Some(response) =
+                try_dispatch_session_files(state, &session_id, &route, &query).await?
+            {
+                return Ok(redacted_json_response(response, policy));
             }
         }
     }
@@ -4835,14 +4974,12 @@ pub async fn get_session_file_metadata(
     let requested_path = normalize_session_request_path(&path)?;
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     if query.snapshot_id.is_none() {
-        if let Some(router) = state.executor_session_router.as_ref() {
-            if let Some(route) = router.route_session(&session_id).await {
-                if let Some(metadata) =
-                    try_dispatch_session_file_metadata(&state, &session_id, &requested_path, &route)
-                        .await?
-                {
-                    return Ok(Json(metadata));
-                }
+        if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
+            if let Some(metadata) =
+                try_dispatch_session_file_metadata(&state, &session_id, &requested_path, &route)
+                    .await?
+            {
+                return Ok(Json(metadata));
             }
         }
     }
@@ -4965,19 +5102,17 @@ async fn read_session_file_content_scoped(
     // AgentFS snapshot path below, which IS redacted — an un-redacted body never
     // reaches an external audience.
     if query.snapshot_id.is_none() && policy == RedactionPolicy::None {
-        if let Some(router) = state.executor_session_router.as_ref() {
-            if let Some(route) = router.route_session(&session_id).await {
-                if let Some(response) = try_dispatch_session_file_content(
-                    state,
-                    &session_id,
-                    &requested_path,
-                    &route,
-                    headers.clone(),
-                )
-                .await?
-                {
-                    return Ok(response);
-                }
+        if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
+            if let Some(response) = try_dispatch_session_file_content(
+                state,
+                &session_id,
+                &requested_path,
+                &route,
+                headers.clone(),
+            )
+            .await?
+            {
+                return Ok(response);
             }
         }
     }
@@ -5061,19 +5196,12 @@ async fn get_session_file_diff_scoped(
     let requested_path = normalize_session_request_path(&path)?;
     require_tenant_session(state, tenant_ctx, &session_id).await?;
     if query.snapshot_id.is_none() {
-        if let Some(router) = state.executor_session_router.as_ref() {
-            if let Some(route) = router.route_session(&session_id).await {
-                if let Some(diff) = try_dispatch_session_file_diff(
-                    state,
-                    &session_id,
-                    &requested_path,
-                    &route,
-                    &query,
-                )
-                .await?
-                {
-                    return Ok(redacted_json_response(diff, policy));
-                }
+        if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
+            if let Some(diff) =
+                try_dispatch_session_file_diff(state, &session_id, &requested_path, &route, &query)
+                    .await?
+            {
+                return Ok(redacted_json_response(diff, policy));
             }
         }
     }
@@ -6533,11 +6661,9 @@ pub async fn get_session_logs(
 ) -> ServerResult<Response> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
-    if let Some(router) = state.executor_session_router.as_ref() {
-        if let Some(route) = router.route_session(&session_id).await {
-            if let Some(response) = try_dispatch_session_logs(&state, &route, &query).await? {
-                return Ok(response);
-            }
+    if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
+        if let Some(response) = try_dispatch_session_logs(&state, &route, &query).await? {
+            return Ok(response);
         }
     }
 
@@ -9113,6 +9239,53 @@ mod tests {
     }
 
     #[test]
+    fn session_share_capability_boundary_is_exact_and_unambiguous() {
+        let log = create_test_log("session-share-capability-boundary");
+        for (method, path) in [
+            (Method::GET, "/api/v1/sessions/:id/diff"),
+            (Method::HEAD, "/api/v1/sessions/:id/diff/*path"),
+            (Method::GET, "/api/v1/sessions/:id/files"),
+            (Method::GET, "/api/v1/sessions/:id/files/content/*path"),
+            (Method::GET, "/api/v1/sessions/:id/conversation"),
+            (Method::GET, "/api/v1/sessions/:id/recording/moments"),
+            (Method::POST, "/api/v1/sessions/:id/recording/seek"),
+            (Method::POST, "/api/v1/sessions/:id/suggestions"),
+        ] {
+            assert_eq!(
+                session_share_capability_token(&method, path, Some("st=grant%2Dtoken")).as_deref(),
+                Some("grant-token"),
+                "method={method} path={path}"
+            );
+        }
+
+        for (method, path) in [
+            (Method::GET, "/api/v1/sessions/:id"),
+            (Method::GET, "/api/v1/sessions/:id/files/*path"),
+            (Method::GET, "/api/v1/sessions/:id/recording/history"),
+            (Method::GET, "/api/v1/sessions/:id/terminal"),
+            (Method::POST, "/api/v1/sessions/:id/diff"),
+            (Method::GET, "/api/v1/sessions/:id/suggestions"),
+            (Method::GET, "/api/v1/sessions/:id/recording/seek"),
+        ] {
+            assert_eq!(
+                session_share_capability_token(&method, path, Some("st=grant-token")),
+                None,
+                "method={method} path={path}"
+            );
+        }
+        assert_eq!(
+            session_share_capability_token(
+                &Method::GET,
+                "/api/v1/sessions/:id/conversation",
+                Some("st=first&st=second")
+            ),
+            None,
+            "ambiguous tokens must not bypass caller-owned authorization"
+        );
+        std::fs::remove_file(log).expect("remove passing test log");
+    }
+
+    #[test]
     fn native_fork_agent_type_maps_grok_to_core_grok() {
         let choice = AgentChoice {
             agent: AgentSoftwareBuild {
@@ -9527,6 +9700,36 @@ mod tests {
         assert!(
             merged.contains(&running) && merged.contains(&uploaded),
             "merged event set must preserve both status and uploaded activity; log={}; merged={merged:?}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn mixed_sql_and_ahr_events_are_replayed_in_timestamp_order() {
+        let log_path = create_test_log("mixed-sql-and-ahr-events-timestamp-order");
+        let running = SessionEvent::status(SessionStatus::Running, 1_700_000_002_000);
+        let earlier_upload = SessionEvent::log(
+            SessionLogLevel::Info,
+            "uploaded before the durable status".to_string(),
+            None,
+            1_700_000_001_000,
+        );
+        let completed = SessionEvent::status(SessionStatus::Completed, 1_700_000_003_000);
+
+        let merged = merge_session_event_sources(
+            vec![running.clone()],
+            vec![earlier_upload.clone(), completed.clone()],
+        );
+
+        assert_eq!(
+            merged,
+            vec![earlier_upload, running, completed],
+            "mixed durable sources must replay in stable timestamp order; log={}",
+            log_path.display()
+        );
+        assert!(
+            merged.windows(2).all(|window| window[0].timestamp() <= window[1].timestamp()),
+            "mixed durable history contains a timestamp inversion; log={}; merged={merged:?}",
             log_path.display()
         );
     }

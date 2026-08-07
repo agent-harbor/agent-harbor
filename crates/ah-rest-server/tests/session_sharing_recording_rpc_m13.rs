@@ -73,7 +73,9 @@ fn create_jwt_token(org_id: &str) -> String {
         aud: None,
         org_id: Some(org_id.to_string()),
         project_id: None,
-        roles: vec!["user".to_string()],
+        // Exercise order-independent projection of the signed role set through
+        // the real multi-tenant middleware: `user` must not mask `operator`.
+        roles: vec!["user".to_string(), "operator".to_string()],
     };
     encode(
         &Header::default(),
@@ -727,7 +729,8 @@ async fn create_multitenant_server(
     let deps = DefaultServerDependencies::new_read_only(config).await?;
     let (mut state, _abort) = deps.into_state_with_abort_handles();
     // The owning tenant must be able to mint an external share; the default
-    // resolver would cap a role-`user` JWT at Viewer, so inject the owner stub.
+    // resolver is independent from the middleware's canonical org-role gate, so
+    // inject the owner stub to authorize the share scope requested below.
     state.grantee_resolver = Arc::new(StubGranteeResolver::owner());
     // Hand back the session store so the test can seed a tenant-owned session
     // directly (the read-only MultiTenant deps have no task controller, so the

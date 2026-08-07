@@ -15,7 +15,8 @@
 //! never reaches the executor (the mock pull client must observe zero
 //! `read_branch_file` / `write_branch_file` calls from the attacker).
 
-use std::net::TcpListener;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
 const TEST_JWT_SECRET: &str = "test-secret-key-for-branch-file-tenant-isolation";
 const TENANT_A: &str = "11111111-1111-1111-1111-111111111111";
@@ -64,6 +66,24 @@ fn mint_jwt(org_id: &str) -> String {
         &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
     )
     .expect("encode JWT")
+}
+
+fn create_test_log(test_name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "ah-rest-server-{test_name}-{}.log",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&path, format!("test={test_name}\n")).expect("create branch isolation test log");
+    path
+}
+
+fn append_test_log(path: &Path, message: impl std::fmt::Display) {
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap_or_else(|error| panic!("open test log {}: {error}", path.display()));
+    writeln!(file, "{message}")
+        .unwrap_or_else(|error| panic!("append test log {}: {error}", path.display()));
 }
 
 struct MockBranchExecutor {
@@ -150,6 +170,14 @@ impl ExecutorPullClient for MockBranchExecutor {
 struct Harness {
     base_url: String,
     mock: Arc<MockBranchExecutor>,
+    log_path: PathBuf,
+    server_task: JoinHandle<()>,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.server_task.abort();
+    }
 }
 
 async fn spawn_server(
@@ -158,13 +186,11 @@ async fn spawn_server(
     executor_id: &str,
     initial: &[u8],
     owning_tenant: &str,
+    test_name: &str,
 ) -> Harness {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    let addr = listener.local_addr().expect("addr");
-    drop(listener);
-
+    let log_path = create_test_log(test_name);
     let config = ServerConfig {
-        bind_addr: addr,
+        bind_addr: "127.0.0.1:0".parse().expect("ephemeral bind address"),
         deployment_mode: DeploymentMode::MultiTenant,
         jwt_secret: Some(TEST_JWT_SECRET.to_string()),
         ..Default::default()
@@ -196,31 +222,54 @@ async fn spawn_server(
     presence.register(executor_id, executor_id, Instant::now()).await;
 
     let server = Server::with_state(config, state).await.expect("server");
+    let bound = server.bind().await.expect("bind server");
+    let addr = bound.local_addr();
     let base_url = format!("http://{addr}");
-    tokio::spawn(async move {
-        let _ = server.run().await;
+    append_test_log(&log_path, format!("server={base_url}"));
+    let mut server_task = tokio::spawn(async move {
+        let result = bound.serve().await;
         for abort in abort_handles.drain(..) {
             abort.abort();
         }
+        result.expect("branch-file tenant-isolation server failed");
     });
 
-    wait_for_health(&base_url).await;
-    Harness { base_url, mock }
+    wait_for_health(&base_url, &mut server_task, &log_path).await;
+    Harness {
+        base_url,
+        mock,
+        log_path,
+        server_task,
+    }
 }
 
-async fn wait_for_health(base_url: &str) {
-    let client = Client::new();
+async fn wait_for_health(base_url: &str, server_task: &mut JoinHandle<()>, log_path: &Path) {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .expect("health client");
     let healthz = format!("{base_url}/api/v1/healthz");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if let Ok(response) = client.get(&healthz).send().await {
+        let response = tokio::select! {
+            result = &mut *server_task => {
+                panic!(
+                    "server stopped before becoming healthy at {healthz}: {result:?}; log={}",
+                    log_path.display()
+                );
+            }
+            response = client.get(&healthz).send() => response,
+        };
+        if let Ok(response) = response {
             if response.status().is_success() {
+                append_test_log(log_path, format!("health={}", response.status()));
                 return;
             }
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "server did not become healthy at {healthz}"
+            "server did not become healthy at {healthz}; log={}",
+            log_path.display()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -240,7 +289,15 @@ async fn cross_tenant_read_branch_file_dispatch_is_rejected() {
     let executor_id = "exec-tenant-a";
     let initial = b"TENANT-A-SECRET-BYTES";
 
-    let harness = spawn_server(branch_id, file_path, executor_id, initial, TENANT_A).await;
+    let harness = spawn_server(
+        branch_id,
+        file_path,
+        executor_id,
+        initial,
+        TENANT_A,
+        "cross-tenant-read-branch-file",
+    )
+    .await;
     let client = Client::new();
     let get_url = format!(
         "{}/api/v1/branches/{}/files/{}",
@@ -258,16 +315,26 @@ async fn cross_tenant_read_branch_file_dispatch_is_rejected() {
         .send()
         .await
         .expect("send attacker GET");
+    append_test_log(
+        &harness.log_path,
+        format!("attacker_get={}", response.status()),
+    );
     assert_eq!(
         response.status(),
         StatusCode::NOT_FOUND,
-        "cross-tenant GET must be denied"
+        "cross-tenant GET must be denied; log={}",
+        harness.log_path.display()
     );
     let body = response.bytes().await.expect("read attacker body").to_vec();
+    append_test_log(
+        &harness.log_path,
+        format!("attacker_body={:?}", String::from_utf8_lossy(&body)),
+    );
     assert!(
         !body.windows(initial.len()).any(|window| window == initial),
-        "attacker body must not contain TENANT-A-SECRET-BYTES; got: {:?}",
-        String::from_utf8_lossy(&body)
+        "attacker body must not contain TENANT-A-SECRET-BYTES; got: {:?}; log={}",
+        String::from_utf8_lossy(&body),
+        harness.log_path.display()
     );
 
     // (2) The owning tenant (Tenant A) can still reach the branch via
@@ -279,15 +346,26 @@ async fn cross_tenant_read_branch_file_dispatch_is_rejected() {
         .send()
         .await
         .expect("send owner GET");
+    append_test_log(
+        &harness.log_path,
+        format!("owner_get={}", response.status()),
+    );
     assert_eq!(
         response.status(),
         StatusCode::OK,
-        "owning tenant must still reach the routed branch"
+        "owning tenant must still reach the routed branch; log={}",
+        harness.log_path.display()
     );
     let owner_body = response.bytes().await.expect("read owner body").to_vec();
+    append_test_log(
+        &harness.log_path,
+        format!("owner_body={:?}", String::from_utf8_lossy(&owner_body)),
+    );
     assert_eq!(
-        owner_body, initial,
-        "owning tenant must receive the executor-supplied bytes"
+        owner_body,
+        initial,
+        "owning tenant must receive the executor-supplied bytes; log={}",
+        harness.log_path.display()
     );
 
     // (3) Only the owning tenant's request reached the executor. The
@@ -295,10 +373,12 @@ async fn cross_tenant_read_branch_file_dispatch_is_rejected() {
     // otherwise side-channels (latency, executor logs, billing) would
     // still expose information about the victim's branch.
     let calls = harness.mock.calls().await;
+    append_test_log(&harness.log_path, format!("executor_calls={calls:?}"));
     assert_eq!(
         calls,
         vec!["read_branch_file".to_string()],
-        "only the owning tenant's read should reach the executor mock; got: {calls:?}"
+        "only the owning tenant's read should reach the executor mock; got: {calls:?}; log={}",
+        harness.log_path.display()
     );
 }
 
@@ -313,7 +393,15 @@ async fn cross_tenant_write_branch_file_dispatch_is_rejected() {
     let executor_id = "exec-tenant-a";
     let initial = b"// tenant A original\n";
 
-    let harness = spawn_server(branch_id, file_path, executor_id, initial, TENANT_A).await;
+    let harness = spawn_server(
+        branch_id,
+        file_path,
+        executor_id,
+        initial,
+        TENANT_A,
+        "cross-tenant-write-branch-file",
+    )
+    .await;
     let client = Client::new();
     let put_url = format!(
         "{}/api/v1/branches/{}/files/{}",
@@ -331,10 +419,15 @@ async fn cross_tenant_write_branch_file_dispatch_is_rejected() {
         .send()
         .await
         .expect("send attacker PUT");
+    append_test_log(
+        &harness.log_path,
+        format!("attacker_put={}", response.status()),
+    );
     assert_eq!(
         response.status(),
         StatusCode::NOT_FOUND,
-        "cross-tenant PUT must be denied"
+        "cross-tenant PUT must be denied; log={}",
+        harness.log_path.display()
     );
 
     // (2) The owning tenant's view of the file is still the original —
@@ -347,20 +440,37 @@ async fn cross_tenant_write_branch_file_dispatch_is_rejected() {
         .send()
         .await
         .expect("send owner GET");
-    assert_eq!(response.status(), StatusCode::OK);
-    let owner_body = response.bytes().await.expect("read owner body").to_vec();
+    append_test_log(
+        &harness.log_path,
+        format!("owner_get={}", response.status()),
+    );
     assert_eq!(
-        owner_body, initial,
-        "executor store must be unchanged after attacker's blocked PUT"
+        response.status(),
+        StatusCode::OK,
+        "owner read failed; log={}",
+        harness.log_path.display()
+    );
+    let owner_body = response.bytes().await.expect("read owner body").to_vec();
+    append_test_log(
+        &harness.log_path,
+        format!("owner_body={:?}", String::from_utf8_lossy(&owner_body)),
+    );
+    assert_eq!(
+        owner_body,
+        initial,
+        "executor store must be unchanged after attacker's blocked PUT; log={}",
+        harness.log_path.display()
     );
 
     // (3) Only the owner's follow-up read should appear in the mock's
     // call log — the attacker's PUT must not have reached the
     // executor.
     let calls = harness.mock.calls().await;
+    append_test_log(&harness.log_path, format!("executor_calls={calls:?}"));
     assert_eq!(
         calls,
         vec!["read_branch_file".to_string()],
-        "only the owner's read should reach the executor; attacker PUT must be blocked. got: {calls:?}"
+        "only the owner's read should reach the executor; attacker PUT must be blocked. got: {calls:?}; log={}",
+        harness.log_path.display()
     );
 }

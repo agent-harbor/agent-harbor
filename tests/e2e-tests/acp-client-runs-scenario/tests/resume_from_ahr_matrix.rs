@@ -3346,7 +3346,9 @@ fn assert_opencode_db_contains_required_history(db_path: &Path) {
 /// 1.17.x) persists to SQLite but with version-specific migration bookkeeping
 /// (`__drizzle_migrations` vs a `migration` table) and auxiliary tables, so the
 /// only robust way to obtain a resumable schema is to let the binary create it.
-async fn build_opencode_schema_template(launch: &acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch) -> Result<Vec<u8>> {
+async fn build_opencode_schema_template(
+    launch: &acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
+) -> Result<Vec<u8>> {
     let dir = tempfile::tempdir()?;
     let home = dir.path().join("home");
     let data = home.join(".local/share");

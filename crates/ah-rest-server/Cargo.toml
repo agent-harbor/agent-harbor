@@ -303,6 +303,7 @@ ah-followerd = { workspace = true }
 # Manager-Decision-Making M1 delivery tests drive the real M0 decision
 # framework, whose prompt assembler loads templates through ah-lib-loader.
 ah-lib-loader = { workspace = true }
+ah-migrate = { path = "../ah-migrate" }
 # Notification-Routing A.1 integration test reaches into the store
 # directly to exercise tenant scoping at the same code path the REST
 # handlers run (the rest-server can't impersonate a second tenant via

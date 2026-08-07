@@ -1277,9 +1277,16 @@ fn map_log_level(level: LogLevel) -> SessionLogLevel {
 }
 
 /// Database-backed session store implementation
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionDatabaseAccess {
+    Request,
+    BackgroundWorker,
+}
+
 pub struct DatabaseSessionStore {
     db: Arc<Database>,
-    events: tokio::sync::RwLock<HashMap<String, Vec<SessionEvent>>>,
+    database_access: SessionDatabaseAccess,
+    events: Arc<tokio::sync::RwLock<HashMap<String, Vec<SessionEvent>>>>,
     /// Serializes the complete append path for each session.
     ///
     /// Event producers include the executor, native-session watchers, and
@@ -1289,25 +1296,25 @@ pub struct DatabaseSessionStore {
     /// AHR, and broadcast writes under the same per-session lock gives every
     /// representation one authoritative order without blocking unrelated
     /// sessions.
-    event_append_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    broadcasters: tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>,
+    event_append_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    broadcasters: Arc<tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
     /// In-memory storage for observed event timelines (for session forking support).
     ///
     /// Note: Currently stored in-memory; future iterations may persist to database.
-    observed_timelines: tokio::sync::RwLock<HashMap<String, ObservedEventTimeline>>,
+    observed_timelines: Arc<tokio::sync::RwLock<HashMap<String, ObservedEventTimeline>>>,
     /// In-memory cache for sessions to preserve fields not stored in DB (e.g., working_copy_mode).
     ///
     /// The database schema doesn't store all Session fields (like working_copy_mode/snapshot_provider).
     /// This cache preserves the original values from session creation so that get_session returns
     /// the correct configuration rather than hardcoded defaults.
-    sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
+    sessions: Arc<tokio::sync::RwLock<HashMap<String, InternalSession>>>,
     /// Task identity retained before the corresponding SQL row becomes visible.
     ///
     /// `insert_session` deliberately populates the live cache first. Keeping
     /// this small side index lets task-filtered monitoring preserve that
     /// create-race guarantee without adding task identity to the public
     /// `Session` contract.
-    session_task_ids: tokio::sync::RwLock<HashMap<String, String>>,
+    session_task_ids: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
     /// Authoritative owning-team metadata for every cache-published session.
     ///
     /// The outer map distinguishes a cache entry whose ownership was explicitly
@@ -1315,9 +1322,9 @@ pub struct DatabaseSessionStore {
     /// `None` is the intentional org-level scope. This side index closes the
     /// window before `sessions.team_id` is durable without suppressing the
     /// documented cache-only visibility guarantee.
-    session_team_ids: tokio::sync::RwLock<HashMap<String, Option<String>>>,
+    session_team_ids: Arc<tokio::sync::RwLock<HashMap<String, Option<String>>>>,
     /// Maps child_session_id -> parent_session_ids for event fan-out.
-    parent_registry: tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>,
+    parent_registry: Arc<tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>>,
     /// Optional AHR event writer for persisting events to AHR files.
     ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
     /// Controls whether the REST store mirrors session events into SQLite.
@@ -1325,40 +1332,123 @@ pub struct DatabaseSessionStore {
 }
 
 impl DatabaseSessionStore {
+    /// Construct the local/self-hosted store.
+    ///
+    /// This preserves the historical ID-driven behavior needed by the
+    /// co-resident executor and by single-user deployments. Hosted request
+    /// state must use [`Self::new_request`] instead.
     pub fn new(db: Arc<Database>) -> Self {
+        Self::new_with_access(db, SessionDatabaseAccess::BackgroundWorker)
+    }
+
+    /// Construct the hosted request-side store. ID-only operations that would
+    /// have to discover an org before establishing signed transaction context
+    /// fail closed on this variant.
+    pub fn new_request(db: Arc<Database>) -> Self {
+        Self::new_with_access(db, SessionDatabaseAccess::Request)
+    }
+
+    fn new_with_access(db: Arc<Database>, database_access: SessionDatabaseAccess) -> Self {
         Self {
             db,
-            events: tokio::sync::RwLock::new(HashMap::new()),
-            event_append_locks: tokio::sync::Mutex::new(HashMap::new()),
-            broadcasters: tokio::sync::RwLock::new(HashMap::new()),
-            observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
-            sessions: tokio::sync::RwLock::new(HashMap::new()),
-            session_task_ids: tokio::sync::RwLock::new(HashMap::new()),
-            session_team_ids: tokio::sync::RwLock::new(HashMap::new()),
-            parent_registry: tokio::sync::RwLock::new(HashMap::new()),
+            database_access,
+            events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            parent_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
         }
     }
 
-    /// Create a new database session store with AHR event recording.
+    /// Construct the explicitly broad background-worker variant. This is never
+    /// installed as the request-facing AppState session store in hosted mode.
+    pub fn new_background(db: Arc<Database>) -> Self {
+        Self::new(db)
+    }
+
+    /// Create a local/self-hosted database session store with AHR recording.
     pub fn with_ahr_writers(
         db: Arc<Database>,
         ahr_event_writers: Arc<AhrEventWriterRegistry>,
     ) -> Self {
+        Self::with_ahr_writers_and_access(
+            db,
+            ahr_event_writers,
+            SessionDatabaseAccess::BackgroundWorker,
+        )
+    }
+
+    /// Create a hosted request-side database session store with AHR recording.
+    pub fn with_ahr_writers_request(
+        db: Arc<Database>,
+        ahr_event_writers: Arc<AhrEventWriterRegistry>,
+    ) -> Self {
+        Self::with_ahr_writers_and_access(db, ahr_event_writers, SessionDatabaseAccess::Request)
+    }
+
+    fn with_ahr_writers_and_access(
+        db: Arc<Database>,
+        ahr_event_writers: Arc<AhrEventWriterRegistry>,
+        database_access: SessionDatabaseAccess,
+    ) -> Self {
         let event_storage_policy = ahr_event_writers.policy();
         Self {
             db,
-            events: tokio::sync::RwLock::new(HashMap::new()),
-            event_append_locks: tokio::sync::Mutex::new(HashMap::new()),
-            broadcasters: tokio::sync::RwLock::new(HashMap::new()),
-            observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
-            sessions: tokio::sync::RwLock::new(HashMap::new()),
-            session_task_ids: tokio::sync::RwLock::new(HashMap::new()),
-            session_team_ids: tokio::sync::RwLock::new(HashMap::new()),
-            parent_registry: tokio::sync::RwLock::new(HashMap::new()),
+            database_access,
+            events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            parent_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
+        }
+    }
+
+    /// Build a store for another database principal while retaining the same
+    /// process-local session runtime.
+    ///
+    /// Hosted serving and worker connections intentionally use different
+    /// PostgreSQL credentials. Their caches, append locks, parent fan-out, and
+    /// live event broadcasters must still be shared because they describe one
+    /// server process. Keeping only the database handle separate prevents a
+    /// worker event from disappearing between the executor and an SSE client.
+    pub fn with_shared_runtime_state_background(&self, db: Arc<Database>) -> Self {
+        Self {
+            db,
+            database_access: SessionDatabaseAccess::BackgroundWorker,
+            events: Arc::clone(&self.events),
+            event_append_locks: Arc::clone(&self.event_append_locks),
+            broadcasters: Arc::clone(&self.broadcasters),
+            observed_timelines: Arc::clone(&self.observed_timelines),
+            sessions: Arc::clone(&self.sessions),
+            session_task_ids: Arc::clone(&self.session_task_ids),
+            session_team_ids: Arc::clone(&self.session_team_ids),
+            parent_registry: Arc::clone(&self.parent_registry),
+            ahr_event_writers: self.ahr_event_writers.clone(),
+            event_storage_policy: self.event_storage_policy,
+        }
+    }
+
+    fn db_session_store(&self, tenant: &TenantContext) -> DbSessionStore {
+        match self.database_access {
+            SessionDatabaseAccess::Request => DbSessionStore::for_database(&self.db, tenant),
+            SessionDatabaseAccess::BackgroundWorker => DbSessionStore::new(self.db.pool(), tenant),
+        }
+    }
+
+    fn db_task_store<'a>(&'a self, tenant: &'a TenantContext) -> DbTaskStore<'a> {
+        match self.database_access {
+            SessionDatabaseAccess::Request => DbTaskStore::for_database(&self.db, tenant),
+            SessionDatabaseAccess::BackgroundWorker => DbTaskStore::new(self.db.pool(), tenant),
         }
     }
 
@@ -1689,11 +1779,11 @@ impl DatabaseSessionStore {
         session_id: &str,
         tenant: &TenantContext,
     ) -> anyhow::Result<Option<InternalSession>> {
-        let session_store = DbSessionStore::new(self.db.pool(), tenant);
+        let session_store = self.db_session_store(tenant);
         let Some(record) = session_store.get(session_id).await? else {
             return Ok(None);
         };
-        let task_store = DbTaskStore::new(self.db.pool(), tenant);
+        let task_store = self.db_task_store(tenant);
         let task_record = task_store.get_by_session(session_id).await?;
         Ok(Some(Self::record_to_internal_session(record, task_record)))
     }
@@ -1851,8 +1941,16 @@ impl DatabaseSessionStore {
             return Self::tenant_context_for_optional_tenant_id(Some(org_id));
         }
 
-        let org_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
-        Self::tenant_context_for_optional_tenant_id(org_id.as_deref())
+        match self.database_access {
+            SessionDatabaseAccess::Request => Err(anyhow::anyhow!(
+                "request session operation for {session_id} has no authenticated organization authority"
+            )),
+            SessionDatabaseAccess::BackgroundWorker => {
+                let org_id =
+                    DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
+                Self::tenant_context_for_optional_tenant_id(org_id.as_deref())
+            }
+        }
     }
 
     async fn event_append_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -2182,8 +2280,8 @@ impl SessionStore for DatabaseSessionStore {
                     let tenant =
                         Self::tenant_context_for_optional_tenant_id(request.org_id.as_deref())?;
                     let session_store =
-                        DbSessionStore::new(self.db.pool(), &tenant).with_team(owning_team.clone());
-                    let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+                        self.db_session_store(&tenant).with_team(owning_team.clone());
+                    let task_store = self.db_task_store(&tenant);
 
                     let session_record = SessionRecord {
                         id: session_id.clone(),
@@ -2300,8 +2398,8 @@ impl SessionStore for DatabaseSessionStore {
 
         let tenant =
             Self::tenant_context_for_optional_tenant_id(session.session.org_id.as_deref())?;
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant).with_team(team.cloned());
-        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let session_store = self.db_session_store(&tenant).with_team(team.cloned());
+        let task_store = self.db_task_store(&tenant);
         let mut record = Self::internal_session_to_record(&session);
         record.task_id = task_id;
         record.workspace_path = Some(session.session.workspace.mount_path.clone());
@@ -2456,14 +2554,9 @@ impl SessionStore for DatabaseSessionStore {
         };
 
         let tenant = Self::tenant_context(org_id)?;
-        let durable_store = DbSessionStore::new(self.db.pool(), &tenant);
-        let ids = durable_store.existing_ids(&[session_id.to_string()]).await?;
-        if ids.contains(session_id) {
-            // The durable row is authoritative once present. The helper returns
-            // None for its intentional `team_id IS NULL` scope.
-            return Ok(Some(
-                DbSessionStore::team_id_for_session(self.db.pool(), session_id).await?,
-            ));
+        let durable_store = self.db_session_store(&tenant);
+        if let Some(scope) = durable_store.team_scope(session_id).await? {
+            return Ok(Some(scope));
         }
 
         // Cache-before-DB window: outer absence is not org-level. It indicates
@@ -2507,7 +2600,7 @@ impl SessionStore for DatabaseSessionStore {
 
         let record = Self::internal_session_to_record(session);
         {
-            let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+            let session_store = self.db_session_store(&tenant);
             let mut record = record;
             if let Some(existing) = session_store.get(session_id).await? {
                 record.task_id = existing.task_id;
@@ -2588,7 +2681,7 @@ impl SessionStore for DatabaseSessionStore {
         let tenant = self
             .tenant_context_for_session_record(session_id, removed_session.as_ref())
             .await?;
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let session_store = self.db_session_store(&tenant);
         session_store.delete(session_id).await?;
         Ok(())
     }
@@ -2605,8 +2698,8 @@ impl SessionStore for DatabaseSessionStore {
         // When filtering by task_id, first get the set of session IDs belonging to
         // that task from the DB, then restrict both cache and DB lookups to that set.
         let tenant = ah_local_db::TenantContext::default();
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
-        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let session_store = self.db_session_store(&tenant);
+        let task_store = self.db_task_store(&tenant);
 
         let session_records = if let Some(ref task_id) = filters.task_id {
             session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?
@@ -2663,15 +2756,14 @@ impl SessionStore for DatabaseSessionStore {
         // invalid team id is treated as org-level (fail-open to org, never a
         // cross-org scope — org isolation is enforced by the tenant context).
         let active_team = team.and_then(|t| ah_local_db::TeamId::new(t).ok());
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant).with_team(active_team);
-        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let session_store = self.db_session_store(&tenant).with_team(active_team);
+        let task_store = self.db_task_store(&tenant);
         let cached_sessions = self.cached_sessions_by_id().await;
         let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
         // A persisted row outside the selected team is absent from the scoped
         // query by design. Classify against the whole organization before
         // merging so a warm cache copy cannot be mistaken for cache-only.
-        let persisted_cached_ids =
-            DbSessionStore::new(self.db.pool(), &tenant).existing_ids(&cached_ids).await?;
+        let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
         let mut cache_only_sessions = cached_sessions
             .into_iter()
             .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
@@ -2739,8 +2831,8 @@ impl SessionStore for DatabaseSessionStore {
         }
         let tenant = Self::tenant_context(org_id)?;
         let active_team = team.and_then(|team| ah_local_db::TeamId::new(team).ok());
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant).with_team(active_team);
-        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let session_store = self.db_session_store(&tenant).with_team(active_team);
+        let task_store = self.db_task_store(&tenant);
         let cached_sessions = self.cached_sessions_by_id().await;
         let cached_team_scopes = self.session_team_ids.read().await.clone();
         let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
@@ -2749,8 +2841,7 @@ impl SessionStore for DatabaseSessionStore {
         // row owned by team A is absent from team B's scoped existence query by
         // design; treating that absence as "cache only" would re-add team A's
         // warm entry after the correctly scoped SQL query filtered it out.
-        let persisted_cached_ids =
-            DbSessionStore::new(self.db.pool(), &tenant).existing_ids(&cached_ids).await?;
+        let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
         let cache_only_sessions = cached_sessions
             .into_iter()
             .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
@@ -2827,7 +2918,8 @@ impl SessionStore for DatabaseSessionStore {
         }
         let tenant = Self::tenant_context(org_id)?;
         let active_team = team.and_then(|team| ah_local_db::TeamId::new(team).ok());
-        let mut existing = DbSessionStore::new(self.db.pool(), &tenant)
+        let mut existing = self
+            .db_session_store(&tenant)
             .with_team(active_team)
             .existing_ids(session_ids)
             .await?;
@@ -4421,6 +4513,43 @@ mod tests {
         log.record(format!(
             "persisted all {PRODUCER_COUNT} concurrent events in cache, SQLite, and AHR"
         ))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_runtime_state_delivers_worker_events_to_serving_subscribers()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("shared-runtime-worker-event-delivery")?;
+        let temp_dir = tempfile::tempdir()?;
+        let database_url = format!("sqlite:{}", temp_dir.path().join("state.sqlite").display());
+        let serving_db = Arc::new(Database::open(&database_url, &Default::default()).await?);
+        let worker_db = Arc::new(Database::open(&database_url, &Default::default()).await?);
+        let serving_store = DatabaseSessionStore::new(serving_db);
+        let worker_store = serving_store.with_shared_runtime_state_background(worker_db);
+
+        let session_id = serving_store
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("session id");
+        let mut receiver = serving_store
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("serving subscriber must observe the shared broadcaster");
+        log.record(format!("subscribed serving store to session {session_id}"))?;
+
+        let worker_event = SessionEvent::status(SessionStatus::Running, 1_234);
+        worker_store.add_session_event(&session_id, worker_event.clone()).await?;
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("worker event must reach the serving subscriber before timeout")?;
+        log.record(format!("received event from worker store: {received:?}"))?;
+
+        assert_eq!(received, worker_event);
+        assert!(
+            serving_store.get_session_events(&session_id).await?.contains(&worker_event),
+            "the serving cache must share the worker's appended event history"
+        );
         Ok(())
     }
 

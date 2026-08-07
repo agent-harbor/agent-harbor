@@ -34,6 +34,33 @@ use tower_http::{
 };
 use tracing::{info, warn};
 
+/// Abort handles for background tasks created by dependency construction.
+/// Dropping this guard is the lifecycle boundary: a never-bound `Server`, a
+/// dropped `BoundServer`, and a cancelled/completed serving future all cancel
+/// the executor/recording/BYO tasks they own.
+#[derive(Default)]
+struct DependencyTaskGuard {
+    handles: Vec<tokio::task::AbortHandle>,
+}
+
+impl DependencyTaskGuard {
+    fn new(handles: Vec<tokio::task::AbortHandle>) -> Self {
+        Self { handles }
+    }
+
+    fn push(&mut self, handle: tokio::task::AbortHandle) {
+        self.handles.push(handle);
+    }
+}
+
+impl Drop for DependencyTaskGuard {
+    fn drop(&mut self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
 /// Prefix used when announcing the server's listening port.
 /// Format: `[ah-rest-server] Server listening on port {PORT}`
 ///
@@ -66,6 +93,11 @@ pub struct Server {
     /// without keeping the child alive past teardown.
     plugin_host_supervisor:
         Option<std::sync::Arc<crate::plugin_host_supervisor::PluginHostSupervisor>>,
+    dependency_tasks: DependencyTaskGuard,
+    /// The real-hosted serving cell owns both restricted pools and all three
+    /// platform sweepers. Retain it independently from the cloned router so
+    /// every production exit can invoke its structured shutdown contract.
+    hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
 }
 
 /// A server that has been bound to a socket but not yet started serving.
@@ -113,17 +145,38 @@ pub struct BoundServer {
     /// which cleanly terminates the child so no orphan survives the server.
     plugin_host_supervisor:
         Option<std::sync::Arc<crate::plugin_host_supervisor::PluginHostSupervisor>>,
+    dependency_tasks: DependencyTaskGuard,
+    hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
+    product_request_pool: sqlx::AnyPool,
+    product_worker_pool: sqlx::AnyPool,
 }
 
 impl Server {
     /// Create a new server instance
     pub async fn new(config: ServerConfig) -> ServerResult<Self> {
-        let state = DefaultServerDependencies::new(config.clone()).await?.into_state();
-        Self::with_state(config, state).await
+        // Real-hosted credential/config rejection must happen before dependency
+        // construction opens the product database. `with_state` repeats the
+        // check for callers that inject their own state.
+        validate_security_config(&config)?;
+        let dependencies = DefaultServerDependencies::new(config.clone()).await?;
+        let (state, abort_handles) = dependencies.into_state_with_abort_handles();
+        Self::with_state_and_dependency_tasks(config, state, abort_handles).await
     }
 
     /// Construct a server from an already-built app state (used for custom dependencies)
-    pub async fn with_state(config: ServerConfig, mut state: AppState) -> ServerResult<Self> {
+    pub async fn with_state(config: ServerConfig, state: AppState) -> ServerResult<Self> {
+        Self::with_state_and_dependency_tasks(config, state, Vec::new()).await
+    }
+
+    async fn with_state_and_dependency_tasks(
+        config: ServerConfig,
+        mut state: AppState,
+        dependency_abort_handles: Vec<tokio::task::AbortHandle>,
+    ) -> ServerResult<Self> {
+        // Establish ownership before any later fallible boot step. If hosted
+        // cell/router construction refuses startup, the guard still aborts the
+        // dependency tasks rather than detaching them on the error path.
+        let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
         // EX11: register the database so the LIVE per-tenant plugin enable/disable
@@ -135,11 +188,10 @@ impl Server {
         // deployment is multi-tenant + platform-enabled + NOT on the readiness
         // fixtures path + backed by PostgreSQL, boot the SHARED forced-RLS hosted
         // serving cell and serve the DB-backed `ah_platform_api::platform_router`
-        // over a request-role pool. This subsumes `ensure_hosted_db_foundation`
-        // for this branch: `boot_hosted_serving_cell` itself runs the authoritative
-        // schema migration + the fail-closed boot assertion (over its migration
-        // pool) before composing the request-role serving pool, so a `HostedCell`
-        // returning successfully means tenant isolation is genuinely enforced. Any
+        // over request-role and dedicated maintenance/JIT pools. The prepared
+        // serving parameter type cannot carry a migration URL and performs no
+        // schema writes; the separate ah-migrate unit must have prepared the
+        // catalog first. Any
         // boot error maps to `ServerError` so the server fails closed and never
         // binds. The cell's router + front-door config are threaded into
         // `build_app` below; the in-memory readiness harness is preserved on the
@@ -199,8 +251,14 @@ impl Server {
         // process — Drop on the spawned future is a no-op since
         // `tokio::spawn` detaches the task.  Production keeps it alive
         // for the lifetime of the server; tests that need deterministic
-        // sweeping can call `sweep_pause_state_once` directly.
-        let _sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
+        // sweeping can call `sweep_pause_state_once` directly. Real-hosted
+        // keeps this unported global supervisor disabled until its complete
+        // catalog, worker policy, and PostgreSQL store contract lands.
+        let start_unported_global_supervisors = should_start_unported_global_supervisors(&config);
+        if start_unported_global_supervisors {
+            let sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
+            dependency_tasks.push(sweeper.abort_handle());
+        }
 
         // WhatsApp-Channel M3: spawn the rate-limit sweeper task.  Same
         // 5 s cadence as GitHub's; drains queued deliveries for any
@@ -208,7 +266,10 @@ impl Server {
         // through the regular dispatcher path.  Tests drive a single
         // tick deterministically via
         // [`crate::whatsapp_inbound::sweep_rate_limit_once`].
-        let _whatsapp_sweeper = crate::whatsapp_inbound::spawn_rate_limit_sweeper(state.clone());
+        if start_unported_global_supervisors {
+            let sweeper = crate::whatsapp_inbound::spawn_rate_limit_sweeper(state.clone());
+            dependency_tasks.push(sweeper.abort_handle());
+        }
 
         // Session-Sharing M9 (item A11): spawn the auto-approval-after-delay
         // reaper.  It ticks every ~10 s and auto-approves any pending
@@ -216,8 +277,10 @@ impl Server {
         // same approve/deliver path a human approve uses.  Lives for the process
         // lifetime; tests drive a single deterministic tick via
         // `handlers::suggestions::run_auto_approval_sweep_at`.
-        let _auto_approval_reaper =
-            crate::handlers::suggestions::spawn_auto_approval_reaper(state.clone());
+        if start_unported_global_supervisors {
+            let reaper = crate::handlers::suggestions::spawn_auto_approval_reaper(state.clone());
+            dependency_tasks.push(reaper.abort_handle());
+        }
 
         // Email-Channel M3: when an email dispatcher + per-row
         // resolver are wired, spawn the multi-tenant
@@ -346,16 +409,21 @@ impl Server {
         // dispatcher's SystemTaskHandler short-circuit kicks in on the
         // first daily fire.  Idempotent on restart.
         if let Err(err) = crate::scheduled_task_system_handlers::ensure_audit_log_reap_seeded(
-            state.db.pool(),
+            state.background_db.pool(),
             crate::scheduled_task_system_handlers::DEFAULT_RETENTION_DAYS,
         )
         .await
         {
+            if is_real_hosted(&config) {
+                return Err(ServerError::Internal(format!(
+                    "real-hosted audit-log reaper worker preflight failed: {err}"
+                )));
+            }
             tracing::warn!(error = %err, "audit-log reaper seeding failed; daily sweep will not run until resolved");
         }
 
         let (scheduled_tasks_wakeup_tx, scheduled_tasks_shutdown_tx) = {
-            let pool = state.db.pool().clone();
+            let pool = state.background_db.pool().clone();
             // Phase F.13: attach the system-task handler so the
             // dispatcher routes audit-log-reap sentinel payloads to the
             // in-process reaper instead of POSTing to /api/v1/tasks.
@@ -378,17 +446,20 @@ impl Server {
             };
             let (runner, handle) =
                 ah_scheduled_tasks_runtime::Runner::new(pool, clock, dispatcher, cfg);
-            tokio::spawn(async move {
+            let runner_task = tokio::spawn(async move {
                 if let Err(e) = runner.run().await {
                     tracing::error!(error = %e, "Scheduled Tasks Runner exited with error");
                 }
             });
+            dependency_tasks.push(runner_task.abort_handle());
             (handle.wakeup_tx, handle.shutdown_tx)
         };
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);
-        start_branch_maintenance_worker_from_state(&mut state);
+        if let Some(handle) = start_branch_maintenance_worker_from_state(&mut state) {
+            dependency_tasks.push(handle);
+        }
         // Session-Sharing M11 (WS15): on the real-hosted boot path the cell carries
         // the commercial share backends (concurrency metering + enforced-SSO gate)
         // built over the forced-RLS serving pool. Install them into the OSS metering
@@ -400,8 +471,20 @@ impl Server {
         }
         let state = state;
 
-        let acp_gateway = AcpGateway::bind(config.acp.clone(), state.clone()).await?;
-        let app = Self::build_app(state.clone(), &config, hosted_cell);
+        let acp_gateway = match AcpGateway::bind(config.acp.clone(), state.clone()).await {
+            Ok(gateway) => gateway,
+            Err(error) => {
+                drop(dependency_tasks);
+                return Err(shutdown_hosted_cell_after_failure(
+                    hosted_cell,
+                    Some((state.db.pool().clone(), state.background_db.pool().clone())),
+                    "ACP gateway bind",
+                    error.into(),
+                )
+                .await);
+            }
+        };
+        let app = Self::build_app(state.clone(), &config, hosted_cell.as_ref());
         // Touch the supervisor so the unused-result warning doesn't fire
         // when no email installs are present.
         let _ = state.email_supervisor.as_ref();
@@ -431,6 +514,8 @@ impl Server {
             pending_handler: None,
             pending_state: state,
             plugin_host_supervisor,
+            dependency_tasks,
+            hosted_cell,
         })
     }
 
@@ -462,7 +547,7 @@ impl Server {
     fn build_app(
         state: AppState,
         config: &ServerConfig,
-        hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
+        hosted_cell: Option<&ah_platform_api::hosted_cell::HostedCell>,
     ) -> Router {
         let hosted_request_pool = hosted_cell.as_ref().map(|cell| cell.state.pool.clone());
         // Build auth config for tenant middleware
@@ -2294,12 +2379,38 @@ impl Server {
     ///
     /// bound.serve().await?;
     /// ```
-    pub async fn bind(self) -> ServerResult<BoundServer> {
+    pub async fn bind(mut self) -> ServerResult<BoundServer> {
         let addr = self.config.bind_addr;
         info!("Binding server to {}", addr);
 
-        let listener = TcpListener::bind(addr).await?;
-        let actual_addr = listener.local_addr()?;
+        let listener = match TcpListener::bind(addr).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                let hosted_cell = self.hosted_cell.take();
+                let product_pools = self.stop_product_tasks_and_pools();
+                return Err(shutdown_hosted_cell_after_failure(
+                    hosted_cell,
+                    Some(product_pools),
+                    "REST listener bind",
+                    error.into(),
+                )
+                .await);
+            }
+        };
+        let actual_addr = match listener.local_addr() {
+            Ok(actual_addr) => actual_addr,
+            Err(error) => {
+                let hosted_cell = self.hosted_cell.take();
+                let product_pools = self.stop_product_tasks_and_pools();
+                return Err(shutdown_hosted_cell_after_failure(
+                    hosted_cell,
+                    Some(product_pools),
+                    "REST listener address inspection",
+                    error.into(),
+                )
+                .await);
+            }
+        };
 
         if addr.port() == 0 {
             info!(
@@ -2317,33 +2428,71 @@ impl Server {
     /// must discover the concrete address before constructing the server. The
     /// configured address must exactly match the listener so security and URL
     /// derivation never describe a different interface than the one served.
-    pub async fn bind_with_listener(self, listener: TcpListener) -> ServerResult<BoundServer> {
+    pub async fn bind_with_listener(mut self, listener: TcpListener) -> ServerResult<BoundServer> {
         let configured_addr = self.config.bind_addr;
-        let actual_addr = listener.local_addr()?;
+        let actual_addr = match listener.local_addr() {
+            Ok(actual_addr) => actual_addr,
+            Err(error) => {
+                let hosted_cell = self.hosted_cell.take();
+                let product_pools = self.stop_product_tasks_and_pools();
+                return Err(shutdown_hosted_cell_after_failure(
+                    hosted_cell,
+                    Some(product_pools),
+                    "pre-bound listener address inspection",
+                    error.into(),
+                )
+                .await);
+            }
+        };
         if actual_addr != configured_addr {
-            return Err(ServerError::Internal(format!(
+            let primary = ServerError::Internal(format!(
                 "pre-bound listener address {actual_addr} does not match configured server address {configured_addr}"
-            )));
+            ));
+            let hosted_cell = self.hosted_cell.take();
+            let product_pools = self.stop_product_tasks_and_pools();
+            return Err(shutdown_hosted_cell_after_failure(
+                hosted_cell,
+                Some(product_pools),
+                "pre-bound listener validation",
+                primary,
+            )
+            .await);
         }
 
         info!("Using pre-bound server listener on {actual_addr}");
         self.finish_bind(listener).await
     }
 
-    async fn finish_bind(self, listener: TcpListener) -> ServerResult<BoundServer> {
+    async fn finish_bind(mut self, listener: TcpListener) -> ServerResult<BoundServer> {
         // Start the M3 supervisor after binding so per-bot workers come
         // up with a live REST server (any future webhook reverse-path
         // can dial back into the just-bound socket).
-        let bot_supervisor = start_bot_supervisor_from_state(
+        let bot_supervisor = match start_bot_supervisor_from_state(
             &self.config,
             &self.pending_state,
             self.pending_handler.clone(),
         )
-        .await;
+        .await
+        {
+            Ok(supervisor) => supervisor,
+            Err(primary) => {
+                let hosted_cell = self.hosted_cell.take();
+                let product_pools = self.stop_product_tasks_and_pools();
+                return Err(shutdown_hosted_cell_after_failure(
+                    hosted_cell,
+                    Some(product_pools),
+                    "bot supervisor startup",
+                    primary,
+                )
+                .await);
+            }
+        };
 
         let scheduled_tasks_shutdown_tx = self.pending_state.scheduled_tasks_shutdown_tx.clone();
         let branch_maintenance_shutdown_tx =
             self.pending_state.branch_maintenance_shutdown_tx.clone();
+        let product_request_pool = self.pending_state.db.pool().clone();
+        let product_worker_pool = self.pending_state.background_db.pool().clone();
         Ok(BoundServer {
             listener,
             app: self.app,
@@ -2352,7 +2501,21 @@ impl Server {
             scheduled_tasks_shutdown_tx,
             branch_maintenance_shutdown_tx,
             plugin_host_supervisor: self.plugin_host_supervisor,
+            dependency_tasks: self.dependency_tasks,
+            hosted_cell: self.hosted_cell,
+            product_request_pool,
+            product_worker_pool,
         })
+    }
+
+    fn stop_product_tasks_and_pools(&mut self) -> (sqlx::AnyPool, sqlx::AnyPool) {
+        shutdown_scheduled_tasks_runner_from_state(&self.pending_state);
+        shutdown_branch_maintenance_worker_from_state(&self.pending_state);
+        drop(std::mem::take(&mut self.dependency_tasks));
+        (
+            self.pending_state.db.pool().clone(),
+            self.pending_state.background_db.pool().clone(),
+        )
     }
 
     /// Run the server (convenience method that calls `bind()` then `serve()`).
@@ -2442,11 +2605,13 @@ fn configured_branch_maintenance_refs(
         .unwrap_or_default()
 }
 
-fn start_branch_maintenance_worker_from_state(state: &mut AppState) -> bool {
+fn start_branch_maintenance_worker_from_state(
+    state: &mut AppState,
+) -> Option<tokio::task::AbortHandle> {
     let tracked_refs = configured_branch_maintenance_refs(state);
     state.branch_maintenance_tracked_refs = std::sync::Arc::new(tracked_refs.clone());
     if tracked_refs.is_empty() {
-        return false;
+        return None;
     }
 
     let Some(service) = state.branch_maintenance_service.as_ref() else {
@@ -2454,7 +2619,7 @@ fn start_branch_maintenance_worker_from_state(state: &mut AppState) -> bool {
             configured_refs = tracked_refs.len(),
             "branch maintenance configured but no BranchMaintenanceService is available"
         );
-        return false;
+        return None;
     };
 
     let worker = ah_starting_point::branch_maintenance::BranchMaintenanceWorker::new(
@@ -2463,10 +2628,10 @@ fn start_branch_maintenance_worker_from_state(state: &mut AppState) -> bool {
     );
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     *state.branch_maintenance_shutdown_tx.lock().unwrap() = Some(shutdown_tx);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         worker.run_until_shutdown(shutdown_rx).await;
     });
-    true
+    Some(task.abort_handle())
 }
 
 fn shutdown_branch_maintenance_worker_from_state(state: &AppState) {
@@ -2474,6 +2639,65 @@ fn shutdown_branch_maintenance_worker_from_state(state: &AppState) {
     if let Some(tx) = sender {
         let _ = tx.send(true);
     }
+}
+
+/// Preserve the primary startup error while deterministically releasing a cell
+/// that was already composed before a later server step failed.
+async fn shutdown_hosted_cell_after_failure(
+    hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
+    product_pools: Option<(sqlx::AnyPool, sqlx::AnyPool)>,
+    operation: &'static str,
+    primary: ServerError,
+) -> ServerError {
+    let close_product_pools = async {
+        if let Some((request_pool, worker_pool)) = product_pools {
+            let request_close = request_pool.close();
+            let worker_close = worker_pool.close();
+            tokio::join!(request_close, worker_close);
+        }
+    };
+    let close_hosted_cell = async {
+        match hosted_cell {
+            Some(hosted_cell) => hosted_cell.shutdown().await,
+            None => Ok(()),
+        }
+    };
+    let (_, shutdown) = tokio::join!(close_product_pools, close_hosted_cell);
+    match shutdown {
+        Ok(()) => primary,
+        Err(shutdown) => ServerError::Internal(format!(
+            "{operation} failed: {primary}; additionally, hosted cell shutdown failed: {shutdown}"
+        )),
+    }
+}
+
+/// Resolve when the process receives SIGINT or, on Unix, SIGTERM.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::error!(%error, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    info!("shutdown signal received");
 }
 
 /// Liveness endpoint for the REAL-HOSTED surface. Returns `200 OK` once the
@@ -2488,12 +2712,12 @@ async fn real_hosted_healthz() -> &'static str {
 /// Boot the SHARED forced-RLS hosted serving cell for the REAL-HOSTED surface and
 /// return it for merging into the assembled app.
 ///
-/// This delegates the ENTIRE forced-RLS boot sequence — migration pool + the
-/// fail-closed boot assertion, the non-superuser request-role serving pool, the
+/// This delegates the ENTIRE prepared forced-RLS boot sequence — the read-only
+/// fail-closed catalog assertion, the non-superuser request-role serving pool, the
 /// audited maintenance pool, the KEK-backed enterprise-SSO runtime, and the three
 /// durable-workflow sweepers — to the single shared path
-/// [`ah_platform_api::hosted_boot::boot_hosted_serving_cell`], the SAME sequence
-/// `ah-platform-access-point` runs. The server therefore serves the genuine
+/// [`ah_platform_api::hosted_boot::boot_prepared_hosted_serving_cell`], the SAME
+/// sequence `ah-platform-access-point` runs. The server therefore serves the genuine
 /// DB-backed `platform_router` over a request-role pool (so forced-RLS bites),
 /// NOT its in-memory readiness harness.
 ///
@@ -2506,8 +2730,8 @@ async fn boot_real_hosted_cell(
     config: &ServerConfig,
 ) -> ServerResult<ah_platform_api::hosted_cell::HostedCell> {
     use ah_platform_api::hosted_boot::{
-        EXECUTOR_ACCRUAL_SWEEP_INTERVAL, EXECUTOR_DRAIN_SWEEP_INTERVAL, HostedServingParams,
-        boot_hosted_serving_cell,
+        EXECUTOR_ACCRUAL_SWEEP_INTERVAL, EXECUTOR_DRAIN_SWEEP_INTERVAL,
+        PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
     };
 
     // The KEK + JWT trust were validated up front; surface a precise error if a
@@ -2530,12 +2754,38 @@ async fn boot_real_hosted_cell(
         audience: config.jwt_audiences.as_ref().and_then(|v| v.first().cloned()),
     };
 
-    let params = HostedServingParams {
-        // `database_path` is the migration-capable (schema owner / superuser) DSN.
-        migration_url: config.database_path.clone(),
-        // The request-role serving DSN (`ah_request`); when unset the migration
-        // DSN is reused (the boot assertion still verifies the RLS posture).
-        serving_url: config.platform.serving_database_url.clone(),
+    let serving_url = config.platform.serving_database_url.clone().ok_or_else(|| {
+        ServerError::Internal(
+            "real-hosted boot reached without AH_SERVING_DATABASE_URL (validation invariant violated)"
+                .to_string(),
+        )
+    })?;
+    let maintenance_url = config
+        .platform
+        .maintenance_database_url
+        .clone()
+        .ok_or_else(|| {
+            ServerError::Internal(
+                "real-hosted boot reached without AH_MAINTENANCE_DATABASE_URL (validation invariant violated)"
+                    .to_string(),
+            )
+        })?;
+
+    let params = PreparedHostedServingParams {
+        serving_url,
+        maintenance_url,
+        org_context_hmac_key: config
+            .platform
+            .org_context_signer
+            .as_ref()
+            .ok_or_else(|| {
+                ServerError::Internal(
+                    "real-hosted boot reached without AH_ORG_CONTEXT_HMAC_KEY (validation invariant violated)"
+                        .to_string(),
+                )
+            })?
+            .key_bytes()
+            .to_vec(),
         jwt_config,
         sso_kek,
         // Production uses `PgNames::production`; the integration test injects a
@@ -2546,7 +2796,7 @@ async fn boot_real_hosted_cell(
         billing_client_override: None,
     };
 
-    boot_hosted_serving_cell(params).await.map_err(|err| {
+    boot_prepared_hosted_serving_cell(params).await.map_err(|err| {
         ServerError::Internal(format!(
             "hosted boot: the forced-RLS hosted serving cell refused to boot \
              (tenant isolation is not enforced or configuration is unsafe); \
@@ -2613,11 +2863,18 @@ async fn ensure_hosted_db_foundation(config: &ServerConfig, state: &AppState) ->
     );
 
     // 1. Apply the single authoritative platform schema (tables + RLS layer).
-    ah_platform_api::schema::run_migrations(pool).await.map_err(|err| {
-        ServerError::Internal(format!(
-            "hosted boot: applying the authoritative platform schema failed: {err}"
-        ))
+    let org_context_signer = config.platform.org_context_signer.as_ref().ok_or_else(|| {
+        ServerError::Internal(
+            "hosted PostgreSQL schema preparation requires AH_ORG_CONTEXT_HMAC_KEY".to_string(),
+        )
     })?;
+    ah_platform_api::schema::run_migrations(pool, org_context_signer.key_bytes())
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!(
+                "hosted boot: applying the authoritative platform schema failed: {err}"
+            ))
+        })?;
 
     // 2. Refuse to serve unless forced RLS / the four-role model / org-context
     //    are actually in place.  Fail closed otherwise.
@@ -2640,10 +2897,8 @@ async fn ensure_hosted_db_foundation(config: &ServerConfig, state: &AppState) ->
 /// It mirrors the access-point's `AccessPointConfig::validate` invariants so the
 /// two production binaries fail closed identically:
 ///
-///   * `database_path` MUST be a PostgreSQL URL — RLS is a PostgreSQL-only
-///     mechanism; the hosted plane refuses to serve over SQLite. (The boot
-///     assertion would also reject a non-PG pool, but rejecting here gives a
-///     precise error and never opens a non-PG serving pool.)
+///   * separate request, worker, and maintenance PostgreSQL URLs MUST be present; there
+///     is no migration/owner fallback.
 ///   * the JWT signing `secret` + trusted `issuer`(s) + `audience`(s) MUST be
 ///     present and non-empty (the M15 invariant; unchanged).
 ///   * the enterprise-SSO `sso_secrets_kek` MUST decode to exactly 32 bytes (the
@@ -2653,12 +2908,50 @@ fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
         && config.platform.enabled
         && !config.platform.local_identity_fixtures_enabled
     {
-        // The real-hosted plane is forced-RLS PostgreSQL only: refuse SQLite.
-        if !crate::config::is_postgres(&config.database_path) {
+        let serving_url = config.platform.serving_database_url.as_deref().ok_or_else(|| {
+            ServerError::Internal(
+                "hosted multi-tenant deployments require AH_SERVING_DATABASE_URL; there is no migration credential fallback"
+                    .to_string(),
+            )
+        })?;
+        let worker_url = config.platform.worker_database_url.as_deref().ok_or_else(|| {
+            ServerError::Internal(
+                "hosted multi-tenant deployments require AH_WORKER_DATABASE_URL for tenant-global background work"
+                    .to_string(),
+            )
+        })?;
+        let maintenance_url =
+            config.platform.maintenance_database_url.as_deref().ok_or_else(|| {
+                ServerError::Internal(
+                    "hosted multi-tenant deployments require AH_MAINTENANCE_DATABASE_URL"
+                        .to_string(),
+                )
+            })?;
+        if !crate::config::is_postgres(serving_url) {
             return Err(ServerError::Internal(
-                "hosted multi-tenant deployments require a PostgreSQL database_path \
-                 (postgres:// or postgresql://); forced-RLS tenant isolation is a PostgreSQL \
-                 mechanism — refusing to serve the hosted platform plane over SQLite"
+                "AH_SERVING_DATABASE_URL must be PostgreSQL; forced-RLS tenant isolation is a PostgreSQL mechanism"
+                    .to_string(),
+            ));
+        }
+        if !crate::config::is_postgres(maintenance_url) {
+            return Err(ServerError::Internal(
+                "AH_MAINTENANCE_DATABASE_URL must be PostgreSQL".to_string(),
+            ));
+        }
+        if !crate::config::is_postgres(worker_url) {
+            return Err(ServerError::Internal(
+                "AH_WORKER_DATABASE_URL must be PostgreSQL".to_string(),
+            ));
+        }
+        if config.database_path != serving_url {
+            return Err(ServerError::Internal(
+                "real-hosted product database_path must equal AH_SERVING_DATABASE_URL; the serving process cannot retain a separate owner/migration DSN"
+                    .to_string(),
+            ));
+        }
+        if config.platform.org_context_signer.is_none() {
+            return Err(ServerError::Internal(
+                "hosted multi-tenant deployments require an exactly 32-byte AH_ORG_CONTEXT_HMAC_KEY"
                     .to_string(),
             ));
         }
@@ -2773,13 +3066,16 @@ fn validate_share_origin_at_boot(config: &ServerConfig) -> ServerResult<()> {
 /// `ah_platform_api::platform_router` served over a forced-RLS PostgreSQL request
 /// pool + the front-door layer. This is the production hosted plane and is
 /// mutually exclusive with the in-memory readiness harness (which requires
-/// `local_identity_fixtures_enabled`). Gated on PostgreSQL so the OSS / SQLite
-/// multi-tenant test fixtures never take this branch.
+/// `local_identity_fixtures_enabled`). This function selects topology only;
+/// fail-closed security validation separately rejects a non-PostgreSQL backend.
 fn is_real_hosted(config: &ServerConfig) -> bool {
     config.platform.enabled
         && config.deployment_mode == crate::config::DeploymentMode::MultiTenant
         && !config.platform.local_identity_fixtures_enabled
-        && crate::config::is_postgres(&config.database_path)
+}
+
+fn should_start_unported_global_supervisors(config: &ServerConfig) -> bool {
+    !is_real_hosted(config)
 }
 
 impl BoundServer {
@@ -2846,6 +3142,20 @@ impl BoundServer {
     /// [ah-rest-server] Server listening on port {PORT}
     /// ```
     pub async fn serve(self) -> ServerResult<()> {
+        self.serve_with_shutdown(shutdown_signal()).await
+    }
+
+    /// Serve through the production graceful-shutdown path using a caller-owned
+    /// signal future.
+    ///
+    /// Production [`Self::serve`] supplies SIGINT/SIGTERM. Integration tests use
+    /// this seam to trigger the exact same teardown deterministically: product
+    /// workers are stopped, the owned hosted cell closes both restricted pools,
+    /// and all three platform sweepers are joined before this returns.
+    pub async fn serve_with_shutdown<F>(self, shutdown: F) -> ServerResult<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         let addr = self.local_addr();
 
         // Print the port announcement for subprocess discovery.
@@ -2860,36 +3170,91 @@ impl BoundServer {
 
         info!("Starting server on {}", addr);
 
-        let rest_server = axum::serve(self.listener, self.app);
+        let BoundServer {
+            listener,
+            app,
+            acp_gateway,
+            bot_supervisor,
+            scheduled_tasks_shutdown_tx,
+            branch_maintenance_shutdown_tx,
+            plugin_host_supervisor,
+            dependency_tasks,
+            hosted_cell,
+            product_request_pool,
+            product_worker_pool,
+        } = self;
+
+        let rest_server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
 
         // M3: the supervisor's per-bot workers run as a detached task
         // tree owned by the BotSupervisorHandle.  We park the handle on
         // the future below so the supervisor's lifetime matches the REST
         // server; if `serve` exits, the handle drops and every worker
         // gets aborted.
-        let _supervisor_guard = self.bot_supervisor;
+        let supervisor_guard = bot_supervisor;
 
         // X8a: park the plugin-host supervisor for the server's lifetime. When
         // `serve` exits, the guard drops and the supervised child is terminated
         // (no orphan). `None` on the default flag-off product.
-        let _plugin_host_guard = self.plugin_host_supervisor;
+        let plugin_host_guard = plugin_host_supervisor;
+        let dependency_task_guard = dependency_tasks;
 
-        if let Some(acp_gateway) = self.acp_gateway {
-            tokio::try_join!(
-                async move {
-                    rest_server
-                        .await
-                        .map_err(|err| ServerError::Internal(format!("REST server error: {err}")))
-                },
-                async move { acp_gateway.run().await.map_err(ServerError::from) },
-            )?;
+        let serving = if let Some(acp_gateway) = acp_gateway {
+            let mut acp_task = tokio::spawn(acp_gateway.run());
+            tokio::select! {
+                rest = rest_server => {
+                    acp_task.abort();
+                    let _ = acp_task.await;
+                    rest.map_err(|error| ServerError::Internal(format!("REST server error: {error}")))
+                }
+                acp = &mut acp_task => {
+                    match acp {
+                        Ok(Ok(())) => Err(ServerError::Internal(
+                            "ACP gateway exited while the REST server was still serving".to_string(),
+                        )),
+                        Ok(Err(error)) => Err(error.into()),
+                        Err(error) => Err(ServerError::Internal(format!(
+                            "ACP gateway task failed: {error}"
+                        ))),
+                    }
+                }
+            }
         } else {
             rest_server
                 .await
-                .map_err(|err| ServerError::Internal(format!("REST server error: {err}")))?;
-        }
+                .map_err(|error| ServerError::Internal(format!("REST server error: {error}")))
+        };
 
-        Ok(())
+        if let Some(sender) = scheduled_tasks_shutdown_tx.lock().unwrap().take() {
+            let _ = sender.send(());
+        }
+        if let Some(sender) = branch_maintenance_shutdown_tx.lock().unwrap().take() {
+            let _ = sender.send(true);
+        }
+        drop(supervisor_guard);
+        drop(plugin_host_guard);
+        drop(dependency_task_guard);
+
+        let close_product_pools = async {
+            let request_close = product_request_pool.close();
+            let worker_close = product_worker_pool.close();
+            tokio::join!(request_close, worker_close);
+        };
+        let shutdown_hosted_cell = async {
+            match hosted_cell {
+                Some(cell) => cell.shutdown().await.map_err(|error| error.to_string()),
+                None => Ok(()),
+            }
+        };
+        let (_, cell_shutdown) = tokio::join!(close_product_pools, shutdown_hosted_cell);
+        match (serving, cell_shutdown) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(primary), Ok(())) => Err(primary),
+            (Ok(()), Err(shutdown)) => Err(ServerError::Internal(shutdown)),
+            (Err(primary), Err(shutdown)) => Err(ServerError::Internal(format!(
+                "server exited with {primary}; additionally, hosted cell shutdown failed: {shutdown}"
+            ))),
+        }
     }
 }
 
@@ -2939,7 +3304,12 @@ fn rebuild_router_with_platform_bot(
 /// `purpose='platform'` if none exists yet.  Idempotent.
 async fn ensure_synthetic_platform_row(state: &AppState) {
     let tenant = ah_local_db::TenantContext::default();
-    let existing = match state.channel_store.list(&tenant).await {
+    let channel_store = if is_real_hosted(&state.config) {
+        &state.background_channel_store
+    } else {
+        &state.channel_store
+    };
+    let existing = match channel_store.list(&tenant).await {
         Ok(rows) => rows,
         Err(err) => {
             warn!(error = %err, "ensure_synthetic_platform_row: list failed");
@@ -2955,7 +3325,7 @@ async fn ensure_synthetic_platform_row(state: &AppState) {
         config: HashMap::new(),
         ..Default::default()
     };
-    if let Err(err) = state.channel_store.create(&tenant, &params).await {
+    if let Err(err) = channel_store.create(&tenant, &params).await {
         warn!(error = %err, "ensure_synthetic_platform_row: create failed");
     }
 }
@@ -2967,7 +3337,7 @@ async fn start_bot_supervisor_from_state(
     config: &ServerConfig,
     state: &AppState,
     pending_handler: Option<std::sync::Arc<dyn crate::channel_inbound::MessageHandler>>,
-) -> Option<ah_bot_manager::BotSupervisorHandle> {
+) -> ServerResult<Option<ah_bot_manager::BotSupervisorHandle>> {
     use crate::bot_supervisor::{
         DefaultHandlerFactory, DispatcherBotFactory, HandlerFactory, StaticHandlerFactory,
     };
@@ -2993,12 +3363,33 @@ async fn start_bot_supervisor_from_state(
     // start-token signer + jti seen-set are tenant-agnostic primitives
     // owned by `AppState`; per-row scoping happens via the dispatcher's
     // `with_bot_channel_id` configuration done inside the supervisor.
+    let real_hosted = is_real_hosted(config);
+    let worker_db = if real_hosted {
+        state.background_db.clone()
+    } else {
+        state.db.clone()
+    };
+    let worker_channel_store = if real_hosted {
+        state.background_channel_store.clone()
+    } else {
+        state.channel_store.clone()
+    };
+    let worker_bindings = if real_hosted {
+        state.background_chat_bindings.clone()
+    } else {
+        state.chat_bindings.clone()
+    };
+    let worker_room_bindings = if real_hosted {
+        state.background_chat_room_bindings.clone()
+    } else {
+        state.chat_room_bindings.clone()
+    };
     let platform_hooks = Some(PlatformBotHooks {
-        bindings: state.chat_bindings.clone(),
+        bindings: worker_bindings,
         start_token_signer: state.start_token_signer.clone(),
-        start_token_seen: state.start_token_seen.clone()
+        start_token_seen: Arc::new(ah_bot_manager::DbJtiSeenSet::new(worker_db.clone()))
             as std::sync::Arc<dyn ah_bot_manager::JtiSeenSet>,
-        room_bindings: Some(state.chat_room_bindings.clone()),
+        room_bindings: Some(worker_room_bindings),
         workspace_access: state.chat_workspace_access.clone(),
         workspace_list: state.chat_workspace_list.clone(),
         picker_state: Some(state.chat_picker_state.clone()),
@@ -3022,8 +3413,8 @@ async fn start_bot_supervisor_from_state(
             ) as crate::bot_supervisor::PerRowTelegramApiFactory
         });
     let factory = DispatcherBotFactory {
-        db: state.db.clone(),
-        store: state.channel_store.clone(),
+        db: worker_db,
+        store: worker_channel_store.clone(),
         platform_hooks,
         handler_factory,
         telegram_api_override: state.platform_telegram_client.clone(),
@@ -3033,17 +3424,22 @@ async fn start_bot_supervisor_from_state(
     };
 
     match ah_bot_manager::BotSupervisor::start(
-        state.channel_store.clone(),
+        worker_channel_store,
         state.channel_change_notifier.clone(),
         Arc::new(factory) as Arc<dyn ah_bot_manager::BotWorkerFactory>,
         ah_bot_manager::DEFAULT_BACKSTOP_INTERVAL,
     )
     .await
     {
-        Ok(handle) => Some(handle),
+        Ok(handle) => Ok(Some(handle)),
         Err(err) => {
+            if is_real_hosted(config) {
+                return Err(ServerError::Internal(format!(
+                    "real-hosted BotSupervisor worker startup failed: {err}"
+                )));
+            }
             warn!(error = %err, "BotSupervisor::start failed; chat dispatcher disabled");
-            None
+            Ok(None)
         }
     }
 }
@@ -3077,8 +3473,29 @@ async fn build_default_chat_dispatcher(
     // the same snapshot that built the shared channel_router at startup;
     // we rebuild it here so the dispatcher's authz gate (the `chat_id`
     // match) sees the same row shape.
+    let real_hosted = is_real_hosted(config);
+    let worker_db = if real_hosted {
+        state.background_db.clone()
+    } else {
+        state.db.clone()
+    };
+    let worker_channel_store = if real_hosted {
+        state.background_channel_store.clone()
+    } else {
+        state.channel_store.clone()
+    };
+    let worker_bindings = if real_hosted {
+        state.background_chat_bindings.clone()
+    } else {
+        state.chat_bindings.clone()
+    };
+    let worker_room_bindings = if real_hosted {
+        state.background_chat_room_bindings.clone()
+    } else {
+        state.chat_room_bindings.clone()
+    };
     let mut registry = match crate::dependencies::build_channel_registry_snapshot(
-        state.channel_store.as_ref(),
+        worker_channel_store.as_ref(),
     )
     .await
     {
@@ -3112,7 +3529,7 @@ async fn build_default_chat_dispatcher(
 
     // Pick the dispatcher tenant from the first supervisor row so the
     // ChannelMessageStore inserts land in the right tenant scope.
-    let dispatcher_tenant = match state.channel_store.list_for_supervisor().await {
+    let dispatcher_tenant = match worker_channel_store.list_for_supervisor().await {
         Ok(rows) => rows
             .first()
             .and_then(|r| TenantId::new(&r.org_id).ok())
@@ -3163,7 +3580,7 @@ async fn build_default_chat_dispatcher(
         .collect();
 
     let dispatcher = dispatcher_from_state(
-        state.db.clone(),
+        worker_db,
         state.channel_router.clone(),
         registry,
         dispatcher_tenant,
@@ -3175,11 +3592,11 @@ async fn build_default_chat_dispatcher(
         .fold(dispatcher, |d, ct| d.with_platform_purpose(ct));
     let dispatcher = if !platform_channel_types.is_empty() {
         dispatcher.with_platform_hooks(PlatformBotHooks {
-            bindings: state.chat_bindings.clone(),
+            bindings: worker_bindings,
             start_token_signer: state.start_token_signer.clone(),
             start_token_seen: state.start_token_seen.clone()
                 as std::sync::Arc<dyn ah_bot_manager::JtiSeenSet>,
-            room_bindings: Some(state.chat_room_bindings.clone()),
+            room_bindings: Some(worker_room_bindings),
             workspace_access: state.chat_workspace_access.clone(),
             workspace_list: state.chat_workspace_list.clone(),
             picker_state: Some(state.chat_picker_state.clone()),
@@ -3288,6 +3705,70 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn server_new_owns_and_aborts_dependency_tasks_on_drop() {
+        let config = ServerConfig {
+            database_path: ":memory:".to_string(),
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        };
+        let server = Server::new(config).await.expect("construct production dependencies");
+        assert_eq!(
+            server.dependency_tasks.handles.len(),
+            5,
+            "local Server::new must own the executor, three legacy global sweepers, and scheduled runner"
+        );
+        let handles = server.dependency_tasks.handles.clone();
+        assert!(
+            handles.iter().any(|handle| !handle.is_finished()),
+            "the retained dependency task must be live before Server drops"
+        );
+
+        drop(server);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while handles.iter().any(|handle| !handle.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dependency-owned tasks did not finish after Server drop");
+        assert!(handles.iter().all(tokio::task::AbortHandle::is_finished));
+    }
+
+    #[tokio::test]
+    async fn refused_server_boot_aborts_dependency_tasks() {
+        let state_config = ServerConfig::default();
+        let deps = MockServerDependencies::new(state_config.clone())
+            .await
+            .expect("mock dependencies");
+        let join = tokio::spawn(std::future::pending::<()>());
+        let abort_handle = join.abort_handle();
+
+        let mut invalid_config = state_config;
+        invalid_config.deployment_mode = crate::config::DeploymentMode::MultiTenant;
+        invalid_config.platform.enabled = true;
+        invalid_config.platform.local_identity_fixtures_enabled = false;
+        let result = Server::with_state_and_dependency_tasks(
+            invalid_config,
+            deps.into_state(),
+            vec![abort_handle.clone()],
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "incomplete real-hosted configuration must refuse boot"
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !abort_handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("refused boot detached its dependency task");
+        assert!(join.await.is_err(), "dependency task must be cancelled");
+    }
+
     /// Verifies ACP gateway binds when enabled in config.
     #[tokio::test]
     async fn acp_flag_enables_gateway() {
@@ -3332,7 +3813,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn branch_maintenance_worker_starts_when_tracked_refs_are_configured() {
+    async fn branch_maintenance_worker_is_owned_and_aborted_with_server() {
         let config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             starting_point: Some(ah_config_types::starting_point::StartingPointConfig {
@@ -3373,11 +3854,27 @@ mod tests {
             1
         );
 
-        server.shutdown_branch_maintenance_worker();
-        assert!(
-            server.pending_state.branch_maintenance_shutdown_tx.lock().unwrap().is_none(),
-            "shutdown should consume the branch-maintenance handle"
+        assert_eq!(
+            server.dependency_tasks.handles.len(),
+            5,
+            "injected local state must own three legacy global sweepers, the scheduled runner, and branch maintenance"
         );
+        let handles = server.dependency_tasks.handles.clone();
+        let branch_handle = handles.last().expect("branch handle is registered last").clone();
+        assert!(
+            !branch_handle.is_finished(),
+            "branch worker must be live before drop"
+        );
+
+        drop(server);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while handles.iter().any(|handle| !handle.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("server drop did not stop every configured product task");
+        assert!(handles.iter().all(tokio::task::AbortHandle::is_finished));
     }
 
     // ========================================================================
@@ -3398,6 +3895,12 @@ mod tests {
             platform: crate::config::PlatformConfig {
                 enabled: true,
                 local_identity_fixtures_enabled: false,
+                serving_database_url: Some("postgres://u:p@localhost/db".to_string()),
+                worker_database_url: Some("postgres://worker:p@localhost/db".to_string()),
+                maintenance_database_url: Some("postgres://jit:p@localhost/db".to_string()),
+                org_context_signer: Some(
+                    ah_platform_api::test_support::org_context_signer_for_tests(),
+                ),
                 sso_secrets_kek: Some((vec![0x42u8; 32], "validate-test-kek".to_string())),
                 ..Default::default()
             },
@@ -3412,6 +3915,21 @@ mod tests {
         assert!(
             is_real_hosted(&valid_real_hosted_config()),
             "the complete config must select the real-hosted surface"
+        );
+    }
+
+    #[test]
+    fn real_hosted_disables_unported_global_supervisors_only_on_strict_topology() {
+        assert!(
+            !should_start_unported_global_supervisors(&valid_real_hosted_config()),
+            "strict real-hosted must keep GitHub, WhatsApp, and auto-approval global loops disabled"
+        );
+
+        let mut local = valid_real_hosted_config();
+        local.platform.local_identity_fixtures_enabled = true;
+        assert!(
+            should_start_unported_global_supervisors(&local),
+            "fixture/non-hosted behavior must continue starting legacy supervisors"
         );
     }
 
@@ -3469,16 +3987,59 @@ mod tests {
         // Forced RLS is PostgreSQL-only; the hosted plane must refuse SQLite.
         let mut c = valid_real_hosted_config();
         c.database_path = "sqlite::memory:".to_string();
+        c.platform.serving_database_url = Some("sqlite::memory:".to_string());
+        c.platform.worker_database_url = Some("sqlite::memory:".to_string());
+        c.platform.maintenance_database_url = Some("sqlite::memory:".to_string());
         let err = validate_security_config(&c)
             .expect_err("a SQLite real-hosted multi-tenant deployment must be refused");
         assert!(
             err.to_string().to_lowercase().contains("postgres"),
             "got: {err}"
         );
-        // It also does NOT select the real-hosted (PG-gated) surface.
+        // The topology selects the real-hosted branch; validation then refuses
+        // the unsafe backend before dependencies can open it.
         assert!(
-            !is_real_hosted(&c),
-            "a SQLite config must not be real-hosted"
+            is_real_hosted(&c),
+            "platform + multi-tenant + non-fixtures selects strict hosted validation"
+        );
+    }
+
+    #[test]
+    fn missing_or_aliased_serving_configuration_is_refused() {
+        let mut missing_request = valid_real_hosted_config();
+        missing_request.platform.serving_database_url = None;
+        assert!(
+            validate_security_config(&missing_request)
+                .unwrap_err()
+                .to_string()
+                .contains("AH_SERVING_DATABASE_URL")
+        );
+
+        let mut missing_maintenance = valid_real_hosted_config();
+        missing_maintenance.platform.maintenance_database_url = None;
+        assert!(
+            validate_security_config(&missing_maintenance)
+                .unwrap_err()
+                .to_string()
+                .contains("AH_MAINTENANCE_DATABASE_URL")
+        );
+
+        let mut missing_worker = valid_real_hosted_config();
+        missing_worker.platform.worker_database_url = None;
+        assert!(
+            validate_security_config(&missing_worker)
+                .unwrap_err()
+                .to_string()
+                .contains("AH_WORKER_DATABASE_URL")
+        );
+
+        let mut owner_path_retained = valid_real_hosted_config();
+        owner_path_retained.database_path = "postgres://owner:p@localhost/db".to_string();
+        assert!(
+            validate_security_config(&owner_path_retained)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot retain")
         );
     }
 
@@ -3509,6 +4070,17 @@ mod tests {
         let mut no_secret = valid_real_hosted_config();
         no_secret.jwt_secret = None;
         validate_security_config(&no_secret).expect_err("an empty JWT secret must be refused");
+    }
+
+    #[test]
+    fn missing_org_context_signer_is_refused_without_fallback() {
+        let mut log = TestLog::new("missing_org_context_signer_is_refused_without_fallback");
+        let mut config = valid_real_hosted_config();
+        config.platform.org_context_signer = None;
+        let error = validate_security_config(&config)
+            .expect_err("a real-hosted server without the explicit signer must fail closed");
+        log.record(&format!("refused={error}"));
+        assert!(error.to_string().contains("AH_ORG_CONTEXT_HMAC_KEY"));
     }
 
     #[test]

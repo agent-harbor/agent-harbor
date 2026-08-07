@@ -262,6 +262,101 @@ LLM API Proxy                Command Trace Shim           Session File Watcher
   — arrives when the agent writes to its session file. Timing varies by
   agent (some update synchronously, some batch updates).
 
+#### Native Session Ownership Invariant
+
+A recorder MUST NOT treat a native session file as belonging to its child only
+because the file appeared or changed after a pre-spawn directory scan. Native
+homes may be shared by multiple live agent processes, so that rule can copy one
+session's prompts, tool inputs, credentials, or responses into another
+session's AHR.
+
+For a local launch, native discovery is fail-closed and requires all of:
+
+1. The file's declared workspace/cwd matches the canonical workspace passed to
+   the recorded launch, and one complete native metadata record declares both a
+   non-empty native session ID and the creation timestamp. A documented split
+   format may instead use an unambiguous, content-and-time-correlated set of
+   complete native records. Implementations MUST NOT combine ownership fields
+   from unrelated or partial records.
+2. The native session declares a creation timestamp within the launch boundary.
+   The timestamp may be encoded in a stable native session identifier, as with
+   Grok's UUIDv7 session directory, but MUST NOT be synthesized from discovery
+   time or a mutable filesystem timestamp. Implementations MUST bound accepted
+   future clock skew; an arbitrarily future timestamp is not ownership proof.
+3. Before spawning the child, the recorder holds an exclusive advisory lease
+   for every `(native session root, agent, canonical workspace)` tuple it will
+   inspect. A concurrent launch against the same workspace and shared native
+   home fails before spawn. Concurrent launches against different workspaces,
+   or the same workspace with distinct isolated native homes, remain valid.
+4. A pre-spawn baseline limits replay and descriptor use, but is only an
+   additional boundary and never ownership proof by itself. Without an expected
+   native session ID supplied by the launcher, every ordinary session file in
+   that baseline is ineligible even if it is replaced or appended after launch.
+   A shared SQLite store is the sole path-level exception: the same database
+   object may become eligible only for a newly created, non-baseline session row
+   under the rules below. Files first observed after launch are subject to the
+   same cwd, timestamp, session-ID, and lease checks. Discovery evaluates a
+   poll's candidates as a set: more than one launch-valid session ID is
+   ambiguous and emits nothing. One discovered session ID is pinned for the
+   lifetime of the watcher; if another launch-valid ID appears later, all
+   forwarding stops. The lease remains held until all per-file forwarders stop.
+5. Discovery canonicalizes roots, pins each root's filesystem identity while
+   acquiring its lease, and rejects session-file symlinks. A replaced root
+   terminates discovery. A forwarder revalidates the pinned file identity and
+   ownership metadata before emitting each event, and stops if the path is
+   replaced or its proof changes. A shared store present in the pre-spawn
+   baseline must also retain that exact filesystem identity; replacing the
+   database cannot make a new set of rows launch-owned.
+
+Native-home traversal, metadata reads, and shared-store row enumeration MUST
+have explicit resource bounds. Exceeding a bound or encountering an incomplete
+directory scan fails closed instead of silently omitting a candidate. Event
+handoffs from watcher to recorder and recorder to REST use bounded queues with
+backpressure; semantic events are not dropped merely because a consumer is
+temporarily slower than its producer.
+
+The default local discovery root is the AH-managed agent home. A recorder may
+also inspect an explicit native home or child `HOME`/`XDG_DATA_HOME` supplied to
+the launch, but MUST NOT fall back to the recorder process's ambient Codex,
+Claude, Goose, OpenCode, or Grok home. A shared multi-session store is eligible
+only if discovery finds exactly one row whose stable session ID, canonical
+workspace, and creation time satisfy the launch boundary, and its watcher pins
+that ID for its entire lifetime. The pre-spawn baseline records the IDs already
+present in a shared store; those rows remain ineligible after mutation, and a
+store that could not be parsed at baseline remains ineligible for the launch.
+Stable OpenCode and Goose SQLite enrichment uses this rule: an ambiguous or
+malformed database fails closed without disabling the core PTY/AHR recording
+path or AH orchestration events. Guest replay applies the same row selection and
+pinning, so a newer foreign session cannot take over an already selected
+database. A local recorder projects the same ownership-proven native event into
+its full-fidelity AHR fusion payload and the bounded REST/WebUI representation.
+Guest replay uses the bounded session-event upload representation before the
+host stores it in AHR. In both cases, the REST server MUST NOT run a second
+native-file discovery pass.
+
+AntiGravity splits ownership metadata across two native append-only records.
+The transcript's initial `USER_INPUT` supplies the conversation UUID from its
+production path, prompt text, and creation time; the correlated
+`history.jsonl` row supplies the same prompt, workspace, and a timestamp within
+the documented write skew. Discovery accepts exactly one complete correlated
+pair inside bounded reads. Missing, malformed, oversized, duplicate, replaced,
+wrong-workspace, or time-mismatched correlation data fails closed. File recency
+alone is never sufficient, and local recording and guest replay use this same
+shared proof routine.
+
+When `AH_REMOTE_COMMAND_EXEC_SOCKET` routes execution to a VM, container, or
+remote host, the host native-session watcher MUST NOT be prepared or started.
+The guest-side watcher uploads semantic events through the session recording
+transport. The host recorder retains AH orchestration and monitoring metadata,
+but it MUST NOT inspect host Codex, Claude, Goose, OpenCode, or Grok state for
+that remote session.
+
+At local process exit, the recorder requests watcher shutdown and waits for the
+watcher's bounded post-exit catch-up to close the event feed before flushing
+fusion and finalizing the AHR. A short idle receive interval is not a completion
+barrier because polling and shared-store watchers may still have valid late
+events to publish.
+
 #### Correlation Key
 
 The primary correlation key is the **tool_use_id** — it appears in:

@@ -27,12 +27,12 @@
 //! that boundary at routing time; this store deliberately has no concept of a
 //! secret so nothing tempts a caller to park one here.
 
-use sqlx::{AnyPool, Row};
+use sqlx::{Any, AnyPool, Row};
 
 use crate::Result;
 use crate::config_fragments::FragmentScope;
-use crate::db_time::db_now;
-use crate::dialect::portable;
+use crate::db_time::db_now_conn;
+use crate::dialect::portable_conn;
 
 /// The scope a virtual file lives at. Reuses [`FragmentScope`] so the virtual
 /// files and the config fragments share one scope vocabulary (org/team/
@@ -91,12 +91,31 @@ pub struct NewConfigFile {
 #[derive(Clone)]
 pub struct ConfigFilesStore<'a> {
     pool: &'a AnyPool,
+    database: Option<&'a crate::Database>,
 }
 
 impl<'a> ConfigFilesStore<'a> {
     /// Create a new store over the given pool.
     pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            database: None,
+        }
+    }
+
+    pub fn for_database(database: &'a crate::Database) -> Self {
+        Self {
+            pool: database.pool(),
+            database: Some(database),
+        }
+    }
+
+    async fn begin_operation(&self, org_id: &str) -> Result<sqlx::Transaction<'a, Any>> {
+        if let Some(database) = self.database {
+            database.begin_tenant_tx(org_id).await
+        } else {
+            Ok(self.pool.begin().await?)
+        }
     }
 
     /// Fetch a single named virtual file by its full identity, if present.
@@ -107,26 +126,25 @@ impl<'a> ConfigFilesStore<'a> {
         scope_key: &str,
         name: &str,
     ) -> Result<Option<ConfigFile>> {
-        let sql = portable(
-            self.pool,
+        let mut tx = self.begin_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             "SELECT org_id, scope, scope_key, name, content, content_type, \
                     version, updated_by, updated_at \
              FROM config_files \
              WHERE org_id = ? AND scope = ? AND scope_key = ? AND name = ? \
              LIMIT 1",
-        )
-        .await?;
+        );
         let row = sqlx::query(&sql)
             .bind(org_id)
             .bind(scope.as_str())
             .bind(scope_key)
             .bind(name)
-            .fetch_optional(self.pool)
+            .fetch_optional(tx.as_mut())
             .await?;
-        match row {
-            Some(row) => Ok(Some(row_to_file(&row)?)),
-            None => Ok(None),
-        }
+        let file = row.as_ref().map(row_to_file).transpose()?;
+        tx.commit().await?;
+        Ok(file)
     }
 
     /// Read just the content of a named virtual file for a resolved scope — the
@@ -150,22 +168,24 @@ impl<'a> ConfigFilesStore<'a> {
         scope: FileScope,
         scope_key: &str,
     ) -> Result<Vec<ConfigFile>> {
-        let sql = portable(
-            self.pool,
+        let mut tx = self.begin_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             "SELECT org_id, scope, scope_key, name, content, content_type, \
                     version, updated_by, updated_at \
              FROM config_files \
              WHERE org_id = ? AND scope = ? AND scope_key = ? \
              ORDER BY name",
-        )
-        .await?;
+        );
         let rows = sqlx::query(&sql)
             .bind(org_id)
             .bind(scope.as_str())
             .bind(scope_key)
-            .fetch_all(self.pool)
+            .fetch_all(tx.as_mut())
             .await?;
-        rows.iter().map(row_to_file).collect()
+        let files = rows.iter().map(row_to_file).collect::<Result<Vec<_>>>()?;
+        tx.commit().await?;
+        Ok(files)
     }
 
     /// Insert or update a named virtual file. On update the `version` is bumped
@@ -184,10 +204,11 @@ impl<'a> ConfigFilesStore<'a> {
     /// [`upsert_file`]: ConfigFilesStore::upsert_file
     /// [`delete_file`]: ConfigFilesStore::delete_file
     pub async fn upsert_file(&self, org_id: &str, file: &NewConfigFile) -> Result<()> {
-        let now = db_now(self.pool).await?;
+        let mut tx = self.begin_operation(org_id).await?;
+        let now = db_now_conn(tx.as_mut()).await?;
         let content_type = file.content_type.clone().unwrap_or_else(|| "text/markdown".to_string());
-        let sql = portable(
-            self.pool,
+        let sql = portable_conn(
+            tx.as_mut(),
             "INSERT INTO config_files \
                 (org_id, scope, scope_key, name, content, content_type, \
                  version, updated_by, updated_at) \
@@ -198,8 +219,7 @@ impl<'a> ConfigFilesStore<'a> {
                 version = config_files.version + 1, \
                 updated_by = EXCLUDED.updated_by, \
                 updated_at = EXCLUDED.updated_at",
-        )
-        .await?;
+        );
         sqlx::query(&sql)
             .bind(org_id)
             .bind(file.scope.as_str())
@@ -209,8 +229,9 @@ impl<'a> ConfigFilesStore<'a> {
             .bind(&content_type)
             .bind(&file.updated_by)
             .bind(&now)
-            .execute(self.pool)
+            .execute(tx.as_mut())
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -223,20 +244,22 @@ impl<'a> ConfigFilesStore<'a> {
         scope_key: &str,
         name: &str,
     ) -> Result<bool> {
-        let sql = portable(
-            self.pool,
+        let mut tx = self.begin_operation(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             "DELETE FROM config_files \
              WHERE org_id = ? AND scope = ? AND scope_key = ? AND name = ?",
-        )
-        .await?;
+        );
         let result = sqlx::query(&sql)
             .bind(org_id)
             .bind(scope.as_str())
             .bind(scope_key)
             .bind(name)
-            .execute(self.pool)
+            .execute(tx.as_mut())
             .await?;
-        Ok(result.rows_affected() > 0)
+        let deleted = result.rows_affected() > 0;
+        tx.commit().await?;
+        Ok(deleted)
     }
 }
 

@@ -20,7 +20,7 @@
 //!    back through ClaudeCodeSessionWatcher and the parsed events match the original
 //!    timeline structure.
 
-use ah_agents::claude_code::ClaudeCodeSessionWriter;
+use ah_agents::claude_code::{ClaudeCodeSessionWriter, ClaudeContent, ClaudeSessionEntry};
 use ah_agents::codex_session::CodexSessionWriter;
 use ah_agents::goose::GooseSessionWriter;
 use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
@@ -30,8 +30,87 @@ use ah_core::observed_events::{
     AgentType, FileModificationType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
     SessionMetadata, ToolResult,
 };
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
+use uuid::Uuid;
+
+/// Durable diagnostics for session-format assertions.
+///
+/// Successful tests stay silent. A panic reports only the unique log path and
+/// size, while the log retains the timeline, generated session data, and parsed
+/// entries needed to diagnose the failure.
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(test_name: &str) -> Self {
+        let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .expect("ACP test crate must be nested below the repository root");
+        let directory = repository_root.join("target/test-logs/session-format-roundtrip");
+        fs::create_dir_all(&directory).unwrap_or_else(|error| {
+            panic!(
+                "create session-format test log directory {}: {error}",
+                directory.display()
+            )
+        });
+
+        let path = directory.join(format!("{test_name}-{}.log", Uuid::new_v4()));
+        let file =
+            File::options()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "create unique session-format test log {}: {error}",
+                        path.display()
+                    )
+                });
+        let mut log = Self { path, file };
+        log.record(format!("test={test_name}"));
+        log
+    }
+
+    fn record(&mut self, diagnostic: impl AsRef<str>) {
+        writeln!(self.file, "{}", diagnostic.as_ref()).unwrap_or_else(|error| {
+            panic!(
+                "write session-format test log {}: {error}",
+                self.path.display()
+            )
+        });
+        self.file.flush().unwrap_or_else(|error| {
+            panic!(
+                "flush session-format test log {}: {error}",
+                self.path.display()
+            )
+        });
+    }
+
+    fn failure_hint(&self) -> String {
+        let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        format!("log={} size={size} bytes", self.path.display())
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.file.flush();
+            let _ = writeln!(
+                io::stderr().lock(),
+                "session-format roundtrip test failed; {}",
+                self.failure_hint()
+            );
+        }
+    }
+}
 
 /// Initialize tracing for tests.
 fn init_tracing() {
@@ -303,8 +382,8 @@ fn session_writer_handles_new_event_types() {
             .generate_session_file(&timeline, timeline.len(), &timeline.session)
             .expect("ClaudeCodeSessionWriter should handle all event types");
 
-        // Claude skips thinking, FileModification, TerminalCommand, UserMessage,
-        // SessionInfo, SubAgentStart, SubAgentEnd - but AgentMessage + ToolExecution remain
+        // Claude preserves UserMessage along with non-thinking AgentMessage and
+        // ToolExecution events. Side-effect and lifecycle metadata events are skipped.
         let content_str = content.as_str().expect("Should be valid UTF-8");
         tracing::info!(
             "Claude Code: {} bytes, {} lines",
@@ -694,10 +773,11 @@ fn cross_client_session_conversion() {
 #[test]
 fn session_roundtrip_parse_and_regenerate() {
     init_tracing();
+    let mut test_log = TestLog::new("session_roundtrip_parse_and_regenerate");
 
     // Build a timeline with events that Claude Code actually serializes
-    // (it skips thinking, FileModification, TerminalCommand, UserMessage,
-    //  SessionInfo, SubAgentStart, SubAgentEnd)
+    // (it preserves user messages but skips thinking, FileModification,
+    // TerminalCommand, SessionInfo, SubAgentStart, and SubAgentEnd events).
     let metadata = SessionMetadata::new(
         "roundtrip-test-session".to_string(),
         PathBuf::from("/workspace/roundtrip"),
@@ -762,7 +842,7 @@ fn session_roundtrip_parse_and_regenerate() {
         400,
     ));
 
-    // Event 6: New event types -> all skipped by Claude writer
+    // Event 6: UserMessage is serialized; lifecycle metadata events are skipped.
     timeline.push_event(ObservedEvent::new(
         "rt-user-msg".to_string(),
         ObservedEventKind::UserMessage {
@@ -810,16 +890,25 @@ fn session_roundtrip_parse_and_regenerate() {
         900,
     ));
 
+    test_log.record(format!("timeline={timeline:#?}"));
+
     // Step 1: Generate Claude Code session file
     let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
     let content = writer
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
-        .expect("Failed to generate Claude Code session file");
+        .unwrap_or_else(|error| {
+            test_log.record(format!("claude_generation_error={error:?}"));
+            panic!(
+                "Failed to generate Claude Code session file; {}",
+                test_log.failure_hint()
+            )
+        });
 
     assert!(!content.is_empty());
     assert!(content.verify_checksum());
 
     let content_str = content.as_str().expect("Content should be valid UTF-8");
+    test_log.record(format!("claude_jsonl:\n{content_str}"));
     let lines: Vec<&str> = content_str.lines().collect();
 
     // Claude writer should produce:
@@ -828,29 +917,33 @@ fn session_roundtrip_parse_and_regenerate() {
     // - 1 assistant entry for rt-agent-2
     // - 2 entries for rt-tool-bash (tool_use + tool_result)
     // - 0 for thinking message (skipped)
-    // - 0 for UserMessage (skipped)
+    // - 1 user entry for UserMessage
     // - 0 for SessionInfo (skipped)
     // - 0 for SubAgentStart (skipped)
     // - 0 for SubAgentEnd (skipped)
     // - 1 assistant entry for rt-agent-final
-    // Total: 7 entries
+    // Total: 8 entries
     assert_eq!(
         lines.len(),
-        7,
-        "Claude writer should produce 7 entries (3 agent + 2*2 tool), got {}",
-        lines.len()
+        8,
+        "Claude writer should produce 8 entries (3 agent + 1 user + 2*2 tool), got {}; {}",
+        lines.len(),
+        test_log.failure_hint()
     );
 
     // Step 2: Parse each line and verify structure
     // Use the ClaudeSessionEntry type directly (same as the watcher uses)
-    use ah_agents::claude_code::ClaudeSessionEntry;
-
     let mut parsed_entries: Vec<ClaudeSessionEntry> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        let entry: ClaudeSessionEntry = serde_json::from_str(line)
-            .unwrap_or_else(|e| panic!("Failed to parse entry at line {}: {}", i, e));
+        let entry: ClaudeSessionEntry = serde_json::from_str(line).unwrap_or_else(|error| {
+            panic!(
+                "Failed to parse entry at line {i}: {error}; {}",
+                test_log.failure_hint()
+            )
+        });
         parsed_entries.push(entry);
     }
+    test_log.record(format!("parsed_entries={parsed_entries:#?}"));
 
     // Step 3: Verify parsed entries match original timeline structure
 
@@ -915,8 +1008,28 @@ fn session_roundtrip_parse_and_regenerate() {
     // Entry 5: tool_result for "Bash"
     assert_eq!(parsed_entries[5].entry_type, "user");
 
-    // Entry 6: final assistant message "All tests pass..."
-    assert_eq!(parsed_entries[6].entry_type, "assistant");
+    // Entry 6: the observed UserMessage is a plain Claude user entry threaded
+    // after the Bash result and before the final assistant response.
+    let user_entry = &parsed_entries[6];
+    assert_eq!(user_entry.entry_type, "user");
+    assert_eq!(user_entry.message.role, "user");
+    assert_eq!(
+        user_entry.message.content,
+        ClaudeContent::Text("Thanks!".to_string())
+    );
+    assert_eq!(
+        user_entry.parent_uuid,
+        Some(parsed_entries[5].uuid.clone()),
+        "UserMessage parentUuid should point to the preceding Bash result"
+    );
+
+    // Entry 7: final assistant message "All tests pass..." follows the user entry.
+    assert_eq!(parsed_entries[7].entry_type, "assistant");
+    assert_eq!(
+        parsed_entries[7].parent_uuid,
+        Some(user_entry.uuid.clone()),
+        "Final assistant parentUuid should point to the serialized UserMessage"
+    );
 
     // Verify UUID threading: each entry's parentUuid should point to the previous entry
     assert!(
@@ -941,26 +1054,28 @@ fn session_roundtrip_parse_and_regenerate() {
         assert_eq!(entry.git_branch, Some("main".to_string()));
     }
 
-    tracing::info!(
-        "Roundtrip test passed: {} timeline events -> {} Claude entries, all verified",
+    test_log.record(format!(
+        "status=passed timeline_events={} claude_entries={}",
         timeline.len(),
         parsed_entries.len()
-    );
+    ));
 }
 
 // ============================================================================
-// Test 4: new_event_types_are_gracefully_skipped
+// Test 4: new event types produce valid output
 // ============================================================================
 
 /// Verify that a timeline containing ONLY the new event types (UserMessage,
-/// SessionInfo, SubAgentStart, SubAgentEnd) produces valid (possibly empty)
-/// output from each writer.
+/// SessionInfo, SubAgentStart, SubAgentEnd) produces valid output from each
+/// writer. Claude Code and Grok preserve the user message while metadata-only
+/// variants may be omitted.
 ///
 /// This ensures writers don't panic or return errors on the new variants even
-/// when there are no "traditional" events to serialize.
+/// when there are no "traditional" agent or tool events to serialize.
 #[test]
 fn new_event_types_only_produce_valid_output() {
     init_tracing();
+    let mut test_log = TestLog::new("new_event_types_only_produce_valid_output");
 
     let metadata = SessionMetadata::new(
         "new-events-only-session".to_string(),
@@ -1007,24 +1122,55 @@ fn new_event_types_only_produce_valid_output() {
         300,
     ));
 
-    // Claude Code: should produce empty content (all new events are skipped)
+    test_log.record(format!("timeline={timeline:#?}"));
+
+    // Claude Code preserves UserMessage as the only entry and omits the
+    // lifecycle metadata variants.
     let claude_writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
-    let claude_result =
-        claude_writer.generate_session_file(&timeline, timeline.len(), &timeline.session);
-    assert!(
-        claude_result.is_ok(),
-        "Claude writer should not error on new-only events"
+    let claude_content = claude_writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .unwrap_or_else(|error| {
+            test_log.record(format!("claude_generation_error={error:?}"));
+            panic!(
+                "Claude writer should not error on new-only events; {}",
+                test_log.failure_hint()
+            )
+        });
+    assert!(claude_content.verify_checksum());
+    let claude_jsonl =
+        claude_content.as_str().expect("Claude new-only content should be valid UTF-8");
+    test_log.record(format!("claude_jsonl:\n{claude_jsonl}"));
+    let claude_lines: Vec<_> = claude_jsonl.lines().collect();
+    assert_eq!(
+        claude_lines.len(),
+        1,
+        "Claude should serialize exactly the UserMessage; {}",
+        test_log.failure_hint()
     );
-    let claude_content = claude_result.unwrap();
+    let claude_user: ClaudeSessionEntry =
+        serde_json::from_str(claude_lines[0]).unwrap_or_else(|error| {
+            panic!(
+                "Claude UserMessage entry should be valid JSON: {error}; {}",
+                test_log.failure_hint()
+            )
+        });
+    test_log.record(format!("claude_user_entry={claude_user:#?}"));
+    assert_eq!(claude_user.entry_type, "user");
+    assert_eq!(claude_user.message.role, "user");
+    assert_eq!(
+        claude_user.message.content,
+        ClaudeContent::Text("Hello agent".to_string())
+    );
     assert!(
-        claude_content.is_empty(),
-        "Claude output should be empty when only new event types are present"
+        claude_user.parent_uuid.is_none(),
+        "The only Claude entry should begin a new UUID thread"
     );
 
     // Codex: should produce at least the session_meta header
     let codex_writer = CodexSessionWriter::new("0.1.0".to_string());
     let codex_result =
         codex_writer.generate_session_file(&timeline, timeline.len(), &timeline.session);
+    test_log.record(format!("codex_result={codex_result:#?}"));
     assert!(
         codex_result.is_ok(),
         "Codex writer should not error on new-only events"
@@ -1034,6 +1180,7 @@ fn new_event_types_only_produce_valid_output() {
     let opencode_writer = OpenCodeSessionWriter::new();
     let opencode_result =
         opencode_writer.generate_session_file(&timeline, timeline.len(), &timeline.session);
+    test_log.record(format!("opencode_result={opencode_result:#?}"));
     assert!(
         opencode_result.is_ok(),
         "OpenCode writer should not error on new-only events"
@@ -1043,6 +1190,7 @@ fn new_event_types_only_produce_valid_output() {
     let goose_writer = GooseSessionWriter::new();
     let goose_result =
         goose_writer.generate_session_file(&timeline, timeline.len(), &timeline.session);
+    test_log.record(format!("goose_result={goose_result:#?}"));
     assert!(
         goose_result.is_ok(),
         "Goose writer should not error on new-only events"
@@ -1052,6 +1200,7 @@ fn new_event_types_only_produce_valid_output() {
     let grok_writer = GrokSessionWriter::new();
     let grok_result =
         grok_writer.generate_session_file(&timeline, timeline.len(), &timeline.session);
+    test_log.record(format!("grok_result={grok_result:#?}"));
     assert!(
         grok_result.is_ok(),
         "Grok writer should not error on new-only events"
@@ -1059,11 +1208,12 @@ fn new_event_types_only_produce_valid_output() {
     let grok_content = grok_result.unwrap();
     let grok_entries =
         GrokSessionWriter::parse_jsonl(&grok_content.bytes).expect("Grok new-only JSONL parses");
+    test_log.record(format!("grok_entries={grok_entries:#?}"));
     validate_grok_session_structure(&grok_entries).expect("Grok new-only JSONL is valid");
     assert!(
         grok_entries.iter().any(|entry| entry.entry_type == "user"),
         "Grok should preserve UserMessage entries"
     );
 
-    tracing::info!("All writers handle new-event-types-only timelines gracefully");
+    test_log.record("status=passed");
 }

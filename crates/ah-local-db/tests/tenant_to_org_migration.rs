@@ -4,7 +4,10 @@
 //! Regression coverage for the released tenants/tenant_id -> orgs/org_id
 //! database upgrade.
 
-use ah_local_db::{Database, PoolConfig, PostgresConfig, SessionStore, TenantContext, TenantId};
+use ah_local_db::{
+    Database, PoolConfig, PostgresConfig, SessionStore, TenantContext, TenantId,
+    expand_postgres_org_schema,
+};
 use sha2::{Digest, Sha384};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
@@ -25,6 +28,8 @@ const PRE_RENAME_MAX_VERSION: i64 = 20260719000003;
 const RENAME_VERSION: i64 = 20260721000001;
 const ORG_A: &str = "11111111-1111-4111-8111-111111111111";
 const ORG_B: &str = "22222222-2222-4222-8222-222222222222";
+const ORG_C: &str = "33333333-3333-4333-8333-333333333333";
+const ORG_D: &str = "44444444-4444-4444-8444-444444444444";
 const RELEASED_INITIAL_SQLITE_SHA384: &str = "14f9c7b560dec7c3efea53ea623eff2f526c2723ab75b64ab8120ad62101022891613ef0859c559b30eda0e590a004ca";
 const RELEASED_POSTGRES_M2_SHA384: &str = "0649a8fa7ba857ad55077aece11f48c5faa6cc4143ea651d8a6b5d3f5a4ca87c313bcfd2141e4584ef2e6bfa6fe75dad";
 const RELEASED_MIGRATION_MANIFEST_SHA384: &str = "14ae1edd24c239671e7cd62164e23996273b0f249a66c767f74f641e3ee415ef5066d51a2d69596b27094a37ff521d90";
@@ -111,6 +116,31 @@ const POSTGRES_RENAMED_TABLES: &[&str] = &[
     "workspaces",
 ];
 
+const POSTGRES_HOSTED_PARITY_TABLES: &[&str] = &[
+    "channel_messages",
+    "channel_secrets",
+    "channels",
+    "chat_rbac_mappings",
+    "chat_room_bindings",
+    "chat_user_bindings",
+    "scheduled_task_run_extras",
+    "scheduled_task_runs",
+    "scheduled_tasks",
+    "scheduled_tasks_wakeup_signals",
+    "start_token_uses",
+    "tenant_data_keys",
+];
+
+const POSTGRES_HOSTED_TEAM_SCOPE_INDEXES: &[&str] = &[
+    "idx_drafts_team",
+    "idx_issued_svids_team",
+    "idx_repos_team",
+    "idx_sessions_team",
+    "idx_starting_points_team",
+    "idx_tasks_team",
+    "idx_workspaces_team",
+];
+
 struct TestLog {
     path: PathBuf,
     file: File,
@@ -188,6 +218,78 @@ fn migrator_through(source: &Migrator, version: i64) -> Migrator {
         ),
         ..Migrator::DEFAULT
     }
+}
+
+async fn reset_to_released_postgres_schema(pool: &sqlx::PgPool) {
+    pool.execute("DROP SCHEMA public CASCADE")
+        .await
+        .expect("drop prior hostile PostgreSQL fixture");
+    pool.execute("CREATE SCHEMA public")
+        .await
+        .expect("recreate hostile PostgreSQL fixture schema");
+    migrator_through(&POSTGRES_MIGRATOR, PRE_RENAME_MAX_VERSION)
+        .run(pool)
+        .await
+        .expect("apply released migrations to hostile PostgreSQL fixture");
+}
+
+async fn assert_legacy_catalog_rejected_without_mutation(pool: &sqlx::PgPool, label: &str) {
+    let error = match expand_postgres_org_schema(pool).await {
+        Ok(()) => panic!("{label} must reject expansion"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("catalog fingerprint"),
+        "unexpected {label} rejection: {error}"
+    );
+    let org_roots: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name = 'orgs'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect {label} roots: {error}"));
+    let org_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = ANY($1::text[]) \
+           AND column_name = 'org_id'",
+    )
+    .bind(POSTGRES_RENAMED_TABLES)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect {label} columns: {error}"));
+    let rename_record: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = $1")
+            .bind(RENAME_VERSION)
+            .fetch_one(pool)
+            .await
+            .unwrap_or_else(|error| panic!("inspect {label} metadata: {error}"));
+    assert_eq!((org_roots, org_columns, rename_record), (0, 0, 0));
+}
+
+async fn assert_expanded_catalog_rejected_without_repair(pool: &sqlx::PgPool, label: &str) {
+    let error = match expand_postgres_org_schema(pool).await {
+        Ok(()) => panic!("{label} must reject repeated expansion"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("catalog fingerprint"),
+        "unexpected {label} rejection: {error}"
+    );
+    let rename_record: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = $1")
+            .bind(RENAME_VERSION)
+            .fetch_one(pool)
+            .await
+            .unwrap_or_else(|error| panic!("inspect {label} metadata: {error}"));
+    assert_eq!(rename_record, 0, "{label} advanced migration metadata");
+}
+
+async fn reset_and_expand_postgres_schema(pool: &sqlx::PgPool) {
+    reset_to_released_postgres_schema(pool).await;
+    expand_postgres_org_schema(pool)
+        .await
+        .expect("create authentic expanded hostile-state fixture");
 }
 
 fn checksum_hex(bytes: &[u8]) -> String {
@@ -545,9 +647,13 @@ async fn assert_current_postgres_schema(pool: &AnyPool) {
     .fetch_all(pool)
     .await
     .expect("inspect PostgreSQL legacy isolation columns");
-    assert!(
-        legacy_columns.is_empty(),
-        "current PostgreSQL schema retained tenant_id columns: {legacy_columns:?}"
+    assert_eq!(
+        legacy_columns,
+        POSTGRES_HOSTED_PARITY_TABLES
+            .iter()
+            .map(|table| ((*table).to_string(), "tenant_id".to_string()))
+            .collect::<Vec<_>>(),
+        "only the hosted rolling-compatibility catalog may retain tenant_id columns"
     );
 
     for table in POSTGRES_RENAMED_TABLES {
@@ -587,6 +693,158 @@ async fn assert_current_postgres_schema(pool: &AnyPool) {
         "generated PostgreSQL constraints retained released names: \
          {legacy_generated_constraints:?}"
     );
+}
+
+async fn assert_expanded_postgres_schema(pool: &AnyPool) {
+    SessionStore::validate_list_schema(pool)
+        .await
+        .expect("current session-list code must prepare on expanded PostgreSQL");
+
+    let roots: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name IN ('orgs', 'tenants') \
+         ORDER BY table_name",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect expanded PostgreSQL roots");
+    assert_eq!(roots, vec!["orgs".to_string(), "tenants".to_string()]);
+
+    for table in POSTGRES_RENAMED_TABLES {
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name::text FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name = $1 \
+               AND column_name IN ('tenant_id', 'org_id') ORDER BY column_name",
+        )
+        .bind(table)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|error| panic!("inspect expanded PostgreSQL {table}: {error}"));
+        assert_eq!(
+            keys,
+            vec!["org_id".to_string(), "tenant_id".to_string()],
+            "{table} must keep both isolation keys during rollout"
+        );
+
+        let divergent: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS(SELECT 1 FROM \"{table}\" \
+             WHERE tenant_id IS DISTINCT FROM org_id)"
+        ))
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|error| panic!("inspect expanded PostgreSQL {table} values: {error}"));
+        assert!(!divergent, "{table} has divergent tenant/org keys");
+    }
+}
+
+async fn assert_cloned_postgres_tenant_keys(pool: &sqlx::PgPool) {
+    for table in POSTGRES_RENAMED_TABLES {
+        let mut tenant_indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT substring(pg_get_indexdef(index_record.indexrelid) FROM ' ON .*') \
+             FROM pg_index index_record \
+             JOIN pg_class table_class ON table_class.oid = index_record.indrelid \
+             JOIN pg_namespace namespace_record ON namespace_record.oid = table_class.relnamespace \
+             JOIN pg_attribute tenant_column \
+               ON tenant_column.attrelid = table_class.oid \
+              AND tenant_column.attname = 'tenant_id' \
+             WHERE namespace_record.nspname = current_schema() \
+               AND table_class.relname = $1 \
+               AND tenant_column.attnum = ANY(index_record.indkey) \
+               AND index_record.indexprs IS NULL",
+        )
+        .bind(table)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|error| panic!("inspect {table} tenant indexes: {error}"));
+        tenant_indexes = tenant_indexes
+            .into_iter()
+            .map(|definition| definition.replace("tenant_id", "org_id"))
+            .collect();
+        tenant_indexes.sort();
+
+        let mut org_indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT substring(pg_get_indexdef(index_record.indexrelid) FROM ' ON .*') \
+             FROM pg_index index_record \
+             JOIN pg_class table_class ON table_class.oid = index_record.indrelid \
+             JOIN pg_class index_class ON index_class.oid = index_record.indexrelid \
+             JOIN pg_namespace namespace_record ON namespace_record.oid = table_class.relnamespace \
+             JOIN pg_attribute org_column \
+               ON org_column.attrelid = table_class.oid \
+              AND org_column.attname = 'org_id' \
+             WHERE namespace_record.nspname = current_schema() \
+               AND table_class.relname = $1 \
+               AND index_class.relname <> ALL($2) \
+               AND org_column.attnum = ANY(index_record.indkey) \
+               AND index_record.indexprs IS NULL",
+        )
+        .bind(table)
+        .bind(POSTGRES_HOSTED_TEAM_SCOPE_INDEXES)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|error| panic!("inspect {table} org indexes: {error}"));
+        // Current-serving schema-only preparation also installs product-owned
+        // team-scope indexes. They are independent additive indexes, not clones
+        // of a released tenant-key index, so exclude them from this exact
+        // tenant/org clone comparison.
+        org_indexes.sort();
+        assert_eq!(
+            org_indexes, tenant_indexes,
+            "{table} must clone every simple tenant-key index exactly once"
+        );
+
+        let mut tenant_foreign_keys: Vec<String> = sqlx::query_scalar(
+            "SELECT pg_get_constraintdef(constraint_record.oid) \
+             FROM pg_constraint constraint_record \
+             JOIN pg_class table_class ON table_class.oid = constraint_record.conrelid \
+             JOIN pg_namespace namespace_record ON namespace_record.oid = table_class.relnamespace \
+             JOIN pg_class parent_class ON parent_class.oid = constraint_record.confrelid \
+             JOIN pg_attribute tenant_column \
+               ON tenant_column.attrelid = table_class.oid \
+              AND tenant_column.attname = 'tenant_id' \
+             WHERE namespace_record.nspname = current_schema() \
+               AND table_class.relname = $1 AND constraint_record.contype = 'f' \
+               AND tenant_column.attnum = ANY(constraint_record.conkey) \
+               AND parent_class.relname = 'tenants'",
+        )
+        .bind(table)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|error| panic!("inspect {table} tenant foreign keys: {error}"));
+        tenant_foreign_keys = tenant_foreign_keys
+            .into_iter()
+            .map(|definition| {
+                definition
+                    .replace("tenant_id", "org_id")
+                    .replace("REFERENCES tenants", "REFERENCES orgs")
+                    .replace("REFERENCES public.tenants", "REFERENCES public.orgs")
+            })
+            .collect();
+        tenant_foreign_keys.sort();
+
+        let mut org_foreign_keys: Vec<String> = sqlx::query_scalar(
+            "SELECT pg_get_constraintdef(constraint_record.oid) \
+             FROM pg_constraint constraint_record \
+             JOIN pg_class table_class ON table_class.oid = constraint_record.conrelid \
+             JOIN pg_namespace namespace_record ON namespace_record.oid = table_class.relnamespace \
+             JOIN pg_class parent_class ON parent_class.oid = constraint_record.confrelid \
+             JOIN pg_attribute org_column \
+               ON org_column.attrelid = table_class.oid \
+              AND org_column.attname = 'org_id' \
+             WHERE namespace_record.nspname = current_schema() \
+               AND table_class.relname = $1 AND constraint_record.contype = 'f' \
+               AND org_column.attnum = ANY(constraint_record.conkey) \
+               AND parent_class.relname = 'orgs'",
+        )
+        .bind(table)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|error| panic!("inspect {table} org foreign keys: {error}"));
+        org_foreign_keys.sort();
+        assert_eq!(
+            org_foreign_keys, tenant_foreign_keys,
+            "{table} must clone every tenant-root foreign key exactly once"
+        );
+    }
 }
 
 async fn postgres_constraints(pool: &AnyPool) -> Vec<(String, String, String)> {
@@ -1284,11 +1542,11 @@ async fn sqlite_rename_migration_rolls_back_to_released_schema() {
 }
 
 #[tokio::test]
-async fn released_postgres_database_upgrades_without_checksum_repair_or_skips() {
-    let mut log = TestLog::new("released-postgres-tenant-to-org-upgrade");
+async fn postgres_additive_org_expansion_supports_mixed_serving_versions() {
+    let mut log = TestLog::new("postgres-additive-org-expansion");
     let postgres = EphemeralPostgres::start(&mut log);
     let released_pool = PgPoolOptions::new()
-        .max_connections(1)
+        .max_connections(4)
         .connect(&postgres.url)
         .await
         .expect("connect to mandatory ephemeral PostgreSQL");
@@ -1357,44 +1615,397 @@ async fn released_postgres_database_upgrades_without_checksum_repair_or_skips() 
     .execute(&released_pool)
     .await
     .expect("create released PostgreSQL dependent view");
-    released_pool.close().await;
     log.record("created pre-e7 PostgreSQL schema with authentic SQLx checksums and data");
+
+    let before_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() ORDER BY table_name",
+    )
+    .fetch_all(&released_pool)
+    .await
+    .expect("inventory released PostgreSQL tables");
+    let before_columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text FROM information_schema.columns \
+         WHERE table_schema = current_schema() ORDER BY table_name, ordinal_position",
+    )
+    .fetch_all(&released_pool)
+    .await
+    .expect("inventory released PostgreSQL columns");
+
+    let (first_expand, second_expand) = tokio::join!(
+        expand_postgres_org_schema(&released_pool),
+        expand_postgres_org_schema(&released_pool)
+    );
+    first_expand.expect("first schema-only expansion");
+    second_expand.expect("concurrent schema-only expansion must serialize and repeat safely");
+    expand_postgres_org_schema(&released_pool)
+        .await
+        .expect("repeated schema-only expansion must be idempotent");
+    assert_cloned_postgres_tenant_keys(&released_pool).await;
+
+    let rename_records: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = $1")
+            .bind(RENAME_VERSION)
+            .fetch_one(&released_pool)
+            .await
+            .expect("inspect unrecorded rename metadata");
+    assert_eq!(
+        rename_records, 0,
+        "schema-only expansion must remain restartable by the pre-rename embedded manifest"
+    );
+    migrator_through(&POSTGRES_MIGRATOR, PRE_RENAME_MAX_VERSION)
+        .run(&released_pool)
+        .await
+        .expect("the pre-rename embedded manifest must restart after expansion");
+
+    for (version, checksum) in sqlx::query_as::<_, (i64, Vec<u8>)>(
+        "SELECT version, checksum FROM _sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(&released_pool)
+    .await
+    .expect("read expanded immutable migration metadata")
+    {
+        assert_eq!(
+            checksum.as_slice(),
+            current_up_migration(&POSTGRES_MIGRATOR, version).checksum.as_ref(),
+            "schema-only expansion changed immutable migration {version}"
+        );
+    }
+
+    let after_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() ORDER BY table_name",
+    )
+    .fetch_all(&released_pool)
+    .await
+    .expect("inventory expanded PostgreSQL tables");
+    for table in &before_tables {
+        assert!(
+            after_tables.contains(table),
+            "expansion dropped table {table}"
+        );
+    }
+    let after_columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text FROM information_schema.columns \
+         WHERE table_schema = current_schema() ORDER BY table_name, ordinal_position",
+    )
+    .fetch_all(&released_pool)
+    .await
+    .expect("inventory expanded PostgreSQL columns");
+    for column in &before_columns {
+        assert!(
+            after_columns.contains(column),
+            "expansion dropped column {column:?}"
+        );
+    }
+
+    // Both root names are real writable tables. Their AFTER triggers mirror
+    // inserts, updates, and deletes in both directions without recursive loops.
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1::uuid, $2, $3)")
+        .bind(ORG_C)
+        .bind("Root C")
+        .bind("root-c")
+        .execute(&released_pool)
+        .await
+        .expect("legacy root insert");
+    let org_c_name: String = sqlx::query_scalar("SELECT name FROM orgs WHERE id = $1::uuid")
+        .bind(ORG_C)
+        .fetch_one(&released_pool)
+        .await
+        .expect("read legacy root insert through current root");
+    assert_eq!(org_c_name, "Root C");
+    sqlx::query("UPDATE orgs SET name = 'Root C current' WHERE id = $1::uuid")
+        .bind(ORG_C)
+        .execute(&released_pool)
+        .await
+        .expect("current root update");
+    let tenant_c_name: String = sqlx::query_scalar("SELECT name FROM tenants WHERE id = $1::uuid")
+        .bind(ORG_C)
+        .fetch_one(&released_pool)
+        .await
+        .expect("read current root update through legacy root");
+    assert_eq!(tenant_c_name, "Root C current");
+    sqlx::query("INSERT INTO orgs (id, name, slug) VALUES ($1::uuid, $2, $3)")
+        .bind(ORG_D)
+        .bind("Root D")
+        .bind("root-d")
+        .execute(&released_pool)
+        .await
+        .expect("current root insert");
+    let tenant_d: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = $1::uuid")
+        .bind(ORG_D)
+        .fetch_one(&released_pool)
+        .await
+        .expect("read current root insert through legacy root");
+    assert_eq!(tenant_d, 1);
+    sqlx::query("DELETE FROM tenants WHERE id = $1::uuid")
+        .bind(ORG_D)
+        .execute(&released_pool)
+        .await
+        .expect("legacy root delete");
+    let org_d: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orgs WHERE id = $1::uuid")
+        .bind(ORG_D)
+        .fetch_one(&released_pool)
+        .await
+        .expect("read legacy root delete through current root");
+    assert_eq!(org_d, 0);
+
+    sqlx::query("CREATE TABLE nested_root_source (id UUID PRIMARY KEY)")
+        .execute(&released_pool)
+        .await
+        .expect("create nested root-write source");
+    sqlx::query(
+        "CREATE FUNCTION nested_root_write_fn() RETURNS trigger LANGUAGE plpgsql \
+         SET search_path = pg_catalog AS $nested$ BEGIN \
+           INSERT INTO public.tenants (id, name, slug) \
+           VALUES (NEW.id, 'Nested root', 'nested-root'); \
+           RETURN NEW; \
+         END $nested$",
+    )
+    .execute(&released_pool)
+    .await
+    .expect("create nested root-write function");
+    sqlx::query(
+        "CREATE TRIGGER nested_root_write AFTER INSERT ON nested_root_source \
+         FOR EACH ROW EXECUTE FUNCTION nested_root_write_fn()",
+    )
+    .execute(&released_pool)
+    .await
+    .expect("create nested root-write trigger");
+    sqlx::query("INSERT INTO nested_root_source (id) VALUES ($1::uuid)")
+        .bind(ORG_D)
+        .execute(&released_pool)
+        .await
+        .expect("perform nested legacy root write");
+    let nested_org: String = sqlx::query_scalar("SELECT name FROM orgs WHERE id = $1::uuid")
+        .bind(ORG_D)
+        .fetch_one(&released_pool)
+        .await
+        .expect("nested legacy root write must mirror to orgs");
+    assert_eq!(nested_org, "Nested root");
+    sqlx::query("DROP TABLE nested_root_source CASCADE")
+        .execute(&released_pool)
+        .await
+        .expect("drop nested root-write source");
+    sqlx::query("DROP FUNCTION nested_root_write_fn()")
+        .execute(&released_pool)
+        .await
+        .expect("drop nested root-write function");
+
+    // A single-key write from either serving generation is completed by the
+    // compatibility trigger. Explicitly divergent dual-key writes fail before
+    // constraints and leave the prior row untouched.
+    sqlx::query("INSERT INTO tasks (id, prompt, tenant_id) VALUES ('old-task', 'old', $1::uuid)")
+        .bind(ORG_A)
+        .execute(&released_pool)
+        .await
+        .expect("legacy child insert");
+    let old_task_org: String =
+        sqlx::query_scalar("SELECT org_id::text FROM tasks WHERE id = 'old-task'")
+            .fetch_one(&released_pool)
+            .await
+            .expect("read legacy child insert through current key");
+    assert_eq!(old_task_org, ORG_A);
+    sqlx::query("INSERT INTO tasks (id, prompt, org_id) VALUES ('new-task', 'new', $1::uuid)")
+        .bind(ORG_B)
+        .execute(&released_pool)
+        .await
+        .expect("current child insert");
+    let new_task_tenant: String =
+        sqlx::query_scalar("SELECT tenant_id::text FROM tasks WHERE id = 'new-task'")
+            .fetch_one(&released_pool)
+            .await
+            .expect("read current child insert through legacy key");
+    assert_eq!(new_task_tenant, ORG_B);
+    sqlx::query("UPDATE tasks SET org_id = $1::uuid WHERE id = 'old-task'")
+        .bind(ORG_B)
+        .execute(&released_pool)
+        .await
+        .expect("current child update");
+    sqlx::query("UPDATE tasks SET tenant_id = $1::uuid WHERE id = 'new-task'")
+        .bind(ORG_A)
+        .execute(&released_pool)
+        .await
+        .expect("legacy child update");
+    let dual_tasks: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, tenant_id::text, org_id::text FROM tasks \
+         WHERE id IN ('old-task', 'new-task') ORDER BY id",
+    )
+    .fetch_all(&released_pool)
+    .await
+    .expect("read synchronized child updates");
+    assert_eq!(
+        dual_tasks,
+        vec![
+            ("new-task".to_string(), ORG_A.to_string(), ORG_A.to_string()),
+            ("old-task".to_string(), ORG_B.to_string(), ORG_B.to_string()),
+        ]
+    );
+    let mismatch_insert = sqlx::query(
+        "INSERT INTO tasks (id, prompt, tenant_id, org_id) \
+         VALUES ('bad-task', 'bad', $1::uuid, $2::uuid)",
+    )
+    .bind(ORG_A)
+    .bind(ORG_B)
+    .execute(&released_pool)
+    .await;
+    assert!(
+        mismatch_insert.is_err(),
+        "divergent child insert was accepted"
+    );
+    let bad_tasks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE id = 'bad-task'")
+        .fetch_one(&released_pool)
+        .await
+        .expect("inspect rejected child insert");
+    assert_eq!(bad_tasks, 0);
+    for (id, tenant_id, org_id) in [
+        (
+            "bad-nil-tenant",
+            "00000000-0000-0000-0000-000000000000",
+            ORG_A,
+        ),
+        ("bad-nil-org", ORG_A, "00000000-0000-0000-0000-000000000000"),
+    ] {
+        let result = sqlx::query(
+            "INSERT INTO tasks (id, prompt, tenant_id, org_id) \
+             VALUES ($1, 'bad nil', $2::uuid, $3::uuid)",
+        )
+        .bind(id)
+        .bind(tenant_id)
+        .bind(org_id)
+        .execute(&released_pool)
+        .await;
+        assert!(
+            result.is_err(),
+            "explicit nil divergence was accepted for {id}"
+        );
+    }
+    sqlx::query("INSERT INTO tasks (id, prompt) VALUES ('default-task', 'default')")
+        .execute(&released_pool)
+        .await
+        .expect("omitting both keys must preserve the released nil default");
+    let default_keys: (String, String) =
+        sqlx::query_as("SELECT tenant_id::text, org_id::text FROM tasks WHERE id = 'default-task'")
+            .fetch_one(&released_pool)
+            .await
+            .expect("read compatibility nil default");
+    assert_eq!(
+        default_keys,
+        (
+            "00000000-0000-0000-0000-000000000000".to_string(),
+            "00000000-0000-0000-0000-000000000000".to_string(),
+        )
+    );
+    let mismatch_update = sqlx::query(
+        "UPDATE tasks SET tenant_id = $1::uuid, org_id = $2::uuid WHERE id = 'old-task'",
+    )
+    .bind(ORG_C)
+    .bind(ORG_A)
+    .execute(&released_pool)
+    .await;
+    assert!(
+        mismatch_update.is_err(),
+        "divergent child update was accepted"
+    );
+    let old_task_after_rejection: (String, String) =
+        sqlx::query_as("SELECT tenant_id::text, org_id::text FROM tasks WHERE id = 'old-task'")
+            .fetch_one(&released_pool)
+            .await
+            .expect("inspect rejected child update");
+    assert_eq!(
+        old_task_after_rejection,
+        (ORG_B.to_string(), ORG_B.to_string())
+    );
+
+    sqlx::query(
+        "INSERT INTO executor_gateways (cell_id, executor_id) VALUES ('cell', 'nullable-gw')",
+    )
+    .execute(&released_pool)
+    .await
+    .expect("insert unscoped gateway");
+    let nullable_gateway: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT tenant_id, org_id FROM executor_gateways WHERE executor_id = 'nullable-gw'",
+    )
+    .fetch_one(&released_pool)
+    .await
+    .expect("read nullable dual gateway keys");
+    assert_eq!(nullable_gateway, (None, None));
+    sqlx::query("UPDATE executor_gateways SET org_id = $1 WHERE executor_id = 'nullable-gw'")
+        .bind(ORG_A)
+        .execute(&released_pool)
+        .await
+        .expect("current gateway update");
+    sqlx::query("UPDATE executor_gateways SET tenant_id = $1 WHERE executor_id = 'nullable-gw'")
+        .bind(ORG_B)
+        .execute(&released_pool)
+        .await
+        .expect("legacy gateway update");
+    let gateway_keys: (String, String) = sqlx::query_as(
+        "SELECT tenant_id, org_id FROM executor_gateways WHERE executor_id = 'nullable-gw'",
+    )
+    .fetch_one(&released_pool)
+    .await
+    .expect("read synchronized gateway keys");
+    assert_eq!(gateway_keys, (ORG_B.to_string(), ORG_B.to_string()));
+
+    released_pool.close().await;
+    log.record(
+        "schema-only expansion preserved metadata and old restart while dual reads/writes stayed synchronized",
+    );
 
     let upgraded = Database::open_postgres(&postgres.url, &PostgresConfig::default())
         .await
         .expect("current PostgreSQL open path must upgrade released database");
-    assert_current_postgres_schema(upgraded.pool()).await;
+    assert_expanded_postgres_schema(upgraded.pool()).await;
 
-    for constraint in [
-        "orgs_pkey",
-        "orgs_slug_key",
-        "agents_org_id_fkey",
-        "cloud_image_intents_org_id_fkey",
-    ] {
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM pg_constraint WHERE conname = $1")
-                .bind(constraint)
-                .fetch_one(upgraded.pool())
-                .await
-                .unwrap_or_else(|error| panic!("inspect {constraint}: {error}"));
-        assert_eq!(
-            count, 1,
-            "generated constraint name was not migrated: {constraint}"
-        );
-    }
+    let rename_record: (String, bool, Vec<u8>) = sqlx::query_as(
+        "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = $1",
+    )
+    .bind(RENAME_VERSION)
+    .fetch_one(upgraded.pool())
+    .await
+    .expect("full migration path records the satisfied rename");
+    let rename = current_up_migration(&POSTGRES_MIGRATOR, RENAME_VERSION);
+    assert_eq!(rename_record.0, rename.description);
+    assert!(rename_record.1);
+    assert_eq!(rename_record.2.as_slice(), rename.checksum.as_ref());
+    let latest_applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(upgraded.pool())
+        .await
+        .expect("read latest applied PostgreSQL migration");
+    let latest_expected = POSTGRES_MIGRATOR
+        .iter()
+        .filter(|migration| migration.migration_type.is_up_migration())
+        .map(|migration| migration.version)
+        .max()
+        .expect("current PostgreSQL migration manifest is non-empty");
+    assert_eq!(latest_applied, latest_expected);
+
+    let org_foreign_keys: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_constraint constraint_record \
+         JOIN pg_class parent ON parent.oid = constraint_record.confrelid \
+         JOIN pg_attribute child_key \
+           ON child_key.attrelid = constraint_record.conrelid \
+          AND child_key.attname = 'org_id' \
+          AND child_key.attnum = ANY(constraint_record.conkey) \
+         WHERE constraint_record.contype = 'f' AND parent.relname = 'orgs'",
+    )
+    .fetch_one(upgraded.pool())
+    .await
+    .expect("inspect expanded org foreign keys");
+    assert!(
+        org_foreign_keys > 0,
+        "expanded schema has no org foreign keys"
+    );
 
     let view_sql: String =
         sqlx::query_scalar("SELECT pg_get_viewdef('migration_session_scope'::regclass, true)")
             .fetch_one(upgraded.pool())
             .await
-            .expect("read rewritten PostgreSQL view");
+            .expect("read preserved PostgreSQL view");
     assert!(
-        view_sql.contains("org_id"),
-        "view was not rewritten: {view_sql}"
-    );
-    assert!(
-        !view_sql.contains("tenant_id"),
-        "view retained tenant_id: {view_sql}"
+        view_sql.contains("tenant_id"),
+        "the schema-only expansion unexpectedly rewrote a legacy dependent view: {view_sql}"
     );
 
     for (org_id, expected_session) in [(ORG_A, "session-a"), (ORG_B, "session-b")] {
@@ -1423,18 +2034,17 @@ async fn released_postgres_database_upgrades_without_checksum_repair_or_skips() 
         .await
         .expect("migrate fresh PostgreSQL database through production open path");
     assert_current_postgres_schema(fresh.pool()).await;
-    assert_eq!(
-        postgres_constraints(upgraded.pool()).await,
-        postgres_constraints(fresh.pool()).await,
-        "upgraded and fresh PostgreSQL constraints diverged"
-    );
-    assert_eq!(
-        postgres_indexes(upgraded.pool()).await,
-        postgres_indexes(fresh.pool()).await,
-        "upgraded and fresh PostgreSQL indexes diverged"
-    );
     fresh.close().await;
-    log.record("fresh PostgreSQL schema matched upgraded constraints and indexes exactly");
+    log.record(
+        "fresh PostgreSQL stayed strict org-only while the upgraded legacy schema stayed dual",
+    );
+
+    upgraded.close().await;
+    let reopened = Database::open_postgres(&postgres.url, &PostgresConfig::default())
+        .await
+        .expect("recorded dual PostgreSQL schema must reopen idempotently");
+    assert_expanded_postgres_schema(reopened.pool()).await;
+    reopened.close().await;
 
     let rollback_pool = PgPoolOptions::new()
         .max_connections(1)
@@ -1517,6 +2127,395 @@ async fn released_postgres_database_upgrades_without_checksum_repair_or_skips() 
     );
     rollback_pool.close().await;
     log.record("PostgreSQL rollback restored all 24 tenant_id columns and constraint names");
+}
+
+#[tokio::test]
+async fn postgres_additive_org_expansion_preserves_platform_first_without_product_metadata() {
+    let mut log = TestLog::new("postgres-additive-org-expansion-platform-first");
+    let postgres = EphemeralPostgres::start(&mut log);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&postgres.rollback_url)
+        .await
+        .expect("connect to mandatory platform-first PostgreSQL fixture");
+
+    sqlx::query("CREATE TABLE tenants (id UUID PRIMARY KEY, name TEXT NOT NULL)")
+        .execute(&pool)
+        .await
+        .expect("create platform-first isolation root");
+    expand_postgres_org_schema(&pool)
+        .await
+        .expect("platform-first root without product columns must remain non-mutating");
+    let platform_roots: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name IN ('tenants', 'orgs') \
+         ORDER BY table_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("inspect platform-first roots");
+    assert_eq!(platform_roots, vec!["tenants".to_string()]);
+
+    pool.execute("DROP SCHEMA public CASCADE")
+        .await
+        .expect("drop platform-first fixture");
+    pool.execute("CREATE SCHEMA public")
+        .await
+        .expect("recreate platform-first fixture schema");
+    sqlx::query("CREATE TABLE tasks (tenant_id UUID)")
+        .execute(&pool)
+        .await
+        .expect("create unauthenticated product-column fixture");
+    let error = expand_postgres_org_schema(&pool)
+        .await
+        .expect_err("product compatibility column without metadata must reject");
+    assert!(
+        error.to_string().contains("without SQLx migration metadata"),
+        "unexpected no-metadata rejection: {error}"
+    );
+    let tasks_columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'tasks' \
+         ORDER BY ordinal_position",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("inspect unauthenticated product-column rejection");
+    assert_eq!(tasks_columns, vec!["tenant_id".to_string()]);
+    pool.close().await;
+    log.record(
+        "platform-first root remained unchanged and unauthenticated product columns failed closed",
+    );
+}
+
+#[tokio::test]
+async fn postgres_additive_org_expansion_rejects_hostile_states_without_partial_mutation() {
+    let mut log = TestLog::new("postgres-additive-org-expansion-hostile-states");
+    let postgres = EphemeralPostgres::start(&mut log);
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&postgres.rollback_url)
+        .await
+        .expect("connect to mandatory hostile-state PostgreSQL fixture");
+
+    reset_to_released_postgres_schema(&pool).await;
+    let authentic_checksum: Vec<u8> =
+        sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = $1")
+            .bind(PRE_RENAME_MAX_VERSION)
+            .fetch_one(&pool)
+            .await
+            .expect("read authentic final legacy checksum");
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = decode('00', 'hex') WHERE version = $1")
+        .bind(PRE_RENAME_MAX_VERSION)
+        .execute(&pool)
+        .await
+        .expect("corrupt legacy checksum fixture");
+    let checksum_error = expand_postgres_org_schema(&pool)
+        .await
+        .expect_err("hostile legacy checksum must reject expansion");
+    assert!(
+        checksum_error.to_string().contains("immutable manifest"),
+        "unexpected checksum rejection: {checksum_error}"
+    );
+    let checksum_after: Vec<u8> =
+        sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = $1")
+            .bind(PRE_RENAME_MAX_VERSION)
+            .fetch_one(&pool)
+            .await
+            .expect("read rejected hostile checksum");
+    assert_eq!(checksum_after, vec![0]);
+    assert_ne!(checksum_after, authentic_checksum);
+    let roots_after_checksum: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name IN ('tenants', 'orgs') \
+         ORDER BY table_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("inspect checksum rejection roots");
+    assert_eq!(roots_after_checksum, vec!["tenants".to_string()]);
+
+    reset_to_released_postgres_schema(&pool).await;
+    sqlx::query("ALTER TABLE tenants ADD COLUMN hostile_root_shape TEXT")
+        .execute(&pool)
+        .await
+        .expect("alter legacy root shape fixture");
+    assert_legacy_catalog_rejected_without_mutation(&pool, "altered root shape").await;
+    let hostile_root_column: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'tenants' \
+           AND column_name = 'hostile_root_shape'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect rejected root shape");
+    assert_eq!(hostile_root_column, 1);
+
+    reset_to_released_postgres_schema(&pool).await;
+    sqlx::query("ALTER TABLE vault_objects ALTER COLUMN tenant_id TYPE VARCHAR(200)")
+        .execute(&pool)
+        .await
+        .expect("alter legacy tenant-key type fixture");
+    assert_legacy_catalog_rejected_without_mutation(&pool, "altered tenant-key type").await;
+
+    reset_to_released_postgres_schema(&pool).await;
+    sqlx::query("ALTER TABLE tasks ALTER COLUMN tenant_id SET DEFAULT gen_random_uuid()")
+        .execute(&pool)
+        .await
+        .expect("alter legacy tenant-key default fixture");
+    assert_legacy_catalog_rejected_without_mutation(&pool, "altered tenant-key default").await;
+
+    reset_to_released_postgres_schema(&pool).await;
+    sqlx::query("DROP INDEX idx_tasks_tenant_status")
+        .execute(&pool)
+        .await
+        .expect("drop legacy tenant-key index fixture");
+    assert_legacy_catalog_rejected_without_mutation(&pool, "missing tenant-key index").await;
+
+    reset_to_released_postgres_schema(&pool).await;
+    sqlx::query(
+        "ALTER TABLE tasks DROP CONSTRAINT tasks_tenant_id_fkey, \
+         ADD CONSTRAINT tasks_tenant_id_fkey FOREIGN KEY (tenant_id) \
+         REFERENCES tenants(id) ON DELETE CASCADE",
+    )
+    .execute(&pool)
+    .await
+    .expect("alter legacy tenant-key foreign key fixture");
+    assert_legacy_catalog_rejected_without_mutation(&pool, "altered tenant-key foreign key").await;
+
+    reset_to_released_postgres_schema(&pool).await;
+    sqlx::query("ALTER TABLE tasks ADD COLUMN org_id UUID")
+        .execute(&pool)
+        .await
+        .expect("create partial-column fixture");
+    let columns_before_partial: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'tasks' \
+         ORDER BY ordinal_position",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("inventory partial-column fixture");
+    let partial_column_error = expand_postgres_org_schema(&pool)
+        .await
+        .expect_err("partial dual-key schema must reject expansion");
+    assert!(
+        partial_column_error.to_string().contains("unexpected tenant/org columns"),
+        "unexpected partial-column rejection: {partial_column_error}"
+    );
+    let columns_after_partial: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'tasks' \
+         ORDER BY ordinal_position",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("inspect rejected partial-column fixture");
+    assert_eq!(columns_after_partial, columns_before_partial);
+    let orgs_after_partial_column: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name = 'orgs'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect partial-column rejection root");
+    assert_eq!(orgs_after_partial_column, 0);
+
+    reset_to_released_postgres_schema(&pool).await;
+    sqlx::query("CREATE TABLE orgs (LIKE tenants INCLUDING ALL)")
+        .execute(&pool)
+        .await
+        .expect("create partial-root fixture");
+    let partial_root_error = expand_postgres_org_schema(&pool)
+        .await
+        .expect_err("partial compatibility root must reject expansion");
+    assert!(
+        partial_root_error.to_string().contains("unexpected tenant/org columns"),
+        "unexpected partial-root rejection: {partial_root_error}"
+    );
+    let roots_after_partial_root: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name IN ('tenants', 'orgs') \
+         ORDER BY table_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("inspect partial-root rejection");
+    assert_eq!(
+        roots_after_partial_root,
+        vec!["orgs".to_string(), "tenants".to_string()]
+    );
+    let child_org_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = ANY($1::text[]) \
+           AND column_name = 'org_id'",
+    )
+    .bind(POSTGRES_RENAMED_TABLES)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect partial-root child columns");
+    assert_eq!(child_org_columns, 0);
+
+    reset_to_released_postgres_schema(&pool).await;
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1::uuid, 'Divergent', 'divergent')")
+        .bind(ORG_A)
+        .execute(&pool)
+        .await
+        .expect("seed divergent-root fixture");
+    expand_postgres_org_schema(&pool)
+        .await
+        .expect("expand divergent-root fixture before corruption");
+    sqlx::query("ALTER TABLE orgs DISABLE TRIGGER ah_org_sync_to_tenants")
+        .execute(&pool)
+        .await
+        .expect("disable one root synchronization direction");
+    sqlx::query("UPDATE orgs SET name = 'Hostile divergence' WHERE id = $1::uuid")
+        .bind(ORG_A)
+        .execute(&pool)
+        .await
+        .expect("create divergent root data");
+    let divergent_error = expand_postgres_org_schema(&pool)
+        .await
+        .expect_err("divergent compatibility roots must reject expansion");
+    assert!(
+        divergent_error.to_string().contains("contain different rows"),
+        "unexpected divergent-root rejection: {divergent_error}"
+    );
+    let divergent_names: (String, String) = sqlx::query_as(
+        "SELECT tenants.name, orgs.name FROM tenants JOIN orgs USING (id) WHERE id = $1::uuid",
+    )
+    .bind(ORG_A)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect rejected divergent roots");
+    assert_eq!(
+        divergent_names,
+        ("Divergent".to_string(), "Hostile divergence".to_string())
+    );
+    let rename_after_rejections: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = $1")
+            .bind(RENAME_VERSION)
+            .fetch_one(&pool)
+            .await
+            .expect("inspect rename metadata after hostile rejections");
+    assert_eq!(rename_after_rejections, 0);
+
+    reset_and_expand_postgres_schema(&pool).await;
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION ah_org_dual_key_fn() RETURNS trigger \
+         LANGUAGE plpgsql SET search_path = pg_catalog AS $hostile$ \
+         BEGIN RETURN NEW; END $hostile$",
+    )
+    .execute(&pool)
+    .await
+    .expect("replace compatibility function body fixture");
+    assert_expanded_catalog_rejected_without_repair(&pool, "altered function body").await;
+
+    reset_and_expand_postgres_schema(&pool).await;
+    sqlx::query(
+        "DO $role$ BEGIN \
+           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ah_ot8_hostile_owner') THEN \
+             CREATE ROLE ah_ot8_hostile_owner; \
+           END IF; \
+         END $role$",
+    )
+    .execute(&pool)
+    .await
+    .expect("create hostile compatibility function owner fixture");
+    sqlx::query("ALTER FUNCTION ah_org_dual_key_fn() OWNER TO ah_ot8_hostile_owner")
+        .execute(&pool)
+        .await
+        .expect("alter compatibility function owner fixture");
+    assert_expanded_catalog_rejected_without_repair(&pool, "altered function owner").await;
+
+    reset_and_expand_postgres_schema(&pool).await;
+    sqlx::query("GRANT EXECUTE ON FUNCTION ah_org_dual_key_fn() TO PUBLIC")
+        .execute(&pool)
+        .await
+        .expect("grant hostile compatibility function ACL fixture");
+    assert_expanded_catalog_rejected_without_repair(&pool, "public function execute ACL").await;
+
+    reset_and_expand_postgres_schema(&pool).await;
+    let task_trigger: String = sqlx::query_scalar(
+        "SELECT t.tgname::text FROM pg_trigger t \
+         JOIN pg_class c ON c.oid = t.tgrelid \
+         WHERE c.relname = 'tasks' AND t.tgname LIKE 'ah_org_dual_%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("find task compatibility trigger");
+    sqlx::query(&format!(
+        "ALTER TABLE tasks DISABLE TRIGGER \"{task_trigger}\""
+    ))
+    .execute(&pool)
+    .await
+    .expect("disable compatibility trigger fixture");
+    assert_expanded_catalog_rejected_without_repair(&pool, "disabled compatibility trigger").await;
+
+    reset_and_expand_postgres_schema(&pool).await;
+    let task_check: String = sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint k \
+         JOIN pg_class c ON c.oid = k.conrelid \
+         WHERE c.relname = 'tasks' AND k.conname LIKE 'ah_org_equal_%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("find task compatibility check");
+    sqlx::query(&format!(
+        "ALTER TABLE tasks DROP CONSTRAINT \"{task_check}\", \
+         ADD CONSTRAINT \"{task_check}\" CHECK (TRUE)"
+    ))
+    .execute(&pool)
+    .await
+    .expect("alter compatibility check definition fixture");
+    assert_expanded_catalog_rejected_without_repair(&pool, "altered compatibility check").await;
+
+    reset_and_expand_postgres_schema(&pool).await;
+    let task_index: String = sqlx::query_scalar(
+        "SELECT index_class.relname::text FROM pg_index i \
+         JOIN pg_class table_class ON table_class.oid = i.indrelid \
+         JOIN pg_class index_class ON index_class.oid = i.indexrelid \
+         WHERE table_class.relname = 'tasks' \
+           AND index_class.relname LIKE 'ah_org_idx_%' \
+           AND pg_get_indexdef(i.indexrelid) LIKE '%org_id, status%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("find cloned task compatibility index");
+    sqlx::query(&format!("DROP INDEX \"{task_index}\""))
+        .execute(&pool)
+        .await
+        .expect("drop compatibility index definition fixture");
+    sqlx::query(&format!("CREATE INDEX \"{task_index}\" ON tasks(org_id)"))
+        .execute(&pool)
+        .await
+        .expect("replace compatibility index definition fixture");
+    assert_expanded_catalog_rejected_without_repair(&pool, "altered compatibility index").await;
+
+    reset_and_expand_postgres_schema(&pool).await;
+    let task_foreign_key: String = sqlx::query_scalar(
+        "SELECT k.conname::text FROM pg_constraint k \
+         JOIN pg_class c ON c.oid = k.conrelid \
+         JOIN pg_class parent ON parent.oid = k.confrelid \
+         WHERE c.relname = 'tasks' AND parent.relname = 'orgs' \
+           AND k.conname LIKE 'ah_org_fk_%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("find cloned task compatibility foreign key");
+    sqlx::query(&format!(
+        "ALTER TABLE tasks DROP CONSTRAINT \"{task_foreign_key}\", \
+         ADD CONSTRAINT \"{task_foreign_key}\" FOREIGN KEY (org_id) \
+         REFERENCES orgs(id) ON DELETE CASCADE"
+    ))
+    .execute(&pool)
+    .await
+    .expect("alter compatibility foreign key definition fixture");
+    assert_expanded_catalog_rejected_without_repair(&pool, "altered compatibility foreign key")
+        .await;
+
+    pool.close().await;
+    log.record("metadata, root/column/default/index/FK, partial/divergent, and compatibility function/owner/ACL/trigger/check/index/FK hostile states all failed closed without repair");
 }
 
 #[tokio::test]

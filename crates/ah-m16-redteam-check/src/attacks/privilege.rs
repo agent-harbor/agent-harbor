@@ -249,6 +249,7 @@ async fn cell_state(
     use std::sync::{Arc, Mutex};
     Ok(ah_platform_api::PlatformApiState {
         pool: cell.request_role.clone(),
+        org_context_signer: cell.org_context_signer.clone(),
         jwt_config: cell.jwt.clone(),
         rate_limiter: Arc::new(Mutex::new(ah_auth::RateLimiter::new())),
         sessions: Arc::new(ah_auth::SessionStore::new()),

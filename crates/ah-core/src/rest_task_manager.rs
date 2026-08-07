@@ -213,9 +213,7 @@ where
 /// consumes. Because both paths funnel through the same conversion, a hydrated
 /// timeline is identical to the one produced by consuming the same events live.
 pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) -> SessionEvent {
-    // Convert u64 timestamp to DateTime<Utc)
-    let datetime_ts = chrono::DateTime::from_timestamp(event.timestamp() as i64, 0)
-        .unwrap_or_else(chrono::Utc::now);
+    let datetime_ts = session_event_timestamp_to_datetime(event.timestamp());
 
     match event {
         ah_rest_api_contract::SessionEvent::Status(event) => {
@@ -700,6 +698,20 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             ts: datetime_ts,
         },
     }
+}
+
+/// Decode timestamps from both the current millisecond contract and legacy
+/// second-based events. Treating milliseconds as seconds overflows chrono's
+/// range and silently replaces real event ordering with ingestion time.
+fn session_event_timestamp_to_datetime(timestamp: u64) -> chrono::DateTime<chrono::Utc> {
+    let parsed = i64::try_from(timestamp).ok().and_then(|timestamp| {
+        if timestamp < 10_000_000_000 {
+            chrono::DateTime::from_timestamp(timestamp, 0)
+        } else {
+            chrono::DateTime::from_timestamp_millis(timestamp)
+        }
+    });
+    parsed.unwrap_or_else(chrono::Utc::now)
 }
 
 #[async_trait]
@@ -1584,6 +1596,45 @@ mod tests {
             }
             other => panic!("file_edit did not convert to core FileEdit: {other:?}"),
         }
+    }
+
+    #[test]
+    fn contract_session_event_timestamp_preserves_seconds_and_milliseconds() {
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-core-rest-task-manager");
+        std::fs::create_dir_all(&log_dir).expect("create REST timestamp test log directory");
+        let log_path = log_dir.join(format!(
+            "contract-session-event-timestamp-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let seconds = 1_700_000_000_u64;
+        let milliseconds = 1_700_000_000_123_u64;
+        let seconds_ts = session_event_timestamp_to_datetime(seconds);
+        let milliseconds_ts = session_event_timestamp_to_datetime(milliseconds);
+        std::fs::write(
+            &log_path,
+            format!(
+                "seconds={} decoded_seconds={}\nmilliseconds={} decoded_milliseconds={}\n",
+                seconds,
+                seconds_ts.timestamp(),
+                milliseconds,
+                milliseconds_ts.timestamp_millis()
+            ),
+        )
+        .expect("write REST timestamp test log");
+
+        assert_eq!(
+            seconds_ts.timestamp(),
+            seconds as i64,
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            milliseconds_ts.timestamp_millis(),
+            milliseconds as i64,
+            "log={}",
+            log_path.display()
+        );
     }
 
     /// A mock REST client that records the active team it is scoped to on every

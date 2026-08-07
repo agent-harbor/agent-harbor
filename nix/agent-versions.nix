@@ -2352,6 +2352,26 @@
     };
   };
 
+  # AntiGravity CLI (`agy`) is distributed as a single native binary in GitHub
+  # release archives. Keep this pin independent of the workstation profile so
+  # review sessions, CI, containers, and VM starting points execute the same
+  # tested release on every supported Unix platform.
+  agy-default = "1.1.10";
+  agy = [
+    "1.1.10"
+  ];
+
+  # Per-version, per-platform sha256 (hex) of `agy_cli_<platform>.tar.gz` from
+  # https://github.com/google-antigravity/antigravity-cli/releases.
+  agy-sha256 = {
+    "1.1.10" = {
+      "linux-x64" = "9e94cfffa869ee2bf9ab32e05eff3baa4661b66d5e00a2fd40a8c5dc6f9bd450";
+      "linux-arm64" = "4308f85b1dd4f6b5654ea5f7a0962a482f33acf8169b2e6ac4aecdb209d13411";
+      "darwin-x64" = "416ed1883c74072015cc8e5ec2768ac6ee4d2cd9e2f4ef68125e943e79794b5d";
+      "darwin-arm64" = "0617d4aa7b0ea7ba1e24143b5178d28febaed8e5fd49b7e6e99765d4200d29ef";
+    };
+  };
+
   # Grok CLI (xAI, `grok`). Vendor CDN (x.ai/cli) — no public release feed AND no
   # per-version publish dates, so the rolling 60-day window cannot be computed by
   # date. xAI PURGES old MINORS (every 0.1.x / 0.0.x build 404s) while the

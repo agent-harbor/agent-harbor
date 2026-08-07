@@ -679,7 +679,7 @@ test-rust-rerun-failed *args: build-rust-test-binaries
     filter=$(python3 "{{root-dir}}/scripts/parse-test-results.py" rerun-filter)
     echo "Rerunning failed tests with filter:"
     echo "  $filter"
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" \
         bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT={{root-dir}} {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} --profile single -E '$filter' {{args}}"
 
 # Two legs: this workspace, then the commercial platform workspace when the
@@ -693,7 +693,7 @@ test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driv
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
     # The platform leg runs only for an UNQUALIFIED `just test-rust`. Two
     # reasons, both about not doing something surprising with {{args}}:
     #   1. Meaning. Selectors written for this workspace do not transfer — an
@@ -725,7 +725,7 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
     # Only fall through when there is actually a second workspace to search.
     # Without the `-f` guard an absent submodule would turn nextest's exit 4
     # ("no tests to run") into the no-op success of `test-platform-impl`, so a
@@ -753,13 +753,13 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries
       echo "{{pkg}} is a commercial platform crate — running it there."
       exec just test-platform-package "{{pkg}}" {{args}}
     fi
-    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
+    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
 # Run focused tests for a single package without pre-building the global
 # helper-binary set. Use this only for tests that do not spawn repo helper
 # binaries from target/debug; use test-rust-package when in doubt.
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
 # ============================================================================
 # Commercial platform (`platform/` submodule) Rust workspace
@@ -2767,8 +2767,8 @@ webui-build-static:
     WEBUI_BUILD_MODE=static yarn workspace ah-webui-ssr-sidecar run build
 
 # Build the Rust backends the E2E harness starts: the mock REST API and the
-# admin/portal API. start-servers.sh launches target/debug/mock_server and
-# target/debug/ah-admin-api; the latter serves /admin and /portal, which the
+# admin/portal API. start-servers.sh launches mock_server and ah-admin-api from
+# CARGO_TARGET_DIR (or target/); the latter serves /admin and /portal, which the
 # SolidStart dev server proxies to (see webui/app/app.config.ts).
 #
 # `ah` is built here too, even though start-servers.sh never launches it:
@@ -2782,6 +2782,11 @@ webui-build-mock:
     cargo build -p ah-rest-server --bin mock_server
     cargo build -p ah-admin-api --bin ah-admin-api
     cargo build -p ah-cli --bin ah
+
+# Exercise E2E harness path resolution, lock cleanup, and browser provisioning
+# policy without real browsers or live Rust backends.
+webui-test-harness-paths:
+    ./webui/e2e-tests/test-start-servers-paths.sh
 
 # Run WebUI development server
 webui-dev:
@@ -2808,7 +2813,7 @@ slint-tier1-screenshot-stories output="target/visual-captures/slint-tier1":
 
 # Build Storybook as a static site for deployment preview
 # Output: webui/app/storybook-static/
-webui-storybook-build:
+webui-storybook-build: webui-build-libs
     yarn workspace ah-webui-ssr-sidecar run build:storybook
 
 # Lint all WebUI projects
@@ -2976,7 +2981,7 @@ webui-test-failed:
 # Each story file is transformed into a test case run in a headless Playwright browser.
 # Usage: just webui-test-storybook              # Run all story tests
 #        just webui-test-storybook --junit      # Generate JUnit XML output for CI
-webui-test-storybook *args:
+webui-test-storybook *args: webui-build-libs
     ./scripts/webui-test-storybook.sh {{args}}
 
 # WebUI include patterns as a multiline string
@@ -3045,9 +3050,14 @@ repomix-multi-os-fleets *args:
         --include "{{REPOMIX_MULTI_OS_FLEET_PATTERNS}}" \
         {{args}}
 
-# Install Playwright browsers for E2E tests
+# Use browsers supplied by Nix when present; otherwise install Playwright's
+# browser bundle for local non-Nix development.
 webui-install-browsers:
-    yarn workspace ah-webui-e2e-tests run install-browsers
+    if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && { [ "${PLAYWRIGHT_BROWSERS_PATH#/nix/store/}" != "$PLAYWRIGHT_BROWSERS_PATH" ] || { [ -d "$PLAYWRIGHT_BROWSERS_PATH" ] && [ ! -w "$PLAYWRIGHT_BROWSERS_PATH" ]; } || find "$PLAYWRIGHT_BROWSERS_PATH" -mindepth 1 -maxdepth 1 -name 'chromium-*' -print -quit 2>/dev/null | grep -q .; }; then \
+        echo "Using configured Playwright browsers from $PLAYWRIGHT_BROWSERS_PATH"; \
+    else \
+        yarn workspace ah-webui-e2e-tests run install-browsers; \
+    fi
 
 # Run all WebUI checks (lint, type-check, build, test)
 webui-check:
@@ -4808,6 +4818,26 @@ test-durable-ha-pg *args:
         cargo nextest run \
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
             {{args}}
+
+# Product/platform migration-owner split gate. These tests are deliberately
+# panic-not-skip when PostgreSQL is absent, so this canonical target always
+# provisions a fresh real server before exercising the one-shot migrator and
+# the prepared, DDL-free hosted serving path.
+test-hosted-serving-split-pg:
+    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+        {{CARGO_DEBUG_ENV}} \
+        bash -c 'set -euo pipefail; \
+          cargo nextest run -p ah-migrate --profile single; \
+          cargo nextest run -p ah-admin-api --profile single; \
+          cargo nextest run -p ah-rest-server --profile single \
+            --test hosted_boot_pg --test hosted_rls_boot'
+
+# Pure module-evaluation guard for the hosted request/worker/maintenance
+# credential split. No credential contents or cloud access are required.
+test-hosted-credential-split-nix:
+    nix eval --impure --raw -f nix-shell-tests/access-point-credential-split.nix
+    nix eval --impure --raw -f nix-shell-tests/admin-api-credential-boundary.nix
 
 # Credential-free hosted BYO executor gate: shared enrollment authority,
 # tenant-bound gateway placement, durable reconnect/failover, and real-PG

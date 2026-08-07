@@ -266,6 +266,13 @@ pub struct RestTaskHarness {
     /// Spawn mode controlling how agents are launched
     spawn_mode: SpawnMode,
 
+    /// Production agent software selected in the REST task request.
+    ///
+    /// ACP-backed harnesses retain [`AgentSoftware::Acp`] and carry their
+    /// executable in `acp_stdio_launch_command`. Native-only agents instead
+    /// select their concrete software and leave that command unset.
+    agent_software: AgentSoftware,
+
     /// Working directory for the test (may be original source or isolated path)
     working_dir: PathBuf,
 
@@ -388,6 +395,10 @@ pub struct RestTaskHarness {
 
 struct IsolatedAgentHarborEnv {
     _root: TempDir,
+    /// AntiGravity rejects any workspace URI with dot-prefixed components.
+    /// Keep its provider cache in a real visible temp path, outside nextest's
+    /// intentionally hidden per-run TMPDIR, and retain ownership for cleanup.
+    antigravity_workspace_cache: TempDir,
     fake_home: PathBuf,
     ah_home: PathBuf,
     daemon_pid_file: PathBuf,
@@ -402,6 +413,19 @@ impl IsolatedAgentHarborEnv {
             .prefix("ah-rest-task-harness-")
             .tempdir()
             .context("create isolated Agent Harbor state root")?;
+        #[cfg(unix)]
+        let visible_temp_parent = PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let visible_temp_parent = std::env::temp_dir();
+        let antigravity_workspace_cache = tempfile::Builder::new()
+            .prefix("ah-antigravity-workspaces-")
+            .tempdir_in(&visible_temp_parent)
+            .with_context(|| {
+                format!(
+                    "create visible AntiGravity workspace cache under {}",
+                    visible_temp_parent.display()
+                )
+            })?;
         let fake_home = root.path().join(".test-home");
         let ah_home = root.path().join(".test-ah-state");
         let daemon_pid_file = ah_home.join("server.pid");
@@ -416,6 +440,7 @@ impl IsolatedAgentHarborEnv {
         }
         Ok(Self {
             _root: root,
+            antigravity_workspace_cache,
             fake_home,
             ah_home,
             daemon_pid_file,
@@ -451,11 +476,33 @@ impl IsolatedAgentHarborEnv {
                 "AH_SOCKET_DIR".to_string(),
                 self.socket_dir.to_string_lossy().into_owned(),
             ),
+            (
+                "AH_ANTIGRAVITY_WORKSPACE_CACHE_HOME".to_string(),
+                self.antigravity_workspace_cache.path().to_string_lossy().into_owned(),
+            ),
         ]
     }
 
     fn recordings_dir(&self) -> PathBuf {
         self.ah_home.join("recordings")
+    }
+
+    fn antigravity_log_path(&self, session_id: Option<&str>) -> PathBuf {
+        let session_id = session_id
+            .and_then(|value| uuid::Uuid::parse_str(value.trim()).ok())
+            .filter(|id| id.get_version() == Some(uuid::Version::Random));
+        let file_name = session_id
+            .map(|id| format!("agy-{id}.log"))
+            .unwrap_or_else(|| "agy.log".to_owned());
+        self.ah_home.join("agents/agy/.gemini/antigravity-cli").join(file_name)
+    }
+
+    fn antigravity_state_dir(&self) -> PathBuf {
+        self.ah_home.join("agents/agy/.gemini/antigravity-cli")
+    }
+
+    fn antigravity_gemini_dir(&self) -> PathBuf {
+        self.ah_home.join("agents/agy/.gemini")
     }
 }
 
@@ -515,6 +562,261 @@ impl std::fmt::Debug for RestTaskHarness {
 }
 
 impl RestTaskHarness {
+    async fn persist_rest_event_history(&self) -> Result<Option<PathBuf>> {
+        let (Some(rest_client), Some(log_dir), Some(session_id)) = (
+            self.rest_client.as_ref(),
+            self.log_dir.as_ref(),
+            self.session_id.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+
+        let history = rest_client
+            .get_session_events_history(session_id, Some(200))
+            .await
+            .with_context(|| format!("load REST event history for session {session_id}"))?;
+        std::fs::create_dir_all(log_dir)
+            .with_context(|| format!("create REST harness log directory {}", log_dir.display()))?;
+        let destination = log_dir.join(format!("rest-event-history-{session_id}.json"));
+        let payload = serde_json::to_vec_pretty(&history)
+            .context("serialize REST event history diagnostic")?;
+        std::fs::write(&destination, payload)
+            .with_context(|| format!("preserve REST event history as {}", destination.display()))?;
+        Ok(Some(destination))
+    }
+
+    fn persist_session_recording(&self) -> Result<Option<PathBuf>> {
+        let (Some(isolated_env), Some(log_dir), Some(session_id)) = (
+            self._isolated_agent_harbor.as_ref(),
+            self.log_dir.as_ref(),
+            self.session_id.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+
+        let expected_name = format!("{session_id}.ahr");
+        let mut pending = vec![isolated_env.recordings_dir()];
+        while let Some(directory) = pending.pop() {
+            let entries = match std::fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("read isolated recordings directory {}", directory.display())
+                    });
+                }
+            };
+            for entry in entries {
+                let entry = entry.with_context(|| {
+                    format!(
+                        "read entry from recordings directory {}",
+                        directory.display()
+                    )
+                })?;
+                let file_type = entry.file_type().with_context(|| {
+                    format!("read recording entry type for {}", entry.path().display())
+                })?;
+                if file_type.is_dir() {
+                    pending.push(entry.path());
+                    continue;
+                }
+                if entry.file_name() == std::ffi::OsStr::new(&expected_name) {
+                    std::fs::create_dir_all(log_dir).with_context(|| {
+                        format!("create REST harness log directory {}", log_dir.display())
+                    })?;
+                    let destination = log_dir.join(&expected_name);
+                    std::fs::copy(entry.path(), &destination).with_context(|| {
+                        format!(
+                            "preserve session recording {} as {}",
+                            entry.path().display(),
+                            destination.display()
+                        )
+                    })?;
+                    return Ok(Some(destination));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn persist_antigravity_log(&self) -> Result<Option<PathBuf>> {
+        let (Some(isolated_env), Some(log_dir)) =
+            (self._isolated_agent_harbor.as_ref(), self.log_dir.as_ref())
+        else {
+            return Ok(None);
+        };
+        let source = isolated_env.antigravity_log_path(self.session_id.as_deref());
+        if !source.is_file() {
+            return Ok(None);
+        }
+
+        std::fs::create_dir_all(log_dir)
+            .with_context(|| format!("create REST harness log directory {}", log_dir.display()))?;
+        let destination = log_dir.join("antigravity.log");
+        std::fs::copy(&source, &destination).with_context(|| {
+            format!(
+                "preserve AntiGravity diagnostic log {} as {}",
+                source.display(),
+                destination.display()
+            )
+        })?;
+        Ok(Some(destination))
+    }
+
+    /// Preserve the bounded, text-based native records used by the recorder's
+    /// AntiGravity ownership proof. The task-scoped home is deleted during
+    /// harness teardown; without these files a failed watcher can only be
+    /// diagnosed by rerunning the complete production cell.
+    fn persist_antigravity_native_sessions(&self) -> Result<Vec<PathBuf>> {
+        let (Some(isolated_env), Some(log_dir)) =
+            (self._isolated_agent_harbor.as_ref(), self.log_dir.as_ref())
+        else {
+            return Ok(Vec::new());
+        };
+        let state_dir = isolated_env.antigravity_state_dir();
+        let gemini_dir = isolated_env.antigravity_gemini_dir();
+        let destination_root = log_dir.join("antigravity-native");
+        let mut preserved = Vec::new();
+
+        let history = state_dir.join("history.jsonl");
+        if history.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_file()) {
+            std::fs::create_dir_all(&destination_root).with_context(|| {
+                format!(
+                    "create AntiGravity native log directory {}",
+                    destination_root.display()
+                )
+            })?;
+            let destination = destination_root.join("history.jsonl");
+            std::fs::copy(&history, &destination).with_context(|| {
+                format!(
+                    "preserve AntiGravity history {} as {}",
+                    history.display(),
+                    destination.display()
+                )
+            })?;
+            preserved.push(destination);
+        }
+
+        let conversation_metadata = state_dir.join("cache/conversation_metadata.json");
+        if conversation_metadata
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_file())
+        {
+            std::fs::create_dir_all(&destination_root).with_context(|| {
+                format!(
+                    "create AntiGravity native log directory {}",
+                    destination_root.display()
+                )
+            })?;
+            let destination = destination_root.join("conversation_metadata.json");
+            std::fs::copy(&conversation_metadata, &destination).with_context(|| {
+                format!(
+                    "preserve AntiGravity conversation metadata {} as {}",
+                    conversation_metadata.display(),
+                    destination.display()
+                )
+            })?;
+            preserved.push(destination);
+        }
+
+        let brain_dir = state_dir.join("brain");
+        let conversations = match std::fs::read_dir(&brain_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(preserved),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("read AntiGravity brain dir {}", brain_dir.display())
+                });
+            }
+        };
+        for conversation in conversations {
+            let conversation = conversation.with_context(|| {
+                format!(
+                    "read AntiGravity conversation entry in {}",
+                    brain_dir.display()
+                )
+            })?;
+            if !conversation
+                .file_type()
+                .with_context(|| {
+                    format!(
+                        "read AntiGravity entry type for {}",
+                        conversation.path().display()
+                    )
+                })?
+                .is_dir()
+            {
+                continue;
+            }
+            let Some(conversation_id) = conversation.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if uuid::Uuid::parse_str(&conversation_id).is_err() {
+                continue;
+            }
+            let source_logs = conversation.path().join(".system_generated/logs");
+            for file_name in ["transcript.jsonl", "transcript_full.jsonl"] {
+                let source = source_logs.join(file_name);
+                if !source.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_file()) {
+                    continue;
+                }
+                let destination_dir = destination_root.join(&conversation_id);
+                std::fs::create_dir_all(&destination_dir).with_context(|| {
+                    format!(
+                        "create AntiGravity transcript log directory {}",
+                        destination_dir.display()
+                    )
+                })?;
+                let destination = destination_dir.join(file_name);
+                std::fs::copy(&source, &destination).with_context(|| {
+                    format!(
+                        "preserve AntiGravity transcript {} as {}",
+                        source.display(),
+                        destination.display()
+                    )
+                })?;
+                preserved.push(destination);
+            }
+        }
+
+        let projects_dir = gemini_dir.join("config/projects");
+        if let Ok(projects) = std::fs::read_dir(&projects_dir) {
+            for project in projects {
+                let project = project.with_context(|| {
+                    format!(
+                        "read AntiGravity project entry in {}",
+                        projects_dir.display()
+                    )
+                })?;
+                let file_type = project.file_type().with_context(|| {
+                    format!(
+                        "read AntiGravity project type for {}",
+                        project.path().display()
+                    )
+                })?;
+                if !file_type.is_file()
+                    || project.path().extension() != Some(std::ffi::OsStr::new("json"))
+                {
+                    continue;
+                }
+                let destination_dir = destination_root.join("projects");
+                std::fs::create_dir_all(&destination_dir)?;
+                let destination = destination_dir.join(project.file_name());
+                std::fs::copy(project.path(), &destination).with_context(|| {
+                    format!(
+                        "preserve AntiGravity project {} as {}",
+                        project.path().display(),
+                        destination.display()
+                    )
+                })?;
+                preserved.push(destination);
+            }
+        }
+
+        Ok(preserved)
+    }
+
     /// Create a new RestTaskHarness for simulation mode (backwards compatible).
     ///
     /// # Arguments
@@ -536,6 +838,7 @@ impl RestTaskHarness {
         Self {
             scenario: Some(scenario),
             spawn_mode: SpawnMode::Simulation { scenario_path },
+            agent_software: AgentSoftware::Acp,
             working_dir,
             source_path: None,
             worktree_path: None,
@@ -582,6 +885,7 @@ impl RestTaskHarness {
         Self {
             scenario: None,
             spawn_mode,
+            agent_software: AgentSoftware::Acp,
             working_dir,
             source_path: None,
             worktree_path: None,
@@ -689,6 +993,12 @@ impl RestTaskHarness {
         // to other matrix cells or paying disk/WAL startup cost under full-suite
         // I/O pressure.
         let isolated_env = IsolatedAgentHarborEnv::new()?;
+        if self.agent_software == AgentSoftware::AntiGravity {
+            crate::test_credentials::write_antigravity_oauth_fixture(
+                &isolated_env.ah_home.join("agents").join("agy"),
+            )
+            .context("seed hermetic AntiGravity OAuth fixture")?;
+        }
         let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
             .context("resolve workspace ah binary")?;
         let mut config = ServerConfig {
@@ -700,6 +1010,15 @@ impl RestTaskHarness {
         config.recordings_dir = Some(isolated_env.recordings_dir());
         config.execution.agent_env_overrides = isolated_env.env_overrides();
         config.execution.agent_env_overrides.extend(self.agent_env_overrides.clone());
+        if let Some(log_dir) = &self.log_dir {
+            std::fs::create_dir_all(log_dir).with_context(|| {
+                format!("create REST harness log directory {}", log_dir.display())
+            })?;
+            config.execution.agent_env_overrides.push((
+                "AH_LOG_FILE".to_string(),
+                log_dir.join("agent-runtime.log").to_string_lossy().into_owned(),
+            ));
+        }
         config
             .execution
             .agent_env_overrides
@@ -724,8 +1043,10 @@ impl RestTaskHarness {
             // task request therefore leaves `acp_stdio_launch_command` unset (see
             // the request builder), and the REAL launch path still runs the
             // scripted mock-agent — the only fake in the stack.
-            config.execution.acp_stdio_launch_command_override =
-                Some(self.build_launch_command().context("build operator launch command")?);
+            if self.agent_software == AgentSoftware::Acp {
+                config.execution.acp_stdio_launch_command_override =
+                    Some(self.build_launch_command().context("build operator launch command")?);
+            }
         }
 
         // Use DefaultServerDependencies to exercise the production code path.
@@ -809,6 +1130,35 @@ impl RestTaskHarness {
         Ok(())
     }
 
+    fn build_agent_choice(&self) -> Result<AgentChoice> {
+        let acp_launch_cmd = (self.agent_software == AgentSoftware::Acp)
+            .then(|| self.build_launch_command())
+            .transpose()?;
+        let model = self
+            .llm_provider
+            .as_ref()
+            .and_then(|provider| provider.model.clone())
+            .or_else(|| acp_launch_cmd.as_ref().map(model_for_acp_launch_command))
+            .unwrap_or_else(|| "test-model".to_string());
+
+        Ok(AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: self.agent_software,
+                version: "test".to_string(),
+            },
+            model,
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("Test Agent".to_string()),
+            // Multi-participant (MultiTenant) mode forbids tenant-supplied launch
+            // commands; the server injects the operator-pinned command instead
+            // (set in `ensure_server_started`). Single-user mode supplies it here.
+            acp_stdio_launch_command: (self.jwt_secret.is_none())
+                .then_some(acp_launch_cmd)
+                .flatten(),
+        })
+    }
+
     /// Ensure the task is launched
     async fn ensure_task_launched(&mut self) -> Result<()> {
         if self.session_id.is_some() {
@@ -828,29 +1178,7 @@ impl RestTaskHarness {
             }
         );
 
-        // Build the agent launch command based on spawn mode
-        let acp_launch_cmd = self.build_launch_command()?;
-        let model = model_for_acp_launch_command(&acp_launch_cmd);
-
-        // Build AgentChoice with the ACP launch command
-        let agent_choice = AgentChoice {
-            agent: AgentSoftwareBuild {
-                software: AgentSoftware::Acp,
-                version: "test".to_string(),
-            },
-            model,
-            count: 1,
-            settings: std::collections::HashMap::new(),
-            display_name: Some("Test Agent".to_string()),
-            // Multi-participant (MultiTenant) mode forbids tenant-supplied launch
-            // commands; the server injects the operator-pinned command instead
-            // (set in `ensure_server_started`). Single-user mode supplies it here.
-            acp_stdio_launch_command: if self.jwt_secret.is_some() {
-                None
-            } else {
-                Some(acp_launch_cmd)
-            },
-        };
+        let agent_choice = self.build_agent_choice()?;
 
         // Build CreateTaskRequest
         let repo_url = Url::parse(&format!("file://{}", self.working_dir.display()))
@@ -1093,6 +1421,10 @@ impl RestTaskHarness {
             events.len(),
             terminal_seen
         );
+
+        if let Err(error) = self.persist_rest_event_history().await {
+            warn!(%error, "Failed to preserve REST event history diagnostic");
+        }
 
         if !terminal_seen {
             anyhow::bail!(
@@ -1446,6 +1778,37 @@ impl RestTaskHarness {
                 Ok(())
             };
 
+        match self.persist_session_recording() {
+            Ok(Some(path)) => {
+                info!(path = %path.display(), "Preserved REST harness session recording")
+            }
+            Ok(None) => debug!("No finalized REST harness session recording was available"),
+            Err(error) => {
+                warn!(error = %error, "Failed to preserve REST harness session recording")
+            }
+        }
+        match self.persist_antigravity_log() {
+            Ok(Some(path)) => {
+                info!(path = %path.display(), "Preserved AntiGravity diagnostic log")
+            }
+            Ok(None) => debug!("No AntiGravity diagnostic log was available"),
+            Err(error) => {
+                warn!(error = %error, "Failed to preserve AntiGravity diagnostic log")
+            }
+        }
+        match self.persist_antigravity_native_sessions() {
+            Ok(paths) if !paths.is_empty() => {
+                info!(
+                    count = paths.len(),
+                    "Preserved AntiGravity native session diagnostics"
+                )
+            }
+            Ok(_) => debug!("No AntiGravity native session diagnostics were available"),
+            Err(error) => {
+                warn!(error = %error, "Failed to preserve AntiGravity native session diagnostics")
+            }
+        }
+
         self.task_manager = None;
         self.rest_client = None;
         self.session_id = None;
@@ -1657,6 +2020,9 @@ pub struct RestTaskHarnessBuilder {
     /// Spawn mode configuration
     spawn_mode: SpawnMode,
 
+    /// Agent software selected in the production task request.
+    agent_software: AgentSoftware,
+
     /// Working directory for the test
     working_dir: Option<PathBuf>,
 
@@ -1696,7 +2062,7 @@ pub struct RestTaskHarnessBuilder {
     ///
     /// When set, mock-agent and other components write debug-level logs to files:
     /// - `mock-agent.log` - Mock agent logs (--log-level debug --log-file)
-    /// - `rest-server.log` - REST server logs (captured stderr)
+    /// - `agent-runtime.log` - `ah agent start` and request-capture logs
     log_dir: Option<PathBuf>,
 
     /// LLM provider configuration for agent execution.
@@ -1723,6 +2089,7 @@ impl RestTaskHarnessBuilder {
     pub fn new(scenario_path: PathBuf) -> Self {
         Self {
             spawn_mode: SpawnMode::Simulation { scenario_path },
+            agent_software: AgentSoftware::Acp,
             working_dir: None,
             timeout: None,
             prompt: None,
@@ -1760,6 +2127,7 @@ impl RestTaskHarnessBuilder {
                 agent_command: agent_command.into(),
                 timeout: Duration::from_secs(120), // Default 2 minute timeout for real agents
             },
+            agent_software: AgentSoftware::Acp,
             working_dir: None,
             timeout: None,
             prompt: None,
@@ -1779,6 +2147,7 @@ impl RestTaskHarnessBuilder {
     pub fn with_spawn_mode(spawn_mode: SpawnMode) -> Self {
         Self {
             spawn_mode,
+            agent_software: AgentSoftware::Acp,
             working_dir: None,
             timeout: None,
             prompt: None,
@@ -1807,6 +2176,12 @@ impl RestTaskHarnessBuilder {
     /// For real agent mode, default is specified in SpawnMode::RealAgent.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// Select a native production agent instead of an ACP launch command.
+    pub fn agent_software(mut self, agent_software: AgentSoftware) -> Self {
+        self.agent_software = agent_software;
         self
     }
 
@@ -1904,7 +2279,7 @@ impl RestTaskHarnessBuilder {
     ///
     /// When set, components write debug-level logs to files in this directory:
     /// - `mock-agent.log` - Mock agent logs (--log-level debug --log-file)
-    /// - `rest-server.log` - REST server logs (captured stderr)
+    /// - `agent-runtime.log` - `ah agent start` and request-capture logs
     ///
     /// # Example
     ///
@@ -2025,6 +2400,7 @@ impl RestTaskHarnessBuilder {
                 Ok(RestTaskHarness {
                     scenario: Some(scenario),
                     spawn_mode: self.spawn_mode,
+                    agent_software: self.agent_software,
                     working_dir,
                     source_path: None,
                     worktree_path: None,
@@ -2069,6 +2445,7 @@ impl RestTaskHarnessBuilder {
                 Ok(RestTaskHarness {
                     scenario: None,
                     spawn_mode: self.spawn_mode,
+                    agent_software: self.agent_software,
                     working_dir,
                     source_path: None,
                     worktree_path: None,
@@ -2220,6 +2597,163 @@ mod tests {
         assert!(harness.working_dir.exists());
         assert!(harness.spawn_mode().is_real_agent());
         assert_eq!(harness.prompt, "Write hello world to test.txt");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_agent_choice_does_not_route_through_acp() -> Result<()> {
+        let log_dir = PathBuf::from("target")
+            .join("test-logs")
+            .join("acp-client-runs-scenario")
+            .join("rest-task-harness");
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "native-agent-choice-does-not-route-through-acp-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let temp_dir = TempDir::new()?;
+        let provider = LlmProviderConfig {
+            api_style: ah_rest_api_contract::LlmApiStyle::OpenAi,
+            base_url: "http://127.0.0.1:43123".parse()?,
+            api_key: "test-api-key".to_string(),
+            model: Some("agent-harbor-test".to_string()),
+        };
+        let harness = RestTaskHarnessBuilder::new_real_agent("agy")
+            .agent_software(AgentSoftware::AntiGravity)
+            .working_dir(temp_dir.path().to_path_buf())
+            .prompt("exercise the native REST launch path")
+            .llm_provider(provider)
+            .build()
+            .await?;
+        let choice = harness.build_agent_choice()?;
+        std::fs::write(&log_path, format!("agent choice: {choice:#?}\n"))?;
+
+        assert_eq!(
+            choice.agent.software,
+            AgentSoftware::AntiGravity,
+            "the REST request must preserve native agent identity; log: {}",
+            log_path.display()
+        );
+        assert_eq!(choice.model, "agent-harbor-test");
+        assert!(
+            choice.acp_stdio_launch_command.is_none(),
+            "native-only agents must not be wrapped in the ACP bridge; log: {}",
+            log_path.display()
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_diagnostics_preserve_isolated_session_recording() -> Result<()> {
+        let workspace = TempDir::new()?;
+        let log_dir = workspace.path().join("cell-logs");
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let isolated_env = IsolatedAgentHarborEnv::new()?;
+        let dated_recordings = isolated_env.recordings_dir().join("2026/08");
+        std::fs::create_dir_all(&dated_recordings)?;
+        let source = dated_recordings.join(format!("{session_id}.ahr"));
+        std::fs::write(&source, b"synthetic-ahr-diagnostic")?;
+        let antigravity_log = isolated_env.antigravity_log_path(Some(&session_id));
+        std::fs::create_dir_all(
+            antigravity_log.parent().context("AntiGravity log path must have a parent")?,
+        )?;
+        std::fs::write(&antigravity_log, b"synthetic-antigravity-diagnostic")?;
+        std::fs::write(
+            isolated_env.antigravity_log_path(None),
+            b"stale-shared-antigravity-diagnostic",
+        )?;
+        let native_session_id = uuid::Uuid::new_v4().to_string();
+        let native_state = isolated_env.antigravity_state_dir();
+        let native_logs = native_state
+            .join("brain")
+            .join(&native_session_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&native_logs)?;
+        std::fs::write(
+            native_state.join("history.jsonl"),
+            b"{\"display\":\"preserve diagnostics\"}\n",
+        )?;
+        std::fs::create_dir_all(native_state.join("cache"))?;
+        std::fs::write(
+            native_state.join("cache/conversation_metadata.json"),
+            b"{\"conversations\":{}}\n",
+        )?;
+        std::fs::write(
+            native_logs.join("transcript.jsonl"),
+            b"{\"type\":\"USER_INPUT\"}\n",
+        )?;
+        std::fs::write(
+            native_logs.join("transcript_full.jsonl"),
+            b"{\"type\":\"USER_INPUT\",\"full\":true}\n",
+        )?;
+        let project_id = uuid::Uuid::new_v4().to_string();
+        let project_path = isolated_env
+            .antigravity_gemini_dir()
+            .join("config/projects")
+            .join(format!("{project_id}.json"));
+        std::fs::create_dir_all(project_path.parent().context("project parent")?)?;
+        std::fs::write(&project_path, b"{\"projectResources\":{}}\n")?;
+        let conversation_db =
+            native_state.join("conversations").join(format!("{native_session_id}.db"));
+        std::fs::create_dir_all(conversation_db.parent().context("conversation DB parent")?)?;
+        std::fs::write(&conversation_db, b"synthetic-conversation-database")?;
+
+        let mut harness = RestTaskHarnessBuilder::new_real_agent("agy")
+            .working_dir(workspace.path().to_path_buf())
+            .prompt("preserve diagnostics")
+            .log_dir(&log_dir)
+            .build()
+            .await?;
+        harness.session_id = Some(session_id.clone());
+        harness._isolated_agent_harbor = Some(isolated_env);
+
+        let preserved = harness
+            .persist_session_recording()?
+            .context("the finalized recording should be found")?;
+        assert_eq!(preserved, log_dir.join(format!("{session_id}.ahr")));
+        assert_eq!(std::fs::read(&preserved)?, b"synthetic-ahr-diagnostic");
+        let preserved_antigravity = harness
+            .persist_antigravity_log()?
+            .context("the AntiGravity diagnostic log should be found")?;
+        assert_eq!(preserved_antigravity, log_dir.join("antigravity.log"));
+        assert_eq!(
+            std::fs::read(&preserved_antigravity)?,
+            b"synthetic-antigravity-diagnostic"
+        );
+        let preserved_native = harness.persist_antigravity_native_sessions()?;
+        assert_eq!(preserved_native.len(), 5);
+        assert_eq!(
+            std::fs::read(log_dir.join("antigravity-native/history.jsonl"))?,
+            b"{\"display\":\"preserve diagnostics\"}\n"
+        );
+        assert_eq!(
+            std::fs::read(log_dir.join("antigravity-native/conversation_metadata.json"))?,
+            b"{\"conversations\":{}}\n"
+        );
+        assert_eq!(
+            std::fs::read(
+                log_dir
+                    .join("antigravity-native")
+                    .join(&native_session_id)
+                    .join("transcript.jsonl")
+            )?,
+            b"{\"type\":\"USER_INPUT\"}\n"
+        );
+        assert_eq!(
+            std::fs::read(
+                log_dir.join("antigravity-native/projects").join(format!("{project_id}.json"))
+            )?,
+            b"{\"projectResources\":{}}\n"
+        );
+        assert!(
+            !log_dir
+                .join("antigravity-native/conversations")
+                .join(format!("{native_session_id}.db"))
+                .exists(),
+            "a live SQLite database must not be copied without an online backup"
+        );
 
         Ok(())
     }

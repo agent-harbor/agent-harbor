@@ -958,12 +958,14 @@ fn agent_harbor_devcontainer_recipes_use_isolated_project_checkout() {
         .expect("read devcontainer bootstrap script");
         assert!(
             bootstrap_script
-                .contains("HOST_AH=\"${AH_HOST_AH_BINARY:-$SOURCE_ROOT/target/debug/ah}\"")
+                .contains("SOURCE_TARGET_ROOT=\"${CARGO_TARGET_DIR:-$SOURCE_ROOT/target}\"")
+                && bootstrap_script
+                    .contains("HOST_AH=\"${AH_HOST_AH_BINARY:-$SOURCE_TARGET_ROOT/debug/ah}\"")
                 && bootstrap_script.contains("HOST_AH=/tmp/ah-vm-build/host-ah")
                 && bootstrap_script.contains("install -d -m 0755 /usr/local/bin")
                 && bootstrap_script.contains("install -m 0755 \"$HOST_AH\" /usr/local/bin/ah")
                 && bootstrap_script.contains("hash -r 2>/dev/null || true"),
-            "devcontainer bootstrap must install the host-built ah binary when present and clear stale shell command resolution"
+            "devcontainer bootstrap must honor Cargo's target directory, install the host-built ah binary when present, and clear stale shell command resolution"
         );
         assert!(
             bootstrap_script.contains("/etc/sudoers.d/ah-enroll-local-ah")

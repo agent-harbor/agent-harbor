@@ -504,8 +504,20 @@ fn agent_software_to_watcher_agent_type(
         AgentSoftware::Goose => AgentType::Goose,
         AgentSoftware::Opencode => AgentType::OpenCode,
         AgentSoftware::Grok => AgentType::Grok,
+        AgentSoftware::AntiGravity => AgentType::AntiGravity,
         _ => return None,
     })
+}
+
+fn remote_command_exec_socket() -> Option<std::ffi::OsString> {
+    std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").filter(|value| !value.is_empty())
+}
+
+fn expected_native_session_workspace(repo: Option<&str>) -> Result<PathBuf> {
+    repo.map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(std::env::current_dir)
+        .context("resolve expected native-session workspace")
 }
 
 /// Lower one watcher-parsed [`SessionFileEvent`] into the durable contract
@@ -514,8 +526,10 @@ fn agent_software_to_watcher_agent_type(
 /// whether the event `expects_snapshot`). The content is entirely the watcher's
 /// parse of the real agent session file — a semantic lowering, not fabrication.
 ///
-/// This mirrors the REST executor's `session_file_event_to_api_event` but adds
-/// the fusion metadata the [`EventFusionBuffer`] needs for correlation.
+/// This is the full-payload AHR projection. The independent
+/// [`ah_agents::NativeSessionApiProjector`] projection keeps the
+/// REST/WebUI payload bounded, while this routine also supplies the fusion
+/// metadata [`EventFusionBuffer`] needs for correlation.
 fn fusion_feed_from_session_file_event(
     ev: &ah_agents::SessionFileEvent,
     tool_names: &mut HashMap<String, String>,
@@ -593,6 +607,157 @@ fn fusion_feed_from_session_file_event(
             ))
         }
         SessionEntryType::SessionHeader { .. } | SessionEntryType::Unknown { .. } => None,
+    }
+}
+
+fn should_forward_native_event_to_api(
+    agent: &ah_core::observed_events::AgentType,
+    event: &ah_agents::SessionFileEvent,
+    seen_codex_user_messages: &mut HashSet<String>,
+) -> bool {
+    if *agent != ah_core::observed_events::AgentType::Codex {
+        return true;
+    }
+    let ah_agents::SessionEntryType::UserMessage { content } = &event.entry_type else {
+        return true;
+    };
+    seen_codex_user_messages.insert(content.clone())
+}
+
+fn native_session_entry_kind(entry: &ah_agents::SessionEntryType) -> &'static str {
+    match entry {
+        ah_agents::SessionEntryType::SessionHeader { .. } => "session_header",
+        ah_agents::SessionEntryType::UserMessage { .. } => "user_message",
+        ah_agents::SessionEntryType::AgentMessage { .. } => "agent_message",
+        ah_agents::SessionEntryType::ToolUse { .. } => "tool_use",
+        ah_agents::SessionEntryType::ToolResult { .. } => "tool_result",
+        ah_agents::SessionEntryType::Unknown { .. } => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod native_event_projection_tests {
+    use super::{
+        agent_software_to_watcher_agent_type, fusion_feed_from_session_file_event,
+        should_forward_native_event_to_api,
+    };
+    use ah_agents::{SessionEntryType, SessionFileEvent};
+    use ah_core::observed_events::AgentType;
+    use ah_domain_types::AgentSoftware;
+    use ah_rest_api_contract::SessionEvent;
+    use std::collections::{HashMap, HashSet};
+    use std::io::Write as _;
+
+    #[test]
+    fn antigravity_uses_shared_recorder_watcher() -> anyhow::Result<()> {
+        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/native-event-projection");
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "antigravity-shared-watcher-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mapped = agent_software_to_watcher_agent_type(AgentSoftware::AntiGravity);
+        std::fs::write(&log_path, format!("mapped={mapped:?}\n"))?;
+        anyhow::ensure!(
+            mapped == Some(AgentType::AntiGravity),
+            "AntiGravity bypassed the shared recorder watcher; log={}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rest_projection_stays_bounded_while_ahr_fusion_retains_native_payload() -> anyhow::Result<()>
+    {
+        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/native-event-projection");
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "bounded-rest-full-ahr-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mut log = std::fs::File::create(&log_path)?;
+        let hidden_tail = "NATIVE_PAYLOAD_AFTER_REST_BOUND";
+        let content = format!(
+            "{}{}",
+            "x".repeat(ah_agents::NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS + 1),
+            hidden_tail
+        );
+        let tool_result = SessionFileEvent::new(
+            "tool-result".to_owned(),
+            SessionEntryType::ToolResult {
+                tool_id: "read:call-1".to_owned(),
+                content: content.clone(),
+                is_error: false,
+            },
+            0,
+            AgentType::Codex,
+        );
+
+        let (fusion_event, _, _, _) =
+            fusion_feed_from_session_file_event(&tool_result, &mut HashMap::new())
+                .expect("tool result must enter AHR fusion");
+        let api_event = ah_agents::native_session_file_event_to_api_event(&tool_result)
+            .expect("tool result must enter the REST projection");
+        let SessionEvent::ToolResult(fusion_result) = fusion_event else {
+            anyhow::bail!(
+                "AHR projection was not ToolResult; log={}",
+                log_path.display()
+            );
+        };
+        let SessionEvent::ToolResult(api_result) = api_event else {
+            anyhow::bail!(
+                "REST projection was not ToolResult; log={}",
+                log_path.display()
+            );
+        };
+        let fusion_output = String::from_utf8(fusion_result.tool_output)?;
+        let api_output = String::from_utf8(api_result.tool_output)?;
+
+        let user = |id: &str| {
+            SessionFileEvent::new(
+                id.to_owned(),
+                SessionEntryType::UserMessage {
+                    content: "replayed prompt".to_owned(),
+                },
+                0,
+                AgentType::Codex,
+            )
+        };
+        let mut seen = HashSet::new();
+        let first_user =
+            should_forward_native_event_to_api(&AgentType::Codex, &user("user-1"), &mut seen);
+        let duplicate_user =
+            should_forward_native_event_to_api(&AgentType::Codex, &user("user-2"), &mut seen);
+        writeln!(
+            log,
+            "fusion_chars={} api_chars={} first_user={} duplicate_user={}",
+            fusion_output.chars().count(),
+            api_output.chars().count(),
+            first_user,
+            duplicate_user
+        )?;
+
+        anyhow::ensure!(
+            fusion_output.contains(hidden_tail),
+            "AHR fusion lost the complete native payload; log={}",
+            log_path.display()
+        );
+        anyhow::ensure!(
+            api_output.contains("truncated native session tool output")
+                && !api_output.contains(hidden_tail),
+            "REST projection exceeded its historical bound; log={}",
+            log_path.display()
+        );
+        anyhow::ensure!(
+            first_user && !duplicate_user,
+            "Codex replayed-user de-duplication regressed; log={}",
+            log_path.display()
+        );
+        Ok(())
     }
 }
 
@@ -2647,8 +2812,120 @@ async fn send_daemon_session_event_best_effort(
 ) {
     match tokio::time::timeout(std::time::Duration::from_secs(2), client.send(event)).await {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => warn!("Failed to send {description}: {error}"),
-        Err(_) => warn!("Timed out sending {description}; continuing recorder startup"),
+        Ok(Err(error)) => warn!(%error, %description, "Failed to send passthrough session event"),
+        Err(_) => warn!(%description, "Timed out sending passthrough session event"),
+    }
+}
+
+/// Owns the structured-event path for a passthrough recorder.
+///
+/// A REST-owned recorder requests the direct socket with
+/// `AH_TASK_MANAGER_DIRECT_SOCKET=1`; standalone recorders keep the daemon's
+/// reconnect-with-resume path. Native session events use this same forwarder
+/// after the recorder watcher has proved source ownership, so the REST server
+/// never needs a second filesystem discovery pass.
+struct PassthroughSessionEventForwarder {
+    sender: mpsc::Sender<SessionEvent>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+const PASSTHROUGH_EVENT_FORWARDER_CAPACITY: usize = 512;
+
+impl PassthroughSessionEventForwarder {
+    async fn start(task_manager_socket: &str, session_id: &str) -> Result<Self> {
+        let prefer_direct = std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
+            .ok()
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+        Self::start_with_mode(task_manager_socket, session_id, prefer_direct).await
+    }
+
+    async fn start_with_mode(
+        task_manager_socket: &str,
+        session_id: &str,
+        prefer_direct: bool,
+    ) -> Result<Self> {
+        let (sender, mut receiver) =
+            mpsc::channel::<SessionEvent>(PASSTHROUGH_EVENT_FORWARDER_CAPACITY);
+
+        info!(
+            %session_id,
+            socket = %task_manager_socket,
+            delivery = if prefer_direct { "direct_rest_socket" } else { "daemon" },
+            "Starting passthrough structured-event forwarder"
+        );
+
+        let task = if prefer_direct {
+            let socket_path = PathBuf::from(task_manager_socket);
+            let stream = ipc_connect(&socket_path).await.with_context(|| {
+                format!(
+                    "connect direct task-manager socket {} for passthrough session {session_id}",
+                    socket_path.display()
+                )
+            })?;
+            let session_id_bytes = session_id.as_bytes();
+            let session_id_len = u32::try_from(session_id_bytes.len())
+                .context("task-manager session ID exceeds the wire length limit")?
+                .to_le_bytes();
+            let (_reader, mut writer) = tokio::io::split(stream);
+            writer
+                .write_all(&session_id_len)
+                .await
+                .context("write direct task-manager session ID length")?;
+            writer
+                .write_all(session_id_bytes)
+                .await
+                .context("write direct task-manager session ID")?;
+            let session_id = session_id.to_owned();
+            tokio::spawn(async move {
+                while let Some(event) = receiver.recv().await {
+                    if let Err(error) =
+                        TaskManagerMessage::SessionEvent(event).write_to(&mut writer).await
+                    {
+                        warn!(%error, %session_id, "Direct passthrough event forwarding stopped");
+                        break;
+                    }
+                }
+            })
+        } else {
+            let mut client = open_daemon_session_client(session_id);
+            let session_id = session_id.to_owned();
+            tokio::spawn(async move {
+                while let Some(event) = receiver.recv().await {
+                    send_daemon_session_event_best_effort(
+                        &mut client,
+                        event,
+                        "queued passthrough event",
+                    )
+                    .await;
+                }
+                if let Err(error) = client.close().await {
+                    warn!(
+                        %error,
+                        %session_id,
+                        "Failed to flush queued daemon session events before close"
+                    );
+                }
+            })
+        };
+
+        Ok(Self { sender, task })
+    }
+
+    async fn send(&self, event: SessionEvent, description: &str) {
+        if self.sender.send(event).await.is_err() {
+            warn!(%description, "Passthrough structured-event forwarder is unavailable");
+        }
+    }
+
+    fn sender(&self) -> mpsc::Sender<SessionEvent> {
+        self.sender.clone()
+    }
+
+    async fn finish(self) {
+        drop(self.sender);
+        if let Err(error) = self.task.await {
+            warn!(%error, "Passthrough structured-event forwarder task failed");
+        }
     }
 }
 
@@ -4002,6 +4279,46 @@ impl Drop for SessionSocketServer {
 /// This function is public to allow direct invocation from main.rs for headless
 /// passthrough mode, bypassing expensive TuiDependencies initialization that isn't
 /// needed in this code path.
+#[cfg(unix)]
+fn spawn_passthrough_lifecycle_shutdown(
+    shutdown: ah_recorder::passthrough_recorder::PassthroughRecorderShutdown,
+    parent_lifetime_bound: bool,
+) -> Result<tokio::task::JoinHandle<()>> {
+    let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
+        .context("Failed to set up passthrough SIGINT handler")?;
+    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
+        .context("Failed to set up passthrough SIGTERM handler")?;
+    let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
+        .context("Failed to set up passthrough SIGHUP handler")?;
+    // SAFETY: getppid has no preconditions and only reads process metadata.
+    let initial_parent_pid = unsafe { libc::getppid() };
+
+    Ok(tokio::spawn(async move {
+        let parent_exit = async move {
+            if !parent_lifetime_bound {
+                return future::pending::<&'static str>().await;
+            }
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                // SAFETY: getppid has no preconditions and only reads process metadata.
+                let current_parent_pid = unsafe { libc::getppid() };
+                if current_parent_pid != initial_parent_pid {
+                    return "parent exit";
+                }
+            }
+        };
+
+        let reason = tokio::select! {
+            _ = sigint.recv() => "SIGINT",
+            _ = sigterm.recv() => "SIGTERM",
+            _ = sighup.recv() => "SIGHUP",
+            reason = parent_exit => reason,
+        };
+        info!(reason, "Stopping passthrough recorder process tree");
+        shutdown.shutdown();
+    }))
+}
+
 pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     info!(
         "Using PassthroughRecorder API for headless passthrough recording, task_manager_socket={:?}, session_id={:?}",
@@ -4042,31 +4359,32 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         }
     }
 
-    // M13b: route SessionEvents through `DaemonSessionClient` so they
-    // reach the unified daemon's `events.ahr` with reconnect-with-resume.
-    // The legacy `task_manager_socket` argument no longer carries
-    // SessionEvents in passthrough mode (no PTY framing is sent here).
-    let mut daemon_client: Option<ah_daemon::recorder::DaemonSessionClient> =
-        if args.task_manager_socket.is_some() {
-            let session_id = args.session_id.as_deref().unwrap_or("unknown");
-            Some(open_daemon_session_client(session_id))
-        } else {
-            None
-        };
+    // REST-owned sessions request direct delivery to the REST task-manager
+    // socket. Standalone recordings retain daemon reconnect-with-resume. Both
+    // routes are owned here so native events proven by this recorder can feed
+    // the WebUI without a second, racy server-side discovery pass.
+    let event_forwarder = match args.task_manager_socket.as_deref() {
+        Some(socket) => Some(
+            PassthroughSessionEventForwarder::start(
+                socket,
+                args.session_id.as_deref().unwrap_or("unknown"),
+            )
+            .await?,
+        ),
+        None => None,
+    };
 
-    if let Some(ref mut client) = daemon_client {
-        if let Some(event) = session_metadata_event(&args) {
-            send_daemon_session_event_best_effort(client, event, "session metadata event").await;
-        }
+    if let (Some(forwarder), Some(event)) = (&event_forwarder, session_metadata_event(&args)) {
+        forwarder.send(event, "session metadata event").await;
     }
 
     // Send "running" status event
-    if let Some(ref mut client) = daemon_client {
+    if let Some(forwarder) = &event_forwarder {
         let event = SessionEvent::status(
             ah_rest_api_contract::types::SessionStatus::Running,
             chrono::Utc::now().timestamp_millis() as u64,
         );
-        send_daemon_session_event_best_effort(client, event, "running status event").await;
+        forwarder.send(event, "running status event").await;
     }
 
     // Use the PassthroughRecorder API on every platform. On Unix the
@@ -4138,7 +4456,9 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         .as_deref()
         .and_then(|value| value.parse::<AgentSoftware>().ok())
         .and_then(agent_software_to_watcher_agent_type);
-    let session_watcher_active = !args.no_monitoring
+    let remote_command_socket = remote_command_exec_socket();
+    let session_watcher_active = remote_command_socket.is_none()
+        && !args.no_monitoring
         && args.out_file.is_some()
         && recorder_watcher_agent_type
             .as_ref()
@@ -4152,11 +4472,25 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     } else {
         Vec::new()
     };
-    let watcher_baseline = recorder_watcher_agent_type.as_ref().map(|agent_type| {
-        ah_agents::capture_native_session_watch_baseline(agent_type, &watcher_env)
-    });
+    let watcher_plan = match recorder_watcher_agent_type.as_ref().filter(|_| session_watcher_active)
+    {
+        Some(agent_type) => Some(
+            ah_agents::prepare_recorder_session_watcher(
+                agent_type,
+                &watcher_env,
+                &expected_native_session_workspace(args.repo.as_deref())?,
+            )
+            .context("prepare isolated native session-file watcher")?,
+        ),
+        None => None,
+    };
     let passthrough_session_id = args.session_id.clone();
     let passthrough_no_monitoring = args.no_monitoring;
+    let passthrough_session_metadata = session_metadata_event(&args);
+    // REST/task-manager-owned recorders must not outlive their server parent.
+    // Standalone recordings retain their existing independent lifetime.
+    #[cfg(unix)]
+    let parent_lifetime_bound = args.task_manager_socket.is_some();
 
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
@@ -4179,8 +4513,8 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     // `PtySource::Remote` instead of spawning the command locally. The full
     // `ah task --remote` wiring that sets this env from a `RemoteSession` is
     // M4; M3 provides this selection hook so the remote path is exercised.
-    let mut recorder = match std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET") {
-        Some(socket_path) if !socket_path.is_empty() => {
+    let mut recorder = match remote_command_socket {
+        Some(socket_path) => {
             let socket_path = PathBuf::from(socket_path);
             info!(
                 socket = %socket_path.display(),
@@ -4211,60 +4545,88 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             .context("Failed to start passthrough recorder")?,
     };
 
-    // FM1 (passthrough): when the per-agent session watcher is active, persist
-    // the monitoring-capabilities profile (carrying `event_fusion = "full"`)
-    // into the recording, spawn the watcher, and forward each parsed
-    // SessionFileEvent into the recorder's fusion buffer over the feed channel.
-    // When inactive, none of this runs and the passthrough recording is
-    // byte-identical to the pre-FM1 behavior (no regression).
+    // Orchestration metadata belongs to the host AHR regardless of where the
+    // command executes. Remote semantic agent events arrive through the guest
+    // uploader, but the host still owns this launch metadata.
+    if let Some(event) = passthrough_session_metadata {
+        match serde_json::to_vec(&event) {
+            Ok(payload) => {
+                if let Err(error) = recorder.write_session_info_record(0, payload) {
+                    warn!(%error, "Failed to write passthrough session metadata to AHR");
+                }
+            }
+            Err(error) => warn!(%error, "Failed to serialize passthrough session metadata"),
+        }
+    }
+
+    // Always persist the truthful host monitoring profile. For remote-command
+    // sessions `session_watcher_active` is false because semantic native events
+    // come from the guest uploader, never host discovery.
+    match monitoring_capabilities_record_payload(
+        passthrough_session_id.as_deref(),
+        passthrough_no_monitoring,
+        false,
+        initial_secret_shielding_posture(passthrough_no_monitoring, false),
+        session_watcher_active,
+    ) {
+        Ok(payload) => {
+            if let Err(error) = recorder.write_session_info_record(0, payload) {
+                warn!(%error, "Failed to write monitoring capabilities event to passthrough AHR");
+            }
+        }
+        Err(error) => {
+            warn!(%error, "Failed to build monitoring capabilities event for passthrough AHR");
+        }
+    }
+
+    // FM1 (passthrough): a local native watcher forwards parsed events into the
+    // recorder's fusion buffer. The remote path never enters this branch.
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut watcher_forward_handle: Option<tokio::task::JoinHandle<()>> = None;
     if session_watcher_active {
-        // Persist the monitoring-capabilities profile into the passthrough AHR,
-        // mirroring the foreground `write_monitoring_capabilities_event`. This
-        // path has no LLM notification socket, so `has_notification_socket`
-        // is false and `event_fusion` is driven solely by the watcher being on.
-        match monitoring_capabilities_record_payload(
-            passthrough_session_id.as_deref(),
-            passthrough_no_monitoring,
-            false,
-            initial_secret_shielding_posture(passthrough_no_monitoring, false),
-            session_watcher_active,
-        ) {
-            Ok(payload) => {
-                if let Err(error) = recorder.write_session_info_record(0, payload) {
-                    warn!(%error, "Failed to write monitoring capabilities event to passthrough AHR");
-                }
-            }
-            Err(error) => {
-                warn!(%error, "Failed to build monitoring capabilities event for passthrough AHR");
-            }
-        }
-
-        if let (Some(agent_type), Some(watcher_baseline)) =
-            (recorder_watcher_agent_type, watcher_baseline)
+        if let (Some(agent_type), Some(watcher_plan)) = (recorder_watcher_agent_type, watcher_plan)
         {
             info!(
                 ?agent_type,
                 "FM1: native session-file watcher feeding passthrough recorder EventFusionBuffer"
             );
-            if let Some(mut session_file_event_rx) =
-                ah_agents::spawn_recorder_session_watcher_from_baseline(
-                    agent_type,
-                    watcher_env,
-                    watcher_baseline,
-                    session_watcher_stop.clone(),
-                )
-            {
-                let feed_tx = recorder.session_event_feed_sender();
+            let structured_agent_type = agent_type.clone();
+            if let Some(mut session_file_event_rx) = ah_agents::spawn_recorder_session_watcher(
+                agent_type,
+                watcher_plan,
+                session_watcher_stop.clone(),
+            ) {
+                let feed_tx = recorder
+                    .session_event_feed_sender_with_source_stop(session_watcher_stop.clone());
+                let structured_event_tx = event_forwarder.as_ref().map(|sink| sink.sender());
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
+                    let mut api_projector = ah_agents::NativeSessionApiProjector::default();
+                    let mut seen_codex_user_messages = HashSet::new();
                     while let Some(ev) = session_file_event_rx.recv().await {
                         let Some((event, tag, tool_use_id, expects_snapshot)) =
                             fusion_feed_from_session_file_event(&ev, &mut fusion_tool_names)
                         else {
                             continue;
                         };
+                        if let Some(tx) = &structured_event_tx {
+                            let api_event = should_forward_native_event_to_api(
+                                &structured_agent_type,
+                                &ev,
+                                &mut seen_codex_user_messages,
+                            )
+                            .then(|| api_projector.project(&ev))
+                            .flatten();
+                            if let Some(api_event) = api_event {
+                                debug!(
+                                    event_kind = native_session_entry_kind(&ev.entry_type),
+                                    "Queueing ownership-proven native event for REST/WebUI delivery"
+                                );
+                                if tx.send(api_event).await.is_err() {
+                                    debug!("Passthrough structured-event receiver closed");
+                                }
+                            }
+                        }
                         let payload = match serde_json::to_vec(&event) {
                             Ok(p) => p,
                             Err(error) => {
@@ -4278,7 +4640,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                             payload,
                             expects_snapshot,
                         };
-                        if feed_tx.send(feed).is_err() {
+                        if feed_tx.send(feed).await.is_err() {
                             // Recorder finished draining and dropped the receiver.
                             break;
                         }
@@ -4288,15 +4650,36 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         }
     }
 
-    // Run until completion
-    let result = recorder.run().await?;
+    // Passthrough mode has its own event loop and therefore must install the
+    // same wrapper-signal lifecycle bridge as the foreground recorder path.
+    // The sendable shutdown handle wakes the recorder so it can terminate and
+    // reap its validated PTY child process group before this wrapper exits.
+    #[cfg(unix)]
+    let lifecycle_shutdown_task =
+        spawn_passthrough_lifecycle_shutdown(recorder.shutdown_handle(), parent_lifetime_bound)?;
+
+    // Run until completion.
+    let recorder_result = recorder.run().await;
+    #[cfg(unix)]
+    {
+        lifecycle_shutdown_task.abort();
+        let _ = lifecycle_shutdown_task.await;
+    }
+    let result = recorder_result?;
 
     // FM1 (passthrough): stop the watcher and let the forwarding task wind down
     // (its send loop breaks once the recorder's feed receiver is dropped).
     if session_watcher_active {
         session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(handle) = watcher_forward_handle.take() {
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), handle).await;
+        if let Some(mut handle) = watcher_forward_handle.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(12), &mut handle)
+                .await
+                .is_err()
+            {
+                warn!("Timed out draining passthrough native session watcher");
+                handle.abort();
+                let _ = handle.await;
+            }
         }
     }
 
@@ -4308,22 +4691,15 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     // the inner agent's tool calls back to the daemon — those happen
     // inside the `--no-record` child — but at minimum the terminal
     // status should be truthful.
-    if let Some(ref mut client) = daemon_client {
+    if let Some(forwarder) = &event_forwarder {
         let event = SessionEvent::status(
             terminal_status_for_exit_success(result.exit_status.success()),
             chrono::Utc::now().timestamp_millis() as u64,
         );
-        send_daemon_session_event_best_effort(client, event, "terminal status event").await;
+        forwarder.send(event, "terminal status event").await;
     }
-    if let Some(client) = daemon_client.take() {
-        // Best-effort, like every other daemon send on this path: the `.ahr`
-        // is already finalised on disk, so a failure here costs daemon-side
-        // session-list metadata, not the recording. Report it instead of
-        // discarding it — swallowing the error is what let a two-minute stall
-        // in `close()` go unnoticed.
-        if let Err(error) = client.close().await {
-            warn!(%error, "Failed to flush queued daemon session events before close");
-        }
+    if let Some(forwarder) = event_forwarder {
+        forwarder.finish().await;
     }
 
     info!(
@@ -5593,25 +5969,34 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }));
     }
 
-    // Snapshot native session history before the child can create or resume a
-    // session file. The watcher starts after PTY setup, but this baseline keeps
-    // it scoped to files changed by this recording instead of opening every
-    // historical file under the agent's home.
+    // Prepare native-session ownership before the child can create a session
+    // file. The plan holds the workspace lease and the immutable pre-spawn
+    // baseline until all watcher forwarders stop.
     let recorder_watcher_agent_type = args
         .agent_software
         .as_deref()
         .and_then(|value| value.parse::<AgentSoftware>().ok())
         .and_then(agent_software_to_watcher_agent_type);
-    let session_watcher_active = !args.no_monitoring
+    let session_watcher_active = remote_command_exec_socket().is_none()
+        && !args.no_monitoring
         && args.out_file.is_some()
         && recorder_watcher_agent_type
             .as_ref()
             .map(ah_agents::agent_has_recorder_session_watcher)
             .unwrap_or(false);
     let session_watcher_env = pty_config.env_vars.clone();
-    let session_watcher_baseline = recorder_watcher_agent_type.as_ref().map(|agent_type| {
-        ah_agents::capture_native_session_watch_baseline(agent_type, &session_watcher_env)
-    });
+    let session_watcher_plan =
+        match recorder_watcher_agent_type.as_ref().filter(|_| session_watcher_active) {
+            Some(agent_type) => Some(
+                ah_agents::prepare_recorder_session_watcher(
+                    agent_type,
+                    &session_watcher_env,
+                    &expected_native_session_workspace(args.repo.as_deref())?,
+                )
+                .context("prepare isolated native session-file watcher")?,
+            ),
+            None => None,
+        };
 
     // Give IPC server time to start accepting connections and give the
     // expected-event listener a chance to subscribe before fast non-interactive
@@ -5999,8 +6384,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     > = None;
     let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
     if session_watcher_active {
-        if let (Some(agent_type), Some(session_watcher_baseline)) =
-            (recorder_watcher_agent_type, session_watcher_baseline)
+        if let (Some(agent_type), Some(session_watcher_plan)) =
+            (recorder_watcher_agent_type, session_watcher_plan)
         {
             // The earlier `workspace_root` binding is moved into a monitoring
             // closure, so recompute the recording's workspace root here (same
@@ -6021,10 +6406,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 ?agent_type,
                 "FM1: native session-file watcher feeding recorder EventFusionBuffer"
             );
-            session_file_event_rx = ah_agents::spawn_recorder_session_watcher_from_baseline(
+            session_file_event_rx = ah_agents::spawn_recorder_session_watcher(
                 agent_type,
-                session_watcher_env,
-                session_watcher_baseline,
+                session_watcher_plan,
                 session_watcher_stop.clone(),
             );
         }
@@ -7906,17 +8290,27 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     if session_watcher_active {
         session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(rx) = session_file_event_rx.as_mut() {
-            let drain_deadline = std::time::Instant::now() + Duration::from_millis(750);
+            let drain_deadline = std::time::Instant::now() + Duration::from_secs(12);
+            let mut closed = false;
             while std::time::Instant::now() < drain_deadline {
-                match tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+                match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
                     Ok(Some(ev)) => feed_session_file_event_into_fusion(
                         &mut session,
                         &mut fusion_tool_names,
                         &ev,
                     ),
-                    Ok(None) => break,
-                    Err(_) => break,
+                    Ok(None) => {
+                        closed = true;
+                        break;
+                    }
+                    // An idle interval is not a drain barrier: SQLite and
+                    // multi-file watchers may still be completing their final
+                    // post-exit scan.
+                    Err(_) => {}
                 }
+            }
+            if !closed {
+                warn!("Timed out draining native session watcher before AHR finalization");
             }
         }
         if let Err(error) = session.flush_fusion_all() {
@@ -10677,6 +11071,75 @@ mod headless_pane_filter_tests {
 }
 
 #[cfg(test)]
+mod passthrough_session_event_forwarder_tests {
+    use super::{PassthroughSessionEventForwarder, TaskManagerMessage};
+    use ah_core::task_manager_ipc::IpcListener;
+    use ah_rest_api_contract::{SessionEvent, SessionLogLevel};
+    use std::io::Write as _;
+    use tokio::io::AsyncReadExt as _;
+
+    #[tokio::test]
+    async fn direct_passthrough_forwarder_delivers_proven_native_event_to_rest_socket()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let socket_path = temp.path().join("task-manager.sock");
+        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-logs/passthrough-session-event-forwarder");
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "direct-forwarder-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let mut log = std::fs::File::create(&log_path)?;
+        let mut listener = IpcListener::bind(&socket_path)?;
+        let session_id = "isolation-session";
+        let sentinel = "PROVEN_NATIVE_EVENT";
+
+        let forwarder = PassthroughSessionEventForwarder::start_with_mode(
+            socket_path.to_str().expect("UTF-8 test socket path"),
+            session_id,
+            true,
+        )
+        .await?;
+        let mut stream = listener.accept().await?;
+        let event = SessionEvent::log(SessionLogLevel::Info, sentinel.to_string(), None, 42);
+        assert_eq!(
+            forwarder.sender.max_capacity(),
+            super::PASSTHROUGH_EVENT_FORWARDER_CAPACITY,
+            "structured event forwarding must remain bounded"
+        );
+        forwarder.send(event.clone(), "test native event").await;
+
+        let mut session_id_len = [0_u8; 4];
+        stream.read_exact(&mut session_id_len).await?;
+        let mut received_session_id = vec![0_u8; u32::from_le_bytes(session_id_len) as usize];
+        stream.read_exact(&mut received_session_id).await?;
+        let received = TaskManagerMessage::read_from(&mut stream).await?;
+        writeln!(
+            log,
+            "session_id={} event={received:?}",
+            String::from_utf8_lossy(&received_session_id)
+        )?;
+
+        assert_eq!(
+            received_session_id,
+            session_id.as_bytes(),
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            received,
+            TaskManagerMessage::SessionEvent(event),
+            "the recorder-proven native event must reach the REST event stream; log={}",
+            log_path.display()
+        );
+        forwarder.finish().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod daemon_session_client_migration_tests {
     //! N2b coverage: the migrated `send_sse_event` routes `SessionEvent`s
     //! through the M9 `DaemonSessionClient` and the events land in the
@@ -11110,6 +11573,7 @@ mod fm1_recorder_fusion_tests {
                     payload,
                     expects_snapshot,
                 })
+                .await
                 .expect("feed session event into passthrough recorder");
         }
         drop(feed_tx);

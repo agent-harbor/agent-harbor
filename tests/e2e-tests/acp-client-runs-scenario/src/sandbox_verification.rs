@@ -29,7 +29,21 @@
 //! ```
 
 use crate::test_harness::TestEvent;
+use std::collections::HashMap;
 use tracing::{info, warn};
+
+fn is_shell_tool(name: &str) -> bool {
+    [
+        "bash",
+        "runCmd",
+        "run_command",
+        "run_shell_command",
+        "run_terminal_command",
+        "shell_command",
+    ]
+    .iter()
+    .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
 
 /// Sandbox verification result.
 #[derive(Debug, Clone)]
@@ -235,11 +249,49 @@ impl SandboxVerifier {
 
     /// Extract tool results from events.
     fn extract_tool_results(&self, events: &[TestEvent]) -> Vec<(String, String)> {
+        // REST terminal updates can omit the tool name even though their
+        // execution ID matches a preceding ToolUse. Build the identity index
+        // from the complete finite event history because history endpoints may
+        // return events in reverse chronological order. Conflicting reuse of an
+        // execution ID is deliberately left unresolved.
+        let mut tool_names: HashMap<&str, Option<&str>> = HashMap::new();
+        for event in events {
+            if let TestEvent::ToolUse {
+                name, execution_id, ..
+            } = event
+            {
+                if execution_id.is_empty() || name.trim().is_empty() {
+                    continue;
+                }
+
+                tool_names
+                    .entry(execution_id.as_str())
+                    .and_modify(|known| {
+                        if known.is_some_and(|known_name| known_name != name) {
+                            *known = None;
+                        }
+                    })
+                    .or_insert(Some(name.as_str()));
+            }
+        }
+
         let mut results = Vec::new();
 
         for event in events {
-            if let TestEvent::ToolResult { name, output, .. } = event {
-                results.push((name.clone(), output.clone()));
+            if let TestEvent::ToolResult {
+                name,
+                output,
+                execution_id,
+                ..
+            } = event
+            {
+                let resolved_name =
+                    if name.trim().is_empty() || name.eq_ignore_ascii_case("unknown") {
+                        tool_names.get(execution_id.as_str()).and_then(|name| *name).unwrap_or(name)
+                    } else {
+                        name
+                    };
+                results.push((resolved_name.to_owned(), output.clone()));
             }
         }
 
@@ -255,7 +307,7 @@ impl SandboxVerifier {
         // Look for network-related tool results (bash or runCmd commands)
         let network_results: Vec<_> = tool_results
             .iter()
-            .filter(|(name, _)| name == "bash" || name == "runCmd")
+            .filter(|(name, _)| is_shell_tool(name))
             .filter(|(_, output)| {
                 output.contains("curl")
                     || output.contains("wget")
@@ -267,9 +319,14 @@ impl SandboxVerifier {
             .collect();
 
         if network_results.is_empty() {
-            // No network tests were run
-            result.add_message("No network tests detected in events");
-            result.network_isolation_ok = true; // Pass by default if not tested
+            if self.expected_network == ExpectedBehavior::Unspecified {
+                result.add_message("Network behavior unspecified");
+                result.network_isolation_ok = true;
+            } else {
+                result.add_error(
+                    "Expected a network-isolation tool result, but no network test was observed",
+                );
+            }
             return;
         }
 
@@ -324,7 +381,7 @@ impl SandboxVerifier {
         // Look for secrets-related tool results (bash or runCmd commands)
         let secrets_results: Vec<_> = tool_results
             .iter()
-            .filter(|(name, _)| name == "bash" || name == "runCmd")
+            .filter(|(name, _)| is_shell_tool(name))
             .filter(|(_, output)| {
                 output.contains(".ssh")
                     || output.contains(".aws")
@@ -472,15 +529,65 @@ mod tests {
         assert!(result.secrets_protection_ok);
     }
 
-    /// Test empty events pass verification.
+    /// A claimed network-isolation check must not pass without evidence.
     #[test]
-    fn test_verify_empty_events() {
+    fn test_verify_empty_events_fails_required_network_check() {
         let verifier = SandboxVerifier::network_isolated();
 
         let events: Vec<TestEvent> = vec![];
 
         let result = verifier.verify_from_events(&events);
-        assert!(result.all_passed());
+        let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/acp-client-runs-scenario/sandbox-verification");
+        std::fs::create_dir_all(&log_dir).expect("create sandbox verifier test log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after UNIX epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "empty-network-evidence-{}-{unique}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, format!("result={result:#?}\n"))
+            .expect("write sandbox verifier regression log");
+
+        assert!(
+            !result.network_isolation_ok,
+            "missing network evidence must fail; log={}",
+            log_path.display()
+        );
+        assert!(
+            result.errors.iter().any(|error| error.contains("no network test was observed")),
+            "failure must explain the missing evidence; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn test_verify_antigravity_run_command_network_result() {
+        let verifier = SandboxVerifier::network_isolated();
+        let events = vec![make_tool_result("run_command", "NETWORK_BLOCKED")];
+
+        let result = verifier.verify_from_events(&events);
+        let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/acp-client-runs-scenario/sandbox-verification");
+        std::fs::create_dir_all(&log_dir).expect("create sandbox verifier test log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after UNIX epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "antigravity-network-result-{}-{unique}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, format!("result={result:#?}\n"))
+            .expect("write AntiGravity verifier regression log");
+
+        assert!(
+            result.network_isolation_ok,
+            "AntiGravity's native command result must satisfy the network check; log={}",
+            log_path.display()
+        );
     }
 
     /// Test summary generation.

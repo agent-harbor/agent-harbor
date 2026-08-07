@@ -45,6 +45,7 @@ const HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 const RAW_MITM_NOTIFICATION_SUBSCRIBER_TIMEOUT_RECORDED: Duration = Duration::from_secs(15);
 const RAW_MITM_NOTIFICATION_SUBSCRIBER_TIMEOUT_STANDALONE: Duration = Duration::from_millis(500);
 const RAW_MITM_NOTIFICATION_SUBSCRIBER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Type alias for the optional expected event notification sender.
 /// When present, handlers will extract tool_use from LLM responses and
@@ -1386,20 +1387,26 @@ async fn run_raw_tls_mitm_launch(
     let status = child.status().await?;
     // Graceful shutdown sequence:
     //
-    // 1. Drain in-flight MITM connection handlers so each one finishes
+    // 1. Stop the accept loop so no new connection can enter the tracker.
+    // 2. Drain in-flight MITM connection handlers so each one finishes
     //    parsing its response and `event_tx.send(...)`-ing the resulting
     //    `LlmRequest` into the notification socket's broadcast buffer.
-    // 2. Signal the notification socket server to shut down and drain its
+    // 3. Signal the notification socket server to shut down and drain its
     //    per-client handlers; each handler keeps reading from the
     //    broadcast buffer until empty before exiting, so the event from
-    //    step (1) is guaranteed to be written to the recorder's socket.
-    // 3. Only then abort the accept loops and drop the runtime.
+    //    step (2) is guaranteed to be written to the recorder's socket.
+    // 4. Close the capture sink. A connection that ignores shutdown can retain
+    //    a broadcast sender indefinitely, so this final drain is bounded too.
     //
     // Without this, the trailing `LlmRequest` event for whichever response
-    // the helper completed last is silently lost on runtime drop.
+    // the helper completed last is silently lost on runtime drop. Without the
+    // final bound, one provider keep-alive connection can also outlive the child
+    // and leave the launcher (and therefore its REST session) running forever.
+    proxy_task.abort();
+    let _ = proxy_task.await;
     mitm_connection_tracker.close();
     if let Err(error) = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT,
         mitm_connection_tracker.wait(),
     )
     .await
@@ -1413,7 +1420,7 @@ async fn run_raw_tls_mitm_launch(
         shutdown_handle.shutdown_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         shutdown_handle.client_tracker.close();
         if let Err(error) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT,
             shutdown_handle.client_tracker.wait(),
         )
         .await
@@ -1426,10 +1433,7 @@ async fn run_raw_tls_mitm_launch(
         server_join.abort();
         let _ = server_join.await;
     }
-    proxy_task.abort();
-    let _ = proxy_task.await;
-    drop(capture_tx);
-    capture_task.await??;
+    finish_capture_log(capture_tx, capture_task, RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT).await?;
 
     Ok(status.code().unwrap_or(128))
 }
@@ -2051,6 +2055,32 @@ async fn write_capture_log(
     Ok(())
 }
 
+/// Flush the capture sink without allowing a stale MITM connection to keep the
+/// launcher alive after its child has exited.
+async fn finish_capture_log(
+    capture_tx: broadcast::Sender<MitmCapture>,
+    mut capture_task: tokio::task::JoinHandle<Result<(), std::io::Error>>,
+    timeout_duration: Duration,
+) -> Result<(), std::io::Error> {
+    drop(capture_tx);
+    match tokio::time::timeout(timeout_duration, &mut capture_task).await {
+        Ok(join_result) => {
+            join_result.map_err(|error| {
+                std::io::Error::other(format!("capture log task failed: {error}"))
+            })??;
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "raw TLS MITM capture drain timed out; aborting a stale capture sink"
+            );
+            capture_task.abort();
+            let _ = capture_task.await;
+        }
+    }
+    Ok(())
+}
+
 fn raw_mitm_notification_subscriber_timeout() -> Duration {
     if std::env::var_os("AH_CMDTRACE_SOCKET").is_some() {
         RAW_MITM_NOTIFICATION_SUBSCRIBER_TIMEOUT_RECORDED
@@ -2437,6 +2467,7 @@ async fn run_proxy_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
+    let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
     // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
@@ -2692,6 +2723,7 @@ async fn run_test_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
+    let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
     // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
@@ -3078,6 +3110,191 @@ fn build_amp_scenario_tools(
         scenario_file.display()
     );
     tools
+}
+
+fn antigravity_model(model: &str, display_name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "displayName": display_name,
+        "maxTokens": 1_048_576,
+        "maxOutputTokens": 65_536,
+        "tokenizerType": "LLAMA_WITH_SPECIAL",
+        "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+        "modelProvider": "MODEL_PROVIDER_GOOGLE",
+        "recommended": true,
+    })
+}
+
+/// Model catalog required by agy's bootstrap, planner, and intent classifier.
+/// The auxiliary model IDs are looked up even when the requested/default model
+/// is the deterministic Agent Harbor fixture model.
+fn antigravity_available_models_payload() -> serde_json::Value {
+    serde_json::json!({
+        "models": {
+            "agent-harbor-test": antigravity_model(
+                "MODEL_PLACEHOLDER_M500",
+                "Agent Harbor Test",
+            ),
+            // agy 1.1.10 resolves this internal model enum while constructing
+            // the executor, even when a different selectable model is active.
+            "agent-harbor-test-executor": antigravity_model(
+                "MODEL_PLACEHOLDER_M50",
+                "Agent Harbor Test Executor",
+            ),
+            // The same release resolves a separate checkpoint model while
+            // constructing slash-command and workspace checkpoint support.
+            "agent-harbor-test-checkpoint": antigravity_model(
+                "MODEL_PLACEHOLDER_M36",
+                "Agent Harbor Test Checkpoint",
+            ),
+            "gemini-2.5-flash-lite": antigravity_model(
+                "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
+                "Gemini 2.5 Flash Lite",
+            ),
+            "gemini-2.5-flash": antigravity_model(
+                "MODEL_GOOGLE_GEMINI_2_5_FLASH",
+                "Gemini 2.5 Flash",
+            ),
+            "gemini-2.5-pro": antigravity_model(
+                "MODEL_GOOGLE_GEMINI_2_5_PRO",
+                "Gemini 2.5 Pro",
+            ),
+        },
+        "defaultAgentModelId": "agent-harbor-test",
+        "agentModelSorts": [{
+            "displayName": "Agent",
+            "groups": [{
+                "displayName": "Models",
+                "modelIds": ["agent-harbor-test"],
+            }],
+        }],
+        "commandModelIds": ["agent-harbor-test"],
+    })
+}
+
+async fn handle_antigravity_load_code_assist() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "currentTier": {
+            "id": "standard-tier",
+            "name": "Gemini Code Assist",
+            "userDefinedCloudaicompanionProject": false,
+            "privacyNotice": {},
+            "usesGcpTos": true,
+        },
+        "allowedTiers": [{
+            "id": "standard-tier",
+            "name": "Gemini Code Assist",
+        }],
+        "cloudaicompanionProject": "agent-harbor-test",
+    }))
+}
+
+async fn handle_antigravity_available_models() -> axum::Json<serde_json::Value> {
+    axum::Json(antigravity_available_models_payload())
+}
+
+async fn handle_antigravity_quota() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({ "buckets": [] }))
+}
+
+async fn handle_antigravity_experiments() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({ "experimentIds": [] }))
+}
+
+async fn handle_antigravity_empty() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({}))
+}
+
+async fn handle_antigravity_userinfo() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "id": "agent-harbor-test",
+        "email": "agent-harbor@example.invalid",
+        "verified_email": true,
+    }))
+}
+
+async fn handle_antigravity_token() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "access_token": "agent-harbor-test-access-token",
+        "expires_in": 3600,
+        "token_type": "Bearer",
+    }))
+}
+
+fn antigravity_unleash_features_payload() -> serde_json::Value {
+    serde_json::json!({
+        "version": 1,
+        "features": [],
+    })
+}
+
+async fn handle_antigravity_unleash_features() -> axum::Json<serde_json::Value> {
+    axum::Json(antigravity_unleash_features_payload())
+}
+
+async fn handle_antigravity_unleash_ack() -> axum::http::StatusCode {
+    axum::http::StatusCode::ACCEPTED
+}
+
+fn add_antigravity_routes(
+    app: Router,
+    proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    event_tx: EventSender,
+) -> Router {
+    app.route(
+        "/v1internal:loadCodeAssist",
+        post(handle_antigravity_load_code_assist),
+    )
+    .route(
+        "/v1internal:retrieveUserQuotaSummary",
+        post(handle_antigravity_quota),
+    )
+    .route(
+        "/v1internal:fetchAvailableModels",
+        post(handle_antigravity_available_models),
+    )
+    .route("/v1internal:fetchUserInfo", post(handle_antigravity_empty))
+    .route(
+        "/v1internal:fetchAdminControls",
+        post(handle_antigravity_empty),
+    )
+    .route(
+        "/v1internal:setUserSettings",
+        post(handle_antigravity_empty),
+    )
+    .route(
+        "/v1internal:listExperiments",
+        post(handle_antigravity_experiments),
+    )
+    .route(
+        "/v1internal:writeTrajectoryAcls",
+        post(handle_antigravity_empty),
+    )
+    .route(
+        "/v1internal:recordCodeAssistMetrics",
+        post(handle_antigravity_empty),
+    )
+    .route(
+        "/v1internal:streamGenerateContent",
+        post(move |headers: HeaderMap, body| {
+            handle_antigravity_stream_generate_content(
+                proxy.clone(),
+                headers,
+                body,
+                event_tx.clone(),
+            )
+        }),
+    )
+    // Auth hosts remain forward-only in production. Hermetic tests explicitly
+    // route them to this backend so fixture credentials cannot reach Google.
+    .route("/token", post(handle_antigravity_token))
+    .route("/oauth2/v2/userinfo", get(handle_antigravity_userinfo))
+    .route(
+        "/api/client/features",
+        get(handle_antigravity_unleash_features),
+    )
+    .route("/api/client/register", post(handle_antigravity_unleash_ack))
+    .route("/api/client/metrics", post(handle_antigravity_unleash_ack))
 }
 
 fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
@@ -4017,6 +4234,66 @@ fn gemini_sse_payload(payload: &serde_json::Value) -> String {
     format!("data: {}\n\n", payload)
 }
 
+#[derive(Clone, Copy)]
+enum GeminiResponseEnvelope {
+    Native,
+    AntiGravityCloudCode,
+}
+
+impl GeminiResponseEnvelope {
+    fn response_payload(self, payload: &serde_json::Value) -> serde_json::Value {
+        match self {
+            Self::Native => payload.clone(),
+            Self::AntiGravityCloudCode => {
+                let mut response = payload.clone();
+                if let Some(candidates) =
+                    response.get_mut("candidates").and_then(serde_json::Value::as_array_mut)
+                {
+                    for candidate in candidates {
+                        let has_function_call = candidate
+                            .pointer("/content/parts")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|parts| {
+                                parts.iter().any(|part| part.get("functionCall").is_some())
+                            });
+                        if has_function_call {
+                            // Cloud Code's unified gateway uses OTHER for a
+                            // valid function-call turn. agy waits for that
+                            // gateway-specific terminal state before dispatch.
+                            candidate["finishReason"] = serde_json::json!("OTHER");
+                        }
+                    }
+                }
+                serde_json::json!({
+                    "response": response,
+                    "traceId": "",
+                    "metadata": {},
+                })
+            }
+        }
+    }
+
+    fn sse_payload(self, payload: &serde_json::Value) -> String {
+        gemini_sse_payload(&self.response_payload(payload))
+    }
+}
+
+fn antigravity_generate_request(
+    body: &serde_json::Value,
+) -> Result<(String, serde_json::Value), &'static str> {
+    let model = body
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .filter(|model| !model.trim().is_empty())
+        .ok_or("missing non-empty `model`")?;
+    let request = body
+        .get("request")
+        .filter(|request| request.is_object())
+        .cloned()
+        .ok_or("missing object-valued `request`")?;
+    Ok((model.to_string(), request))
+}
+
 fn extract_gemini_expected_events(
     payload: &serde_json::Value,
     start_index: usize,
@@ -4397,6 +4674,55 @@ async fn handle_gemini_generate_content(
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
     event_tx: EventSender,
 ) -> Response {
+    handle_gemini_generate_content_inner(
+        proxy,
+        model_method,
+        headers,
+        body,
+        event_tx,
+        GeminiResponseEnvelope::Native,
+    )
+    .await
+}
+
+async fn handle_antigravity_stream_generate_content(
+    proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    headers: HeaderMap,
+    axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
+    event_tx: EventSender,
+) -> Response {
+    let (model, request) = match antigravity_generate_request(&body) {
+        Ok(request) => request,
+        Err(message) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": { "message": message, "status": "INVALID_ARGUMENT" }
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    handle_gemini_generate_content_inner(
+        proxy,
+        format!("{model}:streamGenerateContent"),
+        headers,
+        request,
+        event_tx,
+        GeminiResponseEnvelope::AntiGravityCloudCode,
+    )
+    .await
+}
+
+async fn handle_gemini_generate_content_inner(
+    proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    model_method: String,
+    headers: HeaderMap,
+    body: serde_json::Value,
+    event_tx: EventSender,
+    response_envelope: GeminiResponseEnvelope,
+) -> Response {
     tracing::info!("Received Gemini GenerateContent request");
     let proxy_guard = proxy.read().await;
     let (model, stream_response) = parse_gemini_model_method(&model_method);
@@ -4436,13 +4762,13 @@ async fn handle_gemini_generate_content(
                         ("content-type".to_string(), "text/event-stream".to_string()),
                         ("cache-control".to_string(), "no-cache".to_string()),
                     ]),
-                    sse_data: Some(gemini_sse_payload(&gemini_payload)),
+                    sse_data: Some(response_envelope.sse_payload(&gemini_payload)),
                     serving_credential_account: None,
                 });
             }
             return proxy_response_to_axum_response(ProxyResponse {
                 status: 200,
-                payload: gemini_payload,
+                payload: response_envelope.response_payload(&gemini_payload),
                 headers: std::collections::HashMap::new(),
                 sse_data: None,
                 serving_credential_account: None,
@@ -4480,13 +4806,13 @@ async fn handle_gemini_generate_content(
                         ("content-type".to_string(), "text/event-stream".to_string()),
                         ("cache-control".to_string(), "no-cache".to_string()),
                     ]),
-                    sse_data: Some(gemini_sse_payload(&gemini_payload)),
+                    sse_data: Some(response_envelope.sse_payload(&gemini_payload)),
                     serving_credential_account: None,
                 })
             } else {
                 proxy_response_to_axum_response(ProxyResponse {
                     status: response.status,
-                    payload: gemini_payload,
+                    payload: response_envelope.response_payload(&gemini_payload),
                     headers: std::collections::HashMap::new(),
                     sse_data: None,
                     serving_credential_account: None,
@@ -6754,6 +7080,19 @@ mod tests {
     use tokio::sync::broadcast;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+    fn write_unit_test_log(name: &str, contents: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/llm-api-proxy/main");
+        std::fs::create_dir_all(&dir).expect("create unit-test log directory");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before epoch")
+            .as_nanos();
+        let path = dir.join(format!("{name}-{}-{nonce}.log", std::process::id()));
+        std::fs::write(&path, contents).expect("write unit-test log");
+        path
+    }
+
     #[test]
     fn question_event_from_codex_request_user_input() {
         use llm_api_proxy::notification_socket::question_kinds;
@@ -7282,6 +7621,62 @@ timeline:
                 "say hi",
             ])
             .expect("raw-tls-mitm-launch should accept --inject-codex-ca");
+    }
+
+    /// A provider keep-alive handler can retain a capture sender after the
+    /// launched agent exits. Shutdown must preserve already-written captures
+    /// and return within its bound instead of keeping the REST session alive.
+    #[tokio::test]
+    async fn raw_mitm_capture_shutdown_is_bounded_with_a_retained_sender() {
+        let log_path = write_unit_test_log("raw-mitm-bounded-capture-shutdown", "starting\n");
+        let (capture_tx, capture_rx) = broadcast::channel(4);
+        let retained_sender = capture_tx.clone();
+        let capture_task = tokio::spawn(write_capture_log(capture_rx, log_path.clone()));
+
+        capture_tx
+            .send(MitmCapture {
+                origin_host: "api.test.local".to_string(),
+                upstream_url: "https://api.test.local/v1/messages".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/messages".to_string(),
+                status: 200,
+                request_body_bytes: 12,
+                response_body_bytes: 34,
+                timing: llm_api_proxy::mitm::RequestTiming::default(),
+            })
+            .expect("capture receiver must be live");
+
+        let mut capture_was_flushed = false;
+        for _ in 0..100 {
+            if std::fs::read_to_string(&log_path)
+                .is_ok_and(|contents| contents.contains("api.test.local"))
+            {
+                capture_was_flushed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            capture_was_flushed,
+            "capture must reach the unique test log before shutdown; log={}",
+            log_path.display()
+        );
+
+        let started = std::time::Instant::now();
+        finish_capture_log(capture_tx, capture_task, Duration::from_millis(50))
+            .await
+            .expect("bounded capture shutdown");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "retained sender must not keep capture shutdown alive; elapsed={:?} log={}",
+            started.elapsed(),
+            log_path.display()
+        );
+        assert_eq!(
+            retained_sender.receiver_count(),
+            0,
+            "timed-out capture task must be aborted"
+        );
     }
 
     #[test]
@@ -8706,6 +9101,133 @@ timeline:
         assert_eq!(
             events[1].source_format,
             ah_core::expected_events::ApiFormat::Gemini
+        );
+    }
+
+    #[test]
+    fn antigravity_model_catalog_covers_bootstrap_dependencies() {
+        let payload = antigravity_available_models_payload();
+        let log = write_unit_test_log(
+            "antigravity-model-catalog",
+            &serde_json::to_string_pretty(&payload).expect("serialize model catalog"),
+        );
+        let models = payload["models"]
+            .as_object()
+            .unwrap_or_else(|| panic!("models must be an object; log={}", log.display()));
+
+        for (id, model_enum) in [
+            ("agent-harbor-test", "MODEL_PLACEHOLDER_M500"),
+            ("agent-harbor-test-executor", "MODEL_PLACEHOLDER_M50"),
+            ("agent-harbor-test-checkpoint", "MODEL_PLACEHOLDER_M36"),
+            (
+                "gemini-2.5-flash-lite",
+                "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE",
+            ),
+            ("gemini-2.5-flash", "MODEL_GOOGLE_GEMINI_2_5_FLASH"),
+            ("gemini-2.5-pro", "MODEL_GOOGLE_GEMINI_2_5_PRO"),
+        ] {
+            assert_eq!(
+                models.get(id).and_then(|model| model["model"].as_str()),
+                Some(model_enum),
+                "missing model needed by agy's planner/bootstrap: {id}; log={}",
+                log.display()
+            );
+        }
+        assert_eq!(payload["defaultAgentModelId"], "agent-harbor-test");
+        assert_eq!(
+            payload["commandModelIds"],
+            serde_json::json!(["agent-harbor-test"])
+        );
+    }
+
+    #[test]
+    fn antigravity_unleash_fixture_is_a_valid_empty_catalog() {
+        let payload = antigravity_unleash_features_payload();
+        let log = write_unit_test_log(
+            "antigravity-unleash-catalog",
+            &serde_json::to_string_pretty(&payload).expect("serialize Unleash catalog"),
+        );
+
+        assert_eq!(payload["version"], 1, "log={}", log.display());
+        assert_eq!(
+            payload["features"],
+            serde_json::json!([]),
+            "log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn antigravity_cloud_code_request_and_sse_envelope_match_wire_format() {
+        let outer = serde_json::json!({
+            "project": "agent-harbor-test",
+            "request": {
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+            },
+            "model": "agent-harbor-test",
+            "userAgent": "antigravity",
+            "requestType": "agent"
+        });
+        let (model, request) =
+            antigravity_generate_request(&outer).expect("valid Cloud Code request must unwrap");
+        let gemini = serde_json::json!({
+            "candidates": [{
+                "content": {"parts": [{"text": "PROXY_OK"}], "role": "model"},
+                "finishReason": "STOP",
+                "index": 0
+            }]
+        });
+        let sse = GeminiResponseEnvelope::AntiGravityCloudCode.sse_payload(&gemini);
+        let log = write_unit_test_log(
+            "antigravity-cloud-code-wire",
+            &format!("model={model}\nrequest={request}\nresponse={sse}"),
+        );
+        let data = sse
+            .strip_prefix("data: ")
+            .and_then(|data| data.strip_suffix("\n\n"))
+            .unwrap_or_else(|| panic!("invalid SSE framing; log={}", log.display()));
+        let envelope: serde_json::Value = serde_json::from_str(data)
+            .unwrap_or_else(|error| panic!("invalid SSE JSON: {error}; log={}", log.display()));
+
+        assert_eq!(model, "agent-harbor-test");
+        assert_eq!(request["contents"][0]["parts"][0]["text"], "hello");
+        assert_eq!(envelope["response"], gemini);
+        assert_eq!(envelope["traceId"], "");
+        assert_eq!(envelope["metadata"], serde_json::json!({}));
+        assert!(
+            antigravity_generate_request(&serde_json::json!({"model": "agent-harbor-test"}))
+                .is_err(),
+            "missing inner request must be rejected; log={}",
+            log.display()
+        );
+
+        let tool_payload = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {
+                            "name": "run_command",
+                            "args": {"CommandLine": "true"}
+                        }
+                    }]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+        let tool_envelope =
+            GeminiResponseEnvelope::AntiGravityCloudCode.response_payload(&tool_payload);
+        assert_eq!(
+            tool_envelope["response"]["candidates"][0]["finishReason"],
+            "OTHER",
+            "Cloud Code function calls use the gateway-specific terminal reason; log={}",
+            log.display()
+        );
+        assert_eq!(
+            tool_payload["candidates"][0]["finishReason"],
+            "STOP",
+            "Cloud Code adaptation must not mutate native Gemini payloads; log={}",
+            log.display()
         );
     }
 
