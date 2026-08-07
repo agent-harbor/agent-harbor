@@ -35,6 +35,20 @@ if [[ -n "${IN_NIX_SHELL:-}" ]]; then
 fi
 
 repo_root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+
+# Windows has no Nix; the DIY toolchain under `scripts/windows-devenv/` is the
+# provisioned environment there, and `just` already routes every recipe through
+# `env.ps1`. Without this check the `exec nix` below picked up the repo's own
+# `nix/` DIRECTORY — `command -v nix` matches a directory when the repo root is
+# on PATH — and died with "exec: nix: cannot execute: Is a directory", which is
+# what broke the `webui-type-check` prek hook.
+#
+# Require an EXECUTABLE nix rather than merely a resolvable name, and fall back
+# to running just directly when there isn't one.
+if ! command -v nix >/dev/null 2>&1 || [[ ! -x "$(command -v nix 2>/dev/null)" ]]; then
+  exec "$REAL_JUST" "$@"
+fi
+
 flags=(--accept-flake-config)
 [[ "${NIX_IMPURE:-}" == 1 ]] && flags+=(--impure)
 

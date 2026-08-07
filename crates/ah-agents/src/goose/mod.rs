@@ -10,10 +10,13 @@
 //! # Goose Session Format
 //!
 //! Current Goose (1.2x+) persists every session into a single SQLite database
-//! at:
+//! whose directory is PLATFORM-SPECIFIC (goose resolves it through `etcetera`):
 //! ```text
-//! ~/.local/share/goose/sessions/sessions.db
+//! unix:    ~/.local/share/goose/sessions/sessions.db
+//! Windows: %APPDATA%\Block\goose\data\sessions\sessions.db
 //! ```
+//! Always derive it from [`ah_core::agent_paths::goose_sessions_dir`] rather
+//! than hardcoding either form.
 //!
 //! [`GooseSessionWriter`] synthesizes a resumable `sessions.db` (schema v15)
 //! from an observed event timeline; see [`session_writer`] for the schema and
@@ -86,6 +89,7 @@ use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
 use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
+use ah_core::agent_paths::{goose_data_dir, goose_logs_dir, goose_sessions_dir};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
@@ -153,10 +157,12 @@ impl GooseAgent {
     }
 
     async fn prepare_session_home(&self, config: &AgentLaunchConfig) -> AgentResult<()> {
+        // Platform-aware: on Windows goose's store is NOT the XDG layout — see
+        // `ah_core::agent_paths` for goose's own `etcetera` resolution.
         for dir in [
             self.config_dir(&config.home_dir),
-            self.state_dir(&config.home_dir).join("sessions"),
-            config.home_dir.join(".local/state/goose/logs"),
+            goose_sessions_dir(&config.home_dir),
+            goose_logs_dir(&config.home_dir),
         ] {
             tokio::fs::create_dir_all(&dir).await.map_err(|e| {
                 AgentError::ConfigCreationFailed(format!(
@@ -466,7 +472,9 @@ impl AgentExecutor for GooseAgent {
                 // event stream, so it requests preservation via
                 // `AH_PRESERVE_NATIVE_SESSION_FILES`. When that is set we keep the
                 // session persisted (omit `--no-session`) so the SQLite session
-                // store is written to `<home>/.local/share/goose/sessions/`.
+                // store is written to `ah_core::agent_paths::goose_sessions_dir`
+                // under the isolated home (platform-specific: XDG on unix,
+                // `%APPDATA%\Block\goose\data\sessions` on Windows).
                 if Self::preserve_native_session_files_requested(&config) {
                     debug!(
                         "Goose: AH_PRESERVE_NATIVE_SESSION_FILES set — persisting native session store"
@@ -590,8 +598,14 @@ impl AgentExecutor for GooseAgent {
         home.join(".config/goose")
     }
 
+    /// Goose's data directory inside `home`.
+    ///
+    /// Platform-specific: `<home>/.local/share/goose` on unix,
+    /// `<home>/AppData/Roaming/Block/goose/data` on Windows. Both come from the
+    /// single shared derivation in [`ah_core::agent_paths`], which documents
+    /// goose's own `etcetera` resolution.
     fn state_dir(&self, home: &Path) -> PathBuf {
-        home.join(".local/share/goose")
+        goose_data_dir(home)
     }
 }
 
@@ -710,8 +724,20 @@ mod tests {
         );
 
         assert!(home.path().join(".config/goose").is_dir());
-        assert!(home.path().join(".local/share/goose/sessions").is_dir());
-        assert!(home.path().join(".local/state/goose/logs").is_dir());
+        // The session store and log directories are PLATFORM-SPECIFIC (goose
+        // resolves them through `etcetera`), so assert against the single
+        // shared derivation rather than a hardcoded XDG path — on Windows the
+        // XDG path is a directory goose never reads.
+        assert!(
+            goose_sessions_dir(home.path()).is_dir(),
+            "missing {}",
+            goose_sessions_dir(home.path()).display()
+        );
+        assert!(
+            goose_logs_dir(home.path()).is_dir(),
+            "missing {}",
+            goose_logs_dir(home.path()).display()
+        );
     }
 
     /// REGRESSION (Windows): goose resolves its config/data/state dirs through

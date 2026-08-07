@@ -25,7 +25,8 @@
 //!
 //! - **Claude Code**: `~/.claude/projects/<encoded-path>/<session-id>.jsonl`
 //! - **Codex**: `~/.codex/sessions/<date>/<session>.rollout.jsonl`
-//! - **Goose**: `~/.local/share/goose/sessions/sessions.db` (SQLite)
+//! - **Goose**: `<goose data dir>/sessions/sessions.db` (SQLite; platform-specific,
+//!   see [`crate::agent_paths::goose_sessions_db_path`])
 //! - **OpenCode**: `~/.local/share/opencode/opencode.db` (SQLite)
 //!
 //! # Example
@@ -883,7 +884,8 @@ impl SessionForker {
     ///
     /// - **Claude Code**: `.claude/projects/forked-session.jsonl`
     /// - **Codex**: `.codex/sessions/forked.rollout.jsonl`
-    /// - **Goose**: `.local/share/goose/sessions/sessions.db` (SQLite)
+    /// - **Goose**: `<goose data dir>/sessions/sessions.db` (SQLite; platform-specific,
+    ///   see [`crate::agent_paths::goose_sessions_db_path`])
     /// - **OpenCode**: `.local/share/opencode/opencode.db` (SQLite)
     /// - **Grok**: `.grok/sessions/<url-encoded-cwd>/<session-uuid>/chat_history.jsonl`
     /// - **MockAgent**: `.mock-agent/sessions/forked.jsonl`
@@ -921,23 +923,21 @@ impl SessionForker {
             }
             AgentType::Goose => {
                 // Current Goose (1.2x+) persists every session into a single
-                // SQLite database at `<XDG_DATA_HOME>/goose/sessions/sessions.db`
-                // and resumes only from it (the reverse-engineered per-session
-                // `*.jsonl` layout is a legacy importer goose will not resume).
-                // The filename MUST be exactly `sessions.db` for goose to find it.
+                // SQLite database under its platform data dir and resumes only
+                // from it (the reverse-engineered per-session `*.jsonl` layout is
+                // a legacy importer goose will not resume). The store's directory
+                // is platform-specific — `<XDG_DATA_HOME>/goose/sessions` on unix,
+                // `%APPDATA%\Block\goose\data\sessions` on Windows — and the
+                // filename MUST be exactly `sessions.db` for goose to find it.
                 //
-                // Keep in sync with `ah_agents::goose::GooseSessionWriter`:
-                // `file_extension()` == "db" and `storage_pattern()` ==
-                // `~/.local/share/goose/sessions`. These cannot be fully derived
-                // from the `AgentSessionWriter` trait here (ah-core does not depend
-                // on ah-agents, the trait does not expose the `sessions.db`
-                // filename stem, and `storage_pattern()` is HOME-anchored rather
-                // than workspace-relative), so the correct values are mirrored.
-                base.join(".local")
-                    .join("share")
-                    .join("goose")
-                    .join("sessions")
-                    .join("sessions.db")
+                // The workspace doubles as the forked agent's HOME, so the shared
+                // home-relative derivation in `crate::agent_paths` (which the
+                // launcher, the recorder watch roots and
+                // `ah_agents::goose::GooseSessionWriter::storage_pattern` all use)
+                // applies verbatim. Only the `sessions.db` stem is mirrored from
+                // the writer, because the `AgentSessionWriter` trait does not
+                // expose it.
+                crate::agent_paths::goose_sessions_db_path(base)
             }
             AgentType::OpenCode => {
                 // Every in-window opencode release (1.14.x .. 1.17.x) persists
@@ -1648,16 +1648,23 @@ mod tests {
         );
 
         // Test Goose path. Current goose persists a single SQLite `sessions.db`
-        // under `.local/share/goose/sessions` and resumes only from it, so the
-        // forked session must land there with the `db` extension (mirrors
-        // `ah_agents::goose::GooseSessionWriter::{file_extension,storage_pattern}`).
+        // under its PLATFORM data dir (`.local/share/goose/sessions` on unix,
+        // `AppData/Roaming/Block/goose/data/sessions` on Windows) and resumes
+        // only from it, so the forked session must land there with the `db`
+        // extension (mirrors `ah_agents::goose::GooseSessionWriter::
+        // {file_extension,storage_pattern}`, which shares `agent_paths`).
         let goose_path = forker
             .compute_session_path(&workspace, &AgentType::Goose)
             .expect("Should compute Goose path");
         let goose_norm = normalize(&goose_path);
+        let goose_expected_tail = if cfg!(windows) {
+            "AppData/Roaming/Block/goose/data/sessions/sessions.db"
+        } else {
+            ".local/share/goose/sessions/sessions.db"
+        };
         assert!(
-            goose_norm.ends_with(".local/share/goose/sessions/sessions.db"),
-            "Goose path should be the SQLite sessions.db under .local/share/goose/sessions: {}",
+            goose_norm.ends_with(goose_expected_tail),
+            "Goose path should be the SQLite sessions.db under {goose_expected_tail}: {}",
             goose_path.display()
         );
         assert_eq!(

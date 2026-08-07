@@ -56,7 +56,12 @@
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
 use anyhow::{Context, Result};
-use ci_skip_tracker::{skip, skip_in_ci_result};
+use ci_skip_tracker::skip;
+// `skip_in_ci_result!` is used only by the `#[cfg(target_os = "linux")]`
+// btrfs test, so importing it unconditionally trips `-D unused-imports`
+// everywhere else.
+#[cfg(target_os = "linux")]
+use ci_skip_tracker::skip_in_ci_result;
 use fs_snapshots_test_harness::{
     TestZfsChildDataset, is_zfs_capability_diagnostic, is_zfs_capability_unavailable,
 };

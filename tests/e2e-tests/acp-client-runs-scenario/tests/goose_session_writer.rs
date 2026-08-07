@@ -664,9 +664,17 @@ fn e2e_goose_storage_path_pattern() {
 
     let pattern = writer.storage_pattern(Path::new("/home/user/project"));
     let pattern_str = pattern.to_string_lossy().replace('\\', "/");
+    // The store's directory is PLATFORM-SPECIFIC: goose resolves it through
+    // `etcetera`, whose Windows strategy anchors on %APPDATA% and ignores XDG.
+    // See `ah_core::agent_paths` for goose's own resolution.
+    let expected_tail = if cfg!(windows) {
+        "Block/goose/data/sessions"
+    } else {
+        ".local/share/goose/sessions"
+    };
     assert!(
-        pattern_str.ends_with(".local/share/goose/sessions"),
-        "storage pattern should end with '.local/share/goose/sessions', got: {pattern_str}"
+        pattern_str.ends_with(expected_tail),
+        "storage pattern should end with '{expected_tail}', got: {pattern_str}"
     );
 
     assert_eq!(

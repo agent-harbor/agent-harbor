@@ -239,8 +239,10 @@ fn discover_sessions() -> Vec<DiscoveredSession> {
         discover_codex_sessions(&codex_sessions_dir, &mut sessions);
     }
 
-    // Goose: ~/.local/share/goose/sessions/
-    let goose_sessions_dir = home_dir.join(".local").join("share").join("goose").join("sessions");
+    // Goose: platform-specific (`~/.local/share/goose/sessions` on unix,
+    // `%APPDATA%\Block\goose\data\sessions` on Windows) — see
+    // `ah_core::agent_paths` for goose's own `etcetera` resolution.
+    let goose_sessions_dir = ah_core::agent_paths::goose_sessions_dir(&home_dir);
     if goose_sessions_dir.exists() {
         discover_goose_sessions(&goose_sessions_dir, &mut sessions);
     }

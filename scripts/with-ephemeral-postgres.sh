@@ -78,12 +78,20 @@ fi
 
 # ---- create a throwaway data directory ------------------------------------
 PGDATA="$(mktemp -d -t ah-ci-pg.XXXXXX)"
-SOCKETDIR="$(mktemp -d -t ah-ci-pg-sock.XXXXXX)"
+# Windows Postgres has no Unix-domain sockets, so `-k <dir>`
+# (unix_socket_directories) makes the postmaster die at startup with
+# "could not create lock file ...". Everything here already connects over TCP
+# (`-h 127.0.0.1`), so the socket directory is simply omitted there.
+case "$(uname -s 2>/dev/null || echo unknown)" in
+MINGW* | MSYS* | CYGWIN*) SOCKETDIR="" ;;
+*) SOCKETDIR="$(mktemp -d -t ah-ci-pg-sock.XXXXXX)" ;;
+esac
 
 cleanup() {
   # Best-effort stop; ignore errors so a failed test still tears the cluster down.
   pg_ctl -D "$PGDATA" -m immediate stop >/dev/null 2>&1 || true
-  rm -rf "$PGDATA" "$SOCKETDIR" >/dev/null 2>&1 || true
+  rm -rf "$PGDATA" >/dev/null 2>&1 || true
+  [[ -n "$SOCKETDIR" ]] && rm -rf "$SOCKETDIR" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
 
@@ -117,7 +125,9 @@ initdb -D "$PGDATA" \
 # phantom failures. Override with AH_EPHEMERAL_PG_MAX_CONNECTIONS if a host
 # needs something different.
 PG_MAX_CONNECTIONS="${AH_EPHEMERAL_PG_MAX_CONNECTIONS:-512}"
-pg_ctl -D "$PGDATA" -w -o "-p $PORT -k $SOCKETDIR -c listen_addresses=127.0.0.1 -c max_connections=$PG_MAX_CONNECTIONS -c fsync=off -c full_page_writes=off -c synchronous_commit=off" start
+pg_sock_opt=""
+[[ -n "$SOCKETDIR" ]] && pg_sock_opt="-k $SOCKETDIR"
+pg_ctl -D "$PGDATA" -w -o "-p $PORT $pg_sock_opt -c listen_addresses=127.0.0.1 -c max_connections=$PG_MAX_CONNECTIONS -c fsync=off -c full_page_writes=off -c synchronous_commit=off" start
 
 # Create the database the tests migrate into.
 createdb -h 127.0.0.1 -p "$PORT" -U postgres "$DBNAME"

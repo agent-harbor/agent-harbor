@@ -27,6 +27,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+use ah_core::agent_paths::{
+    goose_data_home_env_var, goose_sessions_dir, goose_sessions_dir_under_data_home,
+};
 use ah_core::observed_events::AgentType;
 use fs2::FileExt as _;
 use sha2::{Digest as _, Sha256};
@@ -411,21 +414,31 @@ fn native_session_watch_roots(agent: &AgentType, env: &[(String, String)]) -> Ve
             }
         }
         AgentType::Goose => {
-            if let Some(data_home) = child_env_lookup(env, "XDG_DATA_HOME").map(PathBuf::from) {
-                push(&mut roots, Some(data_home.join("goose").join("sessions")));
+            // Goose's session store is PLATFORM-SPECIFIC: it resolves its data
+            // dir through `etcetera`, whose Windows strategy anchors on
+            // `%APPDATA%` and ignores `XDG_DATA_HOME` entirely. Watching the XDG
+            // path on Windows observes a directory goose never writes, so every
+            // root here goes through the shared derivation in
+            // `ah_core::agent_paths` — including which env var carries the
+            // platform's data-home root.
+            if let Some(data_home) =
+                child_env_lookup(env, goose_data_home_env_var()).map(PathBuf::from)
+            {
+                push(
+                    &mut roots,
+                    Some(goose_sessions_dir_under_data_home(&data_home)),
+                );
             } else if let Some(home) = explicit_child_home(env) {
-                push(&mut roots, Some(home.join(".local/share/goose/sessions")));
+                push(&mut roots, Some(goose_sessions_dir(&home)));
             }
             push(
                 &mut roots,
-                explicit_ah_managed_native_home(agent, env)
-                    .map(|h| h.join(".local/share/goose/sessions")),
+                explicit_ah_managed_native_home(agent, env).map(|h| goose_sessions_dir(&h)),
             );
             if roots.is_empty() {
                 push(
                     &mut roots,
-                    ah_managed_native_home(agent, env)
-                        .map(|h| h.join(".local/share/goose/sessions")),
+                    ah_managed_native_home(agent, env).map(|h| goose_sessions_dir(&h)),
                 );
             }
         }
@@ -659,6 +672,36 @@ fn ownership_lock_path(root: &Path, agent: &AgentType, expected_cwd: &Path) -> P
     root.join(format!(".ah-recorder-workspace-{}.lock", &digest[..24]))
 }
 
+/// Does `error` mean "another process already holds this lock" rather than a
+/// hard failure?
+///
+/// On unix a failed `try_lock_exclusive` surfaces `EWOULDBLOCK`/`EAGAIN`, which
+/// `std` maps to [`io::ErrorKind::WouldBlock`]. Windows instead reports
+/// `ERROR_LOCK_VIOLATION` (33) or `ERROR_SHARING_VIOLATION` (32), and `std` has
+/// no `ErrorKind` for either — they arrive as `Uncategorized`. Without this
+/// normalization every caller that distinguishes "someone else is recording
+/// this home" (retry / report contention) from "the lease is broken" (fail
+/// closed) takes the wrong branch on Windows.
+///
+/// See <https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499->.
+fn is_lock_contention(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        if matches!(
+            error.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION)
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 fn open_ownership_lock(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -754,7 +797,7 @@ pub fn prepare_recorder_session_watcher(
             )
         })?;
         lock.try_lock_exclusive().map_err(|error| {
-            let kind = if error.kind() == io::ErrorKind::WouldBlock {
+            let kind = if is_lock_contention(&error) {
                 io::ErrorKind::WouldBlock
             } else {
                 error.kind()
@@ -2587,37 +2630,45 @@ mod tests {
             ("AH_HOME", "/launch/ah-home"),
             ("HOME", "/launch/child-home"),
             ("XDG_DATA_HOME", "/launch/child-home/.local/share"),
+            // Goose ignores XDG on Windows and reads %APPDATA% instead, so the
+            // wrapper environment publishes both data-home roots for the same
+            // child home. Whichever one the platform's goose actually honors,
+            // the derived root must be the same directory.
+            ("APPDATA", "/launch/child-home/AppData/Roaming"),
         ]);
+        let child_home = PathBuf::from("/launch/child-home");
+        let managed_goose_home = PathBuf::from("/launch/ah-home/agents/goose");
         let cases = [
             (
                 AgentType::ClaudeCode,
-                "/launch/child-home/.claude/projects",
-                "/launch/ah-home/agents/claude/.claude/projects",
+                PathBuf::from("/launch/child-home/.claude/projects"),
+                PathBuf::from("/launch/ah-home/agents/claude/.claude/projects"),
             ),
             (
                 AgentType::Codex,
-                "/launch/child-home/.codex/sessions",
-                "/launch/ah-home/agents/codex/.codex/sessions",
+                PathBuf::from("/launch/child-home/.codex/sessions"),
+                PathBuf::from("/launch/ah-home/agents/codex/.codex/sessions"),
             ),
             (
+                // Platform-specific by construction — see `ah_core::agent_paths`.
                 AgentType::Goose,
-                "/launch/child-home/.local/share/goose/sessions",
-                "/launch/ah-home/agents/goose/.local/share/goose/sessions",
+                goose_sessions_dir(&child_home),
+                goose_sessions_dir(&managed_goose_home),
             ),
             (
                 AgentType::OpenCode,
-                "/launch/child-home/.local/share/opencode",
-                "/launch/ah-home/agents/opencode/.local/share/opencode",
+                PathBuf::from("/launch/child-home/.local/share/opencode"),
+                PathBuf::from("/launch/ah-home/agents/opencode/.local/share/opencode"),
             ),
             (
                 AgentType::Grok,
-                "/launch/child-home/.grok/sessions",
-                "/launch/ah-home/agents/grok/.grok/sessions",
+                PathBuf::from("/launch/child-home/.grok/sessions"),
+                PathBuf::from("/launch/ah-home/agents/grok/.grok/sessions"),
             ),
             (
                 AgentType::AntiGravity,
-                "/launch/child-home/.gemini/antigravity-cli/brain",
-                "/launch/ah-home/agents/agy/.gemini/antigravity-cli/brain",
+                PathBuf::from("/launch/child-home/.gemini/antigravity-cli/brain"),
+                PathBuf::from("/launch/ah-home/agents/agy/.gemini/antigravity-cli/brain"),
             ),
         ];
 
@@ -2625,13 +2676,15 @@ mod tests {
             let roots = native_session_watch_roots(&agent, &wrapper_env);
             log.append(format!("agent={agent:?} roots={roots:?}"))?;
             anyhow::ensure!(
-                roots.contains(&PathBuf::from(direct_root)),
-                "{agent:?} lost the explicit direct-child root {direct_root}: {roots:?}; {}",
+                roots.contains(&direct_root),
+                "{agent:?} lost the explicit direct-child root {}: {roots:?}; {}",
+                direct_root.display(),
                 log.failure_hint()
             );
             anyhow::ensure!(
-                roots.contains(&PathBuf::from(managed_root)),
-                "{agent:?} omitted the explicit AH-managed root {managed_root}: {roots:?}; {}",
+                roots.contains(&managed_root),
+                "{agent:?} omitted the explicit AH-managed root {}: {roots:?}; {}",
+                managed_root.display(),
                 log.failure_hint()
             );
             anyhow::ensure!(
@@ -2640,6 +2693,59 @@ mod tests {
                 log.failure_hint()
             );
         }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// REGRESSION (Windows): the recorder used to watch the hardcoded XDG path
+    /// `<home>/.local/share/goose/sessions` while goose (via `etcetera`'s
+    /// Windows strategy) wrote its store to
+    /// `%APPDATA%\Block\goose\data\sessions`. The watcher therefore saw an
+    /// empty directory and every recorded goose run produced ZERO tool events.
+    ///
+    /// Pin the consumer (this watch root) to the producer (`GooseAgent`'s data
+    /// directory, which is what `prepare_session_home` provisions and what the
+    /// launched goose actually writes) so the two can never drift again.
+    #[test]
+    fn goose_watch_root_matches_the_launcher_session_store() -> Result<()> {
+        use crate::traits::AgentExecutor as _;
+
+        let log = RecorderIngestTestLog::new("goose-watch-root-matches-launcher")?;
+        let ah_home = PathBuf::from("/launch/ah-home");
+        let managed_home = ah_home.join("agents").join("goose");
+        let launcher_store =
+            crate::goose::GooseAgent::new().state_dir(&managed_home).join("sessions");
+
+        let roots = native_session_watch_roots(
+            &AgentType::Goose,
+            &env(&[("AH_HOME", "/launch/ah-home"), ("HOME", "")]),
+        );
+        log.append(format!(
+            "roots={roots:?} launcher_store={}",
+            launcher_store.display()
+        ))?;
+
+        anyhow::ensure!(
+            roots.contains(&launcher_store),
+            "recorder watches {roots:?} but goose writes to {}; {}",
+            launcher_store.display(),
+            log.failure_hint()
+        );
+
+        // And spell out the platform expectation, so a regression in the shared
+        // helper cannot make both sides agree on the WRONG directory.
+        let expected_tail = if cfg!(windows) {
+            "AppData/Roaming/Block/goose/data/sessions"
+        } else {
+            ".local/share/goose/sessions"
+        };
+        let normalized = launcher_store.to_string_lossy().replace('\\', "/");
+        anyhow::ensure!(
+            normalized.ends_with(expected_tail),
+            "goose session store {normalized} does not end with {expected_tail}; {}",
+            log.failure_hint()
+        );
+
         log.append("result=ok")?;
         Ok(())
     }

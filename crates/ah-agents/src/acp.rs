@@ -909,8 +909,24 @@ mod tests {
         let cmd = agent.prepare_launch(config).await.expect("prepare_launch");
         let args: Vec<String> =
             cmd.as_std().get_args().map(|a| a.to_string_lossy().to_string()).collect();
-        let bin_str = binary_path.to_string_lossy().to_string();
-        assert!(args.windows(2).any(|w| w == ["--acp-agent-cmd", &bin_str]));
+        // `--acp-agent-cmd` carries a COMMAND STRING, not a bare path:
+        // `to_command_string` single-quotes any token containing whitespace,
+        // quotes, or a BACKSLASH so the value round-trips through
+        // `shell_words::split`. Every Windows path contains backslashes, so
+        // comparing against the raw path fails there while the value is
+        // perfectly correct. Assert the round-trip instead — it is the actual
+        // contract, and it holds on every platform.
+        let idx = args
+            .iter()
+            .position(|a| a == "--acp-agent-cmd")
+            .expect("prepare_launch must pass --acp-agent-cmd");
+        let passed = &args[idx + 1];
+        let parsed = ah_domain_types::agent::AcpLaunchCommand::from_command_string(passed)
+            .expect("--acp-agent-cmd value must parse back into a launch");
+        assert_eq!(
+            parsed.binary, binary_path,
+            "--acp-agent-cmd must round-trip to the agent binary; got {passed:?}"
+        );
 
         let version = agent.detect_version().await.expect("detect_version");
         assert_eq!(version.version, "0.1.0");

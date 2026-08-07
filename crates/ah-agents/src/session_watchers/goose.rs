@@ -8,9 +8,12 @@
 //!
 //! # Session File Location
 //!
-//! Goose session files are stored at:
+//! Goose session files are stored in goose's PLATFORM-SPECIFIC sessions
+//! directory (see [`ah_core::agent_paths::goose_sessions_dir`], which documents
+//! goose's own `etcetera` resolution):
 //! ```text
-//! ~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl
+//! unix:    ~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl
+//! Windows: %APPDATA%\Block\goose\data\sessions\YYYYMMDD_HHMMSS.jsonl
 //! ```
 //!
 //! The filename includes the session start timestamp.

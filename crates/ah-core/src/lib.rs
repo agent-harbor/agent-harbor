@@ -11,6 +11,7 @@ pub mod acp_probing;
 pub mod agent_binary;
 pub mod agent_catalog;
 pub mod agent_executor;
+pub mod agent_paths;
 pub mod agent_tasks;
 pub mod audit_manager;
 pub mod autocomplete;

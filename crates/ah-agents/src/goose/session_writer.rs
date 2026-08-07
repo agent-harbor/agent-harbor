@@ -13,8 +13,14 @@
 //! # On-disk layout
 //!
 //! ```text
-//! <XDG_DATA_HOME>/goose/sessions/sessions.db   (Linux: ~/.local/share/goose/sessions/sessions.db)
+//! unix:    <XDG_DATA_HOME>/goose/sessions/sessions.db  (~/.local/share/goose/sessions/sessions.db)
+//! Windows: %APPDATA%\Block\goose\data\sessions\sessions.db
 //! ```
+//!
+//! Goose resolves this through `etcetera`, whose Windows strategy ignores the
+//! `XDG_*` variables entirely. Never hardcode either form: derive it from
+//! [`ah_core::agent_paths::goose_sessions_dir`], which documents goose's own
+//! resolution.
 //!
 //! # SQLite schema (v15, matched from
 //! `third-party/goose/crates/goose/src/session/session_manager.rs`)
@@ -54,6 +60,7 @@
 //!
 //! - Goose project: https://github.com/block/goose
 
+use ah_core::agent_paths::goose_sessions_dir;
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -243,10 +250,17 @@ pub fn goose_session_id(day: DateTime<Utc>, n: u32) -> String {
 }
 
 /// Get the user's home directory (falls back to /tmp).
+///
+/// `HOME` stays the first source so unix behaviour is unchanged; Windows hosts
+/// commonly leave it unset, so fall back to `USERPROFILE` (via
+/// [`dirs::home_dir`]) before the `/tmp` last resort.
 fn dirs_home() -> PathBuf {
     std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
 // ============================================================================
@@ -722,9 +736,11 @@ impl AgentSessionWriter for GooseSessionWriter {
     }
 
     fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
-        // Goose stores its single SQLite session store at
-        // ~/.local/share/goose/sessions/sessions.db
-        dirs_home().join(".local").join("share").join("goose").join("sessions")
+        // Goose stores its single SQLite session store in a PLATFORM-SPECIFIC
+        // directory (`~/.local/share/goose/sessions` on unix,
+        // `%APPDATA%\Block\goose\data\sessions` on Windows) — see
+        // `ah_core::agent_paths` for goose's own `etcetera` resolution.
+        goose_sessions_dir(&dirs_home())
     }
 }
 
@@ -837,9 +853,16 @@ mod tests {
         let writer = GooseSessionWriter::new();
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
         let pattern_str = pattern.to_string_lossy().replace('\\', "/");
+        // Platform-specific tail: goose uses the XDG layout on unix and
+        // `%APPDATA%\Block\goose\data\sessions` on Windows.
+        let expected_tail = if cfg!(windows) {
+            "Block/goose/data/sessions"
+        } else {
+            ".local/share/goose/sessions"
+        };
         assert!(
-            pattern_str.ends_with(".local/share/goose/sessions"),
-            "unexpected storage pattern: {pattern_str}"
+            pattern_str.ends_with(expected_tail),
+            "unexpected storage pattern: {pattern_str} (expected tail {expected_tail})"
         );
     }
 

@@ -3062,8 +3062,11 @@ impl NativeTuiHarness {
                 ))
             }
             AgentType::Goose => {
-                // Goose: ~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl
-                PathBuf::from(&home).join(".local/share/goose/sessions")
+                // Goose's session directory is PLATFORM-SPECIFIC (XDG on unix,
+                // `%APPDATA%\Block\goose\data\sessions` on Windows) — derive it
+                // from the single shared helper the launcher and the recorder
+                // watch roots use. See `ah_core::agent_paths`.
+                ah_core::agent_paths::goose_sessions_dir(Path::new(&home))
             }
             AgentType::Grok => {
                 // Grok: ~/.grok/sessions/<url-encoded-cwd>/<session-uuid>/

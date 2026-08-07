@@ -1619,6 +1619,13 @@ where
 
 /// Return the output directory selected by the prepared transparent-capture
 /// wrapper and materialize it before a sandbox profile is constructed.
+// The two LIB call sites are `#[cfg(target_os = "macos")]` and
+// `#[cfg(target_os = "linux")]`, so on Windows nothing in the lib reaches
+// this — but `prepared_capture_output_dir_is_materialized_for_sandbox_mounts`
+// is a plain `#[test]` that runs on EVERY platform and does call it.
+// Silence the lib-build lint instead of `#[cfg]`-gating: gating would delete
+// the function from the Windows test build and break that test.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn prepared_request_capture_output_dir(
     command: &tokio::process::Command,
     capture_wrapped: bool,
@@ -7381,8 +7388,13 @@ impl AgentStartArgs {
                 PathBuf::from(".codex/history.jsonl"),
             ],
             AgentSoftware::Goose => vec![
-                PathBuf::from(".local/share/goose/sessions"),
-                PathBuf::from(".local/state/goose/logs"),
+                // Goose's store and logs are PLATFORM-SPECIFIC (it resolves them
+                // through `etcetera`, which ignores XDG on Windows), so both come
+                // from the single shared derivation rather than a hardcoded XDG
+                // path — otherwise supervised runs would leak the real session
+                // store on Windows while pruning a directory goose never writes.
+                ah_core::agent_paths::goose_sessions_dir_relative(),
+                ah_core::agent_paths::goose_logs_dir_relative(),
             ],
             AgentSoftware::Opencode => vec![
                 // Current opencode (1.2+) stores the whole session in a single

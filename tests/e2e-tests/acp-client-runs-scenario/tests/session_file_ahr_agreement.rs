@@ -2910,12 +2910,10 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             // Same layout the resume arm pins via `goose_sessions_db_path` in
             // tests/resume_from_ahr_matrix.rs; `GooseAgent::prepare_launch`
             // redirects APPDATA/LOCALAPPDATA into the isolated home so the store
-            // lands there instead of in the invoking user's real profile.
-            let goose_sessions = if cfg!(windows) {
-                native_home_dir.join("AppData/Roaming/Block/goose/data/sessions")
-            } else {
-                native_home_dir.join(".local/share/goose/sessions")
-            };
+            // lands there instead of in the invoking user's real profile. Both
+            // go through the one shared derivation in `ah_core::agent_paths`,
+            // which is also what the recorder's native watch root uses.
+            let goose_sessions = ah_core::agent_paths::goose_sessions_dir(&native_home_dir);
             let db_files = find_files_with_suffix(&goose_sessions, "sessions.db");
             tracing::info!(
                 "[{}] Found {} Goose sessions.db file(s) under {}",

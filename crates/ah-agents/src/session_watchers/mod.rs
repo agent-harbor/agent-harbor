@@ -37,7 +37,7 @@
 //! |-------+----------------------|
 //! | Claude Code | `~/.claude/projects/<encoded-path>/<session-id>.jsonl` |
 //! | Codex | `~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl` |
-//! | Goose | `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl` |
+//! | Goose | `<goose sessions dir>/YYYYMMDD_HHMMSS.jsonl` (platform-specific: `~/.local/share/goose/sessions` on unix, `%APPDATA%\Block\goose\data\sessions` on Windows — see `ah_core::agent_paths`) |
 //! | Grok Build | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
 //! | OpenCode 1.1.x | `~/.local/share/opencode/storage/session/{projectID}/ses_*.json` |
 //!
@@ -496,8 +496,21 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
         return AgentType::Codex;
     }
 
-    // Goose: ~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl
-    if path_str.contains(".local/share/goose/sessions/") && path_str.ends_with(".jsonl") {
+    // Goose legacy per-session files, whose directory is platform-specific:
+    //   unix:    ~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl
+    //   Windows: %APPDATA%\Block\goose\data\sessions\YYYYMMDD_HHMMSS.jsonl
+    // Classification runs on paths that may have been produced on ANOTHER
+    // platform (e.g. inspecting a captured session tree), so accept both
+    // layouts regardless of the host. See `ah_core::agent_paths` for goose's
+    // own `etcetera` resolution.
+    if path_str.ends_with(".jsonl")
+        && [
+            ah_core::agent_paths::GOOSE_POSIX_DATA_DIR_SUFFIX,
+            ah_core::agent_paths::GOOSE_WINDOWS_DATA_DIR_SUFFIX,
+        ]
+        .iter()
+        .any(|data_dir| path_str.contains(&format!("{data_dir}/sessions/")))
+    {
         return AgentType::Goose;
     }
 

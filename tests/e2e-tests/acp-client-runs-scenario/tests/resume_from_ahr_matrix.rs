@@ -2953,24 +2953,13 @@ fn assert_goose_db_contains_required_history(db_path: &Path) {
 /// `etcetera` Windows-strategy layout the real goose binary reads (author
 /// `Block`, app `goose`, `data` subdir) once `APPDATA` is redirected into
 /// `home` — see [`goose_appdata_dir`].
+///
+/// This delegates to the SINGLE shared derivation used by the launcher
+/// (`GooseAgent`), the recorder's native watch roots and the session forker, so
+/// the resume arm can never disagree with the directory goose is launched
+/// against.
 fn goose_sessions_db_path(home: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        goose_appdata_dir(home)
-            .join("Block")
-            .join("goose")
-            .join("data")
-            .join("sessions")
-            .join("sessions.db")
-    }
-    #[cfg(not(windows))]
-    {
-        home.join(".local")
-            .join("share")
-            .join("goose")
-            .join("sessions")
-            .join("sessions.db")
-    }
+    ah_core::agent_paths::goose_sessions_db_path(home)
 }
 
 /// The roaming `APPDATA` directory inside an isolated `home` (Windows only).
