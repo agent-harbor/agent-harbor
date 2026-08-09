@@ -23,6 +23,7 @@ use std::time::Duration;
 use ah_cli::server::in_vm_local_services::InVmLocalServices;
 use ah_cli::server::pull_rpc_dispatcher::{LocalServices, dispatch};
 use ah_executor_control_proto::{PullRpcRequest, PullRpcResponse};
+use ah_local_db::DEFAULT_TENANT_ID;
 use ah_rest_server::executor_presence::PresenceConfig;
 use ah_rest_server::executor_routing::{
     ExecutorPullClient, ExecutorSessionRouter, PullClientError, StaticExecutorRouter,
@@ -76,7 +77,12 @@ async fn spawn_server(
     let client: Arc<dyn ExecutorPullClient> = Arc::new(InProcessPullClient { services });
     let router = Arc::new(StaticExecutorRouter::new());
     router
-        .set_executor_route(route_key.to_string(), executor_id.to_string(), client)
+        .set_executor_route_with_tenant(
+            route_key.to_string(),
+            executor_id.to_string(),
+            DEFAULT_TENANT_ID,
+            client,
+        )
         .await;
     state.executor_session_router = Some(router as Arc<dyn ExecutorSessionRouter>);
 
@@ -126,30 +132,23 @@ fn git(cwd: &std::path::Path, args: &[&str]) {
     );
 }
 
-fn git_available() -> bool {
-    std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sc21_branch_file_read_and_write_forward_to_in_vm_services() {
-    if !git_available() {
-        // `disallowed_methods` forbids `eprintln!` in production paths;
-        // this is a test-only skip hint (same convention as
-        // sc9_session_diff_forwarding.rs).
-        #[allow(clippy::disallowed_methods)]
-        {
-            eprintln!("skipping sc21_branch_file_forwarding: git not on PATH");
-        }
-        return;
-    }
-
     // ----- A real git repo with a task branch carrying a file. -----
     let tmp = tempfile::tempdir().expect("tmp");
     let cwd = tmp.path().to_path_buf();
+    let log_dir = std::path::PathBuf::from("target/test-logs/sc21-branch-file-forwarding");
+    std::fs::create_dir_all(&log_dir).expect("create SC21 test log directory");
+    let log_path = log_dir.join(format!(
+        "sc21-branch-file-forwarding-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos()
+    ));
+    std::fs::write(&log_path, format!("workspace={}\n", cwd.display()))
+        .expect("create unique SC21 test log");
     git(&cwd, &["init", "-q"]);
     git(&cwd, &["config", "user.email", "sc21@test"]);
     git(&cwd, &["config", "user.name", "SC21 Test"]);
@@ -181,13 +180,15 @@ async fn sc21_branch_file_read_and_write_forward_to_in_vm_services() {
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::OK,
-        "router → in-VM read_branch_file must succeed"
+        "router → in-VM read_branch_file must succeed; log={}",
+        log_path.display()
     );
     let body = resp.bytes().await.expect("read body");
     assert_eq!(
         body.as_ref(),
         b"branch-content\n",
-        "read_branch_file must return the committed file content"
+        "read_branch_file must return the committed file content; log={}",
+        log_path.display()
     );
 
     // ----- write_branch_file: PUT a new file, then read it back. -----
@@ -200,8 +201,9 @@ async fn sc21_branch_file_read_and_write_forward_to_in_vm_services() {
         .expect("PUT branch file");
     assert!(
         resp.status().is_success(),
-        "router → in-VM write_branch_file must succeed; got {}",
-        resp.status()
+        "router → in-VM write_branch_file must succeed; got {}; log={}",
+        resp.status(),
+        log_path.display()
     );
 
     // The write committed on the branch — reading it back through the
@@ -214,7 +216,27 @@ async fn sc21_branch_file_read_and_write_forward_to_in_vm_services() {
         .send()
         .await
         .expect("GET written file");
-    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::OK,
+        "written file must remain readable through the routed branch; log={}",
+        log_path.display()
+    );
     let body = resp.bytes().await.expect("read body");
-    assert_eq!(body.as_ref(), b"written-by-test\n");
+    assert_eq!(
+        body.as_ref(),
+        b"written-by-test\n",
+        "routed write/read bytes must round-trip exactly; log={}",
+        log_path.display()
+    );
+    std::fs::write(
+        &log_path,
+        format!(
+            "workspace={}\nbranch_id={branch_id}\nread_bytes={}\nwritten_bytes={}\n",
+            cwd.display(),
+            b"branch-content\n".len(),
+            b"written-by-test\n".len()
+        ),
+    )
+    .expect("finalize SC21 test log");
 }
