@@ -3927,7 +3927,6 @@ mod fuse {
     ///
     /// Returns the buffer with the response written over the request.
     fn control_ioctl_exchange(control_path: &Path, mut frame: Vec<u8>) -> Result<Vec<u8>> {
-        let buffer_len = frame.len();
         let file = OpenOptions::new().read(true).write(true).open(control_path).map_err(|err| {
             Error::provider(format!(
                 "failed to open AgentFS control file {}: {}",
@@ -3950,6 +3949,7 @@ mod fuse {
 
         #[cfg(target_os = "windows")]
         let result = {
+            let buffer_len = frame.len();
             let mut bytes_returned = 0u32;
             let ok = unsafe {
                 DeviceIoControl(
