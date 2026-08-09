@@ -32,6 +32,15 @@ const EVIDENCE_SCHEMA: &str = "agent-harbor.legacy-bridge-evidence.v1";
 // product/platform catalog.
 const LEGACY_BRIDGE_PRODUCT_REF: &str = "61d73a7ae69438890930731ffc0bfa55bd196d15";
 const LEGACY_BRIDGE_PLATFORM_REF: &str = "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3";
+const ACCESS_POINT_PRE_CUTOVER_PROBES: &[&str] =
+    &["artifact-identity", "connect-existing", "health"];
+const EXECUTOR_GATEWAY_PRE_CUTOVER_PROBES: &[&str] = &[
+    "artifact-identity",
+    "connect-existing",
+    "health",
+    "quic-authorized",
+    "quic-cross-org-denied",
+];
 const MAX_DOCUMENT_BYTES: u64 = 1024 * 1024;
 // RFC 8785 consumes the I-JSON number domain. The rollout schema intentionally
 // permits only integers, so bounding them to the exactly interoperable IEEE-754
@@ -226,9 +235,9 @@ fn validate_rollout(
         if !safe_identifier(&process.node)
             || !safe_identifier(&process.process_identity)
             || !exact_lower_hex(&process.artifact_sha256, 64)
-            || required_probes.is_empty()
             || required_probes.len() != process.required_probes.len()
             || !required_probes.iter().all(|probe| safe_identifier(probe))
+            || required_probes != exact_pre_cutover_probes(process.role)
             || !authorized_identities.insert(process.process_identity.as_str())
             || authorized.insert(ProcessKey::from(process), process).is_some()
         {
@@ -287,6 +296,22 @@ fn exact_production_topology<'a>(processes: impl Iterator<Item = &'a ProcessKey>
         ),
     ]);
     actual == expected
+}
+
+/// The old fleet cannot prove the signed-context policy before that policy is
+/// installed. Keep the admissible pre-cutover observations in the binary so an
+/// authorization document cannot turn a circular, self-authorizing
+/// `signed-org-context` claim into a migration prerequisite. The signed policy
+/// probe is retained separately after commit by a restricted external database
+/// client.
+fn exact_pre_cutover_probes(role: LegacyBridgeRole) -> BTreeSet<&'static str> {
+    match role {
+        LegacyBridgeRole::AccessPoint => ACCESS_POINT_PRE_CUTOVER_PROBES,
+        LegacyBridgeRole::ExecutorGateway => EXECUTOR_GATEWAY_PRE_CUTOVER_PROBES,
+    }
+    .iter()
+    .copied()
+    .collect()
 }
 
 fn exact_lower_hex(value: &str, length: usize) -> bool {
@@ -622,14 +647,14 @@ mod tests {
                 "access-point",
                 "access-point-001@61d73",
                 '1',
-                &["connect-existing", "health", "signed-org-context"],
+                &["artifact-identity", "connect-existing", "health"],
             ),
             process(
                 "agent-harbor-prod-002",
                 "access-point",
                 "access-point-002@61d73",
                 '2',
-                &["connect-existing", "health", "signed-org-context"],
+                &["artifact-identity", "connect-existing", "health"],
             ),
             process(
                 "agent-harbor-prod-gateway-001",
@@ -637,10 +662,11 @@ mod tests {
                 "executor-gateway-001@61d73",
                 '3',
                 &[
+                    "artifact-identity",
+                    "connect-existing",
                     "health",
                     "quic-authorized",
                     "quic-cross-org-denied",
-                    "signed-org-context",
                 ],
             ),
             process(
@@ -649,10 +675,11 @@ mod tests {
                 "executor-gateway-002@61d73",
                 '4',
                 &[
+                    "artifact-identity",
+                    "connect-existing",
                     "health",
                     "quic-authorized",
                     "quic-cross-org-denied",
-                    "signed-org-context",
                 ],
             ),
         ]
@@ -923,6 +950,7 @@ mod tests {
             "legacy",
             "false-probe",
             "missing-probe",
+            "circular-signed-context-probe",
         ] {
             let (_, mut evidence) = documents();
             match mutation {
@@ -949,6 +977,10 @@ mod tests {
                         .unwrap()
                         .remove("health");
                 }
+                "circular-signed-context-probe" => {
+                    evidence["payload"]["processes"][0]["probes"]["signed-org-context"] =
+                        Value::Bool(true);
+                }
                 _ => unreachable!(),
             }
             // Authorize the mutated payload digest while retaining independent
@@ -957,7 +989,19 @@ mod tests {
             let (authorization, evidence) = seal(authorization.clone(), evidence);
             assert_refused(authorization, evidence);
         }
-        log.record("self-asserted authority, stale evidence, legacy count, and probes refused");
+
+        let (mut authorization, mut evidence) = documents();
+        authorization["authorization"]["processes"][0]["required_probes"]
+            .as_array_mut()
+            .unwrap()
+            .push(Value::String("signed-org-context".to_string()));
+        evidence["payload"]["processes"][0]["probes"]["signed-org-context"] = Value::Bool(true);
+        let (authorization, evidence) = seal(authorization, evidence);
+        assert_refused(authorization, evidence);
+
+        log.record(
+            "self-asserted authority, stale evidence, legacy count, circular signed-context, and probes refused",
+        );
     }
 
     #[test]

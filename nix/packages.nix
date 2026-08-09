@@ -1458,6 +1458,13 @@
         };
       };
 
+      ahpr-m01-legacy-signed-context-bridge = import ./legacy-signed-context-bridge.nix {
+        inherit pkgs;
+        legacyProductSource = inputs.ahpr-legacy-product;
+        legacyPlatformSource = inputs.ahpr-legacy-platform;
+        currentMigrator = ah-migrate-binary;
+      };
+
       # Build the hosted commercial access-point binary from the platform crate
       # overlaid into the generated product workspace at
       # platform/crates/ah-platform-access-point. This is the production hosted
@@ -2010,6 +2017,7 @@
           test -x "${ah-migrate-binary}/bin/ah-migrate"
           touch "$out"
         '';
+        ahpr-m01-legacy-signed-context-bridge = ahpr-m01-legacy-signed-context-bridge.check;
       };
 
       packages = {
@@ -2081,6 +2089,7 @@
         # M8: REST API server for production deployments
         ah-rest-server = ah-rest-server-binary;
         ah-migrate = ah-migrate-binary;
+        ahpr-m01-legacy-signed-context-bridge = ahpr-m01-legacy-signed-context-bridge.package;
         # Hosted commercial access point for managed Agent Harbor deployments
         ah-platform-access-point = ah-platform-access-point-binary;
         # M14: Admin Dashboard Backend API for tenant management

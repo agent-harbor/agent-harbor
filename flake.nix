@@ -166,6 +166,22 @@
       flake = false;
     };
 
+    # AHPR-M01's rollback bridge is deliberately built by the exact historical
+    # flake rather than rebuilding historical sources with today's dependency
+    # graph.  Keep it as a source input so its already-reviewed internal
+    # flake.lock remains the build graph instead of copying that entire graph
+    # into the current lock.  A second, independently locked platform source
+    # cross-checks the historical flake's own platform lock, so both repository
+    # identities and NAR contents are visible to the outer rollout contract.
+    ahpr-legacy-product = {
+      url = "github:agent-harbor/agent-harbor/61d73a7ae69438890930731ffc0bfa55bd196d15";
+      flake = false;
+    };
+    ahpr-legacy-platform = {
+      url = "github:agent-harbor/platform/3536c2efdbb97a6530ec2e6a2b127303c17a6bd3";
+      flake = false;
+    };
+
     # Linux package bundlers for generating .deb, .rpm, and AppImage packages
     # from Nix derivations. Used via `nix bundle --bundler` CLI commands.
     # See: https://github.com/NixOS/bundlers
