@@ -2261,6 +2261,101 @@ async fn test_image_gc_session_store_checker_protects_active_and_resumable_artif
 }
 
 #[tokio::test]
+async fn test_image_gc_atomic_claim_closes_stale_in_use_check_race() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let session_store = SessionStore::new(db.pool(), &tenant);
+    let starting_point_id = "sp-image-atomic-gc-claim";
+    let repo = "https://github.com/test/atomic-gc-claim.git";
+
+    store
+        .insert(&image_fixture_params(ImageFixtureParams {
+            id: starting_point_id,
+            repo_url: repo,
+            commit: "commit-atomic-gc-claim",
+            provider: "mock-local-vm",
+            reference: "local-image-atomic-gc-claim",
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(4096),
+            logical_size_bytes: Some(8192),
+            cloud_cost_micros: None,
+        }))
+        .await
+        .unwrap();
+    backdate_created_at(&store, starting_point_id, 90).await;
+    let record = store.get(starting_point_id).await.unwrap().unwrap();
+    let artifact: StartingPointArtifact =
+        serde_json::from_str(record.artifact_json.as_deref().unwrap()).unwrap();
+
+    test_insert_minimal_session_row(
+        db.pool(),
+        "session-image-atomic-gc-claim",
+        tenant.org_id().as_str(),
+    )
+    .await
+    .unwrap();
+    let mut session = session_store.get("session-image-atomic-gc-claim").await.unwrap().unwrap();
+    session.status = "provisioning".to_string();
+    session.base_snapshot_id = Some(starting_point_id.to_string());
+    session.starting_point_artifact_identity = Some(artifact.id.as_str().to_string());
+    session_store.update(&session).await.unwrap();
+
+    let backend = MockImageGcBackend::default();
+    backend.seed_from_record(&record);
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: u64::MAX,
+        per_repo_quota_bytes: u64::MAX,
+        known_repos: vec![],
+        dry_run: false,
+    };
+
+    // Simulate a GC process whose preliminary checker result became stale
+    // immediately before the launch persisted its provisioning session.
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &backend,
+    )
+    .await
+    .unwrap();
+    let log_path = write_m65_log(
+        "test_image_gc_atomic_claim_closes_stale_in_use_check_race",
+        format!(
+            "result={result:#?}\nrecord={:?}\ndeleted={:?}\n",
+            store.get(starting_point_id).await.unwrap(),
+            backend.deleted_refs()
+        ),
+    );
+
+    assert!(
+        store.get(starting_point_id).await.unwrap().is_some(),
+        "the transactional claim must preserve the record despite a stale checker result; log={}",
+        log_path.display()
+    );
+    assert!(
+        backend.has_image("local-image-atomic-gc-claim"),
+        "the provider image must not be touched after the transactional claim loses; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        backend.deleted_refs(),
+        Vec::<String>::new(),
+        "the provider backend must receive no deletion request; log={}",
+        log_path.display()
+    );
+    assert!(
+        result.skipped_in_use.contains(&starting_point_id.to_string()),
+        "the atomic claim loss must be reported as in use; log={}",
+        log_path.display()
+    );
+}
+
+#[tokio::test]
 async fn test_image_gc_reclaims_stale_cloud_images() {
     let db = Database::open_in_memory().await.unwrap();
     let tenant = TenantContext::default();

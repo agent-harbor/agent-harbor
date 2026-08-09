@@ -37,8 +37,9 @@
 //!
 //! `spec.vm_name` is the project image's OCI reference (e.g.
 //! `ah-linux-debian-12-agent-harbor:latest`). The env var
-//! `AH_DEVCONTAINER_IMAGE_OVERRIDE` overrides it per-deployment, the
-//! same way `AH_VM_BASE_IMAGE` overrides for the VM launcher.
+//! `AH_DEVCONTAINER_IMAGE_OVERRIDE` overrides it only for legacy unattributed
+//! launches. Server-validated starting-point launches keep the selected image
+//! so recorded provenance remains truthful.
 //!
 //! # Failure modes
 //!
@@ -147,8 +148,14 @@ impl DevcontainerSessionLauncher {
     /// unit tests can assert on the argv shape without invoking the
     /// container runtime.
     pub fn build_run_argv(&self, spec: &VmLaunchSpec, env_b64: &str) -> Vec<String> {
-        let image = std::env::var("AH_DEVCONTAINER_IMAGE_OVERRIDE")
-            .unwrap_or_else(|_| spec.vm_name.clone());
+        let image = if spec.starting_point_selection.is_some() {
+            spec.vm_name.clone()
+        } else {
+            std::env::var("AH_DEVCONTAINER_IMAGE_OVERRIDE")
+                .ok()
+                .filter(|image| !image.trim().is_empty())
+                .unwrap_or_else(|| spec.vm_name.clone())
+        };
         let container_name = container_name_for_spec(spec);
 
         // `--network host` lets the in-container enrollment-daemon
@@ -567,6 +574,7 @@ fn is_missing_container_error(stderr: &str) -> bool {
 mod tests {
     use super::*;
     use ah_cloud_bootstrap::SCHEMA_VERSION;
+    use std::io::Write as _;
     // `fs` and `PathBuf` are only consumed from the `#[cfg(unix)]` tests below
     // (fake-runtime script installation, argv capture files); gate the imports
     // to match.
@@ -583,6 +591,7 @@ mod tests {
             vm_name: "ah-linux-debian-12-test:latest".to_string(),
             allow_kvm: None,
             base_image: None,
+            starting_point_selection: None,
             cpus: None,
             memory_mb: None,
             disk_gb: None,
@@ -595,6 +604,65 @@ mod tests {
             project_id: Some("project-x".to_string()),
             runtime_env: std::collections::BTreeMap::new(),
         }
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        old: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let old = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(value) = self.old.as_deref() {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn validated_starting_point_image_ignores_devcontainer_override() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-devcontainer-launcher-validated-image-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create unique test log");
+        writeln!(log, "checking validated image override protection")
+            .expect("write unique test log");
+        let _override = EnvGuard::set(
+            "AH_DEVCONTAINER_IMAGE_OVERRIDE",
+            "attacker-controlled-override:latest",
+        );
+        let mut spec = sample_spec();
+        spec.starting_point_selection =
+            Some(ah_rest_api_contract::StartingPointSelection::image_backed(
+                "sp-validated",
+                "sp-artifact-sha256-validated",
+                None,
+            ));
+
+        let launcher = DevcontainerSessionLauncher::with_runtime("docker");
+        let argv = launcher.build_run_argv(&spec, "BASE64_BLOB");
+        assert!(
+            argv.iter().any(|arg| arg == &spec.vm_name),
+            "validated OCI image must be launched; log={}; argv={argv:?}",
+            log_path.display()
+        );
+        assert!(
+            !argv.iter().any(|arg| arg == "attacker-controlled-override:latest"),
+            "deployment override must not falsify provenance; log={}; argv={argv:?}",
+            log_path.display()
+        );
     }
 
     /// SC10: the launcher refuses to launch when handed a non-

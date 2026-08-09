@@ -533,11 +533,22 @@ export type SessionStatus =
  */
 export type StartingPointSelectionKind = 'image-backed' | 'filesystem';
 
+/** Outcome reported by launch-time Layer-4 materialization. */
+export type StartingPointBuildStatus = 'built' | 'cache-hit';
+
+/** Build metadata retained when a session launch materializes its artifact. */
+export interface StartingPointBuildMetadata {
+  /** Whether a new image was built or an exact cache key was reused. */
+  status: StartingPointBuildStatus;
+  /** Deterministic recipe/source/parent key used for Layer-4 reuse. */
+  materializationKey?: string;
+}
+
 /**
  * First-class starting-point selection metadata for a session.
  *
- * This mirrors metadata already persisted on sessions and intentionally avoids
- * provider-native runtime launch details that are not available yet.
+ * This mirrors metadata persisted on sessions while avoiding provider
+ * credentials and mutable runtime launch details.
  */
 export interface StartingPointSelection {
   /** Whether the selected starting point was image-backed or filesystem-backed. */
@@ -548,6 +559,8 @@ export interface StartingPointSelection {
   selectedArtifactIdentity?: string;
   /** Human-readable fallback reason, when image-backed resolution fell back. */
   fallbackReason?: string;
+  /** Materializer outcome for artifacts resolved while launching the session. */
+  build?: StartingPointBuildMetadata;
 }
 
 export type StartingPointArtifactKind =

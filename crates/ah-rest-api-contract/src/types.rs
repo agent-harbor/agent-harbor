@@ -297,12 +297,12 @@ impl From<ah_domain_types::TaskState> for SessionStatus {
     }
 }
 
-/// Derivable starting-point selection metadata for a session.
+/// Starting-point selection metadata for a session.
 ///
 /// This lets clients understand the selected starting point without decoding
-/// the legacy `baseSnapshot` reference. It intentionally includes only
-/// selection metadata that is already persisted on sessions; runtime/provider
-/// launch details are not populated until provider-native launches exist.
+/// the legacy `baseSnapshot` reference. Image-backed launch paths also retain
+/// the materializer outcome needed to distinguish a new build from an exact
+/// cache hit without exposing provider credentials or mutable runtime state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -317,6 +317,32 @@ pub struct StartingPointSelection {
     /// Human-readable reason why resolution fell back from an image artifact.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub fallback_reason: Option<String>,
+    /// Build result when this session launch materialized the selected
+    /// image-backed artifact. Existing-artifact selections leave this unset.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub build: Option<StartingPointBuildMetadata>,
+}
+
+/// Build metadata retained when launch-time starting-point resolution creates
+/// or validates an image-backed Layer-4 artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct StartingPointBuildMetadata {
+    /// Whether the materializer built a new image or reused its exact cache key.
+    pub status: StartingPointBuildStatus,
+    /// Deterministic recipe/source/parent key used for Layer-4 reuse.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub materialization_key: Option<String>,
+}
+
+/// Outcome reported by the Layer-4 materializer used during session launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum StartingPointBuildStatus {
+    Built,
+    CacheHit,
 }
 
 /// Starting-point selection mode.
@@ -340,6 +366,7 @@ impl StartingPointSelection {
             selected_artifact_identity: Some(selected_artifact_identity.into())
                 .filter(|identity| !identity.is_empty()),
             fallback_reason,
+            build: None,
         }
     }
 
@@ -354,7 +381,14 @@ impl StartingPointSelection {
             selected_artifact_identity: selected_artifact_identity
                 .filter(|identity| !identity.is_empty()),
             fallback_reason,
+            build: None,
         }
+    }
+
+    /// Attach materialization metadata to an image-backed selection.
+    pub fn with_build(mut self, build: StartingPointBuildMetadata) -> Self {
+        self.build = Some(build);
+        self
     }
 }
 

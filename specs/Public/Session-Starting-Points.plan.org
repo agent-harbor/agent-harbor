@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Reconcile M0-M55 against current implementation; implement image-backed starting-point artifact model, branch maintenance loop, and remote project-session selector boundaries
-  :last_updated: 2026-07-04
+  :next_steps: Finish M64 cloud image builders/launchers, legacy cross-environment dirty handoff, and live multi-agent provider validation
+  :last_updated: 2026-08-10
   :current_milestone: M64
   :milestone_count: 68
   :END:
@@ -3728,6 +3728,7 @@
        - Completed: default REST task-launch dependencies now share the DB-backed branch-maintenance service with branch-maintenance endpoints for launch-time clean/auto build-on-miss when the configured database path is shareable by the `ah vm starting-point` child process (file-backed SQLite or Postgres). The default launch path uses the conservative local command-backed bridge for devcontainer/OCI and local-VM/local-vm-image builds, and deliberately leaves the launch-time service absent for `:memory:` / unshareable in-memory databases.
        - Completed: default REST/server branch-maintenance dependencies now use a tenant-scoped DB-backed Layer-4 artifact catalog over the starting-point store when a database is available. Refresh/status paths can find active image-backed Layer-4 artifacts by repo, ref, artifact kind, execution environment, architecture, and resolved commit before building.
        - Completed: DB-backed REST branch maintenance now wires a conservative local command-backed Layer-4 builder for local project checkouts. It invokes the current `ah vm starting-point --json --clean --ref <resolved_commit>` recipe path for devcontainer/OCI and local-VM/local-vm-image targets, passes only allowlisted backend names plus the configured starting-point DB URL, parses structured artifact/build JSON, and fails closed for remote repos, unsupported targets, unshareable in-memory DBs, command failures, or unusable JSON. The DB catalog also matches documented local backend aliases such as `qemu-linux` to the CLI-recorded backend id `qemu`.
+       - Completed: the legacy `ah agent start` path used by `ah review` now selects compatible DB-backed Layer-4 devcontainer/OCI and local-VM images on default/auto/clean launches, materializes a clean Layer-4 artifact through the production `ah vm starting-point --json` recipe/store path on cache misses or stale local-VM images, and fails closed on catalog, availability-probe, materialization, or provenance-parse errors. It no longer launches an unprimed public/default image on a clean/auto miss.
        - Missing: richer native in-process Docker/QEMU builders, cloud-vm-image builders, and live E2E coverage remain outstanding.
      - [-] Make `--starting-point dirty` use source-only deltas when host and target environment differ
        - Partial: same-environment dirty image artifacts can be selected; when no compatible dirty image exists but a source-matching dirty image exists for another execution environment, REST now uses the injected source-only delta launch path when a nearest compatible clean target-runtime ancestor, provider-native launcher, and delta applier are available, and otherwise fails closed with an explicit reason instead of silently falling back to a filesystem dirty selector.
@@ -3755,15 +3756,17 @@
        - Partial: legacy `ah agent start` now uses the shared starting-point selector grammar, so explicit `--starting-point auto`, `clean`, and `dirty` are forwarded as `auto:<repo>`, `clean:<repo>`, and `dirty:<repo>` instead of dropping `auto` or collapsing modes to bare tokens. `--from-snapshot` remains exact pass-through and has priority.
        - Partial: `ah agent workspace prepare` decodes repository-qualified selectors while preserving legacy bare `clean`/`dirty` compatibility; explicit `auto:<repo>` keeps previous local workspace-preparation behavior until a concrete filesystem starting point is selected.
        - Completed: a shared local-db Layer-4 image artifact selector now matches active records by source commit/ref, runtime artifact kind, execution-environment kind, artifact recency, and deterministic id tie-break.
-       - Partial: legacy `ah agent start --sandbox-type devcontainer --starting-point auto|clean|dirty` now queries the starting-point artifact store for a compatible Layer-4 devcontainer OCI image before falling back; auto misses keep the requested/base image without materializing, and clean/dirty misses continue to materialize as before.
-       - Partial: legacy `ah agent start --sandbox-type vm --starting-point auto|clean|dirty` now queries the starting-point artifact store for a compatible Layer-4 local VM image when no existing `--vm-name` is selected; auto misses keep the default base image without materializing, clean/dirty misses continue to materialize as before, and the existing `--vm-name` conflict for clean/dirty remains.
+       - Completed: legacy `ah agent start --sandbox-type devcontainer` default/auto/clean launches query compatible Layer-4 OCI artifacts first and materialize a clean artifact on a miss. Dirty launches retain their existing DB-backed recipe materialization/cache-validation path. Selection and materialization failures propagate instead of falling back to the requested/public base image.
+       - Completed: legacy `ah agent start --sandbox-type vm` default/auto/clean launches query compatible Layer-4 local-VM artifacts when no existing `--vm-name` is selected; misses and stale image records materialize a clean artifact. Dirty launches retain their existing DB-backed recipe materialization/cache-validation path, and every temporary-VM creation requires a resolved Layer-4 image instead of retaining the old `default` image escape hatch. The existing named-VM conflict for clean/dirty remains unchanged.
        - Completed: legacy `ah agent start --sandbox-type devcontainer|vm --starting-point <id>` now resolves compatible exact image-backed Layer-4 IDs to provider-native image references and fails closed for missing, inactive, non-image, missing-provider-ref, or runtime-incompatible records without materializing.
-       - Missing: provider-native remote REST handoff/dispatch remains implemented at the REST executor seam rather than the legacy CLI resolver; cross-environment dirty source-only delta is not attempted by the legacy CLI resolver.
+       - Completed: the real legacy VM/devcontainer REST launch request now carries the selected starting-point ID, immutable artifact identity, fallback reason, and launch-time build/cache-hit metadata. The server validates image-backed provenance before provisioning and persists it as both the compatibility `baseSnapshot` and first-class `startingPointSelection` session metadata for CLI/REST/WebUI inspection.
+       - Missing: cross-environment dirty source-only delta remains implemented only at the REST executor seam and is not attempted by the legacy CLI resolver.
      - [-] Expose selected artifact id and fallback reason in logs, REST, and session metadata
        - Partial: selected artifact ids are exposed as `baseSnapshot.contentId` for image-backed selections and in structured logs/errors.
        - Partial: fallback reasons are persisted on sessions and exposed as the optional `startingPointFallbackReason` REST/session metadata field.
        - Completed: REST `Session` and `TaskSessionInfo` now expose optional first-class `startingPointSelection` metadata with `kind`, `startingPointId`, `selectedArtifactIdentity`, and `fallbackReason`, so clients no longer need to decode `baseSnapshot` to read the selected starting point.
        - Completed: DB-backed sessions restore `startingPointSelection` from persisted `base_snapshot_id`, `starting_point_selection_kind`, `starting_point_artifact_identity`, and `starting_point_fallback_reason` after a cold `DatabaseSessionStore` read; the durable selection-kind discriminator preserves filesystem starting points with no artifact/fallback metadata without confusing ordinary AgentFS snapshots for starting-point selections. Task-session list projections and standalone WebUI Task Details DAG conversion preserve the field.
+       - Completed: `startingPointSelection.build` now preserves whether legacy launch-time Layer-4 materialization built a new image or reused an exact cache key plus the deterministic materialization key. The VM-session REST handler persists this richer metadata through the session runtime envelope, cold reload accepts it only when it matches the canonical dedicated starting-point columns, and the generated OpenAPI/TypeScript client contract exposes it.
        - Partial: concrete devcontainer/OCI provider-native launches now return a target REST URL and image workspace identity for remote REST handoff. Richer runtime-specific success metadata and non-devcontainer image launch metadata remain outstanding.
      - [ ] Ensure multi-agent tasks share one built artifact and branch into isolated writable workspaces
        - Partial: multiple sessions querying the same existing artifact will select the same artifact id.
@@ -4023,11 +4026,18 @@
        verification: `just test-rust-single database_store_persists_starting_point_fallback_reason_to_rest_session` passed 1 test, 0 ignored.
 
      - test_name: database_store_round_trips_starting_point_selection_to_rest_session_after_cold_reload
-       description: Image-backed starting-point metadata round-trips through the local DB, cold reloads through `DatabaseSessionStore`, and serializes to REST `Session` JSON as `startingPointSelection` while preserving `baseSnapshot.contentId` and `startingPointFallbackReason`.
+       description: Image-backed starting-point metadata, including launch-time build outcome and materialization key, round-trips through the local DB, cold reloads through `DatabaseSessionStore`, and serializes to REST `Session` JSON as `startingPointSelection` while preserving canonical `baseSnapshot.contentId` and `startingPointFallbackReason` columns.
        test_type: integration
        mocks: in-memory database
        status: passed
-       verification: `just test-rust-single database_store_round_trips_starting_point_selection_to_rest_session_after_cold_reload` passed 1 test, 0 ignored.
+       verification: `just test-rust-package ah-rest-server database_store_round_trips_starting_point_selection_to_rest_session_after_cold_reload` passed 1 test, 0 failed, 0 ignored.
+
+     - test_name: persisted_starting_point_build_is_discarded_when_canonical_identity_differs
+       description: Cold reload refuses build metadata from a stale runtime envelope when its artifact identity does not match the canonical dedicated session columns.
+       test_type: unit/model persistence guard
+       mocks: deterministic session metadata
+       status: passed
+       verification: `just test-rust-package ah-rest-server persisted_starting_point_build_is_discarded_when_canonical_identity_differs` passed 1 test, 0 failed, 0 ignored.
 
      - test_name: database_store_round_trips_filesystem_starting_point_selection_after_cold_reload
        description: Filesystem starting-point metadata with no artifact identity and no fallback reason cold-reloads through `DatabaseSessionStore` without losing `baseSnapshot.kind = starting-point` or `startingPointSelection.kind = filesystem`.
@@ -4044,14 +4054,14 @@
        verification: `just test-rust-single task_session_info_serializes_starting_point_selection_metadata` passed 1 test, 0 ignored.
 
      - test_name: test_generated_openapi_output_validates_current_contract_types
-       description: Generated OpenAPI output includes `StartingPointSelection` / `StartingPointSelectionKind` and matches the committed public OpenAPI JSON after regenerating the schema.
+       description: Generated OpenAPI output includes `StartingPointSelection`, `StartingPointSelectionKind`, `StartingPointBuildMetadata`, and `StartingPointBuildStatus`, and matches the committed public OpenAPI JSON after regenerating the schema.
        test_type: contract/schema
        mocks: none
        status: passed
-       verification: `just test-rust-single test_generated_openapi_output_validates_current_contract_types` passed 1 test, 0 ignored.
+       verification: `just test-rust-package ah-rest-api-contract test_generated_openapi_output_validates_current_contract_types` passed 1 test, 0 failed, 0 ignored; `just webui-build-libs` also passed with the updated TypeScript REST client declarations.
 
      - test_name: m64_rest_client_types_starting_point_selection
-       description: TypeScript REST client `Session` and `TaskSessionInfo` contract types expose `startingPointSelection` with kind, starting-point id, selected artifact identity, and fallback reason.
+       description: TypeScript REST client `Session` and `TaskSessionInfo` contract types expose `startingPointSelection` with kind, starting-point id, selected artifact identity, fallback reason, build/cache outcome, and materialization key.
        test_type: REST client unit/type-contract
        mocks: static contract fixtures
        status: passed
@@ -4148,21 +4158,21 @@
        test_type: unit
        mocks: injected legacy resolver selectors/materializer
        status: passed
-       verification: `CARGO_INCREMENTAL=0 just test-rust-package ah-cli starting_point` passed 93 matching tests, 0 failed.
+       verification: `just test-rust-package ah-cli starting_point` passed 126 matching tests, 0 failed, 0 ignored.
 
      - test_name: vm_specific_starting_point_uses_exact_layer4_image_without_vm_name / vm_specific_starting_point_failures_do_not_materialize
        description: Legacy remote VM exact IDs resolve to provider-native local VM image references when no `--vm-name` is selected and fail closed without materialization for missing, incompatible, non-image, or missing-provider-ref records.
        test_type: unit
        mocks: injected legacy resolver selectors/materializer
        status: passed
-       verification: `CARGO_INCREMENTAL=0 just test-rust-package ah-cli starting_point` passed 93 matching tests, 0 failed.
+       verification: `just test-rust-package ah-cli starting_point` passed 126 matching tests, 0 failed, 0 ignored.
 
      - test_name: devcontainer_dirty_starting_point_uses_existing_layer4_image / devcontainer_dirty_starting_point_no_match_materializes_launch_image / vm_dirty_starting_point_uses_existing_layer4_image_without_vm_name / vm_dirty_starting_point_no_match_materializes_temporary_vm_image / vm_dirty_starting_point_rejects_existing_vm_name_before_selection
        description: Legacy remote devcontainer/VM dirty starts select compatible same-runtime Layer-4 image artifacts before materialization, preserve dirty materialization fallback on misses, and keep the VM `--vm-name` conflict before selection/materialization.
        test_type: unit
        mocks: injected legacy resolver selectors/materializer
        status: passed
-       verification: `CARGO_INCREMENTAL=0 just test-rust-package ah-cli starting_point` passed 93 matching tests, 0 failed.
+       verification: `just test-rust-package ah-cli starting_point` passed 126 matching tests, 0 failed, 0 ignored.
 
      - test_name: workspace_starting_point_selector_decodes_encoded_modes
        description: `ah agent workspace prepare` decodes repository-qualified auto/clean selectors, preserves bare dirty compatibility, and treats specific IDs as non-mode selectors.
@@ -4177,6 +4187,53 @@
        mocks: none
        status: passed
        verification: `just test-rust-package ah-cli workspace_prepare_in_place_guard_allows_explicit_auto_only` passed 1 test, 0 ignored.
+
+     - test_name: devcontainer_default_starting_point_no_match_materializes_clean_image / vm_default_starting_point_no_match_materializes_clean_image
+       description: The omitted starting-point selector used by the default `ah review` to `ah agent start` delegation materializes a clean Layer-4 devcontainer or local-VM image on a compatible catalog miss and never reaches the old public/default-image fallback.
+       test_type: unit
+       mocks: injected catalog selector, availability probe, and materializer
+       status: passed
+       verification: `just test-rust-package ah-cli default_starting_point_no_match_materializes_clean_image` passed 2 tests, 0 failed, 0 ignored.
+
+     - test_name: materialized_starting_point_output_retains_artifact_and_build_metadata / materialized_starting_point_output_rejects_missing_or_unknown_provenance
+       description: Production `ah vm starting-point --json` output is converted into a typed launch image plus immutable starting-point/artifact/build metadata, while missing identities and unknown build outcomes fail closed.
+       test_type: unit
+       mocks: deterministic JSON output
+       status: passed
+       verification: `just test-rust-package ah-cli materialized_starting_point_output` passed 2 tests, 0 failed, 0 ignored.
+
+     - test_name: cli_thin_client_posts_to_rest_endpoint
+       description: The real VM-session thin client serializes selected starting-point identity, artifact identity, fallback reason, build/cache outcome, and materialization key through the production REST launch request.
+       test_type: CLI integration
+       mocks: deterministic local HTTP server
+       status: passed
+       verification: `just test-rust-package ah-cli cli_thin_client_posts_to_rest_endpoint` passed 1 test, 0 failed, 0 ignored.
+
+     - test_name: rest_endpoint_launches_vm_session / rest_endpoint_rejects_non_image_starting_point_provenance_before_launch
+       description: The live REST VM-session route persists selected Layer-4 provenance and build metadata for session inspection, and rejects non-image provenance before invoking its launcher.
+       test_type: REST integration
+       mocks: production local server with deterministic VM-session launcher and enrollment registry
+       status: passed
+       verification: `just test-rust-package ah-rest-server --test vm_session_launch` passed all 24 tests, 0 failed, 0 ignored.
+
+     Evidence run on 2026-08-10:
+      - The required first check,
+        `just test-rust-single db_selected_starting_point_without_immutable_identity_fails_closed`,
+        passed 1 test, 0 failed, 0 ignored.
+      - `just test-rust-package ah-cli starting_point` passed 126 tests,
+        0 failed, 0 ignored.
+      - `just test-rust-package ah-rest-server --test vm_session_launch`
+        passed 24 tests, 0 failed, 0 ignored.
+      - `just test-rust-package ah-rest-api-contract
+        test_generated_openapi_output_validates_current_contract_types`
+        passed 1 test, 0 failed, 0 ignored.
+      - `yarn test:run tests/types.test.ts` from `js-libs/rest-client`
+        passed 72 tests; the focused WebUI Task Details ViewModel suite and
+        `just webui-build-libs` also passed.
+      - The unchanged-final-code `just test-rust` baseline passed 21,510 root
+        workspace tests with 0 failures and 93 statically skipped tests, then
+        passed 496 platform workspace tests with 0 failures and 0 skipped.
+      - `just lint-rust` passed for the root and platform Rust workspaces.
 
      Evidence run on 2026-07-05:
       - `just test-rust-package ah-devcontainer container_name`
@@ -4286,6 +4343,8 @@
      - crates/ah-cli/src/task.rs
      - crates/ah-core/src/rest_task_manager.rs
      - crates/ah-cli/src/agent/start.rs
+     - crates/ah-cli/src/agent/vm_provisioning.rs
+     - crates/ah-cli/tests/cli_vm_session_launch.rs
      - crates/ah-cli/src/review/
      - crates/ah-rest-server/src/starting_point_image_launcher.rs
      - crates/ah-rest-server/src/devcontainer_image_launcher.rs
@@ -4300,6 +4359,8 @@
      - crates/ah-cli/src/vm/recipe.rs
      - crates/ah-rest-api-contract/src/types.rs
      - crates/ah-rest-server/src/models.rs
+     - crates/ah-rest-server/src/handlers/vm_sessions.rs
+     - crates/ah-rest-server/tests/vm_session_launch.rs
      - crates/ah-container-runtime/src/lifecycle.rs
      - crates/ah-container-runtime/src/docker.rs
      - crates/ah-devcontainer/src/manager.rs
@@ -4313,7 +4374,7 @@
     - Add live Docker/Podman E2E coverage for the devcontainer/OCI launcher; unit tests cover validation, launch construction, no-host-mount semantics, retention, and executor cleanup hooks without requiring a daemon.
     - Add durable restart/reconciler cleanup for successful remote-dispatch retained target launches. In-process monitoring now keeps the retained devcontainer/OCI launch alive after successful remote REST handoff and cleans it up once all returned remote session IDs become terminal. The REST task executor now performs a startup reconciliation pass over completed source-session delegation events, restarts missing remote REST handoff cleanup monitors for valid remote metadata, handles terminal empty-session handoffs as retryable cleanup monitors, and records a cleanup-completed delegation marker only after provider-native cleanup reports that it removed the launch. Deterministic devcontainer/OCI container names and registry-miss cleanup provide the provider-native removal primitive for a restarted process. Remaining work: live daemon restart/fault-injection coverage, crash-safe launch discovery outside the persisted delegation event stream, and equivalent launch cleanup reconciliation for non-devcontainer providers.
     - Wire cloud provider-native launchers to return real target REST access-point metadata and compatible workspace identities for remote handoffs; the REST executor dispatcher seam is wired, the devcontainer/OCI launcher now returns concrete REST handoff metadata, and the local-VM launcher can consume explicit metadata or bootstrap a missing-metadata REST access point through cloud-init plus SSH loopback tunneling with bounded live QEMU/KVM validation, including production REST-client target-task execution inside a live VM.
-    - Wire legacy `ah agent start` through the same resolver or retire the divergent resolver so `auto`, specific image-backed IDs, and artifact metadata behave consistently.
+    - Finish the legacy CLI's cross-environment dirty source-only delta handoff or retire that remaining resolver responsibility in favor of the REST executor. Default/auto/clean cache hits and misses, exact IDs, same-environment dirty materialization/cache validation, fail-closed errors, and persisted artifact/build provenance are now aligned for legacy `ah agent start` and its `ah review` caller.
     - Wire cloud provider-native launchers to expose target REST access metadata for `/api/v1/delta/apply`; the REST source-only delta client/applier path is implemented, devcontainer/OCI now has a concrete target URL path, and local-VM metadata-backed or deterministic SSH-tunneled handoff is implemented with live QEMU/KVM REST health validation but without live QEMU/KVM delta-apply validation.
     - Add richer provider-native successful launch metadata once concrete image-backed starting points can be materialized across all runtime families; current REST metadata for this slice covers selected artifact identity, target REST URL, and `/workspace` image workspace identity.
     - Add a live end-to-end multi-agent verification that proves one concrete build is shared and each agent receives an isolated provider-native writable workspace.

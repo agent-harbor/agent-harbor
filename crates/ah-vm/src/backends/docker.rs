@@ -410,7 +410,19 @@ impl VmOrchestrator for DockerOrchestrator {
     }
 
     fn image_digest(&self, image: &str) -> Result<String, VmError> {
-        let raw = self.run_ok(&["inspect", "--format", "{{.Id}}", image])?;
+        let args = ["inspect", "--format", "{{.Id}}", image];
+        let output = self.run(&args)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if docker_inspect_reports_missing_image(&stderr) {
+                return Err(VmError::NotFound(image.to_string()));
+            }
+            return Err(VmError::OperationFailed(format!(
+                "{} {:?} failed (status: {}): {stderr}",
+                self.runtime_bin, args, output.status
+            )));
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
             return Err(VmError::NotFound(image.to_string()));
@@ -441,6 +453,13 @@ impl VmOrchestrator for DockerOrchestrator {
         }
         Ok(size)
     }
+}
+
+fn docker_inspect_reports_missing_image(stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    stderr.contains("no such image")
+        || stderr.contains("no such object")
+        || stderr.contains("image not known")
 }
 
 fn parse_docker_size_field(raw: Option<&str>) -> Option<u64> {
@@ -511,5 +530,39 @@ mod tests {
         assert_eq!(orch.runtime_bin(), "podman");
         assert_eq!(orch.id(), "docker");
         assert_eq!(orch.name(), "Docker");
+    }
+
+    #[test]
+    fn classifies_missing_images_without_hiding_daemon_failures() {
+        let log_dir = tempfile::tempdir().expect("create unique docker classification log dir");
+        let log_path = log_dir.path().join("docker-image-error-classification.log");
+        let cases = [
+            ("Error: No such image: project:missing", true),
+            ("Error: No such object: sha256:missing", true),
+            ("Error: project:missing: image not known", true),
+            (
+                "Cannot connect to the Docker daemon at unix:///run/docker.sock",
+                false,
+            ),
+            ("request canceled while waiting for connection", false),
+        ];
+        std::fs::write(
+            &log_path,
+            cases
+                .iter()
+                .map(|(diagnostic, expected)| format!("{expected}\t{diagnostic}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write docker classification test log");
+
+        for (diagnostic, expected) in cases {
+            assert_eq!(
+                docker_inspect_reports_missing_image(diagnostic),
+                expected,
+                "unexpected classification for {diagnostic:?}; log={}",
+                log_path.display()
+            );
+        }
     }
 }

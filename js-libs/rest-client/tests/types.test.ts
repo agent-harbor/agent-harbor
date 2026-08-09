@@ -902,6 +902,10 @@ describe('test_typescript_types_match_rust_contract', () => {
       startingPointId: 'sp-m64-selected',
       selectedArtifactIdentity: 'sp-artifact-sha256-m64-selected',
       fallbackReason,
+      build: {
+        status: 'cache-hit',
+        materializationKey: 'materialization-m64-selected',
+      },
     };
     const session: Session = {
       id: 'session-123',
@@ -942,6 +946,10 @@ describe('test_typescript_types_match_rust_contract', () => {
       'sp-artifact-sha256-m64-selected',
     );
     expect(taskSession.startingPointSelection?.fallbackReason).toBe(fallbackReason);
+    expect(taskSession.startingPointSelection?.build).toEqual({
+      status: 'cache-hit',
+      materializationKey: 'materialization-m64-selected',
+    });
     expect(session.startingPointFallbackReason).toBe(fallbackReason);
     expect(taskSession.startingPointFallbackReason).toBe(fallbackReason);
     expect('startingPointSelection' in session).toBe(true);

@@ -8294,6 +8294,86 @@ impl StartingPointStore {
         Ok(())
     }
 
+    /// Atomically claim an active starting point for garbage collection.
+    ///
+    /// The transition is refused when an active or resumable session in the
+    /// same tenant references either this record ID or its immutable artifact
+    /// identity. GC must perform this transition before deleting provider
+    /// state: it serializes a concurrent launch's durable session insert
+    /// against artifact deletion, so exactly one side can proceed.
+    pub async fn claim_for_gc_if_not_in_use(&self, id: &str) -> crate::Result<Option<String>> {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string();
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE starting_points
+            SET status = 'tombstone', tombstoned_at = ?, updated_at = ?
+            WHERE id = ?
+              AND CAST(org_id AS TEXT) = ?
+              AND status = 'active'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM sessions
+                  WHERE CAST(sessions.org_id AS TEXT) = ?
+                    AND sessions.status IN (
+                        'queued', 'provisioning', 'running', 'pausing',
+                        'paused', 'resuming', 'stopping'
+                    )
+                    AND (
+                        sessions.base_snapshot_id = starting_points.id
+                        OR (
+                            starting_points.artifact_identity IS NOT NULL
+                            AND sessions.starting_point_artifact_identity =
+                                starting_points.artifact_identity
+                        )
+                    )
+              )
+            "#,
+        );
+        let result = sqlx::query(&sql)
+            .bind(&now)
+            .bind(&now)
+            .bind(id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok((result.rows_affected() == 1).then_some(now))
+    }
+
+    /// Restore an exact garbage-collection claim after provider deletion fails.
+    ///
+    /// The token is the tombstone timestamp returned by
+    /// [`Self::claim_for_gc_if_not_in_use`]. Matching both status and token
+    /// prevents a failed collector from resurrecting a row that another actor
+    /// subsequently changed.
+    pub async fn restore_gc_claim(&self, id: &str, claim_token: &str) -> crate::Result<bool> {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string();
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            UPDATE starting_points
+            SET status = 'active', tombstoned_at = NULL, updated_at = ?
+            WHERE id = ?
+              AND CAST(org_id AS TEXT) = ?
+              AND status = 'tombstone'
+              AND tombstoned_at = ?
+            "#,
+        );
+        let result = sqlx::query(&sql)
+            .bind(&now)
+            .bind(id)
+            .bind(self.tenant.org_id().as_str())
+            .bind(claim_token)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Purge tombstoned records older than the given retention period.
     ///
     /// Deletes all records in the current tenant where `status = 'tombstone'` and
@@ -8431,11 +8511,41 @@ impl StartingPointStore {
     /// Only active records (not tombstoned) are updated. If the record does
     /// not exist or is tombstoned, this is a no-op (0 rows affected).
     pub async fn record_usage(&self, id: &str) -> crate::Result<()> {
+        self.record_usage_matching_artifact(id, None).await?;
+        Ok(())
+    }
+
+    /// Record use only while the active row still carries the expected
+    /// immutable artifact identity.
+    ///
+    /// Launch paths use this compare-and-update form after validating the
+    /// complete starting-point record. A `false` result means the record was
+    /// removed, tombstoned, or replaced between validation and accounting, so
+    /// the caller must fail closed instead of launching with stale provenance.
+    pub async fn record_image_usage_if_matches(
+        &self,
+        id: &str,
+        artifact_identity: &str,
+    ) -> crate::Result<bool> {
+        self.record_usage_matching_artifact(id, Some(artifact_identity)).await
+    }
+
+    async fn record_usage_matching_artifact(
+        &self,
+        id: &str,
+        artifact_identity: Option<&str>,
+    ) -> crate::Result<bool> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let mut tx = self.begin_operation().await?;
+        let artifact_predicate = if artifact_identity.is_some() {
+            " AND artifact_identity = ?"
+        } else {
+            ""
+        };
         let sql = portable_conn(
             tx.as_mut(),
-            "UPDATE starting_points \
+            &format!(
+                "UPDATE starting_points \
              SET use_count = use_count + 1, \
                  last_used_at = ?, \
                  artifact_use_count = CASE \
@@ -8447,18 +8557,21 @@ impl StartingPointStore {
                      ELSE ? \
                  END, \
                  updated_at = ? \
-             WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status = 'active'",
+             WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status = 'active'{artifact_predicate}"
+            ),
         );
-        sqlx::query(&sql)
+        let mut query = sqlx::query(&sql)
             .bind(&now)
             .bind(&now)
             .bind(&now)
             .bind(id)
-            .bind(self.tenant.org_id().as_str())
-            .execute(tx.as_mut())
-            .await?;
+            .bind(self.tenant.org_id().as_str());
+        if let Some(artifact_identity) = artifact_identity {
+            query = query.bind(artifact_identity);
+        }
+        let result = query.execute(tx.as_mut()).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 }
 
@@ -8466,6 +8579,161 @@ impl StartingPointStore {
 mod starting_point_store_tests {
     use super::*;
     use crate::{Database, tenant::TenantContext};
+
+    #[tokio::test]
+    async fn image_usage_compare_and_update_rejects_stale_identity_and_tombstone() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-local-db-image-usage-compare-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&log_path, "starting image usage compare-and-update test\n")
+            .expect("create unique test log");
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+        let id = "sp-image-usage-compare";
+        let identity = "sp-artifact-sha256-image-usage-compare";
+        store
+            .insert(&CreateStartingPointParams {
+                id: Some(id.to_string()),
+                kind: "clean-build".to_string(),
+                repo_url: "https://example.invalid/image-usage.git".to_string(),
+                base_commit: "image-usage-commit".to_string(),
+                working_copy_patch: None,
+                storage_json: serde_json::json!({
+                    "type": "image-artifact",
+                    "layer": 4,
+                    "provider": "oci",
+                    "reference": "registry.test/image-usage:validated",
+                })
+                .to_string(),
+                disk_usage_bytes: 4096,
+                creation_duration_ms: 1,
+                artifact: Some(CreateStartingPointArtifactParams {
+                    artifact_json: serde_json::json!({
+                        "id": identity,
+                        "kind": "oci-image",
+                    })
+                    .to_string(),
+                    artifact_kind: "oci-image".to_string(),
+                    artifact_identity: identity.to_string(),
+                    parent_artifact_identity: None,
+                    recipe_cache_key: Some("image-usage-key".to_string()),
+                    resolved_source_commit: "image-usage-commit".to_string(),
+                    source_ref: Some("refs/heads/dev".to_string()),
+                    execution_environment_json: serde_json::json!({
+                        "kind": "devcontainer",
+                        "name": "docker",
+                    })
+                    .to_string(),
+                    architecture_json: serde_json::json!({
+                        "os": "linux",
+                        "arch": std::env::consts::ARCH,
+                    })
+                    .to_string(),
+                    provider_artifact_ref_json: serde_json::json!({
+                        "provider": "oci",
+                        "reference": "registry.test/image-usage:validated",
+                        "metadata": {},
+                    })
+                    .to_string(),
+                    artifact_size_bytes: 4096,
+                    artifact_build_duration_ms: 1,
+                    artifact_created_at: "2026-08-09T00:00:00Z".to_string(),
+                    artifact_last_used_at: None,
+                    artifact_use_count: 0,
+                    retention_class: "cache".to_string(),
+                }),
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            !store
+                .record_image_usage_if_matches(id, "stale-artifact-identity")
+                .await
+                .unwrap(),
+            "stale identity must not update usage; log={}",
+            log_path.display()
+        );
+        let unchanged = store.get(id).await.unwrap().unwrap();
+        assert_eq!(unchanged.use_count, 0, "log={}", log_path.display());
+        assert!(
+            store.record_image_usage_if_matches(id, identity).await.unwrap(),
+            "active matching identity must update usage; log={}",
+            log_path.display()
+        );
+        let used = store.get(id).await.unwrap().unwrap();
+        assert_eq!(used.use_count, 1, "log={}", log_path.display());
+        assert_eq!(
+            used.artifact_use_count,
+            Some(1),
+            "log={}",
+            log_path.display()
+        );
+
+        let session_id = "session-image-usage-compare";
+        test_insert_minimal_session_row(db.pool(), session_id, tenant_ctx.org_id().as_str())
+            .await
+            .unwrap();
+        let sessions = SessionStore::new(db.pool(), &tenant_ctx);
+        let mut session = sessions.get(session_id).await.unwrap().unwrap();
+        session.status = "provisioning".to_string();
+        session.base_snapshot_id = Some(id.to_string());
+        session.starting_point_artifact_identity = Some(identity.to_string());
+        sessions.update(&session).await.unwrap();
+
+        assert!(
+            store.claim_for_gc_if_not_in_use(id).await.unwrap().is_none(),
+            "an active session must win the atomic GC claim race; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            store.get(id).await.unwrap().unwrap().status,
+            "active",
+            "a refused GC claim must preserve the active record; log={}",
+            log_path.display()
+        );
+
+        session.status = "completed".to_string();
+        sessions.update(&session).await.unwrap();
+        let claim = store
+            .claim_for_gc_if_not_in_use(id)
+            .await
+            .unwrap()
+            .expect("GC must claim the record after its session becomes terminal");
+        assert!(
+            !claim.is_empty(),
+            "GC must claim the record after its session becomes terminal; log={}",
+            log_path.display()
+        );
+        assert!(
+            !store.restore_gc_claim(id, "stale-gc-claim-token").await.unwrap(),
+            "a stale collector must not restore another claim; log={}",
+            log_path.display()
+        );
+        assert!(
+            store.restore_gc_claim(id, &claim).await.unwrap(),
+            "the exact GC claim must be restorable after provider failure; log={}",
+            log_path.display()
+        );
+        let final_claim = store
+            .claim_for_gc_if_not_in_use(id)
+            .await
+            .unwrap()
+            .expect("restored active record must be claimable again");
+        assert_ne!(
+            final_claim,
+            "stale-gc-claim-token",
+            "claim tokens must identify the persisted tombstone; log={}",
+            log_path.display()
+        );
+        assert!(
+            !store.record_image_usage_if_matches(id, identity).await.unwrap(),
+            "tombstoned artifacts must not be launch-accounted; log={}",
+            log_path.display()
+        );
+    }
 
     #[tokio::test]
     async fn starting_point_artifact_insert_recovers_from_duplicate_primary_key_race() {

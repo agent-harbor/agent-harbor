@@ -92,6 +92,8 @@ export type {
   AppendContextFileRequest,
   // Session types
   SessionStatus,
+  StartingPointBuildMetadata,
+  StartingPointBuildStatus,
   StartingPointSelection,
   StartingPointSelectionKind,
   StartingPointArtifactKind,

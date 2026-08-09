@@ -30,9 +30,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::time::{Duration, Instant};
 
+use ah_domain_types::starting_point::{
+    StartingPointArtifactKind, StartingPointExecutionEnvironmentKind,
+};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::starting_point_selection::{
+    StartingPointRuntimeSelector, validate_exact_image_backed_layer4_record,
+};
 use ah_local_db::{
-    TaskId, TaskLaunchParamsRecord, TaskStore, TeamContext, TeamId, TenantContext, TenantId,
+    StartingPointStore, TaskId, TaskLaunchParamsRecord, TaskStore, TeamContext, TeamId,
+    TenantContext, TenantId,
 };
 use axum::{Extension, Json, extract::State, http::StatusCode, response::IntoResponse};
 use chrono::Utc;
@@ -52,7 +59,8 @@ use ah_executor_control_proto::{
 };
 use ah_rest_api_contract::{
     RuntimeConfig, RuntimeType, Session, SessionEvent, SessionLinks, SessionLogLevel,
-    SessionStatus, TaskInfo, VcsInfo, WorkspaceInfo,
+    SessionStatus, SnapshotReference, StartingPointSelection, StartingPointSelectionKind, TaskInfo,
+    VcsInfo, WorkspaceInfo,
 };
 
 /// How often the await-enrollment loop polls the presence registry.
@@ -110,6 +118,10 @@ pub struct VmSessionLaunchRequest {
     /// session id / `vm_name` is NEVER used as the image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_image: Option<String>,
+    /// Image-backed starting-point provenance resolved by the launching CLI.
+    /// The server persists this on the session exposed by CLI/REST/WebUI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_point_selection: Option<StartingPointSelection>,
     /// Optional vCPU count forwarded to the launcher. Omitted values let the
     /// launcher apply its deployment defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,7 +301,7 @@ pub async fn launch(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<TeamContext>,
     State(state): State<AppState>,
-    Json(req): Json<VmSessionLaunchRequest>,
+    Json(mut req): Json<VmSessionLaunchRequest>,
 ) -> axum::response::Response {
     if req.vm_name.trim().is_empty() {
         return err(
@@ -305,7 +317,6 @@ pub async fn launch(
             "server_url must not be empty",
         );
     }
-
     // Durable-Execution-State-and-HA M8 (§4 degraded-mode matrix): a NEW session
     // launch is cost-bearing NEW work. Consult the DB-saturation-keyed admission
     // gate BEFORE minting the JWT, recording any session state, or calling the
@@ -389,6 +400,12 @@ pub async fn launch(
         Err(response) => return response,
     };
 
+    req.starting_point_selection =
+        match validate_starting_point_selection_for_launch(&state, &tenant_ctx, &req).await {
+            Ok(selection) => selection,
+            Err(response) => return response,
+        };
+
     let project_id = Some(req.project_id.clone().unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string()));
     let scope = BootstrapTokenScope {
         vm_id: req.vm_name.clone(),
@@ -418,6 +435,7 @@ pub async fn launch(
         vm_name: req.vm_name.clone(),
         allow_kvm: req.allow_kvm,
         base_image: req.base_image.clone(),
+        starting_point_selection: req.starting_point_selection.clone(),
         cpus: req.cpus,
         memory_mb: req.memory_mb,
         disk_gb: req.disk_gb,
@@ -439,7 +457,7 @@ pub async fn launch(
     // Pre-registration is safe even when no resource exists yet because the
     // production launchers make teardown idempotent for unknown resources.
     remember_active_vm_session_launch(&state, &session_id, spec.clone()).await;
-    record_vm_session_state(
+    let session_recorded = record_vm_session_state(
         &state,
         &req,
         &session_id,
@@ -453,6 +471,48 @@ pub async fn launch(
         .with_creation_scope(team_ctx.team(), verified_task_id.as_deref()),
     )
     .await;
+    if !session_recorded {
+        if let Err(cleanup_error) =
+            teardown_active_vm_session_launch(&state, &session_id, "session persistence failure")
+                .await
+        {
+            warn!(
+                session_id,
+                error = %cleanup_error,
+                "vm-sessions/launch: failed to clear pre-launch state after session persistence failure"
+            );
+        }
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "session_persistence_failed",
+            "failed to persist VM session provenance before launch".to_string(),
+        );
+    }
+    if let Err(response) = record_validated_starting_point_usage(&state, &tenant_ctx, &req).await {
+        if let Err(cleanup_error) = teardown_active_vm_session_launch(
+            &state,
+            &session_id,
+            "starting-point identity changed before launch",
+        )
+        .await
+        {
+            warn!(
+                session_id,
+                error = %cleanup_error,
+                "vm-sessions/launch: failed to clear pre-launch state after starting-point validation race"
+            );
+        }
+        let _ = record_vm_session_state(
+            &state,
+            &req,
+            &session_id,
+            &org_id,
+            project_id.as_deref(),
+            VmSessionRecordUpdate::new(SessionStatus::Failed, &[], VmSessionRecordMode::UpdateOnly),
+        )
+        .await;
+        return response;
+    }
     let launch_result = state.vm_session_launcher.launch(&spec).await;
 
     // Lifecycle: a concurrent `stop_session` / `cancel_session` / `delete`
@@ -994,7 +1054,7 @@ async fn record_vm_session_state(
     org_id: &str,
     project_id: Option<&str>,
     update: VmSessionRecordUpdate<'_>,
-) {
+) -> bool {
     let VmSessionRecordUpdate {
         status,
         log_messages,
@@ -1012,6 +1072,7 @@ async fn record_vm_session_state(
     } else {
         state.session_store.get_session_for_tenant(session_id, org_id, false).await
     };
+    let mut persisted = true;
     match current_session {
         Ok(Some(mut existing)) => {
             existing.session.org_id = tenant_id_for_session_metadata(org_id);
@@ -1022,6 +1083,12 @@ async fn record_vm_session_state(
             existing.session.runtime = runtime_config_for_request(req);
             existing.session.workspace = workspace_info_for_request(req);
             existing.session.parent_session_ids = parent_session_ids_for_request(req);
+            existing.session.base_snapshot = starting_point_base_snapshot_for_request(req);
+            existing.session.starting_point_selection = req.starting_point_selection.clone();
+            existing.session.starting_point_fallback_reason = req
+                .starting_point_selection
+                .as_ref()
+                .and_then(|selection| selection.fallback_reason.clone());
             existing.session.status = status.clone();
             if existing.session.started_at.is_none() {
                 existing.session.started_at = Some(now);
@@ -1031,6 +1098,7 @@ async fn record_vm_session_state(
             }
             existing.touch_at(now);
             if let Err(err) = state.session_store.update_session(session_id, &existing).await {
+                persisted = false;
                 warn!(
                     session_id,
                     error = %err,
@@ -1046,7 +1114,7 @@ async fn record_vm_session_state(
                     "vm-sessions/launch: session row missing during terminal recording; \
                      refusing to resurrect a concurrently-deleted VM session"
                 );
-                return;
+                return false;
             }
             let mut events = vec![SessionEvent::status(status.clone(), timestamp)];
             events.extend(
@@ -1083,9 +1151,12 @@ async fn record_vm_session_state(
                     continues_from: None,
                     forked_from: None,
                     agentfs_branch_id: None,
-                    base_snapshot: None,
-                    starting_point_selection: None,
-                    starting_point_fallback_reason: None,
+                    base_snapshot: starting_point_base_snapshot_for_request(req),
+                    starting_point_selection: req.starting_point_selection.clone(),
+                    starting_point_fallback_reason: req
+                        .starting_point_selection
+                        .as_ref()
+                        .and_then(|selection| selection.fallback_reason.clone()),
                     head_snapshot: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{session_id}"),
@@ -1109,13 +1180,14 @@ async fn record_vm_session_state(
                 )
                 .await
             {
+                persisted = false;
                 warn!(
                     session_id,
                     error = %err,
                     "vm-sessions/launch: failed to insert VM session metadata"
                 );
             }
-            return;
+            return persisted;
         }
         Err(err) => {
             warn!(
@@ -1123,12 +1195,14 @@ async fn record_vm_session_state(
                 error = %err,
                 "vm-sessions/launch: failed to read VM session metadata"
             );
+            return false;
         }
     }
 
     for message in log_messages {
         if let Some(event) = vm_session_log_event(message, timestamp) {
             if let Err(err) = state.session_store.add_session_event(session_id, event).await {
+                persisted = false;
                 warn!(
                     session_id,
                     error = %err,
@@ -1137,6 +1211,7 @@ async fn record_vm_session_state(
             }
         }
     }
+    persisted
 }
 
 fn non_blank_string(value: &Option<String>) -> Option<String> {
@@ -1145,6 +1220,233 @@ fn non_blank_string(value: &Option<String>) -> Option<String> {
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+fn starting_point_runtime_and_image_for_request(
+    req: &VmSessionLaunchRequest,
+) -> Result<(StartingPointRuntimeSelector, &str), &'static str> {
+    let (artifact_kind, environment_kind, image) = match req.vm_orchestrator.as_str() {
+        "devcontainer" | "docker" | "podman" => (
+            StartingPointArtifactKind::OciImage,
+            StartingPointExecutionEnvironmentKind::Devcontainer,
+            req.vm_name.as_str(),
+        ),
+        "auto" | "tart" | "lima" | "qemu" | "hyperv" | "virtualbox" => (
+            StartingPointArtifactKind::LocalVmImage,
+            StartingPointExecutionEnvironmentKind::LocalVm,
+            req.base_image
+                .as_deref()
+                .ok_or("image-backed local VM provenance requires a non-empty base_image")?,
+        ),
+        "aws-ec2" | "gcp-compute" | "azure-vm" | "oci-compute" | "hetzner-cloud"
+        | "digitalocean" | "ovh-cloud" | "openstack" | "kube-pod" | "kubevirt" | "nomad-job" => (
+            StartingPointArtifactKind::CloudVmImage,
+            StartingPointExecutionEnvironmentKind::CloudVm,
+            req.base_image
+                .as_deref()
+                .ok_or("image-backed cloud VM provenance requires a non-empty base_image")?,
+        ),
+        _ => {
+            return Err("starting-point provenance is not supported for this VM orchestrator");
+        }
+    };
+    if image.trim().is_empty() || image.trim() != image {
+        return Err("the launched starting-point image reference must be non-empty and canonical");
+    }
+    Ok((
+        StartingPointRuntimeSelector::new(artifact_kind, environment_kind),
+        image,
+    ))
+}
+
+fn starting_point_provider_matches_orchestrator(provider: &str, orchestrator: &str) -> bool {
+    let tart = matches!(provider, "tart" | "tart-macos" | "tart-linux-arm");
+    let qemu = matches!(
+        provider,
+        "qemu" | "qemu-linux" | "qemu-kvm" | "qemu-default"
+    );
+    match orchestrator {
+        "devcontainer" | "docker" | "podman" => provider == "oci",
+        "auto" if cfg!(target_os = "macos") => tart,
+        "auto" if cfg!(target_os = "linux") => qemu,
+        "auto" if cfg!(target_os = "windows") => provider == "hyperv",
+        "tart" => tart,
+        "qemu" => qemu,
+        "lima" | "hyperv" | "virtualbox" | "aws-ec2" | "gcp-compute" | "azure-vm"
+        | "oci-compute" | "hetzner-cloud" | "digitalocean" | "ovh-cloud" | "openstack"
+        | "kube-pod" | "kubevirt" | "nomad-job" => provider == orchestrator,
+        _ => false,
+    }
+}
+
+async fn validate_starting_point_selection_for_launch(
+    state: &AppState,
+    tenant: &TenantContext,
+    req: &VmSessionLaunchRequest,
+) -> Result<Option<StartingPointSelection>, axum::response::Response> {
+    let Some(selection) = req.starting_point_selection.as_ref() else {
+        return Ok(None);
+    };
+    let invalid = |detail: String| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "invalid_starting_point_provenance",
+            detail,
+        )
+    };
+    if selection.kind != StartingPointSelectionKind::ImageBacked {
+        return Err(invalid(
+            "vm-sessions/launch only accepts image-backed starting-point provenance".to_string(),
+        ));
+    }
+    let starting_point_id = selection.starting_point_id.trim();
+    if starting_point_id.is_empty() || starting_point_id != selection.starting_point_id {
+        return Err(invalid(
+            "starting-point ID must be non-empty and canonical".to_string(),
+        ));
+    }
+    let selected_artifact_identity = selection
+        .selected_artifact_identity
+        .as_deref()
+        .map(str::trim)
+        .filter(|identity| !identity.is_empty())
+        .ok_or_else(|| invalid("immutable artifact identity is required".to_string()))?;
+    if selection.selected_artifact_identity.as_deref() != Some(selected_artifact_identity) {
+        return Err(invalid(
+            "immutable artifact identity must not contain surrounding whitespace".to_string(),
+        ));
+    }
+    if let Some(reason) = selection.fallback_reason.as_deref() {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() || trimmed != reason || trimmed.len() > 2048 {
+            return Err(invalid(
+                "fallback reason must be canonical and at most 2048 bytes".to_string(),
+            ));
+        }
+    }
+
+    let (runtime, launched_image) = starting_point_runtime_and_image_for_request(req)
+        .map_err(|detail| invalid(detail.to_string()))?;
+    let store = StartingPointStore::for_database(&state.db, tenant);
+    let record = store.get(starting_point_id).await.map_err(|error| {
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "starting_point_validation_failed",
+            format!("query starting-point provenance: {error}"),
+        )
+    })?;
+    let provider_ref =
+        validate_exact_image_backed_layer4_record(record.as_ref(), starting_point_id, &runtime)
+            .map_err(|error| invalid(error.to_string()))?;
+    let Some(record) = record.as_ref() else {
+        return Err(invalid(format!(
+            "starting point '{starting_point_id}' disappeared during validation"
+        )));
+    };
+    if !starting_point_provider_matches_orchestrator(
+        provider_ref.provider.trim(),
+        &req.vm_orchestrator,
+    ) || provider_ref.provider.trim() != provider_ref.provider
+    {
+        return Err(invalid(format!(
+            "starting point '{starting_point_id}' provider '{}' does not match orchestrator '{}'",
+            provider_ref.provider, req.vm_orchestrator
+        )));
+    }
+    let canonical_artifact_identity = record
+        .artifact_identity
+        .as_deref()
+        .map(str::trim)
+        .filter(|identity| !identity.is_empty())
+        .ok_or_else(|| {
+            invalid(format!(
+                "starting point '{starting_point_id}' has no immutable artifact identity"
+            ))
+        })?;
+    if selected_artifact_identity != canonical_artifact_identity {
+        return Err(invalid(format!(
+            "starting point '{starting_point_id}' artifact identity does not match the active tenant-scoped record"
+        )));
+    }
+    if provider_ref.reference != launched_image {
+        return Err(invalid(format!(
+            "starting point '{starting_point_id}' does not identify the image being launched"
+        )));
+    }
+    if let Some(build) = selection.build.as_ref() {
+        let key = build
+            .materialization_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                invalid("build provenance requires a materialization key".to_string())
+            })?;
+        if build.materialization_key.as_deref() != Some(key)
+            || record.recipe_cache_key.as_deref() != Some(key)
+        {
+            return Err(invalid(format!(
+                "starting point '{starting_point_id}' materialization key does not match the active tenant-scoped record"
+            )));
+        }
+    }
+    let mut canonical = StartingPointSelection::image_backed(
+        record.id.clone(),
+        canonical_artifact_identity,
+        selection.fallback_reason.clone(),
+    );
+    canonical.build = selection.build.clone();
+    Ok(Some(canonical))
+}
+
+async fn record_validated_starting_point_usage(
+    state: &AppState,
+    tenant: &TenantContext,
+    req: &VmSessionLaunchRequest,
+) -> Result<(), axum::response::Response> {
+    let Some(selection) = req.starting_point_selection.as_ref() else {
+        return Ok(());
+    };
+    let Some(artifact_identity) = selection.selected_artifact_identity.as_deref() else {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid_starting_point_provenance",
+            "immutable artifact identity disappeared before usage accounting".to_string(),
+        ));
+    };
+    let store = StartingPointStore::for_database(&state.db, tenant);
+    let recorded = store
+        .record_image_usage_if_matches(&selection.starting_point_id, artifact_identity)
+        .await
+        .map_err(|error| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "starting_point_validation_failed",
+                format!("record starting-point usage: {error}"),
+            )
+        })?;
+    if !recorded {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid_starting_point_provenance",
+            format!(
+                "starting point '{}' changed before its launch provenance was committed",
+                selection.starting_point_id
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn starting_point_base_snapshot_for_request(
+    req: &VmSessionLaunchRequest,
+) -> Option<SnapshotReference> {
+    let selection = req.starting_point_selection.as_ref()?;
+    Some(SnapshotReference {
+        kind: "starting-point-image".to_string(),
+        id: selection.starting_point_id.clone(),
+        content_id: selection.selected_artifact_identity.clone().unwrap_or_default(),
+    })
 }
 
 fn parent_session_ids_for_request(req: &VmSessionLaunchRequest) -> Vec<String> {
@@ -1902,6 +2204,7 @@ mod tests {
             vm_name: "ah-linux-nixos-24.11-agent-harbor:startingpoint-test".to_string(),
             allow_kvm: None,
             base_image: None,
+            starting_point_selection: None,
             cpus: None,
             memory_mb: None,
             disk_gb: None,
@@ -1934,6 +2237,7 @@ mod tests {
             vm_name: vm_name.to_string(),
             allow_kvm: None,
             base_image: Some("agent-harbor-starting-point".to_string()),
+            starting_point_selection: None,
             cpus: Some(2),
             memory_mb: Some(4096),
             disk_gb: Some(32),
@@ -1960,6 +2264,49 @@ mod tests {
         assert_eq!(choice.agent.version, "latest");
         assert_eq!(choice.model, "grok-composer-2.5-fast");
         assert_eq!(choice.display_name, None);
+    }
+
+    #[test]
+    fn starting_point_provider_validation_matches_production_local_vm_routes() {
+        let log = create_test_log("starting-point-provider-production-local-vm-routes");
+        for provider in ["tart", "tart-macos", "tart-linux-arm"] {
+            assert!(
+                starting_point_provider_matches_orchestrator(provider, "tart"),
+                "Tart provider alias {provider:?} must match the Tart launcher; log={}",
+                log.display()
+            );
+        }
+        for provider in ["qemu", "qemu-linux", "qemu-kvm", "qemu-default"] {
+            assert!(
+                starting_point_provider_matches_orchestrator(provider, "qemu"),
+                "QEMU provider alias {provider:?} must match the QEMU launcher; log={}",
+                log.display()
+            );
+        }
+        assert!(
+            !starting_point_provider_matches_orchestrator("lima", "tart"),
+            "a Lima artifact must not be attributed to a Tart launch; log={}",
+            log.display()
+        );
+        assert!(
+            !starting_point_provider_matches_orchestrator("tart-linux-arm", "qemu"),
+            "a Tart artifact must not be attributed to a QEMU launch; log={}",
+            log.display()
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            starting_point_provider_matches_orchestrator("tart-linux-arm", "auto")
+                && !starting_point_provider_matches_orchestrator("lima", "auto"),
+            "macOS daemon auto routing is Tart-backed; log={}",
+            log.display()
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            starting_point_provider_matches_orchestrator("qemu-kvm", "auto")
+                && !starting_point_provider_matches_orchestrator("tart", "auto"),
+            "Linux daemon auto routing is QEMU-backed; log={}",
+            log.display()
+        );
     }
 
     #[tokio::test]

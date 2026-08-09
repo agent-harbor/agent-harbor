@@ -32,13 +32,11 @@
 //!
 //! # Image selection
 //!
-//! The launcher needs a base image to pass to
-//! [`VmCreateOptions::image`]. LR3 reads the image from
-//! `AH_VM_BASE_IMAGE`, falling back to
-//! `ah-test-runner-macos-v2` — the LR3 dev image name from
-//! `scripts/dev-vm/build-tart-image.sh`. Operators can override per
-//! deployment by exporting `AH_VM_BASE_IMAGE` before starting the
-//! daemon.
+//! The launcher needs a base image to pass to [`VmCreateOptions::image`].
+//! Legacy launches may use the `AH_VM_BASE_IMAGE` deployment override.
+//! Server-validated starting-point launches always use their attributed
+//! `base_image`, because silently replacing it would falsify session
+//! provenance.
 
 use std::collections::{BTreeMap, HashMap, hash_map::DefaultHasher, hash_map::Entry};
 use std::ffi::OsString;
@@ -129,13 +127,7 @@ impl VmSessionLauncher for TartVmSessionLauncher {
         //     `spec.vm_name` remains the executor identity. Legacy
         //     callers that lack `base_image` keep the old behavior of
         //     using `spec.vm_name` as both image and identity.
-        //
-        //     If `AH_VM_BASE_IMAGE` is set in the env, that overrides
-        //     request image selection per deployment.
-        let image = std::env::var("AH_VM_BASE_IMAGE")
-            .ok()
-            .or_else(|| spec.base_image.clone())
-            .unwrap_or_else(|| spec.vm_name.clone());
+        let image = image_for_vm_launch(spec)?;
         let jti_prefix: String = spec.bootstrap_jti.chars().take(8).collect();
         let session_name = if spec.base_image.is_some() {
             spec.vm_name.clone()
@@ -287,10 +279,7 @@ impl VmSessionLauncher for CloudInitVmSessionLauncher {
         fs::write(&user_data_path, user_data)
             .map_err(|e| format!("write cloud-init user-data for '{}': {e}", spec.vm_name))?;
 
-        let image = std::env::var("AH_VM_BASE_IMAGE")
-            .ok()
-            .or_else(|| spec.base_image.clone())
-            .unwrap_or_else(|| spec.vm_name.clone());
+        let image = image_for_vm_launch(spec)?;
         let opts = VmCreateOptions {
             name: Some(spec.vm_name.as_str()),
             image: image.as_str(),
@@ -740,6 +729,25 @@ fn default_vm_diagnostics_root() -> Option<PathBuf> {
     })
 }
 
+fn image_for_vm_launch(spec: &VmLaunchSpec) -> Result<String, String> {
+    if spec.starting_point_selection.is_some() {
+        return spec
+            .base_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|image| !image.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                "server-validated starting-point VM launch is missing its base image".to_string()
+            });
+    }
+    Ok(std::env::var("AH_VM_BASE_IMAGE")
+        .ok()
+        .filter(|image| !image.trim().is_empty())
+        .or_else(|| spec.base_image.clone())
+        .unwrap_or_else(|| spec.vm_name.clone()))
+}
+
 fn vm_session_resource_u32(requested: Option<u32>, env_name: &str, default: u32) -> u32 {
     if let Some(requested) = requested.filter(|value| *value > 0) {
         return requested;
@@ -805,6 +813,7 @@ mod tests {
             vm_name: "ah-agent-test".to_string(),
             allow_kvm: None,
             base_image: Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-test".to_string()),
+            starting_point_selection: None,
             cpus: None,
             memory_mb: None,
             disk_gb: None,
@@ -817,6 +826,40 @@ mod tests {
             project_id: Some("ah-local-default".to_string()),
             runtime_env: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn validated_starting_point_image_cannot_be_replaced_by_environment_override() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-vm-launcher-validated-image-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&log_path, "checking validated image override protection\n")
+            .expect("create unique test log");
+        let _override = EnvGuard::set("AH_VM_BASE_IMAGE", "attacker-controlled-override");
+        let mut spec = sample_spec();
+        spec.starting_point_selection =
+            Some(ah_rest_api_contract::StartingPointSelection::image_backed(
+                "sp-validated",
+                "sp-artifact-sha256-validated",
+                None,
+            ));
+
+        let selected = image_for_vm_launch(&spec)
+            .unwrap_or_else(|error| panic!("{error}; log={}", log_path.display()));
+        assert_eq!(
+            selected,
+            spec.base_image.as_deref().expect("sample base image"),
+            "validated provenance must bind the actual VM image; log={}",
+            log_path.display()
+        );
+        assert_ne!(
+            selected,
+            "attacker-controlled-override",
+            "deployment overrides must not falsify provenance; log={}",
+            log_path.display()
+        );
     }
 
     #[tokio::test]

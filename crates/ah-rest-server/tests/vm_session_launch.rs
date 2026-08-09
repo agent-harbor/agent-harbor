@@ -37,9 +37,14 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use ah_core::EventStoragePolicy;
+use ah_domain_types::starting_point::{
+    ProviderNativeArtifactRef, StartingPointArchitecture, StartingPointArtifactKind,
+    StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
+};
 use ah_local_db::{
-    AdmissionController, AdmissionDecision, ConnectionBudget, Database, OperationClass,
-    RecordingsIndexStore, TaskLaunchParamsRecord, TeamContext, TenantContext, TenantId, Workload,
+    AdmissionController, AdmissionDecision, ConnectionBudget, CreateStartingPointArtifactParams,
+    CreateStartingPointParams, Database, OperationClass, RecordingsIndexStore, StartingPointStore,
+    TaskLaunchParamsRecord, TeamContext, TenantContext, TenantId, Workload,
 };
 use ah_rest_api_contract::SessionStatus as ContractSessionStatus;
 use ah_rest_server::ahr_events::AhrEventWriterRegistry;
@@ -116,6 +121,84 @@ struct Harness {
     handle: JoinHandle<()>,
     issuer: Arc<BootstrapTokenIssuer>,
     launcher: Arc<StubVmSessionLauncher>,
+    db: Arc<Database>,
+}
+
+struct FailingInsertSessionStore {
+    inner: Arc<dyn SessionStore>,
+}
+
+#[async_trait::async_trait]
+impl SessionStore for FailingInsertSessionStore {
+    async fn create_session(
+        &self,
+        request: &ah_rest_api_contract::CreateTaskRequest,
+    ) -> anyhow::Result<Vec<String>> {
+        self.inner.create_session(request).await
+    }
+
+    async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
+        self.inner.get_session(session_id).await
+    }
+
+    async fn update_session(
+        &self,
+        session_id: &str,
+        session: &InternalSession,
+    ) -> anyhow::Result<()> {
+        self.inner.update_session(session_id, session).await
+    }
+
+    async fn insert_session(
+        &self,
+        _session: InternalSession,
+        _task_id: Option<String>,
+        _launch_params: Option<TaskLaunchParamsRecord>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("injected session provenance persistence failure")
+    }
+
+    async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+        self.inner.delete_session(session_id).await
+    }
+
+    async fn list_sessions(
+        &self,
+        filters: &ah_rest_api_contract::FilterQuery,
+    ) -> anyhow::Result<Vec<ah_rest_api_contract::Session>> {
+        self.inner.list_sessions(filters).await
+    }
+
+    async fn add_session_event(
+        &self,
+        session_id: &str,
+        event: ah_rest_api_contract::SessionEvent,
+    ) -> anyhow::Result<()> {
+        self.inner.add_session_event(session_id, event).await
+    }
+
+    async fn add_session_log(
+        &self,
+        session_id: &str,
+        log: ah_rest_api_contract::LogEntry,
+    ) -> anyhow::Result<()> {
+        self.inner.add_session_log(session_id, log).await
+    }
+
+    async fn get_session_logs(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::LogQuery,
+    ) -> anyhow::Result<Vec<ah_rest_api_contract::LogEntry>> {
+        self.inner.get_session_logs(session_id, query).await
+    }
+
+    async fn get_session_events(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<ah_rest_api_contract::SessionEvent>> {
+        self.inner.get_session_events(session_id).await
+    }
 }
 
 async fn spawn_server(register_delay: Duration) -> Harness {
@@ -150,6 +233,21 @@ async fn spawn_server_with_options(
     register_delay: Duration,
     deployment_mode: DeploymentMode,
     bootstrap_token_ttl_secs: i64,
+) -> Harness {
+    spawn_server_with_options_and_insert_failure(
+        register_delay,
+        deployment_mode,
+        bootstrap_token_ttl_secs,
+        false,
+    )
+    .await
+}
+
+async fn spawn_server_with_options_and_insert_failure(
+    register_delay: Duration,
+    deployment_mode: DeploymentMode,
+    bootstrap_token_ttl_secs: i64,
+    fail_session_insert: bool,
 ) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("read addr");
@@ -208,6 +306,12 @@ async fn spawn_server_with_options(
     let launcher = StubVmSessionLauncher::new(presence.clone());
     launcher.set_register_delay(register_delay).await;
     state.vm_session_launcher = launcher.clone();
+    if fail_session_insert {
+        state.session_store = Arc::new(FailingInsertSessionStore {
+            inner: state.session_store.clone(),
+        });
+    }
+    let db = Arc::clone(&state.db);
 
     let server = Server::with_state(config, state).await.expect("server");
     let base_url = format!("http://{addr}");
@@ -221,7 +325,114 @@ async fn spawn_server_with_options(
         handle,
         issuer: token_issuer,
         launcher,
+        db,
     }
+}
+
+#[derive(Clone, Copy)]
+enum TestImageRuntime {
+    Devcontainer,
+    Tart,
+    Qemu,
+}
+
+impl TestImageRuntime {
+    fn identity(
+        self,
+    ) -> (
+        StartingPointArtifactKind,
+        StartingPointExecutionEnvironmentKind,
+        &'static str,
+    ) {
+        match self {
+            Self::Devcontainer => (
+                StartingPointArtifactKind::OciImage,
+                StartingPointExecutionEnvironmentKind::Devcontainer,
+                "oci",
+            ),
+            Self::Tart => (
+                StartingPointArtifactKind::LocalVmImage,
+                StartingPointExecutionEnvironmentKind::LocalVm,
+                "tart",
+            ),
+            Self::Qemu => (
+                StartingPointArtifactKind::LocalVmImage,
+                StartingPointExecutionEnvironmentKind::LocalVm,
+                "qemu",
+            ),
+        }
+    }
+}
+
+async fn insert_image_starting_point(
+    harness: &Harness,
+    id: &str,
+    artifact_identity: &str,
+    image: &str,
+    materialization_key: &str,
+    runtime: TestImageRuntime,
+) {
+    let (artifact_kind, environment_kind, provider) = runtime.identity();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::for_database(&harness.db, &tenant);
+    let environment = StartingPointExecutionEnvironment {
+        kind: environment_kind,
+        name: provider.to_string(),
+    };
+    let architecture = StartingPointArchitecture {
+        os: "linux".to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        variant: None,
+    };
+    let provider_ref = ProviderNativeArtifactRef {
+        provider: provider.to_string(),
+        reference: image.to_string(),
+        metadata: Default::default(),
+    };
+    store
+        .insert(&CreateStartingPointParams {
+            id: Some(id.to_string()),
+            kind: "clean-build".to_string(),
+            repo_url: "https://example.invalid/m64-rest-launch.git".to_string(),
+            base_commit: "m64-rest-launch-commit".to_string(),
+            working_copy_patch: None,
+            storage_json: json!({
+                "type": "image-artifact",
+                "layer": 4,
+                "provider": provider_ref.provider.clone(),
+                "reference": provider_ref.reference.clone(),
+            })
+            .to_string(),
+            disk_usage_bytes: 4096,
+            creation_duration_ms: 1,
+            artifact: Some(CreateStartingPointArtifactParams {
+                artifact_json: json!({
+                    "id": artifact_identity,
+                    "kind": artifact_kind,
+                })
+                .to_string(),
+                artifact_kind: artifact_kind.as_str().to_string(),
+                artifact_identity: artifact_identity.to_string(),
+                parent_artifact_identity: Some("sp-artifact-sha256-parent".to_string()),
+                recipe_cache_key: Some(materialization_key.to_string()),
+                resolved_source_commit: "m64-rest-launch-commit".to_string(),
+                source_ref: Some("refs/heads/dev".to_string()),
+                execution_environment_json: serde_json::to_string(&environment)
+                    .expect("serialize execution environment"),
+                architecture_json: serde_json::to_string(&architecture)
+                    .expect("serialize architecture"),
+                provider_artifact_ref_json: serde_json::to_string(&provider_ref)
+                    .expect("serialize provider reference"),
+                artifact_size_bytes: 4096,
+                artifact_build_duration_ms: 1,
+                artifact_created_at: chrono::Utc::now().to_rfc3339(),
+                artifact_last_used_at: None,
+                artifact_use_count: 0,
+                retention_class: "cache".to_string(),
+            }),
+        })
+        .await
+        .expect("insert launch starting point");
 }
 
 fn bearer_for_tenant(org_id: &str) -> String {
@@ -282,16 +493,37 @@ const SC7_NO_QUIC_DETAIL: &str =
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rest_endpoint_launches_vm_session() {
+    let mut log = TestLog::new("rest-endpoint-persists-starting-point-selection");
     let harness = spawn_server(Duration::from_millis(150)).await;
 
     let vm_name = "lr3-launch-happy";
+    let base_image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-rest-launch";
+    insert_image_starting_point(
+        &harness,
+        "sp-layer4-rest-launch",
+        "sp-artifact-sha256-rest-launch",
+        base_image,
+        "materialization-rest-launch",
+        TestImageRuntime::Tart,
+    )
+    .await;
     let body = json!({
         "vm_orchestrator": "tart",
         "vm_name": vm_name,
+        "base_image": base_image,
         "cpus": 6,
         "memory_mb": 12288,
         "disk_gb": 96,
         "allow_kvm": false,
+        "starting_point_selection": {
+            "kind": "image-backed",
+            "startingPointId": "sp-layer4-rest-launch",
+            "selectedArtifactIdentity": "sp-artifact-sha256-rest-launch",
+            "build": {
+                "status": "built",
+                "materializationKey": "materialization-rest-launch"
+            }
+        },
         "agent": "claude",
         "prompt": "echo hi from inside the VM",
         "cwd": "/Users/admin/workspace",
@@ -342,6 +574,41 @@ async fn rest_endpoint_launches_vm_session() {
         "expected SC7 'no QUIC connection retained' detail, got: {detail}"
     );
     assert!(!bootstrap_jti.is_empty(), "bootstrap_jti must be present");
+    log.record(format!(
+        "launched session {session_id} with starting-point metadata"
+    ));
+
+    let session_response = client
+        .get(format!("{}/api/v1/sessions/{session_id}", harness.base_url))
+        .send()
+        .await
+        .expect("get persisted session");
+    assert_eq!(session_response.status(), 200);
+    let session: Value = session_response.json().await.expect("session JSON");
+    assert_eq!(
+        session["baseSnapshot"]["id"], "sp-layer4-rest-launch",
+        "legacy baseSnapshot must identify the selected starting point"
+    );
+    assert_eq!(
+        session["baseSnapshot"]["contentId"], "sp-artifact-sha256-rest-launch",
+        "legacy baseSnapshot must identify the selected immutable artifact"
+    );
+    assert_eq!(
+        session["startingPointSelection"]["startingPointId"],
+        "sp-layer4-rest-launch"
+    );
+    assert_eq!(
+        session["startingPointSelection"]["selectedArtifactIdentity"],
+        "sp-artifact-sha256-rest-launch"
+    );
+    assert_eq!(
+        session["startingPointSelection"]["build"]["status"],
+        "built"
+    );
+    assert_eq!(
+        session["startingPointSelection"]["build"]["materializationKey"],
+        "materialization-rest-launch"
+    );
 
     // (3) The launcher was called exactly once for the right vm_name +
     //     bootstrap_jti.
@@ -354,6 +621,15 @@ async fn rest_endpoint_launches_vm_session() {
     assert_eq!(launch_calls[0].cpus, Some(6));
     assert_eq!(launch_calls[0].memory_mb, Some(12_288));
     assert_eq!(launch_calls[0].disk_gb, Some(96));
+    assert_eq!(launch_calls[0].base_image.as_deref(), Some(base_image));
+    assert_eq!(
+        launch_calls[0]
+            .starting_point_selection
+            .as_ref()
+            .and_then(|selection| selection.selected_artifact_identity.as_deref()),
+        Some("sp-artifact-sha256-rest-launch"),
+        "launcher must receive server-validated image provenance"
+    );
     assert_eq!(
         launch_calls[0].allow_kvm,
         Some(false),
@@ -406,8 +682,277 @@ async fn rest_endpoint_launches_vm_session() {
     // server's issuer is the same object the test holds.
     let claims = harness.issuer.validate(&probe.token).expect("validate probe");
     assert_eq!(claims.vm_id, vm_name);
+
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::for_database(&harness.db, &tenant);
+    let used = store
+        .get("sp-layer4-rest-launch")
+        .await
+        .expect("query starting-point usage")
+        .expect("starting point remains active");
+    assert_eq!(used.use_count, 1, "validated launch must record one use");
+    assert_eq!(
+        used.artifact_use_count,
+        Some(1),
+        "artifact usage must drive retention accounting"
+    );
     assert_eq!(claims.org_id, "lr3-test-tenant");
     assert_eq!(claims.project_id.as_deref(), Some("lr3-test-project"));
+
+    harness.handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_endpoint_rejects_non_image_starting_point_provenance_before_launch() {
+    let mut log = TestLog::new("rest-endpoint-rejects-non-image-starting-point-provenance");
+    let harness = spawn_server(Duration::from_millis(10)).await;
+    let body = json!({
+        "vm_orchestrator": "devcontainer",
+        "vm_name": "invalid-starting-point-provenance",
+        "starting_point_selection": {
+            "kind": "filesystem",
+            "startingPointId": "sp-filesystem",
+            "selectedArtifactIdentity": "must-not-be-accepted"
+        },
+        "agent": "claude",
+        "prompt": "must not run",
+        "server_url": "https://127.0.0.1:9443",
+        "org_id": "lr3-test-tenant",
+        "enrollment_timeout_ms": 5_000
+    });
+
+    let response = Client::new()
+        .post(format!("{}/api/v1/vm-sessions/launch", harness.base_url))
+        .json(&body)
+        .send()
+        .await
+        .expect("post malformed launch request");
+    assert_eq!(response.status(), 400);
+    let payload: Value = response.json().await.expect("error json");
+    assert_eq!(payload["error"], "invalid_starting_point_provenance");
+    assert_eq!(
+        payload["detail"],
+        "vm-sessions/launch only accepts image-backed starting-point provenance"
+    );
+    assert!(
+        harness.launcher.recorded_launch_calls().await.is_empty(),
+        "invalid provenance must be rejected before a VM or container is launched"
+    );
+    log.record("non-image provenance rejected before launch");
+
+    harness.handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_endpoint_binds_starting_point_provenance_to_tenant_record_and_launch_image() {
+    let mut log = TestLog::new("rest-endpoint-binds-starting-point-provenance");
+    let harness = spawn_server(Duration::from_millis(10)).await;
+    let id = "sp-layer4-rest-validated";
+    let identity = "sp-artifact-sha256-rest-validated";
+    let image = "registry.test/project:validated";
+    let key = "materialization-rest-validated";
+    insert_image_starting_point(
+        &harness,
+        id,
+        identity,
+        image,
+        key,
+        TestImageRuntime::Devcontainer,
+    )
+    .await;
+    insert_image_starting_point(
+        &harness,
+        "sp-layer4-wrong-local-provider",
+        "sp-artifact-sha256-wrong-local-provider",
+        "local-image-wrong-provider",
+        "materialization-wrong-local-provider",
+        TestImageRuntime::Qemu,
+    )
+    .await;
+
+    let request = |vm_orchestrator: &str,
+                   vm_name: &str,
+                   base_image: Option<&str>,
+                   selected_identity: &str,
+                   materialization_key: &str| {
+        json!({
+            "vm_orchestrator": vm_orchestrator,
+            "vm_name": vm_name,
+            "base_image": base_image,
+            "starting_point_selection": {
+                "kind": "image-backed",
+                "startingPointId": id,
+                "selectedArtifactIdentity": selected_identity,
+                "build": {
+                    "status": "cache-hit",
+                    "materializationKey": materialization_key
+                }
+            },
+            "agent": "claude",
+            "prompt": "must not run",
+            "server_url": "https://127.0.0.1:9443",
+            "org_id": "lr3-test-tenant",
+            "enrollment_timeout_ms": 5_000
+        })
+    };
+    let cases = [
+        (
+            "forged artifact identity",
+            request("devcontainer", image, None, "forged-artifact", key),
+        ),
+        (
+            "different launched image",
+            request(
+                "devcontainer",
+                "registry.test/project:different",
+                None,
+                identity,
+                key,
+            ),
+        ),
+        (
+            "forged materialization key",
+            request("devcontainer", image, None, identity, "forged-key"),
+        ),
+        (
+            "runtime mismatch",
+            request("qemu", "vm-resource-name", Some(image), identity, key),
+        ),
+        (
+            "provider mismatch",
+            json!({
+                "vm_orchestrator": "tart",
+                "vm_name": "vm-resource-name",
+                "base_image": "local-image-wrong-provider",
+                "starting_point_selection": {
+                    "kind": "image-backed",
+                    "startingPointId": "sp-layer4-wrong-local-provider",
+                    "selectedArtifactIdentity": "sp-artifact-sha256-wrong-local-provider",
+                    "build": {
+                        "status": "cache-hit",
+                        "materializationKey": "materialization-wrong-local-provider"
+                    }
+                },
+                "agent": "claude",
+                "prompt": "must not run",
+                "server_url": "https://127.0.0.1:9443",
+                "org_id": "lr3-test-tenant",
+                "enrollment_timeout_ms": 5_000
+            }),
+        ),
+    ];
+    let client = Client::new();
+    for (case, body) in cases {
+        let response = client
+            .post(format!("{}/api/v1/vm-sessions/launch", harness.base_url))
+            .json(&body)
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("post {case}: {error}"));
+        assert_eq!(response.status(), 400, "{case} must fail closed");
+        let payload: Value = response.json().await.expect("error JSON");
+        assert_eq!(
+            payload["error"], "invalid_starting_point_provenance",
+            "unexpected error for {case}: {payload}"
+        );
+        log.record(format!("rejected {case}: {}", payload["detail"]));
+    }
+
+    assert!(
+        harness.launcher.recorded_launch_calls().await.is_empty(),
+        "invalid provenance must never reach the launcher"
+    );
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::for_database(&harness.db, &tenant);
+    let unused = store
+        .get(id)
+        .await
+        .expect("query starting-point usage")
+        .expect("starting point remains active");
+    assert_eq!(unused.use_count, 0, "rejected requests are not uses");
+    assert_eq!(unused.artifact_use_count, Some(0));
+
+    harness.handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_endpoint_does_not_launch_when_session_provenance_cannot_be_persisted() {
+    let mut log = TestLog::new("rest-endpoint-rejects-session-provenance-persistence-failure");
+    let harness = spawn_server_with_options_and_insert_failure(
+        Duration::from_millis(10),
+        DeploymentMode::SingleUser,
+        DEFAULT_BOOTSTRAP_TOKEN_TTL_SECS,
+        true,
+    )
+    .await;
+    let id = "sp-layer4-persistence-failure";
+    let identity = "sp-artifact-sha256-persistence-failure";
+    let image = "registry.test/project:persistence-failure";
+    insert_image_starting_point(
+        &harness,
+        id,
+        identity,
+        image,
+        "materialization-persistence-failure",
+        TestImageRuntime::Devcontainer,
+    )
+    .await;
+
+    let response = Client::new()
+        .post(format!("{}/api/v1/vm-sessions/launch", harness.base_url))
+        .json(&json!({
+            "vm_orchestrator": "devcontainer",
+            "vm_name": image,
+            "starting_point_selection": {
+                "kind": "image-backed",
+                "startingPointId": id,
+                "selectedArtifactIdentity": identity,
+                "build": {
+                    "status": "built",
+                    "materializationKey": "materialization-persistence-failure"
+                }
+            },
+            "agent": "claude",
+            "prompt": "must not run",
+            "server_url": "https://127.0.0.1:9443",
+            "org_id": "lr3-test-tenant",
+            "enrollment_timeout_ms": 5_000
+        }))
+        .send()
+        .await
+        .expect("post launch with failing session store");
+    assert_eq!(response.status(), 500);
+    let payload: Value = response.json().await.expect("error JSON");
+    assert_eq!(payload["error"], "session_persistence_failed");
+    assert_eq!(
+        payload["detail"],
+        "failed to persist VM session provenance before launch"
+    );
+    assert!(
+        harness.launcher.recorded_launch_calls().await.is_empty(),
+        "the launcher must not run without durable session provenance"
+    );
+    assert_eq!(
+        harness.launcher.recorded_teardown_calls().await,
+        vec![image.to_string()],
+        "pre-launch state must still be cleared through idempotent teardown"
+    );
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::for_database(&harness.db, &tenant);
+    let record = store
+        .get(id)
+        .await
+        .expect("query starting point")
+        .expect("starting point remains active");
+    assert_eq!(
+        record.use_count, 0,
+        "a rejected launch is not artifact usage"
+    );
+    assert_eq!(record.artifact_use_count, Some(0));
+    log.record(format!(
+        "rejected launch before side effects: {}",
+        payload["detail"]
+    ));
 
     harness.handle.abort();
 }
@@ -855,6 +1400,7 @@ async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
         vm_name: "m8-admission-shed".to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -1052,6 +1598,7 @@ fn vm_launch_spec_for_stop(vm_name: &str) -> VmLaunchSpec {
         vm_name: vm_name.to_string(),
         allow_kvm: None,
         base_image: Some("agent-harbor-starting-point".to_string()),
+        starting_point_selection: None,
         cpus: Some(2),
         memory_mb: Some(4096),
         disk_gb: Some(32),
@@ -1129,6 +1676,7 @@ async fn launch_registers_active_spec_before_invoking_launcher_so_cancellation_d
         vm_name: vm_name.to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -1362,6 +1910,7 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
         vm_name: vm_name.to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -1556,6 +2105,7 @@ async fn concurrent_delete_session_during_launch_does_not_resurrect_deleted_sess
         vm_name: vm_name.to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -1837,6 +2387,7 @@ async fn concurrent_delete_session_between_row_insert_and_spec_register_does_not
         vm_name: vm_name.to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -2209,6 +2760,7 @@ async fn launch_rejects_parent_session_owned_by_another_tenant() {
         vm_name: "parent-ownership-hijack-vm".to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -2351,6 +2903,7 @@ async fn launch_allows_parent_session_owned_by_authenticated_tenant() {
         vm_name: "parent-ownership-allowed-vm".to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -2499,6 +3052,7 @@ async fn launch_allows_single_user_parent_backed_by_empty_recordings_index() {
         vm_name: "parent-empty-recordings-index-vm".to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -2632,6 +3186,7 @@ async fn launch_allows_single_user_recording_parent_when_bootstrap_tenant_is_leg
         vm_name: "parent-legacy-bootstrap-tenant-vm".to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -2761,6 +3316,7 @@ async fn launch_waits_for_single_user_parent_recordings_index_inserted_after_own
         vm_name: "parent-delayed-recordings-index-vm".to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -2921,6 +3477,7 @@ async fn launch_rejects_single_user_parent_backed_by_out_of_root_recordings_inde
         vm_name: "parent-recordings-index-out-of-root-vm".to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -3036,6 +3593,7 @@ async fn launch_rejects_recordings_index_parent_in_multi_tenant() {
         vm_name: "parent-recordings-index-multitenant-vm".to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -3161,6 +3719,7 @@ async fn launch_allows_single_user_parent_backed_only_by_recording_events() {
         vm_name: "parent-legacy-recording-vm".to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,

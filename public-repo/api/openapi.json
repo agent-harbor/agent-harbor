@@ -12000,14 +12000,53 @@
           }
         }
       },
+      "StartingPointBuildMetadata": {
+        "type": "object",
+        "description": "Build metadata retained when launch-time starting-point resolution creates\nor validates an image-backed Layer-4 artifact.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "materializationKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Deterministic recipe/source/parent key used for Layer-4 reuse."
+          },
+          "status": {
+            "$ref": "#/components/schemas/StartingPointBuildStatus",
+            "description": "Whether the materializer built a new image or reused its exact cache key."
+          }
+        }
+      },
+      "StartingPointBuildStatus": {
+        "type": "string",
+        "description": "Outcome reported by the Layer-4 materializer used during session launch.",
+        "enum": [
+          "built",
+          "cache-hit"
+        ]
+      },
       "StartingPointSelection": {
         "type": "object",
-        "description": "Derivable starting-point selection metadata for a session.\n\nThis lets clients understand the selected starting point without decoding\nthe legacy `baseSnapshot` reference. It intentionally includes only\nselection metadata that is already persisted on sessions; runtime/provider\nlaunch details are not populated until provider-native launches exist.",
+        "description": "Starting-point selection metadata for a session.\n\nThis lets clients understand the selected starting point without decoding\nthe legacy `baseSnapshot` reference. Image-backed launch paths also retain\nthe materializer outcome needed to distinguish a new build from an exact\ncache hit without exposing provider credentials or mutable runtime state.",
         "required": [
           "kind",
           "startingPointId"
         ],
         "properties": {
+          "build": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StartingPointBuildMetadata",
+                "description": "Build result when this session launch materialized the selected\nimage-backed artifact. Existing-artifact selections leave this unset."
+              }
+            ]
+          },
           "fallbackReason": {
             "type": [
               "string",

@@ -30,6 +30,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use ah_rest_api_contract::StartingPointSelection;
 use async_trait::async_trait;
 
 use crate::executor_presence::ExecutorPresenceRegistry;
@@ -62,6 +63,10 @@ pub struct VmLaunchSpec {
     /// passing the session id as the image makes GCP/OCI/Hetzner/Azure/
     /// DO/OpenStack fail with image-not-found.
     pub base_image: Option<String>,
+    /// Server-validated starting-point provenance for the selected image.
+    /// Launchers must not replace an attributed image with deployment-level
+    /// image overrides, because doing so would make session provenance false.
+    pub starting_point_selection: Option<StartingPointSelection>,
     /// Optional vCPU count for the launched VM. `None` lets the launcher
     /// apply its deployment default.
     pub cpus: Option<u32>,
@@ -185,6 +190,8 @@ pub struct StubVmSessionLaunchCall {
     pub org_id: String,
     pub project_id: Option<String>,
     pub allow_kvm: Option<bool>,
+    pub base_image: Option<String>,
+    pub starting_point_selection: Option<StartingPointSelection>,
     pub cpus: Option<u32>,
     pub memory_mb: Option<u32>,
     pub disk_gb: Option<u32>,
@@ -285,6 +292,8 @@ impl VmSessionLauncher for StubVmSessionLauncher {
             org_id: spec.org_id.clone(),
             project_id: spec.project_id.clone(),
             allow_kvm: spec.allow_kvm,
+            base_image: spec.base_image.clone(),
+            starting_point_selection: spec.starting_point_selection.clone(),
             cpus: spec.cpus,
             memory_mb: spec.memory_mb,
             disk_gb: spec.disk_gb,

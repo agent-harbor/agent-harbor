@@ -311,6 +311,23 @@ fn starting_point_selection_from_persisted_parts(
     })
 }
 
+fn retain_persisted_starting_point_build(
+    canonical: Option<StartingPointSelection>,
+    persisted: Option<StartingPointSelection>,
+) -> Option<StartingPointSelection> {
+    let mut canonical = canonical?;
+    if let Some(persisted) = persisted {
+        if canonical.kind == persisted.kind
+            && canonical.starting_point_id == persisted.starting_point_id
+            && canonical.selected_artifact_identity == persisted.selected_artifact_identity
+            && canonical.fallback_reason == persisted.fallback_reason
+        {
+            canonical.build = persisted.build;
+        }
+    }
+    Some(canonical)
+}
+
 #[derive(Debug, Default)]
 struct PersistedSessionRuntimeParts {
     runtime: Option<RuntimeConfig>,
@@ -318,6 +335,7 @@ struct PersistedSessionRuntimeParts {
     sandbox: Option<SandboxConfig>,
     org_id: Option<String>,
     project_id: Option<String>,
+    starting_point_selection: Option<StartingPointSelection>,
 }
 
 fn default_runtime_config() -> RuntimeConfig {
@@ -352,6 +370,12 @@ fn persisted_runtime_config_json(session: &Session) -> String {
         if let Some(project_id) = session.project_id.as_ref() {
             map.insert("project_id".to_string(), serde_json::json!(project_id));
         }
+        if let Some(selection) = session.starting_point_selection.as_ref() {
+            map.insert(
+                "starting_point_selection".to_string(),
+                serde_json::to_value(selection).unwrap_or(serde_json::Value::Null),
+            );
+        }
     }
     serde_json::to_string(&value)
         .unwrap_or_else(|_| serde_json::to_string(&session.runtime).unwrap_or_else(|_| "{}".into()))
@@ -385,6 +409,9 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         .or_else(|| value.get("projectId"))
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
+    let starting_point_selection = value.get("starting_point_selection").and_then(|selection| {
+        serde_json::from_value::<StartingPointSelection>(selection.clone()).ok()
+    });
 
     PersistedSessionRuntimeParts {
         runtime,
@@ -392,6 +419,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         sandbox,
         org_id,
         project_id,
+        starting_point_selection,
     }
 }
 
@@ -1635,11 +1663,14 @@ impl DatabaseSessionStore {
             }),
             _ => None,
         };
-        let starting_point_selection = starting_point_selection_from_persisted_parts(
-            record.base_snapshot_id.as_deref(),
-            record.starting_point_selection_kind.as_deref(),
-            record.starting_point_artifact_identity.as_deref(),
-            record.starting_point_fallback_reason.as_deref(),
+        let starting_point_selection = retain_persisted_starting_point_build(
+            starting_point_selection_from_persisted_parts(
+                record.base_snapshot_id.as_deref(),
+                record.starting_point_selection_kind.as_deref(),
+                record.starting_point_artifact_identity.as_deref(),
+                record.starting_point_fallback_reason.as_deref(),
+            ),
+            persisted.starting_point_selection,
         );
         let is_filesystem_starting_point = matches!(
             starting_point_selection.as_ref().map(|selection| &selection.kind),
@@ -3251,6 +3282,35 @@ mod tests {
         session.session.ended_at = ended_at;
     }
 
+    #[test]
+    fn persisted_starting_point_build_is_discarded_when_canonical_identity_differs()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("discard-stale-starting-point-build-metadata")?;
+        let canonical = StartingPointSelection::image_backed(
+            "sp-canonical",
+            "sp-artifact-sha256-canonical",
+            None,
+        );
+        let persisted =
+            StartingPointSelection::image_backed("sp-canonical", "sp-artifact-sha256-stale", None)
+                .with_build(StartingPointBuildMetadata {
+                    status: StartingPointBuildStatus::CacheHit,
+                    materialization_key: Some("stale-materialization-key".to_string()),
+                });
+
+        let restored =
+            retain_persisted_starting_point_build(Some(canonical.clone()), Some(persisted))
+                .expect("canonical selection must be retained");
+        assert_eq!(restored, canonical);
+        assert!(
+            restored.build.is_none(),
+            "a runtime envelope for another artifact must not override canonical DB provenance"
+        );
+        log.record("stale runtime-envelope build metadata discarded")?;
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn database_store_preserves_from_snapshot_as_starting_point_base() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
@@ -3432,6 +3492,17 @@ mod tests {
             id: starting_point_id.to_string(),
             content_id: selected_artifact_identity.to_string(),
         });
+        cached.session.starting_point_selection = Some(
+            StartingPointSelection::image_backed(
+                starting_point_id,
+                selected_artifact_identity,
+                Some(fallback_reason.to_string()),
+            )
+            .with_build(StartingPointBuildMetadata {
+                status: StartingPointBuildStatus::Built,
+                materialization_key: Some("materialization-m64-cold-reload".to_string()),
+            }),
+        );
         cached.session.starting_point_fallback_reason = Some(fallback_reason.to_string());
         store.update_session(&session_id, &cached).await?;
         log.record(format!(
@@ -3469,6 +3540,14 @@ mod tests {
             Some(selected_artifact_identity)
         );
         assert_eq!(selection.fallback_reason.as_deref(), Some(fallback_reason));
+        assert_eq!(
+            selection.build,
+            Some(StartingPointBuildMetadata {
+                status: StartingPointBuildStatus::Built,
+                materialization_key: Some("materialization-m64-cold-reload".to_string()),
+            }),
+            "cold reload must preserve launch-time Layer-4 build metadata"
+        );
 
         let json = serde_json::to_value(&restored.session)?;
         assert_eq!(
@@ -3499,6 +3578,16 @@ mod tests {
             json.pointer("/startingPointSelection/fallbackReason")
                 .and_then(|value| value.as_str()),
             Some(fallback_reason)
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/build/status")
+                .and_then(|value| value.as_str()),
+            Some("built")
+        );
+        assert_eq!(
+            json.pointer("/startingPointSelection/build/materializationKey")
+                .and_then(|value| value.as_str()),
+            Some("materialization-m64-cold-reload")
         );
 
         Ok(())

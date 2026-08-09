@@ -21,6 +21,9 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use ah_cli::agent::vm_provisioning::{VmSessionLaunchRestRequest, launch_vm_session_via_rest};
+use ah_rest_api_contract::{
+    StartingPointBuildMetadata, StartingPointBuildStatus, StartingPointSelection,
+};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -40,6 +43,8 @@ struct CapturedLaunchRequest {
     vm_name: String,
     #[serde(default)]
     base_image: Option<String>,
+    #[serde(default)]
+    starting_point_selection: Option<StartingPointSelection>,
     #[serde(default)]
     cpus: Option<u32>,
     #[serde(default)]
@@ -134,12 +139,19 @@ async fn spawn_mock_server() -> (MockServer, String, tokio::task::JoinHandle<()>
 #[tokio::test(flavor = "multi_thread")]
 async fn cli_thin_client_posts_to_rest_endpoint() {
     let (mock, base_url, _handle) = spawn_mock_server().await;
+    let starting_point_selection =
+        StartingPointSelection::image_backed("sp-layer4-cli", "sp-artifact-sha256-cli", None)
+            .with_build(StartingPointBuildMetadata {
+                status: StartingPointBuildStatus::Built,
+                materialization_key: Some("materialization-cli".to_string()),
+            });
 
     let req = VmSessionLaunchRestRequest {
         vm_orchestrator: "tart",
         vm_name: "lr3-thin-client-vm",
         allow_kvm: None,
         base_image: Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-test"),
+        starting_point_selection: Some(&starting_point_selection),
         cpus: Some(6),
         memory_mb: Some(12_288),
         disk_gb: Some(96),
@@ -183,6 +195,10 @@ async fn cli_thin_client_posts_to_rest_endpoint() {
         body.base_image.as_deref(),
         Some("ah-linux-nixos-24.11-agent-harbor:startingpoint-test")
     );
+    assert_eq!(
+        body.starting_point_selection.as_ref(),
+        Some(&starting_point_selection)
+    );
     assert_eq!(body.cpus, Some(6));
     assert_eq!(body.memory_mb, Some(12_288));
     assert_eq!(body.disk_gb, Some(96));
@@ -215,6 +231,7 @@ async fn cli_thin_client_skips_optional_fields_when_unset() {
         vm_name: "lr3-minimal-vm",
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -323,6 +340,7 @@ async fn cli_thin_client_propagates_timeout_status() {
         vm_name: "lr3-timeout-case-vm",
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,
@@ -362,6 +380,7 @@ async fn cli_thin_client_propagates_error_status() {
         vm_name: "lr3-error-case-vm",
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,

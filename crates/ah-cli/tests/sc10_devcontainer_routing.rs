@@ -77,6 +77,7 @@ fn sample_spec(orchestrator: &str) -> VmLaunchSpec {
         vm_name: "debian:12-slim".to_string(),
         allow_kvm: None,
         base_image: None,
+        starting_point_selection: None,
         cpus: None,
         memory_mb: None,
         disk_gb: None,

@@ -2731,13 +2731,10 @@ async fn reconciliation_sweep(
                 reason: "backing snapshot missing".to_string(),
             };
 
-            if !config.dry_run {
-                store.set_tombstone(&record.id).await.with_context(|| {
-                    format!(
-                        "Failed to tombstone starting point '{}' with missing snapshot",
-                        record.id
-                    )
-                })?;
+            if !config.dry_run
+                && claim_starting_point_for_gc(store, record, result).await?.is_none()
+            {
+                continue;
             }
 
             state.mark_unavailable(record);
@@ -2855,15 +2852,17 @@ async fn remove_orphaned(
                 ),
             };
 
-            if !config.dry_run {
-                delete_image_artifact_for_record(record, "orphaned", config, image_backend, result)
-                    .await?;
-                store.delete(&record.id).await.with_context(|| {
-                    format!("Failed to delete orphaned starting point '{}'", record.id)
-                })?;
-            } else {
-                delete_image_artifact_for_record(record, "orphaned", config, image_backend, result)
-                    .await?;
+            if !delete_starting_point_for_gc(
+                store,
+                record,
+                "orphaned",
+                config,
+                image_backend,
+                result,
+            )
+            .await?
+            {
+                continue;
             }
 
             state.mark_unavailable(record);
@@ -2919,15 +2918,10 @@ async fn remove_stale(
                 reason: format!("stale: older than {} days", config.max_age_days),
             };
 
-            if !config.dry_run {
-                delete_image_artifact_for_record(record, "stale", config, image_backend, result)
-                    .await?;
-                store.delete(&record.id).await.with_context(|| {
-                    format!("Failed to delete stale starting point '{}'", record.id)
-                })?;
-            } else {
-                delete_image_artifact_for_record(record, "stale", config, image_backend, result)
-                    .await?;
+            if !delete_starting_point_for_gc(store, record, "stale", config, image_backend, result)
+                .await?
+            {
+                continue;
             }
 
             state.mark_unavailable(record);
@@ -2983,27 +2977,17 @@ async fn remove_corrupted(
                 reason: format!("corrupted: {reason}"),
             };
 
-            if !config.dry_run {
-                delete_image_artifact_for_record(
-                    record,
-                    "corrupted",
-                    config,
-                    image_backend,
-                    result,
-                )
-                .await?;
-                store.delete(&record.id).await.with_context(|| {
-                    format!("Failed to delete corrupted starting point '{}'", record.id)
-                })?;
-            } else {
-                delete_image_artifact_for_record(
-                    record,
-                    "corrupted",
-                    config,
-                    image_backend,
-                    result,
-                )
-                .await?;
+            if !delete_starting_point_for_gc(
+                store,
+                record,
+                "corrupted",
+                config,
+                image_backend,
+                result,
+            )
+            .await?
+            {
+                continue;
             }
 
             state.mark_unavailable(record);
@@ -3121,6 +3105,68 @@ async fn should_skip_for_in_use(record: &StartingPointRecord, checker: &dyn InUs
         Some(artifact_identity) => checker.is_artifact_in_use(artifact_identity).await,
         None => false,
     }
+}
+
+async fn claim_starting_point_for_gc(
+    store: &StartingPointStore,
+    record: &StartingPointRecord,
+    result: &mut GcResult,
+) -> Result<Option<String>> {
+    let claim = store.claim_for_gc_if_not_in_use(&record.id).await.with_context(|| {
+        format!(
+            "Failed to atomically claim starting point '{}' for garbage collection",
+            record.id
+        )
+    })?;
+    if claim.is_none() {
+        debug!(
+            "Starting point {} became in use or unavailable before garbage-collection claim",
+            record.id
+        );
+        result.skipped_in_use.push(record.id.clone());
+    }
+    Ok(claim)
+}
+
+async fn delete_starting_point_for_gc(
+    store: &StartingPointStore,
+    record: &StartingPointRecord,
+    reason: &str,
+    config: &GcConfig,
+    image_backend: &dyn ImageGcBackend,
+    result: &mut GcResult,
+) -> Result<bool> {
+    if config.dry_run {
+        delete_image_artifact_for_record(record, reason, config, image_backend, result).await?;
+        return Ok(true);
+    }
+
+    let Some(claim) = claim_starting_point_for_gc(store, record, result).await? else {
+        return Ok(false);
+    };
+    if let Err(delete_error) =
+        delete_image_artifact_for_record(record, reason, config, image_backend, result).await
+    {
+        return match store.restore_gc_claim(&record.id, &claim).await {
+            Ok(true) => Err(delete_error),
+            Ok(false) => Err(delete_error.context(format!(
+                "provider deletion failed and exact GC claim for '{}' could not be restored",
+                record.id
+            ))),
+            Err(restore_error) => Err(delete_error.context(format!(
+                "provider deletion failed and restoring GC claim for '{}' also failed: {restore_error:#}",
+                record.id
+            ))),
+        };
+    }
+
+    store.delete(&record.id).await.with_context(|| {
+        format!(
+            "Provider artifact was deleted but claimed starting point '{}' could not be removed",
+            record.id
+        )
+    })?;
+    Ok(true)
 }
 
 fn should_skip_for_retention(record: &StartingPointRecord, result: &mut GcResult) -> bool {
@@ -3334,18 +3380,17 @@ async fn lru_eviction(
             ),
         };
 
-        if !config.dry_run {
-            delete_image_artifact_for_record(record, "lru-eviction", config, image_backend, result)
-                .await?;
-            store.delete(&record.id).await.with_context(|| {
-                format!(
-                    "Failed to delete starting point '{}' during LRU eviction",
-                    record.id
-                )
-            })?;
-        } else {
-            delete_image_artifact_for_record(record, "lru-eviction", config, image_backend, result)
-                .await?;
+        if !delete_starting_point_for_gc(
+            store,
+            record,
+            "lru-eviction",
+            config,
+            image_backend,
+            result,
+        )
+        .await?
+        {
+            continue;
         }
 
         state.mark_unavailable(record);
@@ -3440,30 +3485,17 @@ async fn per_repo_quota_eviction(
                 ),
             };
 
-            if !config.dry_run {
-                delete_image_artifact_for_record(
-                    record,
-                    "per-repo-quota",
-                    config,
-                    image_backend,
-                    result,
-                )
-                .await?;
-                store.delete(&record.id).await.with_context(|| {
-                    format!(
-                        "Failed to delete starting point '{}' during per-repo quota eviction",
-                        record.id
-                    )
-                })?;
-            } else {
-                delete_image_artifact_for_record(
-                    record,
-                    "per-repo-quota",
-                    config,
-                    image_backend,
-                    result,
-                )
-                .await?;
+            if !delete_starting_point_for_gc(
+                store,
+                record,
+                "per-repo-quota",
+                config,
+                image_backend,
+                result,
+            )
+            .await?
+            {
+                continue;
             }
 
             state.mark_unavailable(record);

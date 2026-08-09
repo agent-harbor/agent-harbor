@@ -839,6 +839,8 @@ pub struct VmSessionLaunchRestRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_image: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub starting_point_selection: Option<&'a ah_rest_api_contract::StartingPointSelection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cpus: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u32>,
@@ -996,6 +998,7 @@ mod tests {
             vm_name: "ah-linux-nixos-24.11-agent-harbor:startingpoint-test",
             allow_kvm: Some(false),
             base_image: None,
+            starting_point_selection: None,
             cpus: Some(6),
             memory_mb: Some(12_288),
             disk_gb: Some(96),
