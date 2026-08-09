@@ -14,7 +14,7 @@ use sqlx::{
     Connection, Executor, PgConnection, PgPool, Postgres, Transaction, migrate::Migrate,
     migrate::Migrator,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const PRE_RENAME_MAX_VERSION: i64 = 20260719000003;
 const RENAME_VERSION: i64 = 20260721000001;
@@ -52,18 +52,20 @@ const EXPANDED_SCHEMA_FINGERPRINT: &str =
 // unsigned digest was independently emitted by the direct caller-transaction
 // admission probe before the constant existed; the signed digest was emitted
 // by that same probe after one successful platform slice and before the signed
-// constant existed. Unlike LEGACY_SCHEMA_FINGERPRINT, these authenticate the
-// complete shared schemas rather than only objects touched by tenant/org
-// expansion. The real-PostgreSQL bridge tests own regeneration and hostile
-// additional/missing/drifted object-class coverage.
+// constant existed. They were regenerated in that order after replacing the
+// legacy collision-prone token substitution with injective, quote-preserving
+// NUL-sentinel normalization. Unlike LEGACY_SCHEMA_FINGERPRINT, these
+// authenticate the complete shared schemas rather than only objects touched by
+// tenant/org expansion. The real-PostgreSQL bridge tests own regeneration and
+// hostile additional/missing/drifted object-class coverage.
 const LEGACY_UNSIGNED_SHARED_CATALOG_FINGERPRINT: &str =
-    "b06d8c041e6685c6128504f56c18b2db81bf05e0ea850e21953394f861f35142";
+    "e71221b79d8ec287d36cc95180df0b8556516069864a41070b54a934f9b7f842";
 // The same exact catalog after the platform-owned signed-context slice. The
 // bridge admits this terminal state solely so a same-key retry can reach the
 // platform verifier, which independently authenticates the signed objects and
 // sealed key before returning success.
 const LEGACY_SIGNED_SHARED_CATALOG_FINGERPRINT: &str =
-    "93ad796b6234e42251b5f7adddc368e7ff105624dca123a17b56946fe5f7d381";
+    "94f37eebe0b645fdc2754ccdde96ea8a929122ca868776d60ed73337470cc673";
 // Generated from `hosted_current_additive_fingerprint` before and after applying
 // HOSTED_CURRENT_ADDITIVE_SQL to an otherwise-authentic expanded pre-rename
 // catalog. The values authenticate every product-owned additive relation and
@@ -368,28 +370,77 @@ fn fingerprint_lines(lines: &[String]) -> String {
     format!("{:x}", digest.finalize())
 }
 
-fn normalize_legacy_catalog_text(
-    value: &str,
-    migration_user: &str,
-    names: &LegacySharedCatalogNames<'_>,
-) -> String {
-    let mut substitutions = vec![
-        (names.security_schema, "@SEC_SCHEMA@"),
-        (names.data_schema, "@DATA_SCHEMA@"),
-        (names.schema_owner, "@OWNER@"),
-        (names.maintenance, "@MAINTENANCE@"),
-        (names.request, "@REQUEST@"),
-        (names.worker, "@WORKER@"),
-        (migration_user, "@MIGRATION@"),
-    ];
-    substitutions.sort_by_key(|(source, _)| std::cmp::Reverse(source.len()));
-    substitutions
-        .into_iter()
-        .fold(value.to_string(), |normalized, (source, replacement)| {
-            normalized
-                .replace(&quote_ident(source), replacement)
-                .replace(source, replacement)
-        })
+struct LegacyCatalogNormalizer<'a> {
+    substitutions: [(&'a str, &'static str); 7],
+}
+
+impl<'a> LegacyCatalogNormalizer<'a> {
+    fn new(
+        migration_user: &'a str,
+        names: &'a LegacySharedCatalogNames<'a>,
+    ) -> crate::Result<Self> {
+        // NUL cannot occur in PostgreSQL text or identifiers. It therefore
+        // reserves an output alphabet that no catalog value can counterfeit.
+        // Each distinct source has a distinct sentinel, and normalization is a
+        // single left-to-right pass over only the original input. Replacing the
+        // sentinels with their source names reconstructs the input byte for
+        // byte, which makes the transformation injective even when names
+        // overlap or literal text contains the old human-readable tokens.
+        let substitutions = [
+            (names.security_schema, "\0AH_SEC_SCHEMA\0"),
+            (names.data_schema, "\0AH_DATA_SCHEMA\0"),
+            (names.schema_owner, "\0AH_SCHEMA_OWNER\0"),
+            (names.maintenance, "\0AH_MAINTENANCE\0"),
+            (names.request, "\0AH_REQUEST\0"),
+            (names.worker, "\0AH_WORKER\0"),
+            (migration_user, "\0AH_MIGRATION\0"),
+        ];
+        let mut sources = HashSet::new();
+        if substitutions.iter().any(|(source, _)| {
+            source.is_empty()
+                || source.len() > 63
+                || !source.is_ascii()
+                || source.as_bytes().contains(&0)
+                || !sources.insert(*source)
+        }) {
+            return Err(migration_error(
+                "released catalog normalization names must be distinct nonempty ASCII PostgreSQL identifiers",
+            ));
+        }
+        Ok(Self { substitutions })
+    }
+
+    fn normalize(&self, value: &str) -> crate::Result<String> {
+        if value.as_bytes().contains(&0) {
+            return Err(migration_error(
+                "released catalog text contains the reserved normalization delimiter",
+            ));
+        }
+
+        let input = value.as_bytes();
+        let mut output = Vec::with_capacity(input.len());
+        let mut offset = 0;
+        while offset < input.len() {
+            // Longest-match selection is deterministic for overlapping source
+            // names. Substitutions are simultaneous: emitted sentinels are
+            // never searched again, so one source cannot rewrite another's
+            // output. Quotes and every other unmatched byte remain intact.
+            let matched = self
+                .substitutions
+                .iter()
+                .filter(|(source, _)| input[offset..].starts_with(source.as_bytes()))
+                .max_by_key(|(source, _)| source.len());
+            if let Some((source, sentinel)) = matched {
+                output.extend_from_slice(sentinel.as_bytes());
+                offset += source.len();
+            } else {
+                output.push(input[offset]);
+                offset += 1;
+            }
+        }
+        String::from_utf8(output)
+            .map_err(|_| migration_error("released catalog normalization produced invalid UTF-8"))
+    }
 }
 
 async fn legacy_shared_catalog_fingerprint(
@@ -400,6 +451,7 @@ async fn legacy_shared_catalog_fingerprint(
         .fetch_one(&mut *connection)
         .await
         .map_err(|error| migration_error(format!("cannot resolve migration principal: {error}")))?;
+    let normalizer = LegacyCatalogNormalizer::new(&migration_user, names)?;
     let schemas = vec![names.data_schema, names.security_schema];
     let mut lines = Vec::new();
 
@@ -412,10 +464,9 @@ async fn legacy_shared_catalog_fingerprint(
                 .map_err(|error| {
                     migration_error(format!("cannot fingerprint {}: {error}", $label))
                 })?;
-            lines.extend(
-                rows.into_iter()
-                    .map(|row| normalize_legacy_catalog_text(&row, &migration_user, names)),
-            );
+            for row in rows {
+                lines.push(normalizer.normalize(&row)?);
+            }
         }};
     }
 
@@ -658,11 +709,9 @@ async fn legacy_shared_catalog_fingerprint(
     .fetch_all(&mut *connection)
     .await
     .map_err(|error| migration_error(format!("cannot fingerprint event triggers: {error}")))?;
-    lines.extend(
-        event_triggers
-            .into_iter()
-            .map(|row| normalize_legacy_catalog_text(&row, &migration_user, names)),
-    );
+    for row in event_triggers {
+        lines.push(normalizer.normalize(&row)?);
+    }
 
     Ok(fingerprint_lines(&lines))
 }
@@ -1928,6 +1977,41 @@ pub async fn expand_postgres_org_schema(pool: &PgPool) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, File};
+    use std::io::Write as _;
+
+    struct TestLog {
+        path: std::path::PathBuf,
+        file: File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let directory = std::env::temp_dir().join("ah-local-db-test-logs");
+            fs::create_dir_all(&directory).expect("create test log directory");
+            let path = directory.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+            let mut file = File::create(&path).expect("create unique test log");
+            writeln!(file, "test={name}\nlog={}", path.display()).expect("initialize test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: &str) {
+            writeln!(self.file, "{message}").expect("write test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
 
     #[test]
     fn compatibility_names_fit_postgres_and_are_stable() {
@@ -1954,5 +2038,127 @@ mod tests {
             rewritten,
             "CREATE UNIQUE INDEX \"ah_org_idx_test\" ON public.repos USING btree (org_id, root_path) WHERE (root_path IS NOT NULL)"
         );
+    }
+
+    fn normalization_names<'a>() -> LegacySharedCatalogNames<'a> {
+        LegacySharedCatalogNames {
+            data_schema: "public",
+            security_schema: "ah_security_test",
+            schema_owner: "ah_owner_test",
+            request: "ah_request_test",
+            worker: "ah_worker_test",
+            maintenance: "ah_maintenance_test",
+        }
+    }
+
+    fn assert_normalization_round_trip(normalizer: &LegacyCatalogNormalizer<'_>, input: &str) {
+        let normalized = normalizer.normalize(input).expect("normalize admitted text");
+        let restored =
+            normalizer.substitutions.iter().fold(normalized, |value, (source, sentinel)| {
+                value.replace(sentinel, source)
+            });
+        assert_eq!(restored, input, "reserved sentinels must decode uniquely");
+    }
+
+    #[test]
+    fn legacy_catalog_normalization_is_simultaneous_quote_preserving_and_injective() {
+        let mut log = TestLog::new(
+            "legacy_catalog_normalization_is_simultaneous_quote_preserving_and_injective",
+        );
+        let names = normalization_names();
+        let normalizer = LegacyCatalogNormalizer::new("postgres", &names).unwrap();
+
+        let released = normalizer
+            .normalize("column|public|vault_devices|x25519_public|\"public\"")
+            .unwrap();
+        let hostile = normalizer
+            .normalize("column|public|vault_devices|x25519_@DATA_SCHEMA@|\"@DATA_SCHEMA@\"")
+            .unwrap();
+        assert_ne!(
+            released, hostile,
+            "literal legacy tokens must not counterfeit normalized source names"
+        );
+        assert!(released.contains("\0AH_DATA_SCHEMA\0"));
+        assert!(released.contains("\"\0AH_DATA_SCHEMA\0\""));
+        assert!(hostile.contains("@DATA_SCHEMA@"));
+        assert_ne!(
+            normalizer.normalize("\"public\"").unwrap(),
+            normalizer.normalize("@DATA_SCHEMA@").unwrap(),
+            "quoted source names must not collide with literal retired tokens"
+        );
+        assert_normalization_round_trip(&normalizer, "");
+        assert_normalization_round_trip(
+            &normalizer,
+            "column|public|vault_devices|x25519_public|\"public\"|café|東京",
+        );
+        assert_normalization_round_trip(
+            &normalizer,
+            "column|public|vault_devices|x25519_@DATA_SCHEMA@|\"@DATA_SCHEMA@\"",
+        );
+
+        // A source that itself resembles an old replacement token is handled
+        // from the input exactly once; its sentinel is not recursively
+        // rewritten by a later substitution.
+        let token_names = LegacySharedCatalogNames {
+            data_schema: "@DATA_SCHEMA@",
+            ..normalization_names()
+        };
+        let token_normalizer = LegacyCatalogNormalizer::new("postgres", &token_names).unwrap();
+        assert_eq!(
+            token_normalizer.normalize("\"@DATA_SCHEMA@\"").unwrap(),
+            "\"\0AH_DATA_SCHEMA\0\""
+        );
+
+        // Exercise the only potentially ambiguous scanner shape: distinct
+        // source names that overlap at the same byte offset. Longest-match
+        // selection is stable, and replacing the reserved sentinels recovers
+        // every original UTF-8 byte. The bounded corpus supplements the
+        // general inverse argument in `LegacyCatalogNormalizer::new`.
+        let overlap_names = LegacySharedCatalogNames {
+            data_schema: "a",
+            security_schema: "aa",
+            schema_owner: "aaa",
+            request: "ab",
+            worker: "aba",
+            maintenance: "b",
+        };
+        let overlap_normalizer = LegacyCatalogNormalizer::new("ba", &overlap_names).unwrap();
+        assert_eq!(
+            overlap_normalizer.normalize("\"aaa\"|abaa|ba").unwrap(),
+            "\"\0AH_SCHEMA_OWNER\0\"|\0AH_WORKER\0\0AH_DATA_SCHEMA\0|\0AH_MIGRATION\0"
+        );
+        let alphabet = ["a", "b", "@", "\"", "é"];
+        for length in 0..=6_u32 {
+            for mut ordinal in 0..alphabet.len().pow(length) {
+                let mut input = String::new();
+                for _ in 0..length {
+                    input.push_str(alphabet[ordinal % alphabet.len()]);
+                    ordinal /= alphabet.len();
+                }
+                assert_normalization_round_trip(&overlap_normalizer, &input);
+            }
+        }
+        log.record(
+            "literal tokens stayed distinct; quotes, overlaps, and admitted UTF-8 round-tripped",
+        );
+    }
+
+    #[test]
+    fn legacy_catalog_normalization_rejects_ambiguous_or_unreserved_inputs() {
+        let mut log =
+            TestLog::new("legacy_catalog_normalization_rejects_ambiguous_or_unreserved_inputs");
+        let mut duplicate_names = normalization_names();
+        duplicate_names.schema_owner = duplicate_names.request;
+        assert!(LegacyCatalogNormalizer::new("postgres", &duplicate_names).is_err());
+
+        let names = normalization_names();
+        assert!(LegacyCatalogNormalizer::new("", &names).is_err());
+        assert!(LegacyCatalogNormalizer::new("pöstgres", &names).is_err());
+        assert!(LegacyCatalogNormalizer::new("post\0gres", &names).is_err());
+        let overlength = "x".repeat(64);
+        assert!(LegacyCatalogNormalizer::new(&overlength, &names).is_err());
+        let normalizer = LegacyCatalogNormalizer::new("postgres", &names).unwrap();
+        assert!(normalizer.normalize("catalog\0injection").is_err());
+        log.record("duplicate/non-ASCII sources and reserved-delimiter input failed closed");
     }
 }

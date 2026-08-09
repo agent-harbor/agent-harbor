@@ -25,6 +25,13 @@ use crate::MigrationError;
 
 const AUTHORIZATION_SCHEMA: &str = "agent-harbor.legacy-bridge-authorization.v1";
 const EVIDENCE_SCHEMA: &str = "agent-harbor.legacy-bridge-evidence.v1";
+// The bridge is a one-shot compatibility path for this independently audited
+// pair, not a general mechanism for authorizing arbitrary commits. Keep the
+// values in the validator (rather than trusting mutually consistent rollout
+// documents) so an operator document cannot silently widen the admitted
+// product/platform catalog.
+const LEGACY_BRIDGE_PRODUCT_REF: &str = "61d73a7ae69438890930731ffc0bfa55bd196d15";
+const LEGACY_BRIDGE_PLATFORM_REF: &str = "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3";
 const MAX_DOCUMENT_BYTES: u64 = 1024 * 1024;
 // RFC 8785 consumes the I-JSON number domain. The rollout schema intentionally
 // permits only integers, so bounding them to the exactly interoperable IEEE-754
@@ -180,8 +187,8 @@ fn validate_rollout(
     if authorization.schema != AUTHORIZATION_SCHEMA
         || evidence.schema != EVIDENCE_SCHEMA
         || !exact_lower_hex(&authorization.authorization.evidence_sha256, 64)
-        || !exact_lower_hex(&authorization.authorization.bridge_product_ref, 40)
-        || !exact_lower_hex(&authorization.authorization.bridge_platform_ref, 40)
+        || authorization.authorization.bridge_product_ref != LEGACY_BRIDGE_PRODUCT_REF
+        || authorization.authorization.bridge_platform_ref != LEGACY_BRIDGE_PLATFORM_REF
         || authorization.authorization.observed_at_unix_seconds_min
             > authorization.authorization.observed_at_unix_seconds_max
     {
@@ -951,6 +958,37 @@ mod tests {
             assert_refused(authorization, evidence);
         }
         log.record("self-asserted authority, stale evidence, legacy count, and probes refused");
+    }
+
+    #[test]
+    fn rollout_ledger_rejects_self_consistent_non_bridge_release_refs() {
+        let mut log =
+            TestLog::new("rollout_ledger_rejects_self_consistent_non_bridge_release_refs");
+
+        for target in ["product", "platform"] {
+            let (mut authorization, mut evidence) = documents();
+            let different_ref = match target {
+                "product" => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "platform" => "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                _ => unreachable!(),
+            };
+
+            authorization["authorization"][format!("bridge_{target}_ref")] =
+                Value::String(different_ref.to_owned());
+            evidence["payload"][format!("bridge_{target}_ref")] =
+                Value::String(different_ref.to_owned());
+            for process in evidence["payload"]["processes"].as_array_mut().expect("process array") {
+                process[format!("{target}_ref")] = Value::String(different_ref.to_owned());
+            }
+
+            // The authorization and evidence agree, every process agrees, and
+            // the evidence digest is freshly authorized. Only the binary's
+            // immutable bridge-pair binding can reject these valid SHA-1-shaped
+            // but unaudited refs.
+            let (authorization, evidence) = seal(authorization, evidence);
+            assert_refused(authorization, evidence);
+            log.record(&format!("self-consistent non-bridge {target} ref refused"));
+        }
     }
 
     #[test]
