@@ -95,36 +95,78 @@ timeline:
       - relativeTime: 220
         input: 'You are a Coordinator Agent. Select reviewers for ide-task-single-001.'
         expectedResponse:
-          stopReason: end_turn
+          stopReason: tool_use
   - role: coordinator
     llmResponse:
       - assistant:
           - relativeTime: 230
             content: 'Coordinator selected reviewer_code_quality for the greeting implementation.'
+  - role: coordinator
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: single-coordinator-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_coordinator_output.json
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "Exercise the implementation-review pipeline.",
+            "abandoned": false
+          }
+      result: 'coordinator output written'
+      status: ok
 
   - role: reviewer
     userInputs:
       - relativeTime: 300
         input: 'You are a Review Agent. Review branch branch-single-impl.'
         expectedResponse:
-          stopReason: end_turn
+          stopReason: tool_use
   - role: reviewer
     llmResponse:
       - assistant:
           - relativeTime: 310
             content: 'Review approved: the greeting helper is deterministic and covered by the declared hash.'
+  - role: reviewer
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: single-reviewer-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+      result: 'reviewer output written'
+      status: ok
 
   - role: supervisor
     userInputs:
       - relativeTime: 380
         input: 'You are the Supervisor Agent. Decide whether ide-task-single-001 is complete.'
         expectedResponse:
-          stopReason: end_turn
+          stopReason: tool_use
   - role: supervisor
     llmResponse:
       - assistant:
           - relativeTime: 390
             content: 'Supervisor marked ide-task-single-001 complete with branch branch-single-impl selected.'
+  - role: supervisor
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: single-supervisor-decision
+      args:
+        path: .ah/loop-state/agent-outputs/m1_supervisor_decision.json
+        content: |
+          {
+            "decision": "DEVELOPMENT_COMPLETE",
+            "reasoning": "Implementation and code-quality review completed."
+          }
+      result: 'supervisor decision written'
+      status: ok
   - complete: true
 
 editorAssertions:

@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio as StdStdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use ide_e2e_harness::ScenarioHarness;
@@ -151,6 +151,11 @@ async fn scenario_emacs_renders_single_task() -> Result<()> {
     assert_eq!(
         state["focusedStatus"], "completed",
         "focused status: {state}"
+    );
+    assert_eq!(
+        daemon.session_ids.len(),
+        5,
+        "the single-pass manager/implementation/coordinator/reviewer/supervisor pipeline must not retry: {daemon:?}"
     );
     assert!(
         state["modifiedFiles"]
@@ -960,9 +965,11 @@ fn extract_marked_json(stdout: &str) -> Result<Value> {
 
 fn prepare_workspace(name: &str) -> Result<String> {
     let suffix = format!(
-        "{}{}",
+        "{}{}-{}-{}",
         sanitize_filename(name).chars().take(3).collect::<String>(),
-        WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
     );
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
         .or_else(|_| {
@@ -983,14 +990,10 @@ fn prepare_workspace(name: &str) -> Result<String> {
                 .into_owned()
         });
     let workspace = PathBuf::from(runtime_dir).join("ah3").join(suffix);
-    // The workspace path is derived from a per-process counter, so it collides
-    // with the path used by the same test ordinal in previous runs. The
-    // AgentHarbor loop driver synthesizes a single-milestone `.status.org` only
-    // when the workspace does not already have one; a stale `.status.org` left
-    // behind by an earlier run flips its default supervisor decision from
-    // DEVELOPMENT_COMPLETE to CONTINUE_DEVELOPMENT, so the loop never terminates
-    // and the task never reaches a terminal status. Start every run from a
-    // pristine directory so the pipeline is reproducible.
+    // Integration-test binaries have independent counters and run concurrently,
+    // so the PID and timestamp prevent one binary from deleting or reusing
+    // another binary's `.status.org`. Such contamination changes loop-driver
+    // milestone identity and can turn a one-pass scenario into ten retries.
     let _ = std::fs::remove_dir_all(&workspace);
     std::fs::create_dir_all(workspace.join("src"))
         .with_context(|| format!("creating {}", workspace.display()))?;
