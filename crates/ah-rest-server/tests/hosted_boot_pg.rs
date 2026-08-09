@@ -50,6 +50,8 @@
 //! and per-run-unique databases / `PgNames` keep parallel runs isolated.
 
 use std::borrow::Cow;
+use std::fs::{File, metadata};
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -98,6 +100,37 @@ use tower::ServiceExt;
 static INSTALL: Once = Once::new();
 const PRE_RENAME_MAX_VERSION: i64 = 20260719000003;
 static POSTGRES_MIGRATOR: Migrator = sqlx::migrate!("../ah-local-db/migrations/postgres");
+
+struct TestLog {
+    path: std::path::PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/rest");
+        std::fs::create_dir_all(&directory).expect("create hosted boot test log directory");
+        let path = directory.join(format!("hosted-boot-{name}-{}.log", uuid::Uuid::new_v4()));
+        let file = File::create(&path).expect("create hosted boot test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write hosted boot test log");
+        self.file.flush().expect("flush hosted boot test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.path.display());
+        }
+    }
+}
 
 fn pre_rename_migrator() -> Migrator {
     Migrator {
@@ -683,8 +716,8 @@ fn distinct_worker_config(
     }
 }
 
-async fn assert_no_restricted_backends(admin: &AnyPool, names: &PgNames, operation: &str) {
-    let restricted_backends: i64 = sqlx::query_scalar::<sqlx::Any, i64>(
+async fn restricted_backend_count(admin: &AnyPool, names: &PgNames, operation: &str) -> i64 {
+    sqlx::query_scalar::<sqlx::Any, i64>(
         "SELECT COUNT(*) FROM pg_stat_activity \
          WHERE datname = current_database() AND usename IN ($1, $2, $3)",
     )
@@ -693,11 +726,37 @@ async fn assert_no_restricted_backends(admin: &AnyPool, names: &PgNames, operati
     .bind(test_support::maintenance_login_name(names))
     .fetch_one(admin)
     .await
-    .unwrap_or_else(|error| panic!("inspect restricted backends after {operation}: {error}"));
-    assert_eq!(
-        restricted_backends, 0,
-        "{operation} must release request, worker, and maintenance pools"
-    );
+    .unwrap_or_else(|error| panic!("inspect restricted backends after {operation}: {error}"))
+}
+
+async fn assert_no_restricted_backends(
+    admin: &AnyPool,
+    names: &PgNames,
+    operation: &str,
+    log: &mut TestLog,
+) {
+    // SQLx waits for client-side pool ownership to reach zero, but PostgreSQL's
+    // graceful Terminate message has no backend acknowledgement. Under scheduler
+    // pressure pg_stat_activity can therefore retain a just-closed backend for a
+    // few milliseconds. Require the same exact-zero server-side state, with a
+    // hard deadline that still catches a genuinely retained pool.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let restricted_backends = restricted_backend_count(admin, names, operation).await;
+        log.record(format!(
+            "{operation}: restricted_backends={restricted_backends}"
+        ));
+        if restricted_backends == 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{operation} must release request, worker, and maintenance pools; \
+             {restricted_backends} PostgreSQL backends remain; log={}",
+            log.path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Create a fresh, empty database for one test and return its connection URL.
@@ -1520,6 +1579,7 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn real_hosted_bind_failure_structurally_shuts_down_owned_cell() {
+    let mut log = TestLog::new("bind-failure-shutdown");
     let admin_url = postgres_url().expect(
         "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
          test-hosted-serving-split-pg`; refusing a vacuous pass",
@@ -1565,7 +1625,7 @@ async fn real_hosted_bind_failure_structurally_shuts_down_owned_cell() {
         bind_error.to_string().contains("IO error"),
         "occupied listener must surface the primary bind error: {bind_error}"
     );
-    assert_no_restricted_backends(&admin, &names, "failed production bind").await;
+    assert_no_restricted_backends(&admin, &names, "failed production bind", &mut log).await;
 
     drop(occupied);
     teardown(&admin, &names).await;
@@ -1825,6 +1885,7 @@ async fn rest_server_front_door_enforces_worker_contract() {
 
 #[tokio::test]
 async fn rest_server_agent_execution_routes_stay_reachable() {
+    let mut log = TestLog::new("agent-routes-normal-shutdown");
     let _ = tracing_subscriber::fmt::try_init();
     let admin_url = postgres_url().expect(
         "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
@@ -2039,7 +2100,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             enabled: true,
             local_identity_fixtures_enabled: false,
             billing_service_url: None,
-            serving_database_url: Some(serving_url),
+            serving_database_url: Some(serving_url.clone()),
             worker_database_url: Some(worker_url),
             maintenance_database_url: Some(maintenance_url),
             org_context_signer: Some(test_support::org_context_signer_for_tests()),
@@ -3164,7 +3225,41 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
         .await
         .expect("hosted server task joins")
         .expect("production structured shutdown succeeds");
-    assert_no_restricted_backends(&admin, &names, "normal production shutdown").await;
+
+    // Deterministically exercise the bounded PostgreSQL observation path. The
+    // extra request-role backend is independent of the server and is released
+    // shortly after shutdown; any product-owned backend that is genuinely
+    // retained still causes the exact-zero assertion to hit its hard deadline.
+    let delayed_pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&serving_url)
+        .await
+        .expect("open delayed request-role backend");
+    let mut delayed_connection =
+        delayed_pool.acquire().await.expect("acquire delayed request-role backend");
+    sqlx::query("SELECT 1")
+        .execute(&mut *delayed_connection)
+        .await
+        .expect("make delayed request-role backend observable");
+    let observed = restricted_backend_count(&admin, &names, "delayed observer fixture").await;
+    assert!(
+        observed >= 1,
+        "the delayed restricted backend must be visible before polling; log={}",
+        log.path.display()
+    );
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(delayed_connection);
+        delayed_pool.close().await;
+    });
+    let wait_started = tokio::time::Instant::now();
+    assert_no_restricted_backends(&admin, &names, "normal production shutdown", &mut log).await;
+    assert!(
+        wait_started.elapsed() >= Duration::from_millis(50),
+        "the shutdown observer must wait for a delayed PostgreSQL backend; log={}",
+        log.path.display()
+    );
+    release.await.expect("join delayed backend release");
     teardown(&admin, &names).await;
     admin.close().await;
     drop_test_database(&admin_url, &dbname).await;
