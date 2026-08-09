@@ -43,7 +43,7 @@
 //! ah gc --starting-points --known-repos https://github.com/org/repo1.git,https://github.com/org/repo2.git
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
@@ -1321,6 +1321,27 @@ pub struct GcResult {
     pub total_cloud_storage_cost_reclaimed_micros: Option<u64>,
 }
 
+/// Records made unavailable by earlier phases in the current GC run.
+///
+/// Normal runs persist each phase's removals before the next phase lists the
+/// store. Dry runs cannot mutate the store, so this state preserves the same
+/// phase-to-phase view and prevents one record from being reported multiple
+/// times as if each removal independently reclaimed its storage.
+#[derive(Debug, Default)]
+struct GcRunState {
+    unavailable_record_ids: HashSet<String>,
+}
+
+impl GcRunState {
+    fn retain_available(&self, records: &mut Vec<StartingPointRecord>) {
+        records.retain(|record| !self.unavailable_record_ids.contains(&record.id));
+    }
+
+    fn mark_unavailable(&mut self, record: &StartingPointRecord) {
+        self.unavailable_record_ids.insert(record.id.clone());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CLI argument types
 // ---------------------------------------------------------------------------
@@ -2577,6 +2598,7 @@ pub async fn run_gc_with_image_backend(
     image_backend: &dyn ImageGcBackend,
 ) -> Result<GcResult> {
     let mut result = GcResult::default();
+    let mut state = GcRunState::default();
 
     info!("Phase 0: Reconciling in-flight image builds and stale image artifacts");
     result.image_reconcile =
@@ -2585,7 +2607,7 @@ pub async fn run_gc_with_image_backend(
     // Phase 1: Reconciliation sweep — verify all active records against
     // their backing snapshots. Tombstone any whose snapshot is missing.
     info!("Phase 1: Reconciliation sweep (verifying backing snapshots)");
-    reconciliation_sweep(store, config, verifier, checker, &mut result).await?;
+    reconciliation_sweep(store, config, verifier, checker, &mut state, &mut result).await?;
 
     // Phase 2: Purge tombstoned records past retention period.
     info!(
@@ -2597,7 +2619,15 @@ pub async fn run_gc_with_image_backend(
     // Phase 3: Remove orphaned starting points (no associated repository).
     if !config.known_repos.is_empty() {
         info!("Phase 3: Removing orphaned starting points");
-        remove_orphaned(store, config, checker, image_backend, &mut result).await?;
+        remove_orphaned(
+            store,
+            config,
+            checker,
+            image_backend,
+            &mut state,
+            &mut result,
+        )
+        .await?;
     } else {
         debug!("Phase 3: Skipping orphan detection (no --known-repos provided)");
     }
@@ -2607,19 +2637,51 @@ pub async fn run_gc_with_image_backend(
         "Phase 4: Removing starting points older than {} days",
         config.max_age_days
     );
-    remove_stale(store, config, checker, image_backend, &mut result).await?;
+    remove_stale(
+        store,
+        config,
+        checker,
+        image_backend,
+        &mut state,
+        &mut result,
+    )
+    .await?;
 
     // Phase 5: Detect and remove corrupted/incomplete starting points.
     info!("Phase 5: Detecting corrupted/incomplete starting points");
-    remove_corrupted(store, config, checker, image_backend, &mut result).await?;
+    remove_corrupted(
+        store,
+        config,
+        checker,
+        image_backend,
+        &mut state,
+        &mut result,
+    )
+    .await?;
 
     // Phase 6: LRU eviction if total cache exceeds threshold.
     info!("Phase 6: LRU eviction check");
-    lru_eviction(store, config, checker, image_backend, &mut result).await?;
+    lru_eviction(
+        store,
+        config,
+        checker,
+        image_backend,
+        &mut state,
+        &mut result,
+    )
+    .await?;
 
     // Phase 7: Per-repo quota eviction.
     info!("Phase 7: Per-repo quota eviction check");
-    per_repo_quota_eviction(store, config, checker, image_backend, &mut result).await?;
+    per_repo_quota_eviction(
+        store,
+        config,
+        checker,
+        image_backend,
+        &mut state,
+        &mut result,
+    )
+    .await?;
 
     Ok(result)
 }
@@ -2635,12 +2697,14 @@ async fn reconciliation_sweep(
     config: &GcConfig,
     verifier: &dyn SnapshotVerifier,
     checker: &dyn InUseChecker,
+    state: &mut GcRunState,
     result: &mut GcResult,
 ) -> Result<()> {
-    let active_records = store
+    let mut active_records = store
         .list_all()
         .await
         .context("Failed to list active starting points for reconciliation")?;
+    state.retain_available(&mut active_records);
 
     for record in &active_records {
         if should_skip_for_in_use(record, checker).await {
@@ -2676,6 +2740,7 @@ async fn reconciliation_sweep(
                 })?;
             }
 
+            state.mark_unavailable(record);
             result.total_space_reclaimed_bytes += record.disk_usage_bytes;
             result.tombstoned_missing_snapshots.push(entry);
         }
@@ -2756,12 +2821,14 @@ async fn remove_orphaned(
     config: &GcConfig,
     checker: &dyn InUseChecker,
     image_backend: &dyn ImageGcBackend,
+    state: &mut GcRunState,
     result: &mut GcResult,
 ) -> Result<()> {
-    let active_records = store
+    let mut active_records = store
         .list_all()
         .await
         .context("Failed to list active starting points for orphan detection")?;
+    state.retain_available(&mut active_records);
 
     for record in &active_records {
         if !config.known_repos.contains(&record.repo_url) {
@@ -2799,6 +2866,7 @@ async fn remove_orphaned(
                     .await?;
             }
 
+            state.mark_unavailable(record);
             result.total_space_reclaimed_bytes += record.disk_usage_bytes;
             result.removed_orphaned.push(entry);
         }
@@ -2817,12 +2885,14 @@ async fn remove_stale(
     config: &GcConfig,
     checker: &dyn InUseChecker,
     image_backend: &dyn ImageGcBackend,
+    state: &mut GcRunState,
     result: &mut GcResult,
 ) -> Result<()> {
-    let active_records = store
+    let mut active_records = store
         .list_all()
         .await
         .context("Failed to list active starting points for staleness check")?;
+    state.retain_available(&mut active_records);
 
     let cutoff = chrono::Utc::now() - chrono::Duration::days(i64::from(config.max_age_days));
     let cutoff_str = cutoff.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -2860,6 +2930,7 @@ async fn remove_stale(
                     .await?;
             }
 
+            state.mark_unavailable(record);
             result.total_space_reclaimed_bytes += record.disk_usage_bytes;
             result.removed_stale.push(entry);
         }
@@ -2884,12 +2955,14 @@ async fn remove_corrupted(
     config: &GcConfig,
     checker: &dyn InUseChecker,
     image_backend: &dyn ImageGcBackend,
+    state: &mut GcRunState,
     result: &mut GcResult,
 ) -> Result<()> {
-    let active_records = store
+    let mut active_records = store
         .list_all()
         .await
         .context("Failed to list active starting points for corruption check")?;
+    state.retain_available(&mut active_records);
 
     for record in &active_records {
         if let Some(reason) = detect_corruption(record) {
@@ -2933,6 +3006,7 @@ async fn remove_corrupted(
                 .await?;
             }
 
+            state.mark_unavailable(record);
             result.total_space_reclaimed_bytes += record.disk_usage_bytes;
             result.removed_corrupted.push(entry);
         }
@@ -3186,12 +3260,14 @@ async fn lru_eviction(
     config: &GcConfig,
     checker: &dyn InUseChecker,
     image_backend: &dyn ImageGcBackend,
+    state: &mut GcRunState,
     result: &mut GcResult,
 ) -> Result<()> {
-    let active_records = store
+    let mut active_records = store
         .list_all()
         .await
         .context("Failed to list active starting points for LRU eviction")?;
+    state.retain_available(&mut active_records);
 
     let total_bytes: i64 = active_records.iter().map(|r| r.disk_usage_bytes).sum();
 
@@ -3272,6 +3348,7 @@ async fn lru_eviction(
                 .await?;
         }
 
+        state.mark_unavailable(record);
         current_total -= record.disk_usage_bytes;
         result.total_space_reclaimed_bytes += record.disk_usage_bytes;
         result.evicted_lru.push(entry);
@@ -3291,12 +3368,14 @@ async fn per_repo_quota_eviction(
     config: &GcConfig,
     checker: &dyn InUseChecker,
     image_backend: &dyn ImageGcBackend,
+    state: &mut GcRunState,
     result: &mut GcResult,
 ) -> Result<()> {
-    let active_records = store
+    let mut active_records = store
         .list_all()
         .await
         .context("Failed to list active starting points for per-repo quota check")?;
+    state.retain_available(&mut active_records);
 
     // Group by repo_url.
     let mut by_repo: HashMap<String, Vec<&StartingPointRecord>> = HashMap::new();
@@ -3387,6 +3466,7 @@ async fn per_repo_quota_eviction(
                 .await?;
             }
 
+            state.mark_unavailable(record);
             current_repo_total -= record.disk_usage_bytes;
             result.total_space_reclaimed_bytes += record.disk_usage_bytes;
             result.evicted_per_repo_quota.push(entry);

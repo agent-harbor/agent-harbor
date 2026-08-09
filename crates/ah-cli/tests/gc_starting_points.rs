@@ -1328,6 +1328,134 @@ async fn test_gc_dry_run_image_removal_phases_do_not_call_provider_delete() {
     );
 }
 
+#[tokio::test]
+async fn test_gc_dry_run_simulates_removals_between_phases() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let orphan_repo = "https://github.com/test/dry-run-overlap-orphan.git";
+    let stale_repo = "https://github.com/test/dry-run-overlap-stale.git";
+    let corrupt_repo = "https://github.com/test/dry-run-overlap-corrupt.git";
+    let lru_repo = "https://github.com/test/dry-run-overlap-lru.git";
+
+    for (id, repo_url, corrupt) in [
+        ("sp-dry-overlap-orphan", orphan_repo, true),
+        ("sp-dry-overlap-stale", stale_repo, true),
+        ("sp-dry-overlap-corrupt", corrupt_repo, true),
+        ("sp-dry-overlap-lru", lru_repo, false),
+    ] {
+        let mut params = image_fixture_params(ImageFixtureParams {
+            id,
+            repo_url,
+            commit: id,
+            provider: "qemu",
+            reference: id,
+            kind: StartingPointArtifactKind::LocalVmImage,
+            actual_size_bytes: Some(400),
+            logical_size_bytes: Some(400),
+            cloud_cost_micros: None,
+        });
+        if corrupt {
+            params.storage_json = "not-valid-json{{{".to_string();
+        }
+        store.insert(&params).await.unwrap();
+    }
+
+    backdate_created_at(&store, "sp-dry-overlap-orphan", 90).await;
+    backdate_created_at(&store, "sp-dry-overlap-stale", 90).await;
+
+    let config = GcConfig {
+        tombstone_retention_days: 30,
+        max_age_days: 30,
+        eviction_threshold_bytes: 0,
+        per_repo_quota_bytes: 0,
+        known_repos: vec![
+            stale_repo.to_string(),
+            corrupt_repo.to_string(),
+            lru_repo.to_string(),
+        ],
+        dry_run: true,
+    };
+    let result = run_gc_with_image_backend(
+        &store,
+        &config,
+        &DefaultSnapshotVerifier,
+        &DefaultInUseChecker,
+        &FailingDeleteImageGcBackend,
+    )
+    .await
+    .expect("dry-run should model each removal before evaluating the next phase");
+    let remaining = store.list_all().await.unwrap();
+    let deleted_ids: HashSet<_> =
+        result.deleted_image_artifacts.iter().map(|entry| entry.id.as_str()).collect();
+    let log_path = write_m65_log(
+        "test_gc_dry_run_simulates_removals_between_phases",
+        format!("result={result:#?}\nremaining={remaining:#?}\n"),
+    );
+
+    assert_eq!(
+        result
+            .removed_orphaned
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sp-dry-overlap-orphan"],
+        "the orphan phase must consume its record for later dry-run phases; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.removed_stale.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(),
+        vec!["sp-dry-overlap-stale"],
+        "the stale phase must not repeat the prior orphan removal; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result
+            .removed_corrupted
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sp-dry-overlap-corrupt"],
+        "the corruption phase must only see records surviving prior phases; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.evicted_lru.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(),
+        vec!["sp-dry-overlap-lru"],
+        "LRU must only account for records surviving earlier phases; log={}",
+        log_path.display()
+    );
+    assert!(
+        result.evicted_per_repo_quota.is_empty(),
+        "quota eviction must not repeat records already removed by LRU; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.total_space_reclaimed_bytes,
+        1600,
+        "reclaimed storage must count every record exactly once; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        result.deleted_image_artifacts.len(),
+        4,
+        "each image artifact must have exactly one planned deletion; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        deleted_ids.len(),
+        4,
+        "planned image deletions must not contain duplicate IDs; log={}",
+        log_path.display()
+    );
+    assert_eq!(
+        remaining.len(),
+        4,
+        "dry-run must leave every database row unchanged; log={}",
+        log_path.display()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Test 3: test_gc_skips_in_use_starting_points
 // ---------------------------------------------------------------------------
