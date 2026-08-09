@@ -6,7 +6,11 @@
 //! LoginRequest. Mirrors `complete_rest_m17_feedback.rs`: a real server over a
 //! real (in-file) SQLite store, driven over HTTP — no mocked store.
 
-use std::{path::Path, time::Duration};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use ah_rest_server::{
     Server, ServerConfig, dependencies::DefaultServerDependencies, state::AppState,
@@ -18,6 +22,49 @@ use tokio::task::JoinHandle;
 struct RunningServer {
     base_url: String,
     handle: JoinHandle<()>,
+}
+
+struct TestLog {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> anyhow::Result<Self> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/rest");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+        let file = std::fs::File::create(&path)?;
+        Ok(Self { path, file })
+    }
+
+    fn record(&mut self, label: &str, status: StatusCode, body: &str) -> anyhow::Result<()> {
+        writeln!(self.file, "{label}: status={status}\n{body}\n")?;
+        self.file.flush()?;
+        Ok(())
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.path.display());
+        }
+    }
+}
+
+async fn json_response(
+    log: &mut TestLog,
+    label: &str,
+    response: reqwest::Response,
+) -> anyhow::Result<(StatusCode, serde_json::Value)> {
+    let status = response.status();
+    let body = response.text().await?;
+    log.record(label, status, &body)?;
+    let json = serde_json::from_str(&body)?;
+    Ok((status, json))
 }
 
 impl RunningServer {
@@ -82,6 +129,7 @@ async fn create_login_server(temp: &Path) -> anyhow::Result<RunningServer> {
 
 #[tokio::test]
 async fn e2e_login_request_rest_resource() -> anyhow::Result<()> {
+    let mut log = TestLog::new("login-request-rest-resource")?;
     let temp = tempfile::tempdir()?;
     let server = create_login_server(temp.path()).await?;
     let http = reqwest::Client::new();
@@ -96,10 +144,8 @@ async fn e2e_login_request_rest_resource() -> anyhow::Result<()> {
         }))
         .send()
         .await?;
-    let create_status = create.status();
-    let create_text = create.text().await?;
-    assert_eq!(create_status, StatusCode::OK, "body={create_text}");
-    let created: serde_json::Value = serde_json::from_str(&create_text)?;
+    let (create_status, created) = json_response(&mut log, "create top-level", create).await?;
+    assert_eq!(create_status, StatusCode::OK, "log={}", log.path.display());
     let login_id = created["id"].as_str().expect("login id").to_string();
     assert_eq!(created["provider"], "gemini");
     assert_eq!(created["status"], "pending");
@@ -114,8 +160,8 @@ async fn e2e_login_request_rest_resource() -> anyhow::Result<()> {
 
     // --- get: round-trips through the store, no task/session fields present ---
     let got = http.get(format!("{api}/login-requests/{login_id}")).send().await?;
-    assert_eq!(got.status(), StatusCode::OK);
-    let got_body: serde_json::Value = got.json().await?;
+    let (got_status, got_body) = json_response(&mut log, "get top-level", got).await?;
+    assert_eq!(got_status, StatusCode::OK, "log={}", log.path.display());
     assert_eq!(got_body["id"], login_id);
     assert_eq!(got_body["provider"], "gemini");
     assert_eq!(got_body["status"], "pending");
@@ -129,8 +175,8 @@ async fn e2e_login_request_rest_resource() -> anyhow::Result<()> {
 
     // --- list: the new request appears ---
     let list = http.get(format!("{api}/login-requests")).send().await?;
-    assert_eq!(list.status(), StatusCode::OK);
-    let list_body: serde_json::Value = list.json().await?;
+    let (list_status, list_body) = json_response(&mut log, "list", list).await?;
+    assert_eq!(list_status, StatusCode::OK, "log={}", log.path.display());
     assert_eq!(list_body["total"], 1);
     assert_eq!(list_body["items"][0]["id"], login_id);
 
@@ -140,13 +186,19 @@ async fn e2e_login_request_rest_resource() -> anyhow::Result<()> {
         .json(&json!({ "status": "completed" }))
         .send()
         .await?;
-    assert_eq!(complete.status(), StatusCode::OK);
-    let complete_body: serde_json::Value = complete.json().await?;
+    let (complete_status, complete_body) = json_response(&mut log, "complete", complete).await?;
+    assert_eq!(
+        complete_status,
+        StatusCode::OK,
+        "log={}",
+        log.path.display()
+    );
     assert_eq!(complete_body["status"], "completed");
 
     // Completion is now visible on the record, with a completedAt timestamp.
     let after = http.get(format!("{api}/login-requests/{login_id}")).send().await?;
-    let after_body: serde_json::Value = after.json().await?;
+    let (after_status, after_body) = json_response(&mut log, "get completed", after).await?;
+    assert_eq!(after_status, StatusCode::OK, "log={}", log.path.display());
     assert_eq!(after_body["status"], "completed");
     assert!(after_body["completedAt"].is_string());
 
@@ -156,11 +208,23 @@ async fn e2e_login_request_rest_resource() -> anyhow::Result<()> {
         .json(&json!({ "status": "withdrawn" }))
         .send()
         .await?;
-    assert_eq!(second.status(), StatusCode::BAD_REQUEST);
+    let (second_status, _) = json_response(&mut log, "reject second transition", second).await?;
+    assert_eq!(
+        second_status,
+        StatusCode::BAD_REQUEST,
+        "log={}",
+        log.path.display()
+    );
 
     // --- not found: unknown id yields 404 ---
     let missing = http.get(format!("{api}/login-requests/999999")).send().await?;
-    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let (missing_status, _) = json_response(&mut log, "get missing", missing).await?;
+    assert_eq!(
+        missing_status,
+        StatusCode::NOT_FOUND,
+        "log={}",
+        log.path.display()
+    );
 
     // --- task-linked create: mirrors the feedback task-scoped analog ---
     let task_linked = http
@@ -171,25 +235,41 @@ async fn e2e_login_request_rest_resource() -> anyhow::Result<()> {
         }))
         .send()
         .await?;
-    assert_eq!(task_linked.status(), StatusCode::OK);
-    let task_linked_body: serde_json::Value = task_linked.json().await?;
+    let (task_linked_status, task_linked_body) =
+        json_response(&mut log, "create task-linked", task_linked).await?;
+    assert_eq!(
+        task_linked_status,
+        StatusCode::OK,
+        "log={}",
+        log.path.display()
+    );
     let linked_id = task_linked_body["id"].as_str().expect("linked id").to_string();
-    let linked_get: serde_json::Value = http
-        .get(format!("{api}/login-requests/{linked_id}"))
-        .send()
-        .await?
-        .json()
-        .await?;
-    assert_eq!(linked_get["taskId"], "task-xyz");
+    let linked_get = http.get(format!("{api}/login-requests/{linked_id}")).send().await?;
+    let (linked_get_status, linked_get) =
+        json_response(&mut log, "get task-linked", linked_get).await?;
+    assert_eq!(
+        linked_get_status,
+        StatusCode::OK,
+        "log={}",
+        log.path.display()
+    );
+    assert_eq!(
+        linked_get["taskId"],
+        "task-xyz",
+        "log={}",
+        log.path.display()
+    );
     assert_eq!(linked_get["provider"], "chatgpt");
 
     // Filtering by task returns only the task-linked request.
-    let filtered: serde_json::Value = http
-        .get(format!("{api}/login-requests?taskId=task-xyz"))
-        .send()
-        .await?
-        .json()
-        .await?;
+    let filtered = http.get(format!("{api}/login-requests?taskId=task-xyz")).send().await?;
+    let (filtered_status, filtered) = json_response(&mut log, "list task-linked", filtered).await?;
+    assert_eq!(
+        filtered_status,
+        StatusCode::OK,
+        "log={}",
+        log.path.display()
+    );
     assert_eq!(filtered["total"], 1);
     assert_eq!(filtered["items"][0]["id"], linked_id);
 

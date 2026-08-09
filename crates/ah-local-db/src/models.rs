@@ -347,32 +347,34 @@ impl<'a> TaskStore<'a> {
         params: &UpdateTaskParams,
     ) -> crate::Result<TaskRecord> {
         let mut tx = self.begin_operation().await?;
-        let current = self
-            .get_on(tx.as_mut(), id)
-            .await?
-            .ok_or_else(|| crate::Error::generic(format!("Task {} not found", id)))?;
-
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-        let status = params.status.as_ref().unwrap_or(&current.status);
-        let workspace_path = params.workspace_path.as_ref().or(current.workspace_path.as_ref());
 
-        // Include org_id in WHERE clause to prevent cross-tenant modification
+        // Make the write the transaction's first statement. In SQLite WAL mode,
+        // reading before acquiring the writer lock can make a concurrent commit
+        // invalidate this transaction's snapshot; promoting it to a writer then
+        // fails immediately with SQLITE_BUSY_SNAPSHOT (extended code 517),
+        // regardless of the configured busy timeout.
         let sql = portable_conn(
             tx.as_mut(),
             r#"
             UPDATE tasks
-            SET status = ?, workspace_path = ?, updated_at = ?
+            SET status = COALESCE(?, status),
+                workspace_path = COALESCE(?, workspace_path),
+                updated_at = ?
             WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
-        sqlx::query(&sql)
-            .bind(status)
-            .bind(workspace_path)
+        let result = sqlx::query(&sql)
+            .bind(params.status.as_deref())
+            .bind(params.workspace_path.as_deref())
             .bind(&now)
             .bind(&id.0)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
             .await?;
+        if result.rows_affected() == 0 {
+            return Err(crate::Error::generic(format!("Task {} not found", id)));
+        }
         let updated = self
             .get_on(tx.as_mut(), id)
             .await?
@@ -3337,6 +3339,7 @@ impl<'a> LoginRequestStore<'a> {
     ) -> crate::Result<LoginRequestRecord> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
+        let mut transaction = self.pool.begin().await?;
         let row = sqlx::query(
             r#"
             INSERT INTO login_requests (
@@ -3357,10 +3360,14 @@ impl<'a> LoginRequestStore<'a> {
         .bind(&params.profile_path)
         .bind(&now)
         .bind(&params.expires_at)
-        .fetch_one(self.pool)
+        .fetch_one(&mut *transaction)
         .await?;
 
-        Self::map_row(&row)
+        let record = Self::map_row(&row)?;
+        // As with feedback creation above, force SQLite's RETURNING statement
+        // to DONE and commit before another pooled connection can read the id.
+        transaction.commit().await?;
+        Ok(record)
     }
 
     /// Get a login request by its ID (scoped to the current tenant).
@@ -4327,6 +4334,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_store_update_does_not_promote_a_stale_sqlite_read_snapshot() {
+        let mut log = TestLog::new("task-store-update-sqlite-writer-race");
+        let temp = tempfile::tempdir().expect("create SQLite test directory");
+        let database_url = format!("sqlite:{}", temp.path().join("state.db").display());
+        let db = Database::open(
+            &database_url,
+            &crate::PoolConfig {
+                min_connections: 1,
+                max_connections: 2,
+                ..crate::PoolConfig::default()
+            },
+        )
+        .await
+        .expect("open file-backed SQLite database");
+        let tenant = TenantContext::default();
+        let store = TaskStore::new(db.pool(), &tenant);
+        let task_id = TaskId("task-update-sqlite-writer-race".to_string());
+        store
+            .create(&CreateTaskParams {
+                id: Some(task_id.clone()),
+                prompt: "original prompt".to_string(),
+                workspace_path: Some("/workspace/original".to_string()),
+                created_by_user_id: None,
+            })
+            .await
+            .expect("create task fixture");
+
+        let mut blocker = db.pool().acquire().await.expect("acquire writer connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *blocker)
+            .await
+            .expect("acquire SQLite writer lock");
+        sqlx::query("UPDATE tasks SET prompt = ? WHERE id = ?")
+            .bind("concurrent writer committed")
+            .bind(&task_id.0)
+            .execute(&mut *blocker)
+            .await
+            .expect("stage concurrent task update");
+        log.record("held a WAL writer transaction while TaskStore::update started");
+
+        let update_params = UpdateTaskParams {
+            status: Some("running".to_string()),
+            workspace_path: None,
+        };
+        let update = store.update(&task_id, &update_params);
+        let release_writer = async {
+            // The old implementation completed a SELECT and then attempted to
+            // promote that stale read snapshot while this writer was active.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            sqlx::query("COMMIT")
+                .execute(&mut *blocker)
+                .await
+                .expect("commit concurrent writer");
+        };
+        let (updated, ()) = tokio::join!(update, release_writer);
+        let updated = updated.expect("write-first task update must wait for the active writer");
+        log.record("TaskStore::update completed after the concurrent writer committed");
+
+        assert_eq!(updated.status, "running");
+        assert_eq!(updated.prompt, "concurrent writer committed");
+        assert_eq!(
+            updated.workspace_path.as_deref(),
+            Some("/workspace/original")
+        );
+    }
+
+    #[tokio::test]
     async fn task_launch_params_list_by_sessions_is_tenant_scoped() {
         let mut log = TestLog::new("task-launch-params-list-by-sessions");
         let db = setup_test_db().await;
@@ -5066,6 +5140,74 @@ mod tests {
             .unwrap();
         assert_eq!(by_task.len(), 1);
         assert_eq!(by_task[0].id, linked.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_login_request_create_readback_file_pool_under_contention() {
+        let mut log = TestLog::new("login-request-create-readback-file-pool");
+        let temp = tempfile::tempdir().expect("create login request test directory");
+        let database_url = format!("sqlite:{}", temp.path().join("state.sqlite").display());
+        let db = Database::open(
+            &database_url,
+            &crate::PoolConfig {
+                min_connections: 2,
+                max_connections: 2,
+                ..crate::PoolConfig::default()
+            },
+        )
+        .await
+        .expect("open file-backed database");
+        let tenant = TenantContext::default();
+        let store = LoginRequestStore::new(db.pool(), &tenant);
+        let mut reader = db.pool().acquire().await.expect("reserve reader connection");
+
+        for index in 0..128 {
+            let task_id = format!("login-readback-task-{index}");
+            let created = store
+                .create(&CreateLoginRequestParams {
+                    provider: "chatgpt".to_string(),
+                    task_id: Some(task_id.clone()),
+                    session_id: None,
+                    owner: Some(tenant.org_id().as_str().to_string()),
+                    surface: None,
+                    profile_path: "/managed/profiles/chatgpt".to_string(),
+                    expires_at: None,
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "login request create failed: {error}; log={}",
+                        log.path.display()
+                    )
+                });
+            let row = sqlx::query("SELECT task_id FROM login_requests WHERE id = ? AND org_id = ?")
+                .bind(created.id.0)
+                .bind(tenant.org_id().as_str())
+                .fetch_optional(&mut *reader)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "cross-connection login request read failed: {error}; log={}",
+                        log.path.display()
+                    )
+                });
+            let persisted_task_id = row
+                .as_ref()
+                .map(|row| row.try_get::<Option<String>, _>(0))
+                .transpose()
+                .expect("decode persisted task id")
+                .flatten();
+            log.record(format!(
+                "iteration={index} id={} task_id={persisted_task_id:?}",
+                created.id.0
+            ));
+            assert_eq!(
+                persisted_task_id.as_deref(),
+                Some(task_id.as_str()),
+                "create must commit the task-linked row before returning; log={}",
+                log.path.display()
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
