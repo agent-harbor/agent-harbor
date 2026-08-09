@@ -90,6 +90,13 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py)$
         pass_filenames: false
 
+      - id: verify-rustfmt-wrapper
+        name: verify per-file rustfmt isolation
+        entry: python3 -m unittest scripts/test_run_rustfmt.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/run-rustfmt|test_run_rustfmt)\.py)$
+        pass_filenames: false
+
       # ========================================================================
       # Rust linting
       # ========================================================================
@@ -234,24 +241,12 @@ repos:
       # ========================================================================
       - id: rustfmt
         name: cargo fmt
-        # On Windows both per-file `cargo fmt -- <files>` and workspace-wide
-        # `cargo fmt --all --` trip MAX_PATH (os error 206) because cargo spawns
-        # rustfmt with long absolute paths that overflow the 260-char limit.
-        # This is a documented Windows toolchain limitation; skip gracefully so
-        # local hook runs succeed, and rely on the Nix devshell / CI (Linux) to
-        # enforce formatting.
-        entry: |
-          bash -c '
-          set -o pipefail
-          out=$(cargo fmt -- "$@" 2>&1)
-          rc=$?
-          if [ $rc -ne 0 ] && printf "%s" "$out" | grep -q "os error 206"; then
-            echo "Skipping cargo fmt: unavailable in this Windows environment (path-length limitation)" >&2
-            exit 0
-          fi
-          printf "%s" "$out"
-          exit $rc
-          ' --
+        # `cargo fmt -- <files>` treats paths after `--` as rustfmt options,
+        # then discovers and formats every target in the workspace. The wrapper
+        # invokes rustfmt directly with child traversal disabled, so a hook run
+        # can modify only the files prek selected. Direct invocation also avoids
+        # Cargo's long absolute command lines on Windows.
+        entry: python3 scripts/hooks/run-rustfmt.py
         language: system
         files: \.rs$
         exclude: ^third_party/
