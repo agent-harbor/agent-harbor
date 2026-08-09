@@ -1,5 +1,7 @@
 # PostgreSQL Production Deployment Guide
 
+<!-- cspell:words ahpr libpq -->
+
 This document describes the configuration and deployment requirements for running Agent Harbor
 with PostgreSQL as the backend database in production environments.
 
@@ -186,6 +188,72 @@ phase with no default:
   select it only after old rollback targets are retired, or for a fresh install
   with no old fleet.
 
+### Exact-legacy bridge artifact
+
+The Linux flake output
+`ahpr-m01-legacy-signed-context-bridge` is the reproducible outer artifact for
+the first rollout stage. It evaluates the exact product flake at
+`61d73a7ae69438890930731ffc0bfa55bd196d15` with that flake's historical locked
+dependency graph. The historical flake's platform input is independently
+cross-checked against the outer lock's exact
+`3536c2efdbb97a6530ec2e6a2b127303c17a6bd3` source and NAR hash. The installed
+`share/agent-harbor/ahpr-m01-bridge-artifact.json` is the machine-readable
+source, command, topology, and later evidence contract.
+
+The artifact exposes two fixed historical serving entry points:
+`ah-legacy-access-point` invokes the product fleet/access-point role with a
+fixed `--no-rest` before caller arguments, and
+`ah-legacy-executor-gateway` invokes the dedicated executor-gateway role. Both
+require `AH_GATEWAY_DATABASE_URL` to name PostgreSQL, require an explicit
+`--fleet-listen`, exactly one explicit `--server-identity files|spiffe`, and a
+syntax-constrained nonempty `AH_NODE_ID`. Files mode requires exactly one
+certificate, key, and verification CA; SPIFFE mode requires exactly one socket
+and server ID. Cross-mode material, duplicate identity arguments, and the
+historical in-process CA-signing-key path are rejected. The wrappers also
+reject development identity, REST/database selection on the command line, the
+optional HTTP CONNECT proxy surface, REST override variables, known
+database-owner aliases, and libpq credential variables. They reach the shared
+production catalog only through the historical
+`Database::connect_existing_postgres` path. The historical access-point also
+retains its local SQLite control-plane database and may migrate that local
+file; the bridge prohibition is specifically against any startup migration or
+schema expansion of the production PostgreSQL catalog.
+
+The exact binary validates the selected files/SPIFFE mode's paths, PEM
+contents, SPIFFE ID, and Workload API response when it starts; the outer wrapper
+does not read the secret material. `AH_NODE_ID` is supplied by deployment, not
+derived or attested by the wrapper, so rollout evidence must bind that value to
+the expected node, process, and artifact identity.
+
+Neither exact historical serving role implements signed organization-context
+generation. Their environment must not contain `AH_ORG_CONTEXT_HMAC_KEY`, and
+they must not be assumed functional after `legacy-signed-context` commits. That
+cutover is therefore the rollback limit for this artifact unless a separate,
+reviewed compatibility mechanism is proven first.
+
+This artifact is not the commercial HTTP/WebUI plane. In particular it does
+not expose the legacy `ah-platform-access-point`, whose startup is migration
+capable. The access-point wrapper forces its otherwise-default REST listener
+off; the dedicated gateway also disables REST internally. The access-point
+still runs its historical local ACP/control/recording services, but it cannot
+serve the WebUI and does not prove that the current Admin API or WebUI is
+available. Its drop-in `ah-migrate` wrapper permits only value-free two-file
+credential preflight and `run --phase legacy-signed-context`;
+`schema-only-expansion` and `full-current` are unavailable from this artifact.
+
+The pre-cutover rollout ledger requires artifact identity, connect-existing
+startup, and health for every process. Each executor gateway additionally
+requires successful authorized QUIC and cross-organization-denial probes.
+`signed-org-context` is forbidden in this input ledger because the old
+processes cannot produce it before the policy exists. After the policy-only
+cutover commits, use an external restricted-role PostgreSQL policy probe: a
+valid HMAC-signed organization context must work, while an unsigned or altered
+context must remain invisible. Bind one result to each of the four
+already-authorized node/process/artifact observations, its NAR digest, the
+exact refs, and a new observation window. The old processes cannot supply this
+probe. This is retained production outcome evidence; it must not be fed back as
+evidence that self-authorizes the already completed cutover.
+
 ### Legacy signed-context authorization and evidence
 
 `legacy-signed-context` must receive two distinct canonical JSON documents. The
@@ -214,9 +282,15 @@ and exactly this topology, with no missing, duplicate, or additional process:
 | `agent-harbor-prod-gateway-002` | executor gateway |
 
 Every observed artifact and ref must match its authorization, and its probe set
-must match exactly with every result true. Validate and protect the final
-documents as deployment inputs; do not derive authorization from the observed
-fleet or place either document in an application release artifact.
+must match the binary's exact pre-cutover role set with every result true:
+access points require `artifact-identity`, `connect-existing`, and `health`;
+executor gateways additionally require `quic-authorized` and
+`quic-cross-org-denied`. `signed-org-context` is deliberately not admissible in
+either input document. Validate and protect the final documents as deployment
+inputs; do not derive authorization from the observed fleet or place either
+document in an application release artifact. Collect the signed-context result
+only after commit through the external restricted-role policy probe described
+above.
 
 Only after that validation succeeds does the one-shot open a single-connection
 owner pool, acquire the SQLx migration advisory lock, and begin one

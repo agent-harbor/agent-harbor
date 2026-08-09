@@ -358,14 +358,14 @@ fn observed_bridge_processes() -> Vec<Value> {
             "access-point",
             "access-point-001@61d73",
             '1',
-            &["connect-existing", "health", "signed-org-context"][..],
+            &["artifact-identity", "connect-existing", "health"][..],
         ),
         (
             "agent-harbor-prod-002",
             "access-point",
             "access-point-002@61d73",
             '2',
-            &["connect-existing", "health", "signed-org-context"][..],
+            &["artifact-identity", "connect-existing", "health"][..],
         ),
         (
             "agent-harbor-prod-gateway-001",
@@ -373,10 +373,11 @@ fn observed_bridge_processes() -> Vec<Value> {
             "executor-gateway-001@61d73",
             '3',
             &[
+                "artifact-identity",
+                "connect-existing",
                 "health",
                 "quic-authorized",
                 "quic-cross-org-denied",
-                "signed-org-context",
             ][..],
         ),
         (
@@ -385,10 +386,11 @@ fn observed_bridge_processes() -> Vec<Value> {
             "executor-gateway-002@61d73",
             '4',
             &[
+                "artifact-identity",
+                "connect-existing",
                 "health",
                 "quic-authorized",
                 "quic-cross-org-denied",
-                "signed-org-context",
             ][..],
         ),
     ]

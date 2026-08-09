@@ -33,6 +33,40 @@
         "type": "github"
       }
     },
+    "ahpr-legacy-platform": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1784621798,
+        "narHash": "sha256-cMs5n0svhlkUqsGtDAm3tE7HjgKtTetQ7bjVQ7UQK6s=",
+        "owner": "agent-harbor",
+        "repo": "platform",
+        "rev": "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3",
+        "type": "github"
+      },
+      "original": {
+        "owner": "agent-harbor",
+        "repo": "platform",
+        "rev": "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3",
+        "type": "github"
+      }
+    },
+    "ahpr-legacy-product": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1784734768,
+        "narHash": "sha256-eCKWXa6UO4aFK54qfhz3ciVwx3gLxKCkpGxErdbufLU=",
+        "owner": "agent-harbor",
+        "repo": "agent-harbor",
+        "rev": "61d73a7ae69438890930731ffc0bfa55bd196d15",
+        "type": "github"
+      },
+      "original": {
+        "owner": "agent-harbor",
+        "repo": "agent-harbor",
+        "rev": "61d73a7ae69438890930731ffc0bfa55bd196d15",
+        "type": "github"
+      }
+    },
     "blueprint": {
       "inputs": {
         "nixpkgs": [
@@ -2383,6 +2417,8 @@
     },
     "root": {
       "inputs": {
+        "ahpr-legacy-platform": "ahpr-legacy-platform",
+        "ahpr-legacy-product": "ahpr-legacy-product",
         "bundlers": "bundlers",
         "flake-parts": [
           "nixos-modules",
