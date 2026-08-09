@@ -171,13 +171,11 @@ rest-chat-notification-e2e = { max-threads = 1 }
 # whole family stays deterministic under the full-workspace run.
 daemon-spawn-heavy = { max-threads = 1 }
 # The hosted_rls_boot tests drive the REAL hosted-server boot path against
-# PostgreSQL, which provisions/alters the CLUSTER-GLOBAL four roles
-# (ah_schema_owner / ah_request / ah_worker / ah_maintenance) via the platform
-# `run_migrations` (production role names, NOT per-test-suffixed). Two of these
-# tests running concurrently issue `CREATE ROLE` / `ALTER ROLE` against the same
-# shared `pg_authid` rows and PostgreSQL aborts one with `tuple concurrently
-# updated`. Each test still isolates its own DATABASE, so serializing the binary
-# (not the whole suite) removes the only shared-catalog contention point.
+# PostgreSQL with per-test databases and four per-test-suffixed roles. The
+# narrow `ah_crypto_executor` role is intentionally CLUSTER-GLOBAL, however,
+# and its exact posture permits only the current fixture owner as a member.
+# Serialize the binary so one fixture can migrate, serve, then revoke that edge
+# and drop its roles before the next fixture starts.
 hosted-rls-boot = { max-threads = 1 }
 # Scheduled task runtime integration tests share a serial_test file lock across
 # binaries. Let nextest queue them before process start so lock wait time does
@@ -261,9 +259,8 @@ test-group = 'agentfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# Serialize the hosted_rls_boot binary: its tests share the cluster-global PG
-# roles (see the `hosted-rls-boot` group note) and otherwise race on
-# `pg_authid` with `tuple concurrently updated`.
+# Serialize the hosted_rls_boot binary around its exact cluster-global crypto
+# executor membership (see the `hosted-rls-boot` group note).
 filter = 'package(ah-rest-server) & binary(hosted_rls_boot)'
 test-group = 'hosted-rls-boot'
 

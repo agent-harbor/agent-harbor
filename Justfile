@@ -4833,6 +4833,16 @@ test-hosted-serving-split-pg:
           cargo nextest run -p ah-rest-server --profile single \
             --test hosted_boot_pg --test hosted_rls_boot'
 
+# AHPR-M01 exact legacy signed-context bridge gate. Run the complete ah-migrate
+# package so the three real-PostgreSQL cutover tests, the canonical two-document
+# parser/file-safety matrix, and every earlier migration phase stay regression-
+# free together. PostgreSQL absence is a failure, never a passing skip.
+test-ahpr-m01-bridge-phase-pg:
+    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+        {{CARGO_DEBUG_ENV}} \
+        cargo nextest run -p ah-migrate --profile single
+
 # Pure module-evaluation guard for the hosted request/worker/maintenance
 # credential split. No credential contents or cloud access are required.
 test-hosted-credential-split-nix:

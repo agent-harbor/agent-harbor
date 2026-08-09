@@ -27,11 +27,12 @@
 //!
 //! Isolation: each test provisions its own PostgreSQL *database* off the admin
 //! `DATABASE_URL`, named with the M0b `PgNames::with_suffix`-style per-run-unique
-//! token, so the production `public` schema each test migrates is fully isolated
-//! and the tests are safe under the default parallel runner. (The cluster-global
-//! four roles are shared, but every safety-relevant fact the assertion checks —
-//! table ownership, per-table RLS/FORCE — is per-database, and the migration
-//! re-asserts NOSUPERUSER/NOBYPASSRLS on the shared roles on every boot.)
+//! token, so the production `public` schema each test migrates is fully isolated.
+//! The four fixture roles are unique too, but the narrow
+//! `ah_crypto_executor` role is deliberately cluster-global and its exact
+//! posture permits only the current fixture owner as a member. Nextest therefore
+//! serializes this binary, and every teardown revokes that membership and drops
+//! the four unique roles after dropping the test database.
 //!
 //! PostgreSQL is mandatory. Absence of `DATABASE_URL` panics; the canonical
 //! `just test-hosted-serving-split-pg` target always provisions an ephemeral
@@ -146,8 +147,8 @@ async fn create_test_database(admin_url: &str, dbname: &str) -> String {
     url_with_database(admin_url, dbname)
 }
 
-/// Drop a test database (terminating any lingering backends first).
-async fn drop_test_database(admin_url: &str, dbname: &str) {
+/// Drop a test database and its cluster-global isolated-role fixture.
+async fn drop_test_database(admin_url: &str, dbname: &str, names: &PgNames) {
     let admin = admin_pool(admin_url).await;
     let _ = sqlx::raw_sql(
         format!(
@@ -158,9 +159,13 @@ async fn drop_test_database(admin_url: &str, dbname: &str) {
     )
     .execute(&admin)
     .await;
-    let _ = sqlx::raw_sql(format!("DROP DATABASE IF EXISTS {dbname} WITH (FORCE)").as_str())
+    sqlx::raw_sql(format!("DROP DATABASE IF EXISTS {dbname} WITH (FORCE)").as_str())
         .execute(&admin)
-        .await;
+        .await
+        .unwrap_or_else(|error| panic!("DROP DATABASE {dbname} failed: {error}"));
+    test_support::cleanup_isolated_pg_names(&admin, names)
+        .await
+        .unwrap_or_else(|error| panic!("clean isolated PostgreSQL fixture failed: {error}"));
     admin.close().await;
 }
 
@@ -171,6 +176,7 @@ async fn prepare_hosted_database(db_url: &str, names: &PgNames) -> (String, Stri
         migration_database_url: db_url.to_string(),
         org_context_signer: test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
+        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -302,7 +308,7 @@ async fn hosted_server_boots_against_forced_rls_postgres() {
     let server = match server {
         Ok(s) => s,
         Err(e) => {
-            drop_test_database(&admin_url, &dbname).await;
+            drop_test_database(&admin_url, &dbname, &names).await;
             panic!("hosted server must boot against a clean forced-RLS PostgreSQL, got: {e}");
         }
     };
@@ -334,7 +340,7 @@ async fn hosted_server_boots_against_forced_rls_postgres() {
     }
 
     handle.abort();
-    drop_test_database(&admin_url, &dbname).await;
+    drop_test_database(&admin_url, &dbname, &names).await;
 
     assert!(
         served,
@@ -383,7 +389,7 @@ async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
     let server = match server {
         Ok(s) => s,
         Err(e) => {
-            drop_test_database(&admin_url, &dbname).await;
+            drop_test_database(&admin_url, &dbname, &names).await;
             panic!(
                 "hosted server must boot with both ah-local-db task sessions and platform \
                  auth_sessions co-applied to one database, got: {e}"
@@ -443,7 +449,7 @@ async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
     probe.close().await;
     drop(server);
 
-    drop_test_database(&admin_url, &dbname).await;
+    drop_test_database(&admin_url, &dbname, &names).await;
 
     assert_eq!(
         task_sessions_task_id, 1,
@@ -517,7 +523,7 @@ async fn hosted_server_refuses_unsafe_postgres() {
     // can be removed.
     drop(result);
 
-    drop_test_database(&admin_url, &dbname).await;
+    drop_test_database(&admin_url, &dbname, &names).await;
 
     assert!(
         refused,

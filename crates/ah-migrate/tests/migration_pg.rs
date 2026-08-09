@@ -6,15 +6,21 @@
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_migrate::{
-    MigrationConfig, MigrationError, MigrationPhase, PLATFORM_MIGRATION_APPLICATION_NAME,
-    PRODUCT_MIGRATION_APPLICATION_NAME, run_migration,
+    LEGACY_CONTEXT_MIGRATION_APPLICATION_NAME, MIGRATION_DATABASE_URL_ENV, MigrationConfig,
+    MigrationError, MigrationPhase, ORG_CONTEXT_HMAC_KEY_ENV, PLATFORM_MIGRATION_APPLICATION_NAME,
+    PRODUCT_MIGRATION_APPLICATION_NAME, ROLLOUT_AUTHORIZATION_FILE_ENV, ROLLOUT_EVIDENCE_FILE_ENV,
+    run_migration,
 };
 use ah_platform_api::schema::PgNames;
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
@@ -23,6 +29,18 @@ const PRE_RENAME_MAX_VERSION: i64 = 20260719000003;
 const PRE_HOSTED_PARITY_MAX_VERSION: i64 = 20260728000002;
 const RENAME_VERSION: i64 = 20260721000001;
 const HOSTED_PARITY_VERSION: i64 = 20260805000001;
+const LEGACY_BRIDGE_PRODUCT_REF: &str = "61d73a7ae69438890930731ffc0bfa55bd196d15";
+const LEGACY_BRIDGE_PLATFORM_REF: &str = "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3";
+const LEGACY_BRIDGE_POSTGRES_SQL: &str = include_str!("fixtures/platform-3536/postgres.sql");
+const LEGACY_BRIDGE_RLS_SQL: &str = include_str!("fixtures/platform-3536/rls.sql");
+const LEGACY_BRIDGE_POSTGRES_SHA256: &str =
+    "cc386d47330c9679551dcf642b8fbdb3ce56eec993ccffff407d377c26f27a06";
+const LEGACY_BRIDGE_RLS_SHA256: &str =
+    "9b59f8e5d6e4755efdf9ae40caa559438c007e6a8aaf747c9a59ced1b60ccd72";
+const TEST_ORG_CONTEXT_KEY_HEX: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const OTHER_ORG_CONTEXT_KEY_HEX: &str =
+    "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
 const HOSTED_CURRENT_ADDITIVE_TABLES: &[&str] = &[
     "api_keys",
     "channel_messages",
@@ -171,6 +189,56 @@ async fn drop_database(admin_url: &str, database: &str) {
     admin.close().await;
 }
 
+async fn drop_bridge_roles(admin_url: &str, names: &PgNames) {
+    assert!(
+        [
+            &names.owner,
+            &names.request,
+            &names.worker,
+            &names.maintenance
+        ]
+        .iter()
+        .all(|name| name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')),
+        "bridge test role names must be safe derived identifiers"
+    );
+    let admin = admin_pool(admin_url).await;
+    sqlx::raw_sql(&format!(
+        "DO $$
+         DECLARE granted_role TEXT; membership_grantor TEXT;
+         BEGIN
+           FOR granted_role, membership_grantor IN
+             SELECT granted.rolname, grantor.rolname
+             FROM pg_auth_members membership
+             JOIN pg_roles granted ON granted.oid = membership.roleid
+             JOIN pg_roles member ON member.oid = membership.member
+             JOIN pg_roles grantor ON grantor.oid = membership.grantor
+             WHERE granted.rolname IN ('{}', '{}', '{}')
+               AND member.rolname = '{}'
+           LOOP
+             EXECUTE pg_catalog.format(
+               'REVOKE %I FROM %I GRANTED BY %I',
+               granted_role, '{}', membership_grantor);
+           END LOOP;
+         END $$;
+         DROP ROLE IF EXISTS {}, {}, {}, {};",
+        names.crypto_executor,
+        names.request,
+        names.maintenance,
+        names.owner,
+        names.owner,
+        names.owner,
+        names.request,
+        names.worker,
+        names.maintenance,
+    ))
+    .execute(&admin)
+    .await
+    .expect("remove isolated bridge roles and shared crypto authority edge");
+    admin.close().await;
+}
+
 fn migrator_through(version: i64) -> Migrator {
     Migrator {
         migrations: Cow::Owned(
@@ -194,6 +262,7 @@ async fn assert_no_migrator_sessions(url: &str) {
     .bind(vec![
         PRODUCT_MIGRATION_APPLICATION_NAME,
         PLATFORM_MIGRATION_APPLICATION_NAME,
+        LEGACY_CONTEXT_MIGRATION_APPLICATION_NAME,
     ])
     .fetch_one(&observer)
     .await
@@ -203,6 +272,345 @@ async fn assert_no_migrator_sessions(url: &str) {
         sessions, 0,
         "one-shot migration retained a PostgreSQL session"
     );
+}
+
+fn render_legacy_bridge_rls(names: &PgNames) -> String {
+    LEGACY_BRIDGE_RLS_SQL
+        .replace("@SCHEMA@", &names.schema)
+        .replace("@SEC_SCHEMA@", &names.sec_schema)
+        .replace("@OWNER@", &names.owner)
+        .replace("@REQUEST@", &names.request)
+        .replace("@WORKER@", &names.worker)
+        .replace("@MAINT@", &names.maintenance)
+}
+
+async fn install_exact_unsigned_context_fixture(pool: &PgPool, names: &PgNames) {
+    assert_eq!(
+        format!(
+            "{:x}",
+            Sha256::digest(LEGACY_BRIDGE_POSTGRES_SQL.as_bytes())
+        ),
+        LEGACY_BRIDGE_POSTGRES_SHA256,
+        "tracked postgres.sql drifted from the byte-sealed platform source"
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(LEGACY_BRIDGE_RLS_SQL.as_bytes())),
+        LEGACY_BRIDGE_RLS_SHA256,
+        "tracked rls.sql drifted from the byte-sealed platform source"
+    );
+    assert_eq!(
+        LEGACY_BRIDGE_PLATFORM_REF, "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3",
+        "the platform source revision is part of the exact bridge contract"
+    );
+
+    sqlx::raw_sql(LEGACY_BRIDGE_POSTGRES_SQL)
+        .execute(pool)
+        .await
+        .expect("apply byte-sealed platform postgres.sql");
+    sqlx::raw_sql(&render_legacy_bridge_rls(names))
+        .execute(pool)
+        .await
+        .expect("apply byte-sealed platform rls.sql");
+}
+
+async fn assert_unsigned_context_unmutated(pool: &PgPool, names: &PgNames) {
+    let verifier_exists: bool = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.%I', $1, 'org_context_verifier_key')) IS NOT NULL",
+    )
+    .bind(&names.sec_schema)
+    .fetch_one(pool)
+    .await
+    .expect("inspect absent verifier relation");
+    assert!(
+        !verifier_exists,
+        "a refused cutover created the verifier relation"
+    );
+    let signed_helpers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE n.nspname = $1 \
+           AND p.proname IN ('constant_time_equal_32', 'context_mac', \
+                             'context_is_valid', 'set_org_context')",
+    )
+    .bind(&names.sec_schema)
+    .fetch_one(pool)
+    .await
+    .expect("inspect absent signed helpers");
+    assert_eq!(
+        signed_helpers, 0,
+        "a refused cutover created signed helpers"
+    );
+    let crypto_schema_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = $1)")
+            .bind(&names.crypto_schema)
+            .fetch_one(pool)
+            .await
+            .expect("inspect absent bridge crypto schema");
+    assert!(
+        !crypto_schema_exists,
+        "a refused cutover created the bridge crypto schema"
+    );
+}
+
+fn observed_bridge_processes() -> Vec<Value> {
+    [
+        (
+            "agent-harbor-prod-001",
+            "access-point",
+            "access-point-001@61d73",
+            '1',
+            &["connect-existing", "health", "signed-org-context"][..],
+        ),
+        (
+            "agent-harbor-prod-002",
+            "access-point",
+            "access-point-002@61d73",
+            '2',
+            &["connect-existing", "health", "signed-org-context"][..],
+        ),
+        (
+            "agent-harbor-prod-gateway-001",
+            "executor-gateway",
+            "executor-gateway-001@61d73",
+            '3',
+            &[
+                "health",
+                "quic-authorized",
+                "quic-cross-org-denied",
+                "signed-org-context",
+            ][..],
+        ),
+        (
+            "agent-harbor-prod-gateway-002",
+            "executor-gateway",
+            "executor-gateway-002@61d73",
+            '4',
+            &[
+                "health",
+                "quic-authorized",
+                "quic-cross-org-denied",
+                "signed-org-context",
+            ][..],
+        ),
+    ]
+    .into_iter()
+    .map(|(node, role, process_identity, digest, probes)| {
+        serde_json::json!({
+            "artifact_sha256": digest.to_string().repeat(64),
+            "node": node,
+            "platform_ref": LEGACY_BRIDGE_PLATFORM_REF,
+            "probes": probes.iter().map(|probe| ((*probe).to_string(), true)).collect::<std::collections::BTreeMap<_, _>>(),
+            "process_identity": process_identity,
+            "product_ref": LEGACY_BRIDGE_PRODUCT_REF,
+            "role": role
+        })
+    })
+    .collect()
+}
+
+fn write_valid_rollout_documents(directory: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+    let observed = observed_bridge_processes();
+    let authorized: Vec<Value> = observed
+        .iter()
+        .map(|process| {
+            serde_json::json!({
+                "artifact_sha256": process["artifact_sha256"],
+                "node": process["node"],
+                "process_identity": process["process_identity"],
+                "required_probes": process["probes"].as_object().unwrap().keys().collect::<Vec<_>>(),
+                "role": process["role"]
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "bridge_platform_ref": LEGACY_BRIDGE_PLATFORM_REF,
+        "bridge_product_ref": LEGACY_BRIDGE_PRODUCT_REF,
+        "observed_at_unix_seconds": 100,
+        "processes": observed,
+        "unsigned_legacy_process_count": 0
+    });
+    // All schema strings are ASCII and all numbers are integers. serde_json's
+    // default sorted map representation is therefore byte-identical to the
+    // RFC 8785 serialization enforced by the production reader.
+    let payload_bytes = serde_json::to_vec(&payload).expect("serialize canonical payload");
+    let evidence_sha256 = format!("{:x}", Sha256::digest(payload_bytes));
+    let authorization = serde_json::json!({
+        "authorization": {
+            "bridge_platform_ref": LEGACY_BRIDGE_PLATFORM_REF,
+            "bridge_product_ref": LEGACY_BRIDGE_PRODUCT_REF,
+            "evidence_sha256": evidence_sha256,
+            "observed_at_unix_seconds_max": 200,
+            "observed_at_unix_seconds_min": 50,
+            "processes": authorized
+        },
+        "schema": "agent-harbor.legacy-bridge-authorization.v1"
+    });
+    let evidence = serde_json::json!({
+        "evidence_sha256": evidence_sha256,
+        "payload": payload,
+        "schema": "agent-harbor.legacy-bridge-evidence.v1"
+    });
+    let authorization_path = directory.path().join("authorization.json");
+    let evidence_path = directory.path().join("evidence.json");
+    std::fs::write(
+        &authorization_path,
+        serde_json::to_vec(&authorization).expect("serialize canonical authorization"),
+    )
+    .expect("write rollout authorization");
+    std::fs::write(
+        &evidence_path,
+        serde_json::to_vec(&evidence).expect("serialize canonical evidence"),
+    )
+    .expect("write rollout evidence");
+    std::fs::set_permissions(&authorization_path, std::fs::Permissions::from_mode(0o400))
+        .expect("protect rollout authorization");
+    std::fs::set_permissions(&evidence_path, std::fs::Permissions::from_mode(0o400))
+        .expect("protect rollout evidence");
+    (authorization_path, evidence_path)
+}
+
+fn legacy_context_config(
+    url: &str,
+    names: &PgNames,
+    authorization: &Path,
+    evidence: &Path,
+    key_hex: &str,
+) -> MigrationConfig {
+    let mut config =
+        MigrationConfig::from_lookup(MigrationPhase::LegacySignedContext, |name| match name {
+            MIGRATION_DATABASE_URL_ENV => Some(url.to_string()),
+            ORG_CONTEXT_HMAC_KEY_ENV => Some(key_hex.to_string()),
+            ROLLOUT_AUTHORIZATION_FILE_ENV => Some(authorization.to_string_lossy().into_owned()),
+            ROLLOUT_EVIDENCE_FILE_ENV => Some(evidence.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .expect("construct independently ledger-gated legacy-context config");
+    config.platform_names = Some(names.clone());
+    config
+}
+
+async fn assert_legacy_cutover_refused_without_mutation(
+    url: &str,
+    names: &PgNames,
+    authorization: &Path,
+    evidence: &Path,
+) {
+    let error = run_migration(legacy_context_config(
+        url,
+        names,
+        authorization,
+        evidence,
+        TEST_ORG_CONTEXT_KEY_HEX,
+    ))
+    .await
+    .expect_err("hostile shared catalog must refuse the legacy cutover");
+    assert_eq!(error, MigrationError::LegacyContextMigration);
+    assert_no_migrator_sessions(url).await;
+    let inspect = admin_pool(url).await;
+    assert_unsigned_context_unmutated(&inspect, names).await;
+    let later_product_records: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version > $1")
+            .bind(PRE_RENAME_MAX_VERSION)
+            .fetch_one(&inspect)
+            .await
+            .expect("inspect metadata after refused cutover");
+    assert_eq!(
+        later_product_records, 0,
+        "refused cutover advanced product migration metadata"
+    );
+    inspect.close().await;
+}
+
+fn hostile_catalog_sql(case: &str, names: &PgNames) -> String {
+    match case {
+        "additional-relation" => {
+            "CREATE TABLE bridge_attacker_extra (id BIGINT PRIMARY KEY)".to_string()
+        }
+        "missing-index" => "DROP INDEX idx_users_email".to_string(),
+        "column" => "ALTER TABLE users ALTER COLUMN email DROP NOT NULL".to_string(),
+        "constraint" => {
+            "ALTER TABLE users ADD CONSTRAINT bridge_attacker_constraint CHECK (email <> '')"
+                .to_string()
+        }
+        "trigger" => {
+            "ALTER TABLE admin_audit_log DISABLE TRIGGER trg_admin_audit_log_immutable".to_string()
+        }
+        "rule" => {
+            "CREATE RULE bridge_attacker_rule AS ON UPDATE TO users DO ALSO NOTHING".to_string()
+        }
+        "inheritance" => "CREATE TABLE bridge_attacker_parent (id BIGINT); \
+             CREATE TABLE bridge_attacker_child (id BIGINT) INHERITS (bridge_attacker_parent)"
+            .to_string(),
+        "policy" => format!(
+            "ALTER POLICY ah_tenant_isolation ON org_members TO {} \
+             USING (true) WITH CHECK (true)",
+            names.request
+        ),
+        "function" => format!(
+            "CREATE OR REPLACE FUNCTION {}.current_org_id() RETURNS TEXT \
+             LANGUAGE sql VOLATILE SET search_path = pg_catalog \
+             AS $$ SELECT 'attacker'::text $$; \
+             REVOKE EXECUTE ON FUNCTION {}.current_org_id() FROM {}",
+            names.sec_schema, names.sec_schema, names.request
+        ),
+        "schema-relation-acl" => format!(
+            "GRANT CREATE ON SCHEMA {} TO {}; GRANT INSERT ON users TO {}",
+            names.sec_schema, names.request, names.maintenance
+        ),
+        "owner-provenance" => format!("ALTER TABLE users OWNER TO {}", names.maintenance),
+        "sequence" => format!(
+            "DO $$ DECLARE target_sequence TEXT; BEGIN \
+               SELECT format('%I.%I', schemaname, sequencename) INTO target_sequence \
+               FROM pg_sequences WHERE schemaname = '{}' ORDER BY sequencename LIMIT 1; \
+               IF target_sequence IS NULL THEN RAISE EXCEPTION 'released sequence missing'; END IF; \
+               EXECUTE format('ALTER SEQUENCE %s INCREMENT BY 2', target_sequence); \
+             END $$",
+            names.schema
+        ),
+        "type-domain-enum" => format!(
+            "CREATE TYPE {}.bridge_attacker_enum AS ENUM ('hostile'); \
+             CREATE DOMAIN {}.bridge_attacker_domain AS TEXT CHECK (VALUE <> '')",
+            names.sec_schema, names.sec_schema
+        ),
+        "default-acl" => format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA {} \
+             REVOKE DELETE ON TABLES FROM {}",
+            names.schema, names.request
+        ),
+        "extension" => format!("CREATE EXTENSION hstore WITH SCHEMA {}", names.sec_schema),
+        "event-trigger" => "CREATE SCHEMA bridge_event_aux; \
+             CREATE FUNCTION bridge_event_aux.guard() RETURNS event_trigger \
+             LANGUAGE plpgsql AS $$ BEGIN NULL; END $$; \
+             CREATE EVENT TRIGGER bridge_attacker_event ON ddl_command_start \
+             WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION bridge_event_aux.guard()"
+            .to_string(),
+        _ => panic!("unknown hostile catalog case: {case}"),
+    }
+}
+
+async fn assert_hostile_catalog_case(
+    admin_url: &str,
+    case: &str,
+    authorization: &Path,
+    evidence: &Path,
+) {
+    let database = format!("ahmigrate_legacy_hostile_{}", uniq());
+    let url = create_database(admin_url, &database).await;
+    let names = platform_names_in_product_schema(&uniq());
+    let pool = admin_pool(&url).await;
+    migrator_through(PRE_RENAME_MAX_VERSION)
+        .run(&pool)
+        .await
+        .expect("apply exact pre-rename product manifest for hostile probe");
+    install_exact_unsigned_context_fixture(&pool, &names).await;
+    sqlx::raw_sql(&hostile_catalog_sql(case, &names))
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|error| panic!("inject hostile catalog case {case}: {error}"));
+    pool.close().await;
+
+    assert_legacy_cutover_refused_without_mutation(&url, &names, authorization, evidence).await;
+    drop_database(admin_url, &database).await;
+    drop_bridge_roles(admin_url, &names).await;
 }
 
 async fn assert_old_and_current_parity_keys_converge(pool: &PgPool) {
@@ -556,6 +964,341 @@ async fn assert_current_hosted_store_shapes(url: &str) {
 }
 
 #[tokio::test]
+async fn legacy_signed_context_exact_cutover_is_atomic_fail_closed_and_idempotent() {
+    let mut log =
+        TestLog::new("legacy_signed_context_exact_cutover_is_atomic_fail_closed_and_idempotent");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_legacy_context_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    let pool = admin_pool(&url).await;
+    migrator_through(PRE_RENAME_MAX_VERSION)
+        .run(&pool)
+        .await
+        .expect("apply exact pre-rename product manifest");
+    let names = platform_names_in_product_schema(&uniq());
+    install_exact_unsigned_context_fixture(&pool, &names).await;
+
+    // Exercise the exact product admission API directly as well as through the
+    // one-shot. Its error includes the actual digest during deliberate fixture
+    // regeneration; the public ah-migrate error remains sanitized.
+    let mut admission = pool.begin().await.expect("begin exact admission probe");
+    ah_local_db::authenticate_legacy_postgres_shared_catalog_in_transaction(
+        &mut admission,
+        &ah_local_db::LegacySharedCatalogNames {
+            data_schema: &names.schema,
+            security_schema: &names.sec_schema,
+            schema_owner: &names.owner,
+            request: &names.request,
+            worker: &names.worker,
+            maintenance: &names.maintenance,
+        },
+    )
+    .await
+    .expect("byte-sealed product/platform fixture must match the unsigned catalog seal");
+    admission.rollback().await.expect("rollback admission-only probe");
+    assert_unsigned_context_unmutated(&pool, &names).await;
+    pool.close().await;
+
+    let rollout_directory = tempfile::tempdir().expect("rollout document directory");
+    let (authorization, evidence) = write_valid_rollout_documents(&rollout_directory);
+
+    run_migration(legacy_context_config(
+        &url,
+        &names,
+        &authorization,
+        &evidence,
+        TEST_ORG_CONTEXT_KEY_HEX,
+    ))
+    .await
+    .expect("atomically cut over the exact unsigned shared catalog");
+    assert_no_migrator_sessions(&url).await;
+
+    let inspect = admin_pool(&url).await;
+    let later_product_records: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version > $1")
+            .bind(PRE_RENAME_MAX_VERSION)
+            .fetch_one(&inspect)
+            .await
+            .expect("inspect unchanged product migration metadata");
+    assert_eq!(
+        later_product_records, 0,
+        "policy-only cutover advanced product migration metadata"
+    );
+
+    let org_id = uuid::Uuid::new_v4().to_string();
+    let user_id = format!("bridge-user-{}", uniq());
+    sqlx::query("INSERT INTO tenants (id, name, slug) VALUES ($1::uuid, $2, $3)")
+        .bind(&org_id)
+        .bind(format!("Bridge org {org_id}"))
+        .bind(format!("bridge-org-{}", uniq()))
+        .execute(&inspect)
+        .await
+        .expect("seed exact legacy tenant");
+    sqlx::query("INSERT INTO users (id, email, name) VALUES ($1, $2, $3)")
+        .bind(&user_id)
+        .bind(format!("{user_id}@example.invalid"))
+        .bind("Bridge user")
+        .execute(&inspect)
+        .await
+        .expect("seed exact legacy user");
+    sqlx::query("INSERT INTO org_members (id, org_id, user_id) VALUES ($1, $2::uuid, $3)")
+        .bind(format!("bridge-member-{}", uniq()))
+        .bind(&org_id)
+        .bind(&user_id)
+        .execute(&inspect)
+        .await
+        .expect("seed exact legacy membership");
+
+    let mut raw = inspect.begin().await.expect("begin raw-GUC probe");
+    sqlx::query(&format!("SET LOCAL ROLE {}", names.request))
+        .execute(&mut *raw)
+        .await
+        .expect("assume request role");
+    sqlx::query("SELECT set_config('ah.org_id', $1, true)")
+        .bind(&org_id)
+        .execute(&mut *raw)
+        .await
+        .expect("set attacker-controlled raw org GUC");
+    let raw_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM org_members")
+        .fetch_one(&mut *raw)
+        .await
+        .expect("query under raw org GUC");
+    assert_eq!(raw_rows, 0, "raw org GUC bypassed signed RLS");
+    raw.rollback().await.expect("rollback raw-GUC probe");
+
+    let mut signed = inspect.begin().await.expect("begin signed-context probe");
+    let mac: Vec<u8> = sqlx::query_scalar(&format!("SELECT {}.context_mac($1)", names.sec_schema))
+        .bind(&org_id)
+        .fetch_one(&mut *signed)
+        .await
+        .expect("derive proof as migration principal");
+    sqlx::query(&format!("SET LOCAL ROLE {}", names.request))
+        .execute(&mut *signed)
+        .await
+        .expect("assume request role for signed probe");
+    sqlx::query(&format!(
+        "SELECT {}.set_org_context($1, $2)",
+        names.sec_schema
+    ))
+    .bind(&org_id)
+    .bind(mac)
+    .execute(&mut *signed)
+    .await
+    .expect("install HMAC-verified org context");
+    let settings: (String, String) =
+        sqlx::query_as("SELECT current_setting('ah.tenant_id'), current_setting('ah.org_id')")
+            .fetch_one(&mut *signed)
+            .await
+            .expect("inspect dual compatibility GUCs");
+    assert_eq!(settings, (org_id.clone(), org_id.clone()));
+    let signed_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM org_members")
+        .fetch_one(&mut *signed)
+        .await
+        .expect("query under signed org context");
+    assert_eq!(signed_rows, 1);
+    signed.rollback().await.expect("rollback signed-context probe");
+    inspect.close().await;
+
+    let signed_catalog = admin_pool(&url).await;
+    let mut signed_admission =
+        signed_catalog.begin().await.expect("begin signed terminal admission probe");
+    ah_local_db::authenticate_legacy_postgres_shared_catalog_in_transaction(
+        &mut signed_admission,
+        &ah_local_db::LegacySharedCatalogNames {
+            data_schema: &names.schema,
+            security_schema: &names.sec_schema,
+            schema_owner: &names.owner,
+            request: &names.request,
+            worker: &names.worker,
+            maintenance: &names.maintenance,
+        },
+    )
+    .await
+    .expect("exact signed terminal catalog must match its independently sealed digest");
+    signed_admission
+        .rollback()
+        .await
+        .expect("rollback signed terminal admission probe");
+    signed_catalog.close().await;
+
+    run_migration(legacy_context_config(
+        &url,
+        &names,
+        &authorization,
+        &evidence,
+        TEST_ORG_CONTEXT_KEY_HEX,
+    ))
+    .await
+    .expect("exact same-key retry must be idempotent");
+    assert_no_migrator_sessions(&url).await;
+    let wrong_key = run_migration(legacy_context_config(
+        &url,
+        &names,
+        &authorization,
+        &evidence,
+        OTHER_ORG_CONTEXT_KEY_HEX,
+    ))
+    .await
+    .expect_err("signed terminal catalog must reject a different key");
+    assert_eq!(wrong_key, MigrationError::LegacyContextMigration);
+    assert_no_migrator_sessions(&url).await;
+
+    let drift = admin_pool(&url).await;
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE {}.org_context_verifier_key ADD COLUMN attacker_marker TEXT",
+        names.sec_schema
+    ))
+    .execute(&drift)
+    .await
+    .expect("drift signed verifier catalog");
+    drift.close().await;
+    let signed_drift = run_migration(legacy_context_config(
+        &url,
+        &names,
+        &authorization,
+        &evidence,
+        TEST_ORG_CONTEXT_KEY_HEX,
+    ))
+    .await
+    .expect_err("drifted signed terminal catalog must fail closed");
+    assert_eq!(signed_drift, MigrationError::LegacyContextMigration);
+    assert_no_migrator_sessions(&url).await;
+
+    log.record(
+        "exact bridge refused hostile catalogs, committed one atomic cutover, denied raw GUCs, and accepted only same-key retry",
+    );
+    drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
+}
+
+#[tokio::test]
+async fn legacy_signed_context_complete_catalog_seal_rejects_hostile_object_classes() {
+    let mut log =
+        TestLog::new("legacy_signed_context_complete_catalog_seal_rejects_hostile_object_classes");
+    let admin_url = required_postgres_url(&log);
+    let rollout_directory = tempfile::tempdir().expect("hostile rollout document directory");
+    let (authorization, evidence) = write_valid_rollout_documents(&rollout_directory);
+
+    let cases = [
+        "additional-relation",
+        "missing-index",
+        "column",
+        "constraint",
+        "trigger",
+        "rule",
+        "inheritance",
+        "policy",
+        "function",
+        "schema-relation-acl",
+        "owner-provenance",
+        "sequence",
+        "type-domain-enum",
+        "default-acl",
+        "extension",
+        "event-trigger",
+    ];
+    for case in cases {
+        assert_hostile_catalog_case(&admin_url, case, &authorization, &evidence).await;
+        log.record(format!(
+            "case={case}: refused before platform and SQLx mutation; privileged session closed"
+        ));
+    }
+}
+
+#[tokio::test]
+async fn legacy_signed_context_outer_transaction_rolls_back_mid_cutover_failure() {
+    let mut log =
+        TestLog::new("legacy_signed_context_outer_transaction_rolls_back_mid_cutover_failure");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_legacy_rollback_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    let names = platform_names_in_product_schema(&uniq());
+    let pool = admin_pool(&url).await;
+    migrator_through(PRE_RENAME_MAX_VERSION)
+        .run(&pool)
+        .await
+        .expect("apply exact pre-rename product manifest");
+    install_exact_unsigned_context_fixture(&pool, &names).await;
+
+    let mut transaction = pool.begin().await.expect("begin composite cutover");
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(transaction.as_mut())
+        .await
+        .expect("set production cutover isolation");
+    ah_local_db::authenticate_legacy_postgres_shared_catalog_in_transaction(
+        &mut transaction,
+        &ah_local_db::LegacySharedCatalogNames {
+            data_schema: &names.schema,
+            security_schema: &names.sec_schema,
+            schema_owner: &names.owner,
+            request: &names.request,
+            worker: &names.worker,
+            maintenance: &names.maintenance,
+        },
+    )
+    .await
+    .expect("authenticate exact product catalog before failure injection");
+    sqlx::raw_sql(
+        "CREATE SCHEMA bridge_failure_aux; \
+         CREATE FUNCTION bridge_failure_aux.reject_table() RETURNS event_trigger \
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected cutover failure'; END $$; \
+         CREATE EVENT TRIGGER bridge_failure_event ON ddl_command_start \
+         WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION bridge_failure_aux.reject_table()",
+    )
+    .execute(transaction.as_mut())
+    .await
+    .expect("install transaction-local cutover failure injection");
+    ah_platform_api::schema::upgrade_legacy_signed_org_context_in_transaction(
+        &mut transaction,
+        &names,
+        &[0x42; 32],
+    )
+    .await
+    .expect_err("injected platform DDL failure must escape the transaction slice");
+    transaction
+        .rollback()
+        .await
+        .expect("caller must immediately roll back the composite transaction");
+
+    assert_unsigned_context_unmutated(&pool, &names).await;
+    let injected_objects: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM pg_event_trigger WHERE evtname = 'bridge_failure_event') \
+              + (SELECT COUNT(*) FROM pg_namespace WHERE nspname = 'bridge_failure_aux')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect rolled-back failure injection");
+    assert_eq!(injected_objects, 0, "outer rollback retained injected DDL");
+    let later_product_records: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version > $1")
+            .bind(PRE_RENAME_MAX_VERSION)
+            .fetch_one(&pool)
+            .await
+            .expect("inspect metadata after platform failure");
+    assert_eq!(later_product_records, 0);
+    let mut retry = pool.begin().await.expect("begin unsigned admission retry");
+    ah_local_db::authenticate_legacy_postgres_shared_catalog_in_transaction(
+        &mut retry,
+        &ah_local_db::LegacySharedCatalogNames {
+            data_schema: &names.schema,
+            security_schema: &names.sec_schema,
+            schema_owner: &names.owner,
+            request: &names.request,
+            worker: &names.worker,
+            maintenance: &names.maintenance,
+        },
+    )
+    .await
+    .expect("rollback must reproduce the exact unsigned catalog seal");
+    retry.rollback().await.expect("rollback retry admission");
+    pool.close().await;
+
+    log.record("mid-platform DDL failure rolled back product/platform/injected state atomically");
+    drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
+}
+
+#[tokio::test]
 async fn migrator_schema_only_preserves_old_manifest_and_prepares_platform_catalog() {
     let mut log =
         TestLog::new("migrator_schema_only_preserves_old_manifest_and_prepares_platform_catalog");
@@ -574,6 +1317,7 @@ async fn migrator_schema_only_preserves_old_manifest_and_prepares_platform_catal
         migration_database_url: url.clone(),
         org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -588,6 +1332,7 @@ async fn migrator_schema_only_preserves_old_manifest_and_prepares_platform_catal
         migration_database_url: url.clone(),
         org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -644,7 +1389,8 @@ async fn migrator_schema_only_preserves_old_manifest_and_prepares_platform_catal
         migration_database_url: url.clone(),
         org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
-        platform_names: Some(names),
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
     })
     .await
     .expect("full-current must record an already-prepared parity catalog idempotently");
@@ -666,6 +1412,7 @@ async fn migrator_schema_only_preserves_old_manifest_and_prepares_platform_catal
         "schema-only expansion preserved old restart, then full-current recorded parity exactly",
     );
     drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
 }
 
 #[tokio::test]
@@ -680,7 +1427,8 @@ async fn migrator_full_current_is_explicit_and_records_rename() {
         migration_database_url: url.clone(),
         org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
-        platform_names: Some(names),
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
     })
     .await
     .expect("explicit full-current migration");
@@ -719,6 +1467,7 @@ async fn migrator_full_current_is_explicit_and_records_rename() {
     inspect.close().await;
     log.record("full-current recorded rename and later manifest");
     drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -740,7 +1489,8 @@ async fn migrator_full_current_accepts_authentic_current_pre_parity_catalog() {
         migration_database_url: url.clone(),
         org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
-        platform_names: Some(names),
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
     })
     .await
     .expect("authentic current pre-parity catalog must advance to full current");
@@ -762,6 +1512,7 @@ async fn migrator_full_current_accepts_authentic_current_pre_parity_catalog() {
     inspect.close().await;
     log.record("authentic current pre-parity catalog advanced to full current exactly");
     drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
 }
 
 #[tokio::test]
@@ -787,6 +1538,7 @@ async fn migrator_failure_closes_privileged_pool_and_does_not_prepare_platform()
         migration_database_url: url.clone(),
         org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -814,6 +1566,7 @@ async fn migrator_failure_closes_privileged_pool_and_does_not_prepare_platform()
     inspect.close().await;
     log.record("hostile product catalog failed closed and left no privileged session");
     drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
 }
 
 #[tokio::test]
@@ -995,6 +1748,7 @@ async fn migrator_hostile_partial_additive_shape_rolls_back_org_expansion_and_pl
         migration_database_url: url.clone(),
         org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1059,6 +1813,7 @@ async fn migrator_hostile_partial_additive_shape_rolls_back_org_expansion_and_pl
     inspect.close().await;
     log.record("hostile partial additive shape refused atomically before platform preparation");
     drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
 }
 
 #[tokio::test]
@@ -1081,6 +1836,7 @@ async fn migrator_hostile_complete_additive_shape_blocks_full_current_without_pa
         migration_database_url: url.clone(),
         org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1099,7 +1855,8 @@ async fn migrator_hostile_complete_additive_shape_blocks_full_current_without_pa
         migration_database_url: url.clone(),
         org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
-        platform_names: Some(names),
+        legacy_bridge_rollout: None,
+        platform_names: Some(names.clone()),
     })
     .await
     .expect_err("hostile complete additive catalog must block full-current");
@@ -1137,4 +1894,5 @@ async fn migrator_hostile_complete_additive_shape_blocks_full_current_without_pa
     inspect.close().await;
     log.record("hostile complete additive shape blocked full-current before metadata changes");
     drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
 }

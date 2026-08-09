@@ -57,11 +57,11 @@ terminated before the migration process exits.
 The combined `DATABASE_URL` path is retained for ordinary self-hosted
 deployments. The managed real-hosted plane uses a stricter process boundary:
 
-| Process                  | Required variables                                                                                                        |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `ah-migrate` one-shot    | `AH_MIGRATION_DATABASE_URL` and `AH_ORG_CONTEXT_HMAC_KEY`                                                                 |
-| `ah-rest-server` serving | `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL`, `AH_MAINTENANCE_DATABASE_URL`, and `AH_ORG_CONTEXT_HMAC_KEY`         |
-| `ah-admin-api` serving   | `AH_SERVING_DATABASE_URL`, `AH_ORG_CONTEXT_HMAC_KEY`, `ADMIN_API_BEARER_TOKENS`, and optional `PORTAL_API_SESSION_TOKENS` |
+| Process                  | Required variables                                                                                                                                             |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah-migrate` one-shot    | `AH_MIGRATION_DATABASE_URL`, `AH_ORG_CONTEXT_HMAC_KEY`, and, only for `legacy-signed-context`, `AH_ROLLOUT_AUTHORIZATION_FILE` plus `AH_ROLLOUT_EVIDENCE_FILE` |
+| `ah-rest-server` serving | `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL`, `AH_MAINTENANCE_DATABASE_URL`, and `AH_ORG_CONTEXT_HMAC_KEY`                                              |
+| `ah-admin-api` serving   | `AH_SERVING_DATABASE_URL`, `AH_ORG_CONTEXT_HMAC_KEY`, `ADMIN_API_BEARER_TOKENS`, and optional `PORTAL_API_SESSION_TOKENS`                                      |
 
 `DATABASE_URL`, `AH_DATABASE_URL`, and every migration/owner alias are forbidden
 in the real-hosted serving process. The serving URL authenticates directly as
@@ -173,6 +173,12 @@ The PostgreSQL-specific product migrations are located in
 `crates/ah-local-db/migrations/postgres/`. The migrator requires an explicit OT8
 phase with no default:
 
+- `legacy-signed-context` is the policy-only first bridge for the exact released
+  product `61d73a7ae69438890930731ffc0bfa55bd196d15` and platform
+  `3536c2efdbb97a6530ec2e6a2b127303c17a6bd3` catalogs. It installs signed
+  organization context without running product migrations or recording new
+  SQLx metadata. It is accepted only after the independently authorized rollout
+  ledger described below validates.
 - `schema-only-expansion` adds the tenants/orgs compatibility schema while
   leaving rename metadata absent, preserving restart/rollback for the exact old
   embedded migration manifest.
@@ -180,8 +186,54 @@ phase with no default:
   select it only after old rollback targets are retired, or for a fresh install
   with no old fleet.
 
-> **Current rollout blockers:** reviewed platform revision
-> `e361ab35b174267b8068da48b1c18e7ab78fdd7c` includes pre-rename `users`
+### Legacy signed-context authorization and evidence
+
+`legacy-signed-context` must receive two distinct canonical JSON documents. The
+authorization document is the operator decision; the evidence document is only
+an observation and cannot authorize itself. Their paths are supplied through
+`AH_ROLLOUT_AUTHORIZATION_FILE` and `AH_ROLLOUT_EVIDENCE_FILE`. Both files must
+be regular, nonempty, at most one MiB, single-link, non-executable, not writable
+by group/other, and owned by root or the migration process's effective UID.
+Symlinks are refused, and the same opened handle is checked before and after its
+contents are read. Common safe modes are `0400`, `0440`, `0444`, `0600`, `0640`,
+and `0644`.
+
+Both documents use unique-key RFC 8785 canonical JSON restricted to ASCII
+strings, exactly interoperable I-JSON integers (absolute value at most
+2^53−1), booleans, arrays, objects, and null. The authorization pins the
+SHA-256 digest of the canonical evidence payload, an observation window, the
+exact product/platform refs, and each required process identity, artifact
+digest, and probe set. The evidence must report zero unsigned legacy processes
+and exactly this topology, with no missing, duplicate, or additional process:
+
+| Node                            | Role             |
+| ------------------------------- | ---------------- |
+| `agent-harbor-prod-001`         | access point     |
+| `agent-harbor-prod-002`         | access point     |
+| `agent-harbor-prod-gateway-001` | executor gateway |
+| `agent-harbor-prod-gateway-002` | executor gateway |
+
+Every observed artifact and ref must match its authorization, and its probe set
+must match exactly with every result true. Validate and protect the final
+documents as deployment inputs; do not derive authorization from the observed
+fleet or place either document in an application release artifact.
+
+Only after that validation succeeds does the one-shot open a single-connection
+owner pool, acquire the SQLx migration advisory lock, and begin one
+repeatable-read transaction. The product admission authenticates the complete
+shared catalog (including the exact byte-sealed legacy platform SQL) before the
+platform API installs and independently authenticates the HMAC-verifying
+signed-context layer. Commit occurs only if both halves succeed; any error is
+immediately rolled back, and the privileged backend must be synchronously gone
+before the process exits. A same-key retry is supported. A different key,
+catalog drift, or unsafe/non-canonical rollout document fails closed.
+
+This implementation and its tests are not production evidence. The production
+authorization/evidence documents, exact artifact observations, and completed
+cutover must be collected and retained by the deployment workflow.
+
+> **Current rollout blockers:** reviewed current platform revision
+> `dea67a128b95cb5b891a6b27c7d654e1d66c33b6` includes pre-rename `users`
 > compatibility and now owns the exact product security registries: 21 optional
 > tenant-scoped relations, 19 explicit cross-org worker RLS relations, and three
 > justified direct non-RLS worker relations. The product one-shot applies and
@@ -216,8 +268,17 @@ phase with no default:
 > After those changes, rerun the complete restricted-role boot/runtime suite
 > with no permission, missing-relation, or detached-task errors.
 >
+> Rollout order is strict: deploy and observe the exact signed-context bridge
+> artifacts; independently authorize the final four-process ledger; run
+> `legacy-signed-context`; then run `schema-only-expansion`. Execute the exact
+> pinned pre-rename and current serving binaries against that same expanded
+> catalog before choosing `full-current`. Select `full-current` only after old
+> rollback targets are retired, and remove the dual schema only in a later
+> forward migration.
+>
 > Mixed-version evidence remains separate: execute the exact pinned pre-rename
-> and current serving binaries against the same expanded catalog before rollout.
+> and current serving binaries against the same expanded catalog before
+> choosing `full-current`.
 > Library tests using exact embedded migration manifests prove catalog
 > compatibility, but are not substitutes for that serial fleet exercise.
 
