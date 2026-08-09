@@ -206,6 +206,17 @@ vm-starting-point-contract = { max-threads = 1 }
 devcontainer-image-launch-live = { max-threads = 1 }
 
 [[profile.default.overrides]]
+# The production WebUI CSR test executes a real Nix build and validates the
+# resulting bundle plus its fixed-output Yarn cache. It normally completes in
+# seconds from the pinned cache, but a full-workspace run can saturate every
+# core and the shared Nix store with unrelated process-heavy tests until this
+# strict 60s test timeout expires. Reserve the scheduler while this one exact
+# production build runs; keep the default timeout so a stalled Nix build still
+# fails promptly.
+filter = 'package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)'
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
 # subdirectories. Cap parallelism to avoid stale-page issues under heavy I/O.
 # FSKit tests (case_3/4) involve kernel-assisted I/O that is significantly slower

@@ -32,6 +32,7 @@ const REST_CHAT_NOTIFICATION_GROUP: &str = "rest-chat-notification-e2e";
 const VM_STARTING_POINT_GROUP: &str = "vm-starting-point-contract";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP: &str = "devcontainer-image-launch-live";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR: &str = "package(ah-rest-server) & binary(devcontainer_image_task_launch_live)\n| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer)\n";
+const PRODUCTION_WEBUI_CSR_BUILD_SELECTOR: &str = "package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)";
 const VM_STARTING_POINT_SELECTOR: &str = "package(ah-cli) & test(/^vm::recipe::tests::(e2e_dirty_starting_point_reuses_only_identical_materialization|e2e_image_backed_starting_points_qemu)$/)";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
@@ -942,6 +943,66 @@ fn nested_cargo_group_has_lock_tolerant_budget_for_runtime_cargo_callers() {
             );
         }
     }
+}
+
+#[test]
+fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let overrides = profile_overrides(&config, "default");
+    let evidence = format!(
+        "profile.default.slow-timeout = {:#?}\nfirst override = {:#?}\n",
+        config
+            .get("profile")
+            .and_then(toml::Value::as_table)
+            .and_then(|profiles| profiles.get("default"))
+            .and_then(toml::Value::as_table)
+            .and_then(|profile| profile.get("slow-timeout")),
+        overrides.first()
+    );
+    let log = write_resource_config_log(&root, "production-webui-csr-build", evidence);
+    let context = test_log_context(&log);
+
+    let override_table = overrides.first().unwrap_or_else(|| {
+        panic!("profile.default must define the production WebUI build override; {context}")
+    });
+    assert_eq!(
+        override_table.get("filter").and_then(toml::Value::as_str),
+        Some(PRODUCTION_WEBUI_CSR_BUILD_SELECTOR),
+        "the exact production WebUI build selector must be the first override so no broader rule can preempt its resource settings; {context}"
+    );
+    assert_eq!(
+        override_table.get("threads-required").and_then(toml::Value::as_str),
+        Some("num-test-threads"),
+        "the real Nix production build must run without competing nextest workers; {context}"
+    );
+    assert!(
+        !override_table.contains_key("slow-timeout"),
+        "the scheduler fix must not extend the production-build timeout; {context}"
+    );
+
+    let default_timeout = config
+        .get("profile")
+        .and_then(toml::Value::as_table)
+        .and_then(|profiles| profiles.get("default"))
+        .and_then(toml::Value::as_table)
+        .and_then(|profile| profile.get("slow-timeout"))
+        .and_then(toml::Value::as_table)
+        .expect("profile.default slow-timeout must be configured");
+    let period = default_timeout
+        .get("period")
+        .and_then(toml::Value::as_str)
+        .and_then(|value| parse_timeout_duration(value).ok())
+        .expect("profile.default slow-timeout period must parse");
+    let terminate_after = default_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .expect("profile.default slow-timeout terminate-after missing");
+    assert_eq!(
+        period.as_secs().saturating_mul(terminate_after as u64),
+        60,
+        "the production-build scheduler fix must preserve the strict 60s ceiling; {context}"
+    );
 }
 
 #[test]
