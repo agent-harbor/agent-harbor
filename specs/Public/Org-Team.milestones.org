@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: OT1–OT7 are complete. OT8's product-owned one-shot migrator, hosted parity catalog, reviewed platform security layer, and explicit signed transaction propagation for the exact audited 21 request / 19 cross-org worker / three direct worker product relations are integrated. AHPR-M01 also adds a separately authorized =legacy-signed-context= phase for the exact legacy product =61d73a7ae69438890930731ffc0bfa55bd196d15= and platform =3536c2efdbb97a6530ec2e6a2b127303c17a6bd3= catalogs: it validates a canonical two-document four-process rollout ledger before opening PostgreSQL, exact-seals the complete shared catalog, and installs the platform signed-context slice atomically without advancing product migration metadata. The canonical unfiltered real-PostgreSQL =ah-migrate= suite passes 21/21 with zero skipped (run =c4914318-c06b-4169-ad46-1a39a7dc62b9=). The full =ah-rest-server= corpus also passes in four fresh count partitions (512 + 436 + 366 + 330 = 1644 runnable tests; runs =133f6c5f-6bd4-4472-bbdd-7efd52268396=, =ee9cad1d-0cc3-4dd9-bf69-423ca51d2ccd=, =bfe80fd4-1816-4a28-8f90-532e0df3c614=, and =c4390967-70e5-439b-b764-96bff5fa8ca1=). The saved JUnit identities are internally unique, all six partition intersections are empty, and their union is exactly 1644; the independent nextest JSON inventory is exactly 1653 tests with the same nine tests explicitly ignored. The previously recorded Admin API (59/59), hosted REST (8/8), durable-HA PostgreSQL (45/45), full ah-local-db (327/327), and full ah-bot-manager (154/154) runs also pass. This remains implementation/test evidence, not production rollout evidence, and the system is still not deployable end-to-end. Next complete the Admin/WebUI catalog and authority contract (=audit_events= plus portal tenant/quota/usage and global admin operations), then the remaining WebUI/delegated-agent/chat-install catalog and supervisors. After exact bridge release artifacts are deployed, independently authorize and observe all two access-point and two executor-gateway processes, run =legacy-signed-context=, then =schema-only-expansion=; execute the distinct old/current binary rollout exercise before =full-current=, and retain the dual schema until rollback is retired.
+  :next_steps: OT1–OT7 are complete. OT8's product-owned one-shot migrator, hosted parity catalog, reviewed platform security layer, and explicit signed transaction propagation for the exact audited 21 request / 19 cross-org worker / three direct worker product relations are integrated. AHPR-M01 also adds a separately authorized =legacy-signed-context= phase for the exact legacy product =61d73a7ae69438890930731ffc0bfa55bd196d15= and platform =3536c2efdbb97a6530ec2e6a2b127303c17a6bd3= catalogs: the binary itself pins that pair, validates a canonical two-document four-process rollout ledger before opening PostgreSQL, exact-seals the complete shared catalog with injective quote-preserving normalization, and installs the platform signed-context slice atomically without advancing product migration metadata. The canonical unfiltered real-PostgreSQL =ah-migrate= suite passes 22/22 with zero skipped (run =c0e13400-ae53-4a41-8714-51d27821fae2=). The full =ah-rest-server= corpus also passes in four fresh count partitions (512 + 436 + 366 + 330 = 1644 runnable tests; runs =133f6c5f-6bd4-4472-bbdd-7efd52268396=, =ee9cad1d-0cc3-4dd9-bf69-423ca51d2ccd=, =bfe80fd4-1816-4a28-8f90-532e0df3c614=, and =c4390967-70e5-439b-b764-96bff5fa8ca1=). The saved JUnit identities are internally unique, all six partition intersections are empty, and their union is exactly 1644; the independent nextest JSON inventory is exactly 1653 tests with the same nine tests explicitly ignored. The previously recorded Admin API (59/59), hosted REST (8/8), durable-HA PostgreSQL (45/45), full ah-local-db (329/329, run =ef112eaa-111a-41d2-ae61-821fa6228c0e=), and full ah-bot-manager (154/154) runs pass, as do the two newly added focused normalizer units (run =50a48659-acea-419a-9329-dcd8bad082fa=). This remains implementation/test evidence, not production rollout evidence, and the system is still not deployable end-to-end. Next complete the Admin/WebUI catalog and authority contract (=audit_events= plus portal tenant/quota/usage and global admin operations), then the remaining WebUI/delegated-agent/chat-install catalog and supervisors. After exact bridge release artifacts are built and deployed through the private infrastructure workflow, independently authorize and observe all two access-point and two executor-gateway processes, run the actual =legacy-signed-context= cutover, then =schema-only-expansion=; execute the distinct old/current binary rollout exercise before =full-current=, and retain the dual schema until rollback is retired. Private-infrastructure rollout, production executor/WebUI smoke evidence, and the irreversible production lifecycle launch remain separate open gates.
   :last_updated: 2026-08-09
   :current_milestone: OT8 (in progress)
   :executive_summary: Make teams a first-class intra-org owner of workspaces/dashboards/sessions via a nullable team_id sub-scope (org stays the RLS boundary); TeamContext plumbing, active-team dashboards, org/team executors, team membership+roles, config org/team tier split, and commercial team-management WebUI. OT1–OT7 required no data migration; OT8 adds deployed-schema compatibility for the earlier tenant-to-org rename.
@@ -562,19 +562,23 @@
     - [X] Add the AHPR-M01 policy-only =legacy-signed-context= phase ahead of
       schema expansion. Before any database connection it requires distinct
       safe root/effective-UID-owned canonical authorization and evidence files,
-      binds their independently authorized digest/window/exact release refs,
+      binds their independently authorized digest/window and requires the exact
+      release refs in the binary as well as both documents,
       and requires exactly the two production access-point plus two production
       executor-gateway process identities, artifact digests, and all authorized
       probes with zero unsigned legacy processes. In one repeatable-read
       transaction under the migration advisory lock, the product side exact-
-      seals the complete shared product/platform catalog for released product
+      seals the complete shared product/platform catalog with simultaneous,
+      quote-preserving NUL-sentinel name normalization that cannot collide with
+      PostgreSQL text, for released product
       =61d73a7ae69438890930731ffc0bfa55bd196d15= plus byte-sealed platform
       =3536c2efdbb97a6530ec2e6a2b127303c17a6bd3=, then the platform side installs
       and independently authenticates its HMAC-verifying signed-context plane.
       Product migration metadata is unchanged; any product or platform error
       rolls the entire cutover back; same-key retry is idempotent; wrong-key,
-      catalog drift, noncanonical evidence, unsafe files, topology drift, and
-      probe failure are refused. This is an implemented rollout gate, not a
+      catalog drift (including a literal legacy normalization-token collision),
+      noncanonical evidence, unsafe files, topology drift, and probe failure are
+      refused. This is an implemented rollout gate, not a
       claim that its production evidence documents exist or that cutover ran.
     - [ ] Complete remaining real-hosted catalog/runtime parity. PostgreSQL
       still lacks the Admin/WebUI authority contract for =audit_events= and the
@@ -592,13 +596,21 @@
       signed transactions, policies, store dialects, and restricted-role tests
       land. The pinned platform cell's separately owned pool/sweeper teardown
       gap is closed by the structured lifecycle integration above.
-    - [ ] Production evidence: invoke schema-only expansion from a dedicated
-      migration unit/role, remove migration credentials and auto-migration from
-      serving processes, and execute the exact pinned pre-rename and current
-      product/platform binaries against the same production-shaped schema
-      during the serial rollout. The library tests use exact embedded migration
-      manifests, not two distinct serving binaries, so they do not satisfy this
-      deployment evidence item.
+    - [ ] Production deployment/evidence: build and deploy the exact bridge
+      artifacts through the private infrastructure workflow; collect the
+      independent authorization and four-process observation documents; and
+      run the actual =legacy-signed-context= cutover. Then invoke
+      =schema-only-expansion= from a dedicated migration unit/role, remove
+      migration credentials and auto-migration from serving processes, and
+      execute the exact pinned pre-rename and current product/platform binaries
+      against the same production-shaped schema during the serial rollout.
+      =full-current= remains forbidden until old rollback targets are retired.
+      The library tests use exact embedded migration manifests, not two
+      distinct serving binaries, so they do not satisfy this deployment
+      evidence item. The private-infrastructure rollout, production
+      executor/WebUI smoke, retained evidence, and irreversible lifecycle
+      launch decision also remain open and are not claimed by this product
+      milestone.
     - [ ] Contract cleanup: only after every old serving binary and rollback
       target is retired, remove =tenants=/=tenant_id=, compatibility functions,
       triggers, checks, cloned indexes/FKs, and legacy dependent SQL in a new
@@ -606,33 +618,61 @@
       checksum.
 
 *** Verification
-    - test_name: rollout_ledger_accepts_exact_authorized_production_topology_and_systemd_modes (plus four fail-closed rollout_ledger_rejects_* tests)
-      description: Unit coverage accepts only the independently authorized exact two-access-point/two-executor-gateway production topology and safe systemd/operator file modes, and rejects aliased or unsafe files, symlinks/hardlinks, duplicate JSON keys, noncanonical bytes, hash/ref/window/topology/process drift, missing/extra processes, stale observations, and failed/mismatched probes before PostgreSQL can open.
-      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 21/21, zero skipped; nextest run =c4914318-c06b-4169-ad46-1a39a7dc62b9=)
+    - test_name: rollout_ledger_accepts_exact_authorized_production_topology_and_systemd_modes
+      description: Unit coverage accepts the independently authorized exact two-access-point/two-executor-gateway production topology through each safe systemd/operator file mode.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =c0e13400-ae53-4a41-8714-51d27821fae2=)
       file: crates/ah-migrate/src/rollout_ledger.rs
+    - test_name: rollout_ledger_rejects_missing_duplicate_unexpected_and_nonunique_processes
+      description: Missing, duplicate, unexpected, or non-unique production process observations fail before PostgreSQL can open.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =c0e13400-ae53-4a41-8714-51d27821fae2=)
+      file: crates/ah-migrate/src/rollout_ledger.rs
+    - test_name: rollout_ledger_rejects_duplicate_keys_noncanonical_bytes_and_hash_mutations
+      description: Duplicate JSON keys at every nesting depth, noncanonical bytes or numbers, and unbound payload mutations fail closed.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =c0e13400-ae53-4a41-8714-51d27821fae2=)
+      file: crates/ah-migrate/src/rollout_ledger.rs
+    - test_name: rollout_ledger_rejects_self_authorized_refs_topology_staleness_and_probe_failures
+      description: Evidence cannot authorize its own ref changes, stale window, nonzero unsigned legacy process count, or missing/false probes.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =c0e13400-ae53-4a41-8714-51d27821fae2=)
+      file: crates/ah-migrate/src/rollout_ledger.rs
+    - test_name: rollout_ledger_rejects_self_consistent_non_bridge_release_refs
+      description: Self-consistent authorization, evidence, digest, and all process observations naming another valid product or platform ref are refused by the binary's immutable exact-pair binding.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =c0e13400-ae53-4a41-8714-51d27821fae2=)
+      file: crates/ah-migrate/src/rollout_ledger.rs
+    - test_name: rollout_ledger_rejects_symlink_permissions_size_hardlink_and_unsafe_owner_model
+      description: Aliased documents, symlinks/hardlinks, unsafe owners or modes, unstable metadata, invalid object types, and empty/oversized files fail closed.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =c0e13400-ae53-4a41-8714-51d27821fae2=)
+      file: crates/ah-migrate/src/rollout_ledger.rs
+    - test_name: legacy_catalog_normalization_is_simultaneous_quote_preserving_and_injective
+      description: Focused unit coverage proves normalization substitutes distinct ASCII source names in one pass into reserved NUL sentinels, never reprocesses output or strips identifier quotes, and distinguishes literal legacy tokens from normalized names.
+      status: passing (focused =ah-local-db= run; 2/2 selected, zero ignored; nextest run =50a48659-acea-419a-9329-dcd8bad082fa=)
+      file: crates/ah-local-db/src/org_schema_compatibility.rs
+    - test_name: legacy_catalog_normalization_rejects_ambiguous_or_unreserved_inputs
+      description: Duplicate, non-ASCII, overlength, empty, or NUL-containing normalization sources and reserved-delimiter catalog input are rejected.
+      status: passing (focused =ah-local-db= run; 2/2 selected, zero ignored; nextest run =50a48659-acea-419a-9329-dcd8bad082fa=)
+      file: crates/ah-local-db/src/org_schema_compatibility.rs
     - test_name: legacy_signed_context_exact_cutover_is_atomic_fail_closed_and_idempotent
       description: Mandatory real PostgreSQL installs the byte-sealed exact released product/platform fixture, authenticates its complete unsigned catalog, consumes a valid independent two-file rollout ledger, performs only the signed-context cutover, proves product migration metadata is unchanged, raw GUC context is inert, the valid HMAC setter synchronizes both context names, same-key retry succeeds, and wrong-key or signed-verifier drift fails closed with no retained privileged backend.
-      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 21/21, zero skipped; nextest run =c4914318-c06b-4169-ad46-1a39a7dc62b9=)
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =c0e13400-ae53-4a41-8714-51d27821fae2=)
       file: crates/ah-migrate/tests/migration_pg.rs
     - test_name: legacy_signed_context_complete_catalog_seal_rejects_hostile_object_classes
-      description: Mandatory real PostgreSQL independently mutates relations, indexes, columns, constraints, noninternal triggers, rewrite rules, inheritance edges, RLS policies, function bodies/attributes/ACLs, schema/relation ACLs and ownership provenance, sequences, enum/domain types, default ACLs, schema-local extensions, and database-global event triggers. Every complete-catalog mismatch is refused before signed helpers or migration metadata appear, with zero retained migrator sessions.
-      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 21/21, zero skipped; nextest run =c4914318-c06b-4169-ad46-1a39a7dc62b9=)
+      description: Mandatory real PostgreSQL independently mutates relations, indexes, columns (including renaming released =x25519_public= to the quoted literal-token name =x25519_@DATA_SCHEMA@= that collided under the retired algorithm), constraints, noninternal triggers, rewrite rules, inheritance edges, RLS policies, function bodies/attributes/ACLs, schema/relation ACLs and ownership provenance, sequences, enum/domain types, default ACLs, schema-local extensions, and database-global event triggers. Every complete-catalog mismatch is refused before signed helpers or migration metadata appear, with zero retained migrator sessions.
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =c0e13400-ae53-4a41-8714-51d27821fae2=)
       file: crates/ah-migrate/tests/migration_pg.rs
     - test_name: legacy_signed_context_outer_transaction_rolls_back_mid_cutover_failure
       description: A database-global event trigger injects a failure midway through the platform DDL after product catalog admission; the caller immediately rolls back the shared outer transaction and proves the unsigned catalog seal, migration metadata, security objects, and cluster-role edge are exactly restored.
-      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 21/21, zero skipped; nextest run =c4914318-c06b-4169-ad46-1a39a7dc62b9=)
+      status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =c0e13400-ae53-4a41-8714-51d27821fae2=)
       file: crates/ah-migrate/tests/migration_pg.rs
     - test_name: postgres_additive_org_expansion_supports_mixed_serving_versions
       description: Mandatory ephemeral PostgreSQL proves concurrent/repeated schema-only expansion, absent rename metadata and restart by the exact pre-rename embedded migration manifest, all dual roots/columns, one-to-one indexes/FKs, nested bidirectional root and child writes including nullable executor gateways, explicit nil/non-nil mismatch rejection without mutation, immutable history, no drops, then the full current migration path with exact rename metadata and later migrations. Exact historical serving binaries remain a production evidence item.
-      status: passing (full =ah-local-db= rerun; 327/327, zero nextest skips)
+      status: passing (full =ah-local-db= rerun; 329/329, zero nextest skips; nextest run =ef112eaa-111a-41d2-ae61-821fa6228c0e=)
       file: crates/ah-local-db/tests/tenant_to_org_migration.rs
     - test_name: postgres_additive_org_expansion_rejects_hostile_states_without_partial_mutation
       description: Mandatory ephemeral PostgreSQL corrupts an immutable checksum; released root, column type/default, index, and FK shapes; partial-column/root and divergent-root states; and expanded function body/owner/PUBLIC ACL, trigger, check, index, and FK definitions. Every expansion fails closed without repair or metadata advancement.
-      status: passing (full =ah-local-db= rerun; 327/327, zero nextest skips)
+      status: passing (full =ah-local-db= rerun; 329/329, zero nextest skips; nextest run =ef112eaa-111a-41d2-ae61-821fa6228c0e=)
       file: crates/ah-local-db/tests/tenant_to_org_migration.rs
     - test_name: postgres_additive_org_expansion_preserves_platform_first_without_product_metadata
       description: Mandatory ephemeral PostgreSQL proves a platform-first isolation root with no product migration metadata or compatibility columns remains non-mutating, while an unauthenticated product tenant_id column fails closed unchanged.
-      status: passing (full =ah-local-db= rerun; 327/327, zero nextest skips)
+      status: passing (full =ah-local-db= rerun; 329/329, zero nextest skips; nextest run =ef112eaa-111a-41d2-ae61-821fa6228c0e=)
       file: crates/ah-local-db/tests/tenant_to_org_migration.rs
     - test_name: migrator_schema_only_preserves_old_manifest_and_prepares_platform_catalog
       description: The canonical real-PostgreSQL hosted-serving-split gate applies the exact pre-rename product manifest, runs the explicit schema-only product expansion followed by platform catalog preparation, retries schema-only after platform RLS/grant changes, proves all product-owned additive tables/team scopes and absent later metadata, restarts the exact old manifest, and verifies that the privileged product pool retained no backend.

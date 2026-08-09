@@ -527,6 +527,15 @@ fn hostile_catalog_sql(case: &str, names: &PgNames) -> String {
         }
         "missing-index" => "DROP INDEX idx_users_email".to_string(),
         "column" => "ALTER TABLE users ALTER COLUMN email DROP NOT NULL".to_string(),
+        // The old sequential substring normalizer mapped both the released
+        // `x25519_public` name and this literal-token name to
+        // `x25519_@DATA_SCHEMA@`. The injective normalizer must distinguish the
+        // reserved NUL sentinel from catalog-controlled text and refuse this
+        // catalog before any signed helper or migration metadata is installed.
+        "normalization-token-collision" => {
+            "ALTER TABLE vault_devices RENAME COLUMN x25519_public TO \"x25519_@DATA_SCHEMA@\""
+                .to_string()
+        }
         "constraint" => {
             "ALTER TABLE users ADD CONSTRAINT bridge_attacker_constraint CHECK (email <> '')"
                 .to_string()
@@ -1183,6 +1192,7 @@ async fn legacy_signed_context_complete_catalog_seal_rejects_hostile_object_clas
         "additional-relation",
         "missing-index",
         "column",
+        "normalization-token-collision",
         "constraint",
         "trigger",
         "rule",
