@@ -18,14 +18,24 @@ use serde::Serialize;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, Connection, PgPool};
 
+mod rollout_ledger;
+
+pub use rollout_ledger::{ValidatedLegacyBridgeRollout, read_legacy_bridge_rollout};
+
 /// The only privileged database variable accepted by the migration process.
 pub const MIGRATION_DATABASE_URL_ENV: &str = "AH_MIGRATION_DATABASE_URL";
 /// Organization-context signing key required by both migration and serving.
 pub const ORG_CONTEXT_HMAC_KEY_ENV: &str = "AH_ORG_CONTEXT_HMAC_KEY";
+/// Root-owned canonical authorization for the legacy bridge cutover.
+pub const ROLLOUT_AUTHORIZATION_FILE_ENV: &str = "AH_ROLLOUT_AUTHORIZATION_FILE";
+/// Canonical observed rollout evidence authorized by the separate document.
+pub const ROLLOUT_EVIDENCE_FILE_ENV: &str = "AH_ROLLOUT_EVIDENCE_FILE";
 /// PostgreSQL application identity for the product half of the one-shot.
 pub const PRODUCT_MIGRATION_APPLICATION_NAME: &str = "ah-migrate-product";
 /// PostgreSQL application identity for the platform half of the one-shot.
 pub const PLATFORM_MIGRATION_APPLICATION_NAME: &str = "ah-migrate-platform";
+/// PostgreSQL application identity for the isolated policy-only bridge phase.
+pub const LEGACY_CONTEXT_MIGRATION_APPLICATION_NAME: &str = "ah-migrate-legacy-context";
 
 /// Product migration phase selected by the operator.
 ///
@@ -33,6 +43,9 @@ pub const PLATFORM_MIGRATION_APPLICATION_NAME: &str = "ah-migrate-platform";
 /// rollout cannot safely infer whether old binaries still need to restart.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MigrationPhase {
+    /// Upgrade only the exact released unsigned context plane after an
+    /// independently authorized four-process rollout ledger passes.
+    LegacySignedContext,
     /// Add only the tenants/orgs compatibility schema. This leaves the rename
     /// record absent so the exact pre-rename SQLx manifest can restart.
     SchemaOnlyExpansion,
@@ -46,6 +59,7 @@ impl MigrationPhase {
     /// Stable CLI/systemd spelling for the phase.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::LegacySignedContext => "legacy-signed-context",
             Self::SchemaOnlyExpansion => "schema-only-expansion",
             Self::FullCurrent => "full-current",
         }
@@ -57,6 +71,7 @@ impl FromStr for MigrationPhase {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
+            "legacy-signed-context" => Ok(Self::LegacySignedContext),
             "schema-only-expansion" => Ok(Self::SchemaOnlyExpansion),
             "full-current" => Ok(Self::FullCurrent),
             _ => Err(MigrationError::InvalidPhase),
@@ -74,6 +89,9 @@ pub struct MigrationConfig {
     pub org_context_signer: OrgContextSigner,
     /// Explicit OT8 migration phase.
     pub phase: MigrationPhase,
+    /// Independently authorized rollout evidence. Required only for the
+    /// policy-only legacy bridge phase and forbidden for all other phases.
+    pub legacy_bridge_rollout: Option<ValidatedLegacyBridgeRollout>,
     /// Isolated platform names for integration tests. Production uses `None`.
     pub platform_names: Option<PgNames>,
 }
@@ -98,10 +116,33 @@ impl MigrationConfig {
             decode_kek(&raw_org_context_key).ok_or(MigrationError::InvalidOrgContextKey)?;
         let org_context_signer =
             OrgContextSigner::new(&decoded).map_err(|_| MigrationError::InvalidOrgContextKey)?;
+        let legacy_bridge_rollout = match phase {
+            MigrationPhase::LegacySignedContext => {
+                let authorization = lookup(ROLLOUT_AUTHORIZATION_FILE_ENV)
+                    .filter(|value| !value.is_empty())
+                    .ok_or(MigrationError::MissingRolloutAuthorization)?;
+                let evidence = lookup(ROLLOUT_EVIDENCE_FILE_ENV)
+                    .filter(|value| !value.is_empty())
+                    .ok_or(MigrationError::MissingRolloutEvidence)?;
+                Some(read_legacy_bridge_rollout(
+                    Path::new(&authorization),
+                    Path::new(&evidence),
+                )?)
+            }
+            MigrationPhase::SchemaOnlyExpansion | MigrationPhase::FullCurrent => {
+                if lookup(ROLLOUT_AUTHORIZATION_FILE_ENV).is_some()
+                    || lookup(ROLLOUT_EVIDENCE_FILE_ENV).is_some()
+                {
+                    return Err(MigrationError::UnexpectedRolloutEvidence);
+                }
+                None
+            }
+        };
         Ok(Self {
             migration_database_url,
             org_context_signer,
             phase,
+            legacy_bridge_rollout,
             platform_names: None,
         })
     }
@@ -126,8 +167,34 @@ pub enum MigrationError {
     #[error("{ORG_CONTEXT_HMAC_KEY_ENV} must decode to exactly 32 bytes")]
     InvalidOrgContextKey,
     /// CLI phase spelling was unknown.
-    #[error("migration phase must be explicitly set to schema-only-expansion or full-current")]
+    #[error(
+        "migration phase must be explicitly set to legacy-signed-context, schema-only-expansion, or full-current"
+    )]
     InvalidPhase,
+    /// The policy-only phase had no independent operator authorization.
+    #[error("{ROLLOUT_AUTHORIZATION_FILE_ENV} is required for legacy-signed-context")]
+    MissingRolloutAuthorization,
+    /// The policy-only phase had no observation ledger.
+    #[error("{ROLLOUT_EVIDENCE_FILE_ENV} is required for legacy-signed-context")]
+    MissingRolloutEvidence,
+    /// A non-policy phase attempted to consume rollout evidence.
+    #[error("rollout authorization/evidence is accepted only for legacy-signed-context")]
+    UnexpectedRolloutEvidence,
+    /// Authorization and evidence resolved to the same inode.
+    #[error("rollout authorization and evidence must be distinct files")]
+    AliasedRolloutDocuments,
+    /// The document handle or its metadata was unsafe.
+    #[error("{plane} rollout document failed file-security validation")]
+    UnsafeRolloutFile { plane: &'static str },
+    /// The independent authorization was ambiguous or noncanonical.
+    #[error("rollout authorization is not unique-key canonical JSON")]
+    InvalidRolloutAuthorization,
+    /// The observed evidence was ambiguous or noncanonical.
+    #[error("rollout evidence is not unique-key canonical JSON")]
+    InvalidRolloutEvidence,
+    /// The observation did not exactly match operator authorization.
+    #[error("rollout evidence does not prove the exact authorized bridge fleet")]
+    UnsafeRolloutEvidence,
     /// The product migration pool could not connect.
     #[error(
         "product migration database connection failed (details withheld to protect credentials)"
@@ -147,6 +214,15 @@ pub enum MigrationError {
     /// cleanup failed.
     #[error("platform hosted database migration failed (details withheld to protect credentials)")]
     PlatformMigration,
+    /// Exact product/platform admission or the policy cutover failed.
+    #[error("legacy signed-context migration failed (details withheld to protect credentials)")]
+    LegacyContextMigration,
+    /// The policy cutover completed or failed but its owner pool did not close.
+    #[error("legacy signed-context privileged database pool cleanup failed")]
+    LegacyContextCleanup,
+    /// Both the policy cutover and privileged cleanup failed.
+    #[error("legacy signed-context migration and privileged pool cleanup both failed")]
+    LegacyContextMigrationAndCleanup,
 }
 
 /// Run the product migration/preparation first, close its privileged pool, then
@@ -157,6 +233,15 @@ pub enum MigrationError {
 /// idempotent and advisory-lock serialized, so a platform failure can safely be
 /// retried without repeating an unsafe contract decision.
 pub async fn run_migration(config: MigrationConfig) -> Result<(), MigrationError> {
+    if config.phase == MigrationPhase::LegacySignedContext {
+        if config.legacy_bridge_rollout.is_none() {
+            return Err(MigrationError::MissingRolloutEvidence);
+        }
+        return run_legacy_signed_context(&config).await;
+    }
+    if config.legacy_bridge_rollout.is_some() {
+        return Err(MigrationError::UnexpectedRolloutEvidence);
+    }
     run_product_migration(&config.migration_database_url, config.phase).await?;
 
     let platform_migration_url =
@@ -169,6 +254,96 @@ pub async fn run_migration(config: MigrationConfig) -> Result<(), MigrationError
     })
     .await
     .map_err(|_| MigrationError::PlatformMigration)
+}
+
+async fn run_locked_legacy_context_transaction(
+    connection: &mut sqlx::PgConnection,
+    names: &PgNames,
+    org_context_key: &[u8],
+) -> Result<(), MigrationError> {
+    // This helper owns the complete transaction lifetime. Returning on a BEGIN
+    // failure therefore ends the connection borrow before the caller performs
+    // the explicit session-lock release on the same backend.
+    let mut transaction =
+        connection.begin().await.map_err(|_| MigrationError::LegacyContextMigration)?;
+    let cutover = async {
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(transaction.as_mut())
+            .await
+            .map_err(|_| MigrationError::LegacyContextMigration)?;
+        ah_local_db::authenticate_legacy_postgres_shared_catalog_in_transaction(
+            &mut transaction,
+            &ah_local_db::LegacySharedCatalogNames {
+                data_schema: &names.schema,
+                security_schema: &names.sec_schema,
+                schema_owner: &names.owner,
+                request: &names.request,
+                worker: &names.worker,
+                maintenance: &names.maintenance,
+            },
+        )
+        .await
+        .map_err(|_| MigrationError::LegacyContextMigration)?;
+        ah_platform_api::schema::upgrade_legacy_signed_org_context_in_transaction(
+            &mut transaction,
+            names,
+            org_context_key,
+        )
+        .await
+        .map_err(|_| MigrationError::LegacyContextMigration)
+    }
+    .await;
+
+    // The platform transaction contract requires immediate rollback after any
+    // error. No unlock or diagnostic SQL occurs before this match completes.
+    match cutover {
+        Ok(()) => transaction.commit().await.map_err(|_| MigrationError::LegacyContextMigration),
+        Err(error) => match transaction.rollback().await {
+            Ok(()) => Err(error),
+            Err(_) => Err(MigrationError::LegacyContextMigration),
+        },
+    }
+}
+
+async fn run_legacy_signed_context(config: &MigrationConfig) -> Result<(), MigrationError> {
+    let connect_options = PgConnectOptions::from_str(&config.migration_database_url)
+        .map_err(|_| MigrationError::InvalidMigrationCredential)?
+        .application_name(LEGACY_CONTEXT_MIGRATION_APPLICATION_NAME)
+        .disable_statement_logging();
+    let pool = PgPoolOptions::new()
+        .min_connections(1)
+        .max_connections(1)
+        .connect_with(connect_options)
+        .await
+        .map_err(|_| MigrationError::ProductConnection)?;
+
+    let operation = async {
+        let mut connection =
+            pool.acquire().await.map_err(|_| MigrationError::LegacyContextMigration)?;
+        sqlx::migrate::Migrate::lock(&mut *connection)
+            .await
+            .map_err(|_| MigrationError::LegacyContextMigration)?;
+        let names = config.platform_names.clone().unwrap_or_else(PgNames::production);
+        let org_context_key = config.org_context_signer.key_bytes().to_vec();
+        let transaction_result =
+            run_locked_legacy_context_transaction(&mut connection, &names, &org_context_key).await;
+        let unlock = sqlx::migrate::Migrate::unlock(&mut *connection)
+            .await
+            .map_err(|_| MigrationError::LegacyContextMigration);
+        match (transaction_result, unlock) {
+            (Ok(()), Ok(())) => Ok(()),
+            _ => Err(MigrationError::LegacyContextMigration),
+        }
+    }
+    .await;
+
+    let cleanup = close_privileged_product_pool(&pool).await;
+    match (operation, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(())) => Err(MigrationError::LegacyContextCleanup),
+        (Err(_), Err(())) => Err(MigrationError::LegacyContextMigrationAndCleanup),
+    }
 }
 
 fn migration_url_with_application_name(raw: &str) -> Result<String, MigrationError> {
@@ -203,6 +378,7 @@ async fn run_product_migration(
         .map_err(|_| MigrationError::ProductConnection)?;
 
     let operation = match phase {
+        MigrationPhase::LegacySignedContext => unreachable!("handled before product migration"),
         MigrationPhase::SchemaOnlyExpansion => ah_local_db::expand_postgres_org_schema(&pool).await,
         MigrationPhase::FullCurrent => ah_local_db::migrate_postgres_to_current(&pool).await,
     }
@@ -261,7 +437,13 @@ fn is_postgres_url(value: &str) -> bool {
     value.starts_with("postgres://") || value.starts_with("postgresql://")
 }
 
-const MIGRATION_ALLOWED: &[&str] = &[MIGRATION_DATABASE_URL_ENV, ORG_CONTEXT_HMAC_KEY_ENV];
+const MIGRATION_ALLOWED: &[&str] = &[
+    MIGRATION_DATABASE_URL_ENV,
+    ORG_CONTEXT_HMAC_KEY_ENV,
+    ROLLOUT_AUTHORIZATION_FILE_ENV,
+    ROLLOUT_EVIDENCE_FILE_ENV,
+];
+const MIGRATION_REQUIRED: &[&str] = &[MIGRATION_DATABASE_URL_ENV, ORG_CONTEXT_HMAC_KEY_ENV];
 const SERVING_ALLOWED: &[&str] = &[
     "AH_API_KEY",
     "AH_BILLING_API_TOKEN",
@@ -376,7 +558,7 @@ pub fn preflight_credential_files(
         "migration",
         &migration,
         MIGRATION_ALLOWED,
-        MIGRATION_ALLOWED,
+        MIGRATION_REQUIRED,
     )?;
     for forbidden in SERVING_FORBIDDEN {
         if serving.contains(*forbidden) {

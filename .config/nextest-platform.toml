@@ -3,12 +3,12 @@
 #
 # nextest configuration for the COMMERCIAL PLATFORM workspace (`platform/`).
 #
-# Why this file lives in the PARENT repo rather than in `platform/.config/`:
-# the `platform/` submodule deliberately carries no Nix flake, no dev shell, and
-# no test-runner configuration of its own — it borrows the parent's toolchain
-# (see platform/CLAUDE.md). Keeping its nextest profile here means the two
-# workspaces' test conventions are edited together and cannot silently drift.
-# It is passed explicitly:
+# The platform submodule borrows this repository's Nix toolchain (see
+# platform/CLAUDE.md). Parent `just` recipes pass this file explicitly so their
+# dedicated profiles, resource guard, and JUnit paths remain parent-controlled;
+# direct platform runs use `platform/.config/nextest.toml`. Keep the shared
+# cluster-global resource-group inventory in both files exactly synchronized.
+# This file is passed explicitly:
 #
 #   cargo nextest run --manifest-path platform/Cargo.toml \
 #       --config-file .config/nextest-platform.toml --profile platform
@@ -22,6 +22,16 @@
 # parent's conventions change.
 
 experimental = ["setup-scripts"]
+
+# PostgreSQL's ah_crypto_executor authority is cluster-global and permits one
+# exact owner membership edge. Migration fixtures create distinct owner roles,
+# so every binary that directly or indirectly installs the platform PostgreSQL
+# schema must share one runner slot. Each fixture also uses the guarded shared
+# cleanup primitive to revoke that edge and prove its schemas/roles are absent;
+# serialization prevents live overlap but is not a substitute for cleanup.
+# Unrelated platform tests remain parallel.
+[test-groups]
+shared-pgcrypto-authority = { max-threads = 1 }
 
 # ── Resource guard ────────────────────────────────────────────────────────
 # Same policy as the parent workspace: hard-fail any `cargo nextest` run that
@@ -43,9 +53,9 @@ setup = 'resource-guard'
 
 # ── Profile ───────────────────────────────────────────────────────────────
 # Mirrors `[profile.default]` in .config/nextest.toml. The platform corpus is
-# Postgres-bound rather than PTY/FUSE-bound, so it needs none of the parent's
-# test-group serialization, but the timeout and reporting conventions match so
-# failures read identically in both workspaces.
+# Postgres-bound rather than PTY/FUSE-bound; its cluster-global crypto-role
+# authority fixtures use the narrow resource group above, while reporting
+# conventions match so failures read identically in both workspaces.
 [profile.platform]
 fail-fast = false
 status-level = "leak"
@@ -71,6 +81,14 @@ slow-timeout = { period = "60s" }
 # actually bounds individual tests.
 global-timeout = "5h"
 
+[[profile.platform.overrides]]
+filter = '''
+  (package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|ws15_share_backends_pg)$/))
+  | (package(ah-platform-access-point) & binary(/^(access_point_billing_loop_pg|access_point_pg|access_point_rls_runtime_pg|prepared_serving_pg)$/))
+  | (package(ah-platform-analytics) & binary(/^(per_user_pg|pm1_cost_pg)$/))
+'''
+test-group = "shared-pgcrypto-authority"
+
 # JUnit XML, so `just test-results-*` can report platform failures the same way
 # it reports parent-workspace ones. Output lands in
 # platform/target/nextest/platform/junit.xml; scripts/parse-test-results.py
@@ -95,6 +113,14 @@ success-output = "immediate"
 retries = 0
 global-timeout = "30m"
 slow-timeout = { period = "600s", terminate-after = 1, grace-period = "10s" }
+
+[[profile.platform-single.overrides]]
+filter = '''
+  (package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|ws15_share_backends_pg)$/))
+  | (package(ah-platform-access-point) & binary(/^(access_point_billing_loop_pg|access_point_pg|access_point_rls_runtime_pg|prepared_serving_pg)$/))
+  | (package(ah-platform-analytics) & binary(/^(per_user_pg|pm1_cost_pg)$/))
+'''
+test-group = "shared-pgcrypto-authority"
 
 [profile.platform-single.junit]
 path = "junit.xml"

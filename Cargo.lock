@@ -2332,14 +2332,30 @@ dependencies = [
  "ah-local-db",
  "ah-platform-api",
  "clap",
+ "libc",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "ah-mixed-version-check"
+version = "0.4.0"
+dependencies = [
+ "ah-connectivity",
+ "anyhow",
+ "clap",
+ "quinn",
+ "rustls 0.23.40",
+ "rustls-pemfile 2.2.0",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -1311,6 +1311,7 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1403,6 +1404,7 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1434,6 +1436,7 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1534,6 +1537,7 @@ async fn real_hosted_bind_failure_structurally_shuts_down_owned_cell() {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1847,6 +1851,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::SchemaOnlyExpansion,
+        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await

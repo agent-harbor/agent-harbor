@@ -14,8 +14,10 @@ repository.workspace = true
 ah-local-db = { workspace = true }
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
 clap = { workspace = true }
+libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio",
   "tls-rustls",

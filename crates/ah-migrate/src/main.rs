@@ -16,7 +16,7 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Apply product preparation/current migrations followed by platform schema.
+    /// Run the explicit legacy bridge, schema expansion, or current phase.
     Run {
         /// Explicit OT8 phase; there is intentionally no default.
         #[arg(long)]

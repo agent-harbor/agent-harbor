@@ -10,7 +10,10 @@
 //! migration records that do not exist in its embedded manifest.
 
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, Executor, PgConnection, PgPool, migrate::Migrate, migrate::Migrator};
+use sqlx::{
+    Connection, Executor, PgConnection, PgPool, Postgres, Transaction, migrate::Migrate,
+    migrate::Migrator,
+};
 use std::collections::HashMap;
 
 const PRE_RENAME_MAX_VERSION: i64 = 20260719000003;
@@ -42,6 +45,25 @@ const LEGACY_SCHEMA_FINGERPRINT: &str =
     "877993529b660878bee5494bfbbb03390ec7f42b99094ebfd484143cf4b08a55";
 const EXPANDED_SCHEMA_FINGERPRINT: &str =
     "0c3b4cd7416d4e47b66134acdc86dc56184358e472e3f5c56e3e00feb5c385a3";
+// Generated from `legacy_shared_catalog_fingerprint` after applying the exact
+// product 61d73a7ae69438890930731ffc0bfa55bd196d15 manifest through
+// 20260719000003 and platform 3536c2efdbb97a6530ec2e6a2b127303c17a6bd3's
+// byte-sealed postgres.sql (cc386d…a06) + rls.sql (9b59f8…d72) sources. The
+// unsigned digest was independently emitted by the direct caller-transaction
+// admission probe before the constant existed; the signed digest was emitted
+// by that same probe after one successful platform slice and before the signed
+// constant existed. Unlike LEGACY_SCHEMA_FINGERPRINT, these authenticate the
+// complete shared schemas rather than only objects touched by tenant/org
+// expansion. The real-PostgreSQL bridge tests own regeneration and hostile
+// additional/missing/drifted object-class coverage.
+const LEGACY_UNSIGNED_SHARED_CATALOG_FINGERPRINT: &str =
+    "b06d8c041e6685c6128504f56c18b2db81bf05e0ea850e21953394f861f35142";
+// The same exact catalog after the platform-owned signed-context slice. The
+// bridge admits this terminal state solely so a same-key retry can reach the
+// platform verifier, which independently authenticates the signed objects and
+// sealed key before returning success.
+const LEGACY_SIGNED_SHARED_CATALOG_FINGERPRINT: &str =
+    "93ad796b6234e42251b5f7adddc368e7ff105624dca123a17b56946fe5f7d381";
 // Generated from `hosted_current_additive_fingerprint` before and after applying
 // HOSTED_CURRENT_ADDITIVE_SQL to an otherwise-authentic expanded pre-rename
 // catalog. The values authenticate every product-owned additive relation and
@@ -190,6 +212,19 @@ enum SchemaState {
     CurrentOrShortLivedOrgOnly,
 }
 
+/// Concrete platform schema/role names embedded in the released shared
+/// catalog. Keeping this value-only naming contract in `ah-local-db` avoids a
+/// dependency cycle on the platform crate while letting the product exact-seal
+/// ACL grantors and policy role arrays before invoking the platform slice.
+pub struct LegacySharedCatalogNames<'a> {
+    pub data_schema: &'a str,
+    pub security_schema: &'a str,
+    pub schema_owner: &'a str,
+    pub request: &'a str,
+    pub worker: &'a str,
+    pub maintenance: &'a str,
+}
+
 fn migration_error(message: impl Into<String>) -> crate::Error {
     crate::Error::migration(format!(
         "PostgreSQL tenant/org compatibility refused the database: {}",
@@ -331,6 +366,305 @@ fn fingerprint_lines(lines: &[String]) -> String {
         digest.update(line.as_bytes());
     }
     format!("{:x}", digest.finalize())
+}
+
+fn normalize_legacy_catalog_text(
+    value: &str,
+    migration_user: &str,
+    names: &LegacySharedCatalogNames<'_>,
+) -> String {
+    let mut substitutions = vec![
+        (names.security_schema, "@SEC_SCHEMA@"),
+        (names.data_schema, "@DATA_SCHEMA@"),
+        (names.schema_owner, "@OWNER@"),
+        (names.maintenance, "@MAINTENANCE@"),
+        (names.request, "@REQUEST@"),
+        (names.worker, "@WORKER@"),
+        (migration_user, "@MIGRATION@"),
+    ];
+    substitutions.sort_by_key(|(source, _)| std::cmp::Reverse(source.len()));
+    substitutions
+        .into_iter()
+        .fold(value.to_string(), |normalized, (source, replacement)| {
+            normalized
+                .replace(&quote_ident(source), replacement)
+                .replace(source, replacement)
+        })
+}
+
+async fn legacy_shared_catalog_fingerprint(
+    connection: &mut PgConnection,
+    names: &LegacySharedCatalogNames<'_>,
+) -> crate::Result<String> {
+    let migration_user: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(|error| migration_error(format!("cannot resolve migration principal: {error}")))?;
+    let schemas = vec![names.data_schema, names.security_schema];
+    let mut lines = Vec::new();
+
+    macro_rules! append_catalog_lines {
+        ($label:literal, $query:expr) => {{
+            let rows: Vec<String> = sqlx::query_scalar($query)
+                .bind(&schemas)
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(|error| {
+                    migration_error(format!("cannot fingerprint {}: {error}", $label))
+                })?;
+            lines.extend(
+                rows.into_iter()
+                    .map(|row| normalize_legacy_catalog_text(&row, &migration_user, names)),
+            );
+        }};
+    }
+
+    append_catalog_lines!(
+        "schemas",
+        "SELECT 'schema|' || n.nspname || '|' || pg_get_userbyid(n.nspowner) || '|' || \
+                COALESCE((SELECT string_agg( \
+                    (CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END) \
+                    || ':' || acl.privilege_type || ':grantable=' || acl.is_grantable::text \
+                    || ':grantor=' || pg_get_userbyid(acl.grantor), ',' ORDER BY 1) \
+                  FROM pg_catalog.aclexplode(COALESCE( \
+                    n.nspacl, pg_catalog.acldefault('n', n.nspowner))) acl), '') \
+         FROM pg_namespace n WHERE n.nspname = ANY($1::text[]) ORDER BY n.nspname"
+    );
+    if lines.len() != schemas.len() {
+        return Err(migration_error("released shared schema set is incomplete"));
+    }
+
+    append_catalog_lines!(
+        "relations",
+        "SELECT 'relation|' || n.nspname || '|' || c.relname || '|' || c.relkind::text \
+                || '|' || c.relpersistence::text || '|' || c.relispartition::text \
+                || '|' || c.relrowsecurity::text || '|' || c.relforcerowsecurity::text \
+                || '|' || c.relreplident::text || '|' || c.relchecks::text \
+                || '|' || c.relhasrules::text || '|' || c.relhastriggers::text \
+                || '|' || COALESCE(am.amname, '') \
+                || '|' || COALESCE(ts.spcname, '') \
+                || '|' || COALESCE(array_to_string(c.reloptions, ','), '') \
+                || '|' || COALESCE(pg_get_expr(c.relpartbound, c.oid, false), '') \
+                || '|' || CASE WHEN c.relkind IN ('v','m') \
+                               THEN pg_get_viewdef(c.oid, false) ELSE '' END \
+                || '|' || COALESCE((SELECT server.srvname || ':' \
+                                      || COALESCE(array_to_string(foreign_table.ftoptions, ','), '') \
+                                    FROM pg_foreign_table foreign_table \
+                                    JOIN pg_foreign_server server \
+                                      ON server.oid = foreign_table.ftserver \
+                                    WHERE foreign_table.ftrelid = c.oid), '') \
+                || '|' || pg_get_userbyid(c.relowner) \
+                || '|' || COALESCE((SELECT string_agg( \
+                    (CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END) \
+                    || ':' || acl.privilege_type || ':grantable=' || acl.is_grantable::text \
+                    || ':grantor=' || pg_get_userbyid(acl.grantor), ',' ORDER BY 1) \
+                  FROM pg_catalog.aclexplode(COALESCE( \
+                    c.relacl, pg_catalog.acldefault( \
+                      CASE WHEN c.relkind = 'S' THEN 'S'::\"char\" ELSE 'r'::\"char\" END, \
+                      c.relowner))) acl), '') \
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_am am ON am.oid = c.relam \
+         LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace \
+         WHERE n.nspname = ANY($1::text[]) \
+           AND c.relkind IN ('r','p','S','v','m','f') \
+         ORDER BY n.nspname, c.relname"
+    );
+    append_catalog_lines!(
+        "columns",
+        "SELECT 'column|' || n.nspname || '|' || c.relname || '|' || a.attnum::text \
+                || '|' || a.attname || '|' || pg_catalog.format_type(a.atttypid, a.atttypmod) \
+                || '|' || a.attnotnull::text \
+                || '|' || COALESCE(pg_get_expr(d.adbin, d.adrelid), '') \
+                || '|' || a.attidentity::text || '|' || a.attgenerated::text \
+                || '|' || a.attstorage::text || '|' || a.attcompression::text \
+                || '|' || a.attstattarget::text || '|' || COALESCE(coll.collname, '') \
+                || '|' || COALESCE(array_to_string(a.attoptions, ','), '') \
+                || '|' || COALESCE(array_to_string(a.attfdwoptions, ','), '') \
+                || '|' || COALESCE((SELECT string_agg( \
+                    (CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END) \
+                    || ':' || acl.privilege_type || ':grantable=' || acl.is_grantable::text \
+                    || ':grantor=' || pg_get_userbyid(acl.grantor), ',' ORDER BY 1) \
+                  FROM pg_catalog.aclexplode(a.attacl) acl), '') \
+         FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+         LEFT JOIN pg_collation coll ON coll.oid = a.attcollation \
+         WHERE n.nspname = ANY($1::text[]) AND a.attnum > 0 AND NOT a.attisdropped \
+           AND c.relkind IN ('r','p','v','m','f') \
+         ORDER BY n.nspname, c.relname, a.attnum"
+    );
+    append_catalog_lines!(
+        "constraints",
+        "SELECT 'constraint|' || n.nspname || '|' || c.relname || '|' || k.conname \
+                || '|' || k.contype::text || '|' || k.convalidated::text \
+                || '|' || k.connoinherit::text || '|' || k.condeferrable::text \
+                || '|' || k.condeferred::text || '|' || pg_get_constraintdef(k.oid, false) \
+         FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = ANY($1::text[]) ORDER BY n.nspname, c.relname, k.conname"
+    );
+    append_catalog_lines!(
+        "domain constraints",
+        "SELECT 'domain-constraint|' || n.nspname || '|' || t.typname || '|' || k.conname \
+                || '|' || k.contype::text || '|' || k.convalidated::text \
+                || '|' || k.connoinherit::text || '|' || k.condeferrable::text \
+                || '|' || k.condeferred::text || '|' || pg_get_constraintdef(k.oid, false) \
+         FROM pg_constraint k JOIN pg_type t ON t.oid = k.contypid \
+         JOIN pg_namespace n ON n.oid = t.typnamespace \
+         WHERE n.nspname = ANY($1::text[]) ORDER BY n.nspname, t.typname, k.conname"
+    );
+    append_catalog_lines!(
+        "indexes",
+        "SELECT 'index|' || n.nspname || '|' || table_class.relname || '|' \
+                || index_class.relname || '|' || access_method.amname \
+                || '|' || i.indisunique::text || '|' || i.indisprimary::text \
+                || '|' || i.indisexclusion::text || '|' || i.indimmediate::text \
+                || '|' || i.indisclustered::text || '|' || i.indisvalid::text \
+                || '|' || i.indisready::text || '|' || i.indislive::text \
+                || '|' || i.indisreplident::text || '|' || i.indnatts::text \
+                || '|' || i.indnkeyatts::text || '|' || pg_get_indexdef(i.indexrelid) \
+         FROM pg_index i JOIN pg_class table_class ON table_class.oid = i.indrelid \
+         JOIN pg_class index_class ON index_class.oid = i.indexrelid \
+         JOIN pg_namespace n ON n.oid = table_class.relnamespace \
+         JOIN pg_am access_method ON access_method.oid = index_class.relam \
+         WHERE n.nspname = ANY($1::text[]) \
+         ORDER BY n.nspname, table_class.relname, index_class.relname"
+    );
+    append_catalog_lines!(
+        "triggers",
+        "SELECT 'trigger|' || n.nspname || '|' || c.relname || '|' || t.tgname \
+                || '|' || t.tgenabled::text || '|' || pg_get_triggerdef(t.oid, false) \
+         FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = ANY($1::text[]) AND NOT t.tgisinternal \
+         ORDER BY n.nspname, c.relname, t.tgname"
+    );
+    append_catalog_lines!(
+        "rewrite rules",
+        "SELECT 'rule|' || n.nspname || '|' || c.relname || '|' || r.rulename \
+                || '|' || r.ev_enabled::text || '|' || pg_get_ruledef(r.oid, false) \
+         FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = ANY($1::text[]) ORDER BY n.nspname, c.relname, r.rulename"
+    );
+    append_catalog_lines!(
+        "inheritance and partitions",
+        "SELECT 'inherits|' || child_ns.nspname || '|' || child.relname || '|' \
+                || parent_ns.nspname || '|' || parent.relname || '|' || i.inhseqno::text \
+         FROM pg_inherits i JOIN pg_class child ON child.oid = i.inhrelid \
+         JOIN pg_namespace child_ns ON child_ns.oid = child.relnamespace \
+         JOIN pg_class parent ON parent.oid = i.inhparent \
+         JOIN pg_namespace parent_ns ON parent_ns.oid = parent.relnamespace \
+         WHERE child_ns.nspname = ANY($1::text[]) OR parent_ns.nspname = ANY($1::text[]) \
+         ORDER BY child_ns.nspname, child.relname, i.inhseqno"
+    );
+    append_catalog_lines!(
+        "row-security policies",
+        "SELECT 'policy|' || n.nspname || '|' || c.relname || '|' || p.polname \
+                || '|' || p.polpermissive::text || '|' || p.polcmd::text \
+                || '|' || array_to_string(ARRAY( \
+                     SELECT CASE WHEN role_oid = 0 THEN 'PUBLIC' \
+                                 ELSE pg_get_userbyid(role_oid) END \
+                     FROM unnest(p.polroles) role_oid ORDER BY 1), ',') \
+                || '|' || COALESCE(pg_get_expr(p.polqual, p.polrelid), '') \
+                || '|' || COALESCE(pg_get_expr(p.polwithcheck, p.polrelid), '') \
+         FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = ANY($1::text[]) ORDER BY n.nspname, c.relname, p.polname"
+    );
+    append_catalog_lines!(
+        "functions",
+        "SELECT 'function|' || n.nspname || '|' || p.proname || '(' \
+                || pg_catalog.oidvectortypes(p.proargtypes) || ')|' \
+                || p.prorettype::regtype::text || '|' || l.lanname \
+                || '|' || p.prokind::text || '|' || p.provolatile::text \
+                || '|' || p.proisstrict::text || '|' || p.prosecdef::text \
+                || '|' || p.proleakproof::text || '|' || p.proparallel::text \
+                || '|' || COALESCE(array_to_string(p.proconfig, ','), '') \
+                || '|' || pg_get_userbyid(p.proowner) \
+                || '|' || COALESCE((SELECT string_agg( \
+                    (CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END) \
+                    || ':EXECUTE:grantable=' || acl.is_grantable::text \
+                    || ':grantor=' || pg_get_userbyid(acl.grantor), ',' ORDER BY 1) \
+                  FROM pg_catalog.aclexplode(COALESCE( \
+                    p.proacl, pg_catalog.acldefault('f', p.proowner))) acl \
+                  WHERE acl.privilege_type = 'EXECUTE'), '') \
+                || '|' || pg_get_functiondef(p.oid) \
+         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+         JOIN pg_language l ON l.oid = p.prolang \
+         WHERE n.nspname = ANY($1::text[]) \
+         ORDER BY n.nspname, p.proname, pg_catalog.oidvectortypes(p.proargtypes)"
+    );
+    append_catalog_lines!(
+        "sequences",
+        "SELECT 'sequence|' || schemaname || '|' || sequencename || '|' \
+                || data_type || '|' || start_value::text || '|' || min_value::text \
+                || '|' || max_value::text || '|' || increment_by::text \
+                || '|' || cycle::text || '|' || cache_size::text \
+         FROM pg_sequences WHERE schemaname = ANY($1::text[]) \
+         ORDER BY schemaname, sequencename"
+    );
+    append_catalog_lines!(
+        "schema types",
+        "SELECT 'type|' || n.nspname || '|' || t.typname || '|' || t.typtype::text \
+                || '|' || t.typcategory::text || '|' || t.typispreferred::text \
+                || '|' || t.typisdefined::text || '|' || t.typnotnull::text \
+                || '|' || t.typcollation::regcollation::text \
+                || '|' || CASE WHEN t.typbasetype = 0 THEN '' \
+                               ELSE t.typbasetype::regtype::text END \
+                || '|' || COALESCE(t.typdefault, '') \
+                || '|' || pg_get_userbyid(t.typowner) \
+                || '|' || COALESCE((SELECT string_agg( \
+                    (CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END) \
+                    || ':' || acl.privilege_type || ':grantable=' || acl.is_grantable::text \
+                    || ':grantor=' || pg_get_userbyid(acl.grantor), ',' ORDER BY 1) \
+                  FROM pg_catalog.aclexplode(COALESCE( \
+                    t.typacl, pg_catalog.acldefault('T', t.typowner))) acl), '') \
+                || '|' || COALESCE((SELECT string_agg(e.enumlabel, ',' ORDER BY e.enumsortorder) \
+                                    FROM pg_enum e WHERE e.enumtypid = t.oid), '') \
+         FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+         WHERE n.nspname = ANY($1::text[]) ORDER BY n.nspname, t.typname"
+    );
+    append_catalog_lines!(
+        "default privileges",
+        "SELECT 'default-acl|' || COALESCE(n.nspname, '') || '|' \
+                || pg_get_userbyid(d.defaclrole) || '|' || d.defaclobjtype::text \
+                || '|' || COALESCE((SELECT string_agg( \
+                    (CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END) \
+                    || ':' || acl.privilege_type || ':grantable=' || acl.is_grantable::text \
+                    || ':grantor=' || pg_get_userbyid(acl.grantor), ',' ORDER BY 1) \
+                  FROM pg_catalog.aclexplode(d.defaclacl) acl), '') \
+         FROM pg_default_acl d LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace \
+         WHERE n.nspname = ANY($1::text[]) ORDER BY n.nspname, d.defaclrole, d.defaclobjtype"
+    );
+    append_catalog_lines!(
+        "schema extensions",
+        "SELECT 'extension|' || n.nspname || '|' || e.extname || '|' || e.extversion \
+                || '|' || e.extrelocatable::text || '|' || pg_get_userbyid(e.extowner) \
+         FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace \
+         WHERE n.nspname = ANY($1::text[]) ORDER BY n.nspname, e.extname"
+    );
+
+    // Event triggers are database-global. The released bridge database has
+    // none; including the complete set prevents an attacker-controlled DDL hook
+    // from firing between exact admission and the platform mutation.
+    let event_triggers: Vec<String> = sqlx::query_scalar(
+        "SELECT 'event-trigger|' || e.evtname || '|' || e.evtevent || '|' \
+                || e.evtenabled::text || '|' || p.oid::regprocedure::text \
+                || '|' || COALESCE(array_to_string(e.evttags, ','), '') \
+                || '|' || pg_get_userbyid(p.proowner) \
+         FROM pg_event_trigger e JOIN pg_proc p ON p.oid = e.evtfoid ORDER BY e.evtname",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(|error| migration_error(format!("cannot fingerprint event triggers: {error}")))?;
+    lines.extend(
+        event_triggers
+            .into_iter()
+            .map(|row| normalize_legacy_catalog_text(&row, &migration_user, names)),
+    );
+
+    Ok(fingerprint_lines(&lines))
 }
 
 async fn relevant_schema_fingerprint(
@@ -759,6 +1093,68 @@ async fn classify_schema(
             "unexpected isolation roots (tenants={tenants}, orgs={orgs}, rename_recorded={rename_recorded})"
         ))),
     }
+}
+
+/// Exact-authenticate and lock the complete released pre-rename product
+/// catalog inside a caller-owned bridge transaction.
+///
+/// This API deliberately neither starts nor commits a transaction, takes no
+/// pool/DSN, performs no DDL, and never advances `_sqlx_migrations`. The product
+/// bridge invokes it before the platform signed-context transaction slice so
+/// product admission and platform admission/mutation are one atomic operation.
+/// The table locks prevent catalog replacement between the authenticated
+/// product snapshot and the platform cutover. Any error requires the caller to
+/// roll back immediately without issuing another statement in this transaction.
+pub async fn authenticate_legacy_postgres_shared_catalog_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    names: &LegacySharedCatalogNames<'_>,
+) -> crate::Result<()> {
+    let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(transaction.as_mut())
+        .await
+        .map_err(|error| migration_error(format!("cannot resolve current schema: {error}")))?;
+    if schema != names.data_schema || names.data_schema == names.security_schema {
+        return Err(migration_error(
+            "released catalog names do not match the active product schema",
+        ));
+    }
+    let catalog_schemas = vec![names.data_schema, names.security_schema];
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT pg_catalog.format('%I.%I', n.nspname, c.relname)::text \
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = ANY($1::text[]) AND c.relkind IN ('r', 'p') \
+         ORDER BY n.nspname, c.relname",
+    )
+    .bind(&catalog_schemas)
+    .fetch_all(transaction.as_mut())
+    .await
+    .map_err(|error| migration_error(format!("cannot enumerate released tables: {error}")))?;
+    if tables.is_empty() {
+        return Err(migration_error("released shared catalog has no tables"));
+    }
+    transaction
+        .execute(format!("LOCK TABLE {} IN ACCESS SHARE MODE", tables.join(", ")).as_str())
+        .await
+        .map_err(|error| {
+            migration_error(format!("cannot lock released shared catalog: {error}"))
+        })?;
+    match classify_schema(transaction.as_mut(), &schema).await? {
+        SchemaState::Legacy => {}
+        state => Err(migration_error(format!(
+            "signed-context bridge requires exact pre-rename catalog; found {state:?}"
+        )))?,
+    }
+    let actual = legacy_shared_catalog_fingerprint(transaction.as_mut(), names).await?;
+    if actual != LEGACY_UNSIGNED_SHARED_CATALOG_FINGERPRINT
+        && actual != LEGACY_SIGNED_SHARED_CATALOG_FINGERPRINT
+    {
+        return Err(migration_error(format!(
+            "complete released 61d73+3536 shared catalog fingerprint {actual} does not match \
+             the authenticated unsigned {LEGACY_UNSIGNED_SHARED_CATALOG_FINGERPRINT} or signed \
+             {LEGACY_SIGNED_SHARED_CATALOG_FINGERPRINT} value"
+        )));
+    }
+    Ok(())
 }
 
 async fn validate_expanded_schema(

@@ -51,7 +51,10 @@ pub mod team_membership;
 pub mod tenant;
 pub mod vm_lifecycle;
 
-pub use org_schema_compatibility::expand_postgres_org_schema;
+pub use org_schema_compatibility::{
+    LegacySharedCatalogNames, authenticate_legacy_postgres_shared_catalog_in_transaction,
+    expand_postgres_org_schema,
+};
 
 /// Result type for database operations.
 pub type Result<T> = std::result::Result<T, Error>;

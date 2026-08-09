@@ -149,6 +149,9 @@ members = [
   # executable owns privileged credentials; serving binaries cannot link a
   # migration URL into their prepared-serving parameter type.
   "crates/ah-migrate",
+  # AHPR-M01 black-box release probe. This client consumes only the public
+  # executor wire protocol and must stay independent of gateway internals.
+  "crates/ah-mixed-version-check",
   "crates/ah-mutagen-sync",
   "crates/ah-mux",
   "crates/ah-mux-ah",
