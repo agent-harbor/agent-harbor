@@ -26,6 +26,7 @@ use tempfile::TempDir;
 
 const PRE_RENAME_MAX_VERSION: i64 = 20260719000003;
 const RENAME_VERSION: i64 = 20260721000001;
+const POSTGRES_START_ATTEMPTS: usize = 8;
 const ORG_A: &str = "11111111-1111-4111-8111-111111111111";
 const ORG_B: &str = "22222222-2222-4222-8222-222222222222";
 const ORG_C: &str = "33333333-3333-4333-8333-333333333333";
@@ -382,7 +383,7 @@ fn read_captured_stream(file: &mut File, label: &str, stream: &str) -> Vec<u8> {
 /// `pg_ctl` itself exited in well under a second. Files have no such EOF
 /// handshake: `status()` returns as soon as the tool exits, and the captured
 /// bytes are still there to be read afterwards.
-fn run_command(log: &mut TestLog, label: &str, command: &mut Command) -> Output {
+fn capture_command(log: &mut TestLog, label: &str, command: &mut Command) -> Output {
     log.record(format!("running {label}: {command:?}"));
     let mut stdout_capture = tempfile::tempfile()
         .unwrap_or_else(|error| panic!("create {label} stdout capture: {error}"));
@@ -411,6 +412,11 @@ fn run_command(log: &mut TestLog, label: &str, command: &mut Command) -> Output 
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     ));
+    output
+}
+
+fn run_command(log: &mut TestLog, label: &str, command: &mut Command) -> Output {
+    let output = capture_command(log, label, command);
     assert!(
         output.status.success(),
         "{label} failed with {}",
@@ -429,11 +435,15 @@ struct EphemeralPostgres {
 
 impl EphemeralPostgres {
     fn start(log: &mut TestLog) -> Self {
+        Self::start_with_port_allocator(log, reserve_postgres_port)
+    }
+
+    fn start_with_port_allocator(
+        log: &mut TestLog,
+        mut allocate_port: impl FnMut() -> u16,
+    ) -> Self {
         let data = tempfile::tempdir().expect("create PostgreSQL data directory");
         let socket = tempfile::tempdir().expect("create PostgreSQL socket directory");
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve PostgreSQL test port");
-        let port = listener.local_addr().expect("read PostgreSQL test port").port();
-        drop(listener);
 
         run_command(
             log,
@@ -449,23 +459,57 @@ impl EphemeralPostgres {
 
         let server_log = log.path.with_extension("postgres.log");
         log.attach_external(server_log.clone());
-        run_command(
-            log,
-            "pg_ctl start",
-            Command::new("pg_ctl")
-                .arg("-D")
-                .arg(data.path())
-                .arg("-l")
-                .arg(&server_log)
-                .arg("-w")
-                .arg("-o")
-                .arg(format!(
-                    "-p {port} -k {} -c listen_addresses=127.0.0.1 \
-                     -c fsync=off -c full_page_writes=off -c synchronous_commit=off",
-                    socket.path().display()
-                ))
-                .arg("start"),
-        );
+        let port = (1..=POSTGRES_START_ATTEMPTS)
+            .find_map(|attempt| {
+                let port = allocate_port();
+                match std::fs::remove_file(&server_log) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("remove stale PostgreSQL server log: {error}"),
+                }
+                let output = capture_command(
+                    log,
+                    &format!("pg_ctl start attempt {attempt}"),
+                    Command::new("pg_ctl")
+                        .arg("-D")
+                        .arg(data.path())
+                        .arg("-l")
+                        .arg(&server_log)
+                        .arg("-w")
+                        .arg("-o")
+                        .arg(format!(
+                            "-p {port} -k {} -c listen_addresses=127.0.0.1 \
+                             -c fsync=off -c full_page_writes=off -c synchronous_commit=off",
+                            socket.path().display()
+                        ))
+                        .arg("start"),
+                );
+                if output.status.success() {
+                    return Some(port);
+                }
+
+                let server_output = std::fs::read_to_string(&server_log).unwrap_or_default();
+                log.record(format!(
+                    "pg_ctl start attempt {attempt} server output:\n{server_output}"
+                ));
+                let bind_collision = server_output.lines().any(|line| {
+                    line.contains("could not bind") || line.contains("Address already in use")
+                });
+                assert!(
+                    bind_collision,
+                    "pg_ctl start failed with {} for a reason other than a port collision",
+                    output.status
+                );
+                log.record(format!(
+                    "PostgreSQL test port {port} was claimed before startup; retrying"
+                ));
+                None
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "PostgreSQL test port collided on all {POSTGRES_START_ATTEMPTS} startup attempts"
+                )
+            });
         run_command(
             log,
             "createdb",
@@ -501,6 +545,11 @@ impl EphemeralPostgres {
     }
 }
 
+fn reserve_postgres_port() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve PostgreSQL test port");
+    listener.local_addr().expect("read PostgreSQL test port").port()
+}
+
 impl Drop for EphemeralPostgres {
     fn drop(&mut self) {
         // Same rationale as `run_command`: never hand this process a pipe that
@@ -516,6 +565,34 @@ impl Drop for EphemeralPostgres {
             .stderr(Stdio::null())
             .status();
     }
+}
+
+#[test]
+fn ephemeral_postgres_retries_a_port_claimed_before_server_start() {
+    let mut log = TestLog::new("postgres-port-collision-retry");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind deterministic collision port");
+    let collision_port = listener.local_addr().expect("read collision port").port();
+    let mut listener = Some(listener);
+    let mut allocation_count = 0usize;
+
+    let postgres = EphemeralPostgres::start_with_port_allocator(&mut log, || {
+        allocation_count += 1;
+        if allocation_count == 1 {
+            collision_port
+        } else {
+            drop(listener.take());
+            reserve_postgres_port()
+        }
+    });
+
+    assert_eq!(
+        allocation_count, 2,
+        "fixture must retry exactly once after the deterministic collision"
+    );
+    assert!(
+        postgres.url.starts_with("postgres://postgres@127.0.0.1:"),
+        "fixture did not finish with a usable PostgreSQL URL"
+    );
 }
 
 async fn sqlite_columns(pool: &AnyPool, table: &str) -> Vec<String> {
