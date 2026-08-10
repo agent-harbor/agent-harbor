@@ -123,6 +123,24 @@ fn merge_durable_session_events_with_cache(
     merged
 }
 
+fn refresh_projected_session_events(
+    projected: &mut HashMap<String, Vec<SessionEvent>>,
+    cache: &mut HashMap<String, Vec<SessionEvent>>,
+) {
+    for (session_id, events) in projected {
+        // An append may publish to the cache after the projection's cache
+        // snapshot but before this refresh acquires the write guard. Merge the
+        // current value again so refreshing from durable history never erases
+        // that concurrently published event.
+        let current = cache.get(session_id).cloned().unwrap_or_default();
+        let refreshed = merge_durable_session_events_with_cache(events.clone(), current);
+        if !refreshed.is_empty() {
+            cache.insert(session_id.clone(), refreshed.clone());
+        }
+        *events = refreshed;
+    }
+}
+
 fn session_status_counts(events: &[SessionEvent]) -> Vec<(SessionStatus, usize)> {
     let mut counts = Vec::new();
     for event in events {
@@ -639,6 +657,39 @@ pub trait SessionStore: Send + Sync {
             .filter_map(|session| candidates.contains(session.id.as_str()).then_some(session.id))
             .collect())
     }
+    /// Return task-bound session IDs for several tasks in the current scope.
+    ///
+    /// This validates loop-state-only references without trusting workspace
+    /// metadata as an ownership authority. Persistent stores override this to
+    /// batch the cache-before-database side index; the compatibility default is
+    /// intended for in-memory stores.
+    async fn session_ids_by_task_for_team(
+        &self,
+        task_ids: &[String],
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<HashMap<String, HashSet<String>>> {
+        let mut session_ids_by_task = HashMap::with_capacity(task_ids.len());
+        for task_id in task_ids {
+            let sessions = self
+                .list_sessions_for_team(
+                    &FilterQuery {
+                        task_id: Some(task_id.clone()),
+                        ..FilterQuery::default()
+                    },
+                    org_id,
+                    team,
+                    allow_unscoped,
+                )
+                .await?;
+            session_ids_by_task.insert(
+                task_id.clone(),
+                sessions.into_iter().map(|session| session.id).collect(),
+            );
+        }
+        Ok(session_ids_by_task)
+    }
     /// Resolve a session's owning-team scope inside `org_id`.
     ///
     /// `None` means no session is present in that organization. `Some(None)` is
@@ -664,6 +715,22 @@ pub trait SessionStore: Send + Sync {
         query: &LogQuery,
     ) -> anyhow::Result<Vec<LogEntry>>;
     async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>>;
+    /// Load histories for a projection page through one high-fan-in call.
+    /// Persistent stores override this to batch durable reads; in-memory test
+    /// stores retain exact behavior through the default implementation.
+    async fn get_session_events_batch(
+        &self,
+        session_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, Vec<SessionEvent>>> {
+        let mut events = HashMap::with_capacity(session_ids.len());
+        for session_id in session_ids {
+            events.insert(
+                session_id.clone(),
+                self.get_session_events(session_id).await?,
+            );
+        }
+        Ok(events)
+    }
 
     /// Publish an already-persisted event to live subscribers without storing
     /// it again. Recording append uses this for remote executor uploads: the
@@ -2163,6 +2230,58 @@ impl DatabaseSessionStore {
         Ok(events)
     }
 
+    async fn load_session_events_batch(
+        &self,
+        session_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, Vec<SessionEvent>>> {
+        if !self.event_storage_policy.writes_to_sqlite() {
+            let cached = self.events.read().await;
+            return Ok(session_ids
+                .iter()
+                .map(|id| (id.clone(), cached.get(id).cloned().unwrap_or_default()))
+                .collect());
+        }
+
+        let durable = SessionEventStore::new(self.db.pool())
+            .read_all_for_sessions(session_ids)
+            .await?;
+        // Appends publish to the cache before durable storage. Sampling the
+        // cache after SQL closes the otherwise-visible window where a terminal
+        // event could be absent from both snapshots.
+        let cached = self.events.read().await.clone();
+        let mut merged = HashMap::with_capacity(session_ids.len());
+        for session_id in session_ids {
+            let mut durable_events = Vec::new();
+            for row in durable.get(session_id).into_iter().flatten() {
+                let Some(payload) = row.payload.as_deref() else {
+                    continue;
+                };
+                match serde_json::from_str::<SessionEvent>(payload) {
+                    Ok(event) => durable_events.push(event),
+                    Err(err) => {
+                        return Err(anyhow::anyhow!(
+                            "failed to decode durable event {} for session {} (kind {}): {}",
+                            row.seq,
+                            session_id,
+                            row.kind,
+                            err
+                        ));
+                    }
+                }
+            }
+            merged.insert(
+                session_id.clone(),
+                merge_durable_session_events_with_cache(
+                    durable_events,
+                    cached.get(session_id).cloned().unwrap_or_default(),
+                ),
+            );
+        }
+        let mut cache = self.events.write().await;
+        refresh_projected_session_events(&mut merged, &mut cache);
+        Ok(merged)
+    }
+
     async fn cached_session_events(&self, session_id: &str) -> Vec<SessionEvent> {
         self.events.read().await.get(session_id).cloned().unwrap_or_default()
     }
@@ -2955,14 +3074,75 @@ impl SessionStore for DatabaseSessionStore {
             .existing_ids(session_ids)
             .await?;
         let candidates = session_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        let cached_team_scopes = self.session_team_ids.read().await.clone();
         for (session_id, internal) in self.sessions.read().await.iter() {
             if candidates.contains(session_id.as_str())
                 && session_matches_tenant(&internal.session, org_id, allow_unscoped)
+                && team.is_none_or(|selected_team| {
+                    matches!(
+                        cached_team_scopes.get(session_id),
+                        Some(Some(owning_team)) if owning_team == selected_team
+                    ) || matches!(cached_team_scopes.get(session_id), Some(None))
+                })
             {
                 existing.insert(session_id.clone());
             }
         }
         Ok(existing)
+    }
+
+    async fn session_ids_by_task_for_team(
+        &self,
+        task_ids: &[String],
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+    ) -> anyhow::Result<HashMap<String, HashSet<String>>> {
+        let task_ids = task_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        let bindings = self.session_task_ids.read().await;
+        let candidates = bindings
+            .iter()
+            .filter(|(_, task_id)| task_ids.contains(task_id.as_str()))
+            .map(|(session_id, task_id)| (session_id.clone(), task_id.clone()))
+            .collect::<Vec<_>>();
+        drop(bindings);
+
+        let tenant = Self::tenant_context(org_id)?;
+        let active_team = team.and_then(|team| ah_local_db::TeamId::new(team).ok());
+        let durable = self
+            .db_session_store(&tenant)
+            .with_team(active_team)
+            .list()
+            .await?
+            .into_iter()
+            .map(|record| (record.id.clone(), record))
+            .collect::<HashMap<_, _>>();
+        // Cache publication records the team scope before the session row.
+        // Snapshot each map independently in that order so this read path
+        // cannot invert the writer's lock order or retain either guard while
+        // evaluating task bindings.
+        let cached_team_scopes = self.session_team_ids.read().await.clone();
+        let cached = self.sessions.read().await.clone();
+        let mut by_task = HashMap::<String, HashSet<String>>::new();
+        for (session_id, task_id) in candidates {
+            let durable_binding_matches = durable
+                .get(&session_id)
+                .is_some_and(|record| record.task_id.as_deref() == Some(task_id.as_str()));
+            let cache_only_binding_matches = !durable.contains_key(&session_id)
+                && cached.get(&session_id).is_some_and(|internal| {
+                    session_matches_tenant(&internal.session, org_id, allow_unscoped)
+                        && team.is_none_or(|selected_team| {
+                            matches!(
+                                cached_team_scopes.get(&session_id),
+                                Some(Some(owning_team)) if owning_team == selected_team
+                            ) || matches!(cached_team_scopes.get(&session_id), Some(None))
+                        })
+                });
+            if durable_binding_matches || cache_only_binding_matches {
+                by_task.entry(task_id).or_default().insert(session_id);
+            }
+        }
+        Ok(by_task)
     }
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
@@ -3038,6 +3218,13 @@ impl SessionStore for DatabaseSessionStore {
             self.replace_cached_session_events(session_id, &events).await;
         }
         Ok(events)
+    }
+
+    async fn get_session_events_batch(
+        &self,
+        session_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, Vec<SessionEvent>>> {
+        self.load_session_events_batch(session_ids).await
     }
 
     async fn publish_session_event(
@@ -3253,6 +3440,34 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn batch_event_refresh_preserves_an_event_appended_after_the_snapshot() -> anyhow::Result<()> {
+        let mut log = TestLog::new("batch-event-refresh-concurrent-append")?;
+        let session_id = "session-concurrent-terminal".to_string();
+        let running = SessionEvent::status(SessionStatus::Running, 1_000);
+        let completed = SessionEvent::status(SessionStatus::Completed, 2_000);
+        let mut projected = HashMap::from([(session_id.clone(), vec![running.clone()])]);
+        let mut cache = HashMap::from([(session_id.clone(), vec![running, completed])]);
+
+        refresh_projected_session_events(&mut projected, &mut cache);
+        log.record(format!(
+            "refreshed statuses: {:?}",
+            statuses(&projected[&session_id])
+        ))?;
+
+        assert_eq!(
+            statuses(&projected[&session_id]),
+            vec![SessionStatus::Running, SessionStatus::Completed],
+            "the response projection must retain the event published after its first cache snapshot"
+        );
+        assert_eq!(
+            cache.get(&session_id),
+            projected.get(&session_id),
+            "refreshing the cache must not erase the concurrently published terminal event"
+        );
+        Ok(())
     }
 
     async fn mark_persisted_session_status(
@@ -4015,6 +4230,46 @@ mod tests {
         );
         log.record("cached team-A hosted session with task mapping and no sessions row")?;
 
+        let candidate_ids = vec![internal.session.id.clone()];
+        assert!(
+            store
+                .existing_session_ids_for_team(
+                    &candidate_ids,
+                    tenant.org_id().as_str(),
+                    Some(team_b.as_str()),
+                    false,
+                )
+                .await?
+                .is_empty(),
+            "Team B must not validate Team A's cache-only session ID"
+        );
+        let team_a_bindings = store
+            .session_ids_by_task_for_team(
+                &[task_id.to_string()],
+                tenant.org_id().as_str(),
+                Some(team_a.as_str()),
+                false,
+            )
+            .await?;
+        assert_eq!(
+            team_a_bindings.get(task_id),
+            Some(&HashSet::from([internal.session.id.clone()])),
+            "the owning team must validate the cache-before-row task binding"
+        );
+        assert!(
+            store
+                .session_ids_by_task_for_team(
+                    &[task_id.to_string()],
+                    tenant.org_id().as_str(),
+                    Some(team_b.as_str()),
+                    false,
+                )
+                .await?
+                .get(task_id)
+                .is_none_or(HashSet::is_empty),
+            "another team must not validate the cache-before-row task binding"
+        );
+
         let filter = FilterQuery {
             task_id: Some(task_id.to_string()),
             ..FilterQuery::default()
@@ -4134,6 +4389,35 @@ mod tests {
                 "owning Team A must retain visibility after the row is durable"
             );
         }
+
+        let reassigned_task_id = "task-team-a-reassigned";
+        TaskStore::new(db.pool(), &tenant)
+            .with_team(Some(team_a.clone()))
+            .create(&CreateTaskParams {
+                id: Some(TaskId(reassigned_task_id.to_string())),
+                prompt: "durable reassignment authority regression".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await?;
+        sqlx::query("UPDATE sessions SET task_id = ? WHERE id = ?")
+            .bind(reassigned_task_id)
+            .bind(&internal.session.id)
+            .execute(db.pool())
+            .await?;
+        assert!(
+            store
+                .session_ids_by_task_for_team(
+                    &[task_id.to_string()],
+                    tenant.org_id().as_str(),
+                    Some(team_a.as_str()),
+                    false,
+                )
+                .await?
+                .get(task_id)
+                .is_none_or(HashSet::is_empty),
+            "a stale cache binding must not override a durable task reassignment"
+        );
 
         store.delete_session(&internal.session.id).await?;
         assert!(

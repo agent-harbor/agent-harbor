@@ -21,6 +21,8 @@
 //! Stickiness remains a valid LB optimization, but the cursor — not stickiness —
 //! is the reliability mechanism.
 
+use std::collections::{BTreeSet, HashMap};
+
 use sqlx::{AnyPool, Row};
 
 use crate::db_time::{conn_is_postgres, db_now};
@@ -332,6 +334,55 @@ impl<'a> SessionEventStore<'a> {
                 })
             })
             .collect()
+    }
+
+    /// Read complete durable streams for many sessions without an N+1 query.
+    ///
+    /// IDs are chunked only to respect backend bind limits; every chunk is
+    /// ordered by session and sequence so callers can merge each stream with
+    /// in-memory or AHR sources deterministically.
+    pub async fn read_all_for_sessions(
+        &self,
+        session_ids: &[String],
+    ) -> SessionEventResult<HashMap<String, Vec<SessionEvent>>> {
+        const CHUNK_SIZE: usize = 500;
+        // Deduplicate before chunking. Besides avoiding redundant binds, this
+        // prevents the same stream from being appended twice when duplicate
+        // IDs fall into different chunks.
+        let unique_session_ids = session_ids.iter().collect::<BTreeSet<_>>();
+        let unique_session_ids = unique_session_ids.into_iter().collect::<Vec<_>>();
+        let mut grouped = HashMap::new();
+        for chunk in unique_session_ids.chunks(CHUNK_SIZE) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let mut sql = String::from(
+                "SELECT session_id, seq, kind, payload, created_at FROM session_events WHERE session_id IN (",
+            );
+            for index in 0..chunk.len() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
+            }
+            sql.push_str(") ORDER BY session_id ASC, seq ASC");
+            let sql = portable(self.pool, &sql).await?;
+            let mut query = sqlx::query(&sql);
+            for session_id in chunk {
+                query = query.bind(*session_id);
+            }
+            for row in query.fetch_all(self.pool).await? {
+                let event = SessionEvent {
+                    session_id: row.try_get("session_id")?,
+                    seq: row.try_get("seq")?,
+                    kind: row.try_get("kind")?,
+                    payload: row.try_get("payload")?,
+                    created_at: row.try_get("created_at")?,
+                };
+                grouped.entry(event.session_id.clone()).or_insert_with(Vec::new).push(event);
+            }
+        }
+        Ok(grouped)
     }
 
     /// Persist a consumer's durable cursor (the highest `seq` it has consumed)

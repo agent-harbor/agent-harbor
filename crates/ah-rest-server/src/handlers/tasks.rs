@@ -26,8 +26,8 @@ use crate::fleet_assignment::{
 };
 use crate::handlers::agentfs::require_agentfs_branch_access;
 use crate::handlers::sessions::{
-    legacy_session_material_exists, load_session_events, public_session_event_json,
-    require_tenant_session,
+    legacy_session_material_exists, load_session_events, load_session_events_batch,
+    public_session_event_json, require_tenant_session,
 };
 use crate::models::InternalSession;
 use crate::sandbox_defaults::resolve_sandbox_defaults_for_host;
@@ -37,7 +37,7 @@ use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_executor_control_proto::{PullRpcRequest, PullRpcResponse};
 use ah_local_db::{
     CommandStore, CreateTaskParams, DEFAULT_CELL_ID, ExecutorGatewayStore,
-    HostedExecutorAssignmentStore, NewHostedExecutorAssignment, TaskFilter, TaskId,
+    HostedExecutorAssignmentStore, NewHostedExecutorAssignment, SessionRecord, TaskFilter, TaskId,
     TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TeamContext, TenantContext, TenantId,
     UpdateTaskParams,
 };
@@ -1930,23 +1930,15 @@ pub async fn list_tasks(
         TaskStore::for_database(state.db.as_ref(), &tenant_ctx).with_team(team_ctx.team().cloned());
     validate_task_list_pagination(filters.limit, filters.offset)?;
 
-    let count_filter = TaskFilter {
-        status: filters.status.clone(),
+    // Status and loop type are projected fields: durable session history and
+    // loop state can supersede the task row. Project the complete
+    // workspace-scoped candidate set before filtering and pagination so total,
+    // page membership, and next_page all describe the same lifecycle view.
+    let filter = TaskFilter {
+        status: None,
         workspace_path_prefix: filters.workspace_path.clone(),
         limit: None,
         offset: None,
-    };
-    let total = task_store
-        .list(&count_filter)
-        .await
-        .map_err(|e| ServerError::Internal(format!("Failed to count tasks: {e}")))?
-        .len() as i64;
-
-    let filter = TaskFilter {
-        status: filters.status.clone(),
-        workspace_path_prefix: filters.workspace_path.clone(),
-        limit: filters.limit,
-        offset: filters.offset,
     };
     let records = task_store
         .list(&filter)
@@ -1959,24 +1951,34 @@ pub async fn list_tasks(
     // fs I/O) run on a blocking thread. Together this keeps `GET /api/v1/tasks`
     // fast while still exposing complete loop-state session topology to the
     // dashboard and editor clients.
-    let session_ids_by_task = task_store
-        .session_ids_by_task()
+    let sessions_by_task = task_store
+        .session_records_by_task()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list task sessions: {e}")))?;
-
-    let tasks = tokio::task::spawn_blocking(move || {
-        records
-            .into_iter()
-            .map(|task| {
-                let session_ids =
-                    session_ids_by_task.get(task.id.0.as_str()).cloned().unwrap_or_default();
-                let session_count = session_ids.len() as i64;
-                task_response_from_parts(task, session_count, session_ids)
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .map_err(|e| ServerError::Internal(format!("Failed to build task list: {e}")))?;
+    let mut tasks = task_responses_from_records(
+        &state,
+        &tenant_ctx,
+        team_ctx.team().map(|team| team.as_str()),
+        records,
+        sessions_by_task,
+    )
+    .await?;
+    if let Some(status) = filters.status.as_deref() {
+        tasks.retain(|task| task.status.to_string().eq_ignore_ascii_case(status));
+    }
+    if let Some(loop_type) = filters.loop_type.as_deref() {
+        let requested_loop_type = parse_loop_type(loop_type);
+        tasks.retain(|task| requested_loop_type == Some(task.loop_type));
+    }
+    let total = i64::try_from(tasks.len())
+        .map_err(|_| ServerError::Internal("task count exceeds API range".to_string()))?;
+    let offset = usize::try_from(filters.offset.unwrap_or(0))
+        .map_err(|_| ServerError::BadRequest("offset must be non-negative".to_string()))?;
+    let limit =
+        filters.limit.map(usize::try_from).transpose().map_err(|_| {
+            ServerError::BadRequest("limit must be between 0 and 10000".to_string())
+        })?;
+    let tasks = tasks.into_iter().skip(offset).take(limit.unwrap_or(usize::MAX)).collect();
 
     Ok(Json(LongHorizonTaskListResponse {
         total,
@@ -2039,12 +2041,14 @@ fn task_list_next_page(filters: &TaskFilterQuery, total: i64) -> Option<String> 
 /// `.ah/loop-state/loop-state.json` file when available.
 pub async fn get_task(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
     State(state): State<AppState>,
     Path(task_id): Path<String>,
 ) -> ServerResult<Json<LongHorizonTaskResponse>> {
     tracing::debug!(task_id = %task_id, "Fetching task details");
 
-    let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
+    let task_store =
+        TaskStore::for_database(state.db.as_ref(), &tenant_ctx).with_team(team_ctx.team().cloned());
     let task_id_typed = ah_local_db::TaskId(task_id.clone());
     let task = task_store
         .get(&task_id_typed)
@@ -2053,7 +2057,14 @@ pub async fn get_task(
         .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
 
     Ok(Json(
-        task_response_from_record(&state, &tenant_ctx, &task_store, task).await,
+        task_response_from_record(
+            &state,
+            &tenant_ctx,
+            team_ctx.team().map(|team| team.as_str()),
+            &task_store,
+            task,
+        )
+        .await?,
     ))
 }
 
@@ -2257,56 +2268,171 @@ fn consume_task_history_replay(
 async fn task_response_from_record(
     state: &AppState,
     tenant_ctx: &TenantContext,
+    team: Option<&str>,
     task_store: &TaskStore<'_>,
     task: ah_local_db::TaskRecord,
-) -> LongHorizonTaskResponse {
-    let sessions = task_store.get_sessions(&task.id).await.unwrap_or_default();
-    let session_count = sessions.len() as i64;
-    let mut session_statuses_by_id = sessions
+) -> ServerResult<LongHorizonTaskResponse> {
+    let task_id = task.id.0.clone();
+    let sessions = task_store
+        .get_sessions(&task.id)
+        .await
+        .map_err(|error| ServerError::Internal(format!("failed to list task sessions: {error}")))?;
+    task_responses_from_records(
+        state,
+        tenant_ctx,
+        team,
+        vec![task],
+        HashMap::from([(task_id, sessions)]),
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| ServerError::Internal("task projection returned no row".to_string()))
+}
+
+async fn task_responses_from_records(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    team: Option<&str>,
+    records: Vec<ah_local_db::TaskRecord>,
+    sessions_by_task: HashMap<String, Vec<SessionRecord>>,
+) -> ServerResult<Vec<LongHorizonTaskResponse>> {
+    let session_ids_by_task = sessions_by_task
         .iter()
-        .filter_map(|session| {
-            session_status_from_record(&session.status).map(|status| (session.id.clone(), status))
+        .map(|(task_id, sessions)| {
+            (
+                task_id.clone(),
+                sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>(),
+            )
         })
-        .collect::<BTreeMap<_, _>>();
-    let session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
-    let session_ids_for_response = session_ids.clone();
-    // `task_response_from_parts` reads loop-driver metadata from the workspace
-    // via blocking fs I/O. Run it on a blocking thread so the async runtime
-    // worker is not stalled while statting/reading workspace files.
-    let mut response = tokio::task::spawn_blocking(move || {
-        task_response_from_parts(task, session_count, session_ids_for_response)
+        .collect::<HashMap<_, _>>();
+    let mut responses = tokio::task::spawn_blocking(move || {
+        records
+            .into_iter()
+            .map(|task| {
+                let ids = session_ids_by_task.get(task.id.0.as_str()).cloned().unwrap_or_default();
+                task_response_from_parts(task, ids.len() as i64, ids)
+            })
+            .collect::<Vec<_>>()
     })
     .await
-    .expect("task_response_from_parts must not panic");
+    .map_err(|error| ServerError::Internal(format!("failed to build task projections: {error}")))?;
 
-    let mut session_ids_to_reconcile = BTreeSet::new();
-    for session_id in session_ids
+    let task_ids = responses.iter().map(|response| response.id.clone()).collect::<Vec<_>>();
+    let task_bound_session_ids = state
+        .session_store
+        .session_ids_by_task_for_team(
+            &task_ids,
+            tenant_ctx.org_id().as_ref(),
+            team,
+            matches!(state.config.deployment_mode, DeploymentMode::SingleUser),
+        )
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("failed to validate task session bindings: {error}"))
+        })?;
+    let mut authorized_ids_by_task = sessions_by_task
+        .iter()
+        .map(|(task_id, sessions)| {
+            (
+                task_id.clone(),
+                sessions.iter().map(|record| record.id.clone()).collect::<BTreeSet<_>>(),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    for (task_id, session_ids) in task_bound_session_ids {
+        authorized_ids_by_task.entry(task_id).or_default().extend(session_ids);
+    }
+    for response in &mut responses {
+        let authorized = authorized_ids_by_task.get(&response.id).cloned().unwrap_or_default();
+        retain_authorized_task_session_ids(response, &authorized);
+    }
+
+    let candidate_ids = responses
+        .iter()
+        .flat_map(|response| task_response_loop_state_session_ids(&response.loop_state))
+        .collect::<BTreeSet<_>>();
+    let live_sessions = state
+        .session_store
+        .list_sessions_for_team(
+            &FilterQuery::default(),
+            tenant_ctx.org_id().as_ref(),
+            team,
+            matches!(state.config.deployment_mode, DeploymentMode::SingleUser),
+        )
+        .await
+        .map_err(|error| ServerError::Internal(format!("failed to batch task sessions: {error}")))?
         .into_iter()
-        .chain(task_response_loop_state_session_ids(&response.loop_state))
-    {
-        if !session_ids_to_reconcile.insert(session_id.clone()) {
-            continue;
+        .filter(|session| candidate_ids.contains(&session.id))
+        .map(|session| (session.id.clone(), session))
+        .collect::<HashMap<_, _>>();
+    let authorized_ids = candidate_ids.into_iter().collect::<Vec<_>>();
+    let events_by_session = load_session_events_batch(state, &authorized_ids).await?;
+
+    for response in &mut responses {
+        let mut statuses = sessions_by_task
+            .get(&response.id)
+            .into_iter()
+            .flatten()
+            .filter_map(|record| {
+                session_status_from_record(&record.status).map(|status| (record.id.clone(), status))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let response_ids = task_response_loop_state_session_ids(&response.loop_state);
+        let mut updated_candidates = Vec::new();
+        for session_id in response_ids {
+            if let Some(session) = live_sessions.get(&session_id) {
+                statuses.insert(session_id.clone(), session.status.clone());
+                updated_candidates.push(session.updated_at);
+            }
+            if let Some(events) = events_by_session.get(&session_id) {
+                if let Some((status, timestamp)) = latest_session_status_event(events) {
+                    statuses.insert(session_id, status);
+                    if let Ok(timestamp) = i64::try_from(timestamp) {
+                        if let Some(at) = chrono::DateTime::from_timestamp_millis(timestamp) {
+                            updated_candidates.push(at);
+                        }
+                    }
+                }
+            }
         }
-        if let Ok(internal) = require_tenant_session(state, tenant_ctx, &session_id).await {
-            let session_updated_at = internal.updated_at();
-            session_statuses_by_id.insert(session_id, internal.session.status);
-            response.updated_at = projected_task_updated_at_from_candidates(
-                &response.updated_at,
-                [session_updated_at],
-            );
+        response.updated_at =
+            projected_task_updated_at_from_candidates(&response.updated_at, updated_candidates);
+        let session_statuses = statuses.values().cloned().collect::<Vec<_>>();
+        if !task_status_is_terminal(response.status)
+            || session_statuses.iter().any(session_status_keeps_task_active)
+        {
+            response.status =
+                reconcile_task_status_with_session_statuses(response.status, &session_statuses);
         }
-    }
-    let session_statuses = session_statuses_by_id.values().cloned().collect::<Vec<_>>();
-    if !task_status_is_terminal(response.status)
-        || session_statuses.iter().any(session_status_keeps_task_active)
-    {
+        reconcile_task_loop_state_with_session_statuses(response, &statuses);
         response.status =
-            reconcile_task_status_with_session_statuses(response.status, &session_statuses);
+            reconcile_task_status_with_loop_phase(response.status, response.phase.as_deref());
     }
-    reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
-    response.status =
-        reconcile_task_status_with_loop_phase(response.status, response.phase.as_deref());
-    response
+    Ok(responses)
+}
+
+fn retain_authorized_task_session_ids(
+    response: &mut LongHorizonTaskResponse,
+    authorized: &BTreeSet<String>,
+) {
+    let mut seen = BTreeSet::new();
+    let session_ids = task_response_loop_state_session_ids(&response.loop_state)
+        .into_iter()
+        .filter(|session_id| authorized.contains(session_id) && seen.insert(session_id.clone()))
+        .collect::<Vec<_>>();
+    response.session_count = i64::try_from(session_ids.len()).unwrap_or(i64::MAX);
+
+    let Some(object) = response.loop_state.as_object_mut() else {
+        return;
+    };
+    object.insert("sessionIds".to_string(), serde_json::json!(session_ids));
+    let active_is_authorized = object
+        .get("activeSessionId")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|session_id| authorized.contains(session_id));
+    if object.contains_key("activeSessionId") && !active_is_authorized {
+        object.insert("activeSessionId".to_string(), serde_json::Value::Null);
+    }
 }
 
 /// Build a task response from a record and a precomputed session count.
@@ -2503,7 +2629,7 @@ fn reconcile_task_status_with_session_statuses(
         {
             ah_rest_api_contract::TaskStatus::Cancelled
         } else {
-            status
+            ah_rest_api_contract::TaskStatus::Completed
         }
     } else {
         status
@@ -2516,7 +2642,7 @@ fn reconcile_task_status_with_loop_phase(
 ) -> ah_rest_api_contract::TaskStatus {
     match loop_phase {
         Some("completed") => ah_rest_api_contract::TaskStatus::Completed,
-        Some("failed") => ah_rest_api_contract::TaskStatus::Failed,
+        Some("failed" | "stopped") => ah_rest_api_contract::TaskStatus::Failed,
         Some("cancelled") => ah_rest_api_contract::TaskStatus::Cancelled,
         _ => status,
     }
@@ -2572,7 +2698,12 @@ fn reconcile_task_loop_state_with_session_statuses(
     };
 
     let current_active_session = object.get("activeSessionId").and_then(serde_json::Value::as_str);
-    if current_active_session.is_none_or(str::is_empty) {
+    let current_is_active = current_active_session.is_some_and(|session_id| {
+        session_statuses_by_id
+            .get(session_id)
+            .is_some_and(session_status_keeps_task_active)
+    });
+    if !current_is_active {
         object.insert(
             "activeSessionId".to_string(),
             serde_json::Value::String(active_session_id.to_string()),
@@ -2610,9 +2741,7 @@ fn clear_active_session(response: &mut LongHorizonTaskResponse) {
     let Some(object) = response.loop_state.as_object_mut() else {
         return;
     };
-    if object.contains_key("activeSessionId") {
-        object.insert("activeSessionId".to_string(), serde_json::Value::Null);
-    }
+    object.insert("activeSessionId".to_string(), serde_json::Value::Null);
 }
 
 fn loop_phase_is_terminal(phase: Option<&str>) -> bool {

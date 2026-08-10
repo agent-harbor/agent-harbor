@@ -2006,6 +2006,76 @@ pub(crate) async fn load_session_events(state: &AppState, session_id: &str) -> V
     load_session_events_with_ahr(state, session_id).await.events
 }
 
+/// Load merged SQL/cache and AHR histories for a task projection page.
+///
+/// Store failures are returned to the caller: lifecycle projections must fail
+/// closed instead of presenting stale persisted `running` rows. AHR reads are
+/// grouped in one blocking job so a large task page cannot block Tokio workers
+/// once per session.
+pub(crate) async fn load_session_events_batch(
+    state: &AppState,
+    session_ids: &[String],
+) -> ServerResult<HashMap<String, Vec<SessionEvent>>> {
+    let store_events =
+        state
+            .session_store
+            .get_session_events_batch(session_ids)
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!("failed to load task session events: {error}"))
+            })?;
+    let state = state.clone();
+    let session_ids = session_ids.to_vec();
+    let ahr_events = tokio::task::spawn_blocking(move || -> ServerResult<_> {
+        let mut events_by_session = HashMap::with_capacity(session_ids.len());
+        for session_id in session_ids {
+            if !ahr_events::is_safe_session_id_component(&session_id) {
+                return Err(ServerError::Internal(format!(
+                    "refusing to replay an unsafe session id in task projection: {session_id:?}"
+                )));
+            }
+            let events = match select_ahr_events_path(
+                live_agent_record_out_file(&session_id),
+                state.config.recordings_dir.as_deref(),
+                &session_id,
+            ) {
+                Some(path) => {
+                    load_ahr_session_events_from_path(&path, &session_id).map_err(|error| {
+                        ServerError::Internal(format!(
+                            "failed to replay task recording for session {session_id}: {error}"
+                        ))
+                    })?
+                }
+                None => Vec::new(),
+            };
+            events_by_session.insert(session_id, events);
+        }
+        Ok(events_by_session)
+    })
+    .await
+    .map_err(|error| {
+        ServerError::Internal(format!("failed to replay task recordings: {error}"))
+    })??;
+
+    Ok(session_ids_from_event_maps(&store_events, &ahr_events)
+        .into_iter()
+        .map(|session_id| {
+            let events = merge_session_event_sources(
+                store_events.get(&session_id).cloned().unwrap_or_default(),
+                ahr_events.get(&session_id).cloned().unwrap_or_default(),
+            );
+            (session_id, events)
+        })
+        .collect())
+}
+
+fn session_ids_from_event_maps(
+    left: &HashMap<String, Vec<SessionEvent>>,
+    right: &HashMap<String, Vec<SessionEvent>>,
+) -> HashSet<String> {
+    left.keys().chain(right.keys()).cloned().collect()
+}
+
 /// Record a participant roster transition for an attributed delivery
 /// (Multi-Participant-Sessions M0). Reconstructs the current roster from the
 /// recorded stream to decide whether this is the participant's first appearance
@@ -2082,9 +2152,9 @@ fn select_ahr_events_path(
 fn load_ahr_session_events_from_path(
     events_path: &FsPath,
     session_id: &str,
-) -> Option<Vec<SessionEvent>> {
+) -> anyhow::Result<Vec<SessionEvent>> {
     match ahr_events::reconstruct_session_events(events_path) {
-        Ok(events) => Some(events),
+        Ok(events) => Ok(events),
         Err(err) => {
             tracing::debug!(
                 session_id = %session_id,
@@ -2092,7 +2162,7 @@ fn load_ahr_session_events_from_path(
                 error = %err,
                 "failed to reconstruct AHR session events"
             );
-            None
+            Err(err)
         }
     }
 }

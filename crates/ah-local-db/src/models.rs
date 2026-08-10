@@ -236,18 +236,25 @@ impl<'a> TaskStore<'a> {
         conn: &mut sqlx::AnyConnection,
         id: &TaskId,
     ) -> crate::Result<Option<TaskRecord>> {
+        let team_clause = if self.team.is_some() {
+            " AND (team_id = ? OR team_id IS NULL)"
+        } else {
+            ""
+        };
         let sql = portable_conn(
             conn,
-            r#"
+            &format!(
+                r#"
             SELECT id, prompt, workspace_path, status, created_at, updated_at, created_by_user_id
-            FROM tasks WHERE id = ? AND CAST(org_id AS TEXT) = ?
-            "#,
+            FROM tasks WHERE id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
+            "#
+            ),
         );
-        let row = sqlx::query(&sql)
-            .bind(&id.0)
-            .bind(self.tenant.org_id().as_str())
-            .fetch_optional(&mut *conn)
-            .await?;
+        let mut query = sqlx::query(&sql).bind(&id.0).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str());
+        }
+        let row = query.fetch_optional(&mut *conn).await?;
         row.as_ref().map(Self::map_row).transpose()
     }
 
@@ -477,9 +484,15 @@ impl<'a> TaskStore<'a> {
     /// Only returns sessions if the task belongs to the current tenant.
     pub async fn get_sessions(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
         let mut tx = self.begin_operation().await?;
+        let team_clause = if self.team.is_some() {
+            " AND (team_id = ? OR team_id IS NULL)"
+        } else {
+            ""
+        };
         let sql = portable_conn(
             tx.as_mut(),
-            r#"
+            &format!(
+                r#"
             SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                    log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
@@ -487,15 +500,16 @@ impl<'a> TaskStore<'a> {
                    forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
                    starting_point_fallback_reason
-            FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
+            FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at ASC
-            "#,
+            "#
+            ),
         );
-        let rows = sqlx::query(&sql)
-            .bind(&task_id.0)
-            .bind(self.tenant.org_id().as_str())
-            .fetch_all(tx.as_mut())
-            .await?;
+        let mut query = sqlx::query(&sql).bind(&task_id.0).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str());
+        }
+        let rows = query.fetch_all(tx.as_mut()).await?;
         let result = rows.iter().map(SessionStore::map_row).collect::<crate::Result<Vec<_>>>()?;
         tx.commit().await?;
         Ok(result)
@@ -540,29 +554,66 @@ impl<'a> TaskStore<'a> {
     /// loop-state session topology without issuing one `list_by_task` query per
     /// task row.
     pub async fn session_ids_by_task(&self) -> crate::Result<HashMap<String, Vec<String>>> {
+        Ok(self
+            .session_records_by_task()
+            .await?
+            .into_iter()
+            .map(|(task_id, records)| {
+                (
+                    task_id,
+                    records.into_iter().map(|record| record.id).collect(),
+                )
+            })
+            .collect())
+    }
+
+    /// List complete session lifecycle rows grouped by task in one scoped query.
+    ///
+    /// Task collection projections use these rows as their persisted baseline
+    /// before applying newer in-memory and event-derived state. Returning the
+    /// lifecycle fields together prevents an ID query followed by one lookup
+    /// per session.
+    pub async fn session_records_by_task(
+        &self,
+    ) -> crate::Result<HashMap<String, Vec<SessionRecord>>> {
         let mut tx = self.begin_operation().await?;
+        let team_clause = if self.team.is_some() {
+            " AND (team_id = ? OR team_id IS NULL)"
+        } else {
+            ""
+        };
         let sql = portable_conn(
             tx.as_mut(),
-            r#"
-            SELECT task_id, id
+            &format!(
+                r#"
+            SELECT id, task_id, role, project_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
+                   mux_session, mux_window, pane_left, pane_right, pid_agent, status,
+                   log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
+                   parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id,
+                   starting_point_selection_kind, starting_point_artifact_identity,
+                   starting_point_fallback_reason
             FROM sessions
-            WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL
+            WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL{team_clause}
             ORDER BY task_id ASC, id ASC
-            "#,
+            "#
+            ),
         );
-        let rows = sqlx::query(&sql)
-            .bind(self.tenant.org_id().as_str())
-            .fetch_all(tx.as_mut())
-            .await?;
+        let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+        if let Some(team) = self.team.as_ref() {
+            query = query.bind(team.as_str());
+        }
+        let rows = query.fetch_all(tx.as_mut()).await?;
 
-        let mut ids_by_task: HashMap<String, Vec<String>> = HashMap::new();
+        let mut records_by_task: HashMap<String, Vec<SessionRecord>> = HashMap::new();
         for row in rows {
-            let task_id: String = row.try_get(0)?;
-            let session_id: String = row.try_get(1)?;
-            ids_by_task.entry(task_id).or_default().push(session_id);
+            let record = SessionStore::map_row(&row)?;
+            if let Some(task_id) = record.task_id.clone() {
+                records_by_task.entry(task_id).or_default().push(record);
+            }
         }
         tx.commit().await?;
-        Ok(ids_by_task)
+        Ok(records_by_task)
     }
 
     /// Helper function to map a database row to a TaskRecord.
@@ -4512,6 +4563,10 @@ mod tests {
 
         let tenant_a_ids = store_a.session_ids_by_task().await.expect("tenant a grouped ids");
         let tenant_b_ids = store_b.session_ids_by_task().await.expect("tenant b grouped ids");
+        let tenant_a_records = store_a
+            .session_records_by_task()
+            .await
+            .expect("tenant a grouped lifecycle rows");
 
         assert_eq!(
             tenant_a_ids.get("task-a").map(Vec::as_slice),
@@ -4528,6 +4583,67 @@ mod tests {
             Some(&["session-b-1".to_string()][..])
         );
         assert!(!tenant_b_ids.contains_key("task-a"));
+        assert_eq!(
+            tenant_a_records
+                .get("task-a")
+                .expect("task-a lifecycle rows")
+                .iter()
+                .map(|record| (record.id.as_str(), record.status.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("session-a-1", "running"), ("session-a-2", "running")],
+            "the one batch query must carry lifecycle status as well as IDs"
+        );
+        assert!(!tenant_a_records.contains_key("task-b"));
+    }
+
+    #[tokio::test]
+    async fn durable_session_event_batch_groups_streams_without_cross_session_rows() {
+        let mut log = TestLog::new("session-event-batch-grouping");
+        let db = setup_test_db().await;
+        let events = crate::SessionEventStore::new(db.pool());
+        for (session_id, payload) in [
+            ("session-0000", "{\"boundary\":0}"),
+            ("session-0499", "{\"boundary\":499}"),
+            ("session-0500", "{\"boundary\":500}"),
+            ("session-1001", "{\"boundary\":1001}"),
+        ] {
+            events
+                .append(session_id, "status", Some(payload))
+                .await
+                .expect("append chunk-boundary event");
+        }
+        events
+            .append("session-0000", "status", Some("{\"boundary\":0,\"seq\":2}"))
+            .await
+            .expect("append second event for repeated session ID");
+        events
+            .append("session-unrequested", "status", None)
+            .await
+            .expect("append unrequested event");
+
+        let mut requested_ids =
+            (0..1_002).map(|index| format!("session-{index:04}")).collect::<Vec<_>>();
+        // Without pre-chunk deduplication, this repeated ID lands in a later
+        // query and appends the same durable stream a second time.
+        requested_ids.push("session-0000".to_string());
+        let grouped = events.read_all_for_sessions(&requested_ids).await.expect("batch event read");
+        log.record(format!(
+            "batch keys: {:?}",
+            grouped.keys().collect::<Vec<_>>()
+        ));
+
+        assert_eq!(
+            grouped["session-0000"].iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        for session_id in ["session-0499", "session-0500", "session-1001"] {
+            assert_eq!(
+                grouped[session_id].len(),
+                1,
+                "each SQL chunk boundary stream must be returned exactly once"
+            );
+        }
+        assert!(!grouped.contains_key("session-unrequested"));
     }
 
     #[tokio::test]
