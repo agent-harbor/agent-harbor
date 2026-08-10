@@ -33,6 +33,38 @@ const VM_STARTING_POINT_GROUP: &str = "vm-starting-point-contract";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_GROUP: &str = "devcontainer-image-launch-live";
 const DEVCONTAINER_IMAGE_LAUNCH_LIVE_SELECTOR: &str = "package(ah-rest-server) & binary(devcontainer_image_task_launch_live)\n| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer)\n";
 const PRODUCTION_WEBUI_CSR_BUILD_SELECTOR: &str = "package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)";
+const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
+const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
+    "package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)",
+    "package(ah-m16-redteam-check) & binary(m16_redteam)",
+    "package(ah-migrate) & binary(migration_pg)",
+    "package(ah-rest-server) & binary(/^(hosted_boot_pg|hosted_rls_boot)$/)",
+];
+const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS: &[&str] = &[
+    "(package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|ws15_share_backends_pg)$/))",
+];
+const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES: &[&str] = &[
+    "legacy_signed_context_pg",
+    "m0b_schema_security",
+    "m0d_hosted_cell",
+    "m10_executor_pg",
+    "m12_admin_pg",
+    "m13_org_settings_pg",
+    "m14a_threat_model",
+    "m15_identity_pg",
+    "m15_sso_pg",
+    "m15_totp_mgmt_pg",
+    "m15_two_factor_pg",
+    "m15_webauthn_login_pg",
+    "m1_auth_pg",
+    "m3_onboarding_pg",
+    "m7m8_billing_pg",
+    "m9_usage_pg",
+    "pm1_extra_entitlement_pg",
+    "sso_secrets_pg",
+    "team_integration",
+    "ws15_share_backends_pg",
+];
 const VM_STARTING_POINT_SELECTOR: &str = "package(ah-cli) & test(/^vm::recipe::tests::(e2e_dirty_starting_point_reuses_only_identical_materialization|e2e_image_backed_starting_points_qemu)$/)";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
@@ -1002,6 +1034,105 @@ fn production_webui_csr_build_is_exclusive_without_weakening_timeout() {
         period.as_secs().saturating_mul(terminate_after as u64),
         60,
         "the production-build scheduler fix must preserve the strict 60s ceiling; {context}"
+    );
+}
+
+#[test]
+fn signed_context_postgres_fixtures_share_one_exact_cluster_authority_group() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(SHARED_PGCRYPTO_AUTHORITY_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer);
+    let evidence = format!(
+        "group={SHARED_PGCRYPTO_AUTHORITY_GROUP}\nmax_threads={max_threads:?}\n\
+         default_filter={}\nsingle_filter={}\n",
+        filter_for_group(&config, "default", SHARED_PGCRYPTO_AUTHORITY_GROUP),
+        filter_for_group(&config, "single", SHARED_PGCRYPTO_AUTHORITY_GROUP),
+    );
+    let log = write_resource_config_log(&root, "shared-pgcrypto-authority", evidence);
+    let context = test_log_context(&log);
+
+    assert_eq!(
+        max_threads,
+        Some(1),
+        "the singleton ah_crypto_executor membership contract requires one runner slot; {context}"
+    );
+    assert!(
+        !config
+            .get("test-groups")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|groups| groups.contains_key("hosted-rls-boot")),
+        "hosted_rls_boot must not use a private group that can overlap the shared crypto authority; {context}"
+    );
+
+    for profile in ["default", "single"] {
+        let profile_overrides = profile_overrides(&config, profile);
+        let group_override_index = profile_overrides
+            .iter()
+            .position(|override_table| {
+                override_table.get("test-group").and_then(toml::Value::as_str)
+                    == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP)
+            })
+            .expect("shared PostgreSQL authority override must exist");
+        let preceding_filters = profile_overrides[..group_override_index]
+            .iter()
+            .filter_map(|override_table| override_table.get("filter").and_then(toml::Value::as_str))
+            .collect::<Vec<_>>();
+        let expected_preceding_filters = if profile == "default" {
+            vec![PRODUCTION_WEBUI_CSR_BUILD_SELECTOR]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            preceding_filters, expected_preceding_filters,
+            "profile.{profile} must not place another override ahead of the shared authority allowlist without reviewing nextest first-match semantics; {context}"
+        );
+
+        let overrides = overrides_for_group(&config, profile, SHARED_PGCRYPTO_AUTHORITY_GROUP);
+        assert_eq!(
+            overrides.len(),
+            1,
+            "profile.{profile} must bind the complete allowlist through one first-match override; {context}"
+        );
+        assert_group_does_not_reserve_all_nextest_threads(
+            &config,
+            profile,
+            SHARED_PGCRYPTO_AUTHORITY_GROUP,
+        );
+        let filter = overrides[0]
+            .get("filter")
+            .and_then(toml::Value::as_str)
+            .expect("shared PostgreSQL authority override must have a filter");
+        let expected = SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS
+            .iter()
+            .chain(SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let actual = filter
+            .lines()
+            .map(str::trim)
+            .map(|line| line.strip_prefix('|').unwrap_or(line).trim())
+            .filter(|line| !line.is_empty())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            actual, expected,
+            "profile.{profile} shared authority selector must be the exact reviewed binary/test allowlist; {context}"
+        );
+    }
+
+    let expected_platform_binaries = SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES
+        .iter()
+        .map(|binary| (*binary).to_string())
+        .collect::<BTreeSet<_>>();
+    let discovered_platform_binaries = discover_platform_pgcrypto_mutation_targets(&root);
+    assert_eq!(
+        discovered_platform_binaries, expected_platform_binaries,
+        "the root nextest allowlist must cover every platform integration target whose source can install or upgrade the signed-context PostgreSQL layer; {context}"
     );
 }
 
@@ -3034,6 +3165,56 @@ fn read_nextest_config(root: &Path) -> toml::Value {
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
     toml::from_str(&contents)
         .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
+}
+
+fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
+    let tests = root.join("platform/crates/ah-platform-api/tests");
+    let mut discovered = BTreeSet::new();
+    let direct_mutation_markers = [
+        "boot_hosted_cell",
+        "migrate_hosted_database",
+        "run_postgres_crypto_bootstrap_in",
+        "run_postgres_migrations_in",
+        "run_postgres_rls_layer_in",
+        "upgrade_legacy_signed_org_context_",
+    ];
+
+    for &binary in SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES {
+        let path = tests.join(format!("{binary}.rs"));
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+        let directly_mutates = direct_mutation_markers.iter().any(|marker| source.contains(marker));
+        let generic_postgres_migration = source.contains("run_migrations(")
+            && (source.contains("DATABASE_URL") || source.contains("postgres_url"));
+        if directly_mutates || generic_postgres_migration {
+            discovered.insert(binary.to_string());
+        }
+    }
+
+    // Discovering only from the expected names would miss a newly added target.
+    // Scan every integration source and fail when another mutation-bearing file
+    // appears without a reviewed selector.
+    for entry in fs::read_dir(&tests)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", tests.display()))
+    {
+        let path = entry.expect("platform test directory entry").path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+            continue;
+        }
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+        let directly_mutates = direct_mutation_markers.iter().any(|marker| source.contains(marker));
+        let generic_postgres_migration = source.contains("run_migrations(")
+            && (source.contains("DATABASE_URL") || source.contains("postgres_url"));
+        if directly_mutates || generic_postgres_migration {
+            let binary = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .expect("platform integration target must have a UTF-8 file stem");
+            discovered.insert(binary.to_string());
+        }
+    }
+    discovered
 }
 
 fn run_nextest_test_group_semantics_check(

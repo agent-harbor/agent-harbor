@@ -170,13 +170,13 @@ rest-chat-notification-e2e = { max-threads = 1 }
 # misses its deadline (they pass cleanly solo / at -j1). Cap concurrency so the
 # whole family stays deterministic under the full-workspace run.
 daemon-spawn-heavy = { max-threads = 1 }
-# The hosted_rls_boot tests drive the REAL hosted-server boot path against
-# PostgreSQL with per-test databases and four per-test-suffixed roles. The
-# narrow `ah_crypto_executor` role is intentionally CLUSTER-GLOBAL, however,
-# and its exact posture permits only the current fixture owner as a member.
-# Serialize the binary so one fixture can migrate, serve, then revoke that edge
-# and drop its roles before the next fixture starts.
-hosted-rls-boot = { max-threads = 1 }
+# PostgreSQL's `ah_crypto_executor` role is cluster-global and permits one exact
+# owner membership edge. Every root-workspace test that installs the platform
+# PostgreSQL security layer must therefore share one runner slot, including
+# platform crates compiled as root path dependencies. Fixtures still use unique
+# databases/schemas/roles and must clean up their own edge; this group prevents
+# valid live fixtures from making each other's exact catalog checks fail.
+shared-pgcrypto-authority = { max-threads = 1 }
 # Scheduled task runtime integration tests share a serial_test file lock across
 # binaries. Let nextest queue them before process start so lock wait time does
 # not count against the per-test timeout.
@@ -215,6 +215,19 @@ devcontainer-image-launch-live = { max-threads = 1 }
 # fails promptly.
 filter = 'package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)'
 threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+# Root and platform integration tests that install the signed-context
+# PostgreSQL layer all mutate the singleton `ah_crypto_executor` membership.
+# Keep this exact allowlist aligned with the dedicated platform nextest config.
+filter = '''
+  package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)
+  | package(ah-m16-redteam-check) & binary(m16_redteam)
+  | package(ah-migrate) & binary(migration_pg)
+  | package(ah-rest-server) & binary(/^(hosted_boot_pg|hosted_rls_boot)$/)
+  | (package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|ws15_share_backends_pg)$/))
+'''
+test-group = 'shared-pgcrypto-authority'
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -268,12 +281,6 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 filter = 'package(agentfs-core) & test(/tests::unix::test_passthrough_fd_(caching_answers_stat|does_not_share_offset)$/)'
 test-group = 'agentfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
-
-[[profile.default.overrides]]
-# Serialize the hosted_rls_boot binary around its exact cluster-global crypto
-# executor membership (see the `hosted-rls-boot` group note).
-filter = 'package(ah-rest-server) & binary(hosted_rls_boot)'
-test-group = 'hosted-rls-boot'
 
 [[profile.default.overrides]]
 # These tests already use `serial_test::file_serial(scheduled_tasks_runtime)`.
@@ -657,6 +664,16 @@ store-success-output = false
 store-failure-output = true
 
 # Inherit test-group assignments from default profile
+[[profile.single.overrides]]
+filter = '''
+  package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)
+  | package(ah-m16-redteam-check) & binary(m16_redteam)
+  | package(ah-migrate) & binary(migration_pg)
+  | package(ah-rest-server) & binary(/^(hosted_boot_pg|hosted_rls_boot)$/)
+  | (package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|ws15_share_backends_pg)$/))
+'''
+test-group = 'shared-pgcrypto-authority'
+
 [[profile.single.overrides]]
 filter = 'package(agentfs) & test(/case_[2345]_/)'
 test-group = 'agentfs-shared-mount'
