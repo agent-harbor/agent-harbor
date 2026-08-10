@@ -33,7 +33,7 @@ fn main() {
     // Initialize logging to the same shared file
     // This is the key test: can a child process after exec() successfully
     // initialize its own tracing subscriber and write to the same log file?
-    init_to_file(
+    let _logging_guard = init_to_file(
         "exec-test-child",
         Level::DEBUG,
         LogFormat::Plaintext,

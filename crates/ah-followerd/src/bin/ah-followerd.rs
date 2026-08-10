@@ -14,9 +14,10 @@ use clap::Parser;
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    args.logging
-        .clone()
-        .init_with_default_level("ah-followerd", false, CliLogLevel::Info)?;
+    let _logging_guard =
+        args.logging
+            .clone()
+            .init_with_default_level("ah-followerd", false, CliLogLevel::Info)?;
 
     ah_followerd::run(args)
 }

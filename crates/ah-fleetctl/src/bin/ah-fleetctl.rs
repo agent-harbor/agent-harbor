@@ -11,7 +11,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let logging = cli.logging.clone();
     // Logging defaults to console for this non-TUI binary.
-    CliLoggingArgs {
+    let _logging_guard = CliLoggingArgs {
         log_level: logging.log_level.or(Some(CliLogLevel::Info)),
         log_format: logging.log_format,
         log_dir: logging.log_dir,

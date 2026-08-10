@@ -6,19 +6,31 @@
 //! This crate provides standardized logging initialization and utilities
 //! to ensure consistent logging behavior across all Agent Harbor components.
 
+mod file_logging;
 pub mod logging_config;
 
 use serde::{Deserialize, Serialize};
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+pub use file_logging::{
+    DEFAULT_MAX_LOG_FILE_SIZE_BYTES, DEFAULT_RETAINED_LOG_FILES, FileLoggingConfig,
+};
 
 // Re-export clap for convenience when using CliLoggingArgs
 pub use clap;
 
 // Re-export Level for convenience
 pub use tracing::Level;
+
+fn report_stderr(arguments: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+
+    let mut stderr = io::stderr().lock();
+    let _ = stderr.write_fmt(arguments);
+    let _ = stderr.write_all(b"\n");
+}
 
 /// Output format for log messages
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, clap::ValueEnum, Serialize, Deserialize)]
@@ -55,50 +67,55 @@ impl std::str::FromStr for LogFormat {
     }
 }
 
-/// File-backed tracing writer that flushes each formatted event.
+/// Guard for a configured logging subscriber.
 ///
-/// The global tracing subscriber is intentionally installed for the process
-/// lifetime. When a process later calls `exec()`, normal Rust destructors do
-/// not run, so buffered file writers can lose the final parent-side events.
-/// Flushing the guard after each event keeps exec-boundary logs durable.
-struct FlushingFileWriter {
-    file: Arc<Mutex<std::fs::File>>,
+/// Keep this value alive until logging is finished. Dropping a file-backed
+/// guard drains and flushes the nonblocking worker. Code that calls `exec()` or
+/// `process::exit()` must drop the guard first because Rust destructors do not
+/// run across those process boundaries.
+#[must_use = "dropping the logging guard stops and flushes file logging"]
+#[derive(Debug)]
+pub struct LoggingGuard {
+    worker: Option<tracing_appender::non_blocking::WorkerGuard>,
+    dropped_lines: Option<tracing_appender::non_blocking::ErrorCounter>,
 }
 
-struct FlushingFileGuard<'a> {
-    file: MutexGuard<'a, std::fs::File>,
-}
-
-impl FlushingFileWriter {
-    fn new(file: std::fs::File) -> Self {
+impl LoggingGuard {
+    fn synchronous() -> Self {
         Self {
-            file: Arc::new(Mutex::new(file)),
+            worker: None,
+            dropped_lines: None,
         }
     }
-}
 
-impl Write for FlushingFileGuard<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file.write(buf)
+    fn file(
+        worker: tracing_appender::non_blocking::WorkerGuard,
+        dropped_lines: tracing_appender::non_blocking::ErrorCounter,
+    ) -> Self {
+        Self {
+            worker: Some(worker),
+            dropped_lines: Some(dropped_lines),
+        }
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+    /// Returns whether this guard owns a file-logging worker.
+    pub fn is_file_backed(&self) -> bool {
+        self.worker.is_some()
     }
 }
 
-impl Drop for FlushingFileGuard<'_> {
+impl Drop for LoggingGuard {
     fn drop(&mut self) {
-        let _ = self.flush();
-    }
-}
-
-impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for FlushingFileWriter {
-    type Writer = FlushingFileGuard<'writer>;
-
-    fn make_writer(&'writer self) -> Self::Writer {
-        let file = self.file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        FlushingFileGuard { file }
+        // Drain the worker before reading the final queue-overflow count.
+        drop(self.worker.take());
+        if let Some(dropped_lines) = &self.dropped_lines {
+            let count = dropped_lines.dropped_lines();
+            if count != 0 {
+                report_stderr(format_args!(
+                    "ah-logging: dropped {count} log records because the queue was full"
+                ));
+            }
+        }
     }
 }
 
@@ -203,7 +220,7 @@ impl CliLoggingArgs {
     /// fn main() -> anyhow::Result<()> {
     ///     let args = Args::parse();
     ///     // For TUI apps: always log to file
-    ///     args.logging.init("my-tui", true)?;
+    ///     let _logging_guard = args.logging.init("my-tui", true)?;
     ///     Ok(())
     /// }
     /// ```
@@ -221,11 +238,11 @@ impl CliLoggingArgs {
     /// fn main() -> anyhow::Result<()> {
     ///     let args = Args::parse();
     ///     // For CLI tools: console by default, file when --log-file/--log-dir specified
-    ///     args.logging.init("my-cli", false)?;
+    ///     let _logging_guard = args.logging.init("my-cli", false)?;
     ///     Ok(())
     /// }
     /// ```
-    pub fn init(self, component: &str, is_tui: bool) -> anyhow::Result<()> {
+    pub fn init(self, component: &str, is_tui: bool) -> anyhow::Result<LoggingGuard> {
         self.init_with_default_level(component, is_tui, CliLogLevel::Info)
     }
 
@@ -234,7 +251,7 @@ impl CliLoggingArgs {
         component: &str,
         is_tui: bool,
         default_level: CliLogLevel,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<LoggingGuard> {
         let level = self.log_level.unwrap_or(default_level).into();
 
         // Determine if we should log to file.
@@ -256,7 +273,8 @@ impl CliLoggingArgs {
                 component,
                 level,
                 self.log_format.unwrap_or(LogFormat::Plaintext),
-            )
+            )?;
+            Ok(LoggingGuard::synchronous())
         }
     }
 
@@ -406,7 +424,8 @@ pub fn get_standard_log_path_for_component(component: &str) -> std::path::PathBu
 ///
 /// fn main() -> anyhow::Result<()> {
 ///     let log_path = get_standard_log_path();
-///     init_to_file("my-app", Level::INFO, LogFormat::Plaintext, &log_path, None)?;
+///     let _logging_guard =
+///         init_to_file("my-app", Level::INFO, LogFormat::Plaintext, &log_path, None)?;
 ///     Ok(())
 /// }
 /// ```
@@ -500,13 +519,15 @@ pub fn init_plaintext(component: &str, default_level: Level) -> anyhow::Result<(
     init(component, default_level, LogFormat::Plaintext)
 }
 
-/// Initialize logging to a file with the specified component name, default level, and format
+/// Initialize bounded logging to a private file using the default policy.
 ///
 /// # Arguments
 /// * `component` - The component name (e.g., "ah-cli", "ah-core")
 /// * `default_level` - Default log level when RUST_LOG is not set
 /// * `format` - Output format for log messages
 /// * `log_path` - Path to the log file
+/// * `_legacy_mode` - Retained for source compatibility; regular log files are
+///   always `0600` on Unix
 ///
 /// # Example
 /// ```rust
@@ -515,7 +536,8 @@ pub fn init_plaintext(component: &str, default_level: Level) -> anyhow::Result<(
 ///
 /// fn main() -> anyhow::Result<()> {
 ///     let log_path = Path::new("agent-harbor.log");
-///     init_to_file("ah-cli", Level::INFO, LogFormat::Json, log_path, None)?;
+///     let _logging_guard =
+///         init_to_file("ah-cli", Level::INFO, LogFormat::Json, log_path, None)?;
 ///     tracing::info!("Application started");
 ///     Ok(())
 /// }
@@ -525,12 +547,41 @@ pub fn init_to_file(
     default_level: Level,
     format: LogFormat,
     log_path: &std::path::Path,
-    _mode: Option<u32>,
-) -> anyhow::Result<()> {
-    use std::fs;
+    _legacy_mode: Option<u32>,
+) -> anyhow::Result<LoggingGuard> {
+    init_to_file_with_config(
+        component,
+        default_level,
+        format,
+        log_path,
+        FileLoggingConfig::default(),
+    )
+}
 
-    // Store the log path for later retrieval (e.g., to pass to child processes)
-    // We canonicalize the path to ensure it's absolute and normalized.
+/// Initialize bounded, nonblocking logging with an explicit file policy.
+///
+/// The active file and numbered rotations are forced to `0600` on Unix.
+/// Writers in cooperating processes serialize rotation through a private lock
+/// file and reopen the active path under that lock, preventing stale handles
+/// from appending to a file another process has rotated.
+pub fn init_to_file_with_config(
+    component: &str,
+    default_level: Level,
+    format: LogFormat,
+    log_path: &std::path::Path,
+    config: FileLoggingConfig,
+) -> anyhow::Result<LoggingGuard> {
+    let writer = file_logging::SecureFileWriter::new(log_path, config, format)?;
+    let (nonblocking, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(8_192)
+        .lossy(true)
+        .thread_name("ah-log-writer")
+        .finish(writer);
+    let dropped_lines = nonblocking.error_counter();
+
+    init_with_writer(component, default_level, format, nonblocking)?;
+
+    // Store the path only after all fallible initialization has succeeded.
     let canonical_path = if log_path.is_absolute() {
         log_path.to_path_buf()
     } else {
@@ -539,30 +590,7 @@ pub fn init_to_file(
             .unwrap_or_else(|_| log_path.to_path_buf())
     };
     let _ = CURRENT_LOG_FILE_PATH.set(canonical_path);
-
-    // Create parent directory if it doesn't exist
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    // Create or open the log file
-    let mut opts = fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Some(m) = _mode {
-            opts.mode(m);
-        }
-    }
-    let log_file = opts.open(log_path)?;
-
-    init_with_writer(
-        component,
-        default_level,
-        format,
-        FlushingFileWriter::new(log_file),
-    )
+    Ok(LoggingGuard::file(worker, dropped_lines))
 }
 
 /// Initialize logging to the standard platform-specific log file
@@ -577,7 +605,8 @@ pub fn init_to_file(
 /// use ah_logging::{init_to_standard_file, Level, LogFormat};
 ///
 /// fn main() -> anyhow::Result<()> {
-///     init_to_standard_file("ah-cli", Level::INFO, LogFormat::Plaintext)?;
+///     let _logging_guard =
+///         init_to_standard_file("ah-cli", Level::INFO, LogFormat::Plaintext)?;
 ///     tracing::info!("Application started");
 ///     Ok(())
 /// }
@@ -586,7 +615,7 @@ pub fn init_to_standard_file(
     component: &str,
     default_level: Level,
     format: LogFormat,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<LoggingGuard> {
     let log_path = get_standard_log_path();
     init_to_file(component, default_level, format, &log_path, None)
 }

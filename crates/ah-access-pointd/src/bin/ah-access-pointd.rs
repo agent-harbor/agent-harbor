@@ -14,9 +14,11 @@ use clap::Parser;
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    args.logging
-        .clone()
-        .init_with_default_level("ah-access-pointd", false, CliLogLevel::Info)?;
+    let _logging_guard = args.logging.clone().init_with_default_level(
+        "ah-access-pointd",
+        false,
+        CliLogLevel::Info,
+    )?;
 
     ah_access_pointd::run(args)
 }

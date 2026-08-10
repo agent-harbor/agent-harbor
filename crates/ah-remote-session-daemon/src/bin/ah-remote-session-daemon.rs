@@ -128,10 +128,14 @@ struct Cli {
 fn main() {
     let cli = Cli::parse();
 
-    if let Err(e) = cli.logging.init_with_default_level(COMPONENT, false, CliLogLevel::Info) {
-        let _ = writeln!(std::io::stderr(), "Failed to initialize logging: {}", e);
-        std::process::exit(1);
-    }
+    let _logging_guard =
+        match cli.logging.init_with_default_level(COMPONENT, false, CliLogLevel::Info) {
+            Ok(guard) => guard,
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "Failed to initialize logging: {error}");
+                std::process::exit(1);
+            }
+        };
 
     // Note: `--log-file` (and `--log-dir`/`--log-level`/`--log-format`) are
     // provided by the flattened `CliLoggingArgs` and wired by

@@ -85,7 +85,7 @@ struct Args {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    args.logging.clone().init("mock-agent-session", true)?;
+    let _logging_guard = args.logging.clone().init("mock-agent-session", true)?;
 
     if args.scenario.is_empty() {
         anyhow::bail!("--scenario is required");

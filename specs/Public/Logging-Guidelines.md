@@ -273,6 +273,36 @@ Specifies the directory for log files.
 - Used as the base directory when `--log-file` contains relative paths
 - Defaults to platform-specific log directory when file logging is enabled
 
+### File Security and Retention
+
+File-backed logging is bounded and private by default:
+
+- The active file and each newly generated rotation are limited to 10 MiB.
+- Five files are retained in total: the active path, `.1` as the newest
+  rotation, through `.4` as the oldest rotation.
+- Size is checked continuously while a process is running, not only at startup.
+- Regular active and rotated files are created and repaired to mode `0600` on
+  Unix. File creation does not inherit a permissive umask.
+- Symlink and multiply linked active, rotation, and lock paths are rejected.
+  On Unix, every log-directory component is opened or created relative to a
+  trusted directory descriptor without following symlinks. The directory is
+  revalidated while holding the log lock, and file opens, identity checks,
+  rotation, pruning, and permission repairs remain descriptor-relative, so
+  pathname replacement cannot redirect them to an unrelated directory or file.
+- An existing oversized active file is moved to `.1` without truncation before
+  new records are written. Normal numbered retention then applies.
+- Cooperating Agent Harbor processes serialize writes and rotation for a shared
+  log path.
+- A bounded asynchronous queue keeps application threads nonblocking. Queue
+  overflow drops are counted and reported on stderr when the guard shuts down.
+- A single formatted event larger than the file limit is omitted instead of
+  being split across rotations. The writer emits a bounded format-valid marker
+  when one fits and reports the omission on stderr.
+
+Library users can override the size and retained-file count with
+`FileLoggingConfig` and `init_to_file_with_config`. They must retain the
+returned `LoggingGuard` until shutdown so the nonblocking worker can drain.
+
 ### CLI Usage Examples
 
 #### **TUI Applications (Always log to file)**
@@ -337,7 +367,7 @@ struct Args {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    args.logging.init("my-binary", false)?;  // false = not a TUI binary
+    let _logging_guard = args.logging.init("my-binary", false)?;  // false = not a TUI binary
     // ... application logic
 }
 ```
@@ -358,7 +388,7 @@ struct Args {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    args.logging.init("my-tui", true)?;  // true = TUI binary, always logs to file
+    let _logging_guard = args.logging.init("my-tui", true)?;  // true = TUI binary, always logs to file
     // ... application logic
 }
 ```
@@ -389,11 +419,16 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    if args.log_to_file {
-        ah_logging::init_to_standard_file("my-binary", args.log_level.into(), args.log_format)?;
+    let _logging_guard = if args.log_to_file {
+        Some(ah_logging::init_to_standard_file(
+            "my-binary",
+            args.log_level.into(),
+            args.log_format,
+        )?)
     } else {
         ah_logging::init("my-binary", args.log_level.into(), args.log_format)?;
-    }
+        None
+    };
 
     // ... application logic
 }
@@ -444,7 +479,8 @@ fn test_file_logging() {
     let log_path = temp_dir.path().join("test.log");
 
     // Test that file logging creates the expected file
-    init_to_file("test", Level::INFO, LogFormat::Plaintext, &log_path).unwrap();
+    let _logging_guard =
+        init_to_file("test", Level::INFO, LogFormat::Plaintext, &log_path, None).unwrap();
     assert!(log_path.exists());
 }
 ```
@@ -545,7 +581,7 @@ use std::path::Path;
 
 // Log to a specific file with JSON format
 let log_path = Path::new("agent-harbor.log");
-init_to_file("my-app", Level::INFO, LogFormat::Json, log_path)?;
+let _logging_guard = init_to_file("my-app", Level::INFO, LogFormat::Json, log_path, None)?;
 ```
 
 For platform-specific standard log locations:
@@ -554,7 +590,7 @@ For platform-specific standard log locations:
 use ah_logging::{init_to_standard_file, Level, LogFormat};
 
 // Log to platform-standard location (e.g., ~/Library/Logs/agent-harbor.log on macOS)
-init_to_standard_file("my-app", Level::INFO, LogFormat::Plaintext)?;
+let _logging_guard = init_to_standard_file("my-app", Level::INFO, LogFormat::Plaintext)?;
 ```
 
 For console output with default format:

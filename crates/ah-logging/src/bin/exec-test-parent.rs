@@ -14,6 +14,7 @@
 
 use ah_logging::{Level, LogFormat, init_to_file};
 use std::env;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use tracing::{debug, info};
@@ -24,7 +25,7 @@ fn main() {
     let test_mode = env::var("TEST_MODE").unwrap_or_else(|_| "explicit".to_string());
 
     // Initialize logging to the shared file
-    init_to_file(
+    let logging_guard = init_to_file(
         "exec-test-parent",
         Level::DEBUG,
         LogFormat::Plaintext,
@@ -62,6 +63,7 @@ fn main() {
     }
 
     info!("PARENT_EXEC - About to exec into child");
+    drop(logging_guard);
 
     // On Unix, use exec() to replace the current process with the child.
     // On Windows, there is no exec() syscall, so we spawn the child and
@@ -71,7 +73,7 @@ fn main() {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
         // exec() should not return on success
-        tracing::error!("exec() failed: {}", err);
+        let _ = writeln!(std::io::stderr().lock(), "exec() failed: {err}");
         std::process::exit(1);
     }
 

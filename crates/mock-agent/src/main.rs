@@ -98,7 +98,7 @@ struct Args {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    init_logging(&args)?;
+    let _logging_guard = init_logging(&args)?;
 
     if args.scenario.is_empty() {
         anyhow::bail!("--scenario is required");
@@ -204,15 +204,14 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn init_logging(args: &Args) -> anyhow::Result<()> {
+fn init_logging(args: &Args) -> anyhow::Result<ah_logging::LoggingGuard> {
     let level: Level = args.log_level.unwrap_or(CliLogLevel::Info).into();
     let format = args.log_format.unwrap_or(LogFormat::Plaintext);
     if let Some(path) = &args.log_file {
-        ah_logging::init_to_file("mock-agent", level, format, path, None)?;
+        ah_logging::init_to_file("mock-agent", level, format, path, None)
     } else {
-        ah_logging::init_to_standard_file("mock-agent", level, format)?;
+        ah_logging::init_to_standard_file("mock-agent", level, format)
     }
-    Ok(())
 }
 
 fn select_scenario(loader: &ScenarioLoader, args: &Args) -> anyhow::Result<Arc<Scenario>> {

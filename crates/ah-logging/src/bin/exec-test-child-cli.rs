@@ -34,7 +34,7 @@ fn main() {
     // Simulate: logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
     // This is the key call that should initialize logging to the standard file.
     match logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level) {
-        Ok(()) => {
+        Ok(_logging_guard) => {
             // Logging initialized successfully - now we can log
             info!("CHILD_CLI_AFTER_EXEC - Child process (CLI simulation) initialized logging");
             debug!("CHILD_CLI_DEBUG - Debug message from CLI-style child");

@@ -14,6 +14,7 @@
 
 use ah_logging::{CliLogLevel, CliLoggingArgs};
 use std::env;
+use std::io::Write;
 use std::process::Command;
 use tracing::{debug, info};
 
@@ -32,7 +33,7 @@ fn main() {
     let logging_args = CliLoggingArgs::default();
 
     // Initialize logging to the standard file (same as real main.rs)
-    logging_args
+    let logging_guard = logging_args
         .init_with_default_level("agent-harbor", should_log_to_file, default_level)
         .expect("Failed to initialize logging");
 
@@ -73,6 +74,7 @@ fn main() {
     }
 
     info!("PARENT_CLI_EXEC - About to exec into child");
+    drop(logging_guard);
 
     // On Unix, use exec() to replace the current process with the child.
     // On Windows, there is no exec() syscall, so we spawn the child and
@@ -82,7 +84,7 @@ fn main() {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
         // exec() should not return on success
-        tracing::error!("exec() failed: {}", err);
+        let _ = writeln!(std::io::stderr().lock(), "exec() failed: {err}");
         std::process::exit(1);
     }
 

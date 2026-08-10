@@ -232,15 +232,15 @@ async fn main() -> Result<()> {
     let should_log_to_file = args.logging.log_file.is_some() || args.logging.log_dir.is_some();
     let (log_dir_for_agentfs, daemon_log_path) = resolve_daemon_logging_paths(&args.logging);
 
-    if should_log_to_file {
+    let _logging_guard = if should_log_to_file {
         let level = log_level.into();
 
-        ah_logging::init_to_file(
+        let guard = ah_logging::init_to_file(
             "ah-fs-snapshots-daemon",
             level,
             ah_logging::LogFormat::Json,
             &daemon_log_path,
-            Some(0o644),
+            None,
         )?;
         info!(
             operation = "logging_init",
@@ -249,10 +249,11 @@ async fn main() -> Result<()> {
             log_destination = %daemon_log_path.display(),
             "Logging initialized to file"
         );
+        guard
     } else {
         args.logging
-            .init_with_default_level("ah-fs-snapshots-daemon", false, CliLogLevel::Info)?;
-    }
+            .init_with_default_level("ah-fs-snapshots-daemon", false, CliLogLevel::Info)?
+    };
 
     // Create a span that sets the component field for all log messages in this daemon
     let span = tracing::info_span!("daemon", component = "ah-fs-snapshots-daemon");

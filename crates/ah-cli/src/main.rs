@@ -295,7 +295,8 @@ async fn run() -> Result<()> {
         let log_path = get_standard_log_path_for_component("acp-access-point");
         logging_args.log_file = Some(log_path.to_string_lossy().into_owned());
     }
-    logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
+    let _logging_guard =
+        logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
 
     // Helper function to get TUI dependencies for record/replay commands
     async fn get_record_tui_dependencies(

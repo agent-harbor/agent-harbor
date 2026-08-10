@@ -149,21 +149,10 @@ fn test_exec_logging_with_changed_home_env() {
     let parent_binary = test_binary_path("exec-test-parent-cli");
     let child_binary = test_binary_path("exec-test-child-cli");
 
-    // Create a temp directory to act as the "session HOME"
+    // Keep both the simulated HOME and the shared log isolated from the
+    // developer's real platform log directory.
     let session_home = TempDir::new().expect("Failed to create session home dir");
-
-    // Get the standard log path BEFORE running (this is where parent logs).
-    // Use the logging library's own path resolution to stay consistent across
-    // platforms (macOS uses ~/Library/Logs/, Linux uses ~/.local/share/).
-    let parent_log = ah_logging::get_standard_log_path_for_component("agent-harbor");
-
-    // Ensure the parent log directory exists
-    if let Some(parent_dir) = parent_log.parent() {
-        fs::create_dir_all(parent_dir).ok();
-    }
-
-    // Read parent log's initial size to know where new content starts
-    let initial_size = fs::metadata(&parent_log).map(|m| m.len()).unwrap_or(0);
+    let parent_log = session_home.path().join("parent.log");
 
     // Run the test with HOME changed for child
     let status = Command::new(&parent_binary)
@@ -171,7 +160,7 @@ fn test_exec_logging_with_changed_home_env() {
         .env("TEST_CHANGE_HOME", "1")
         // Override the temp session home path
         .env("TEST_SESSION_HOME", session_home.path().to_str().unwrap())
-        .env_remove(ah_logging::AH_LOG_FILE_ENV)
+        .env(ah_logging::AH_LOG_FILE_ENV, &parent_log)
         .env_remove("AH_INSTANCE_NAME")
         .env_remove("RUST_LOG")
         .status()
@@ -179,13 +168,8 @@ fn test_exec_logging_with_changed_home_env() {
 
     assert!(status.success(), "Parent/child process failed");
 
-    // Read new content from parent's log file
     let parent_log_content = fs::read_to_string(&parent_log).expect("Failed to read parent log");
-    let new_content = if parent_log_content.len() > initial_size as usize {
-        &parent_log_content[initial_size as usize..]
-    } else {
-        &parent_log_content
-    };
+    let new_content = parent_log_content.as_str();
 
     tracing::debug!("=== Parent log file new content ===\n{}", new_content);
 
