@@ -29,6 +29,9 @@
 //!   * `forked_child_exec_is_supervised` — the target forks a child which
 //!     execs; the supervisor multiplexes both tasks, catches the child's exec,
 //!     and neither deadlocks nor leaks.
+//!   * `post_exec_fork_inherits_scratch_without_child_mmap` — after a successful
+//!     exec, a seccomp-confined image forks a command child; routing succeeds
+//!     without injecting `mmap` into the child's startup stop.
 //!   * `permission_denied_surfaces_loud_error` — the loud classification
 //!     contract used for the ACP fallback.
 
@@ -234,6 +237,194 @@ static void start_main(unsigned long*sp){
 }
 "#;
 
+/// Executes argv[1] as a new image and forwards argv[2]. The extra exec is
+/// essential: it proves the supervisor replaces scratch after an address-space
+/// transition before the new image starts creating children.
+const EXEC_ARG: &str = r#"
+static void start_main(unsigned long*sp){
+  long argc=(long)sp[0]; char**argv=(char**)&sp[1];
+  char**envp=(char**)&sp[1+argc+1];
+  if(argc<3){ const char e[]="[exec_arg] need image and tool paths\n"; sys_write(2,e,sizeof(e)-1); sys_exit(2);}
+  static char a0[]="POSTEXEC-FORKER"; char*av[]={a0,argv[2],0};
+  sys_execve(argv[1],av,envp);
+  const char e[]="[exec_arg] execve failed\n"; sys_write(2,e,sizeof(e)-1); sys_exit(3);
+}
+"#;
+
+/// Installs a seccomp filter that rejects mmap from this low-address static
+/// image, then forks a child which execs argv[1]. Since this image starts after
+/// `EXEC_ARG` successfully execs, the child route can only work when post-exec
+/// scratch was allocated before seccomp and propagated to the fork child. The
+/// instruction-pointer field comes from Linux's `seccomp_data` ABI:
+/// <https://www.kernel.org/doc/html/latest/userspace-api/seccomp_filter.html>.
+const MMAP_DENY_FORKER: &str = r#"
+struct sock_filter { unsigned short code; unsigned char jt; unsigned char jf; unsigned int k; };
+struct sock_fprog { unsigned short len; struct sock_filter *filter; };
+
+#define PR_SET_NO_NEW_PRIVS 38
+#define SECCOMP_SET_MODE_FILTER 1
+#define SECCOMP_RET_ERRNO 0x00050000U
+#define SECCOMP_RET_ALLOW 0x7fff0000U
+
+#if defined(__x86_64__)
+#define SYS_MMAP 9
+static long sys_prctl_no_new_privs(void){
+  long r; register long r10 __asm__("r10")=0; register long r8 __asm__("r8")=0;
+  __asm__ volatile("syscall":"=a"(r):"a"(157),"D"(PR_SET_NO_NEW_PRIVS),"S"(1),"d"(0),"r"(r10),"r"(r8):"rcx","r11","memory");
+  return r;
+}
+static long sys_seccomp_filter(struct sock_fprog *program){
+  long r;
+  __asm__ volatile("syscall":"=a"(r):"a"(317),"D"(SECCOMP_SET_MODE_FILTER),"S"(0),"d"(program):"rcx","r11","memory");
+  return r;
+}
+static long sys_mmap_probe(void){
+  long r; register long r10 __asm__("r10")=0x22; register long r8 __asm__("r8")=-1;
+  register long r9 __asm__("r9")=0;
+  __asm__ volatile("syscall":"=a"(r):"a"(SYS_MMAP),"D"(0),"S"(4096),"d"(3),"r"(r10),"r"(r8),"r"(r9):"rcx","r11","memory");
+  return r;
+}
+#elif defined(__aarch64__)
+#define SYS_MMAP 222
+static long sys_prctl_no_new_privs(void){
+  register long x8 __asm__("x8")=167; register long x0 __asm__("x0")=PR_SET_NO_NEW_PRIVS;
+  register long x1 __asm__("x1")=1; register long x2 __asm__("x2")=0;
+  register long x3 __asm__("x3")=0; register long x4 __asm__("x4")=0;
+  __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2),"r"(x3),"r"(x4):"memory");
+  return x0;
+}
+static long sys_seccomp_filter(struct sock_fprog *program){
+  register long x8 __asm__("x8")=277; register long x0 __asm__("x0")=SECCOMP_SET_MODE_FILTER;
+  register long x1 __asm__("x1")=0; register long x2 __asm__("x2")=(long)program;
+  __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2):"memory");
+  return x0;
+}
+static long sys_mmap_probe(void){
+  register long x8 __asm__("x8")=SYS_MMAP; register long x0 __asm__("x0")=0;
+  register long x1 __asm__("x1")=4096; register long x2 __asm__("x2")=3;
+  register long x3 __asm__("x3")=0x22; register long x4 __asm__("x4")=-1;
+  register long x5 __asm__("x5")=0;
+  __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5):"memory");
+  return x0;
+}
+#endif
+
+static int deny_future_mmap(void){
+  struct sock_filter filter[]={
+    {0x20,0,0,0},
+    {0x15,0,3,SYS_MMAP},
+    /* seccomp_data.instruction_pointer high word: static fixture == zero. */
+    {0x20,0,0,12},
+    {0x15,0,1,0},
+    {0x06,0,0,SECCOMP_RET_ERRNO|1},
+    {0x06,0,0,SECCOMP_RET_ALLOW}
+  };
+  struct sock_fprog program={(unsigned short)(sizeof(filter)/sizeof(filter[0])),filter};
+  if(sys_prctl_no_new_privs()<0) return -1;
+  if(sys_seccomp_filter(&program)<0) return -2;
+  return 0;
+}
+
+static void start_main(unsigned long*sp){
+  long argc=(long)sp[0]; char**argv=(char**)&sp[1];
+  char**envp=(char**)&sp[1+argc+1];
+  if(argc<2){ const char e[]="[mmap_deny_forker] need tool path\n"; sys_write(2,e,sizeof(e)-1); sys_exit(2);}
+  if(deny_future_mmap()!=0){ const char e[]="[mmap_deny_forker] seccomp failed\n"; sys_write(2,e,sizeof(e)-1); sys_exit(5);}
+  if(sys_mmap_probe()!=-1){ const char e[]="[mmap_deny_forker] mmap negative control failed\n"; sys_write(2,e,sizeof(e)-1); sys_exit(7);}
+  long pid=sys_fork();
+  if(pid==0){
+    static char c0[]="MMAP-DENIED-CHILD"; char*av[]={c0,0};
+    sys_execve(argv[1],av,envp);
+    const char e[]="[mmap_deny_forker-child] execve failed\n"; sys_write(2,e,sizeof(e)-1); sys_exit(6);
+  }
+  int st=0; sys_wait4(pid,&st,0);
+  if((st&0x7f)!=0) sys_exit(128+(st&0x7f));
+  sys_exit((st>>8)&0xff);
+}
+"#;
+
+/// PIE substitute for the mmap-denial regression. Its high load address lets
+/// the inherited seccomp filter distinguish legitimate post-route scratch
+/// setup from forbidden injection in the low-address static forker image.
+const DYNAMIC_SUBSTITUTE: &str = r#"
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  static const char marker[]="[dynamic_substitute] SUBSTITUTE ran; argv0=MMAP-DENIED-CHILD\n";
+  if (argc != 1 || strcmp(argv[0], "MMAP-DENIED-CHILD") != 0) return 8;
+  return write(1,marker,sizeof(marker)-1)==(ssize_t)(sizeof(marker)-1)?0:7;
+}
+"#;
+
+/// Denies `execve` with ENOSYS. On x86_64 this is a decisive entry/exit
+/// classifier regression because the syscall's genuine exit value equals the
+/// value historically used as the entry-stop heuristic.
+const EXECVE_ENOSYS: &str = r#"
+struct sock_filter { unsigned short code; unsigned char jt; unsigned char jf; unsigned int k; };
+struct sock_fprog { unsigned short len; struct sock_filter *filter; };
+
+#define PR_SET_NO_NEW_PRIVS 38
+#define SECCOMP_SET_MODE_FILTER 1
+#define SECCOMP_RET_ERRNO 0x00050000U
+#define SECCOMP_RET_ALLOW 0x7fff0000U
+#define ENOSYS_VALUE 38
+
+#if defined(__x86_64__)
+#define EXECVE_NR 59
+static long sys_prctl_no_new_privs(void){
+  long r; register long r10 __asm__("r10")=0; register long r8 __asm__("r8")=0;
+  __asm__ volatile("syscall":"=a"(r):"a"(157),"D"(PR_SET_NO_NEW_PRIVS),"S"(1),"d"(0),"r"(r10),"r"(r8):"rcx","r11","memory");
+  return r;
+}
+static long sys_seccomp_filter(struct sock_fprog *program){
+  long r;
+  __asm__ volatile("syscall":"=a"(r):"a"(317),"D"(SECCOMP_SET_MODE_FILTER),"S"(0),"d"(program):"rcx","r11","memory");
+  return r;
+}
+#elif defined(__aarch64__)
+#define EXECVE_NR 221
+static long sys_prctl_no_new_privs(void){
+  register long x8 __asm__("x8")=167; register long x0 __asm__("x0")=PR_SET_NO_NEW_PRIVS;
+  register long x1 __asm__("x1")=1; register long x2 __asm__("x2")=0;
+  register long x3 __asm__("x3")=0; register long x4 __asm__("x4")=0;
+  __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2),"r"(x3),"r"(x4):"memory");
+  return x0;
+}
+static long sys_seccomp_filter(struct sock_fprog *program){
+  register long x8 __asm__("x8")=277; register long x0 __asm__("x0")=SECCOMP_SET_MODE_FILTER;
+  register long x1 __asm__("x1")=0; register long x2 __asm__("x2")=(long)program;
+  __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2):"memory");
+  return x0;
+}
+#endif
+
+static int deny_execve_with_enosys(void){
+  struct sock_filter filter[]={
+    {0x20,0,0,0},
+    {0x15,0,1,EXECVE_NR},
+    {0x06,0,0,SECCOMP_RET_ERRNO|ENOSYS_VALUE},
+    {0x06,0,0,SECCOMP_RET_ALLOW}
+  };
+  struct sock_fprog program={(unsigned short)(sizeof(filter)/sizeof(filter[0])),filter};
+  if(sys_prctl_no_new_privs()<0) return -1;
+  if(sys_seccomp_filter(&program)<0) return -2;
+  return 0;
+}
+
+static void start_main(unsigned long*sp){
+  long argc=(long)sp[0]; char**argv=(char**)&sp[1];
+  char**envp=(char**)&sp[1+argc+1];
+  if(argc<2) sys_exit(2);
+  if(deny_execve_with_enosys()!=0) sys_exit(3);
+  static char a0[]="DENIED-EXEC"; char*av[]={a0,0};
+  long result=sys_execve(argv[1],av,envp);
+  if(result!=-ENOSYS_VALUE) sys_exit(4);
+  const char marker[]="[execve_enosys] denied routed exec returned once\n";
+  sys_write(1,marker,sizeof(marker)-1);
+  sys_exit(0);
+}
+"#;
+
 /// A pthread process whose non-leader worker execs a tool. Linux de-threads the
 /// process during that exec, removing the original leader and sibling task
 /// between ptrace stops. This is the reduced form of Grok's multi-threaded
@@ -288,17 +479,51 @@ fn build_fixture(dir: &Path, name: &str, body: &str) -> Option<PathBuf> {
         .arg(&bin)
         .arg(&src)
         .output();
+    let log = unique_test_log(&format!("{name}-fixture-build"));
     match out {
-        Ok(o) if o.status.success() => Some(bin),
+        Ok(o) if o.status.success() => {
+            fs::write(
+                &log,
+                format!(
+                    "command={cc} -static -nostdlib -no-pie -fno-stack-protector -O0 -o {} {}\nstatus={}\n\n--- stdout ---\n{}\n\n--- stderr ---\n{}\n",
+                    bin.display(),
+                    src.display(),
+                    o.status,
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                ),
+            )
+            .expect("write static fixture build log");
+            Some(bin)
+        }
         Ok(o) => {
+            fs::write(
+                &log,
+                format!(
+                    "command={cc} -static -nostdlib -no-pie -fno-stack-protector -O0 -o {} {}\nstatus={}\n\n--- stdout ---\n{}\n\n--- stderr ---\n{}\n",
+                    bin.display(),
+                    src.display(),
+                    o.status,
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                ),
+            )
+            .expect("write failed static fixture build log");
             eprintln!(
-                "SKIP: could not build fixture {name} with {cc}: {}",
-                String::from_utf8_lossy(&o.stderr)
+                "SKIP: could not build fixture {name} with {cc}; log={} size={} bytes",
+                log.display(),
+                fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
             );
             None
         }
         Err(e) => {
-            eprintln!("SKIP: C compiler {cc} not runnable: {e}");
+            fs::write(&log, format!("command={cc}\nerror={e}\n"))
+                .expect("write unavailable compiler log");
+            eprintln!(
+                "SKIP: C compiler {cc} not runnable; log={} size={} bytes",
+                log.display(),
+                fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+            );
             None
         }
     }
@@ -343,6 +568,40 @@ fn build_threaded_exec_fixture(dir: &Path) -> PathBuf {
     assert!(
         output.status.success(),
         "failed to build threaded exec fixture; log={} size={} bytes",
+        log.display(),
+        fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+    );
+    bin
+}
+
+fn build_dynamic_substitute_fixture(dir: &Path) -> PathBuf {
+    let src = dir.join("dynamic_substitute.c");
+    let bin = dir.join("dynamic_substitute");
+    fs::write(&src, DYNAMIC_SUBSTITUTE).expect("write dynamic substitute fixture source");
+
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let output = Command::new(&cc)
+        .args(["-fPIE", "-pie", "-O0", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .output()
+        .expect("run C compiler for dynamic substitute fixture");
+    let log = unique_test_log("dynamic-substitute-fixture-build");
+    fs::write(
+        &log,
+        format!(
+            "command={cc} -fPIE -pie -O0 -o {} {}\nstatus={}\n\n--- stdout ---\n{}\n\n--- stderr ---\n{}\n",
+            bin.display(),
+            src.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+    .expect("write dynamic substitute fixture build log");
+    assert!(
+        output.status.success(),
+        "failed to build PIE substitute fixture; log={} size={} bytes",
         log.display(),
         fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
     );
@@ -710,6 +969,228 @@ fn forked_child_exec_is_supervised() {
     assert_eq!(
         code, 0,
         "forker did not exit with the child's code 0 (got {code})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Post-exec child scratch: a new image may create threads immediately. Scratch
+// must exist before that startup and be inherited, never injected at a child's
+// initial stop.
+// ---------------------------------------------------------------------------
+#[test]
+fn post_exec_fork_inherits_scratch_without_child_mmap() {
+    require_ptrace();
+    let log = unique_test_log("post-exec-fork-inherited-scratch");
+    fs::write(&log, "test started\n").expect("create post-exec scratch test log");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let launcher = build_fixture(dir.path(), "exec_arg", EXEC_ARG).expect("build exec launcher");
+    let forker = build_fixture(dir.path(), "mmap_deny_forker", MMAP_DENY_FORKER)
+        .expect("build mmap-denying forker");
+    let original =
+        build_fixture(dir.path(), "fake_shell", FAKE_SHELL).expect("build original fixture");
+    let substitute = build_dynamic_substitute_fixture(dir.path());
+    let substitute = fs::canonicalize(substitute).expect("canonicalize substitute fixture");
+
+    let routed_program = substitute.clone();
+    let supervised = catch_unwind(AssertUnwindSafe(|| {
+        supervise_capture(
+            &launcher,
+            &[
+                launcher.to_str().unwrap(),
+                forker.to_str().unwrap(),
+                original.to_str().unwrap(),
+            ],
+            move |event, _| {
+                if event.argv.first().map(String::as_str) == Some("MMAP-DENIED-CHILD") {
+                    ExecDecision::Route {
+                        program: routed_program.clone(),
+                        argv: event.argv.clone(),
+                    }
+                } else {
+                    ExecDecision::Local
+                }
+            },
+        )
+    }));
+
+    let panic_message = supervised.as_ref().err().map(|payload| {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|message| (*message).to_owned()))
+            .unwrap_or_else(|| "non-string panic payload".to_owned())
+    });
+    let successful = supervised.as_ref().ok().and_then(|result| result.as_ref());
+    fs::write(
+        &log,
+        format!(
+            "panic={panic_message:?}\noutcome={successful:#?}\nseccomp=deny-mmap-from-static-image-after-first-exec\n"
+        ),
+    )
+    .expect("write post-exec scratch test log");
+
+    let out = supervised.unwrap_or_else(|_| {
+        panic!(
+            "supervisor failed after the fixture denied child mmap injection; log={} size={} bytes",
+            log.display(),
+            fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+        )
+    });
+    let (code, routes, exec_thread_records_pruned, captured, events) =
+        out.expect("ptrace supervisor is required for this regression");
+
+    fs::write(
+        &log,
+        format!(
+            "exit_code={code}\nroutes={routes}\nexec_thread_records_pruned={exec_thread_records_pruned}\nevents={events:#?}\nseccomp=deny-mmap-from-static-image-after-first-exec\n\n--- captured stdout ---\n{captured}\n"
+        ),
+    )
+    .expect("write complete post-exec scratch test log");
+
+    assert_eq!(
+        code,
+        0,
+        "routed child must exit successfully; log={}",
+        log.display()
+    );
+    assert_eq!(
+        routes,
+        1,
+        "only the confined child's exec should be routed; log={}",
+        log.display()
+    );
+    assert_eq!(
+        exec_thread_records_pruned,
+        0,
+        "fork routing should not prune thread records; log={}",
+        log.display()
+    );
+    assert_eq!(
+        events.len(),
+        2,
+        "launcher and child exec must both be observed; log={}",
+        log.display()
+    );
+    assert_eq!(
+        events[0].argv.first().map(String::as_str),
+        Some("POSTEXEC-FORKER"),
+        "the address-space transition must precede the confined child; log={}",
+        log.display()
+    );
+    assert_eq!(
+        events[1].argv.first().map(String::as_str),
+        Some("MMAP-DENIED-CHILD"),
+        "the confined child exec was not observed; log={}",
+        log.display()
+    );
+    assert!(
+        captured.contains("[dynamic_substitute] SUBSTITUTE ran; argv0=MMAP-DENIED-CHILD"),
+        "the confined child was not routed with its exact argv; log={}",
+        log.display()
+    );
+    assert!(
+        !captured.contains("[fake_shell] ORIGINAL"),
+        "the original executable escaped routing; log={}",
+        log.display()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Failed exec classification: a real -ENOSYS result is an exit stop on both
+// architectures, not a second entry stop. Routed scratch ownership must be
+// released there without re-running policy or mutating the failed call again.
+// ---------------------------------------------------------------------------
+#[test]
+fn seccomp_enosys_failed_exec_is_not_reclassified_as_entry() {
+    require_ptrace();
+    let log = unique_test_log("seccomp-enosys-failed-exec-classification");
+    fs::write(&log, "test started\n").expect("create failed-exec classification log");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let denied = build_fixture(dir.path(), "execve_enosys", EXECVE_ENOSYS)
+        .unwrap_or_else(|| panic!("build ENOSYS fixture; log={}", log.display()));
+    let original = build_fixture(dir.path(), "fake_shell", FAKE_SHELL)
+        .unwrap_or_else(|| panic!("build denied exec target; log={}", log.display()));
+    let routed_program = fs::canonicalize(&original).expect("canonicalize denied exec target");
+
+    let supervised = catch_unwind(AssertUnwindSafe(|| {
+        supervise_capture(
+            &denied,
+            &[denied.to_str().unwrap(), original.to_str().unwrap()],
+            move |event, _| ExecDecision::Route {
+                program: routed_program.clone(),
+                argv: event.argv.clone(),
+            },
+        )
+    }));
+    let panic_message = supervised.as_ref().err().map(|payload| {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|message| (*message).to_owned()))
+            .unwrap_or_else(|| "non-string panic payload".to_owned())
+    });
+    let successful = supervised.as_ref().ok().and_then(|result| result.as_ref());
+    fs::write(
+        &log,
+        format!(
+            "panic={panic_message:?}\noutcome={successful:#?}\nseccomp=execve-returns-enosys\n"
+        ),
+    )
+    .expect("write failed-exec classification outcome");
+
+    let out = supervised.unwrap_or_else(|_| {
+        panic!(
+            "supervisor misclassified the failed routed exec; log={} size={} bytes",
+            log.display(),
+            fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+        )
+    });
+    let (code, routes, exec_thread_records_pruned, captured, events) =
+        out.expect("ptrace supervisor is required for this regression");
+    fs::write(
+        &log,
+        format!(
+            "exit_code={code}\nroutes={routes}\nexec_thread_records_pruned={exec_thread_records_pruned}\nevents={events:#?}\nseccomp=execve-returns-enosys\n\n--- captured stdout ---\n{captured}\n"
+        ),
+    )
+    .expect("write complete failed-exec classification log");
+
+    assert_eq!(
+        code,
+        0,
+        "denied exec did not return ENOSYS to its caller; log={}",
+        log.display()
+    );
+    assert_eq!(
+        routes,
+        1,
+        "failed exec route was applied more than once; log={}",
+        log.display()
+    );
+    assert_eq!(
+        exec_thread_records_pruned,
+        0,
+        "single-threaded failed exec pruned task records; log={}",
+        log.display()
+    );
+    assert_eq!(
+        events.len(),
+        1,
+        "failed exec exit was reclassified as entry; log={}",
+        log.display()
+    );
+    assert_eq!(
+        events[0].argv.first().map(String::as_str),
+        Some("DENIED-EXEC"),
+        "policy did not observe the exact denied argv; log={}",
+        log.display()
+    );
+    assert!(
+        captured.contains("[execve_enosys] denied routed exec returned once"),
+        "failed exec did not resume its original caller exactly once; log={}",
+        log.display()
     );
 }
 

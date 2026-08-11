@@ -29,9 +29,11 @@
 //! 1. **Spawn** via SBI-M2 [`TraceeSession::spawn_suspended`] (fork +
 //!    `PTRACE_TRACEME` + `execve`, stop at the post-exec `SIGTRAP`). Set
 //!    `PTRACE_O_TRACESYSGOOD | TRACEEXEC | TRACECLONE | TRACEFORK | TRACEVFORK |
-//!    EXITKILL`, then **pre-mmap a scratch page** at the clean entry stop (NOT
-//!    while an execve is mid-flight — `mmap_scratch` single-steps an injected
-//!    `0f 05` at RIP, which is only safe when no syscall is pending).
+//!    EXITKILL`, then **pre-mmap a fixed scratch region** at the clean entry stop
+//!    (NOT while an execve is mid-flight). Every successful exec gets a
+//!    replacement region before the new image reaches `_start`; clone/fork
+//!    children inherit the current mapping and metadata without syscall
+//!    injection at thread startup.
 //! 2. **Supervise loop** driven by `PTRACE_SYSCALL`, multiplexing over ALL
 //!    traced tasks via `waitpid(-1, __WALL)`. New children from
 //!    clone/fork/vfork announced via `PTRACE_EVENT_*` are tracked per-pid and
@@ -39,19 +41,20 @@
 //! 3. **Entry vs exit disambiguation.** `PTRACE_SYSCALL` alternates between the
 //!    syscall-entry and syscall-exit stops, but a naive toggle desynchronises
 //!    around `execve` (which, under `PTRACE_O_TRACEEXEC`, yields entry →
-//!    `PTRACE_EVENT_EXEC` → a phantom exit stop). Instead we use the robust
-//!    kernel invariant: `rax == -ENOSYS` marks a syscall-ENTRY stop (the kernel
-//!    parks `rax` there before dispatch), so we only inspect `execve` at ENTRY,
-//!    where the argument registers still hold the user's pointers.
+//!    `PTRACE_EVENT_EXEC` → a phantom exit stop). Instead we ask the kernel for
+//!    `PTRACE_GET_SYSCALL_INFO`, whose `op` field distinguishes entry from exit
+//!    without confusing a genuine `-ENOSYS` syscall result for an entry stop.
+//!    We only inspect `execve` at ENTRY, where the argument registers still hold
+//!    the user's pointers.
 //!    `TRACESYSGOOD` marks syscall stops as `SIGTRAP|0x80` (surfaced as
 //!    `WaitStatus::PtraceSyscall`), distinguishing them from ordinary
 //!    `SIGTRAP`s.
 //! 4. **Rewrite.** On `Route`, serialize `[program, forwarded argv…]` (NUL
 //!    strings + NULL-terminated pointer array) into the tracee scratch region
 //!    and repoint the syscall arg registers (`rdi/rsi` for execve; `rsi/rdx` for
-//!    execveat). If the payload exceeds one page we grow the scratch region by
-//!    injecting another `mmap` (safe: at a syscall-entry stop the tracee is
-//!    stopped and we restore the exec regs afterwards).
+//!    execveat). The eager mapping is larger than Linux's maximum accepted exec
+//!    argument footprint. Missing or oversized scratch fails closed; the
+//!    supervisor never injects a syscall while an exec is pending.
 //! 5. **Exit code.** The supervisor returns the *top-level target's* exit code.
 //! 6. **Loud failures.** Any ptrace/permission failure returns the SBI-M2
 //!    [`StaticInjectError::PermissionDenied`] (or another loud variant) so the
@@ -60,10 +63,8 @@
 //!    the supervisor process dies; on normal completion every task is reaped, so
 //!    no zombies/leaks.
 
-use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
-#[cfg(target_arch = "aarch64")]
-use std::ffi::c_void;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{CString, c_void};
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -87,7 +88,6 @@ const SYS_EXECVE: u64 = 59;
 /// `execveat(2)` syscall number on x86_64-linux.
 #[cfg(target_arch = "x86_64")]
 const SYS_EXECVEAT: u64 = 322;
-
 /// `execve(2)` syscall number on aarch64-linux (asm-generic).
 #[cfg(target_arch = "aarch64")]
 const SYS_EXECVE: u64 = 221;
@@ -95,9 +95,17 @@ const SYS_EXECVE: u64 = 221;
 #[cfg(target_arch = "aarch64")]
 const SYS_EXECVEAT: u64 = 281;
 
-/// One page. The pre-mmap'd scratch region is this size; if a routed argv does
-/// not fit, the supervisor grows it (see [`ExecSupervisor::ensure_scratch`]).
-const PAGE: u64 = 0x1000;
+/// Eager scratch capacity for every executable image.
+///
+/// Linux caps the combined exec argument/environment footprint at three
+/// quarters of the 8 MiB `_STK_LIM` (and may lower it from `RLIMIT_STACK`). An
+/// 8 MiB virtual mapping therefore covers every kernel-acceptable argv plus the
+/// substitute path and pointer array without allocating at a pending syscall
+/// entry. The mapping is private and anonymous, so untouched pages consume no
+/// physical memory.
+///
+/// <https://github.com/torvalds/linux/blob/master/fs/exec.c>
+const SCRATCH_LEN: u64 = 8 * 1024 * 1024;
 
 /// A caught `execve`/`execveat` at a syscall-ENTRY stop, presented to the
 /// policy callback so it can decide route-vs-local.
@@ -160,10 +168,10 @@ pub struct SuperviseOutcome {
     pub exec_thread_records_pruned: u32,
 }
 
-/// Per-tracee bookkeeping. The scratch region is per-tracee: each task gets its
-/// own page pre-mmap'd (children inherit the parent's mapping via clone/fork,
-/// but a fresh scratch is cheap and avoids cross-task aliasing after an exec
-/// wipes the address space).
+/// Per-tracee bookkeeping. A root or successfully exec'd image gets a scratch
+/// mapping at a clean instruction boundary. Clone children share that mapping
+/// and fork children COW-inherit it; both receive matching metadata. An exec
+/// replaces the address space and establishes a fresh mapping.
 struct Tracee {
     /// Linux thread-group ID. This identifies obsolete siblings after a
     /// non-leader thread successfully execs.
@@ -175,6 +183,11 @@ struct Tracee {
     scratch: Option<u64>,
     /// Current size in bytes of the scratch region.
     scratch_len: u64,
+    /// x86_64 reports one synthetic syscall-exit stop after `PTRACE_EVENT_EXEC`.
+    /// Scratch allocation is deferred to that stop because single-stepping at
+    /// the event itself can consume the synthetic stop without running mmap.
+    #[cfg(target_arch = "x86_64")]
+    post_exec_scratch_pending: bool,
 }
 
 /// One exact process identity transferred to the pre-created cleanup worker.
@@ -201,6 +214,131 @@ enum TraceeDeparture {
     Vanished,
 }
 
+#[derive(Debug)]
+struct ExecPayload {
+    argv_ptr_bytes: u64,
+    prog_bytes: Vec<u8>,
+    argv_strings: Vec<Vec<u8>>,
+    need: u64,
+}
+
+#[derive(Debug)]
+struct DeferredExecRoute {
+    regs: libc::user_regs_struct,
+    is_execveat: bool,
+    scratch_base: u64,
+    payload: ExecPayload,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ScratchRouteGrant {
+    pid: Pid,
+    scratch_base: u64,
+}
+
+/// Exclusive write ownership for scratch mappings shared by `CLONE_VM` tasks.
+///
+/// ptrace serializes each task's stops, not stops across a thread group. Two
+/// threads can therefore both be waiting at exec syscall entry while the tracer
+/// processes their statuses in either order. Continuing the first thread does
+/// not prove the kernel consumed its pointers before the tracer handles a stop
+/// already queued for the second thread. Ownership consequently lasts through
+/// the first route's TRACEEXEC or failed syscall-exit stop.
+///
+/// The key is the mapping's virtual base. Distinct COW address spaces can reuse
+/// the same address, so this can serialize more work than strictly necessary,
+/// but it can never admit two writers to genuinely shared memory.
+#[derive(Default)]
+struct ScratchRouteGate {
+    owners: HashMap<u64, Pid>,
+    waiters: VecDeque<ScratchRouteGrant>,
+}
+
+impl ScratchRouteGate {
+    fn request(&mut self, pid: Pid, scratch_base: u64) -> Result<bool, StaticInjectError> {
+        if self.owners.values().any(|owner| *owner == pid)
+            || self.waiters.iter().any(|waiter| waiter.pid == pid)
+        {
+            return Err(StaticInjectError::SupervisorLifecycle(format!(
+                "tracee {pid} requested overlapping routed exec scratch ownership"
+            )));
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.owners.entry(scratch_base) {
+            entry.insert(pid);
+            return Ok(true);
+        }
+        self.waiters.push_back(ScratchRouteGrant { pid, scratch_base });
+        Ok(false)
+    }
+
+    fn remove_waiter(&mut self, pid: Pid) {
+        self.waiters.retain(|waiter| waiter.pid != pid);
+    }
+
+    fn release(&mut self, pid: Pid) -> Option<ScratchRouteGrant> {
+        let scratch_base =
+            self.owners.iter().find_map(|(base, owner)| (*owner == pid).then_some(*base))?;
+        self.owners.remove(&scratch_base);
+
+        let next_index =
+            self.waiters.iter().position(|waiter| waiter.scratch_base == scratch_base)?;
+        let next = self.waiters.remove(next_index).expect("known waiter index");
+        self.owners.insert(scratch_base, next.pid);
+        Some(next)
+    }
+
+    #[cfg(test)]
+    fn owner(&self, scratch_base: u64) -> Option<Pid> {
+        self.owners.get(&scratch_base).copied()
+    }
+}
+
+impl ExecPayload {
+    fn new(program: &Path, argv: &[String]) -> Result<Self, StaticInjectError> {
+        let prog = program.to_string_lossy().into_owned();
+        let argv_ptr_bytes = argv
+            .len()
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(std::mem::size_of::<u64>()))
+            .ok_or_else(|| {
+                StaticInjectError::SupervisorLifecycle(
+                    "routed exec argv pointer array size overflow".into(),
+                )
+            })?;
+        let mut strings_bytes = prog.len().checked_add(1).ok_or_else(|| {
+            StaticInjectError::SupervisorLifecycle("routed exec path size overflow".into())
+        })?;
+        for argument in argv {
+            strings_bytes = strings_bytes
+                .checked_add(argument.len())
+                .and_then(|size| size.checked_add(1))
+                .ok_or_else(|| {
+                    StaticInjectError::SupervisorLifecycle(
+                        "routed exec argument size overflow".into(),
+                    )
+                })?;
+        }
+        let need = argv_ptr_bytes.checked_add(strings_bytes).ok_or_else(|| {
+            StaticInjectError::SupervisorLifecycle("routed exec payload size overflow".into())
+        })?;
+
+        Ok(Self {
+            argv_ptr_bytes: u64::try_from(argv_ptr_bytes).map_err(|_| {
+                StaticInjectError::SupervisorLifecycle(
+                    "routed exec pointer array exceeds addressable scratch".into(),
+                )
+            })?,
+            prog_bytes: cbytes(&prog),
+            argv_strings: argv.iter().map(|argument| cbytes(argument)).collect(),
+            need: u64::try_from(need).map_err(|_| {
+                StaticInjectError::SupervisorLifecycle(
+                    "routed exec payload exceeds addressable scratch".into(),
+                )
+            })?,
+        })
+    }
+}
+
 /// The external ptrace execve-supervisor.
 ///
 /// Construct with [`ExecSupervisor::spawn`], then drive to completion with
@@ -215,6 +353,10 @@ pub struct ExecSupervisor {
     /// stop. The value is their thread-group ID, whose stable pidfd is already
     /// present in `process_pidfds`.
     pending_tracees: HashMap<Pid, Pid>,
+    /// Scratch mappings inherited at a parent clone/fork event but not yet
+    /// attached because the child's `/proc/<pid>/mem` record was transiently
+    /// unavailable. The child's own stop consumes this entry.
+    pending_inherited_scratch: HashMap<Pid, (u64, u64)>,
     /// Stable correlations for children whose own initial stop arrived before
     /// the parent's clone/fork event. Keep these tombstones until that event is
     /// consumed so its numeric child ID is never reopened after PID reuse.
@@ -222,6 +364,11 @@ pub struct ExecSupervisor {
     /// Child-first signal stops already consumed from waitpid but deliberately
     /// not continued until their matching parent event removes the tombstone.
     deferred_child_stops: HashMap<Pid, Signal>,
+    /// Routed execs held at syscall entry while another tracee owns the same
+    /// inherited scratch mapping.
+    deferred_exec_routes: HashMap<Pid, DeferredExecRoute>,
+    /// Serializes writes to scratch mappings shared by `CLONE_VM` tasks.
+    scratch_route_gate: ScratchRouteGate,
     /// Stable process identities retained independently from per-thread wait
     /// records, so a leader thread exiting cannot remove cleanup ownership for
     /// the rest of its thread group.
@@ -252,7 +399,7 @@ pub struct ExecSupervisor {
 
 impl ExecSupervisor {
     /// **Spawn** the target under ptrace (SBI-M2 suspended start), set the
-    /// supervise options, and pre-mmap the root tracee's scratch page at the
+    /// supervise options, and pre-mmap the root tracee's scratch region at the
     /// clean entry stop.
     ///
     /// `argv` must include argv[0]; `envp` is the full environment.
@@ -274,10 +421,10 @@ impl ExecSupervisor {
             | ptrace::Options::PTRACE_O_EXITKILL;
         ptrace::setoptions(root, opts).map_err(|e| classify("PTRACE_SETOPTIONS", e))?;
 
-        // Pre-mmap the scratch page NOW, at the clean entry stop, via the M2
+        // Pre-mmap scratch NOW, at the clean entry stop, via the M2
         // syscall-injection path (single-steps a poked `0f 05` at RIP). Doing
         // this while an execve is mid-flight would corrupt the pending syscall.
-        let scratch = session.mmap_scratch(PAGE, PROT_READ | PROT_WRITE)?;
+        let scratch = session.mmap_scratch(SCRATCH_LEN, PROT_READ | PROT_WRITE)?;
 
         let mem = open_proc_mem(root)?;
         let pidfd = open_process_pidfd(root)?;
@@ -289,7 +436,9 @@ impl ExecSupervisor {
                 tgid: root,
                 mem,
                 scratch: Some(scratch),
-                scratch_len: PAGE,
+                scratch_len: SCRATCH_LEN,
+                #[cfg(target_arch = "x86_64")]
+                post_exec_scratch_pending: false,
             },
         );
         let mut process_pidfds = HashMap::new();
@@ -306,8 +455,11 @@ impl ExecSupervisor {
             root,
             tracees,
             pending_tracees: HashMap::new(),
+            pending_inherited_scratch: HashMap::new(),
             child_first_events: HashMap::new(),
             deferred_child_stops: HashMap::new(),
+            deferred_exec_routes: HashMap::new(),
+            scratch_route_gate: ScratchRouteGate::default(),
             process_pidfds,
             uncertain_processes: HashSet::new(),
             retired_processes: Vec::new(),
@@ -393,7 +545,8 @@ impl ExecSupervisor {
                     }
                 }
                 WaitStatus::Exited(pid, code) => {
-                    self.forget_tracee(pid, TraceeDeparture::Reaped);
+                    let grant = self.forget_tracee(pid, TraceeDeparture::Reaped);
+                    self.resume_granted_route(grant)?;
                     if pid == self.root {
                         root_exit = Some(code);
                     }
@@ -402,7 +555,8 @@ impl ExecSupervisor {
                     }
                 }
                 WaitStatus::Signaled(pid, sig, _core) => {
-                    self.forget_tracee(pid, TraceeDeparture::Reaped);
+                    let grant = self.forget_tracee(pid, TraceeDeparture::Reaped);
+                    self.resume_granted_route(grant)?;
                     if pid == self.root {
                         root_exit = Some(128 + sig as i32);
                     }
@@ -431,9 +585,13 @@ impl ExecSupervisor {
     /// A child-first correlation tombstone intentionally survives until the
     /// matching parent event. If a task vanished before wait/reap confirmation,
     /// its exact process identity remains queued for bounded Drop cleanup.
-    fn forget_tracee(&mut self, pid: Pid, departure: TraceeDeparture) {
+    fn forget_tracee(&mut self, pid: Pid, departure: TraceeDeparture) -> Option<ScratchRouteGrant> {
+        self.deferred_exec_routes.remove(&pid);
+        self.scratch_route_gate.remove_waiter(pid);
+        let grant = self.scratch_route_gate.release(pid);
         let active_tgid = self.tracees.remove(&pid).map(|tracee| tracee.tgid);
         let pending_tgid = self.pending_tracees.remove(&pid);
+        self.pending_inherited_scratch.remove(&pid);
         let child_first_tgid = self.child_first_events.get(&pid).copied();
         debug_assert!(
             active_tgid.is_none() || pending_tgid.is_none() || active_tgid == pending_tgid,
@@ -441,12 +599,40 @@ impl ExecSupervisor {
         );
         let tgid = active_tgid.or(pending_tgid).or(child_first_tgid);
         let Some(tgid) = tgid else {
-            return;
+            return grant;
         };
         if departure == TraceeDeparture::Vanished {
             self.uncertain_processes.insert(tgid);
         }
         self.release_process_if_untracked(tgid);
+        grant
+    }
+
+    fn resume_granted_route(
+        &mut self,
+        mut grant: Option<ScratchRouteGrant>,
+    ) -> Result<(), StaticInjectError> {
+        while let Some(current) = grant {
+            let Some(route) = self.deferred_exec_routes.remove(&current.pid) else {
+                grant = self.scratch_route_gate.release(current.pid);
+                continue;
+            };
+            if !self.tracees.contains_key(&current.pid) {
+                grant = self.scratch_route_gate.release(current.pid);
+                continue;
+            }
+            if route.scratch_base != current.scratch_base {
+                return Err(StaticInjectError::SupervisorLifecycle(format!(
+                    "tracee {} was granted scratch {:#x} for a route queued on {:#x}",
+                    current.pid, current.scratch_base, route.scratch_base
+                )));
+            }
+            self.rewrite_exec(current.pid, &route)?;
+            self.routes_applied += 1;
+            self.cont_syscall(current.pid, None)?;
+            return Ok(());
+        }
+        Ok(())
     }
 
     fn has_tracees(&self) -> bool {
@@ -458,44 +644,6 @@ impl ExecSupervisor {
     /// Prepare and continue a genuine signal-delivery stop.
     fn resume_stopped_tracee(&mut self, pid: Pid, sig: Signal) -> Result<(), StaticInjectError> {
         self.ensure_tracked(pid)?;
-
-        // Pre-mmap a scratch page at this clean stop, before the child can reach
-        // an execve syscall-entry stop where injection would corrupt that
-        // pending syscall.
-        let needs_scratch =
-            self.tracees.get(&pid).map(|tracee| tracee.scratch.is_none()).unwrap_or(false);
-        if needs_scratch && sig == Signal::SIGSTOP {
-            #[cfg(target_arch = "x86_64")]
-            {
-                match self.inject_mmap(pid, PAGE, PROT_READ | PROT_WRITE) {
-                    Ok(base) => {
-                        if let Some(tracee) = self.tracees.get_mut(&pid) {
-                            tracee.scratch = Some(base);
-                            tracee.scratch_len = PAGE;
-                        }
-                    }
-                    Err(error @ StaticInjectError::PermissionDenied { .. }) => return Err(error),
-                    // A transient failure is retried lazily by ensure_scratch.
-                    Err(_) => {}
-                }
-            }
-            // On aarch64, injecting a syscall at a new thread's first stop can
-            // race glibc rseq registration. Clone threads share and fork
-            // children inherit the existing scratch mapping, so reuse it.
-            #[cfg(target_arch = "aarch64")]
-            {
-                let inherited = self
-                    .tracees
-                    .get(&self.root)
-                    .and_then(|tracee| tracee.scratch.map(|base| (base, tracee.scratch_len)));
-                if let Some((base, len)) = inherited {
-                    if let Some(tracee) = self.tracees.get_mut(&pid) {
-                        tracee.scratch = Some(base);
-                        tracee.scratch_len = len;
-                    }
-                }
-            }
-        }
 
         let deliver = match sig {
             Signal::SIGTRAP | Signal::SIGSTOP => None,
@@ -530,8 +678,8 @@ impl ExecSupervisor {
         match ptrace::syscall(pid, sig) {
             Ok(()) => Ok(()),
             Err(Errno::ESRCH) => {
-                self.forget_tracee(pid, TraceeDeparture::Vanished);
-                Ok(())
+                let grant = self.forget_tracee(pid, TraceeDeparture::Vanished);
+                self.resume_granted_route(grant)
             }
             Err(e) => Err(classify("PTRACE_SYSCALL", e)),
         }
@@ -540,14 +688,10 @@ impl ExecSupervisor {
     /// Handle a `PTRACE_SYSCALL` stop for `pid`: disambiguate entry vs exit,
     /// inspect execs at entry, then PTRACE_SYSCALL-continue.
     ///
-    /// Entry/exit disambiguation uses the ROBUST kernel invariant rather than a
-    /// fragile alternation toggle: on x86_64-linux the kernel sets `rax =
-    /// -ENOSYS` at every syscall-ENTRY stop, and to the syscall's return value
-    /// at the EXIT stop. This is immune to the extra/phantom stops that appear
-    /// around `execve` under `PTRACE_O_TRACEEXEC` (a successful execve produces
-    /// entry, then `PTRACE_EVENT_EXEC`, then a phantom exit stop whose
-    /// `orig_rax` still reads the execve number) — all of which break a naive
-    /// entry↔exit toggle. Only a genuine execve ENTRY carries `rax == -ENOSYS`.
+    /// Entry/exit disambiguation uses `PTRACE_GET_SYSCALL_INFO` rather than a
+    /// fragile alternation toggle or x86's ambiguous `rax == -ENOSYS` heuristic.
+    /// This remains synchronized across `PTRACE_EVENT_EXEC` and correctly treats
+    /// a failed exec whose real return value is `-ENOSYS` as a syscall exit.
     fn on_syscall_stop<P: ExecPolicy>(
         &mut self,
         pid: Pid,
@@ -562,45 +706,62 @@ impl ExecSupervisor {
         let regs = match self.get_regs(pid) {
             Ok(r) => r,
             Err(e) if is_task_gone(&e) => {
-                self.forget_tracee(pid, TraceeDeparture::Vanished);
+                let grant = self.forget_tracee(pid, TraceeDeparture::Vanished);
+                self.resume_granted_route(grant)?;
                 return Ok(());
             }
             Err(e) => return Err(e),
         };
 
-        #[cfg(target_arch = "x86_64")]
-        {
-            let nr = regs.orig_rax;
-            // -ENOSYS as an unsigned 64-bit register value: the kernel parks `rax`
-            // at this on every syscall-entry stop.
-            const MINUS_ENOSYS: u64 = (-(libc::ENOSYS as i64)) as u64;
-            let is_entry = regs.rax == MINUS_ENOSYS;
-
-            if is_entry && (nr == SYS_EXECVE || nr == SYS_EXECVEAT) {
-                self.handle_exec_entry(pid, &regs, nr == SYS_EXECVEAT, policy)?;
+        let is_entry = match syscall_is_entry(pid) {
+            Ok(entry) => entry,
+            Err(error) if is_task_gone(&error) => {
+                let grant = self.forget_tracee(pid, TraceeDeparture::Vanished);
+                self.resume_granted_route(grant)?;
+                return Ok(());
             }
+            Err(error) => return Err(error),
+        };
+
+        #[cfg(target_arch = "x86_64")]
+        let nr = regs.orig_rax;
+        #[cfg(target_arch = "aarch64")]
+        let nr = regs.regs[8];
+
+        #[cfg(target_arch = "x86_64")]
+        if self.tracees.get(&pid).is_some_and(|tracee| tracee.post_exec_scratch_pending) {
+            if is_entry {
+                return Err(StaticInjectError::SupervisorLifecycle(format!(
+                    "tracee {pid} reached a syscall entry before its post-exec scratch allocation"
+                )));
+            }
+            // Under TRACEEXEC, this is the synthetic exec syscall-exit stop. The
+            // old syscall has completed but `_start` has not run, making it the
+            // first safe x86_64 injection point in the new image. Injecting at
+            // PTRACE_EVENT_EXEC itself can merely consume this stop and return a
+            // stale register value.
+            let base = self.inject_mmap(pid, SCRATCH_LEN, PROT_READ | PROT_WRITE)?;
+            let tracee = self.tracees.get_mut(&pid).expect("tracked");
+            tracee.scratch = Some(base);
+            tracee.scratch_len = SCRATCH_LEN;
+            tracee.post_exec_scratch_pending = false;
         }
 
-        // aarch64 has NO `rax == -ENOSYS at entry` register trick — the syscall
-        // nr lives in `x8` (`regs[8]`) at BOTH entry and exit, and `x0`
-        // (`regs[0]`) is the return value only at exit. Disambiguate robustly via
-        // `PTRACE_GET_SYSCALL_INFO` (the `op` byte marks ENTRY/EXIT/SECCOMP),
-        // which correctly rejects the phantom exit stop and the exec-produced
-        // `PTRACE_EVENT_EXEC` stop without any per-tracee toggle state.
-        #[cfg(target_arch = "aarch64")]
-        {
-            let nr = regs.regs[8];
-            let entry = match syscall_is_entry(pid) {
-                Ok(e) => e,
-                Err(e) if is_task_gone(&e) => {
-                    self.forget_tracee(pid, TraceeDeparture::Vanished);
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
-            };
-            if entry && (nr == SYS_EXECVE || nr == SYS_EXECVEAT) {
-                self.handle_exec_entry(pid, &regs, nr == SYS_EXECVEAT, policy)?;
-            }
+        let is_exec = nr == SYS_EXECVE || nr == SYS_EXECVEAT;
+        if !is_entry && is_exec {
+            // A failed exec returns through a syscall-exit stop. At that point
+            // the kernel has finished consuming the rewritten path and argv,
+            // so another tracee may safely reuse the shared mapping. Successful
+            // execs release at TRACEEXEC instead.
+            let grant = self.scratch_route_gate.release(pid);
+            self.resume_granted_route(grant)?;
+        }
+
+        if is_entry && is_exec && !self.handle_exec_entry(pid, &regs, nr == SYS_EXECVEAT, policy)? {
+            // A queued route remains ptrace-stopped at its untouched exec entry.
+            // `resume_granted_route` rewrites and continues it after ownership
+            // of the inherited scratch address transfers.
+            return Ok(());
         }
 
         // Continue to the next syscall stop. A rewritten execve that succeeds
@@ -619,7 +780,7 @@ impl ExecSupervisor {
         regs: &libc::user_regs_struct,
         is_execveat: bool,
         policy: &mut P,
-    ) -> Result<(), StaticInjectError> {
+    ) -> Result<bool, StaticInjectError> {
         // x86_64: execve(rdi=path, rsi=argv, rdx=envp);
         //          execveat(rdi=dirfd, rsi=path, rdx=argv, r10=envp, r8=flags).
         #[cfg(target_arch = "x86_64")]
@@ -650,29 +811,45 @@ impl ExecSupervisor {
         };
 
         match policy.decide(&event) {
-            ExecDecision::Local => Ok(()),
+            ExecDecision::Local => Ok(true),
             ExecDecision::Route { program, argv } => {
-                self.rewrite_exec(pid, regs, is_execveat, &program, &argv)?;
+                let payload = ExecPayload::new(&program, &argv)?;
+                let scratch_base = self.ensure_scratch(pid, payload.need)?;
+                let route = DeferredExecRoute {
+                    regs: *regs,
+                    is_execveat,
+                    scratch_base,
+                    payload,
+                };
+                if !self.scratch_route_gate.request(pid, scratch_base)? {
+                    if self.deferred_exec_routes.insert(pid, route).is_some() {
+                        self.scratch_route_gate.remove_waiter(pid);
+                        return Err(StaticInjectError::SupervisorLifecycle(format!(
+                            "tracee {pid} replaced an existing deferred routed exec"
+                        )));
+                    }
+                    return Ok(false);
+                }
+
+                if let Err(error) = self.rewrite_exec(pid, &route) {
+                    let _ = self.scratch_route_gate.release(pid);
+                    return Err(error);
+                }
                 self.routes_applied += 1;
-                Ok(())
+                Ok(true)
             }
         }
     }
 
     /// Rewrite the pending exec so `program` runs with `argv`. Serializes the
     /// program path string, each argv string, and a NULL-terminated pointer
-    /// array into the tracee scratch region (growing it if needed), then
-    /// repoints the syscall's path/argv registers.
+    /// array into the tracee scratch region, then repoints the syscall's
+    /// path/argv registers.
     fn rewrite_exec(
         &mut self,
         pid: Pid,
-        regs: &libc::user_regs_struct,
-        is_execveat: bool,
-        program: &Path,
-        argv: &[String],
+        route: &DeferredExecRoute,
     ) -> Result<(), StaticInjectError> {
-        let prog = program.to_string_lossy().into_owned();
-
         // The exec has two independent pointer arguments we rewrite:
         //   * the PATH string (`program`) — the image the kernel loads;
         //   * the ARGV pointer array — `argv` verbatim (the caller supplies the
@@ -684,24 +861,23 @@ impl ExecSupervisor {
         //   [argv ptr array: (argv.len()+1) * 8]  ← NULL-terminated
         //   [program path string\0]
         //   [argv[0]\0][argv[1]\0]...
-        let argv_ptr_bytes = ((argv.len() + 1) * 8) as u64;
-        let prog_bytes = cbytes(&prog);
-        let argv_strings: Vec<Vec<u8>> = argv.iter().map(|a| cbytes(a)).collect();
-        let strings_bytes: u64 =
-            prog_bytes.len() as u64 + argv_strings.iter().map(|s| s.len() as u64).sum::<u64>();
-        let need = argv_ptr_bytes + strings_bytes;
-
-        let base = self.ensure_scratch(pid, need)?;
+        let payload = &route.payload;
+        let base = self.ensure_scratch(pid, payload.need)?;
+        if base != route.scratch_base {
+            return Err(StaticInjectError::SupervisorLifecycle(format!(
+                "tracee {pid} scratch mapping changed while its routed exec was deferred"
+            )));
+        }
 
         // Strings live after the argv pointer array. Write the program path
         // string first, then each argv string; record the argv string addrs.
-        let mut str_addr = base + argv_ptr_bytes;
+        let mut str_addr = base + payload.argv_ptr_bytes;
         let prog_path_addr = str_addr;
-        self.write_mem_all(pid, str_addr, &prog_bytes)?;
-        str_addr += prog_bytes.len() as u64;
+        self.write_mem_all(pid, str_addr, &payload.prog_bytes)?;
+        str_addr += payload.prog_bytes.len() as u64;
 
-        let mut argv_ptrs: Vec<u64> = Vec::with_capacity(argv.len() + 1);
-        for s in &argv_strings {
+        let mut argv_ptrs: Vec<u64> = Vec::with_capacity(payload.argv_strings.len() + 1);
+        for s in &payload.argv_strings {
             self.write_mem_all(pid, str_addr, s)?;
             argv_ptrs.push(str_addr);
             str_addr += s.len() as u64;
@@ -709,7 +885,7 @@ impl ExecSupervisor {
         argv_ptrs.push(0); // NULL terminator
 
         // Write the argv pointer array at the base of the scratch region.
-        let mut pa = Vec::with_capacity(argv_ptr_bytes as usize);
+        let mut pa = Vec::with_capacity(payload.argv_ptr_bytes as usize);
         for p in &argv_ptrs {
             pa.extend_from_slice(&p.to_le_bytes());
         }
@@ -718,10 +894,10 @@ impl ExecSupervisor {
         // Repoint the argument registers; keep the same syscall nr. For
         // execveat we leave dirfd (rdi/x0) as-is because the substitute path is
         // absolute (AT_FDCWD is irrelevant for an absolute path).
-        let mut new = *regs;
+        let mut new = route.regs;
         #[cfg(target_arch = "x86_64")]
         {
-            if is_execveat {
+            if route.is_execveat {
                 new.rsi = prog_path_addr; // path
                 new.rdx = base; // argv
             } else {
@@ -732,7 +908,7 @@ impl ExecSupervisor {
         // aarch64: execve path=x0/argv=x1; execveat path=x1/argv=x2.
         #[cfg(target_arch = "aarch64")]
         {
-            if is_execveat {
+            if route.is_execveat {
                 new.regs[1] = prog_path_addr; // path (x1)
                 new.regs[2] = base; // argv (x2)
             } else {
@@ -744,28 +920,23 @@ impl ExecSupervisor {
         Ok(())
     }
 
-    /// Ensure this tracee's scratch region is at least `need` bytes; grow it by
-    /// injecting a fresh `mmap` if not. Safe at a syscall-entry stop: the tracee
-    /// is stopped and `inject_syscall` restores the caller regs afterwards.
-    fn ensure_scratch(&mut self, pid: Pid, need: u64) -> Result<u64, StaticInjectError> {
-        let (have_base, have_len) = {
-            let t = self.tracees.get(&pid).expect("tracked");
-            (t.scratch, t.scratch_len)
-        };
-        if let Some(base) = have_base {
-            if need <= have_len {
-                return Ok(base);
-            }
+    /// Validate that the eager scratch mapping can hold one routed exec.
+    ///
+    /// This runs at a pending exec syscall entry and therefore must never inject
+    /// a syscall on either architecture. Missing or oversized scratch fails
+    /// closed before tracee memory or registers are modified.
+    fn ensure_scratch(&self, pid: Pid, need: u64) -> Result<u64, StaticInjectError> {
+        let tracee = self.tracees.get(&pid).expect("tracked");
+        match tracee.scratch {
+            Some(base) if need <= tracee.scratch_len => Ok(base),
+            Some(_) => Err(StaticInjectError::SupervisorLifecycle(format!(
+                "tracee {pid} routed exec requires {need} scratch bytes but only {} were eagerly allocated; refusing pending-entry mmap injection",
+                tracee.scratch_len
+            ))),
+            None => Err(StaticInjectError::SupervisorLifecycle(format!(
+                "tracee {pid} has no eager scratch mapping; refusing pending-entry mmap injection"
+            ))),
         }
-        // (Re)allocate a region large enough, page-rounded. This happens for the
-        // root only if the argv exceeds a page, and for freshly-tracked children
-        // (clone/fork) that have no scratch yet.
-        let want = (need + PAGE - 1) & !(PAGE - 1);
-        let base = self.inject_mmap(pid, want, PROT_READ | PROT_WRITE)?;
-        let t = self.tracees.get_mut(&pid).expect("tracked");
-        t.scratch = Some(base);
-        t.scratch_len = want;
-        Ok(base)
     }
 
     // --- per-pid memory / register helpers -----------------------------------
@@ -933,15 +1104,26 @@ impl ExecSupervisor {
                 let former_tid = ptrace::getevent(pid)
                     .map(|tid| Pid::from_raw(tid as i32))
                     .map_err(|e| classify("PTRACE_GETEVENTMSG(exec)", e))?;
-                let pruned = self.prune_exec_sibling_records(pid, former_tid);
+                let (pruned, mut grants) = self.prune_exec_sibling_records(pid, former_tid);
                 self.exec_thread_records_pruned =
                     self.exec_thread_records_pruned.saturating_add(pruned as u32);
 
+                // The successful exec has consumed the route owner's scratch
+                // pointers. A leader exec owns under `pid`. A non-leader exec
+                // owned under `former_tid`; pruning also retired route state
+                // keyed by `pid` that belonged to the replaced leader.
+                if former_tid == pid {
+                    if let Some(grant) = self.scratch_route_gate.release(pid) {
+                        grants.push(grant);
+                    }
+                }
+
                 // A successful execve completed. The old address space (and our
-                // scratch mapping) is gone, so drop the stale scratch — the next
-                // Route re-mmaps in the fresh image. The `rax == -ENOSYS` entry
-                // test in `on_syscall_stop` means the phantom exit stop that
-                // follows is correctly ignored without any per-tracee state.
+                // scratch mapping) is gone, so drop the stale scratch before
+                // establishing one in the fresh image. The `rax == -ENOSYS`
+                // entry test in `on_syscall_stop` distinguishes the phantom
+                // exit stop that follows; x86_64 also uses that stop for the
+                // pending scratch allocation recorded below.
                 //
                 // Critically, REOPEN `/proc/<pid>/mem`: the fd opened before
                 // this execve reads/writes the OLD address space, so reads of
@@ -949,44 +1131,40 @@ impl ExecSupervisor {
                 // empty and writes would short-write. A fresh fd binds to the
                 // new mm.
                 let fresh = open_proc_mem(pid)?;
-                let t = self.tracees.get_mut(&pid).expect("tracked");
-                t.tgid = pid;
-                t.mem = fresh;
-                t.scratch = None;
-                t.scratch_len = 0;
-
-                // aarch64: unlike x86_64, an `mmap` CANNOT be injected at the
-                // later execve syscall-ENTRY stop. On aarch64 the pending syscall
-                // number is latched at entry and is NOT changed by writing `x8`
-                // via `NT_PRSTATUS` (that needs the separate `NT_ARM_SYSTEM_CALL`
-                // regset), so single-stepping an injected `svc` there would run
-                // the ORIGINAL execve with mmap's args and DESTROY the exec.
-                // Therefore allocate the fresh scratch NOW, at this CLEAN
-                // post-exec entry-point stop (pc at `_start`, no pending syscall),
-                // exactly like the root's spawn-time pre-mmap — so the next routed
-                // execve finds scratch already present and `ensure_scratch` never
-                // injects at a syscall-entry stop. (x86_64 stays byte-identical:
-                // it re-mmaps lazily at the routed execve-entry, which is safe
-                // there because writing `orig_rax` at entry re-selects the
-                // syscall.)
-                #[cfg(target_arch = "aarch64")]
                 {
-                    match self.inject_mmap(pid, PAGE, PROT_READ | PROT_WRITE) {
-                        Ok(base) => {
-                            if let Some(t) = self.tracees.get_mut(&pid) {
-                                t.scratch = Some(base);
-                                t.scratch_len = PAGE;
-                            }
-                        }
-                        Err(e @ StaticInjectError::PermissionDenied { .. }) => return Err(e),
-                        // A transient failure is tolerated; ensure_scratch retries
-                        // lazily (a single page at an execve entry still cannot be
-                        // injected on aarch64, but the eager path above is the
-                        // common case and a routed argv fits one page).
-                        Err(_) => {}
+                    let t = self.tracees.get_mut(&pid).expect("tracked");
+                    t.tgid = pid;
+                    t.mem = fresh;
+                    t.scratch = None;
+                    t.scratch_len = 0;
+
+                    // Injecting at a new thread's initial SIGSTOP can corrupt
+                    // libc's clone/rseq startup state; on x86_64 this manifested
+                    // as SIGBUS while a routed Tokio process created its runtime.
+                    // x86_64 must first consume the synthetic exec syscall-exit,
+                    // so `on_syscall_stop` allocates there before `_start` runs.
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        t.post_exec_scratch_pending = true;
                     }
                 }
 
+                // aarch64 has no equivalent x86 synthetic-stop requirement and
+                // cannot safely inject at a pending execve entry because
+                // changing x8 through NT_PRSTATUS does not re-select the
+                // latched syscall. Allocate directly at the exec event, as the
+                // established aarch64 path does.
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let base = self.inject_mmap(pid, SCRATCH_LEN, PROT_READ | PROT_WRITE)?;
+                    let t = self.tracees.get_mut(&pid).expect("tracked");
+                    t.scratch = Some(base);
+                    t.scratch_len = SCRATCH_LEN;
+                }
+
+                for grant in grants {
+                    self.resume_granted_route(Some(grant))?;
+                }
                 self.cont_syscall(pid, None)?;
             }
             libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK => {
@@ -1012,31 +1190,22 @@ impl ExecSupervisor {
                     }
                 }
 
+                // A clone child shares the parent's mapping, a fork child
+                // COW-inherits it, and a vfork child shares it while the parent
+                // remains suspended. Preserve that kernel-provided mapping in
+                // metadata instead of injecting a syscall at child startup or
+                // at a pending exec entry.
+                let parent_scratch =
+                    self.tracees.get(&pid).and_then(|t| t.scratch.map(|b| (b, t.scratch_len)));
+                if let Some(scratch) = parent_scratch {
+                    self.pending_inherited_scratch.insert(child, scratch);
+                }
+
                 // Best-effort pre-registration makes the memory fd ready before
                 // the child's stop. Any error is retried and propagated at that
-                // stop; the pending record and process pidfd already make an
-                // intervening supervisor error safe.
+                // stop; inherited scratch remains pending until registration.
                 let _ = self.ensure_tracked(child);
 
-                // aarch64: propagate the PARENT's scratch page to the child.
-                // A clone-thread shares the parent's VM and a fork child
-                // COW-inherits it, so the parent's scratch vaddr is already
-                // mapped in the child — no per-child syscall injection (which
-                // races with glibc thread startup) is needed. See the matching
-                // note in the `Stopped` arm.
-                #[cfg(target_arch = "aarch64")]
-                {
-                    let parent_scr =
-                        self.tracees.get(&pid).and_then(|t| t.scratch.map(|b| (b, t.scratch_len)));
-                    if let Some((base, len)) = parent_scr {
-                        if let Some(t) = self.tracees.get_mut(&child) {
-                            if t.scratch.is_none() {
-                                t.scratch = Some(base);
-                                t.scratch_len = len;
-                            }
-                        }
-                    }
-                }
                 if let Some(signal) = self.deferred_child_stops.remove(&child) {
                     self.resume_stopped_tracee(child, signal)?;
                 }
@@ -1060,7 +1229,11 @@ impl ExecSupervisor {
     /// be resumed, so their correlation records must be removed together.
     ///
     /// https://github.com/torvalds/linux/blob/master/kernel/fork.c#L2597-L2625
-    fn prune_exec_sibling_records(&mut self, pid: Pid, former_tid: Pid) -> usize {
+    fn prune_exec_sibling_records(
+        &mut self,
+        pid: Pid,
+        former_tid: Pid,
+    ) -> (usize, Vec<ScratchRouteGrant>) {
         let mut obsolete = HashSet::new();
         obsolete.extend(
             self.tracees
@@ -1085,13 +1258,36 @@ impl ExecSupervisor {
             obsolete.insert(former_tid);
         }
 
+        // A non-leader exec reuses the old leader's numeric PID for the
+        // survivor. Route state already keyed by `pid` belongs to that dead
+        // leader, while the successful exec route is keyed by `former_tid`.
+        // Retire both generations before any owner release can promote a dead
+        // waiter under the reused PID.
+        let mut obsolete_routes = obsolete.clone();
+        if former_tid != pid {
+            obsolete_routes.insert(pid);
+        }
+
+        // Remove all dead waiters before releasing any dead owner. Otherwise a
+        // killed sibling could be promoted and resumed after exec de-threading.
+        for task in &obsolete_routes {
+            self.deferred_exec_routes.remove(task);
+            self.scratch_route_gate.remove_waiter(*task);
+        }
+        let mut grants = Vec::new();
+        for task in &obsolete_routes {
+            if let Some(grant) = self.scratch_route_gate.release(*task) {
+                grants.push(grant);
+            }
+        }
         for task in &obsolete {
             self.tracees.remove(task);
             self.pending_tracees.remove(task);
+            self.pending_inherited_scratch.remove(task);
             self.child_first_events.remove(task);
             self.deferred_child_stops.remove(task);
         }
-        obsolete.len()
+        (obsolete.len(), grants)
     }
 
     /// Restore bookkeeping for a task that has itself reported a ptrace event.
@@ -1103,19 +1299,23 @@ impl ExecSupervisor {
     /// exist.
     fn ensure_event_tracee(&mut self, pid: Pid) -> Result<(), StaticInjectError> {
         if self.tracees.contains_key(&pid) {
+            self.apply_pending_inherited_scratch(pid);
             self.pending_tracees.remove(&pid);
             return Ok(());
         }
         let tgid = self.pending_tracees.get(&pid).copied().map_or_else(|| read_tgid(pid), Ok)?;
         self.ensure_process_pidfd(tgid)?;
         let mem = open_proc_mem(pid)?;
+        let inherited = self.pending_inherited_scratch.remove(&pid);
         self.tracees.insert(
             pid,
             Tracee {
                 tgid,
                 mem,
-                scratch: None,
-                scratch_len: 0,
+                scratch: inherited.map(|(base, _)| base),
+                scratch_len: inherited.map_or(0, |(_, len)| len),
+                #[cfg(target_arch = "x86_64")]
+                post_exec_scratch_pending: false,
             },
         );
         self.pending_tracees.remove(&pid);
@@ -1131,6 +1331,7 @@ impl ExecSupervisor {
     /// fd would violate exec interception.
     fn ensure_tracked(&mut self, pid: Pid) -> Result<(), StaticInjectError> {
         if self.tracees.contains_key(&pid) {
+            self.apply_pending_inherited_scratch(pid);
             // A child's own stop can race ahead of its parent's clone event.
             // The later event may transiently add the already-complete task to
             // `pending_tracees`; normalize that duplicate before continuing.
@@ -1161,17 +1362,31 @@ impl ExecSupervisor {
             tgid
         };
         let mem = open_proc_mem(pid)?;
+        let inherited = self.pending_inherited_scratch.remove(&pid);
         self.tracees.insert(
             pid,
             Tracee {
                 tgid,
                 mem,
-                scratch: None,
-                scratch_len: 0,
+                scratch: inherited.map(|(base, _)| base),
+                scratch_len: inherited.map_or(0, |(_, len)| len),
+                #[cfg(target_arch = "x86_64")]
+                post_exec_scratch_pending: false,
             },
         );
         self.pending_tracees.remove(&pid);
         Ok(())
+    }
+
+    fn apply_pending_inherited_scratch(&mut self, pid: Pid) {
+        let Some((base, len)) = self.pending_inherited_scratch.remove(&pid) else {
+            return;
+        };
+        let tracee = self.tracees.get_mut(&pid).expect("pending scratch requires a tracee");
+        if tracee.scratch.is_none() {
+            tracee.scratch = Some(base);
+            tracee.scratch_len = len;
+        }
     }
 
     /// Correlate a parent clone/fork event with its exact child identity.
@@ -1225,8 +1440,11 @@ impl Drop for ExecSupervisor {
         // one another. Per-thread records are deliberately not signaled.
         self.tracees.clear();
         self.pending_tracees.clear();
+        self.pending_inherited_scratch.clear();
         self.child_first_events.clear();
         self.deferred_child_stops.clear();
+        self.deferred_exec_routes.clear();
+        self.scratch_route_gate = ScratchRouteGate::default();
         self.uncertain_processes.clear();
         let mut remaining: Vec<CleanupProcess> = self
             .process_pidfds
@@ -1608,7 +1826,7 @@ fn cbytes(s: &str) -> Vec<u8> {
 }
 
 // ===========================================================================
-// aarch64 arch-specific primitives.
+// Architecture-specific ptrace primitives.
 //
 // The supervise loop is arch-agnostic; only the register file, syscall
 // numbers, and entry/exit disambiguation differ (see the arch-gated blocks in
@@ -1625,17 +1843,14 @@ const SVC0_WORD: u32 = 0xD400_0001;
 /// `PTRACE_GET_SYSCALL_INFO` request (not exposed by every libc). Fills a
 /// `struct ptrace_syscall_info` whose leading `op` byte is
 /// `PTRACE_SYSCALL_INFO_ENTRY(1)` / `EXIT(2)` / `SECCOMP(3)` / `NONE(0)`.
-#[cfg(target_arch = "aarch64")]
 const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;
 
 /// `op` byte value marking a syscall-ENTRY stop.
-#[cfg(target_arch = "aarch64")]
 const PTRACE_SYSCALL_INFO_ENTRY: u8 = 1;
 
 /// `struct ptrace_syscall_info` (uapi). We only read the leading `op` byte, but
 /// the whole layout is declared so the kernel's `size` check passes and the
 /// pointed-at buffer is large enough for the widest (seccomp) union arm.
-#[cfg(target_arch = "aarch64")]
 #[repr(C)]
 #[allow(dead_code)]
 struct PtraceSyscallInfo {
@@ -1649,12 +1864,11 @@ struct PtraceSyscallInfo {
     ret_data: u32,
 }
 
-/// aarch64 entry/exit disambiguation via `PTRACE_GET_SYSCALL_INFO`. Returns
-/// `true` iff the current syscall-stop is a syscall-ENTRY stop (`op == ENTRY`).
-/// Unlike x86_64, aarch64 has no `x0 == -ENOSYS at entry` register heuristic, so
-/// this ioctl is the robust way to tell an entry stop (where we inspect + rewrite
-/// execve) apart from an exit / phantom-exit / exec-event stop.
-#[cfg(target_arch = "aarch64")]
+/// Entry/exit disambiguation via `PTRACE_GET_SYSCALL_INFO`. Returns `true` iff
+/// the current syscall-stop is a syscall-ENTRY stop (`op == ENTRY`). Unlike the
+/// x86 `rax == -ENOSYS` heuristic, this cannot misclassify a real `-ENOSYS`
+/// syscall result as entry. Linux 5.3 introduced this request; the supervisor
+/// already requires Linux 5.4 for race-free pidfd reaping.
 fn syscall_is_entry(pid: Pid) -> Result<bool, StaticInjectError> {
     let mut info: PtraceSyscallInfo = unsafe { std::mem::zeroed() };
     let rc = unsafe {
@@ -1815,6 +2029,167 @@ mod cleanup_tests {
             .join("../../target/test-logs/ah-static-inject");
         fs::create_dir_all(&dir).expect("create ah-static-inject test log directory");
         dir.join(format!("{name}-{}-{timestamp}.log", std::process::id()))
+    }
+
+    #[test]
+    fn clone_vm_shared_scratch_routes_are_exclusive_until_kernel_consumption() {
+        let first = Pid::from_raw(101);
+        let second = Pid::from_raw(102);
+        let third = Pid::from_raw(103);
+        let independent = Pid::from_raw(104);
+        let shared_base = 0x1000;
+        let independent_base = 0x2000;
+        let mut gate = ScratchRouteGate::default();
+
+        let first_acquired = gate.request(first, shared_base).expect("first shared route");
+        let third_deferred = !gate.request(third, shared_base).expect("third shared route");
+        let second_deferred = !gate.request(second, shared_base).expect("second shared route");
+        let independent_acquired =
+            gate.request(independent, independent_base).expect("independent route");
+        let first_grant = gate.release(first);
+        let second_grant = gate.release(third);
+
+        let log = unique_cleanup_log("clone-vm-shared-scratch-route-gate");
+        fs::write(
+            &log,
+            format!(
+                "first_acquired={first_acquired}\nsecond_deferred={second_deferred}\nthird_deferred={third_deferred}\nindependent_acquired={independent_acquired}\nfirst_grant={first_grant:?}\nsecond_grant={second_grant:?}\nshared_owner={:?}\nindependent_owner={:?}\n",
+                gate.owner(shared_base),
+                gate.owner(independent_base)
+            ),
+        )
+        .expect("write shared scratch route gate log");
+
+        assert!(
+            first_acquired && second_deferred && third_deferred && independent_acquired,
+            "shared routes were not exclusive or independent routes were blocked; log={}",
+            log.display()
+        );
+        assert_eq!(
+            first_grant,
+            Some(ScratchRouteGrant {
+                pid: third,
+                scratch_base: shared_base,
+            }),
+            "release bypassed the first queued waiter; log={}",
+            log.display()
+        );
+        assert_eq!(
+            second_grant,
+            Some(ScratchRouteGrant {
+                pid: second,
+                scratch_base: shared_base,
+            }),
+            "second release did not preserve FIFO handoff; log={}",
+            log.display()
+        );
+        assert_eq!(
+            gate.owner(shared_base),
+            Some(second),
+            "shared mapping has the wrong final owner; log={}",
+            log.display()
+        );
+        assert_eq!(
+            gate.owner(independent_base),
+            Some(independent),
+            "independent mapping ownership was disturbed; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn routed_exec_without_eager_capacity_fails_before_memory_or_register_changes() {
+        let target =
+            std::env::split_paths(&std::env::var_os("PATH").expect("test PATH must be configured"))
+                .map(|directory| directory.join("true"))
+                .find(|candidate| candidate.is_file())
+                .expect("coreutils true fixture must be available in PATH");
+        let argv = [CString::new(target.as_os_str().as_encoded_bytes()).unwrap()];
+        let mut supervisor =
+            ExecSupervisor::spawn(&target, &argv, &[]).expect("spawn eager scratch fixture");
+        let root = Pid::from_raw(supervisor.root_pid());
+        let scratch_base = supervisor
+            .tracees
+            .get(&root)
+            .and_then(|tracee| tracee.scratch)
+            .expect("root eager scratch mapping");
+        let regs_before = supervisor.get_regs(root).expect("read registers before rejection");
+        let mut memory_before = [0u8; 16];
+        supervisor
+            .read_mem(root, scratch_base, &mut memory_before)
+            .expect("read scratch before rejection");
+
+        let oversized = DeferredExecRoute {
+            regs: regs_before,
+            is_execveat: false,
+            scratch_base,
+            payload: ExecPayload {
+                argv_ptr_bytes: 8,
+                prog_bytes: Vec::new(),
+                argv_strings: Vec::new(),
+                need: SCRATCH_LEN + 1,
+            },
+        };
+        let oversized_error = supervisor.rewrite_exec(root, &oversized);
+        let regs_after = supervisor.get_regs(root).expect("read registers after rejection");
+        let mut memory_after = [0u8; 16];
+        supervisor
+            .read_mem(root, scratch_base, &mut memory_after)
+            .expect("read scratch after rejection");
+
+        supervisor.tracees.get_mut(&root).expect("tracked root").scratch = None;
+        let missing_error = supervisor.ensure_scratch(root, 1);
+
+        #[cfg(target_arch = "x86_64")]
+        let registers_unchanged = regs_before.rip == regs_after.rip
+            && regs_before.rsp == regs_after.rsp
+            && regs_before.rax == regs_after.rax
+            && regs_before.orig_rax == regs_after.orig_rax
+            && regs_before.rdi == regs_after.rdi
+            && regs_before.rsi == regs_after.rsi
+            && regs_before.rdx == regs_after.rdx
+            && regs_before.r10 == regs_after.r10
+            && regs_before.r8 == regs_after.r8
+            && regs_before.r9 == regs_after.r9;
+        #[cfg(target_arch = "aarch64")]
+        let registers_unchanged = regs_before.regs == regs_after.regs
+            && regs_before.sp == regs_after.sp
+            && regs_before.pc == regs_after.pc
+            && regs_before.pstate == regs_after.pstate;
+
+        let log = unique_cleanup_log("routed-exec-eager-scratch-fail-closed");
+        fs::write(
+            &log,
+            format!(
+                "scratch_base={scratch_base:#x}\nscratch_len={SCRATCH_LEN}\noversized_error={oversized_error:?}\nmissing_error={missing_error:?}\nregisters_unchanged={registers_unchanged}\nmemory_before={memory_before:?}\nmemory_after={memory_after:?}\n"
+            ),
+        )
+        .expect("write eager scratch rejection log");
+
+        assert!(
+            matches!(
+                oversized_error,
+                Err(StaticInjectError::SupervisorLifecycle(ref detail))
+                    if detail.contains("refusing pending-entry mmap injection")
+            ),
+            "oversized route did not fail closed; log={}",
+            log.display()
+        );
+        assert!(
+            matches!(
+                missing_error,
+                Err(StaticInjectError::SupervisorLifecycle(ref detail))
+                    if detail.contains("no eager scratch mapping")
+                        && detail.contains("refusing pending-entry mmap injection")
+            ),
+            "missing eager mapping did not fail closed; log={}",
+            log.display()
+        );
+        assert!(
+            registers_unchanged && memory_before == memory_after,
+            "scratch rejection changed tracee memory or registers; log={}",
+            log.display()
+        );
     }
 
     #[test]
@@ -2139,6 +2514,71 @@ mod cleanup_tests {
     }
 
     #[test]
+    fn deferred_child_registration_retains_inherited_scratch() {
+        let target =
+            std::env::split_paths(&std::env::var_os("PATH").expect("test PATH must be configured"))
+                .map(|directory| directory.join("true"))
+                .find(|candidate| candidate.is_file())
+                .expect("coreutils true fixture must be available in PATH");
+        let argv = [CString::new(target.as_os_str().as_encoded_bytes()).unwrap()];
+        let mut supervisor =
+            ExecSupervisor::spawn(&target, &argv, &[]).expect("spawn deferred scratch fixture");
+        let root = Pid::from_raw(supervisor.root_pid());
+        let inherited = supervisor
+            .tracees
+            .get(&root)
+            .and_then(|tracee| tracee.scratch.map(|base| (base, tracee.scratch_len)))
+            .expect("root scratch must be allocated");
+        let synthetic_child = Pid::from_raw(i32::MAX);
+
+        // Model parent-event registration retaining scratch while opening the
+        // child memory record is transiently unavailable, followed by the
+        // child's own stop completing that record.
+        supervisor.pending_inherited_scratch.insert(synthetic_child, inherited);
+        supervisor.tracees.insert(
+            synthetic_child,
+            Tracee {
+                tgid: root,
+                mem: open_proc_mem(root).expect("open synthetic child memory record"),
+                scratch: None,
+                scratch_len: 0,
+                #[cfg(target_arch = "x86_64")]
+                post_exec_scratch_pending: false,
+            },
+        );
+        supervisor
+            .ensure_tracked(synthetic_child)
+            .expect("complete deferred child registration");
+
+        let attached = supervisor
+            .tracees
+            .get(&synthetic_child)
+            .map(|tracee| (tracee.scratch, tracee.scratch_len));
+        let pending_consumed = !supervisor.pending_inherited_scratch.contains_key(&synthetic_child);
+        supervisor.tracees.remove(&synthetic_child);
+
+        let log = unique_cleanup_log("deferred-child-inherited-scratch");
+        fs::write(
+            &log,
+            format!(
+                "root={root}\nsynthetic_child={synthetic_child}\ninherited={inherited:?}\nattached={attached:?}\npending_consumed={pending_consumed}\n"
+            ),
+        )
+        .expect("write deferred child scratch log");
+        assert_eq!(
+            attached,
+            Some((Some(inherited.0), inherited.1)),
+            "deferred child registration lost inherited scratch; log={}",
+            log.display()
+        );
+        assert!(
+            pending_consumed,
+            "deferred child scratch metadata was not consumed; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
     fn exec_dethread_prunes_deferred_child_first_siblings() {
         let target =
             std::env::split_paths(&std::env::var_os("PATH").expect("test PATH must be configured"))
@@ -2157,23 +2597,39 @@ mod cleanup_tests {
                 mem: open_proc_mem(root).expect("open fixture process memory"),
                 scratch: None,
                 scratch_len: 0,
+                #[cfg(target_arch = "x86_64")]
+                post_exec_scratch_pending: false,
             },
         );
         supervisor.child_first_events.insert(deferred_sibling, root);
         supervisor.deferred_child_stops.insert(deferred_sibling, Signal::SIGSTOP);
 
-        let pruned = supervisor.prune_exec_sibling_records(root, deferred_sibling);
+        let scratch_base = 0x1000;
+        assert!(
+            supervisor
+                .scratch_route_gate
+                .request(deferred_sibling, scratch_base)
+                .expect("register obsolete route owner")
+        );
+        assert!(
+            !supervisor
+                .scratch_route_gate
+                .request(root, scratch_base)
+                .expect("register replaced leader route waiter")
+        );
+        let (pruned, grants) = supervisor.prune_exec_sibling_records(root, deferred_sibling);
         let active_removed = !supervisor.tracees.contains_key(&deferred_sibling);
         let tombstone_removed = !supervisor.child_first_events.contains_key(&deferred_sibling);
         let deferred_stop_removed =
             !supervisor.deferred_child_stops.contains_key(&deferred_sibling);
         let process_identity_retained = supervisor.process_pidfds.contains_key(&root);
+        let scratch_owner_removed = supervisor.scratch_route_gate.owner(scratch_base).is_none();
 
         let log = unique_cleanup_log("exec-dethread-child-first-prune");
         fs::write(
             &log,
             format!(
-                "root={root}\ndeferred_sibling={deferred_sibling}\npruned={pruned}\nactive_removed={active_removed}\ntombstone_removed={tombstone_removed}\ndeferred_stop_removed={deferred_stop_removed}\nprocess_identity_retained={process_identity_retained}\n"
+                "root={root}\ndeferred_sibling={deferred_sibling}\npruned={pruned}\ngrants={grants:?}\nactive_removed={active_removed}\ntombstone_removed={tombstone_removed}\ndeferred_stop_removed={deferred_stop_removed}\nprocess_identity_retained={process_identity_retained}\nscratch_owner_removed={scratch_owner_removed}\n"
             ),
         )
         .expect("write exec de-thread prune log");
@@ -2187,7 +2643,9 @@ mod cleanup_tests {
             active_removed
                 && tombstone_removed
                 && deferred_stop_removed
-                && process_identity_retained,
+                && process_identity_retained
+                && scratch_owner_removed
+                && grants.is_empty(),
             "exec de-threading retained stale sibling state or lost the surviving process identity; log={}",
             log.display()
         );
@@ -2205,7 +2663,7 @@ mod cleanup_tests {
             ExecSupervisor::spawn(&target, &argv, &[]).expect("spawn exec recovery fixture");
         let root = Pid::from_raw(supervisor.root_pid());
 
-        supervisor.forget_tracee(root, TraceeDeparture::Vanished);
+        let _ = supervisor.forget_tracee(root, TraceeDeparture::Vanished);
         let identity_retired =
             supervisor.retired_processes.iter().any(|process| process.tgid == root);
         supervisor.ensure_event_tracee(root).expect("restore known ptrace event task");
@@ -2250,7 +2708,7 @@ mod cleanup_tests {
         let root_path = PathBuf::from(format!("/proc/{root}"));
         supervisor.pending_tracees.insert(root, root);
 
-        supervisor.forget_tracee(root, TraceeDeparture::Vanished);
+        let _ = supervisor.forget_tracee(root, TraceeDeparture::Vanished);
         let task_removed = !supervisor.has_tracees();
         let pending_removed = !supervisor.pending_tracees.contains_key(&root);
         let pidfd_removed = !supervisor.process_pidfds.contains_key(&root);
