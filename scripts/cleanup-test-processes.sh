@@ -54,18 +54,28 @@ proc_source() {
     done <"/proc/$pid/status" 2>/dev/null || true
     [[ -n "$ppid" ]] || continue
 
-    if ! args="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)"; then
+    # Keep one physical output line per process. Arguments may legally contain
+    # newlines, tabs, or carriage returns; passing those through would let one
+    # process inject a second apparent PID into the scanner's line protocol.
+    if ! args="$(tr '\000\n\r\t' '    ' <"/proc/$pid/cmdline" 2>/dev/null)"; then
       continue
     fi
     args=${args% }
     [[ -n "$args" ]] || continue
-    printf '%s %s %s\n' "$pid" "$ppid" "$args"
+
+    # Mark kernel-derived rows so daemon ownership can be revalidated from the
+    # current NUL-delimited argv and environment immediately before signalling.
+    printf '%s %s AH_TEST_CLEANUP_PROC_SOURCE=1 %s\n' "$pid" "$ppid" "$args"
   done
 }
 
 ps_source() {
   if [[ -n "${AH_TEST_CLEANUP_PS_FIXTURE:-}" ]]; then
-    cat "$AH_TEST_CLEANUP_PS_FIXTURE"
+    if [[ -x "$AH_TEST_CLEANUP_PS_FIXTURE" ]]; then
+      "$AH_TEST_CLEANUP_PS_FIXTURE"
+    else
+      cat "$AH_TEST_CLEANUP_PS_FIXTURE"
+    fi
   elif [[ -d /proc/self ]]; then
     proc_source
   else
@@ -73,22 +83,289 @@ ps_source() {
   fi
 }
 
+test_namespace_for_value() {
+  local value="$1" prefix remainder run_component
+  [[ "$value" == /* ]] || return 1
+  case "/$value/" in
+  *"/../"* | *"/./"*) return 1 ;;
+  esac
+  [[ "$value" == *"/.aht-${repo_hash}/run-"* ]] || return 1
+  prefix=${value%%"/.aht-${repo_hash}/run-"*}
+  remainder=${value#*"/.aht-${repo_hash}/run-"}
+  [[ "$remainder" == */* ]] || return 1
+  run_component=${remainder%%/*}
+  [[ -n "$run_component" ]] || return 1
+  printf '%s/.aht-%s/run-%s\n' "$prefix" "$repo_hash" "$run_component"
+}
+
+count_exact_option() {
+  local remainder=" $1 " needle=" $2 " count=0
+  while [[ "$remainder" == *"$needle"* ]]; do
+    remainder=${remainder#*"$needle"}
+    count=$((count + 1))
+  done
+  printf '%s\n' "$count"
+}
+
+has_daemon_root_prefix() {
+  local args="$1" executable="$2" prefix root_args cursor
+  local tokens=()
+  prefix=${args%%" daemon serve --daemon-child"*}
+  [[ "$prefix" != "$args" ]] || return 1
+  root_args=${prefix#"$executable"}
+  [[ "$root_args" != "$prefix" ]] || return 1
+
+  # Unlike /proc, ps does not preserve argv boundaries. Tokenize only the
+  # pre-subcommand prefix and fail closed when a value containing whitespace is
+  # ambiguous. Ownership paths after the subcommand retain their full spelling.
+  read -r -a tokens <<<"$root_args"
+  cursor=0
+  while [[ "$cursor" -lt "${#tokens[@]}" ]]; do
+    case "${tokens[cursor]}" in
+    --non-interactive | --json)
+      cursor=$((cursor + 1))
+      ;;
+    --config | --log-level | --log-format | --log-dir | --log-file | --repo | --fs-snapshots | --static-syscall-interception-method | --ah-lib | --ah-lib-overlay)
+      [[ $((cursor + 1)) -lt ${#tokens[@]} ]] || return 1
+      cursor=$((cursor + 2))
+      ;;
+    --config=* | --log-level=* | --log-format=* | --log-dir=* | --log-file=* | --repo=* | --fs-snapshots=* | --static-syscall-interception-method=* | --ah-lib=* | --ah-lib-overlay=*)
+      cursor=$((cursor + 1))
+      ;;
+    --experimental-features)
+      cursor=$((cursor + 1))
+      [[ "$cursor" -lt "${#tokens[@]}" ]] || return 1
+      while [[ "$cursor" -lt "${#tokens[@]}" && "${tokens[cursor]}" != --* ]]; do
+        cursor=$((cursor + 1))
+      done
+      ;;
+    --experimental-features=*)
+      cursor=$((cursor + 1))
+      ;;
+    *) return 1 ;;
+    esac
+  done
+}
+
+option_test_namespace() {
+  local args="$1" option="$2" value
+  [[ "$args" == *" $option "* ]] || return 1
+  value=${args#*" $option "}
+  value=${value%% --*}
+  test_namespace_for_value "$value"
+}
+
+is_owned_daemon_child() {
+  local args="$1" executable pid_count control_count task_manager_count recordings_count no_recording_count
+  executable=${args%% *}
+  [[ "$executable" == "ah" || "$executable" == */ah ]] || return 1
+  if [[ "$args" != *" daemon serve --daemon-child" &&
+    "$args" != *" daemon serve --daemon-child "* ]]; then
+    return 1
+  fi
+  has_daemon_root_prefix "$args" "$executable" || return 1
+
+  # The flattened macOS fallback cannot safely reconcile mixed `--opt value`
+  # and `--opt=value` spellings. Fail closed instead of overlooking an option
+  # that may redirect the live daemon outside the test namespace.
+  if [[ "$args" == *" --pid-file="* || "$args" == *" --control-sock="* ||
+    "$args" == *" --task-manager-sock="* || "$args" == *" --recordings-dir="* ]]; then
+    return 1
+  fi
+
+  pid_count=$(count_exact_option "$args" "--pid-file")
+  control_count=$(count_exact_option "$args" "--control-sock")
+  task_manager_count=$(count_exact_option "$args" "--task-manager-sock")
+  recordings_count=$(count_exact_option "$args" "--recordings-dir")
+  no_recording_count=$(count_exact_option "$args" "--no-recording")
+  [[ "$pid_count" == "1" && "$control_count" == "1" ]] || return 1
+  [[ "$task_manager_count" -le 1 && "$recordings_count" -le 1 && "$no_recording_count" -le 1 ]] || return 1
+  if [[ "$no_recording_count" == "1" &&
+    ("$task_manager_count" != "0" || "$recordings_count" != "0") ]]; then
+    return 1
+  fi
+
+  # A cached binary is shared by every worktree and can also be a developer's
+  # active daemon. Require a complete tuple rooted in one exact test run;
+  # mixing paths from several runs is not proof of ownership. This parser is
+  # used for macOS ps output and test fixtures; Linux uses the exact argv parser
+  # below and additionally verifies the inherited worktree environment.
+  local pid_namespace control_namespace option_namespace recording_owned=0
+  pid_namespace="$(option_test_namespace "$args" "--pid-file")" || return 1
+  control_namespace="$(option_test_namespace "$args" "--control-sock")" || return 1
+  [[ "$pid_namespace" == "$control_namespace" ]] || return 1
+
+  if [[ "$args" == *" --task-manager-sock "* ]]; then
+    option_namespace="$(option_test_namespace "$args" "--task-manager-sock")" || return 1
+    [[ "$option_namespace" == "$pid_namespace" ]] || return 1
+    recording_owned=1
+  fi
+  if [[ "$args" == *" --recordings-dir "* ]]; then
+    option_namespace="$(option_test_namespace "$args" "--recordings-dir")" || return 1
+    [[ "$option_namespace" == "$pid_namespace" ]] || return 1
+    recording_owned=1
+  fi
+  if [[ "$args" == *" --no-recording" || "$args" == *" --no-recording "* ]]; then
+    recording_owned=1
+  fi
+  [[ "$recording_owned" == "1" ]] || return 1
+}
+
+is_owned_proc_daemon_child() {
+  local pid="$1" arg env_entry executable
+  local argv=()
+  while IFS= read -r -d '' arg; do
+    argv+=("$arg")
+  done <"/proc/$pid/cmdline" 2>/dev/null || return 1
+  [[ "${#argv[@]}" -gt 0 ]] || return 1
+
+  executable=${argv[0]}
+  [[ "$executable" == "ah" || "$executable" == */ah ]] || return 1
+
+  local daemon_index=-1 index
+  for ((index = 0; index + 2 < ${#argv[@]}; index++)); do
+    if [[ "${argv[index]}" == "daemon" && "${argv[index + 1]}" == "serve" &&
+      "${argv[index + 2]}" == "--daemon-child" ]]; then
+      daemon_index=$index
+      break
+    fi
+  done
+  [[ "$daemon_index" -ge 1 ]] || return 1
+
+  # Prove that `daemon` is the root subcommand, not three positional values in
+  # an unrelated command. Only root-level options accepted by ah may precede it.
+  local cursor=1
+  while [[ "$cursor" -lt "$daemon_index" ]]; do
+    case "${argv[cursor]}" in
+    --self-digest | --non-interactive | --json)
+      cursor=$((cursor + 1))
+      ;;
+    --config | --log-level | --log-format | --log-dir | --log-file | --repo | --fs-snapshots | --static-syscall-interception-method | --ah-lib | --ah-lib-overlay)
+      [[ $((cursor + 1)) -lt "$daemon_index" ]] || return 1
+      cursor=$((cursor + 2))
+      ;;
+    --config=* | --log-level=* | --log-format=* | --log-dir=* | --log-file=* | --repo=* | --fs-snapshots=* | --static-syscall-interception-method=* | --ah-lib=* | --ah-lib-overlay=*)
+      cursor=$((cursor + 1))
+      ;;
+    --experimental-features)
+      cursor=$((cursor + 1))
+      [[ "$cursor" -lt "$daemon_index" ]] || return 1
+      while [[ "$cursor" -lt "$daemon_index" && "${argv[cursor]}" != --* ]]; do
+        cursor=$((cursor + 1))
+      done
+      ;;
+    --experimental-features=*)
+      cursor=$((cursor + 1))
+      ;;
+    *) return 1 ;;
+    esac
+  done
+  [[ "$cursor" == "$daemon_index" ]] || return 1
+
+  local pid_namespace="" control_namespace="" option_namespace recording_owned=0
+  local pid_count=0 control_count=0 task_manager_count=0 recordings_count=0 no_recording_count=0
+  for ((index = daemon_index + 3; index < ${#argv[@]}; index++)); do
+    case "${argv[index]}" in
+    --pid-file=* | --control-sock=* | --task-manager-sock=* | --recordings-dir=*)
+      return 1
+      ;;
+    --pid-file | --control-sock | --task-manager-sock | --recordings-dir)
+      [[ $((index + 1)) -lt ${#argv[@]} ]] || return 1
+      arg=${argv[index]}
+      index=$((index + 1))
+      option_namespace="$(test_namespace_for_value "${argv[index]}")" || return 1
+      case "$arg" in
+      --pid-file)
+        pid_count=$((pid_count + 1))
+        pid_namespace=$option_namespace
+        ;;
+      --control-sock)
+        control_count=$((control_count + 1))
+        control_namespace=$option_namespace
+        ;;
+      --task-manager-sock | --recordings-dir)
+        if [[ "$arg" == "--task-manager-sock" ]]; then
+          task_manager_count=$((task_manager_count + 1))
+        else
+          recordings_count=$((recordings_count + 1))
+        fi
+        if [[ -n "$pid_namespace" && "$option_namespace" != "$pid_namespace" ]]; then
+          return 1
+        fi
+        recording_owned=1
+        ;;
+      esac
+      ;;
+    --no-recording)
+      no_recording_count=$((no_recording_count + 1))
+      recording_owned=1
+      ;;
+    --)
+      return 1
+      ;;
+    esac
+  done
+
+  [[ "$pid_count" == "1" && "$control_count" == "1" ]] || return 1
+  [[ "$task_manager_count" -le 1 && "$recordings_count" -le 1 && "$no_recording_count" -le 1 ]] || return 1
+  if [[ "$no_recording_count" == "1" &&
+    ("$task_manager_count" != "0" || "$recordings_count" != "0") ]]; then
+    return 1
+  fi
+  [[ -n "$pid_namespace" && "$pid_namespace" == "$control_namespace" ]] || return 1
+
+  # Recording options can precede --pid-file, so validate their namespaces in
+  # a second exact-token pass once the canonical run namespace is known.
+  for ((index = daemon_index + 3; index < ${#argv[@]}; index++)); do
+    case "${argv[index]}" in
+    --task-manager-sock | --recordings-dir)
+      [[ $((index + 1)) -lt ${#argv[@]} ]] || return 1
+      index=$((index + 1))
+      option_namespace="$(test_namespace_for_value "${argv[index]}")" || return 1
+      [[ "$option_namespace" == "$pid_namespace" ]] || return 1
+      ;;
+    esac
+  done
+  [[ "$recording_owned" == "1" ]] || return 1
+
+  while IFS= read -r -d '' env_entry; do
+    if [[ "$env_entry" == "AH_TEST_WORKTREE_ROOT=$repo_root" ]]; then
+      return 0
+    fi
+  done <"/proc/$pid/environ" 2>/dev/null || true
+  return 1
+}
+
 collect_test_pids() {
-  local pid ppid args socket_path socket_dir
+  local pid ppid args socket_path socket_dir proc_source_row
   while read -r pid ppid args; do
     [[ -z "${pid:-}" ]] && continue
+    [[ "$pid" =~ ^[0-9]+$ && "$ppid" =~ ^[0-9]+$ ]] || continue
+    ((10#$pid > 1)) || continue
     [[ "$pid" == "$$" ]] && continue
+
+    proc_source_row=0
+    if [[ "$args" == AH_TEST_CLEANUP_PROC_SOURCE=1\ * ]]; then
+      proc_source_row=1
+      args=${args#* }
+    fi
 
     if [[ "$args" == *"$repo_root"* && "$args" == *"llm-api-proxy test-server"* ]]; then
       printf '%s\n' "$pid"
       continue
     fi
 
-    if [[ "$args" == "$repo_root"/target/*"/ah "* && "$args" == *" daemon serve "* ]]; then
+    if [[ "$proc_source_row" == "1" ]] && is_owned_proc_daemon_child "$pid"; then
+      printf '%s\n' "$pid"
+      continue
+    fi
+    if [[ "$proc_source_row" == "0" ]] && is_owned_daemon_child "$args"; then
       printf '%s\n' "$pid"
       continue
     fi
 
+    # Quoted literal segments are intentionally interleaved with glob segments.
+    # shellcheck disable=SC2027
     if [[ "$args" == "$repo_root"/target/*"/ah --log-file "$repo_root"/target/test-logs/"*" server start "* ]]; then
       printf '%s\n' "$pid"
       continue
@@ -171,28 +448,91 @@ collect_test_pids() {
   done < <(ps_source)
 }
 
-kill_test_pids() {
-  local pids=("$@")
-  if [[ "${#pids[@]}" -eq 0 ]]; then
+collect_unique_test_pids() {
+  collect_test_pids | sort -n | uniq
+}
+
+intersect_pids() {
+  local candidate_list=" $1 " allowed
+  shift
+  for allowed in "$@"; do
+    if [[ "$candidate_list" == *" $allowed "* ]]; then
+      printf '%s\n' "$allowed"
+    fi
+  done
+}
+
+revalidate_test_pids() {
+  local requested=("$@") current=()
+  mapfile -t current < <(collect_unique_test_pids)
+  if [[ "${#current[@]}" -eq 0 || "${#requested[@]}" -eq 0 ]]; then
     return 0
   fi
+  intersect_pids "${current[*]}" "${requested[@]}"
+}
 
-  echo "Cleaning stale Agent Harbor test processes during ${phase}: ${pids[*]}" >&2
-  if [[ "${AH_TEST_CLEANUP_DRY_RUN:-0}" == "1" ]]; then
-    return 0
+send_signal() {
+  local signal="$1"
+  shift
+  [[ "$#" -gt 0 ]] || return 0
+  if [[ -n "${AH_TEST_CLEANUP_SIGNAL_HOOK:-}" ]]; then
+    "$AH_TEST_CLEANUP_SIGNAL_HOOK" "$signal" "$@"
+  else
+    kill "-$signal" "$@" 2>/dev/null || true
+  fi
+}
+
+cleanup_test_processes_bounded() {
+  local max_generations="${AH_TEST_CLEANUP_MAX_GENERATIONS:-8}"
+  local term_grace="${AH_TEST_CLEANUP_TERM_GRACE_SECONDS:-0.3}"
+  local settle="${AH_TEST_CLEANUP_SETTLE_SECONDS:-0.05}"
+  local required_empty_scans=2
+  [[ "$phase" == "exit" ]] && required_empty_scans=3
+
+  if [[ ! "$max_generations" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: AH_TEST_CLEANUP_MAX_GENERATIONS must be a positive integer" >&2
+    return 2
   fi
 
-  kill "${pids[@]}" 2>/dev/null || true
-  sleep 0.3
+  local generation=0 empty_scans=0
+  local candidates=() term_targets=() after_term=() survivors=() kill_targets=() remaining=()
+  while [[ "$generation" -lt "$max_generations" ]]; do
+    mapfile -t candidates < <(collect_unique_test_pids)
+    if [[ "${#candidates[@]}" -eq 0 ]]; then
+      empty_scans=$((empty_scans + 1))
+      if [[ "$empty_scans" -ge "$required_empty_scans" ]]; then
+        return 0
+      fi
+      sleep "$settle"
+      continue
+    fi
 
-  local survivors=()
-  local live
-  while read -r live; do
-    [[ -n "$live" ]] && survivors+=("$live")
-  done < <(collect_test_pids)
+    empty_scans=0
+    generation=$((generation + 1))
+    echo "Cleaning stale Agent Harbor test processes during ${phase}: ${candidates[*]}" >&2
+    if [[ "${AH_TEST_CLEANUP_DRY_RUN:-0}" == "1" ]]; then
+      return 0
+    fi
 
-  if [[ "${#survivors[@]}" -gt 0 ]]; then
-    kill -9 "${survivors[@]}" 2>/dev/null || true
+    # Re-read ownership immediately before every signal. A PID from the first
+    # scan may have exited and been reused by an unrelated process meanwhile.
+    mapfile -t term_targets < <(revalidate_test_pids "${candidates[@]}")
+    send_signal TERM "${term_targets[@]}"
+    sleep "$term_grace"
+
+    # Only escalate members of the generation that received TERM. A child that
+    # appeared during the grace period receives its own TERM on the next pass.
+    mapfile -t after_term < <(collect_unique_test_pids)
+    mapfile -t survivors < <(intersect_pids "${after_term[*]}" "${term_targets[@]}")
+    mapfile -t kill_targets < <(revalidate_test_pids "${survivors[@]}")
+    send_signal KILL "${kill_targets[@]}"
+    sleep "$settle"
+  done
+
+  mapfile -t remaining < <(collect_unique_test_pids)
+  if [[ "${#remaining[@]}" -gt 0 ]]; then
+    echo "ERROR: Agent Harbor test processes survived ${max_generations} cleanup generations during ${phase}: ${remaining[*]}" >&2
+    return 1
   fi
 }
 
@@ -232,6 +572,8 @@ cleanup_windows_worktree_binaries() {
   local win_root
   win_root="$(cygpath -w "$repo_root" 2>/dev/null || printf '%s' "$repo_root")"
 
+  # The single-quoted program is PowerShell source; Bash must not expand it.
+  # shellcheck disable=SC2016
   AH_CLEANUP_WIN_ROOT="$win_root" powershell.exe -NoProfile -NonInteractive \
     -Command '
       $root = $env:AH_CLEANUP_WIN_ROOT
@@ -250,8 +592,7 @@ cleanup_windows_worktree_binaries() {
     ' >/dev/null 2>&1 || true
 }
 
-mapfile -t pids < <(collect_test_pids | sort -n | uniq)
-kill_test_pids "${pids[@]}"
+cleanup_test_processes_bounded
 cleanup_windows_worktree_binaries
 
 if [[ "${AH_TEST_CLEANUP_DRY_RUN:-0}" != "1" ]]; then

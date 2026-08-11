@@ -2642,6 +2642,790 @@ fn cleanup_test_processes_matches_worktree_temp_processes() {
 
 #[cfg(unix)]
 #[test]
+fn cleanup_test_processes_matches_cached_target_detached_daemons_conservatively() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create temp root");
+    let hash = worktree_hash(&root);
+    let fixture = temp.path().join("cached-target-ps.txt");
+    let cached_ah = "/home/test/.cache/ah/cargo-target/cache-key/debug/ah";
+    let nested_test_home = format!(
+        "/home/test/Agent Harbor [ci]/.agent-harbor/agents/codex/nested+[fixture]/.aht-{hash}/run-456"
+    );
+    let process_list = format!(
+        "\
+1101 1 {cached_ah} --log-file /home/test/.aht-{hash}/run-123/ah-home/daemon.log daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-123/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-123/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-123/sockets/task-manager.sock
+1102 1 {cached_ah} daemon serve --daemon-child --pid-file {nested_test_home}/ah-home/server.pid --control-sock {nested_test_home}/agentharbor/daemon.sock --task-manager-sock {nested_test_home}/sockets/task-manager.sock
+1103 1 {cached_ah} daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-789/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-789/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-789/sockets/task-manager.sock
+1104 1 {cached_ah} daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-no-recording/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-no-recording/agentharbor/daemon.sock --no-recording
+2101 1 {cached_ah} daemon serve --daemon-child --pid-file /home/test/.local/state/agent-harbor/server.pid --control-sock /run/user/1000/agentharbor/daemon.sock --task-manager-sock /run/user/1000/agentharbor/task-manager.sock
+2102 1 {cached_ah} server start --pid-file /home/test/.aht-{hash}/run-123/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-123/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-123/sockets/task-manager.sock
+2103 1 /home/test/sibling-worktree/target/debug/ah daemon serve --daemon-child --pid-file /home/test/.aht-deadbeef/run-123/ah-home/server.pid --control-sock /home/test/.aht-deadbeef/run-123/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-deadbeef/run-123/sockets/task-manager.sock
+2104 1 {cached_ah} daemon serve --daemon-child --pid-file /home/test/.aht-deadbeef/run-123/ah-home/server.pid --control-sock /home/test/.aht-deadbeef/run-123/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-deadbeef/run-123/sockets/task-manager.sock
+2105 1 {cached_ah} daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-123/ah-home/server.pid --control-sock /run/user/1000/agentharbor/developer.sock --task-manager-sock /run/user/1000/agentharbor/task-manager.sock
+2106 1 {cached_ah} daemon serve --daemon-child
+2107 1 {root}/target/debug/ah daemon serve --daemon-child --pid-file /home/test/.local/state/agent-harbor/server.pid --control-sock /run/user/1000/agentharbor/daemon.sock --task-manager-sock /run/user/1000/agentharbor/task-manager.sock
+2108 1 {cached_ah} daemon serve --daemon-childish --pid-file /home/test/.aht-{hash}/run-123/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-123/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-123/sockets/task-manager.sock
+2109 1 {cached_ah} daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-123/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-123/agentharbor/daemon.sock --no-recording-extra
+2110 1 {cached_ah} daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-spoofed/ah-home/server.pid --control-sock /run/user/1000/agentharbor/developer.sock --task-manager-sock /run/user/1000/agentharbor/task-manager.sock AH_TEST_CLEANUP_ENV_WORKTREE_MATCH={hash}
+2111 1 {cached_ah} daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-one/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-two/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-three/sockets/task-manager.sock
+2112 1 {cached_ah} --log-file /home/test/.aht-{hash}/run-ask/ask.log ask daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-ask/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-ask/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-ask/sockets/task-manager.sock
+2113 1 {cached_ah} daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-escape/../../developer/server.pid --control-sock /home/test/.aht-{hash}/run-escape/../../developer/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-escape/../../developer/task-manager.sock
+2114 1 {cached_ah} daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-duplicate/ah-home/server.pid --pid-file /home/test/.local/state/agent-harbor/server.pid --control-sock /home/test/.aht-{hash}/run-duplicate/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-duplicate/sockets/task-manager.sock
+2115 1 {cached_ah} daemon serve --daemon-child --pid-file=/home/test/.local/state/agent-harbor/server.pid --pid-file /home/test/.aht-{hash}/run-equals/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-equals/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-equals/sockets/task-manager.sock
+",
+        root = root.display()
+    );
+    fs::write(&fixture, process_list).expect("write cached-target process fixture");
+
+    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+        .arg("cached-target-regression")
+        .env("AH_TEST_WORKTREE_ROOT", &root)
+        .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
+        .env("AH_TEST_CLEANUP_DRY_RUN", "1")
+        .output()
+        .expect("run cleanup-test-processes dry run");
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-cached-target",
+        format!(
+            "fixture={}\nstatus={}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            fixture.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "cleanup-test-processes.sh failed: status={} stdout={} stderr={}; {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        test_log_context(&log)
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "Cleaning stale Agent Harbor test processes during cached-target-regression: 1101 1102 1103 1104"
+        ),
+        "dry run must claim every detached cached-target daemon owned by this worktree; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+    for preserved_pid in 2101..=2115 {
+        assert!(
+            !stderr.contains(&preserved_pid.to_string()),
+            "dry run must preserve developer/current-server/sibling/incomplete candidates; pid={preserved_pid} stderr={stderr}; {}",
+            test_log_context(&log)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cleanup_candidate_pids(stderr: &str, phase: &str) -> Result<BTreeSet<u32>, String> {
+    let prefix = format!("Cleaning stale Agent Harbor test processes during {phase}: ");
+    let mut candidate_lists = stderr.lines().filter_map(|line| line.strip_prefix(&prefix));
+    let candidate_list = candidate_lists
+        .next()
+        .ok_or_else(|| format!("missing cleanup candidate line for phase {phase:?}"))?;
+    if candidate_lists.next().is_some() {
+        return Err(format!(
+            "multiple cleanup candidate lines found for phase {phase:?}"
+        ));
+    }
+
+    let mut candidates = BTreeSet::new();
+    for token in candidate_list.split_ascii_whitespace() {
+        if !token.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(format!(
+                "non-decimal cleanup candidate {token:?} for phase {phase:?}"
+            ));
+        }
+        let pid = token.parse::<u32>().map_err(|error| {
+            format!("invalid cleanup candidate {token:?} for phase {phase:?}: {error}")
+        })?;
+        if pid <= 1 {
+            return Err(format!(
+                "unsafe cleanup candidate PID {pid} for phase {phase:?}"
+            ));
+        }
+        if !candidates.insert(pid) {
+            return Err(format!(
+                "duplicate cleanup candidate PID {pid} for phase {phase:?}"
+            ));
+        }
+    }
+    if candidates.is_empty() {
+        return Err(format!("empty cleanup candidate list for phase {phase:?}"));
+    }
+    Ok(candidates)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create live argv fixture root");
+    // Use a private ownership namespace so concurrently running real wrappers
+    // cannot reap the deliberately daemon-shaped fixture.
+    let ownership_root = temp.path().join("isolated worktree with spaces");
+    fs::create_dir(&ownership_root).expect("create isolated worktree root");
+    let hash = worktree_hash(&ownership_root);
+    let fixture_source = temp.path().join("argv-fixture.c");
+    let fake_ah = temp.path().join("ah");
+    fs::write(
+        &fixture_source,
+        "#include <unistd.h>\nint main(void) { for (;;) pause(); }\n",
+    )
+    .expect("write live argv fixture source");
+    let compile_output = Command::new("cc")
+        .arg(&fixture_source)
+        .arg("-o")
+        .arg(&fake_ah)
+        .output()
+        .expect("compile live argv fixture");
+    assert!(
+        compile_output.status.success(),
+        "live argv fixture compilation failed: status={} stdout={} stderr={}",
+        compile_output.status,
+        String::from_utf8_lossy(&compile_output.stdout),
+        String::from_utf8_lossy(&compile_output.stderr)
+    );
+
+    let run_root =
+        format!("/home/test/path with spaces\tand-tab\nwith-newline/.aht-{hash}/run-live-argv");
+    let daemon_args = [
+        "--log-file".to_owned(),
+        format!("{run_root}/ah-home/daemon.log"),
+        "daemon".to_owned(),
+        "serve".to_owned(),
+        "--daemon-child".to_owned(),
+        "--control-sock".to_owned(),
+        format!("{run_root}/agentharbor/daemon.sock"),
+        "--task-manager-sock".to_owned(),
+        format!("{run_root}/sockets/task-manager.sock"),
+        "--pid-file".to_owned(),
+        format!("{run_root}/ah-home/server.pid"),
+    ];
+    // Keep another valid candidate alive so the primary fixture is not first
+    // in the script's sorted PID list. Full-suite concurrency exposed that the
+    // assertion must not depend on candidate ordering.
+    let mut concurrent_owned = Command::new(&fake_ah)
+        .args(&daemon_args)
+        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn concurrent exact daemon-child fixture");
+    let mut owned = Command::new(&fake_ah)
+        .args(&daemon_args)
+        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn exact daemon-child fixture");
+
+    // This non-daemon command contains an exact daemon-shaped token window.
+    // Ownership still depends on `daemon` being the root subcommand.
+    let deceptive_args = [
+        "ask".to_owned(),
+        "daemon".to_owned(),
+        "serve".to_owned(),
+        "--daemon-child".to_owned(),
+        "--pid-file".to_owned(),
+        format!("{run_root}/ah-home/server.pid"),
+        "--control-sock".to_owned(),
+        format!("{run_root}/agentharbor/daemon.sock"),
+        "--task-manager-sock".to_owned(),
+        format!("{run_root}/sockets/task-manager.sock"),
+    ];
+    let mut deceptive = Command::new(&fake_ah)
+        .args(&deceptive_args)
+        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn deceptive non-daemon fixture");
+
+    let mut missing_environment = Command::new(&fake_ah)
+        .args(&daemon_args)
+        .env_remove("AH_TEST_WORKTREE_ROOT")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn daemon fixture without worktree environment");
+
+    let deceptive_root_option_args = [
+        "--experimental-features".to_owned(),
+        "daemon".to_owned(),
+        "serve".to_owned(),
+        "--daemon-child".to_owned(),
+        "--pid-file".to_owned(),
+        format!("{run_root}/ah-home/server.pid"),
+        "--control-sock".to_owned(),
+        format!("{run_root}/agentharbor/daemon.sock"),
+        "--task-manager-sock".to_owned(),
+        format!("{run_root}/sockets/task-manager.sock"),
+    ];
+    let mut deceptive_root_option = Command::new(&fake_ah)
+        .args(&deceptive_root_option_args)
+        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn daemon-shaped root-option fixture");
+
+    let ambiguous_equals_args = [
+        "daemon".to_owned(),
+        "serve".to_owned(),
+        "--daemon-child".to_owned(),
+        "--pid-file=/home/test/.local/state/agent-harbor/server.pid".to_owned(),
+        "--pid-file".to_owned(),
+        format!("{run_root}/ah-home/server.pid"),
+        "--control-sock".to_owned(),
+        format!("{run_root}/agentharbor/daemon.sock"),
+        "--task-manager-sock".to_owned(),
+        format!("{run_root}/sockets/task-manager.sock"),
+    ];
+    let mut ambiguous_equals = Command::new(&fake_ah)
+        .args(&ambiguous_equals_args)
+        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn ambiguous equals-option fixture");
+
+    let escaped_run_root = format!("/home/test/.aht-{hash}/run-escape/../../developer");
+    let malformed_args = [
+        "daemon".to_owned(),
+        "serve".to_owned(),
+        "--daemon-child".to_owned(),
+        "--pid-file".to_owned(),
+        format!("{escaped_run_root}/server.pid"),
+        "--control-sock".to_owned(),
+        format!("{escaped_run_root}/daemon.sock"),
+        "--task-manager-sock".to_owned(),
+        format!("{escaped_run_root}/task-manager.sock"),
+    ];
+    let mut malformed = Command::new(&fake_ah)
+        .args(&malformed_args)
+        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn malformed daemon-path fixture");
+
+    std::thread::sleep(Duration::from_millis(50));
+    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+        .arg("live-argv-regression")
+        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
+        .env_remove("AH_TEST_CLEANUP_PS_FIXTURE")
+        .env("AH_TEST_CLEANUP_DRY_RUN", "1")
+        .output()
+        .expect("run live argv cleanup scan");
+
+    let concurrent_owned_pid = concurrent_owned.id();
+    let owned_pid = owned.id();
+    let deceptive_pid = deceptive.id();
+    let missing_environment_pid = missing_environment.id();
+    let deceptive_root_option_pid = deceptive_root_option.id();
+    let ambiguous_equals_pid = ambiguous_equals.id();
+    let malformed_pid = malformed.id();
+    for child in [
+        &mut concurrent_owned,
+        &mut owned,
+        &mut deceptive,
+        &mut missing_environment,
+        &mut deceptive_root_option,
+        &mut ambiguous_equals,
+        &mut malformed,
+    ] {
+        child.kill().expect("terminate live argv fixture");
+        child.wait().expect("reap live argv fixture");
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-live-argv",
+        format!(
+            "status={}\nconcurrent_owned_pid={concurrent_owned_pid}\nowned_pid={owned_pid}\ndeceptive_pid={deceptive_pid}\nmissing_environment_pid={missing_environment_pid}\ndeceptive_root_option_pid={deceptive_root_option_pid}\nambiguous_equals_pid={ambiguous_equals_pid}\nmalformed_pid={malformed_pid}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            stderr
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "live argv cleanup scan failed: status={}; {}",
+        output.status,
+        test_log_context(&log)
+    );
+    let candidates = parse_cleanup_candidate_pids(&stderr, "live-argv-regression")
+        .unwrap_or_else(|error| panic!("{error}; stderr={stderr}; {}", test_log_context(&log)));
+    assert!(
+        candidates.contains(&concurrent_owned_pid),
+        "the concurrent exact daemon child must be selected; candidates={candidates:?}; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        candidates.contains(&owned_pid),
+        "the exact daemon child must be selected; candidates={candidates:?}; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !candidates.contains(&deceptive_pid),
+        "flattened daemon-shaped text must not select a non-daemon command; candidates={candidates:?}; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !candidates.contains(&missing_environment_pid),
+        "Linux ownership requires exact worktree environment evidence; candidates={candidates:?}; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !candidates.contains(&deceptive_root_option_pid),
+        "a daemon-shaped root-option value must not become the root subcommand; candidates={candidates:?}; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !candidates.contains(&ambiguous_equals_pid),
+        "mixed option spellings must fail closed instead of hiding an out-of-namespace value; candidates={candidates:?}; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !candidates.contains(&malformed_pid),
+        "lexically escaping a test run must not prove test ownership; candidates={candidates:?}; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_test_processes_catches_a_child_appearing_after_an_empty_scan() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create late-child fixture root");
+    let hash = worktree_hash(&root);
+    let fixture = temp.path().join("late-child-ps-fixture.sh");
+    let signal_hook = temp.path().join("signal-hook.sh");
+    let scan_count = temp.path().join("scan-count");
+    let signal_log = temp.path().join("signals.log");
+    fs::write(&scan_count, "0\n").expect("write initial scan count");
+    fs::write(
+        &fixture,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+count=$(cat "$AH_TEST_CLEANUP_SCAN_COUNT")
+count=$((count + 1))
+printf '%s\n' "$count" >"$AH_TEST_CLEANUP_SCAN_COUNT"
+if [[ "$count" -ge 2 && "$count" -le 3 ]]; then
+  printf '3201 1 /cache/debug/ah daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-late/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-late/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-late/sockets/task-manager.sock\n'
+fi
+"#
+        ),
+    )
+    .expect("write late-child process fixture");
+    fs::write(
+        &signal_hook,
+        "#!/usr/bin/env bash\nprintf '%s %s\\n' \"$1\" \"$2\" >>\"$AH_TEST_CLEANUP_SIGNAL_LOG\"\n",
+    )
+    .expect("write late-child signal hook");
+    for executable in [&fixture, &signal_hook] {
+        let mut permissions = fs::metadata(executable).expect("stat fixture script").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).expect("make fixture script executable");
+    }
+
+    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+        .arg("startup")
+        .env("AH_TEST_WORKTREE_ROOT", &root)
+        .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
+        .env("AH_TEST_CLEANUP_SCAN_COUNT", &scan_count)
+        .env("AH_TEST_CLEANUP_SIGNAL_HOOK", &signal_hook)
+        .env("AH_TEST_CLEANUP_SIGNAL_LOG", &signal_log)
+        .env("AH_TEST_CLEANUP_TERM_GRACE_SECONDS", "0")
+        .env("AH_TEST_CLEANUP_SETTLE_SECONDS", "0")
+        .env_remove("AH_TEST_CLEANUP_DRY_RUN")
+        .output()
+        .expect("run first-scan late-child cleanup fixture");
+    let signals = fs::read_to_string(&signal_log).unwrap_or_default();
+    let scans = fs::read_to_string(&scan_count).unwrap_or_default();
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-first-scan-late-child",
+        format!(
+            "fixture={}\nstatus={}\nscans={scans:?}\nsignals={signals:?}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            fixture.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "cleanup failed to collect a first-scan late child: status={} scans={scans:?} signals={signals:?}; {}",
+        output.status,
+        test_log_context(&log)
+    );
+    assert_eq!(
+        signals,
+        "TERM 3201\n",
+        "the late child must receive TERM and must not receive KILL after exiting; {}",
+        test_log_context(&log)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_test_processes_recollects_late_children_and_escalates_owned_survivors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create cleanup lifecycle fixture root");
+    let hash = worktree_hash(&root);
+    let fixture = temp.path().join("dynamic-ps-fixture.sh");
+    let signal_hook = temp.path().join("signal-hook.sh");
+    let state = temp.path().join("state");
+    let signal_log = temp.path().join("signals.log");
+    fs::write(&state, "initial\n").expect("write initial cleanup fixture state");
+    fs::write(
+        &fixture,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+state=$(cat "$AH_TEST_CLEANUP_FIXTURE_STATE")
+owned() {{
+  local pid=$1 run=$2
+  printf '%s 1 /cache/cargo-target/key/debug/ah daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-%s/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-%s/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-%s/sockets/task-manager.sock\n' "$pid" "$run" "$run" "$run"
+}}
+case "$state" in
+  initial) owned 3101 first; owned 3102 exits-on-term ;;
+  after-initial-term) owned 3101 first; owned 3103 late-child ;;
+  after-initial-kill|after-late-term) owned 3103 late-child ;;
+  empty) ;;
+  *) printf 'unexpected fixture state: %s\n' "$state" >&2; exit 97 ;;
+esac
+"#
+        ),
+    )
+    .expect("write dynamic process fixture");
+    fs::write(
+        &signal_hook,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+signal=$1
+shift
+printf '%s %s\n' "$signal" "$*" >>"$AH_TEST_CLEANUP_SIGNAL_LOG"
+state=$(cat "$AH_TEST_CLEANUP_FIXTURE_STATE")
+case "$state:$signal:$*" in
+  'initial:TERM:3101 3102') printf 'after-initial-term\n' >"$AH_TEST_CLEANUP_FIXTURE_STATE" ;;
+  'after-initial-term:KILL:3101') printf 'after-initial-kill\n' >"$AH_TEST_CLEANUP_FIXTURE_STATE" ;;
+  'after-initial-kill:TERM:3103') printf 'after-late-term\n' >"$AH_TEST_CLEANUP_FIXTURE_STATE" ;;
+  'after-late-term:KILL:3103') printf 'empty\n' >"$AH_TEST_CLEANUP_FIXTURE_STATE" ;;
+  *) printf 'unexpected signal transition: %s:%s:%s\n' "$state" "$signal" "$*" >&2; exit 98 ;;
+esac
+"#,
+    )
+    .expect("write signal hook");
+    for executable in [&fixture, &signal_hook] {
+        let mut permissions = fs::metadata(executable).expect("stat fixture script").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).expect("make fixture script executable");
+    }
+
+    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+        .arg("bounded-recollection-regression")
+        .env("AH_TEST_WORKTREE_ROOT", &root)
+        .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
+        .env("AH_TEST_CLEANUP_FIXTURE_STATE", &state)
+        .env("AH_TEST_CLEANUP_SIGNAL_HOOK", &signal_hook)
+        .env("AH_TEST_CLEANUP_SIGNAL_LOG", &signal_log)
+        .env("AH_TEST_CLEANUP_TERM_GRACE_SECONDS", "0")
+        .env("AH_TEST_CLEANUP_SETTLE_SECONDS", "0")
+        .env_remove("AH_TEST_CLEANUP_DRY_RUN")
+        .output()
+        .expect("run bounded cleanup fixture");
+    let signals = fs::read_to_string(&signal_log).unwrap_or_default();
+    let final_state = fs::read_to_string(&state).unwrap_or_default();
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-bounded-recollection",
+        format!(
+            "fixture={}\nsignal_hook={}\nstatus={}\nfinal_state={final_state:?}\nsignals:\n{signals}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            fixture.display(),
+            signal_hook.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "bounded cleanup failed: status={} final_state={final_state:?} signals={signals:?}; {}",
+        output.status,
+        test_log_context(&log)
+    );
+    assert_eq!(
+        signals,
+        "TERM 3101 3102\nKILL 3101\nTERM 3103\nKILL 3103\n",
+        "cleanup must give each discovered generation TERM before KILL; {}",
+        test_log_context(&log)
+    );
+    assert_eq!(
+        final_state.trim(),
+        "empty",
+        "bounded recollection must remove the late child; {}",
+        test_log_context(&log)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_test_processes_stops_after_the_configured_generation_bound() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create bounded cleanup fixture root");
+    let hash = worktree_hash(&root);
+    let fixture = temp.path().join("immortal-ps-fixture.sh");
+    let signal_hook = temp.path().join("signal-hook.sh");
+    let signal_log = temp.path().join("signals.log");
+    fs::write(
+        &fixture,
+        format!(
+            "#!/usr/bin/env bash\nprintf '3301 1 /cache/debug/ah daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-immortal/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-immortal/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-immortal/sockets/task-manager.sock\\n'\n"
+        ),
+    )
+    .expect("write immortal process fixture");
+    fs::write(
+        &signal_hook,
+        "#!/usr/bin/env bash\nprintf '%s %s\\n' \"$1\" \"$2\" >>\"$AH_TEST_CLEANUP_SIGNAL_LOG\"\n",
+    )
+    .expect("write bounded cleanup signal hook");
+    for executable in [&fixture, &signal_hook] {
+        let mut permissions = fs::metadata(executable).expect("stat fixture script").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).expect("make fixture script executable");
+    }
+
+    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+        .arg("generation-bound-regression")
+        .env("AH_TEST_WORKTREE_ROOT", &root)
+        .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
+        .env("AH_TEST_CLEANUP_SIGNAL_HOOK", &signal_hook)
+        .env("AH_TEST_CLEANUP_SIGNAL_LOG", &signal_log)
+        .env("AH_TEST_CLEANUP_MAX_GENERATIONS", "2")
+        .env("AH_TEST_CLEANUP_TERM_GRACE_SECONDS", "0")
+        .env("AH_TEST_CLEANUP_SETTLE_SECONDS", "0")
+        .env_remove("AH_TEST_CLEANUP_DRY_RUN")
+        .output()
+        .expect("run bounded immortal-process fixture");
+    let signals = fs::read_to_string(&signal_log).unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-generation-bound",
+        format!(
+            "fixture={}\nstatus={}\nsignals={signals:?}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            fixture.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            stderr
+        ),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "surviving owned processes must fail cleanup after its finite bound; {}",
+        test_log_context(&log)
+    );
+    assert_eq!(
+        signals,
+        "TERM 3301\nKILL 3301\nTERM 3301\nKILL 3301\n",
+        "cleanup must perform exactly the configured number of generations; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        stderr.contains(
+            "ERROR: Agent Harbor test processes survived 2 cleanup generations during generation-bound-regression: 3301"
+        ),
+        "bounded cleanup failure must identify the survivor; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_test_processes_revalidates_pid_identity_before_signalling() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create PID-reuse fixture root");
+    let hash = worktree_hash(&root);
+    let fixture = temp.path().join("pid-reuse-ps-fixture.sh");
+    let signal_hook = temp.path().join("unexpected-signal-hook.sh");
+    let scan_count = temp.path().join("scan-count");
+    let signal_log = temp.path().join("signals.log");
+    fs::write(&scan_count, "0\n").expect("write initial scan count");
+    fs::write(
+        &fixture,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+count=$(cat "$AH_TEST_CLEANUP_SCAN_COUNT")
+count=$((count + 1))
+printf '%s\n' "$count" >"$AH_TEST_CLEANUP_SCAN_COUNT"
+if [[ "$count" == 1 ]]; then
+  printf '4101 1 /cache/debug/ah daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-reused/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-reused/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-reused/sockets/task-manager.sock\n'
+  printf '4102 1 /cache/debug/ah daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-gone/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-gone/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-gone/sockets/task-manager.sock\n'
+else
+  printf '4101 1 /cache/debug/ah daemon serve --daemon-child --pid-file /home/test/.local/state/agent-harbor/server.pid --control-sock /run/user/1000/agentharbor/developer.sock --task-manager-sock /run/user/1000/agentharbor/task-manager.sock\n'
+fi
+"#
+        ),
+    )
+    .expect("write PID-reuse process fixture");
+    fs::write(
+        &signal_hook,
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >>\"$AH_TEST_CLEANUP_SIGNAL_LOG\"\nexit 99\n",
+    )
+    .expect("write unexpected signal hook");
+    for executable in [&fixture, &signal_hook] {
+        let mut permissions = fs::metadata(executable).expect("stat fixture script").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).expect("make fixture script executable");
+    }
+
+    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+        .arg("pid-reuse-regression")
+        .env("AH_TEST_WORKTREE_ROOT", &root)
+        .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
+        .env("AH_TEST_CLEANUP_SCAN_COUNT", &scan_count)
+        .env("AH_TEST_CLEANUP_SIGNAL_HOOK", &signal_hook)
+        .env("AH_TEST_CLEANUP_SIGNAL_LOG", &signal_log)
+        .env("AH_TEST_CLEANUP_TERM_GRACE_SECONDS", "0")
+        .env("AH_TEST_CLEANUP_SETTLE_SECONDS", "0")
+        .env_remove("AH_TEST_CLEANUP_DRY_RUN")
+        .output()
+        .expect("run PID-reuse cleanup fixture");
+    let signals = fs::read_to_string(&signal_log).unwrap_or_default();
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-pid-reuse",
+        format!(
+            "fixture={}\nstatus={}\nsignals={signals:?}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            fixture.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "cleanup must tolerate disappeared and reused PIDs: status={} signals={signals:?}; {}",
+        output.status,
+        test_log_context(&log)
+    );
+    assert!(
+        signals.is_empty(),
+        "cleanup must not signal a PID whose current identity is no longer owned; signals={signals:?}; {}",
+        test_log_context(&log)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_test_processes_does_not_kill_a_replacement_after_term() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create post-TERM PID-reuse fixture root");
+    let hash = worktree_hash(&root);
+    let fixture = temp.path().join("post-term-pid-reuse-fixture.sh");
+    let signal_hook = temp.path().join("signal-hook.sh");
+    let state = temp.path().join("state");
+    let signal_log = temp.path().join("signals.log");
+    fs::write(&state, "owned\n").expect("write initial fixture state");
+    fs::write(
+        &fixture,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+state=$(cat "$AH_TEST_CLEANUP_FIXTURE_STATE")
+if [[ "$state" == owned ]]; then
+  printf '4201 1 /cache/debug/ah daemon serve --daemon-child --pid-file /home/test/.aht-{hash}/run-replaced/ah-home/server.pid --control-sock /home/test/.aht-{hash}/run-replaced/agentharbor/daemon.sock --task-manager-sock /home/test/.aht-{hash}/run-replaced/sockets/task-manager.sock\n'
+elif [[ "$state" == replacement ]]; then
+  printf '4201 1 /cache/debug/ah daemon serve --daemon-child --pid-file /home/test/.local/state/agent-harbor/server.pid --control-sock /run/user/1000/agentharbor/developer.sock --task-manager-sock /run/user/1000/agentharbor/task-manager.sock\n'
+else
+  printf 'unexpected fixture state: %s\n' "$state" >&2
+  exit 97
+fi
+"#
+        ),
+    )
+    .expect("write post-TERM PID-reuse fixture");
+    fs::write(
+        &signal_hook,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+signal=$1
+shift
+printf '%s %s\n' "$signal" "$*" >>"$AH_TEST_CLEANUP_SIGNAL_LOG"
+if [[ "$signal:$*" == 'TERM:4201' ]]; then
+  printf 'replacement\n' >"$AH_TEST_CLEANUP_FIXTURE_STATE"
+fi
+"#,
+    )
+    .expect("write post-TERM signal hook");
+    for executable in [&fixture, &signal_hook] {
+        let mut permissions = fs::metadata(executable).expect("stat fixture script").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(executable, permissions).expect("make fixture script executable");
+    }
+
+    let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
+        .arg("pid-reuse-after-term-regression")
+        .env("AH_TEST_WORKTREE_ROOT", &root)
+        .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
+        .env("AH_TEST_CLEANUP_FIXTURE_STATE", &state)
+        .env("AH_TEST_CLEANUP_SIGNAL_HOOK", &signal_hook)
+        .env("AH_TEST_CLEANUP_SIGNAL_LOG", &signal_log)
+        .env("AH_TEST_CLEANUP_TERM_GRACE_SECONDS", "0")
+        .env("AH_TEST_CLEANUP_SETTLE_SECONDS", "0")
+        .env_remove("AH_TEST_CLEANUP_DRY_RUN")
+        .output()
+        .expect("run post-TERM PID-reuse cleanup fixture");
+    let signals = fs::read_to_string(&signal_log).unwrap_or_default();
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-pid-reuse-after-term",
+        format!(
+            "fixture={}\nstatus={}\nsignals={signals:?}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            fixture.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "cleanup must tolerate replacement after TERM: status={} signals={signals:?}; {}",
+        output.status,
+        test_log_context(&log)
+    );
+    assert_eq!(
+        signals,
+        "TERM 4201\n",
+        "a replacement process must not receive KILL; {}",
+        test_log_context(&log)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn cleanup_test_processes_matches_logged_test_server_processes() {
     let root = workspace_root();
     let temp = tempfile::tempdir().expect("create temp root");
@@ -2853,6 +3637,84 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     assert!(
         Path::new(chroot_staging).is_dir(),
         "sandbox chroot staging directory must be prepared by the wrapper"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_test_suite_invokes_cached_daemon_cleanup_on_startup_and_exit() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create wrapper cleanup fixture root");
+    let fake_repo = temp.path().join("worktree with nested+[fixture]");
+    let temp_base = temp.path().join("test temp base");
+    fs::create_dir_all(&fake_repo).expect("create fake worktree");
+    fs::create_dir_all(&temp_base).expect("create test temp base");
+
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fake_repo)
+        .output()
+        .expect("run git init");
+    assert!(
+        git_init.status.success(),
+        "git init failed: status={} stdout={} stderr={}",
+        git_init.status,
+        String::from_utf8_lossy(&git_init.stdout),
+        String::from_utf8_lossy(&git_init.stderr)
+    );
+
+    let hash = worktree_hash(&fake_repo);
+    let fixture = temp.path().join("wrapper-ps.txt");
+    fs::write(
+        &fixture,
+        format!(
+            "5101 1 /cache/cargo-target/key/debug/ah daemon serve --daemon-child --pid-file {}/.aht-{hash}/run-wrapper/ah-home/server.pid --control-sock {}/.aht-{hash}/run-wrapper/agentharbor/daemon.sock --task-manager-sock {}/.aht-{hash}/run-wrapper/sockets/task-manager.sock\n",
+            temp.path().display(),
+            temp.path().display(),
+            temp.path().display()
+        ),
+    )
+    .expect("write wrapper cleanup process fixture");
+
+    let output = Command::new(root.join("scripts/run-test-suite.sh"))
+        .arg("true")
+        .current_dir(&fake_repo)
+        .env("AH_TEST_TMPDIR_BASE", &temp_base)
+        .env_remove("AH_TEST_TMPDIR")
+        .env("AH_TEST_CLEANUP_PS_FIXTURE", &fixture)
+        .env("AH_TEST_CLEANUP_DRY_RUN", "1")
+        .output()
+        .expect("run test suite wrapper with cleanup fixture");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let log = write_resource_config_log(
+        &root,
+        "run-test-suite-cleanup-lifecycle",
+        format!(
+            "fake_repo={}\nfixture={}\nstatus={}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            fake_repo.display(),
+            fixture.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            stderr
+        ),
+    );
+    assert!(
+        output.status.success(),
+        "run-test-suite.sh failed: status={}; {}",
+        output.status,
+        test_log_context(&log)
+    );
+    assert_eq!(
+        stderr.matches("during startup: 5101").count(),
+        1,
+        "wrapper must run cleanup exactly once before its command; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+    assert_eq!(
+        stderr.matches("during exit: 5101").count(),
+        1,
+        "wrapper must run cleanup exactly once after its command exits; stderr={stderr}; {}",
+        test_log_context(&log)
     );
 }
 
