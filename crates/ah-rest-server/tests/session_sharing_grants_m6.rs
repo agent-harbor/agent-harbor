@@ -31,7 +31,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::{collections::HashMap, net::TcpListener, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::DEFAULT_TENANT_ID;
@@ -67,12 +67,8 @@ async fn spawn_mock_server_with_control() -> (
 ) {
     let socket_dir = set_unique_socket_dir();
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
-    let addr = listener.local_addr().expect("port");
-    drop(listener);
-
     let config = ServerConfig {
-        bind_addr: addr,
+        bind_addr: "127.0.0.1:0".parse().expect("ephemeral bind address"),
         enable_cors: true,
         ..Default::default()
     };
@@ -89,10 +85,12 @@ async fn spawn_mock_server_with_control() -> (
     )
     .await
     .expect("server");
+    let bound = server.bind().await.expect("bind server");
+    let addr = bound.local_addr();
     let bind = format!("http://{}", addr);
 
     let handle = tokio::spawn(async move {
-        server.run().await.expect("server run");
+        bound.serve().await.expect("server run");
     });
 
     wait_for_health(&bind).await;
