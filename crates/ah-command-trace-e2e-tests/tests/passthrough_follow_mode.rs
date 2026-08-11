@@ -9,7 +9,7 @@
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_ipc::IpcListener;
 use anyhow::Result;
-use std::{path::PathBuf, process::Stdio};
+use std::process::Stdio;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -43,21 +43,15 @@ async fn passthrough_follow_mode() -> Result<()> {
         }
     });
 
-    // Resolve the ah binary relative to the workspace target dir (works for workspace tests).
-    let mut ah_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    ah_path.pop();
-    ah_path.pop();
-    ah_path.push("target");
-    ah_path.push(std::env::var("PROFILE").unwrap_or_else(|_| "debug".into()));
-    ah_path.push("ah");
-    #[cfg(windows)]
-    ah_path.set_extension("exe");
-
-    if !ah_path.exists() {
+    // Resolve the ah binary from the workspace build directory. `ah-test-paths`
+    // honors CARGO_TARGET_DIR, which the devshell relocates out of the worktree;
+    // a literal `../../target/debug` join always misses there, which would make
+    // the skip below unconditional and silently void this smoke test.
+    let Some(ah_path) = ah_test_paths::find_executable("ah") else {
         // `just test-rust` may not build the workspace `ah` binary on all targets.
         // Skip this smoke test when the follower CLI is unavailable.
         return Ok(());
-    }
+    };
 
     // Launch follower CLI against the fake session socket.
     let mut child = Command::new(ah_path)

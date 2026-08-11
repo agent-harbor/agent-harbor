@@ -8,34 +8,13 @@ use ah_command_trace_server::test_utils::TestServer;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
+/// Locate one of this crate's helper binaries.
+///
+/// Uses the shared resolver so `CARGO_TARGET_DIR` is honored — the devshell
+/// relocates the build directory, so `<workspace>/target/debug` is not where
+/// these land.
 fn find_helper(name: &str) -> PathBuf {
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
-
-    let helper_name = if cfg!(windows) {
-        format!("{}.exe", name)
-    } else {
-        name.to_string()
-    };
-
-    let direct = root.join(&helper_name);
-    if direct.exists() {
-        return direct;
-    }
-
-    let deps = root.join("deps").join(&helper_name);
-    if deps.exists() {
-        return deps;
-    }
-
-    panic!(
-        "helper binary '{}' not found; run cargo build -p ah-command-trace-e2e-tests",
-        name
-    );
+    ah_test_paths::require_executable(name)
 }
 
 #[cfg(windows)]

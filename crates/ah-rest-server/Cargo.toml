@@ -310,6 +310,7 @@ ah-migrate = { path = "../ah-migrate" }
 # HTTP in single-user mode).
 ah-notification-routing = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
+ah-test-paths = { workspace = true }
 # Email-Channel M1: anyhow for the fixture's Result type.
 anyhow = { workspace = true }
 # Email-Channel M1: DKIM signing in the integration test fixture

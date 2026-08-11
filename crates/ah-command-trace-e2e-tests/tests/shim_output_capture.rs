@@ -6,30 +6,12 @@ use ah_command_trace_server::test_utils::TestServer;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
+/// Locate the `mixed_output` helper binary.
+///
+/// Uses the shared resolver so `CARGO_TARGET_DIR` is honored — the devshell
+/// relocates the build directory out of the worktree.
 fn find_mixed_output_path() -> PathBuf {
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
-
-    let helper_name = if cfg!(windows) {
-        "mixed_output.exe"
-    } else {
-        "mixed_output"
-    };
-    let helper_path = root.join(helper_name);
-
-    if !helper_path.exists() {
-        let deps_path = root.join("deps").join(helper_name);
-        if deps_path.exists() {
-            return deps_path;
-        }
-        panic!("mixed_output binary not found. Run `cargo test -p ah-command-trace-e2e-tests`");
-    }
-
-    helper_path
+    ah_test_paths::require_executable("mixed_output")
 }
 
 /// Verifies that shim captures interleaved stdout and stderr.

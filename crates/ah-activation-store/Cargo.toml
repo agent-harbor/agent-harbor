@@ -15,6 +15,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+ah-test-paths = { workspace = true }
 assert_cmd = { workspace = true }
 serde_yaml = { workspace = true }
 serial_test = { workspace = true }

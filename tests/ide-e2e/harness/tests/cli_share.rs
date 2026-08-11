@@ -183,12 +183,12 @@ fn resolve_ah_binary() -> Result<PathBuf> {
         );
     }
 
-    let candidate = repo_root()?
-        .join("target")
-        .join("debug")
-        .join(format!("ah{}", std::env::consts::EXE_SUFFIX));
-    if is_executable_file(&candidate) {
-        return Ok(candidate);
+    // `ah-test-paths` honors CARGO_TARGET_DIR, which the devshell relocates out
+    // of the worktree; a `<workspace>/target/debug` join misses the pre-built
+    // binary and falls through to the nested `cargo build` below, which blocks
+    // on the Cargo package-cache lock held by the outer nextest run.
+    if let Some(path) = ah_test_paths::find_executable("ah") {
+        return Ok(path);
     }
 
     let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
@@ -199,10 +199,12 @@ fn resolve_ah_binary() -> Result<PathBuf> {
     if !status.success() {
         bail!("cargo build -p ah-cli --bin ah failed with {status}");
     }
-    if !is_executable_file(&candidate) {
-        bail!("ah binary missing after build: {}", candidate.display());
-    }
-    Ok(candidate)
+    ah_test_paths::find_executable("ah").with_context(|| {
+        format!(
+            "ah binary missing after build; searched under {}",
+            ah_test_paths::target_dir().display()
+        )
+    })
 }
 
 fn is_executable_file(path: &Path) -> bool {

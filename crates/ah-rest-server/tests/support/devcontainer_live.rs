@@ -711,9 +711,15 @@ fn write_real_ah_image_context(
 
 #[allow(dead_code)]
 pub fn local_test_binary_path(env_var: &str, binary_name: &str) -> Result<PathBuf> {
-    let candidate = std::env::var_os(env_var)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root().join("target").join("debug").join(binary_name));
+    // The explicit env var wins; otherwise search the workspace build directory
+    // via `ah-test-paths`, which honors the devshell's relocated CARGO_TARGET_DIR.
+    let candidate = match std::env::var_os(env_var) {
+        Some(value) => PathBuf::from(value),
+        None => ah_test_paths::find_executable(binary_name).unwrap_or_else(|| {
+            ah_test_paths::profile_dir("debug")
+                .join(ah_test_paths::executable_file_name(binary_name))
+        }),
+    };
     if candidate.is_file() {
         return Ok(candidate);
     }

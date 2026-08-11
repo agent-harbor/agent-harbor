@@ -87,24 +87,13 @@ mod ssz_helpers {
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 use ssz_helpers::{decode_ssz_message, encode_ssz_message};
 
-/// Find the path to the agentfs-daemon binary
+/// Find the path to the agentfs-daemon binary.
+///
+/// Resolution is delegated to `ah-test-paths` so it honors `CARGO_TARGET_DIR`;
+/// the devshell relocates the build directory out of the worktree, and a
+/// hand-rolled `../../target/debug` join finds nothing there.
 pub fn find_daemon_path() -> std::path::PathBuf {
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
-
-    // Use the production AgentFS daemon
-    let daemon_path = root.join("agentfs-daemon");
-    assert!(
-        daemon_path.exists(),
-        "agentfs-daemon binary not found at {}. Make sure to build the agentfs-daemon crate.",
-        daemon_path.display()
-    );
-
-    daemon_path
+    ah_test_paths::require_executable("agentfs-daemon")
 }
 
 /// Configuration for a daemon test run
@@ -311,58 +300,21 @@ const PRELOAD_ENV: &str = "LD_PRELOAD";
 #[cfg(test)]
 const PRELOAD_ENV: &str = "LD_PRELOAD"; // fallback, won't actually be used
 
-/// Platform-specific shim library extension
-#[cfg(target_os = "macos")]
-#[cfg(test)]
-const SHIM_EXT: &str = "dylib";
-#[cfg(target_os = "linux")]
-#[cfg(test)]
-const SHIM_EXT: &str = "so";
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-#[cfg(test)]
-const SHIM_EXT: &str = "so"; // fallback, won't actually be used
+// The platform-specific shim file name now comes from
+// `ah_test_paths::shared_library_file_name`, so no local extension constant.
 
 /// Find the path to the interposition shim library
 #[cfg(test)]
 #[allow(dead_code)]
 fn find_shim_path() -> std::path::PathBuf {
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile)
-        .join("deps");
-
-    let shim_path = root.join(format!("libagentfs_interpose_shim.{}", SHIM_EXT));
-    assert!(
-        shim_path.exists(),
-        "agentfs interpose shim not found at {}. Make sure to build the agentfs-interpose-shim crate.",
-        shim_path.display()
-    );
-
-    shim_path
+    ah_test_paths::require_shared_library("agentfs_interpose_shim")
 }
 
 /// Find the path to the agentfs-e2e-test-helper binary
 #[cfg(test)]
 #[allow(dead_code)]
 fn find_test_helper_path() -> std::path::PathBuf {
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
-
-    let test_helper_path = root.join("agentfs-e2e-test-helper");
-    assert!(
-        test_helper_path.exists(),
-        "agentfs-e2e-test-helper binary not found at {}. Make sure to build the agentfs-interpose-e2e-tests crate.",
-        test_helper_path.display()
-    );
-
-    test_helper_path
+    ah_test_paths::require_executable("agentfs-e2e-test-helper")
 }
 
 // Removed unused helper function `query_daemon_state_structured` (was never invoked)

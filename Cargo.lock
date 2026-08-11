@@ -229,6 +229,7 @@ dependencies = [
 name = "agent-matrix-sandbox-modes"
 version = "0.1.0"
 dependencies = [
+ "ah-test-paths",
  "anyhow",
  "ci-skip-tracker",
  "nix 0.29.0",
@@ -264,6 +265,7 @@ dependencies = [
 name = "agent-ttfb-tolerance"
 version = "0.1.0"
 dependencies = [
+ "ah-test-paths",
  "anyhow",
  "chrono",
  "regex",
@@ -285,6 +287,7 @@ dependencies = [
  "agentfs-proto",
  "ah-fs-snapshots-daemon",
  "ah-ipc",
+ "ah-test-paths",
  "anyhow",
  "async-trait",
  "ci-skip-tracker",
@@ -362,6 +365,7 @@ dependencies = [
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
+ "ah-test-paths",
  "anyhow",
  "ci-skip-tracker",
  "proptest",
@@ -450,6 +454,7 @@ dependencies = [
  "agentfs-daemon",
  "agentfs-e2e-tests",
  "agentfs-proto",
+ "ah-test-paths",
  "anyhow",
  "ethereum_ssz",
  "libc",
@@ -478,6 +483,7 @@ dependencies = [
  "ah-remote-exec",
  "ah-remote-session",
  "ah-remote-session-daemon",
+ "ah-test-paths",
  "anyhow",
  "core-foundation 0.10.1",
  "core-foundation-sys",
@@ -591,6 +597,7 @@ dependencies = [
  "agentfs-core",
  "agentfs-proto",
  "ah-fs-snapshots-daemon",
+ "ah-test-paths",
  "ahash",
  "anyhow",
  "ci-skip-tracker",
@@ -747,6 +754,7 @@ dependencies = [
 name = "ah-activation-store"
 version = "0.1.0"
 dependencies = [
+ "ah-test-paths",
  "assert_cmd",
  "serde",
  "serde_json",
@@ -1385,6 +1393,7 @@ dependencies = [
  "ah-ipc",
  "ah-recorder",
  "ah-rest-api-contract",
+ "ah-test-paths",
  "anyhow",
  "chrono",
  "ci-skip-tracker",
@@ -2877,6 +2886,7 @@ dependencies = [
  "ah-snapshot-service",
  "ah-starting-point",
  "ah-sudo-broker",
+ "ah-test-paths",
  "ah-vm",
  "ah-voice",
  "ah-workspace-delta",
@@ -3264,6 +3274,13 @@ dependencies = [
  "tokio",
  "which 7.0.3",
  "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "ah-test-paths"
+version = "0.4.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]
@@ -7552,6 +7569,7 @@ dependencies = [
 name = "e2e-stackable-hooks"
 version = "0.4.0"
 dependencies = [
+ "ah-test-paths",
  "ctor 0.2.9",
  "libc",
  "stackable-hooks",
@@ -8461,6 +8479,7 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-logging",
  "ah-repo",
+ "ah-test-paths",
  "anyhow",
  "assert_cmd",
  "chrono",
@@ -10052,6 +10071,7 @@ dependencies = [
  "ah-rest-client",
  "ah-rest-server",
  "ah-scenario-format",
+ "ah-test-paths",
  "anyhow",
  "async-trait",
  "axum 0.7.9",
@@ -10929,6 +10949,7 @@ dependencies = [
 name = "launcher-commands-e2e"
 version = "0.4.0"
 dependencies = [
+ "ah-test-paths",
  "anyhow",
  "assert_cmd",
  "ci-skip-tracker",
@@ -11744,6 +11765,7 @@ dependencies = [
  "ah-core",
  "ah-logging",
  "ah-scenario-format",
+ "ah-test-paths",
  "anyhow",
  "async-trait",
  "base64 0.21.7",
@@ -18621,6 +18643,7 @@ dependencies = [
  "ah-rest-server",
  "ah-scenario-format",
  "ah-semantic-index",
+ "ah-test-paths",
  "ah-voice",
  "anyhow",
  "async-trait",

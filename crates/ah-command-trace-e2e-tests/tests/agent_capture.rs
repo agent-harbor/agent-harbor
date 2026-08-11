@@ -42,20 +42,9 @@ async fn agent_like_process_captures_all_children() {
 
     // Launch the faux agent under the shim
     let shim = find_shim_path();
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let agent_bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(profile)
-        .join("agent_faux");
-    #[cfg(windows)]
-    let agent_bin = agent_bin.with_extension("exe");
-    assert!(
-        agent_bin.exists(),
-        "agent_faux helper is missing at {:?}",
-        agent_bin
-    );
+    // Shared resolver: honors CARGO_TARGET_DIR, which the devshell relocates
+    // away from <workspace>/target.
+    let agent_bin = ah_test_paths::require_executable("agent_faux");
 
     // Allow time for the server to bind
     sleep(Duration::from_millis(100)).await;

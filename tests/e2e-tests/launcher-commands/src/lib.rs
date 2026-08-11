@@ -33,23 +33,12 @@ pub fn resolve_llm_api_proxy_bin() -> PathBuf {
         return PathBuf::from(bin);
     }
 
-    let binary_name = if cfg!(windows) {
-        "llm-api-proxy.exe"
-    } else {
-        "llm-api-proxy"
-    };
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir.ancestors().find(|p| p.join("Justfile").exists()) {
-        let debug_bin = repo_root.join("target").join("debug").join(binary_name);
-        if debug_bin.exists() {
-            return debug_bin;
-        }
-
-        let release_bin = repo_root.join("target").join("release").join(binary_name);
-        if release_bin.exists() {
-            return release_bin;
-        }
+    // `ah-test-paths` honors CARGO_TARGET_DIR (the devshell relocates the build
+    // directory out of the worktree). Getting this wrong is worse than a plain
+    // failure here: the fallback below silently runs whatever `llm-api-proxy` is
+    // on PATH instead of the one just built.
+    if let Some(path) = ah_test_paths::find_executable("llm-api-proxy") {
+        return path;
     }
 
     PathBuf::from("llm-api-proxy")
@@ -72,19 +61,10 @@ pub fn resolve_ah_bin() -> PathBuf {
         return PathBuf::from(bin);
     }
 
-    let binary_name = if cfg!(windows) { "ah.exe" } else { "ah" };
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir.ancestors().find(|p| p.join("Justfile").exists()) {
-        let debug_bin = repo_root.join("target").join("debug").join(binary_name);
-        if debug_bin.exists() {
-            return debug_bin;
-        }
-
-        let release_bin = repo_root.join("target").join("release").join(binary_name);
-        if release_bin.exists() {
-            return release_bin;
-        }
+    // See the note in `resolve_llm_api_proxy_bin`: a missed lookup here silently
+    // falls through to the PATH copy rather than the freshly built binary.
+    if let Some(path) = ah_test_paths::find_executable("ah") {
+        return path;
     }
 
     // Fall back to PATH, which works inside nix develop shells

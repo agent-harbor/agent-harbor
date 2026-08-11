@@ -22,6 +22,7 @@ btrfs = ["ah-fs-snapshots/btrfs"]
 [dependencies]
 ah-fs-snapshots-daemon = { workspace = true }
 ah-repo = { workspace = true }
+ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, features = ["derive"] }

@@ -257,141 +257,82 @@ fn test_call_real_from_application_bypasses_hooks() {
     );
 }
 
+/// Locate one of this crate's build artifacts.
+///
+/// Resolution goes through `ah-test-paths`, which honors `CARGO_TARGET_DIR`
+/// (the devshell relocates the build directory out of the worktree, so
+/// `<workspace>/target/<profile>` does not exist). A missing artifact panics
+/// here with the target that produces it rather than surfacing later as a
+/// bare ENOENT from `Command::output`.
+fn require_artifact(found: Option<PathBuf>, description: &str) -> PathBuf {
+    found.unwrap_or_else(|| {
+        panic!(
+            "{description} not found under {}. Run `just build-stackable-interpose-test-binaries` before running these tests.",
+            ah_test_paths::target_dir().display()
+        )
+    })
+}
+
 /// Get the path to the test program binary
 fn get_test_program_path() -> PathBuf {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-
-    // Go up to the workspace root (two levels up from tests/e2e-stackable-hooks)
-    let mut path = PathBuf::from(manifest_dir);
-    path.push("..");
-    path.push("..");
-    path.push("target");
-    path.push(&profile);
-    path.push("test-program");
-
-    path
+    require_artifact(
+        ah_test_paths::find_executable("test-program"),
+        "Test program binary",
+    )
 }
 
 /// Get the path to shim library A
 #[allow(dead_code)]
 fn get_shim_library_a_path() -> PathBuf {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-
-    // Go up to the workspace root (two levels up from tests/e2e-stackable-hooks)
-    // Then to the shim-a package
-    let mut path = PathBuf::from(manifest_dir);
-    path.push("..");
-    path.push("..");
-    path.push("target");
-    path.push(&profile);
-    #[cfg(target_os = "macos")]
-    path.push("libshim_library_a.dylib");
-    #[cfg(not(target_os = "macos"))]
-    path.push("libshim_library_a.so");
-
-    path
+    require_artifact(
+        ah_test_paths::find_shared_library("shim_library_a"),
+        "Shim library A",
+    )
 }
 
 /// Get the path to shim library B
 #[allow(dead_code)]
 fn get_shim_library_b_path() -> PathBuf {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-
-    // Go up to the workspace root (two levels up from tests/e2e-stackable-hooks)
-    // Then to the shim-b package
-    let mut path = PathBuf::from(manifest_dir);
-    path.push("..");
-    path.push("..");
-    path.push("target");
-    path.push(&profile);
-    #[cfg(target_os = "macos")]
-    path.push("libshim_library_b.dylib");
-    #[cfg(not(target_os = "macos"))]
-    path.push("libshim_library_b.so");
-
-    path
+    require_artifact(
+        ah_test_paths::find_shared_library("shim_library_b"),
+        "Shim library B",
+    )
 }
 
 /// Get the path to the call_real_demo binary
 #[allow(dead_code)]
 fn get_call_real_demo_path() -> PathBuf {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-    let mut path = PathBuf::from(manifest_dir);
-    // Go up to workspace root
-    path.push("..");
-    path.push("..");
-    path.push("target");
-    path.push(&profile);
-    path.push("call_real_demo");
-    path
+    require_artifact(
+        ah_test_paths::find_executable("call_real_demo"),
+        "call_real_demo binary",
+    )
 }
 
 /// Get the path to the call_real_shim library
 #[allow(dead_code)]
 fn get_call_real_shim_path() -> PathBuf {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-
-    // Go up to the workspace root, then to the shim
-    let mut path = PathBuf::from(manifest_dir);
-    path.push("..");
-    path.push("..");
-    path.push("target");
-    path.push(&profile);
-    #[cfg(target_os = "macos")]
-    path.push("libcall_real_shim.dylib");
-    #[cfg(not(target_os = "macos"))]
-    path.push("libcall_real_shim.so");
-
-    path
-}
-
-#[cfg(target_os = "macos")]
-fn ensure_test_artifact_exists(path: &Path, description: &str) {
-    if !path.exists() {
-        panic!(
-            "{} not found at {}. Run `just build-stackable-interpose-test-binaries` before running these tests.",
-            description,
-            path.display()
-        );
-    }
+    require_artifact(
+        ah_test_paths::find_shared_library("call_real_shim"),
+        "call_real_shim library",
+    )
 }
 
 /// Get the path to the propagation test program
 #[allow(dead_code)]
 fn get_propagation_test_path() -> PathBuf {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-    let mut path = PathBuf::from(manifest_dir);
-    path.push("..");
-    path.push("..");
-    path.push("target");
-    path.push(&profile);
-    path.push("propagation-test");
-    path
+    require_artifact(
+        ah_test_paths::find_executable("propagation-test"),
+        "Propagation test binary",
+    )
 }
 
 /// Get the path to the auto-propagation shim library
 #[allow(dead_code)]
 fn get_auto_propagation_shim_path() -> PathBuf {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-    let mut path = PathBuf::from(manifest_dir);
-    path.push("..");
-    path.push("..");
-    path.push("target");
-    path.push(&profile);
-    #[cfg(target_os = "macos")]
-    path.push("libauto_propagation_shim.dylib");
-    #[cfg(not(target_os = "macos"))]
-    path.push("libauto_propagation_shim.so");
-    #[cfg(target_os = "macos")]
-    ensure_test_artifact_exists(&path, "Auto-propagation shim library");
-    path
+    require_artifact(
+        ah_test_paths::find_shared_library("auto_propagation_shim"),
+        "Auto-propagation shim library",
+    )
 }
 
 /// Test that auto-propagation works when enabled

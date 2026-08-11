@@ -17,6 +17,7 @@ ah-core = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-scenario-format = { workspace = true }
 ah-semantic-index = { workspace = true }
+ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

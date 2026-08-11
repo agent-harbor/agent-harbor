@@ -486,8 +486,15 @@ struct AgentFsTestDaemon {
 
 #[cfg(target_os = "linux")]
 impl AgentFsTestDaemon {
+    /// The release-profile `ah-fs-snapshots-daemonctl` this suite drives.
+    ///
+    /// Resolved through `ah-test-paths` so it honors CARGO_TARGET_DIR; the
+    /// profile stays pinned to `release` because that is the build the M4 FUSE
+    /// safety scenario deliberately exercises.
     fn daemonctl(&self) -> PathBuf {
-        repo_root().join("target").join("release").join("ah-fs-snapshots-daemonctl")
+        ah_test_paths::profile_dir("release").join(ah_test_paths::executable_file_name(
+            "ah-fs-snapshots-daemonctl",
+        ))
     }
 }
 
@@ -511,13 +518,22 @@ impl Drop for AgentFsTestDaemon {
 
 #[cfg(target_os = "linux")]
 fn start_agentfs_test_daemon(log: &mut TestLog) -> AgentFsTestDaemon {
-    let daemon = repo_root().join("target").join("release").join("ah-fs-snapshots-daemon");
-    let daemonctl = repo_root().join("target").join("release").join("ah-fs-snapshots-daemonctl");
-    let host = repo_root().join("target").join("release").join("agentfs-fuse-host");
+    // This suite deliberately exercises the *release* daemon, so the profile is
+    // pinned rather than searched. Resolution still goes through
+    // `ah-test-paths` so it honors CARGO_TARGET_DIR — the devshell relocates
+    // the build directory, and `<workspace>/target/release` does not exist.
+    let release_dir = ah_test_paths::profile_dir("release");
+    let daemon = release_dir.join(ah_test_paths::executable_file_name(
+        "ah-fs-snapshots-daemon",
+    ));
+    let daemonctl = release_dir.join(ah_test_paths::executable_file_name(
+        "ah-fs-snapshots-daemonctl",
+    ));
+    let host = release_dir.join(ah_test_paths::executable_file_name("agentfs-fuse-host"));
     for required in [&daemon, &daemonctl, &host] {
         assert!(
             required.is_file(),
-            "required AgentFS binary is missing at {}; build it before running M4 FUSE safety; {}",
+            "required AgentFS binary is missing at {}; run `just build-fuse-test-binaries` before running M4 FUSE safety; {}",
             required.display(),
             log.failure_hint()
         );

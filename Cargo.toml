@@ -215,6 +215,8 @@ members = [
   "crates/ah-static-inject",
   # Configurable sudo broker — policy engine + transport (Sudo-Broker spec)
   "crates/ah-sudo-broker",
+  # Shared resolution of built test artifacts; honors CARGO_TARGET_DIR
+  "crates/ah-test-paths",
   "crates/ah-test-scenarios",
   "crates/ah-tier1",
   # "crates/ah-tui-test", # Temporarily disabled - needs updates for new TUI architecture
@@ -452,6 +454,7 @@ ah-stall-detector = { path = "./crates/ah-stall-detector" }
 ah-starting-point = { path = "./crates/ah-starting-point" }
 ah-static-inject = { path = "./crates/ah-static-inject" }
 ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
+ah-test-paths = { path = "./crates/ah-test-paths" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 ah-tier1 = { path = "./crates/ah-tier1" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture

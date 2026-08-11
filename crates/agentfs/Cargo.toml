@@ -31,6 +31,7 @@ uuid = { workspace = true }
 [dev-dependencies]
 agentfs-client = { workspace = true }
 agentfs-concurrency-stress-tests = { workspace = true }
+ah-test-paths = { workspace = true }
 ci-skip-tracker = { workspace = true }
 rstest = { workspace = true }
 sandbox-core = { workspace = true, features = [

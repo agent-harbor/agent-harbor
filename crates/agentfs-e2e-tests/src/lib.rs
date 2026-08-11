@@ -20,31 +20,19 @@ pub fn decode_ssz_message<T: Decode>(data: &[u8]) -> Result<T, ssz::DecodeError>
     T::from_ssz_bytes(data)
 }
 
+/// Path to the production AgentFS daemon these tests drive.
+///
+/// Resolution is delegated to `ah-test-paths` so it honors `CARGO_TARGET_DIR`;
+/// the devshell relocates the build directory out of the worktree, and a
+/// hand-rolled `../../target/debug` join finds nothing there.
 pub fn find_daemon_path() -> std::path::PathBuf {
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
-
-    // Use the production AgentFS daemon
-    let daemon_path = root.join("agentfs-daemon");
-    assert!(
-        daemon_path.exists(),
-        "agentfs-daemon binary not found at {}. Make sure to build the agentfs-daemon crate.",
-        daemon_path.display()
-    );
-
-    daemon_path
+    ah_test_paths::require_executable("agentfs-daemon")
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 use once_cell::sync::Lazy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use once_cell::sync::OnceCell;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::ffi::OsStr;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::{self, Read, Write};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -321,44 +309,14 @@ fn decode_ssz<T: Decode>(bytes: &[u8]) -> Result<T, ssz::DecodeError> {
     T::from_ssz_bytes(bytes)
 }
 
-// Platform-specific shim library extension
-#[cfg(target_os = "macos")]
-const SHIM_EXT: &str = "dylib";
-#[cfg(target_os = "linux")]
-const SHIM_EXT: &str = "so";
-
+/// Path to the AgentFS interpose shim these tests `LD_PRELOAD`.
+///
+/// `ah-test-paths` honors `CARGO_TARGET_DIR` and also accepts the
+/// hash-suffixed `deps/` copy Cargo leaves when the stable name has not been
+/// re-linked.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn find_shim_path() -> PathBuf {
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
-
-    let direct = root.join(format!("libagentfs_interpose_shim.{}", SHIM_EXT));
-    if direct.exists() {
-        return direct;
-    }
-
-    let deps_dir = root.join("deps");
-    if let Ok(entries) = std::fs::read_dir(&deps_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(OsStr::to_str) {
-                if name.starts_with("libagentfs_interpose_shim")
-                    && name.ends_with(&format!(".{}", SHIM_EXT))
-                {
-                    return path;
-                }
-            }
-        }
-    }
-
-    panic!(
-        "Interpose shim library not found. Make sure to run the appropriate justfile target to build test dependencies. Expected at: {:?}",
-        direct
-    );
+    ah_test_paths::require_shared_library("agentfs_interpose_shim")
 }
 
 // Keep backward-compatible alias for macOS callers
@@ -367,23 +325,10 @@ pub fn find_dylib_path() -> PathBuf {
     find_shim_path()
 }
 
+/// Path to this crate's syscall-exercising helper binary.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn find_helper_binary() -> PathBuf {
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
-
-    let direct = root.join("agentfs-e2e-test-helper");
-    assert!(
-        direct.exists(),
-        "Test helper binary not found at {}. Make sure to run the appropriate justfile target to build test dependencies.",
-        direct.display()
-    );
-
-    direct
+    ah_test_paths::require_executable("agentfs-e2e-test-helper")
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3654,69 +3599,11 @@ mod tests {
     }
 
     fn find_test_helper_path() -> std::path::PathBuf {
-        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join(&profile);
-
-        let helper_path = root.join("agentfs-e2e-test-helper");
-        if helper_path.exists() {
-            return helper_path;
-        }
-
-        // Fallback: look in deps directory
-        let helper_path = root.join("deps").join("agentfs-e2e-test-helper");
-        if helper_path.exists() {
-            return helper_path;
-        }
-
-        // For integration tests, the binary might be in a different location
-        // Try to find it relative to the current executable
-        if let Ok(current_exe) = std::env::current_exe() {
-            if let Some(parent) = current_exe.parent() {
-                let helper_path = parent.join("test_helper");
-                if helper_path.exists() {
-                    return helper_path;
-                }
-            }
-        }
-
-        panic!(
-            "test_helper binary not found. Make sure to build the agentfs-interpose-e2e-tests crate."
-        );
+        super::find_helper_binary()
     }
 
     fn find_shim_library_path() -> std::path::PathBuf {
-        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join(&profile);
-
-        // Look for the shim library
-        let lib_path = root.join("libagentfs_interpose_shim.dylib");
-        if lib_path.exists() {
-            return lib_path;
-        }
-
-        // Try different naming conventions
-        let lib_path = root.join("libagentfs_interpose_shim.so");
-        if lib_path.exists() {
-            return lib_path;
-        }
-
-        // Look in deps
-        let lib_path = root.join("deps").join("libagentfs_interpose_shim.dylib");
-        if lib_path.exists() {
-            return lib_path;
-        }
-
-        panic!(
-            "agentfs_interpose_shim library not found. Make sure to build the agentfs-interpose-shim crate."
-        );
+        super::find_shim_path()
     }
 
     #[cfg(target_os = "macos")]

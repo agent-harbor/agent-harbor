@@ -91,6 +91,7 @@ ah-agents = { workspace = true }
 ah-core = { workspace = true }
 ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+ah-test-paths = { workspace = true }
 chrono = "0.4"
 ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }

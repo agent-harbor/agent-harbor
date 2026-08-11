@@ -27,3 +27,6 @@ libc = "0.2"
 stackable-hooks = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+ah-test-paths = { workspace = true }

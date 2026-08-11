@@ -16,6 +16,7 @@ agentfs-client = { workspace = true }
 agentfs-core = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
 proptest = "1.5"
 rand = { version = "0.8", features = ["std", "small_rng"] }

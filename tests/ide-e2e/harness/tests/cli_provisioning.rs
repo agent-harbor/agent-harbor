@@ -411,12 +411,15 @@ fn resolve_ah_binary() -> Result<PathBuf> {
         bail!("AH_BIN is not executable: {}", path.display());
     }
 
-    let root = workspace_root()?;
-    let candidate = root.join("target").join("debug").join(executable_name("ah"));
-    if is_executable_file(&candidate) {
-        return Ok(candidate);
+    // `ah-test-paths` honors CARGO_TARGET_DIR, which the devshell relocates out
+    // of the worktree; a `<workspace>/target/debug` join misses the pre-built
+    // binary and falls through to the nested `cargo build` below, which blocks
+    // on the Cargo package-cache lock held by the outer nextest run.
+    if let Some(path) = ah_test_paths::find_executable("ah") {
+        return Ok(path);
     }
 
+    let root = workspace_root()?;
     let status = Command::new("cargo")
         .args(["build", "-p", "ah-cli", "--bin", "ah"])
         .current_dir(&root)
@@ -425,10 +428,12 @@ fn resolve_ah_binary() -> Result<PathBuf> {
     if !status.success() {
         bail!("cargo build -p ah-cli --bin ah failed with {status}");
     }
-    if !is_executable_file(&candidate) {
-        bail!("ah binary missing after build: {}", candidate.display());
-    }
-    Ok(candidate)
+    ah_test_paths::find_executable("ah").with_context(|| {
+        format!(
+            "ah binary missing after build; searched under {}",
+            ah_test_paths::target_dir().display()
+        )
+    })
 }
 
 fn write_emacs_melpa_fixture(archive_dir: &Path, log_path: &Path) -> Result<()> {
@@ -571,14 +576,6 @@ fn extract_marked_json(stdout: &str) -> Result<Value> {
     }
     let end = normalized[start..].find(JSON_END).context("missing AH_JSON_END marker")? + start;
     serde_json::from_str(normalized[start..end].trim()).context("parsing marked JSON")
-}
-
-fn executable_name(name: &str) -> String {
-    if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    }
 }
 
 fn is_executable_file(path: &Path) -> bool {

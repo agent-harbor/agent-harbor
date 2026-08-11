@@ -9,11 +9,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn executable_name(name: &str) -> String {
-    if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    }
+    ah_test_paths::executable_file_name(name)
+}
+
+/// Locate a pre-built workspace binary.
+///
+/// Delegates to `ah-test-paths`, which honors `CARGO_TARGET_DIR`. Getting this
+/// right matters beyond correctness: when the fast path misses, the callers
+/// below shell out to `cargo build`, and a nested build blocks on the Cargo
+/// package-cache lock already held by the outer `cargo nextest` run — the
+/// suite then hangs rather than failing.
+fn prebuilt_binary(binary: &str) -> Option<PathBuf> {
+    ah_test_paths::find_executable(binary)
 }
 
 /// Return the repository root from the unified-e2e crate location.
@@ -42,9 +49,8 @@ pub fn ensure_workspace_binary(package: &str, binary: &str, env_var: &str) -> Re
     }
 
     let root = repo_root()?;
-    let debug_bin = root.join("target").join("debug").join(executable_name(binary));
-    if debug_bin.exists() {
-        return Ok(debug_bin);
+    if let Some(path) = prebuilt_binary(binary) {
+        return Ok(path);
     }
 
     if let Ok(path) = which::which(binary) {
@@ -66,14 +72,12 @@ pub fn ensure_workspace_binary(package: &str, binary: &str, env_var: &str) -> Re
         );
     }
 
-    if !debug_bin.exists() {
-        bail!(
-            "cargo build completed but {binary} was not found at {}",
-            debug_bin.display()
-        );
-    }
-
-    Ok(debug_bin)
+    prebuilt_binary(binary).with_context(|| {
+        format!(
+            "cargo build completed but {binary} was not found under {}",
+            ah_test_paths::target_dir().display()
+        )
+    })
 }
 
 /// Find or build a local workspace binary required by the unified E2E tests.
@@ -95,9 +99,8 @@ pub fn ensure_local_workspace_binary(
     }
 
     let root = repo_root()?;
-    let debug_bin = root.join("target").join("debug").join(executable_name(binary));
-    if debug_bin.exists() {
-        return Ok(debug_bin);
+    if let Some(path) = prebuilt_binary(binary) {
+        return Ok(path);
     }
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
@@ -115,14 +118,12 @@ pub fn ensure_local_workspace_binary(
         );
     }
 
-    if !debug_bin.exists() {
-        bail!(
-            "cargo build completed but {binary} was not found at {}",
-            debug_bin.display()
-        );
-    }
-
-    Ok(debug_bin)
+    prebuilt_binary(binary).with_context(|| {
+        format!(
+            "cargo build completed but {binary} was not found under {}",
+            ah_test_paths::target_dir().display()
+        )
+    })
 }
 
 /// Find or build the local `ah` CLI binary required by unified E2E subprocesses.

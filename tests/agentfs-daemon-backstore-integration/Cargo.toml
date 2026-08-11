@@ -14,6 +14,7 @@ agentfs-client = { workspace = true }
 agentfs-core = { workspace = true }
 agentfs-daemon = { workspace = true }
 agentfs-proto = { workspace = true }
+ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }

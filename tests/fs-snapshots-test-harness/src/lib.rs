@@ -59,33 +59,29 @@ pub fn assert_enabled_provider_feature_exports() {
 
 /// Helpers for locating artefacts produced by the harness build.
 pub mod paths {
-    use std::env;
     use std::path::PathBuf;
 
-    /// Return the Cargo build profile for the current test run.
-    fn cargo_profile() -> String {
-        env::var("PROFILE").unwrap_or_else(|_| "debug".to_string())
-    }
-
-    /// Path to the workspace `target/<profile>` directory.
+    /// Path to the workspace build directory for the profile under test.
+    ///
+    /// Honors `CARGO_TARGET_DIR` (the devshell relocates it out of the
+    /// worktree), so this is not necessarily `<workspace>/target/debug`.
     pub fn workspace_target_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join(cargo_profile())
+        ah_test_paths::profile_dir(
+            &std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string()),
+        )
     }
 
     /// Path to the harness driver binary (`fs-snapshots-harness-driver`).
+    ///
+    /// Returns the *expected* path even when nothing is built there; callers
+    /// (`assert_driver_exists`) turn absence into a diagnostic naming the
+    /// `just` target that produces it.
     pub fn harness_driver_binary() -> PathBuf {
-        if let Ok(path) = env::var("CARGO_BIN_EXE_fs-snapshots-harness-driver") {
-            return PathBuf::from(path);
-        }
-        let mut path = workspace_target_dir().join("fs-snapshots-harness-driver");
-        if cfg!(windows) {
-            path.set_extension("exe");
-        }
-        path
+        ah_test_paths::find_executable("fs-snapshots-harness-driver").unwrap_or_else(|| {
+            workspace_target_dir().join(ah_test_paths::executable_file_name(
+                "fs-snapshots-harness-driver",
+            ))
+        })
     }
 }
 

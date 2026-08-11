@@ -32,7 +32,6 @@
 
 #![cfg(all(unix, not(target_os = "windows")))]
 
-use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -42,42 +41,15 @@ use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorder
 use ah_remote_session_daemon::{RemoteSessionConfig, RemoteSessionDaemon, ServerMode};
 use tokio::net::UnixStream;
 
-#[cfg(target_os = "linux")]
-const SHIM_EXT: &str = "so";
-#[cfg(target_os = "macos")]
-const SHIM_EXT: &str = "dylib";
-
 const HELPER_BIN: &str = env!("CARGO_BIN_EXE_agentfs-e2e-test-helper");
 
-/// Locate the built interpose shim (mirrors `agentfs-e2e-tests::find_shim_path`).
+/// Locate the built interpose shim.
+///
+/// Delegates to the crate's own resolver (which honors `CARGO_TARGET_DIR`)
+/// rather than re-deriving the path — the local copy this replaced assumed
+/// `<workspace>/target`, which the devshell does not use.
 fn find_shim_path() -> PathBuf {
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
-    let direct = root.join(format!("libagentfs_interpose_shim.{}", SHIM_EXT));
-    if direct.exists() {
-        return direct;
-    }
-    let deps = root.join("deps");
-    if let Ok(entries) = std::fs::read_dir(&deps) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(OsStr::to_str) {
-                if name.starts_with("libagentfs_interpose_shim")
-                    && name.ends_with(&format!(".{}", SHIM_EXT))
-                {
-                    return path;
-                }
-            }
-        }
-    }
-    panic!(
-        "interpose shim not found at {}; build test deps first",
-        direct.display()
-    );
+    agentfs_e2e_tests::find_shim_path()
 }
 
 /// Run the helper as the *agent's forwarded FS* process: FD-less remote mode

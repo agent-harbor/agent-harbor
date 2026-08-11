@@ -36,6 +36,7 @@ uuid = { version = "1.0", features = ["v4"] }
 # acp-rust-sdk = { path = "../../vendor/acp-rust-sdk" }
 
 [dev-dependencies]
+ah-test-paths = { workspace = true }
 ci-skip-tracker = { workspace = true }
 portable-pty = "0.8"
 shell-words = "1.1"

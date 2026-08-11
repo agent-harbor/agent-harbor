@@ -21,17 +21,10 @@ pub fn resolve_ah_bin() -> PathBuf {
         return PathBuf::from(bin);
     }
 
-    let binary_name = if cfg!(windows) { "ah.exe" } else { "ah" };
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir.ancestors().find(|p| p.join("Justfile").exists()) {
-        let debug_bin = repo_root.join("target").join("debug").join(binary_name);
-        if debug_bin.exists() {
-            return debug_bin;
-        }
-        let release_bin = repo_root.join("target").join("release").join(binary_name);
-        if release_bin.exists() {
-            return release_bin;
-        }
+    // Honors CARGO_TARGET_DIR; a miss here silently runs the PATH copy of `ah`
+    // rather than the one just built.
+    if let Some(path) = ah_test_paths::find_executable("ah") {
+        return path;
     }
     PathBuf::from("ah")
 }
@@ -45,13 +38,9 @@ pub fn resolve_shim_bin() -> PathBuf {
     if let Ok(bin) = std::env::var("CARGO_BIN_EXE_claude-uid-check-shim") {
         return PathBuf::from(bin);
     }
-    // Fall back to the workspace target dir.
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir.ancestors().find(|p| p.join("Justfile").exists()) {
-        let debug_bin = repo_root.join("target").join("debug").join("claude-uid-check-shim");
-        if debug_bin.exists() {
-            return debug_bin;
-        }
+    // Fall back to the workspace build directory (honors CARGO_TARGET_DIR).
+    if let Some(path) = ah_test_paths::find_executable("claude-uid-check-shim") {
+        return path;
     }
     PathBuf::from("claude-uid-check-shim")
 }

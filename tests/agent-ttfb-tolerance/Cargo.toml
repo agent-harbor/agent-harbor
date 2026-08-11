@@ -19,6 +19,7 @@ path = "tests/agent_ttfb.rs"
 harness = true
 
 [dependencies]
+ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 regex = "1.10"

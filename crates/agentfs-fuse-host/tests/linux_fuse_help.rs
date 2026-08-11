@@ -5,30 +5,22 @@
 
 #[cfg(target_os = "linux")]
 mod linux_tests {
-    use std::path::PathBuf;
     use std::process::Command;
 
     /// Verifies that the agentfs-fuse-host binary runs successfully with --help
     /// and exits without attempting a mount operation.
     #[test]
     fn fuse_host_binary_help_runs() {
-        // Locate workspace root via CARGO_MANIFEST_DIR (this file lives in crates/agentfs-fuse-host)
-        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = crate_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("workspace root")
-            .to_path_buf();
-
-        // The Justfile builds the binary before running tests on Linux
-        let bin_path = workspace_root.join("target").join("debug").join("agentfs-fuse-host");
-        if !bin_path.exists() {
+        // The Justfile builds the binary before running tests on Linux.
+        // Resolve through `ah-test-paths` so CARGO_TARGET_DIR is honored —
+        // otherwise the lookup always misses and this test silently skips.
+        let Some(bin_path) = ah_test_paths::find_executable("agentfs-fuse-host") else {
             eprintln!(
-                "Skipping FUSE help test: binary not found at {}",
-                bin_path.display()
+                "Skipping FUSE help test: agentfs-fuse-host not found under {}",
+                ah_test_paths::target_dir().display()
             );
             return;
-        }
+        };
 
         // Running with --help should not attempt a mount and must succeed
         let status = Command::new(&bin_path)

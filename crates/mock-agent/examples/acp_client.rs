@@ -26,9 +26,15 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 #[derive(Parser, Debug)]
 struct Args {
-    /// Path to the ACP agent binary (defaults to cargo-built mock-agent)
-    #[arg(long, default_value = "target/debug/mock-agent")]
-    agent: String,
+    /// Path to the ACP agent binary.
+    ///
+    /// Defaults to the `mock-agent` built into this workspace's Cargo build
+    /// directory. Resolved at runtime rather than as a literal
+    /// `target/debug/mock-agent` default, because the devshell relocates
+    /// CARGO_TARGET_DIR out of the worktree — the literal path does not exist
+    /// there and the spawn failed with a bare ENOENT.
+    #[arg(long)]
+    agent: Option<String>,
 
     /// Scenario file passed to mock-agent (required for deterministic playback)
     #[arg(long)]
@@ -202,7 +208,17 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
 
-    let mut cmd = tokio::process::Command::new(&args.agent);
+    let agent_bin = match args.agent.as_deref() {
+        Some(path) => std::path::PathBuf::from(path),
+        None => ah_test_paths::find_executable("mock-agent").with_context(|| {
+            format!(
+                "mock-agent not found under {}; build it with `cargo build -p mock-agent`, \
+                 or pass --agent <path>",
+                ah_test_paths::target_dir().display()
+            )
+        })?,
+    };
+    let mut cmd = tokio::process::Command::new(&agent_bin);
     if let Some(scenario) = &args.scenario {
         cmd.arg("--scenario").arg(scenario);
     }

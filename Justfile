@@ -111,6 +111,12 @@ CARGO_BUILD_E2E_STACKABLE_HOOKS_B := "-p e2e-stackable-hooks-b"
 CARGO_BUILD_E2E_STACKABLE_HOOKS := "-p e2e-stackable-hooks"
 CARGO_BUILD_E2E_AUTO_PROPAGATION_SHIM := "-p e2e-auto-propagation-shim"
 CARGO_BUILD_AH_COMMAND_TRACE_SHIM := "-p ah-command-trace-shim"
+# The command-trace e2e tests spawn this package's own helper binaries
+# (`agent_faux`, `fork_writer`, `mixed_output`) from the build directory. A
+# `--workspace` nextest run happens to build them as a side effect; naming the
+# package here makes `build-rust-test-binaries` sufficient on its own, so a
+# narrowed run does not have to rediscover them.
+CARGO_BUILD_AH_COMMAND_TRACE_E2E := "-p ah-command-trace-e2e-tests"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
 CARGO_BUILD_MOCK_TUI_DASHBOARD := "-p mock-tui-dashboard"
@@ -159,6 +165,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_E2E_STACKABLE_HOOKS + " " + \
   CARGO_BUILD_E2E_STACKABLE_HOOKS_B + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
+  CARGO_BUILD_AH_COMMAND_TRACE_E2E + " " + \
   CARGO_BUILD_AH_FLEETCTL + " " + \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
@@ -190,6 +197,7 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_E2E_SHIM_A + " " + \
   CARGO_BUILD_E2E_SHIM_B + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
+  CARGO_BUILD_AH_COMMAND_TRACE_E2E + " " + \
   CARGO_BUILD_AH_CLI + " " + \
   CARGO_BUILD_MOCK_AGENT + " " + \
   CARGO_BUILD_AH_AGENTS + " " + \
@@ -617,8 +625,18 @@ check-workspace-dep-alignment:
 check-static-shim:
     ./scripts/check-static-shim-invariants.sh
 
+# Build the mock-agent ACP example client.
+#
+# Separate from `build-rust-test-binaries` on purpose: `--example` is a GLOBAL
+# cargo target filter, so folding it into CARGO_BUILD_RUST_TEST_BINARIES would
+# make that one invocation build ONLY examples and skip every lib/bin/cdylib in
+# the set (see the warning above those variables). It therefore needs its own
+# cargo call.
+build-mock-agent-acp-example:
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} -p mock-agent --example acp_client
+
 # Build all test binaries needed for Rust workspace tests
-build-rust-test-binaries: build-fuse-test-binaries
+build-rust-test-binaries: build-fuse-test-binaries build-mock-agent-acp-example
     {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM}}
 
 # Clean up the CI skipped tests directory before running tests
@@ -4107,11 +4125,17 @@ run-mock-agent-acp scenario="tests/scenarios/basic/acp_echo.yaml":
 run-mock-agent-session scenario="tests/scenarios/realistic/acp_realistic_session.yaml":
     cargo run -p ah-tui --bin mock_agent_session -- --scenario {{scenario}}
 
+# Paths go through {{target_dir}}: the devshell relocates CARGO_TARGET_DIR out
+# of the worktree, so a literal `target/debug` finds nothing and the recipe
+# exits 127. `build-mock-agent-acp-example` is a dependency rather than an
+# inline `cargo build` because crates/mock-agent/tests/acp_smoke_cli.rs invokes
+# this recipe from *inside* a nextest run — a nested cargo build there blocks
+# on the package-cache lock the outer run already holds.
+
 # Quick ACP client+agent smoke (non-interactive; feeds EOF to stdin)
-run-mock-agent-acp-smoke:
-    if [ ! -x target/debug/examples/acp_client ]; then CARGO_PROFILE_DEV_DEBUG=0 cargo build -p mock-agent --example acp_client; fi
-    printf '' | ./target/debug/examples/acp_client --scenario tests/scenarios/basic/acp_echo.yaml --prompt "smoke echo"
-    printf '' | ./target/debug/examples/acp_client --scenario tests/scenarios/session/acp_loadsession_meta.yaml --session-id ls-meta --prompt "load session smoke"
+run-mock-agent-acp-smoke: build-mock-agent-acp-example
+    printf '' | "{{target_dir}}/debug/examples/acp_client" --scenario tests/scenarios/basic/acp_echo.yaml --prompt "smoke echo"
+    printf '' | "{{target_dir}}/debug/examples/acp_client" --scenario tests/scenarios/session/acp_loadsession_meta.yaml --session-id ls-meta --prompt "load session smoke"
 
 # Run network tests with E2E enforcement verification
 test-networks:

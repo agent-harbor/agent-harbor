@@ -479,11 +479,13 @@ impl DaemonHarness {
 /// (matches the build the stress tests typically run against).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn find_agentfs_daemon_binary() -> Option<PathBuf> {
-    let workspace_target =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("target");
-    for profile in &["release", "debug"] {
-        let candidate = workspace_target.join(profile).join("agentfs-daemon");
-        if candidate.exists() {
+    // Prefer `release` here (matches the build the stress tests run against),
+    // then fall back to `debug`. Resolution honors CARGO_TARGET_DIR, which the
+    // devshell relocates out of the worktree.
+    for profile in ["release", "debug"] {
+        if let Some(candidate) =
+            ah_test_paths::find_executable_in_profile(profile, "agentfs-daemon")
+        {
             return Some(candidate);
         }
     }

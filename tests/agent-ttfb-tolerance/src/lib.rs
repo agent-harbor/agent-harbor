@@ -381,17 +381,10 @@ fn head_bytes(b: &[u8], n: usize) -> String {
 fn locate_llm_api_proxy() -> Result<PathBuf> {
     // Prefer the just-built workspace binary so the probe runs against
     // the local proxy changes, not a stale system install.
-    if let Ok(repo_root) = std::env::var("CARGO_MANIFEST_DIR") {
-        for profile in ["debug", "release"] {
-            let candidate = PathBuf::from(&repo_root)
-                .join("../..")
-                .join("target")
-                .join(profile)
-                .join("llm-api-proxy");
-            if candidate.exists() {
-                return Ok(candidate);
-            }
-        }
+    // Honors CARGO_TARGET_DIR; without it this always missed and silently fell
+    // through to whatever `llm-api-proxy` was installed on PATH.
+    if let Some(candidate) = ah_test_paths::find_executable("llm-api-proxy") {
+        return Ok(candidate);
     }
     if let Ok(path) = which::which("llm-api-proxy") {
         return Ok(path);

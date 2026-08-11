@@ -1022,27 +1022,16 @@ async fn test_workspace_cleanup() -> Result<()> {
 const ISSUE_D_FALLBACK_DIAGNOSTIC: &str =
     "CoW overlay requested but no CoW-capable provider available; falling back to worktree";
 
-/// Locate the workspace's `ah` binary the same way the unified-e2e tests do:
-/// honor `AH_BIN` if set, otherwise fall back to `<workspace>/target/debug/ah`.
-/// The crate already depends on `ah-cli` so the binary is guaranteed to exist
-/// by the time `cargo test` (or `nextest`) reaches this file.
+/// Locate the workspace's `ah` binary.
+///
+/// Delegates to this crate's own resolver, which honors `AH_BIN` /
+/// `CARGO_BIN_EXE_ah` and knows where the build directory actually is. The
+/// hand-rolled `<workspace>/target/debug/ah` join this replaced was wrong
+/// under the devshell, which relocates `CARGO_TARGET_DIR` out of the worktree
+/// — the spawn then failed with a bare `NotFound`.
 fn ah_binary_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("AH_BIN") {
-        let p = PathBuf::from(path);
-        if p.exists() {
-            return p;
-        }
-    }
-    // CARGO_MANIFEST_DIR points to `tests/e2e-tests/acp-client-runs-scenario`;
-    // walk up four levels to reach the workspace root.
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .ancestors()
-        .nth(3)
-        .expect("manifest_dir should have at least 3 ancestors")
-        .join("target")
-        .join("debug")
-        .join("ah")
+    acp_client_runs_scenario::workspace_binaries::resolve_or_build_binary("ah")
+        .expect("resolve workspace ah binary")
 }
 
 /// Build a `Command` for the `ah` binary configured for hermetic test runs:

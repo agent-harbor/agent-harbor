@@ -71,27 +71,13 @@ enum BackstoreConfig {
 
 /// Find the agentfs-e2e-test-helper binary path.
 fn find_test_helper_path() -> Result<PathBuf, String> {
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
-
-    let helper_name = if cfg!(target_os = "windows") {
-        "agentfs-e2e-test-helper.exe"
-    } else {
-        "agentfs-e2e-test-helper"
-    };
-
-    let helper_path = root.join(helper_name);
-    if helper_path.exists() {
+    // Honors CARGO_TARGET_DIR, which the devshell relocates out of the worktree.
+    if let Some(helper_path) = ah_test_paths::find_executable("agentfs-e2e-test-helper") {
         return Ok(helper_path);
     }
-
     Err(format!(
-        "agentfs-e2e-test-helper binary not found at {}. Build with: cargo build -p agentfs-e2e-tests",
-        helper_path.display()
+        "agentfs-e2e-test-helper binary not found under {}. Build with: cargo build -p agentfs-e2e-tests",
+        ah_test_paths::target_dir().display()
     ))
 }
 

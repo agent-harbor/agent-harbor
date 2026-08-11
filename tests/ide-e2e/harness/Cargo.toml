@@ -33,6 +33,7 @@ ah-domain-types = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }
+ah-test-paths = { workspace = true }
 axum = { version = "0.7" }
 ci-skip-tracker = { workspace = true }
 serial_test = { workspace = true }
