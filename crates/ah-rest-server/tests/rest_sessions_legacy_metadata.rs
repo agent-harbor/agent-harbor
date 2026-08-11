@@ -61,8 +61,18 @@ struct TestLog {
 
 impl TestLog {
     fn new(name: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("ah-rest-legacy-meta-{name}-{}.log", Uuid::new_v4()));
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("ah-rest-server crate must be inside the workspace");
+        let log_dir = workspace_root
+            .join("target")
+            .join("test-logs")
+            .join("ah-rest-server")
+            .join("rest-sessions-legacy-metadata");
+        std::fs::create_dir_all(&log_dir).expect("create test log directory");
+        let path = log_dir.join(format!("{name}-{}.log", Uuid::new_v4()));
+        assert!(path.is_absolute(), "test log path must be absolute");
         let file = File::create(&path).expect("create test log");
         Self { path, file }
     }
@@ -171,13 +181,27 @@ fn write_reviewer_metadata_events(
     session_id: &str,
     workspace_path: Option<&str>,
 ) {
+    write_agent_metadata_events(
+        recordings_dir,
+        session_id,
+        workspace_path,
+        &reviewer_agent_choice(),
+    );
+}
+
+fn write_agent_metadata_events(
+    recordings_dir: &Path,
+    session_id: &str,
+    workspace_path: Option<&str>,
+    agent: &AgentChoice,
+) {
     let registry =
         AhrEventWriterRegistry::new(recordings_dir.to_path_buf(), EventStoragePolicy::AhrOnly);
 
     // Build the payload via real `AgentChoice::Serialize` so the camelCase
     // field names match exactly what the consumer expects. Hand-rolled
     // JSON keys are fragile when AgentChoice's serde shape evolves.
-    let mut payload = json!({ "agent": reviewer_agent_choice() });
+    let mut payload = json!({ "agent": agent });
     if let Some(workspace) = workspace_path {
         payload["workspace_path"] = json!(workspace);
     }
@@ -343,6 +367,100 @@ fn test_session_record(
         starting_point_artifact_identity: None,
         starting_point_fallback_reason: None,
     }
+}
+
+fn persisted_default_agent_choice() -> AgentChoice {
+    AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: Default::default(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_list_uses_batched_agent_config_provenance_for_recording_reconciliation() {
+    let mut log = TestLog::new("list-batched-agent-config-provenance");
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings_dir = tmp.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+
+    let persisted_default_id = "00000000-0000-4000-8000-000000a6e001";
+    let legacy_missing_id = "00000000-0000-4000-8000-000000a6e002";
+    let runtime_agent = reviewer_agent_choice();
+    for session_id in [persisted_default_id, legacy_missing_id] {
+        write_agent_metadata_events(
+            &recordings_dir,
+            session_id,
+            Some("/home/me/agent-harbor"),
+            &runtime_agent,
+        );
+    }
+
+    let server = spawn_server(&recordings_dir).await;
+    let db_url = format!("sqlite:{}", server.db_path.display());
+    let db = Database::open(&db_url, &PoolConfig::default()).await.expect("open server db");
+    let tenant = TenantContext::default();
+    let store = DbSessionStore::new(db.pool(), &tenant);
+
+    let explicit_default = persisted_default_agent_choice();
+    let mut persisted_record = test_session_record(
+        persisted_default_id,
+        "agent-authority-project",
+        "queued",
+        1_700_000_000_000,
+    );
+    persisted_record.agent_config = Some(
+        serde_json::to_string(&explicit_default).expect("serialize explicit default agent choice"),
+    );
+    store.insert(&persisted_record).await.expect("insert persisted default session");
+
+    let mut legacy_record = test_session_record(
+        legacy_missing_id,
+        "agent-authority-project",
+        "queued",
+        1_700_000_000_001,
+    );
+    legacy_record.agent_config = None;
+    store.insert(&legacy_record).await.expect("insert legacy missing-agent session");
+
+    let list: Value = Client::new()
+        .get(format!("{}/api/v1/sessions?perPage=0", server.base_url))
+        .send()
+        .await
+        .expect("list send")
+        .error_for_status()
+        .expect("list status")
+        .json()
+        .await
+        .expect("list json");
+    log.record(format!("list body: {list}"));
+
+    let items = list["items"].as_array().expect("items array");
+    let listed_agent = |session_id: &str| {
+        let item = items
+            .iter()
+            .find(|item| item["id"].as_str() == Some(session_id))
+            .unwrap_or_else(|| panic!("session {session_id} missing from list: {list}"));
+        serde_json::from_value::<AgentChoice>(item["agent"].clone())
+            .unwrap_or_else(|error| panic!("invalid agent for {session_id}: {error}; item={item}"))
+    };
+
+    assert_eq!(
+        listed_agent(persisted_default_id),
+        explicit_default,
+        "a valid persisted default-valued choice must remain authoritative on the list path"
+    );
+    assert_eq!(
+        listed_agent(legacy_missing_id),
+        runtime_agent,
+        "a legacy NULL agent_config must recover recorder metadata on the list path"
+    );
 }
 
 /// Bugs A + C combined: post a `session_metadata` + Status::Running event

@@ -462,7 +462,15 @@ pub struct TestLog {
 
 impl TestLog {
     pub fn new(suite: &str, test_name: &str) -> Self {
-        let log_dir = PathBuf::from("target").join("test-logs").join("ah-rest-server").join(suite);
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("ah-rest-server crate must be inside the workspace");
+        let log_dir = workspace_root
+            .join("target")
+            .join("test-logs")
+            .join("ah-rest-server")
+            .join(suite);
         fs::create_dir_all(&log_dir).expect("create test log directory");
         let path = log_dir.join(format!("{}-{}.log", test_name, uuid::Uuid::new_v4()));
         let file = fs::OpenOptions::new()
@@ -471,6 +479,10 @@ impl TestLog {
             .open(&path)
             .expect("create test log file");
         Self { path, file }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn record(&mut self, line: impl AsRef<str>) {

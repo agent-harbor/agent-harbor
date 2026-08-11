@@ -467,6 +467,23 @@ fn session_role_from_labels(labels: &HashMap<String, String>) -> Option<String> 
 }
 
 /// Session store interface
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum PersistedAgentConfigState {
+    Valid,
+    Missing,
+    Invalid,
+}
+
+impl PersistedAgentConfigState {
+    fn from_raw(agent_config: Option<&str>) -> Self {
+        match agent_config {
+            None => Self::Missing,
+            Some(config) if serde_json::from_str::<AgentChoice>(config).is_ok() => Self::Valid,
+            Some(_) => Self::Invalid,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionListSnapshot {
     /// Newest-first candidate prefix. The handler may merge legacy recordings
@@ -474,6 +491,10 @@ pub struct SessionListSnapshot {
     pub sessions: Vec<Session>,
     /// Count of all store-backed sessions matching the requested filters.
     pub total: usize,
+    /// Agent-config provenance captured in the same database read as each
+    /// persisted session. An absent entry identifies a cache-only session or a
+    /// store that supplies fully authoritative `Session` values directly.
+    pub(crate) persisted_agent_config_states: HashMap<String, PersistedAgentConfigState>,
 }
 
 pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
@@ -632,7 +653,11 @@ pub trait SessionStore: Send + Sync {
         if let Some(prefix_limit) = prefix_limit {
             sessions.truncate(prefix_limit);
         }
-        Ok(SessionListSnapshot { sessions, total })
+        Ok(SessionListSnapshot {
+            sessions,
+            total,
+            persisted_agent_config_states: HashMap::new(),
+        })
     }
     /// Identify candidate session IDs already represented by the store.
     ///
@@ -2977,6 +3002,7 @@ impl SessionStore for DatabaseSessionStore {
             return Ok(SessionListSnapshot {
                 sessions: Vec::new(),
                 total: 0,
+                persisted_agent_config_states: HashMap::new(),
             });
         }
         let tenant = Self::tenant_context(org_id)?;
@@ -3019,6 +3045,16 @@ impl SessionStore for DatabaseSessionStore {
         };
         let persisted_limit = filters.agent.is_none().then_some(prefix_limit).flatten();
         let page = session_store.list_filtered_prefix(&db_filter, persisted_limit).await?;
+        let mut persisted_agent_config_states = page
+            .records
+            .iter()
+            .map(|record| {
+                (
+                    record.id.clone(),
+                    PersistedAgentConfigState::from_raw(record.agent_config.as_deref()),
+                )
+            })
+            .collect::<HashMap<_, _>>();
         let mut sessions_map = self
             .merge_persisted_records_over_cache(page.records, &task_store, Some(org_id))
             .await?;
@@ -3052,8 +3088,15 @@ impl SessionStore for DatabaseSessionStore {
         if let Some(prefix_limit) = prefix_limit {
             sessions.truncate(prefix_limit);
         }
+        let listed_ids = sessions.iter().map(|session| session.id.as_str()).collect::<HashSet<_>>();
+        persisted_agent_config_states
+            .retain(|session_id, _| listed_ids.contains(session_id.as_str()));
 
-        Ok(SessionListSnapshot { sessions, total })
+        Ok(SessionListSnapshot {
+            sessions,
+            total,
+            persisted_agent_config_states,
+        })
     }
 
     async fn existing_session_ids_for_team(

@@ -23,7 +23,7 @@ use crate::handlers::agentfs::{require_agentfs_branch_access, require_agentfs_sn
 use crate::handlers::file_content::raw_file_response;
 use crate::handlers::tasks::validate_workspace_path;
 use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
-use crate::models::{InternalSession, sort_sessions_newest_first};
+use crate::models::{InternalSession, PersistedAgentConfigState, sort_sessions_newest_first};
 use crate::state::AppState;
 use ah_core::AgentType as CoreAgentType;
 use ah_core::task_manager_wire::TaskManagerMessage;
@@ -1169,7 +1169,13 @@ pub(crate) async fn require_tenant_session(
         .await?
     {
         let events = load_session_events(state, session_id).await;
-        return Ok(reconcile_internal_session_with_events(session, events));
+        let agent_config_authority =
+            persisted_agent_config_authority(state, tenant_ctx, session_id).await?;
+        return Ok(reconcile_internal_session_with_events(
+            session,
+            events,
+            agent_config_authority,
+        ));
     }
 
     if legacy_session_material_exists(state, tenant_ctx, session_id).await? {
@@ -1367,6 +1373,7 @@ fn legacy_internal_session_from_events_with_workspace(
 fn reconcile_internal_session_with_events(
     mut internal: InternalSession,
     events: Vec<SessionEvent>,
+    agent_config_authority: AgentConfigAuthority,
 ) -> InternalSession {
     if events.is_empty() {
         reconcile_session_with_live_recorder_process(&mut internal.session);
@@ -1374,7 +1381,7 @@ fn reconcile_internal_session_with_events(
     }
 
     let summary = legacy_session_summary_from_events(&events);
-    reconcile_session_with_event_summary(&mut internal.session, &summary);
+    reconcile_session_with_event_summary(&mut internal.session, &summary, agent_config_authority);
     reconcile_session_with_live_recorder_process(&mut internal.session);
     if let Some(started_at) = internal.session.started_at {
         internal.session.created_at = internal.session.created_at.min(started_at);
@@ -1389,6 +1396,7 @@ fn reconcile_internal_session_with_events(
 fn reconcile_session_with_event_summary(
     session: &mut Session,
     summary: &LegacySessionEventSummary,
+    agent_config_authority: AgentConfigAuthority,
 ) {
     if summary.event_count == 0 {
         return;
@@ -1420,7 +1428,15 @@ fn reconcile_session_with_event_summary(
         session.ended_at = None;
     }
 
-    if let Some(agent) = summary.agent.clone() {
+    // Recorder `session_metadata` identifies the process that actually ran,
+    // but it may intentionally omit launch-only fields such as an ACP stdio
+    // command and may describe the generic ACP wrapper rather than the
+    // requested model. Therefore a valid persisted launch configuration is
+    // authoritative even when every value equals `default_session_agent()`.
+    // Only rows proven to lack a valid persisted config recover from metadata.
+    if let (AgentConfigAuthority::RecordingFallback, Some(agent)) =
+        (agent_config_authority, summary.agent.clone())
+    {
         session.agent = agent;
     }
     if session.task.prompt.trim().is_empty() {
@@ -1441,6 +1457,58 @@ fn reconcile_session_with_event_summary(
         {
             session.workspace.snapshot_provider = workspace_provider;
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AgentConfigAuthority {
+    Persisted,
+    RecordingFallback,
+}
+
+/// Determine whether recorder metadata may supply the projected agent.
+///
+/// `Session` deliberately exposes a concrete `AgentChoice`, so database rows
+/// whose nullable `agent_config` predates agent persistence are rehydrated as
+/// the same value as an explicitly persisted default choice. Consult the raw
+/// row instead of inferring provenance from that value. A cache-only session
+/// has no row yet but was created from the current request path, so its in-memory
+/// choice remains authoritative. A malformed non-null value is persisted
+/// corruption, not proof that metadata may replace it, and fails closed without
+/// logging the configuration contents.
+async fn persisted_agent_config_authority(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<AgentConfigAuthority> {
+    use ah_local_db::models::SessionStore as DbSessionStore;
+
+    let record = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx)
+        .get(session_id)
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to resolve persisted agent configuration for session {session_id}: {err}"
+            ))
+        })?;
+    let Some(record) = record else {
+        return Ok(AgentConfigAuthority::Persisted);
+    };
+    agent_config_authority_from_persisted_value(record.agent_config.as_deref()).map_err(|()| {
+        ServerError::Internal(format!(
+            "persisted agent configuration for session {session_id} is invalid"
+        ))
+    })
+}
+
+fn agent_config_authority_from_persisted_value(
+    agent_config: Option<&str>,
+) -> Result<AgentConfigAuthority, ()> {
+    match agent_config {
+        None => Ok(AgentConfigAuthority::RecordingFallback),
+        Some(config) => serde_json::from_str::<AgentChoice>(config)
+            .map(|_| AgentConfigAuthority::Persisted)
+            .map_err(|_| ()),
     }
 }
 
@@ -3063,11 +3131,16 @@ pub async fn list_sessions(
     // durable events. This keeps direct launcher sessions inspectable while
     // preserving tenant-scoped hosted deployments.
     let mut filtered_sessions = snapshot.sessions;
+    let persisted_agent_config_states = snapshot.persisted_agent_config_states;
     let store_candidate_count = filtered_sessions.len();
     let full_reconciliation = session_list_requests_full_reconciliation(&filters)
         || status_requires_recording_reconciliation;
     if full_reconciliation {
-        reconcile_listed_sessions_with_legacy_recordings(&state, &mut filtered_sessions);
+        reconcile_listed_sessions_with_legacy_recordings(
+            &state,
+            &persisted_agent_config_states,
+            &mut filtered_sessions,
+        )?;
     } else {
         reconcile_listed_sessions_with_live_recorder_processes(
             &mut filtered_sessions,
@@ -3102,7 +3175,11 @@ pub async fn list_sessions(
     let (start, end, next_page) = session_list_page_window(&filters, total)?;
     filtered_sessions = filtered_sessions[start..end].to_vec();
     if !full_reconciliation {
-        reconcile_listed_sessions_with_legacy_recordings(&state, &mut filtered_sessions);
+        reconcile_listed_sessions_with_legacy_recordings(
+            &state,
+            &persisted_agent_config_states,
+            &mut filtered_sessions,
+        )?;
         if let Some(status) = filters.status.as_deref() {
             filtered_sessions
                 .retain(|session| status.eq_ignore_ascii_case(&session.status.to_string()));
@@ -3232,19 +3309,41 @@ fn reconcile_listed_sessions_with_live_recorder_processes(
     }
 }
 
-fn reconcile_listed_sessions_with_legacy_recordings(state: &AppState, sessions: &mut [Session]) {
+fn reconcile_listed_sessions_with_legacy_recordings(
+    state: &AppState,
+    persisted_agent_config_states: &HashMap<String, PersistedAgentConfigState>,
+    sessions: &mut [Session],
+) -> ServerResult<()> {
     if !allow_unscoped_sessions(state) {
-        return;
+        return Ok(());
     }
     let Some(recordings_dir) = state.config.recordings_dir.as_ref() else {
-        return;
+        return Ok(());
     };
 
     for session in sessions {
+        let agent_config_authority = listed_agent_config_authority(
+            persisted_agent_config_states.get(&session.id).copied(),
+            &session.id,
+        )?;
         if let Some(summary) = legacy_recording_summary(recordings_dir, &session.id) {
-            reconcile_session_with_event_summary(session, &summary);
+            reconcile_session_with_event_summary(session, &summary, agent_config_authority);
         }
         reconcile_session_with_live_recorder_process(session);
+    }
+    Ok(())
+}
+
+fn listed_agent_config_authority(
+    state: Option<PersistedAgentConfigState>,
+    session_id: &str,
+) -> ServerResult<AgentConfigAuthority> {
+    match state {
+        None | Some(PersistedAgentConfigState::Valid) => Ok(AgentConfigAuthority::Persisted),
+        Some(PersistedAgentConfigState::Missing) => Ok(AgentConfigAuthority::RecordingFallback),
+        Some(PersistedAgentConfigState::Invalid) => Err(ServerError::Internal(format!(
+            "persisted agent configuration for session {session_id} is invalid"
+        ))),
     }
 }
 
@@ -6983,13 +7082,13 @@ mod session_logs_tests {
     use super::*;
 
     fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock should be after epoch")
-            .as_nanos();
-        let dir = PathBuf::from("target/test-logs/ah-rest-sessions");
+        let workspace_root = FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("ah-rest-server crate must be inside the workspace");
+        let dir = workspace_root.join("target").join("test-logs").join("ah-rest-sessions");
         fs::create_dir_all(&dir).expect("create test log dir");
-        let path = dir.join(format!("{test_name}-{}-{now}.log", std::process::id()));
+        let path = dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()));
         fs::write(&path, contents).expect("write test log");
         path
     }
@@ -7458,6 +7557,146 @@ mod session_logs_tests {
 
         assert_eq!(session.agent.agent.software, AgentSoftware::Codex);
         assert_eq!(session.agent.model, "gpt-5.4-mini");
+    }
+
+    #[test]
+    fn persisted_session_reconciliation_preserves_complete_agent_choice() {
+        let log = write_test_log(
+            "persisted-session-reconciliation-preserves-complete-agent-choice",
+            "verifies recorder metadata cannot erase authoritative ACP launch configuration\n",
+        );
+        assert!(
+            log.is_absolute(),
+            "session test diagnostics must use an actionable absolute path"
+        );
+        let tenant = TenantContext::default();
+        let expected_agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Acp,
+                version: "operator-pinned".to_string(),
+            },
+            model: "mock-acp".to_string(),
+            count: 1,
+            settings: HashMap::from([("profile".to_string(), serde_json::json!("review"))]),
+            display_name: Some("delegated-review-agent".to_string()),
+            acp_stdio_launch_command: Some(AcpLaunchCommand {
+                binary: PathBuf::from("mock-agent"),
+                args: vec![
+                    "--scenario".to_string(),
+                    "/fixtures/complete.yaml".to_string(),
+                ],
+            }),
+        };
+        let recorder_agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Acp,
+                version: "latest".to_string(),
+            },
+            model: "default".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        };
+        let payload = serde_json::json!({ "agent": recorder_agent.clone() });
+        let events = vec![
+            SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
+                kind: b"session_metadata".to_vec(),
+                target_session_id: Some(b"persisted-acp-session".to_vec()),
+                description: None,
+                payload: Some(serde_json::to_vec(&payload).unwrap()),
+                timestamp: 1_700_000_000_000,
+            }),
+            SessionEvent::status(SessionStatus::Running, 1_700_000_001_000),
+        ];
+        let mut persisted =
+            legacy_internal_session_from_events(&tenant, "persisted-acp-session", &[]);
+        persisted.session.agent = expected_agent.clone();
+        persisted.session.status = SessionStatus::Queued;
+
+        let reconciled = reconcile_internal_session_with_events(
+            persisted,
+            events.clone(),
+            AgentConfigAuthority::Persisted,
+        );
+
+        assert_eq!(
+            reconciled.session.agent,
+            expected_agent,
+            "recording metadata must not downgrade persisted agent configuration; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(reconciled.session.status, SessionStatus::Running);
+        assert_eq!(reconciled.events, events);
+
+        let placeholder =
+            legacy_internal_session_from_events(&tenant, "legacy-placeholder-session", &[]);
+        let recovered = reconcile_internal_session_with_events(
+            placeholder,
+            vec![SessionEvent::Orchestration(
+                ah_rest_api_contract::types::SessionOrchestrationEvent {
+                    kind: b"session_metadata".to_vec(),
+                    target_session_id: Some(b"legacy-placeholder-session".to_vec()),
+                    description: None,
+                    payload: Some(
+                        serde_json::to_vec(&serde_json::json!({ "agent": recorder_agent.clone() }))
+                            .unwrap(),
+                    ),
+                    timestamp: 1_700_000_000_000,
+                },
+            )],
+            AgentConfigAuthority::RecordingFallback,
+        );
+        assert_eq!(
+            recovered.session.agent,
+            recorder_agent,
+            "legacy default placeholders must still recover agent metadata; {}",
+            log_failure_hint(&log)
+        );
+
+        let mut explicit_default =
+            legacy_internal_session_from_events(&tenant, "persisted-default-session", &[]);
+        explicit_default.session.agent = default_session_agent();
+        let preserved_default = reconcile_internal_session_with_events(
+            explicit_default,
+            vec![SessionEvent::Orchestration(
+                ah_rest_api_contract::types::SessionOrchestrationEvent {
+                    kind: b"session_metadata".to_vec(),
+                    target_session_id: Some(b"persisted-default-session".to_vec()),
+                    description: None,
+                    payload: Some(
+                        serde_json::to_vec(&serde_json::json!({ "agent": recorder_agent }))
+                            .unwrap(),
+                    ),
+                    timestamp: 1_700_000_000_000,
+                },
+            )],
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(
+            preserved_default.session.agent,
+            default_session_agent(),
+            "an explicitly persisted default-valued choice must not be confused with a legacy missing config; {}",
+            log_failure_hint(&log)
+        );
+        let serialized_default = serde_json::to_string(&default_session_agent()).unwrap();
+        assert_eq!(
+            agent_config_authority_from_persisted_value(Some(&serialized_default)),
+            Ok(AgentConfigAuthority::Persisted),
+            "valid persisted JSON must retain provenance even when it encodes the default choice; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            agent_config_authority_from_persisted_value(None),
+            Ok(AgentConfigAuthority::RecordingFallback),
+            "a legacy nullable config must recover runtime metadata; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            agent_config_authority_from_persisted_value(Some("{not-json")).is_err(),
+            "a malformed persisted config must fail closed rather than silently adopting recorder metadata; {}",
+            log_failure_hint(&log)
+        );
     }
 
     /// Bug C regression (2026-05-30 platform security campaign):
@@ -9597,6 +9836,7 @@ mod tests {
                 SessionEvent::status(SessionStatus::Running, 1_783_702_585_739),
                 SessionEvent::status(SessionStatus::Stopped, 1_783_702_591_739),
             ],
+            AgentConfigAuthority::Persisted,
         );
 
         assert_eq!(
@@ -9695,6 +9935,7 @@ mod tests {
                 SessionEvent::status(SessionStatus::Running, 1_783_752_799_008),
                 SessionEvent::status(SessionStatus::Stopped, 1_783_752_798_926),
             ],
+            AgentConfigAuthority::Persisted,
         );
 
         assert_eq!(

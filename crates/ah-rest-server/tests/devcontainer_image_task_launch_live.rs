@@ -418,6 +418,11 @@ async fn devcontainer_oci_image_task_launch_live_uses_production_rest_client_rea
         "devcontainer-image-task-launch-live",
         "devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target",
     );
+    assert!(
+        log.path().is_absolute(),
+        "live test diagnostics must use an actionable absolute path; {}",
+        log.context()
+    );
     // Env-gated on a real container runtime; tracked-skip when neither Docker
     // nor Podman is functional (e.g. macOS host without one). Still runs on
     // Linux CI. Mirrors the sibling live launcher/vm tests.
@@ -478,6 +483,11 @@ async fn devcontainer_oci_image_task_launch_live_uses_production_rest_client_rea
         Some("clean".to_string()),
     )
     .with_target_acp_agent()?;
+    let expected_target_agent = request
+        .agents
+        .first()
+        .cloned()
+        .context("target task request must contain the deterministic ACP agent")?;
     let session_ids = session_store.create_session(&request).await?;
     assert_eq!(
         session_ids.len(),
@@ -562,14 +572,9 @@ async fn devcontainer_oci_image_task_launch_live_uses_production_rest_client_rea
         log.context()
     );
     assert_eq!(
-        initial_target_session.agent.count,
-        1,
-        "delegated target task should contain one agent instance. {}",
-        log.context()
-    );
-    assert!(
-        initial_target_session.agent.acp_stdio_launch_command.is_some(),
-        "real target AH session should use the deterministic ACP command from the delegated task. {}",
+        initial_target_session.agent,
+        expected_target_agent,
+        "real target AH session should preserve the complete delegated agent choice. {}",
         log.context()
     );
 
@@ -607,6 +612,12 @@ async fn devcontainer_oci_image_task_launch_live_uses_production_rest_client_rea
         terminal_target_session.status,
         SessionStatus::Completed,
         "real target AH session should complete through normal target task/session machinery. {}",
+        log.context()
+    );
+    assert_eq!(
+        terminal_target_session.agent,
+        expected_target_agent,
+        "recorded target events must not replace the persisted delegated agent choice. {}",
         log.context()
     );
 
