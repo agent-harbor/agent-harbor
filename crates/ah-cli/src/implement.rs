@@ -266,42 +266,128 @@ impl ImplementArgs {
         self.guidance = self.brief.take();
     }
 
-    pub async fn run(
-        mut self,
-        repo_root: &Path,
-        config: &crate::config::Config,
-    ) -> anyhow::Result<()> {
-        let mut exec_args = vec![];
+    pub async fn run(mut self, repo_root: &Path) -> anyhow::Result<()> {
+        // 0. Reconcile positionals with the documented
+        //    `ah implement <file> [<milestone>] ["<guidance>"]` calling form.
+        //    The agentic driver prompt and CLI docs spell inner spawns as
+        //    `ah implement <file> <milestone> "<guidance>"` (file FIRST), and the
+        //    campaign launch command passes the milestone file as a bare
+        //    positional too. But the first positional is declared as the
+        //    milestone *selector* and the file must otherwise arrive via `-f`.
+        //    Detect the mismatch and shift positionals so both forms work.
+        self.normalize_positional_file(repo_root);
 
-        if let Some(m) = &self.milestones {
-            exec_args.push(m.clone());
+        // A pinned outer campaign exports `AH_FORCE_AGENT`; honor it as a hard
+        // override of the resolved `--agent`/`AH_AGENT` value so a spawned
+        // `ah implement` cannot escape the operator's pin.
+        self.agent = effective_agent(&self.agent);
+
+        // 1. Resolve and read the milestones file
+        let path = resolve_file(&self.file, repo_root)?;
+        let all_milestones = milestone::parse_milestones_from_file(&path)?;
+
+        if all_milestones.is_empty() {
+            anyhow::bail!("No milestones found in {}", path.display());
         }
-        if let Some(g) = &self.guidance {
-            exec_args.push(g.clone());
+
+        // Outer-loop dispatch (Axis A). `rigid` keeps the legacy TS-driver path
+        // below; the other modes branch out here.
+        match self.loop_mode {
+            LoopMode::Rigid => {}
+            LoopMode::Agentic => {
+                return self.run_agentic(&path, repo_root);
+            }
+            LoopMode::Smart => {
+                // M4: fixed PLANNING loop supervised by Manager heartbeats.
+                // Delegates to the TypeScript loop driver with --strategy SMART,
+                // which runs SmartLoopStrategy (PlanningStrategy + Manager
+                // heartbeat after each implementation phase).
+            }
+            LoopMode::Program => {
+                // M5: Manager-authored loop program — delegates to the TypeScript
+                // driver with --strategy PROGRAM, exactly like SMART.
+            }
         }
 
-        exec_args.push(format!("--agent={}", self.agent));
+        // 2. Determine which milestones to run (validates the selector)
+        let selected = select_milestones(&all_milestones, self.milestones.as_deref())?;
 
-        exec_args.push(format!("--working-copy={:?}", self.working_copy).to_lowercase());
-
-        if let Some(m) = &self.model {
-            exec_args.push(format!("--model={}", m));
+        if selected.is_empty() {
+            println!("No pending milestones to implement.");
+            return Ok(());
         }
 
+        // 3. Dry-run: show the execution plan
         if self.dry_run {
-            exec_args.push("--dry-run".to_string());
-        }
-        if self.non_interactive {
-            exec_args.push("--non-interactive".to_string());
+            return print_dry_run(
+                &selected,
+                &path,
+                &self.agent,
+                self.model.as_deref(),
+                self.working_copy,
+                self.no_sandbox,
+                self.loop_mode,
+                self.milestone_strategy,
+            );
         }
 
-        let exec = crate::exec_cmd::ExecArgs {
-            workflow: "implement".to_string(),
-            args: exec_args,
-            rest: Default::default(),
+        // 4. Real execution -- delegate to the TypeScript loop driver
+        println!(
+            "Implementing {} milestone(s) from {}\n",
+            selected.len(),
+            path.display()
+        );
+
+        // Extract the first selected milestone's ID and complexity for the
+        // inner-strategy resolution (auto → single|backlog).
+        let first = selected.first();
+        let first_milestone_id = first.map(|m| m.id.as_str());
+        let first_milestone_complexity = first.and_then(|m| {
+            if m.complexity.is_empty() {
+                None
+            } else {
+                Some(m.complexity.as_str())
+            }
+        });
+
+        // Ensure a REST API server is available (auto-start one if needed)
+        let (api_url, server_process) = self.ensure_server()?;
+
+        let result = match self.mode.as_str() {
+            "opaque" => self.invoke_loop_driver(
+                &path,
+                self.milestones.as_deref(),
+                &api_url,
+                first_milestone_id,
+                first_milestone_complexity,
+            ),
+            "transparent" => {
+                let workspace_dir = self.setup_transparent_workspace(repo_root)?;
+                println!(
+                    "Transparent mode: driver copied to {}",
+                    workspace_dir.display()
+                );
+                self.invoke_loop_driver_from(
+                    &workspace_dir,
+                    &path,
+                    self.milestones.as_deref(),
+                    &api_url,
+                    first_milestone_id,
+                    first_milestone_complexity,
+                )
+            }
+            other => {
+                anyhow::bail!("Unknown mode: {other}. Expected \"opaque\" or \"transparent\".");
+            }
         };
 
-        exec.run(repo_root, config).await
+        // Clean up server if we started it
+        if let Some(mut child) = server_process {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        result
     }
 
     /// `--loop=agentic`: launch the configured `--agent` with the agentic driver

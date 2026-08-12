@@ -79,63 +79,14 @@ impl ResearchArgs {
     /// Execute the `ah research` command, dispatching lifecycle subcommands to
     /// the shared spec-refinement runtime via [`RefinementDomain::Research`] and
     /// the bare form (and explicit `new`) to the feature-discovery pipeline.
-    pub async fn run(self, config: &Config, __ah_lib: &ah_lib_loader::AhLib) -> Result<()> {
-        let mut exec_args = vec![];
-
-        if let Some(out) = &self.discover.output_dir {
-            exec_args.push(format!("--output-dir={}", out.to_string_lossy()));
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        match self.command {
+            Some(ResearchCommand::New(args)) => args.run(config, ah_lib).await,
+            Some(ResearchCommand::Refine(args)) => args.run(config).await,
+            Some(ResearchCommand::Consolidate(args)) => args.run(config).await,
+            Some(ResearchCommand::Status(args)) => args.run().await,
+            None => self.discover.run(config, ah_lib).await,
         }
-        if let Some(p) = &self.discover.project_name {
-            exec_args.push(format!("--project-name={}", p));
-        }
-
-        if let Some(service) = &self.discover.service {
-            exec_args.push(format!("--service={}", service.to_string()));
-        }
-        if self.discover.all {
-            exec_args.push("--all".to_string());
-        }
-        if self.discover.with_agents {
-            exec_args.push("--with-agents".to_string());
-        }
-        if self.discover.only_agents {
-            exec_args.push("--only-agents".to_string());
-        }
-        if let Some(inc) = &self.discover.include {
-            exec_args.push(format!("--include={}", inc.join(",")));
-        }
-        if let Some(exc) = &self.discover.exclude {
-            exec_args.push(format!("--exclude={}", exc.join(",")));
-        }
-        if self.discover.allow_login {
-            exec_args.push("--allow-login".to_string());
-        }
-        if let Some(bp) = &self.discover.browser_profile {
-            exec_args.push(format!("--browser-profile={}", bp));
-        }
-        if let Some(t) = self.discover.timeout {
-            exec_args.push(format!("--timeout={}", t));
-        }
-
-        if self.discover.stream {
-            exec_args.push("--stream".to_string());
-        }
-        if self.discover.no_stream {
-            exec_args.push("--no-stream".to_string());
-        }
-
-        if let Some(q) = &self.discover.question {
-            exec_args.push(q.clone());
-        }
-
-        let exec = crate::exec_cmd::ExecArgs {
-            workflow: "research".to_string(),
-            args: exec_args,
-            rest: Default::default(),
-        };
-
-        let repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        exec.run(&repo_root, config).await
     }
 }
 

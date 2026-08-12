@@ -16,9 +16,9 @@
 //! the emitter and reader are proven to agree on filename, location, and the
 //! `:origin: developer` format.
 
-use ah_cli::spec_authoritative::{
+use ah_cli::research_cmd::{
     authoritative_proposals, confirm_authoritative_proposals, developer_feature_refs,
-    parse_features, Feature,
+    parse_features,
 };
 use ah_cli::spec_authoritative::{
     AUTHORITATIVE_REQUIREMENTS_FILE, FeatureOrigin, read_catalog_provenance,
@@ -71,7 +71,7 @@ const DEVELOPER_DESCRIPTION: &str =
 
 /// Write the parsed feature catalog to a `features/` dir, exactly as
 /// `ah research` does.
-fn write_catalog(features_dir: &std::path::Path, features: &[Feature]) {
+fn write_catalog(features_dir: &std::path::Path, features: &[ah_cli::research_cmd::Feature]) {
     fs::create_dir_all(features_dir).unwrap();
     for f in features {
         fs::write(features_dir.join(f.filename()), f.to_org()).unwrap();
