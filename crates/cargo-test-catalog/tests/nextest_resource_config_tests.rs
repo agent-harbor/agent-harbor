@@ -113,7 +113,7 @@ const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
 );
 const AH_AGENTS_ACP_SESSION_TERMINAL_TESTS_FILTER: &str = "test(/acp_session::tests::terminal_/)";
 const AH_TUI_PTY_BINARIES_FILTER: &str = "dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel";
-const AH_CLI_PTY_BINARIES_FILTER: &str = "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|fm1_recorder_fusion_e2e|passthrough_recorder_multi_follower|show_execution_remote_via_daemon";
+const AH_CLI_PTY_BINARIES_FILTER: &str = "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|fm1_recorder_fusion_e2e|passthrough_recorder_multi_follower|show_execution_remote_via_daemon|zero_terminal_size";
 
 const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "package(ah-mux)",
@@ -381,6 +381,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     },
     CoveredPtySource {
         path: "crates/ah-cli/tests/passthrough_recorder_multi_follower.rs",
+        filter_fragments: &["package(ah-cli)", AH_CLI_PTY_BINARIES_FILTER],
+    },
+    CoveredPtySource {
+        // Runs the production CLI under a real controlling PTY whose kernel
+        // winsize is 0x0, so it belongs in the serialized host PTY pool.
+        path: "crates/ah-cli/tests/zero_terminal_size.rs",
         filter_fragments: &["package(ah-cli)", AH_CLI_PTY_BINARIES_FILTER],
     },
     CoveredPtySource {

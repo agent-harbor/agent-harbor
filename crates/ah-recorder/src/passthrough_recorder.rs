@@ -954,6 +954,10 @@ async fn serve_follower_inner<S>(
                 let _ = inject_tx.send(bytes);
             }
             Ok(FollowerToServer::Resize { cols, rows }) => {
+                if let Err(error) = crate::validate_terminal_dimensions(cols, rows) {
+                    warn!(%error, "Ignoring invalid resize from follower");
+                    continue;
+                }
                 debug!("Received resize from follower: {}x{}", cols, rows);
                 // Re-encode through the typed protocol so the broadcast frame
                 // matches what other followers expect — byte-identical to
@@ -1167,6 +1171,9 @@ impl PassthroughRecorder {
     /// and sets up the recording infrastructure. The caller must then call `run()`
     /// to begin the event loop.
     pub async fn start(config: PassthroughRecorderConfig) -> Result<Self> {
+        // Validate before creating a socket/file or spawning the child. This is
+        // the public library boundary for both the PTY and Windows piped paths.
+        crate::validate_terminal_dimensions(config.pty_cols, config.pty_rows)?;
         info!(
             command = %config.command,
             args = ?config.args,
@@ -1567,6 +1574,9 @@ impl PassthroughRecorder {
         pty_master: PtyMasterHandle,
         config: PassthroughRecorderConfig,
     ) -> Result<Self> {
+        // Keep external-PTY construction side-effect free on invalid input:
+        // session sockets are created immediately below this guard.
+        crate::validate_terminal_dimensions(config.pty_cols, config.pty_rows)?;
         info!(
             pty_fd = pty_master.as_raw_fd(),
             session_socket = ?config.session_socket_path,
@@ -1639,6 +1649,9 @@ impl PassthroughRecorder {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        // The remote constructor creates local recording resources and sends a
+        // spawn request, so dimensions must be rejected before either action.
+        crate::validate_terminal_dimensions(config.pty_cols, config.pty_rows)?;
         info!(
             command = %config.command,
             args = ?config.args,
@@ -1747,6 +1760,10 @@ impl PassthroughRecorder {
                         }
                     }
                     Ok(TaskManagerMessage::PtyResize((cols, rows))) => {
+                        if let Err(error) = crate::validate_terminal_dimensions(cols, rows) {
+                            warn!(%error, "Ignoring invalid resize from remote PTY");
+                            continue;
+                        }
                         if event_tx.send(PtyEvent::Resize { cols, rows }).is_err() {
                             break;
                         }
@@ -2184,6 +2201,10 @@ impl PassthroughRecorder {
                     match resize {
                         Some((cols, rows)) => {
                             debug!("Processing resize event: {}x{}", cols, rows);
+                            if let Err(error) = crate::validate_terminal_dimensions(cols, rows) {
+                                warn!(%error, "Ignoring invalid follower PTY resize");
+                                continue;
+                            }
                             if let Err(e) = reader.resize(cols, rows) {
                                 error!(error = %e, "Failed to resize PTY");
                             }
@@ -2320,6 +2341,10 @@ impl PassthroughRecorder {
                     match resize {
                         Some((cols, rows)) => {
                             debug!("Forwarding resize {}x{} to remote PTY", cols, rows);
+                            if let Err(error) = crate::validate_terminal_dimensions(cols, rows) {
+                                warn!(%error, "Ignoring invalid remote follower PTY resize");
+                                continue;
+                            }
                             let mut w = remote_writer.lock().await;
                             if let Err(e) = TaskManagerMessage::PtyResize((cols, rows))
                                 .write_to(&mut *w)
@@ -2423,6 +2448,113 @@ mod tests {
     use super::*;
     use crate::{RECORDED_CHILD_DEFAULT_RUST_BACKTRACE, RECORDED_CHILD_DEFAULT_RUST_LOG};
     use std::io::Write as _;
+
+    fn invalid_config(temp: &tempfile::TempDir, cols: u16, rows: u16) -> PassthroughRecorderConfig {
+        PassthroughRecorderConfig {
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "touch \"$AH_ZERO_SIZE_MARKER\"".to_string(),
+            ],
+            env_vars: vec![(
+                "AH_ZERO_SIZE_MARKER".to_string(),
+                temp.path().join("child-started").to_string_lossy().into_owned(),
+            )],
+            session_socket_path: Some(temp.path().join("session.sock")),
+            pty_cols: cols,
+            pty_rows: rows,
+            out_file: Some(temp.path().join("events.ahr")),
+            ..Default::default()
+        }
+    }
+
+    fn assert_invalid_config_has_no_side_effects(temp: &tempfile::TempDir) {
+        for name in ["child-started", "session.sock", "events.ahr"] {
+            assert!(
+                !temp.path().join(name).exists(),
+                "invalid recorder configuration created {name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_rejects_zero_dimensions_before_side_effects() {
+        let mut log = TestLog::new("start-rejects-zero-dimensions-before-side-effects");
+        let temp = tempfile::tempdir().expect("create local recorder validation fixture");
+        let error = match PassthroughRecorder::start(invalid_config(&temp, 0, 40)).await {
+            Ok(_) => panic!("zero-width passthrough configuration must fail"),
+            Err(error) => error,
+        };
+        log.record(format!("error={error:#}"));
+        log.record(format!("fixture={}", temp.path().display()));
+
+        assert_eq!(
+            error.to_string(),
+            "invalid terminal dimensions 0x40: columns must be greater than zero"
+        );
+        assert_invalid_config_has_no_side_effects(&temp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_pty_rejects_zero_dimensions_before_side_effects() {
+        let mut log = TestLog::new("external-pty-rejects-zero-dimensions-before-side-effects");
+        let temp = tempfile::tempdir().expect("create external recorder validation fixture");
+        let pair = crate::create_pty_pair(80, 24).expect("create valid external PTY fixture");
+        let master =
+            crate::PtyMasterHandle::from_owned_fd(pair.master).expect("wrap external PTY master");
+        let error =
+            match PassthroughRecorder::from_pty_master(master, invalid_config(&temp, 120, 0)).await
+            {
+                Ok(_) => panic!("zero-height external PTY configuration must fail"),
+                Err(error) => error,
+            };
+        log.record(format!("error={error:#}"));
+        log.record(format!("fixture={}", temp.path().display()));
+
+        assert_eq!(
+            error.to_string(),
+            "invalid terminal dimensions 120x0: rows must be greater than zero"
+        );
+        assert_invalid_config_has_no_side_effects(&temp);
+    }
+
+    #[tokio::test]
+    async fn remote_command_rejects_zero_dimensions_before_request_or_side_effects() {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut log = TestLog::new("remote-command-rejects-zero-dimensions-before-side-effects");
+        let temp = tempfile::tempdir().expect("create remote recorder validation fixture");
+        let (client, mut server) = tokio::io::duplex(1024);
+        let error = match PassthroughRecorder::from_remote_command_exec(
+            client,
+            invalid_config(&temp, 0, 0),
+        )
+        .await
+        {
+            Ok(_) => panic!("zero-sized remote PTY configuration must fail"),
+            Err(error) => error,
+        };
+        let mut request_bytes = Vec::new();
+        server
+            .read_to_end(&mut request_bytes)
+            .await
+            .expect("read closed mock remote stream");
+        log.record(format!("error={error:#}"));
+        log.record(format!("request_bytes={request_bytes:?}"));
+        log.record(format!("fixture={}", temp.path().display()));
+
+        assert_eq!(
+            error.to_string(),
+            "invalid terminal dimensions 0x0: columns and rows must both be greater than zero"
+        );
+        assert!(
+            request_bytes.is_empty(),
+            "invalid remote configuration sent a spawn request"
+        );
+        assert_invalid_config_has_no_side_effects(&temp);
+    }
 
     fn create_test_log(test_name: &str) -> PathBuf {
         let dir = PathBuf::from("target/test-logs/ah-recorder");

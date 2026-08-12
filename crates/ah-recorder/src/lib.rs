@@ -29,6 +29,7 @@ pub mod session_moments;
 pub mod snapshot_association;
 pub mod snapshot_payload;
 pub mod snapshots;
+pub mod terminal_size;
 pub mod terminal_state;
 pub mod writer;
 
@@ -77,6 +78,9 @@ pub use snapshot_payload::{
 };
 pub use snapshots::{
     SharedSnapshotsWriter, Snapshot, SnapshotsReader, SnapshotsWriter, create_shared_writer,
+};
+pub use terminal_size::{
+    InvalidTerminalDimensions, usable_terminal_dimensions, validate_terminal_dimensions,
 };
 pub use terminal_state::{
     ColumnIndex, InMemoryLineIndex, LineIndex, ScreenLineIndex, TermFeatures, TerminalState,

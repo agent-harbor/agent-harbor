@@ -92,6 +92,47 @@ use tokio::{
 use tracing::error;
 use tracing::{debug, info, trace, warn};
 
+const DEFAULT_RECORDING_TERMINAL_DIMENSIONS: (u16, u16) = (120, 40);
+
+fn parse_nonzero_terminal_dimension(value: &str) -> std::result::Result<u16, String> {
+    value
+        .parse::<std::num::NonZeroU16>()
+        .map(std::num::NonZeroU16::get)
+        .map_err(|_| {
+            format!("terminal dimension must be an integer greater than zero, got '{value}'")
+        })
+}
+
+fn detected_recording_terminal_dimensions<E>(
+    detected: std::result::Result<(u16, u16), E>,
+) -> (u16, u16) {
+    ah_recorder::usable_terminal_dimensions(detected)
+        .unwrap_or(DEFAULT_RECORDING_TERMINAL_DIMENSIONS)
+}
+
+fn explicit_recording_terminal_dimensions(
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<Option<(u16, u16)>> {
+    // Clap rejects zero for CLI callers, but this public execution path is also
+    // used programmatically. Validate every supplied axis even when the other
+    // one is omitted and the historical behavior is to use detected geometry.
+    ah_recorder::validate_terminal_dimensions(cols.unwrap_or(1), rows.unwrap_or(1))
+        .context("Invalid explicit terminal dimensions")?;
+    Ok(cols.zip(rows))
+}
+
+fn validate_runtime_terminal_resize(cols: u16, rows: u16) -> Result<(u16, u16)> {
+    ah_recorder::validate_terminal_dimensions(cols, rows).context("Invalid runtime terminal resize")
+}
+
+fn validate_runtime_pty_event(event: &PtyEvent) -> Result<()> {
+    if let PtyEvent::Resize { cols, rows } = event {
+        validate_runtime_terminal_resize(*cols, *rows)?;
+    }
+    Ok(())
+}
+
 /// The ratatui Terminal type used by both the session viewer and the overlay.
 type RatatuiTerminal = ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>;
 
@@ -791,10 +832,13 @@ fn feed_session_file_event_into_fusion(
 #[cfg(test)]
 mod session_metadata_tests {
     use super::{
-        CliGutterPosition, RecordArgs, SessionEvent, session_metadata_event,
-        terminal_status_for_exit_success,
+        CliGutterPosition, RecordArgs, SessionEvent, detected_recording_terminal_dimensions,
+        explicit_recording_terminal_dimensions, session_metadata_event,
+        terminal_status_for_exit_success, validate_runtime_pty_event,
     };
+    use ah_recorder::PtyEvent;
     use ah_rest_api_contract::types::SessionStatus;
+    use clap::Parser;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -853,6 +897,113 @@ mod session_metadata_tests {
             initial_input_submit_delay_ms: 500,
             native_tui_auto_answer: false,
         }
+    }
+
+    #[test]
+    fn record_dimension_detection_uses_recorder_fallback_for_zero_size() {
+        let detected = detected_recording_terminal_dimensions(Ok::<_, ()>((0, 0)));
+        let log_path = write_test_log(
+            "record-dimension-detection-zero-size",
+            &format!("query=Ok((0, 0))\ndetected={detected:?}\nexpected=(120, 40)\n"),
+        );
+        assert_eq!(detected, (120, 40), "{}", log_failure_hint(&log_path));
+    }
+
+    #[test]
+    fn record_args_reject_explicit_zero_dimensions() {
+        let mut outcomes = Vec::new();
+        for axis in ["--cols", "--rows"] {
+            let rendered = RecordArgs::try_parse_from(["record", axis, "0", "true"])
+                .err()
+                .map(|error| error.to_string());
+            outcomes.push((axis, rendered));
+        }
+        let log_contents = outcomes
+            .iter()
+            .map(|(axis, rendered)| format!("axis={axis}\nresult={rendered:?}\n"))
+            .collect::<String>();
+        let log_path = write_test_log("record-args-zero-dimensions", &log_contents);
+
+        for (axis, rendered) in outcomes {
+            let rendered = rendered.unwrap_or_else(|| {
+                panic!(
+                    "zero terminal dimension was accepted for {axis}; {}",
+                    log_failure_hint(&log_path)
+                )
+            });
+            assert!(
+                rendered.contains("terminal dimension must be an integer greater than zero"),
+                "unexpected parser error for {axis}: {rendered}; {}",
+                log_failure_hint(&log_path)
+            );
+        }
+    }
+
+    #[test]
+    fn programmatic_record_args_reject_partial_zero_dimensions() {
+        let outcomes = [
+            (
+                Some(0),
+                None,
+                explicit_recording_terminal_dimensions(Some(0), None),
+            ),
+            (
+                None,
+                Some(0),
+                explicit_recording_terminal_dimensions(None, Some(0)),
+            ),
+        ];
+        let log_contents = outcomes
+            .iter()
+            .map(|(cols, rows, result)| format!("cols={cols:?} rows={rows:?} result={result:?}\n"))
+            .collect::<String>();
+        let log_path = write_test_log("programmatic-record-args-partial-zero", &log_contents);
+
+        for (cols, rows, result) in outcomes {
+            assert!(
+                result.is_err(),
+                "programmatic dimensions cols={cols:?} rows={rows:?} were accepted; {}",
+                log_failure_hint(&log_path)
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_resize_events_reject_zero_dimensions() {
+        let outcomes = [
+            PtyEvent::Resize { cols: 0, rows: 40 },
+            PtyEvent::Resize { cols: 120, rows: 0 },
+            PtyEvent::Resize { cols: 0, rows: 0 },
+        ]
+        .map(|event| {
+            let result = validate_runtime_pty_event(&event);
+            (event, result)
+        });
+        let valid = validate_runtime_pty_event(&PtyEvent::Resize {
+            cols: 120,
+            rows: 40,
+        });
+        let log_contents = outcomes
+            .iter()
+            .map(|(event, result)| format!("event={event:?} result={result:?}\n"))
+            .chain(std::iter::once(format!(
+                "event=Resize {{ cols: 120, rows: 40 }} result={valid:?}\n"
+            )))
+            .collect::<String>();
+        let log_path = write_test_log("runtime-resize-events-zero-dimensions", &log_contents);
+
+        for (event, result) in outcomes {
+            assert!(
+                result.is_err(),
+                "invalid runtime event {event:?} was accepted; {}",
+                log_failure_hint(&log_path)
+            );
+        }
+        assert!(
+            valid.is_ok(),
+            "valid runtime resize was rejected; {}",
+            log_failure_hint(&log_path)
+        );
     }
 
     /// Bug B regression: the launcher's terminal status event MUST mirror
@@ -2530,7 +2681,7 @@ pub struct RecordArgs {
     pub repo: Option<String>,
 
     /// Terminal columns (default: current terminal width)
-    #[arg(long)]
+    #[arg(long, value_parser = parse_nonzero_terminal_dimension)]
     pub cols: Option<u16>,
 
     /// Session ID for logging (optional, for debugging)
@@ -2546,7 +2697,7 @@ pub struct RecordArgs {
     pub agent_model: Option<String>,
 
     /// Terminal rows (default: current terminal height)
-    #[arg(long)]
+    #[arg(long, value_parser = parse_nonzero_terminal_dimension)]
     pub rows: Option<u16>,
 
     /// Disable live viewer (headless mode).
@@ -4190,6 +4341,10 @@ async fn setup_session_socket(
                                     let _ = signal_tx.send(signal);
                                 }
                                 Ok(TaskManagerMessage::PtyResize((c, r))) => {
+                                    if let Err(error) = validate_runtime_terminal_resize(c, r) {
+                                        warn!(%error, cols = c, rows = r, "Ignoring invalid task-manager PTY resize");
+                                        continue;
+                                    }
                                     let frame = TaskManagerMessage::PtyResize((c, r))
                                         .to_length_prefixed_bytes();
                                     session_socket.broadcast(frame);
@@ -4325,6 +4480,11 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         args.task_manager_socket, args.session_id
     );
 
+    // Resolve dimensions before manifests, sockets, files, or child execution.
+    let explicit_dimensions = explicit_recording_terminal_dimensions(args.cols, args.rows)?;
+    let (pty_cols, pty_rows) = explicit_dimensions
+        .unwrap_or_else(|| detected_recording_terminal_dimensions(crossterm::terminal::size()));
+
     // Publish the runner manifest before child execution so upgrade tests and
     // package hooks can observe the process that owns the long-lived session.
     let (_runtime_root_pin, pin_status) = pin_runner_runtime_root_for_manifest(&args);
@@ -4404,15 +4564,6 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     // pty_rows since there is no terminal to resize, but populating them
     // keeps the config identical across platforms for AHR metadata
     // (the initial Resize record carries these dimensions).
-    let (pty_cols, pty_rows) = if let (Some(c), Some(r)) = (args.cols, args.rows) {
-        (c, r)
-    } else {
-        match crossterm::terminal::size() {
-            Ok((c, r)) => (c, r),
-            Err(_) => (120, 40), // Fallback
-        }
-    };
-
     // When the inner agent exits non-zero we want to surface its actual
     // output so failures are diagnosable. Capture into a memory buffer
     // and dump to stderr on the unhappy path. The cap keeps the buffer
@@ -5017,6 +5168,10 @@ fn question_agent_from_software(
 
 /// Execute the record command
 pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
+    // Reject programmatically constructed invalid arguments before trace files,
+    // manifests, terminal setup, sockets, or child processes are touched.
+    let explicit_dimensions = explicit_recording_terminal_dimensions(args.cols, args.rows)?;
+
     // Debug: verify trace log env var is visible in the recorder process
     if let Ok(trace_path) = env::var("AH_SNAPSHOT_TRACE_LOG") {
         use std::io::Write;
@@ -5104,24 +5259,19 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     }
 
     // Determine terminal size (use current terminal or defaults)
-    let (outer_cols, outer_rows) = if let (Some(c), Some(r)) = (args.cols, args.rows) {
+    let (outer_cols, outer_rows) = if let Some((c, r)) = explicit_dimensions {
         // Explicit dimensions provided - try to resize terminal
         try_resize_terminal(r, c)?;
         info!("Requested terminal size: {}x{}", c, r);
         (c, r)
     } else {
-        // Try to get current terminal size
-        match crossterm::terminal::size() {
-            Ok((c, r)) => {
-                debug!("Detected terminal size: {}x{}", c, r);
-                (c, r)
-            }
-            Err(_) => {
-                // Fallback to standard size
-                debug!("Could not determine terminal size, using defaults");
-                (120, 40) // Use larger defaults to ensure display area is reasonable
-            }
-        }
+        let dimensions = detected_recording_terminal_dimensions(crossterm::terminal::size());
+        debug!(
+            cols = dimensions.0,
+            rows = dimensions.1,
+            "Using detected or fallback terminal size"
+        );
+        dimensions
     };
 
     info!(
@@ -7079,13 +7229,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     let _ = session.write_input(&payload);
                                 }
                             }
-                            Event::Resize(_width, _height) => {
+                            Event::Resize(width, height) => {
                                 // Handle resize events
                                 let _ = terminal.autoresize();
-                                if let Ok((cols, rows)) = crossterm::terminal::size() {
-                                    if let Err(e) = pty_control.resize(cols, rows) {
-                                        warn!(error = %e, cols, rows, "Failed to propagate local resize to PTY");
-                                    }
+                                if let Err(e) = pty_control.resize(width, height) {
+                                    warn!(error = %e, cols = width, rows = height, "Failed to propagate local resize to PTY");
                                 }
                             }
                             _ => {}
@@ -7541,6 +7689,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         needs_redraw = true;
                     }
                     Some(pty_event) => {
+                        if let Err(error) = validate_runtime_pty_event(&pty_event) {
+                            warn!(%error, "Ignoring invalid PTY resize event");
+                            continue;
+                        }
                         needs_redraw = true;
                         if let PtyEvent::Data(ref data) = pty_event {
                             last_pty_output_at = Some(std::time::Instant::now());

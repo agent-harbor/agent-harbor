@@ -261,7 +261,12 @@ pub struct PtyController {
 }
 
 impl PtyController {
+    /// Resize the PTY to non-zero dimensions.
+    ///
+    /// Zero dimensions are rejected before the underlying PTY or event stream
+    /// is modified.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        crate::validate_terminal_dimensions(cols, rows)?;
         let size = PtySize {
             rows,
             cols,
@@ -292,6 +297,7 @@ impl PtyRecorder {
         args: &[String],
         config: PtyRecorderConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<PtyEvent>)> {
+        crate::validate_terminal_dimensions(config.cols, config.rows)?;
         let pty_system = portable_pty::native_pty_system();
 
         // Create PTY with specified size
@@ -598,6 +604,7 @@ impl PtyRecorder {
 
     /// Resize the PTY
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        crate::validate_terminal_dimensions(cols, rows)?;
         let size = PtySize {
             rows,
             cols,
@@ -1057,6 +1064,8 @@ impl RecordingSession {
                 }
             }
             PtyEvent::Resize { cols, rows } => {
+                crate::validate_terminal_dimensions(cols, rows)
+                    .context("Refusing invalid PTY resize event")?;
                 let ts = now_ns();
 
                 // Update TerminalState if available
@@ -1268,6 +1277,115 @@ mod tests {
         ));
         std::fs::write(&path, contents).expect("write test log");
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_rejects_zero_dimensions_before_starting_child() {
+        let temp = tempfile::tempdir().expect("create PTY validation fixture");
+        let marker = temp.path().join("child-started");
+        let config = PtyRecorderConfig {
+            cols: 0,
+            rows: 24,
+            env_vars: vec![(
+                "AH_ZERO_SIZE_MARKER".to_string(),
+                marker.to_string_lossy().into_owned(),
+            )],
+            ..Default::default()
+        };
+
+        let result = PtyRecorder::spawn(
+            "sh",
+            &[
+                "-c".to_string(),
+                "touch \"$AH_ZERO_SIZE_MARKER\"".to_string(),
+            ],
+            config,
+        );
+        let marker_exists = marker.exists();
+        let outcome = match &result {
+            Ok(_) => "result=Ok(recorder)".to_string(),
+            Err(error) => format!("result=Err({error:#})"),
+        };
+        let log_path = write_test_log(
+            "spawn-rejects-zero-dimensions-before-starting-child",
+            &format!(
+                "cols=0\nrows=24\nmarker={}\nmarker_exists={marker_exists}\n{outcome}\n",
+                marker.display()
+            ),
+        );
+        let log_size = std::fs::metadata(&log_path).expect("stat PTY validation test log").len();
+        let failure_context = format!("log={} ({log_size} bytes)", log_path.display());
+        let error = match result {
+            Ok(_) => panic!("zero-width PtyRecorder configuration succeeded; {failure_context}"),
+            Err(error) => error,
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "invalid terminal dimensions 0x24: columns must be greater than zero",
+            "{failure_context}"
+        );
+        assert!(
+            !marker.exists(),
+            "invalid PTY configuration spawned its child; {failure_context}"
+        );
+    }
+
+    #[test]
+    fn recording_session_rejects_zero_resize_before_terminal_state() {
+        #[derive(Debug)]
+        struct MockChildKiller;
+
+        impl portable_pty::ChildKiller for MockChildKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(MockChildKiller)
+            }
+        }
+
+        let recorder_handle = std::thread::spawn(|| Ok(()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(tx);
+        let terminal_state = std::rc::Rc::new(std::cell::RefCell::new(TerminalState::new(24, 80)));
+        let mut session = RecordingSession::new(
+            None,
+            recorder_handle,
+            Box::new(MockChildKiller),
+            rx,
+            None,
+            Some(terminal_state.clone()),
+        );
+
+        let result = session.process_pty_event(PtyEvent::Resize { cols: 0, rows: 40 });
+        let dimensions = terminal_state.borrow().dimensions();
+        let error = result.as_ref().err().map(|error| format!("{error:#}"));
+        let log_path = write_test_log(
+            "recording-session-rejects-zero-resize-before-terminal-state",
+            &format!(
+                "event=Resize {{ cols: 0, rows: 40 }}\nresult={error:?}\ndimensions={dimensions:?}\n"
+            ),
+        );
+        let log_size = std::fs::metadata(&log_path)
+            .expect("stat recording-session resize test log")
+            .len();
+        let failure_context = format!("log={} ({log_size} bytes)", log_path.display());
+
+        assert!(
+            result.is_err(),
+            "zero resize was accepted; {failure_context}"
+        );
+        assert_eq!(
+            error.as_deref(),
+            Some(
+                "Refusing invalid PTY resize event: invalid terminal dimensions 0x40: columns must be greater than zero"
+            ),
+            "{failure_context}"
+        );
+        assert_eq!(dimensions, (24, 80), "{failure_context}");
     }
 
     /// A child can be reaped before its final PTY bytes become readable. The

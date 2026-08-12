@@ -437,7 +437,13 @@ impl Default for GridTable {
 /// If the terminal size cannot be determined (e.g., when output is redirected
 /// to a file), it falls back to a reasonable default of 80 columns.
 pub fn get_terminal_width() -> u16 {
-    crossterm::terminal::size().map(|(w, _)| w).unwrap_or(80)
+    terminal_width_from_detection(crossterm::terminal::size())
+}
+
+fn terminal_width_from_detection<E>(detected: Result<(u16, u16), E>) -> u16 {
+    ah_recorder::usable_terminal_dimensions(detected)
+        .map(|(width, _)| width)
+        .unwrap_or(80)
 }
 
 /// Truncate a string to fit within a given display width.
@@ -533,6 +539,34 @@ mod tests {
         assert!(output.contains("┘"));
         assert!(output.contains("│"));
         assert!(output.contains("─"));
+    }
+
+    #[test]
+    fn terminal_width_falls_back_for_zero_sized_terminal() {
+        let detected = terminal_width_from_detection(Ok::<_, ()>((0, 0)));
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after Unix epoch")
+            .as_nanos();
+        let log_dir = std::path::Path::new("target/test-logs/ah-cli-table");
+        std::fs::create_dir_all(log_dir).expect("create table test log directory");
+        let log_path = log_dir.join(format!(
+            "terminal-width-zero-size-{}-{timestamp}.log",
+            std::process::id()
+        ));
+        std::fs::write(
+            &log_path,
+            format!("query=Ok((0, 0))\ndetected={detected}\nexpected=80\n"),
+        )
+        .expect("write terminal width test log");
+        let log_size = std::fs::metadata(&log_path).expect("stat terminal width test log").len();
+
+        assert_eq!(
+            detected,
+            80,
+            "test log: {} ({log_size} bytes)",
+            log_path.display()
+        );
     }
 
     #[test]

@@ -4098,7 +4098,8 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
         use ah_recorder::pty_utils::create_pty_pair;
 
         // Get terminal size for the PTY
-        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let (cols, rows) = ah_recorder::usable_terminal_dimensions(crossterm::terminal::size())
+            .unwrap_or((80, 24));
 
         match create_pty_pair(cols, rows) {
             Ok(pty_pair) => {
@@ -4152,7 +4153,8 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
         );
 
         // Get terminal size for the PTY
-        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let (cols, rows) = ah_recorder::usable_terminal_dimensions(crossterm::terminal::size())
+            .unwrap_or((80, 24));
 
         // Create PtyMasterHandle from the PTY pair's master FD
         // We need to duplicate the FD because PtyMasterHandle takes ownership

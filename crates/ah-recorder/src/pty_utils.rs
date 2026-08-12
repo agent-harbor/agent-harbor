@@ -209,6 +209,7 @@ impl std::fmt::Debug for PtyPair {
 ///
 /// Returns an error if PTY creation fails (e.g., out of PTY devices).
 pub fn create_pty_pair(cols: u16, rows: u16) -> Result<PtyPair> {
+    crate::validate_terminal_dimensions(cols, rows)?;
     // Create the PTY pair using nix
     let OpenptyResult { master, slave } =
         nix::pty::openpty(None, None).context("Failed to create PTY pair via openpty")?;
@@ -364,6 +365,7 @@ impl PtyMasterHandle {
     /// * `cols` - New number of columns (width)
     /// * `rows` - New number of rows (height)
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        crate::validate_terminal_dimensions(cols, rows)?;
         let winsize = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -463,6 +465,7 @@ impl PtyMasterReader {
 
     /// Resize the terminal (can be done from either half).
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        crate::validate_terminal_dimensions(cols, rows)?;
         let winsize = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -517,6 +520,7 @@ impl PtyMasterWriter {
 
     /// Resize the terminal (can be done from either half).
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        crate::validate_terminal_dimensions(cols, rows)?;
         let winsize = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -894,6 +898,8 @@ pub fn send_pty_slave<S: AsRawFd>(
     cols: u16,
     rows: u16,
 ) -> io::Result<()> {
+    crate::validate_terminal_dimensions(cols, rows)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let data = format!("{}:{}", cols, rows);
     send_fds(socket, &[slave_fd.as_fd().as_raw_fd()], data.as_bytes())?;
     Ok(())
@@ -930,6 +936,8 @@ pub fn recv_pty_slave<S: AsRawFd>(socket: &S) -> io::Result<(OwnedFd, u16, u16)>
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     let (cols, rows) = parse_size_str(size_str)?;
+    crate::validate_terminal_dimensions(cols, rows)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
     // Take the first fd (there should be exactly one)
     let mut fds = fds;
