@@ -13,10 +13,22 @@ ah-lib/
   skills/           — Skill files (e.g. Desktop-Automation.md)
   extras/           — First-class Extras (e.g. figma-wireframing/: extra.toml + payload)
   agents/           — System prompts (Implementation-Agent, Manager-Agent)
-  workflows/        — Prompt templates for workflow commands
+    manager/        — Overridable Manager decision prompts
+      design/       — Per-target design campaign playbooks (logo, website)
+  workflows/        — Prompt templates for workflow commands (see workflows/README.md)
+    fragments/      — Shared prompt fragments composed into other templates
+    spec-refinement/ — Per-step prompts for the `ah spec refine` round
+    milestone-execution/ — Per-step prompts for `ah implement --loop=rigid`
+    design/         — `ah design` step prompts + per-target guardrail fragments
+  loops/            — TypeScript loop drivers (compiled to loops/../dist)
   specs/            — Format specifications (Feature-Catalog, Milestones-Files)
   guides/           — Development guides (AI development, testing, visual design)
 ```
+
+Loop drivers under `loops/` contain no prompt text. Every prompt they send is loaded from
+`workflows/` at run time, so overriding a prompt never requires rebuilding the binary — see
+[`workflows/README.md`](workflows/README.md) for the template catalog and the variables each
+one takes.
 
 ## Usage
 

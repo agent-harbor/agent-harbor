@@ -16,8 +16,12 @@ researchWorkflow.addOption('--service <name>', 'Specific chat service');
 researchWorkflow.addOption('--all', 'Fan out to all services');
 researchWorkflow.addOption('--with-agents', 'Include local agents');
 researchWorkflow.addOption('--only-agents', 'Only use local agents');
-researchWorkflow.addOption('--include <list>', 'Include services');
-researchWorkflow.addOption('--exclude <list>', 'Exclude services');
+researchWorkflow.addOption('--include <list>', 'Include service (repeatable)', {
+  repeatable: true,
+});
+researchWorkflow.addOption('--exclude <list>', 'Exclude service (repeatable)', {
+  repeatable: true,
+});
 researchWorkflow.addOption('--allow-login', 'Allow login');
 researchWorkflow.addOption('--model <name>', 'Specific model');
 researchWorkflow.addOption('--browser-profile <name>', 'Browser profile');
@@ -28,40 +32,42 @@ researchWorkflow.addOption('--iterations <count>', 'Number of iterations');
 researchWorkflow.addOption('--no-auto-halt', 'Disable auto halt');
 researchWorkflow.addOption('--json', 'JSON output');
 researchWorkflow.addOption('--verbose', 'Verbose output');
-researchWorkflow.addOption('--attach-bundle <name>', 'Attach context bundle');
+researchWorkflow.addOption('--attach-bundle <name>', 'Attach context bundle (repeatable)', {
+  repeatable: true,
+});
 researchWorkflow.addArgument('question', 'Project description');
 
 const args = researchWorkflow.parse(process.argv);
 
-let forwardedArgs = [];
-if (args.outputDir) forwardedArgs.push(`--output-dir=${args.outputDir}`);
-if (args.projectName) forwardedArgs.push(`--project-name=${args.projectName}`);
-if (args.service) forwardedArgs.push(`--service=${args.service}`);
-if (args.all) forwardedArgs.push(`--all`);
-if (args.withAgents) forwardedArgs.push(`--with-agents`);
-if (args.onlyAgents) forwardedArgs.push(`--only-agents`);
-if (args.include && args.include.length > 0)
-  args.include.forEach((i: string) => forwardedArgs.push(`--include=${i}`));
-if (args.exclude && args.exclude.length > 0)
-  args.exclude.forEach((e: string) => forwardedArgs.push(`--exclude=${e}`));
-if (args.allowLogin) forwardedArgs.push(`--allow-login`);
-if (args.model) forwardedArgs.push(`--model=${args.model}`);
-if (args.browserProfile) forwardedArgs.push(`--browser-profile=${args.browserProfile}`);
-if (args.timeout) forwardedArgs.push(`--timeout=${args.timeout}`);
-if (args.stream) forwardedArgs.push(`--stream`);
-if (args.noStream) forwardedArgs.push(`--no-stream`);
-if (args.iterations !== undefined) forwardedArgs.push(`--iterations=${args.iterations}`);
-if (args.noAutoHalt) forwardedArgs.push(`--no-auto-halt`);
-if (args.json) forwardedArgs.push(`--json`);
-if (args.verbose) forwardedArgs.push(`--verbose`);
-if (args.attachBundle && args.attachBundle.length > 0) {
-  args.attachBundle.forEach((b: string) => forwardedArgs.push(`--attach-bundle=${b}`));
+const forwarded: string[] = [];
+if (args.outputDir) forwarded.push(`--output-dir=${args.outputDir}`);
+if (args.projectName) forwarded.push(`--project-name=${args.projectName}`);
+if (args.service) forwarded.push(`--service=${args.service}`);
+if (args.all) forwarded.push('--all');
+if (args.withAgents) forwarded.push('--with-agents');
+if (args.onlyAgents) forwarded.push('--only-agents');
+for (const include of (args.include as string[] | undefined) ?? []) {
+  forwarded.push(`--include=${include}`);
+}
+for (const exclude of (args.exclude as string[] | undefined) ?? []) {
+  forwarded.push(`--exclude=${exclude}`);
+}
+if (args.allowLogin) forwarded.push('--allow-login');
+if (args.model) forwarded.push(`--model=${args.model}`);
+if (args.browserProfile) forwarded.push(`--browser-profile=${args.browserProfile}`);
+if (args.timeout) forwarded.push(`--timeout=${args.timeout}`);
+// `--stream` / `--no-stream` collapse onto one tri-state key.
+if (args.stream === true) forwarded.push('--stream');
+else if (args.stream === false) forwarded.push('--no-stream');
+if (args.iterations !== undefined) forwarded.push(`--iterations=${args.iterations}`);
+// Declared only in its negative form, so commander defaults the key to true.
+if (args.autoHalt === false) forwarded.push('--no-auto-halt');
+if (args.json) forwarded.push('--json');
+if (args.verbose) forwarded.push('--verbose');
+for (const bundle of (args.attachBundle as string[] | undefined) ?? []) {
+  forwarded.push(`--attach-bundle=${bundle}`);
 }
 
-if (args.question) {
-  let q = Array.isArray(args.question) ? args.question.join(' ') : args.question;
-  forwardedArgs.push(`"${q.replace(/"/g, '\\"')}"`);
-}
+if (args.question) forwarded.push(String(args.question));
 
-const argsString = forwardedArgs.join(' ');
-researchWorkflow.emitRunScript(`ah-lib/dist/loops/rigid/research.js ${argsString}`);
+researchWorkflow.emitRunScript('ah-lib/dist/loops/rigid/research.js', forwarded);

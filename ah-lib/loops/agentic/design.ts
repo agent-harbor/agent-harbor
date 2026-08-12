@@ -1,0 +1,79 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * The agentic design loop.
+ *
+ * The playbooks are explicit that a blind rigid loop is the weaker option
+ * ("stateless and prone to false convergence"): the Manager should decide each
+ * step, hold the state of the visual iteration itself, and judge when the
+ * design is actually done. So this loop does not iterate — it assembles the
+ * campaign context from ah-lib (the per-target Manager playbook, the matching
+ * skill, and the mechanical conventions the rigid loop would have used) and
+ * hands the whole thing to one supervisor session that owns the campaign.
+ */
+
+import { sdk } from '@agent-harbor/sdk';
+import {
+  emitDryRunPrompt,
+  flagBool,
+  flagList,
+  flagOptional,
+  flagString,
+  goalOf,
+  parseArgs,
+  readAhLibAsset,
+  renderWorkflowTemplate,
+  runLoop,
+} from '../utils.js';
+import { designTarget } from '../design-targets.js';
+
+async function executeLoop(): Promise<void> {
+  const args = parseArgs();
+
+  const target = flagString(args, 'target', '');
+  if (!target) {
+    throw new Error('Missing --target argument (e.g. `logo` or `website`)');
+  }
+  const brief = flagOptional(args, 'prompt') ?? goalOf(args);
+  const conventions = designTarget(target);
+  const contentDir = flagString(args, 'content-dir', 'previews');
+
+  // The per-target Manager playbook — the same overridable asset the Rust
+  // `AhLib` loader serves as `manager_agent("design/<target>")`. Its absence is
+  // the error, not a reason to improvise.
+  const playbook = readAhLibAsset('agents', 'manager', 'design', `${target}.md`).trim();
+  const skill = conventions.skill
+    ? `## Skill: ${conventions.skill}\n\n${readAhLibAsset('skills', `${conventions.skill}.md`).trim()}`
+    : '';
+
+  const agents = flagList(args, 'agent');
+  const campaignPrompt = renderWorkflowTemplate('design/campaign.md', {
+    PLAYBOOK: playbook,
+    BRIEF: brief || '(none given)',
+    CONTENT_DIR: contentDir,
+    REQUIRED_ARTIFACTS: conventions.requiredArtifacts.map(a => `\`${a}\``).join(', '),
+    PREVIEW_ENTRY: conventions.previewEntry,
+    AGENTS:
+      agents.length > 0
+        ? `The developer asked for these implementation agents: ${agents.join(', ')}.`
+        : 'Choose implementation agents yourself; spawn one per direction so the explorations stay independent.',
+    SKILL: skill,
+  });
+
+  if (flagBool(args, 'dry-run')) {
+    console.log('Outer loop mode: agentic');
+    console.log(`Design target: ${target}`);
+    emitDryRunPrompt(campaignPrompt);
+    return;
+  }
+
+  const session = await sdk.spawnSession({
+    role: 'supervisor',
+    prompt: campaignPrompt,
+    metadata: { target, loopMode: 'agentic', flags: args.flags },
+  });
+  console.log(`Design campaign session spawned with ID: ${session.id}`);
+}
+
+runLoop('agentic design loop', executeLoop);

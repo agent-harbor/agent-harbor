@@ -5,21 +5,12 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { ahLibPath, parseArgs, runLoop } from '../utils.js';
 
-function parseArgs(argv: string[]) {
-  const args: any = {};
-  for (let i = 2; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg.startsWith('--')) {
-      const parts = arg.slice(2).split('=');
-      const key = parts[0];
-      const value = parts.length > 1 ? parts.slice(1).join('=') : true;
-      args[key] = value;
-    }
-  }
-  return args;
-}
-
+/**
+ * Extract the fenced prompt body under the `## Prompt` heading of a workflow
+ * asset — the same convention the Rust `render_agentic_driver_prompt` reads.
+ */
 function extractFencedPrompt(markdown: string): string | null {
   let inPromptSection = false;
   let inFence = false;
@@ -37,9 +28,8 @@ function extractFencedPrompt(markdown: string): string | null {
       if (line.startsWith('```')) {
         if (inFence) {
           return prompt.trim();
-        } else {
-          inFence = true;
         }
+        inFence = true;
       } else if (inFence) {
         prompt += line + '\n';
       }
@@ -48,42 +38,28 @@ function extractFencedPrompt(markdown: string): string | null {
   return null;
 }
 
-const args = parseArgs(process.argv);
+function executeLoop() {
+  const { flags } = parseArgs();
 
-const isDryRun = args['dry-run'];
-const repoRoot = process.cwd(); // Assume we are running at repo root or can infer
-const milestoneFile = args['file'] || 'plan.milestones.org';
-const rawAgent = typeof args['agent'] === 'string' ? args['agent'] : 'gemini-1.5-pro-preview-0409';
+  const workspace = process.cwd();
+  const milestoneFile = typeof flags['file'] === 'string' ? flags['file'] : 'plan.milestones.org';
+  // The agent name is substituted verbatim, exactly as `ah implement
+  // --loop=agentic` does — the driver prompt names an *agent*, and resolving it
+  // to a concrete model is the agent launcher's job, not this script's.
+  const agent = typeof flags['agent'] === 'string' ? flags['agent'] : 'claude';
 
-// Map agent to default model
-let agent = rawAgent;
-if (agent === 'gemini' || agent === 'gemini-pro' || agent === 'pro')
-  agent = 'gemini-1.5-pro-preview-0409';
-else if (agent === 'gemini-flash' || agent === 'flash') agent = 'gemini-1.5-flash-preview-0514';
-else if (agent === 'claude' || agent === 'sonnet') agent = 'claude-3-5-sonnet-20240620';
-else if (agent === 'opus') agent = 'claude-3-opus-20240229';
-else if (agent === 'haiku') agent = 'claude-3-haiku-20240307';
+  const agentPolicy = flags['pin-agent']
+    ? `It is **pinned** (\`--pin-agent\`): use \`${agent}\` for every role — any \`--agent\` override is ignored (\`AH_FORCE_AGENT\` enforces this).`
+    : "Only pass `--agent <name>` for a different agent, and only if the user's instructions explicitly ask for one in a given role.";
 
-const pinAgent = args['pin-agent'];
-const agentPolicy = pinAgent
-  ? `It is **pinned** (\`--pin-agent\`): use \`${agent}\` for every role — any \`--agent\` override is ignored (\`AH_FORCE_AGENT\` enforces this).`
-  : "Only pass `--agent <name>` for a different agent, and only if the user's instructions explicitly ask for one in a given role.";
-
-const workspace = repoRoot;
-
-if (isDryRun) {
-  const workflowPath = path.join(repoRoot, 'ah-lib/workflows/subagent-milestone-execution.md');
+  const workflowPath = ahLibPath('workflows', 'subagent-milestone-execution.md');
   if (!fs.existsSync(workflowPath)) {
-    console.error(`Workflow file not found: ${workflowPath}`);
-    process.exit(1);
+    throw new Error(`Workflow file not found: ${workflowPath}`);
   }
 
-  const raw = fs.readFileSync(workflowPath, 'utf8');
-  const body = extractFencedPrompt(raw);
-
+  const body = extractFencedPrompt(fs.readFileSync(workflowPath, 'utf8'));
   if (!body) {
-    console.error(`No fenced prompt block found under ## Prompt in ${workflowPath}`);
-    process.exit(1);
+    throw new Error(`No fenced prompt block found under ## Prompt in ${workflowPath}`);
   }
 
   const substituted = body
@@ -92,13 +68,22 @@ if (isDryRun) {
     .replaceAll('${agent}', agent)
     .replaceAll('${agent_policy}', agentPolicy);
 
-  console.log('Outer loop mode: agentic');
-  console.log(`Driver execution location: ${workspace}`);
-  console.log('@dry-run-prompt');
-  console.log(substituted);
-  console.log('@end-dry-run-prompt');
-  process.exit(0);
+  if (flags['dry-run']) {
+    console.log('Outer loop mode: agentic');
+    console.log(`Driver execution location: ${workspace}`);
+    console.log('@dry-run-prompt');
+    console.log(substituted);
+    console.log('@end-dry-run-prompt');
+    return;
+  }
+
+  // Launching the supervisor needs the campaign REST server, the relaunch
+  // watchdog and the `AH_FORCE_AGENT`/PATH wiring that `ah implement
+  // --loop=agentic` owns natively; this script only renders the prompt.
+  throw new Error(
+    'Launching the agentic campaign from the workflow engine is not implemented yet — ' +
+      'run `ah implement --loop=agentic` (add --dry-run here to inspect the driver prompt).',
+  );
 }
 
-// TODO: Handle active execution here
-console.log('Executing agentic loop... (placeholder)');
+runLoop('agentic implement loop', executeLoop);

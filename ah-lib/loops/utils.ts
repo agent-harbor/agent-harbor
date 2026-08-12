@@ -3,77 +3,282 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { sdk } from '@agent-harbor/sdk';
+import { sdk, type SpawnSessionRequest, type TaskSessionInfo } from '@agent-harbor/sdk';
+import {
+  flagBool,
+  flagList,
+  flagNumber,
+  flagOptional,
+  flagString,
+  ledgerDirForDomain,
+  parseArgs as parseArgvTail,
+  renderTemplate,
+  unresolvedPlaceholders,
+  type ParsedArgs,
+  type RefinementDomain,
+} from '@agent-harbor/workflow-sdk';
+import * as fs from 'fs';
 import * as path from 'path';
 
+export type { ParsedArgs, RefinementDomain };
+export { flagBool, flagList, flagNumber, flagOptional, flagString };
+
+/** Terminal session statuses reported over the event stream. */
+const COMPLETED_STATUSES = new Set(['completed', 'succeeded', 'done']);
+const FAILED_STATUSES = new Set(['failed', 'error', 'cancelled', 'canceled', 'timed_out']);
+
+export class SessionFailedError extends Error {
+  constructor(
+    readonly sessionId: string,
+    reason: string,
+  ) {
+    super(`Session ${sessionId} failed: ${reason}`);
+    this.name = 'SessionFailedError';
+  }
+}
+
 /**
- * Connects to the SDK event stream to wait for session completion.
+ * Wait for a spawned session to finish by consuming its SSE stream.
+ *
+ * Completion is signalled either by the final turn (`turn_complete` with
+ * `final`, the shape `Task-Orchestration-SDK.md` uses in its worked example) or
+ * by a terminal status event. A stream that ends without either is an error,
+ * not a success — silently treating a dropped connection as "done" is how a
+ * loop marches on top of work that never happened.
  */
 export async function waitForSession(sessionId: string): Promise<void> {
+  let sawTerminal = false;
+
   for await (const event of sdk.subscribeEvents(sessionId)) {
-    const e = event as any;
-    if (
-      e.type === 'session_status_changed' ||
-      e.type === 'session_completed' ||
-      e.type === 'session_error'
-    ) {
-      if (e.status === 'completed' || e.type === 'session_completed') return;
-      if (e.status === 'failed' || e.type === 'session_error')
-        throw new Error(`Session ${sessionId} failed`);
+    const e = event as { type?: string; final?: boolean; status?: string; error?: string };
+
+    if (e.type === 'turn_complete' && e.final) {
+      sawTerminal = true;
+      break;
     }
+    if (e.type === 'session_completed') {
+      sawTerminal = true;
+      break;
+    }
+    if (e.type === 'session_error') {
+      throw new SessionFailedError(sessionId, e.error ?? 'session_error');
+    }
+
+    const status = e.status?.toLowerCase();
+    if (status && FAILED_STATUSES.has(status)) {
+      throw new SessionFailedError(sessionId, status);
+    }
+    if (status && COMPLETED_STATUSES.has(status)) {
+      sawTerminal = true;
+      break;
+    }
+  }
+
+  if (!sawTerminal) {
+    throw new SessionFailedError(sessionId, 'event stream ended before the session completed');
   }
 }
 
-export interface ParsedArgs {
-  projectName: string;
-  applyFindings: string;
-  target: string;
+/** Spawn a session, log its id, and wait for it to finish. */
+export async function runSession(
+  label: string,
+  request: SpawnSessionRequest,
+): Promise<TaskSessionInfo> {
+  console.log(`  -> ${label}`);
+  const session = await sdk.spawnSession(request);
+  console.log(`     session ${session.id}`);
+  await waitForSession(session.id);
+  return session;
+}
+
+/** Spawn every request concurrently and wait for all of them. */
+export async function runSessionsConcurrently(
+  requests: Array<{ label: string; request: SpawnSessionRequest }>,
+): Promise<TaskSessionInfo[]> {
+  return Promise.all(requests.map(({ label, request }) => runSession(label, request)));
 }
 
 /**
- * Parses process.argv to extract common properties used by loop scripts.
+ * Parse `process.argv` (or an explicit argv tail) into flags and positionals.
+ *
+ * Accepts both `--name value` and `--name=value`; see
+ * `@agent-harbor/workflow-sdk`'s `parseArgs` for the full contract.
  */
-export function parseArgs(): ParsedArgs {
-  const args = process.argv.slice(2);
-  let projectName = 'unknown';
-  let applyFindings = '';
-  const targetParts: string[] = [];
+export function parseArgs(argv: string[] = process.argv.slice(2)): ParsedArgs {
+  return parseArgvTail(argv);
+}
 
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--project-name' && i + 1 < args.length) {
-      projectName = args[i + 1];
-      i++;
-    } else if (args[i] === '--apply-findings' && i + 1 < args.length) {
-      applyFindings = args[i + 1];
-      i++;
-    } else if (!args[i].startsWith('--')) {
-      targetParts.push(args[i]);
-    }
+/** The free-form goal: the positional arguments joined back together. */
+export function goalOf(args: ParsedArgs): string {
+  return args.positional.join(' ');
+}
+
+/**
+ * Resolve a path inside the ah-lib asset tree (`agents/`, `skills/`,
+ * `workflows/`, …).
+ *
+ * The resolution order mirrors the Rust `AhLib` loader's: overlay first, then
+ * base, then the checkout. `ah exec` exports `AH_LIB_OVERLAY_DIR` and
+ * `AH_LIB_DIR` from the operator's `--ah-lib-overlay` / `--ah-lib` so a loop
+ * script picks up an overridden prompt template exactly as an in-process
+ * consumer would; without that, an overlay would silently apply to `ah review`
+ * but not to any workflow prompt.
+ */
+export function ahLibCandidates(...segments: string[]): string[] {
+  const roots: string[] = [];
+  if (process.env.AH_LIB_OVERLAY_DIR) roots.push(process.env.AH_LIB_OVERLAY_DIR);
+  if (process.env.AH_LIB_DIR) roots.push(process.env.AH_LIB_DIR);
+  roots.push(path.join(process.cwd(), 'ah-lib'));
+  roots.push(process.cwd());
+  return roots.map(root => path.join(root, ...segments));
+}
+
+export function ahLibPath(...segments: string[]): string {
+  const candidates = ahLibCandidates(...segments);
+  return candidates.find(candidate => fs.existsSync(candidate)) ?? candidates[0];
+}
+
+/** Read an ah-lib asset, with an error that names every path that was tried. */
+export function readAhLibAsset(...segments: string[]): string {
+  const candidates = ahLibCandidates(...segments);
+  const found = candidates.find(candidate => fs.existsSync(candidate));
+  if (!found) {
+    throw new Error(
+      `ah-lib asset not found: ${segments.join('/')}\nlooked in:\n${candidates
+        .map(candidate => `  ${candidate}`)
+        .join('\n')}`,
+    );
   }
-  return { projectName, applyFindings, target: targetParts.join(' ') };
+  return fs.readFileSync(found, 'utf8');
+}
+
+/** Whether an ah-lib asset exists (used for per-target template overrides). */
+export function ahLibAssetExists(...segments: string[]): boolean {
+  return fs.existsSync(ahLibPath(...segments));
 }
 
 /**
- * Standardizes the location of the .spec-refinement ledger.
+ * Load a prompt template from `ah-lib/workflows/` and substitute its variables.
+ *
+ * Every prompt a loop sends to an agent lives in ah-lib rather than in the loop
+ * script, so it participates in the `--ah-lib` / `--ah-lib-overlay` resolution
+ * order and an operator can override any of them without rebuilding.
+ *
+ * A placeholder left unsubstituted is an error: a prompt that reaches an agent
+ * still containing `{{OUTPUT_PATH}}` produces confidently wrong work, and the
+ * failure is far cheaper to see here.
  */
-export function getLedgerPath(projectName: string): string {
-  return path.join(process.cwd(), '.spec-refinement', `${projectName}.milestones.org`);
+export function renderWorkflowTemplate(relativePath: string, vars: Record<string, string>): string {
+  const segments = relativePath.split('/');
+  const rendered = renderTemplate(readAhLibAsset('workflows', ...segments), vars);
+
+  const unresolved = unresolvedPlaceholders(rendered);
+  if (unresolved.length > 0) {
+    throw new Error(
+      `workflows/${relativePath} left placeholders unsubstituted: ${unresolved.join(', ')}`,
+    );
+  }
+  return rendered;
 }
 
 /**
- * A higher-order function that handles try/catch and standardized logging.
+ * Concatenate a context directory into a prompt section.
+ *
+ * Used to thread an `ah research` feature catalog or an `ah spec` suite into a
+ * downstream generation prompt. Files are read in sorted order so the same
+ * directory always renders the same prompt; `maxBytes` bounds the section so a
+ * large suite degrades into a truncated context rather than an unusable one.
+ */
+export function readContextDir(
+  dir: string | undefined,
+  options: { extensions?: string[]; maxBytes?: number } = {},
+): string {
+  if (!dir) return '';
+  const root = path.resolve(dir);
+  if (!fs.existsSync(root)) {
+    throw new Error(`Context directory not found: ${root}`);
+  }
+
+  const extensions = options.extensions ?? ['.md', '.org'];
+  const maxBytes = options.maxBytes ?? 512 * 1024;
+
+  const files = fs
+    .readdirSync(root, { withFileTypes: true })
+    .filter(entry => entry.isFile() && extensions.includes(path.extname(entry.name)))
+    .map(entry => entry.name)
+    .sort();
+
+  const sections: string[] = [];
+  let used = 0;
+  for (const name of files) {
+    const content = fs.readFileSync(path.join(root, name), 'utf8');
+    if (used + content.length > maxBytes) {
+      sections.push(`\n### ${name}\n\n(omitted: context budget reached)`);
+      break;
+    }
+    used += content.length;
+    sections.push(`\n### ${name}\n\n${content}`);
+  }
+
+  return sections.join('\n');
+}
+
+/**
+ * Locate the durable refinement ledger.
+ *
+ * Mirrors the Rust `refinement_ledger_path`: the ledger lives in the
+ * domain's directory alongside — not inside — the spec/features output
+ * directory, so `specs/my-project/` is tracked by
+ * `specs/.spec-refinement/my-project.milestones.org`.
+ */
+export function getLedgerPath(
+  projectName: string,
+  options: { outputDir?: string; ledgerRoot?: string; domain?: RefinementDomain } = {},
+): string {
+  const domain = options.domain ?? 'spec';
+  if (options.ledgerRoot) {
+    return path.join(options.ledgerRoot, `${projectName}.milestones.org`);
+  }
+  const outputDir = options.outputDir ? path.resolve(options.outputDir) : process.cwd();
+  const parent = options.outputDir ? path.dirname(outputDir) : outputDir;
+  return path.join(parent, ledgerDirForDomain(domain), `${projectName}.milestones.org`);
+}
+
+/** The ledger arguments every refinement loop script accepts. */
+export function ledgerPathFromArgs(args: ParsedArgs, domain: RefinementDomain): string {
+  const projectName = flagString(args, 'project-name', 'unknown');
+  return getLedgerPath(projectName, {
+    outputDir: flagOptional(args, 'output-dir'),
+    ledgerRoot: flagOptional(args, 'ledger-root'),
+    domain,
+  });
+}
+
+/**
+ * Run a loop's body with standardized failure reporting.
+ *
+ * A rejected body exits non-zero so `ah exec` reports the failure instead of
+ * treating the workflow as having succeeded.
  */
 export function runLoop(name: string, fn: () => Promise<void> | void): void {
+  const fail = (err: unknown): never => {
+    console.error(`Error in ${name}:`, err instanceof Error ? err.message : err);
+    process.exit(1);
+  };
+
   try {
     const result = fn();
     if (result instanceof Promise) {
-      result.catch(err => {
-        console.error(`Error in ${name}:`, err);
-        process.exit(1);
-      });
+      result.catch(fail);
     }
   } catch (err) {
-    console.error(`Error in ${name}:`, err);
-    process.exit(1);
+    fail(err);
   }
+}
+
+/** Emit a block the workflow engine prints verbatim (used by `--dry-run`). */
+export function emitDryRunPrompt(prompt: string): void {
+  console.log('@dry-run-prompt');
+  console.log(prompt);
+  console.log('@end-dry-run-prompt');
 }
