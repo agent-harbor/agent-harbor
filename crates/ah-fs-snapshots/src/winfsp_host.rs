@@ -1131,7 +1131,9 @@ fn spawn_host_isolated(
                     }
                 } else {
                     let err = std::io::Error::last_os_error();
-                    tracing::warn!("CreateJobObjectW failed; child may orphan on abnormal exit: {err}");
+                    tracing::warn!(
+                        "CreateJobObjectW failed; child may orphan on abnormal exit: {err}"
+                    );
                 }
             }
         }
