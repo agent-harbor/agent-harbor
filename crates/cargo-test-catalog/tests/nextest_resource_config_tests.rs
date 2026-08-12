@@ -15,6 +15,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use std::process::{Child, ExitStatus};
+#[cfg(target_os = "linux")]
+use std::time::Instant;
+
 use cargo_test_catalog::yaml::parse_timeout_duration;
 
 const HOST_INTERACTIVE_GROUP: &str = "host-interactive-e2e";
@@ -2428,6 +2433,39 @@ fn linux_process_is_running(pid: u32) -> bool {
     !status.lines().any(|line| line.starts_with("State:") && line.contains('Z'))
 }
 
+#[cfg(target_os = "linux")]
+fn linux_process_parent(pid: u32) -> Option<u32> {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:")?.trim().parse().ok())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(") ")?;
+    // `fields` starts at proc(5) field 3 (`state`); starttime is field 22.
+    fields.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_has_identity(pid: u32, start_time: u64) -> bool {
+    linux_process_start_time(pid) == Some(start_time)
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_linux_process_identity_exit(pid: u32, start_time: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if !linux_process_has_identity(pid, start_time) || !linux_process_is_running(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    !linux_process_has_identity(pid, start_time) || !linux_process_is_running(pid)
+}
+
 // Only called from the `#[cfg(target_os = "linux")]` test above.
 #[cfg(target_os = "linux")]
 fn write_xvfb_cleanup_log(root: &Path, output: &io::Result<Output>) -> PathBuf {
@@ -2768,39 +2806,119 @@ fn parse_cleanup_candidate_pids(stderr: &str, phase: &str) -> Result<BTreeSet<u3
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
-    let root = workspace_root();
-    let temp = tempfile::tempdir().expect("create live argv fixture root");
-    // Use a private ownership namespace so concurrently running real wrappers
-    // cannot reap the deliberately daemon-shaped fixture.
-    let ownership_root = temp.path().join("isolated worktree with spaces");
-    fs::create_dir(&ownership_root).expect("create isolated worktree root");
-    let hash = worktree_hash(&ownership_root);
-    let fixture_source = temp.path().join("argv-fixture.c");
-    let fake_ah = temp.path().join("ah");
-    fs::write(
-        &fixture_source,
-        "#include <unistd.h>\nint main(void) { for (;;) pause(); }\n",
-    )
-    .expect("write live argv fixture source");
+const PARENT_BOUND_FAKE_AH_SOURCE: &str = r#"
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/prctl.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static int signal_readiness(void) {
+    const char *path = getenv("AH_TEST_PARENT_DEATH_READY_FILE");
+    if (path == NULL) {
+        return 0;
+    }
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd == -1) {
+        return 74;
+    }
+
+    const char marker = '1';
+    ssize_t written;
+    do {
+        written = write(fd, &marker, sizeof(marker));
+    } while (written == -1 && errno == EINTR);
+    if (written != sizeof(marker)) {
+        close(fd);
+        return 75;
+    }
+    if (close(fd) == -1) {
+        return 76;
+    }
+    return 0;
+}
+
+int main(void) {
+    const pid_t expected_parent = getppid();
+    if (expected_parent <= 1) {
+        return 70;
+    }
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) == -1) {
+        return 71;
+    }
+
+    // PR_SET_PDEATHSIG does not report a parent death that raced ahead of the
+    // registration. Re-reading the identity closes that documented race:
+    // https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html
+    if (getppid() != expected_parent) {
+        return 72;
+    }
+
+    const int readiness_status = signal_readiness();
+    if (readiness_status != 0) {
+        return readiness_status;
+    }
+    for (;;) {
+        pause();
+    }
+}
+"#;
+
+#[cfg(target_os = "linux")]
+fn compile_parent_bound_fake_ah(temp: &Path, log: &Path) -> PathBuf {
+    let fixture_source = temp.join("argv-fixture.c");
+    let fake_ah = temp.join("ah");
+    fs::write(&fixture_source, PARENT_BOUND_FAKE_AH_SOURCE).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!(
+                "failed to write parent-bound fixture source {}: {error}",
+                fixture_source.display()
+            ),
+            log,
+        )
+    });
     let compile_output = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
         .arg(&fixture_source)
         .arg("-o")
         .arg(&fake_ah)
         .output()
-        .expect("compile live argv fixture");
-    assert!(
-        compile_output.status.success(),
-        "live argv fixture compilation failed: status={} stdout={} stderr={}",
-        compile_output.status,
-        String::from_utf8_lossy(&compile_output.stdout),
-        String::from_utf8_lossy(&compile_output.stderr)
+        .unwrap_or_else(|error| {
+            panic_with_log(
+                &format!("failed to execute cc for the parent-bound fixture: {error}"),
+                log,
+            )
+        });
+    append_resource_config_log(
+        log,
+        format!(
+            "command: cc -std=c11 -Wall -Wextra -Werror {} -o {}\nstatus: {}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
+            fixture_source.display(),
+            fake_ah.display(),
+            compile_output.status,
+            String::from_utf8_lossy(&compile_output.stdout),
+            String::from_utf8_lossy(&compile_output.stderr)
+        ),
     );
+    if !compile_output.status.success() {
+        panic_with_log(
+            &format!(
+                "parent-bound fixture compilation failed with status {}",
+                compile_output.status
+            ),
+            log,
+        );
+    }
+    fake_ah
+}
 
-    let run_root =
-        format!("/home/test/path with spaces\tand-tab\nwith-newline/.aht-{hash}/run-live-argv");
-    let daemon_args = [
+#[cfg(target_os = "linux")]
+fn live_argv_daemon_args(run_root: &str) -> Vec<String> {
+    vec![
         "--log-file".to_owned(),
         format!("{run_root}/ah-home/daemon.log"),
         "daemon".to_owned(),
@@ -2812,24 +2930,156 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
         format!("{run_root}/sockets/task-manager.sock"),
         "--pid-file".to_owned(),
         format!("{run_root}/ah-home/server.pid"),
-    ];
+    ]
+}
+
+#[cfg(target_os = "linux")]
+struct ScopedTestChild {
+    label: String,
+    child: Option<Child>,
+    log: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl ScopedTestChild {
+    fn new(label: impl Into<String>, child: Child, log: &Path) -> Self {
+        Self {
+            label: label.into(),
+            child: Some(child),
+            log: log.to_owned(),
+        }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.as_ref().expect("scoped test child must remain armed").id()
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.as_mut().expect("scoped test child must remain armed").try_wait()
+    }
+
+    fn terminate_and_reap(&mut self) -> Result<ExitStatus, String> {
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| format!("{} is already disarmed", self.label))?;
+        let status = match child.try_wait() {
+            Ok(Some(status)) => Ok(status),
+            inspection => {
+                let inspection_error = inspection.err();
+                let kill_error = child.kill().err();
+                child.wait().map_err(|wait_error| match kill_error {
+                    Some(kill_error) => format!(
+                        "failed to terminate {}: {kill_error}; failed to reap it: {wait_error}; \
+                         pre-termination inspection error: {inspection_error:?}",
+                        self.label,
+                    ),
+                    None => format!(
+                        "failed to reap {}: {wait_error}; pre-termination inspection error: \
+                         {inspection_error:?}",
+                        self.label,
+                    ),
+                })
+            }
+        };
+        if status.is_ok() {
+            self.child = None;
+        }
+        status
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ScopedTestChild {
+    fn drop(&mut self) {
+        if self.child.is_none() {
+            return;
+        }
+        let result = self.terminate_and_reap();
+        let _ = try_append_resource_config_log(
+            &self.log,
+            format!("drop cleanup for {}: {result:?}\n", self.label),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_parent_bound_fake_ah(
+    fake_ah: &Path,
+    args: &[String],
+    ownership_root: Option<&Path>,
+    label: &str,
+    log: &Path,
+) -> ScopedTestChild {
+    let mut command = Command::new(fake_ah);
+    command
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(ownership_root) = ownership_root {
+        command.env("AH_TEST_WORKTREE_ROOT", ownership_root);
+    } else {
+        command.env_remove("AH_TEST_WORKTREE_ROOT");
+    }
+    command.env_remove("AH_TEST_PARENT_DEATH_READY_FILE");
+    let child = command.spawn().unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to spawn {label} parent-bound fixture: {error}"),
+            log,
+        )
+    });
+    let child = ScopedTestChild::new(label, child, log);
+    append_resource_config_log(log, format!("spawned {label}: pid={}\n", child.id()));
+    child
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
+    let root = workspace_root();
+    let log = write_resource_config_log(
+        &root,
+        "cleanup-test-processes-live-argv",
+        "test: cleanup_test_processes_uses_exact_live_argv_and_environment\n",
+    );
+    let temp = tempfile::tempdir().unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to create live argv fixture root: {error}"),
+            &log,
+        )
+    });
+    // Use a private ownership namespace so concurrently running real wrappers
+    // cannot reap the deliberately daemon-shaped fixture.
+    let ownership_root = temp.path().join("isolated worktree with spaces");
+    fs::create_dir(&ownership_root).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to create isolated worktree root: {error}"),
+            &log,
+        )
+    });
+    let hash = worktree_hash(&ownership_root);
+    let fake_ah = compile_parent_bound_fake_ah(temp.path(), &log);
+
+    let run_root =
+        format!("/home/test/path with spaces\tand-tab\nwith-newline/.aht-{hash}/run-live-argv");
+    let daemon_args = live_argv_daemon_args(&run_root);
     // Keep another valid candidate alive so the primary fixture is not first
     // in the script's sorted PID list. Full-suite concurrency exposed that the
     // assertion must not depend on candidate ordering.
-    let mut concurrent_owned = Command::new(&fake_ah)
-        .args(&daemon_args)
-        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn concurrent exact daemon-child fixture");
-    let mut owned = Command::new(&fake_ah)
-        .args(&daemon_args)
-        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn exact daemon-child fixture");
+    let mut concurrent_owned = spawn_parent_bound_fake_ah(
+        &fake_ah,
+        &daemon_args,
+        Some(&ownership_root),
+        "concurrent exact daemon child",
+        &log,
+    );
+    let mut owned = spawn_parent_bound_fake_ah(
+        &fake_ah,
+        &daemon_args,
+        Some(&ownership_root),
+        "exact daemon child",
+        &log,
+    );
 
     // This non-daemon command contains an exact daemon-shaped token window.
     // Ownership still depends on `daemon` being the root subcommand.
@@ -2845,21 +3095,21 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
         "--task-manager-sock".to_owned(),
         format!("{run_root}/sockets/task-manager.sock"),
     ];
-    let mut deceptive = Command::new(&fake_ah)
-        .args(&deceptive_args)
-        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn deceptive non-daemon fixture");
+    let mut deceptive = spawn_parent_bound_fake_ah(
+        &fake_ah,
+        &deceptive_args,
+        Some(&ownership_root),
+        "deceptive non-daemon",
+        &log,
+    );
 
-    let mut missing_environment = Command::new(&fake_ah)
-        .args(&daemon_args)
-        .env_remove("AH_TEST_WORKTREE_ROOT")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn daemon fixture without worktree environment");
+    let mut missing_environment = spawn_parent_bound_fake_ah(
+        &fake_ah,
+        &daemon_args,
+        None,
+        "daemon without worktree environment",
+        &log,
+    );
 
     let deceptive_root_option_args = [
         "--experimental-features".to_owned(),
@@ -2873,13 +3123,13 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
         "--task-manager-sock".to_owned(),
         format!("{run_root}/sockets/task-manager.sock"),
     ];
-    let mut deceptive_root_option = Command::new(&fake_ah)
-        .args(&deceptive_root_option_args)
-        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn daemon-shaped root-option fixture");
+    let mut deceptive_root_option = spawn_parent_bound_fake_ah(
+        &fake_ah,
+        &deceptive_root_option_args,
+        Some(&ownership_root),
+        "daemon-shaped root option",
+        &log,
+    );
 
     let ambiguous_equals_args = [
         "daemon".to_owned(),
@@ -2893,13 +3143,13 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
         "--task-manager-sock".to_owned(),
         format!("{run_root}/sockets/task-manager.sock"),
     ];
-    let mut ambiguous_equals = Command::new(&fake_ah)
-        .args(&ambiguous_equals_args)
-        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn ambiguous equals-option fixture");
+    let mut ambiguous_equals = spawn_parent_bound_fake_ah(
+        &fake_ah,
+        &ambiguous_equals_args,
+        Some(&ownership_root),
+        "ambiguous equals option",
+        &log,
+    );
 
     let escaped_run_root = format!("/home/test/.aht-{hash}/run-escape/../../developer");
     let malformed_args = [
@@ -2913,13 +3163,13 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
         "--task-manager-sock".to_owned(),
         format!("{escaped_run_root}/task-manager.sock"),
     ];
-    let mut malformed = Command::new(&fake_ah)
-        .args(&malformed_args)
-        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn malformed daemon-path fixture");
+    let mut malformed = spawn_parent_bound_fake_ah(
+        &fake_ah,
+        &malformed_args,
+        Some(&ownership_root),
+        "malformed daemon path",
+        &log,
+    );
 
     std::thread::sleep(Duration::from_millis(50));
     let output = Command::new(root.join("scripts/cleanup-test-processes.sh"))
@@ -2927,8 +3177,7 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
         .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
         .env_remove("AH_TEST_CLEANUP_PS_FIXTURE")
         .env("AH_TEST_CLEANUP_DRY_RUN", "1")
-        .output()
-        .expect("run live argv cleanup scan");
+        .output();
 
     let concurrent_owned_pid = concurrent_owned.id();
     let owned_pid = owned.id();
@@ -2937,29 +3186,55 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
     let deceptive_root_option_pid = deceptive_root_option.id();
     let ambiguous_equals_pid = ambiguous_equals.id();
     let malformed_pid = malformed.id();
-    for child in [
-        &mut concurrent_owned,
-        &mut owned,
-        &mut deceptive,
-        &mut missing_environment,
-        &mut deceptive_root_option,
-        &mut ambiguous_equals,
-        &mut malformed,
+    let mut fixture_cleanup_errors = Vec::new();
+    for (label, child) in [
+        ("concurrent exact daemon child", &mut concurrent_owned),
+        ("exact daemon child", &mut owned),
+        ("deceptive non-daemon", &mut deceptive),
+        (
+            "daemon without worktree environment",
+            &mut missing_environment,
+        ),
+        ("daemon-shaped root option", &mut deceptive_root_option),
+        ("ambiguous equals option", &mut ambiguous_equals),
+        ("malformed daemon path", &mut malformed),
     ] {
-        child.kill().expect("terminate live argv fixture");
-        child.wait().expect("reap live argv fixture");
+        match child.terminate_and_reap() {
+            Ok(status) => append_resource_config_log(
+                &log,
+                format!("terminated and reaped {label}: status={status}\n"),
+            ),
+            Err(error) => {
+                fixture_cleanup_errors.push(error);
+            }
+        }
     }
 
+    append_resource_config_log(
+        &log,
+        format!("fixture_cleanup_errors={fixture_cleanup_errors:?}\n"),
+    );
+    let output = output.unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to run live argv cleanup scan: {error}"),
+            &log,
+        )
+    });
+
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let log = write_resource_config_log(
-        &root,
-        "cleanup-test-processes-live-argv",
+    append_resource_config_log(
+        &log,
         format!(
-            "status={}\nconcurrent_owned_pid={concurrent_owned_pid}\nowned_pid={owned_pid}\ndeceptive_pid={deceptive_pid}\nmissing_environment_pid={missing_environment_pid}\ndeceptive_root_option_pid={deceptive_root_option_pid}\nambiguous_equals_pid={ambiguous_equals_pid}\nmalformed_pid={malformed_pid}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            "command: scripts/cleanup-test-processes.sh live-argv-regression\nstatus={}\nconcurrent_owned_pid={concurrent_owned_pid}\nowned_pid={owned_pid}\ndeceptive_pid={deceptive_pid}\nmissing_environment_pid={missing_environment_pid}\ndeceptive_root_option_pid={deceptive_root_option_pid}\nambiguous_equals_pid={ambiguous_equals_pid}\nmalformed_pid={malformed_pid}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             stderr
         ),
+    );
+    assert!(
+        fixture_cleanup_errors.is_empty(),
+        "all live argv fixtures must be terminated and reaped: {fixture_cleanup_errors:?}; {}",
+        test_log_context(&log)
     );
     assert!(
         output.status.success(),
@@ -3002,6 +3277,212 @@ fn cleanup_test_processes_uses_exact_live_argv_and_environment() {
     assert!(
         !candidates.contains(&malformed_pid),
         "lexically escaping a test run must not prove test ownership; candidates={candidates:?}; stderr={stderr}; {}",
+        test_log_context(&log)
+    );
+}
+
+/// Proves the real argv fixture cannot outlive a killed fixture-owning process.
+///
+/// @tag process-lifecycle
+/// @tag linux
+#[cfg(target_os = "linux")]
+#[test]
+fn live_argv_fixture_exits_when_its_owner_is_killed() {
+    let root = workspace_root();
+    let log = write_resource_config_log(
+        &root,
+        "live-argv-parent-death",
+        "test: live_argv_fixture_exits_when_its_owner_is_killed\n",
+    );
+    let temp = tempfile::tempdir().unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to create parent-death fixture root: {error}"),
+            &log,
+        )
+    });
+    let fake_ah = compile_parent_bound_fake_ah(temp.path(), &log);
+    let ownership_root = temp.path().join("isolated owner-crash worktree");
+    fs::create_dir(&ownership_root).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to create owner-crash worktree root: {error}"),
+            &log,
+        )
+    });
+    let hash = worktree_hash(&ownership_root);
+    let run_root = format!("/home/test/.aht-{hash}/run-parent-death");
+    let daemon_args = live_argv_daemon_args(&run_root);
+    let fixture_pid_file = temp.path().join("fixture.pid");
+    let readiness_file = temp.path().join("parent-death.ready");
+    let owner_stdout_path = temp.path().join("owner.stdout");
+    let owner_stderr_path = temp.path().join("owner.stderr");
+    let owner_stdout = fs::File::create(&owner_stdout_path).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to create owner stdout capture: {error}"),
+            &log,
+        )
+    });
+    let owner_stderr = fs::File::create(&owner_stderr_path).unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to create owner stderr capture: {error}"),
+            &log,
+        )
+    });
+
+    // The shell is the deliberately crashable owner. The background command
+    // remains its direct child because the shell must wait after recording the
+    // PID; killing the shell therefore exercises the fixture's kernel-owned
+    // parent-death contract instead of Rust cleanup.
+    let owner = Command::new("sh")
+        .args([
+            "-c",
+            r#"
+set -eu
+fake_ah=$1
+pid_file=$2
+shift 2
+"$fake_ah" "$@" >/dev/null 2>&1 &
+fixture_pid=$!
+printf '%s\n' "$fixture_pid" >"$pid_file"
+wait "$fixture_pid"
+"#,
+            "fixture-owner",
+        ])
+        .arg(&fake_ah)
+        .arg(&fixture_pid_file)
+        .args(&daemon_args)
+        .env("AH_TEST_WORKTREE_ROOT", &ownership_root)
+        .env("AH_TEST_PARENT_DEATH_READY_FILE", &readiness_file)
+        .stdout(owner_stdout)
+        .stderr(owner_stderr)
+        .spawn()
+        .unwrap_or_else(|error| {
+            panic_with_log(
+                &format!("failed to spawn intermediate fixture owner: {error}"),
+                &log,
+            )
+        });
+    let mut owner = ScopedTestChild::new("intermediate fixture owner", owner, &log);
+    let owner_pid = owner.id();
+
+    let initialization_deadline = Instant::now() + Duration::from_secs(5);
+    let mut fixture_pid = None;
+    while Instant::now() < initialization_deadline {
+        fixture_pid = fs::read_to_string(&fixture_pid_file)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok());
+        if fixture_pid.is_some() && readiness_file.is_file() {
+            break;
+        }
+        if !matches!(owner.try_wait(), Ok(None)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let ready = readiness_file.is_file();
+    let fixture_parent = fixture_pid.and_then(linux_process_parent);
+    let fixture_start_time = fixture_pid.and_then(linux_process_start_time);
+    let fixture_executable =
+        fixture_pid.and_then(|pid| fs::read_link(format!("/proc/{pid}/exe")).ok());
+    let fixture_running_before_kill = fixture_pid.is_some_and(linux_process_is_running);
+
+    let owner_termination = owner.terminate_and_reap();
+    #[cfg(unix)]
+    let owner_was_sigkill = owner_termination.as_ref().is_ok_and(|status| {
+        std::os::unix::process::ExitStatusExt::signal(status) == Some(libc::SIGKILL)
+    });
+    let fixture_exited = match (fixture_pid, fixture_start_time) {
+        (Some(pid), Some(start_time)) => wait_for_linux_process_identity_exit(pid, start_time),
+        _ => false,
+    };
+    let live_pid1_orphan = match (fixture_pid, fixture_start_time) {
+        (Some(pid), Some(start_time)) => {
+            linux_process_has_identity(pid, start_time)
+                && linux_process_is_running(pid)
+                && linux_process_parent(pid) == Some(1)
+        }
+        _ => false,
+    };
+
+    // A failed assertion must not recreate the leak this regression guards.
+    let mut emergency_cleanup_succeeded = None;
+    if let (Some(pid), Some(start_time)) = (fixture_pid, fixture_start_time) {
+        if linux_process_has_identity(pid, start_time) && linux_process_is_running(pid) {
+            // SAFETY: the start-time check above proves this is still the exact
+            // fixture process spawned by this test, rather than a reused PID.
+            let kill_result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            let kill_error = (kill_result == -1).then(io::Error::last_os_error);
+            let exited = wait_for_linux_process_identity_exit(pid, start_time);
+            append_resource_config_log(
+                &log,
+                format!("emergency fixture kill error: {kill_error:?}\n"),
+            );
+            emergency_cleanup_succeeded = Some(exited);
+        }
+    }
+
+    let owner_stdout = fs::read_to_string(&owner_stdout_path)
+        .unwrap_or_else(|error| format!("<failed to read owner stdout: {error}>"));
+    let owner_stderr = fs::read_to_string(&owner_stderr_path)
+        .unwrap_or_else(|error| format!("<failed to read owner stderr: {error}>"));
+    append_resource_config_log(
+        &log,
+        format!(
+            "owner_pid={owner_pid}\nfixture_pid={fixture_pid:?}\nready={ready}\nfixture_parent={fixture_parent:?}\nfixture_start_time={fixture_start_time:?}\nfixture_executable={fixture_executable:?}\nfixture_running_before_kill={fixture_running_before_kill}\nowner_termination={owner_termination:?}\nowner_was_sigkill={owner_was_sigkill}\nfixture_exited={fixture_exited}\nlive_pid1_orphan={live_pid1_orphan}\nemergency_cleanup_succeeded={emergency_cleanup_succeeded:?}\n\n--- owner stdout ---\n{owner_stdout}\n--- owner stderr ---\n{owner_stderr}\n",
+        ),
+    );
+
+    assert!(
+        fixture_pid.is_some(),
+        "intermediate owner must report the real fixture PID; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        ready,
+        "fixture must report readiness after registering its parent-death signal; {}",
+        test_log_context(&log)
+    );
+    assert_eq!(
+        fixture_parent,
+        Some(owner_pid),
+        "fixture must be a direct child of the process killed by the regression; {}",
+        test_log_context(&log)
+    );
+    assert_eq!(
+        fixture_executable.as_deref(),
+        Some(fake_ah.as_path()),
+        "reported PID must execute the generated fake ah fixture; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        fixture_running_before_kill,
+        "fixture must be live before its owner is killed; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        owner_termination.is_ok(),
+        "intermediate owner must be terminated and reaped; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        owner_was_sigkill,
+        "intermediate owner must remain live until deliberately killed with SIGKILL; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        fixture_exited,
+        "parent-bound fake ah must exit within two seconds of owner death; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        !live_pid1_orphan,
+        "fake ah must not remain a live PID-1 orphan after owner death; {}",
+        test_log_context(&log)
+    );
+    assert_ne!(
+        emergency_cleanup_succeeded,
+        Some(false),
+        "emergency cleanup must terminate the captured fixture identity; {}",
         test_log_context(&log)
     );
 }
@@ -4194,6 +4675,17 @@ fn write_resource_config_log(root: &Path, name: &str, body: impl AsRef<[u8]>) ->
     fs::write(&log, body)
         .unwrap_or_else(|error| panic!("failed to write {}: {error}", log.display()));
     log
+}
+
+fn append_resource_config_log(log: &Path, body: impl AsRef<[u8]>) {
+    try_append_resource_config_log(log, body).unwrap_or_else(|error| {
+        panic_with_log(&format!("failed to append test evidence: {error}"), log)
+    });
+}
+
+fn try_append_resource_config_log(log: &Path, body: impl AsRef<[u8]>) -> io::Result<()> {
+    let mut file = OpenOptions::new().append(true).open(log)?;
+    file.write_all(body.as_ref())
 }
 
 fn test_log_context(log: &Path) -> String {
