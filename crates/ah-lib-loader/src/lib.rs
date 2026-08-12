@@ -76,6 +76,21 @@ impl AhLib {
         }
     }
 
+    /// The configured base directory (`--ah-lib`), if any.
+    ///
+    /// Exposed so out-of-process consumers of ah-lib assets — the workflow
+    /// loop scripts launched by `ah exec` — can be pointed at the same tree
+    /// this loader resolves against instead of guessing from the working
+    /// directory.
+    pub fn base_path(&self) -> Option<&Path> {
+        self.base_path.as_deref()
+    }
+
+    /// The configured overlay directory (`--ah-lib-overlay`), if any.
+    pub fn overlay_path(&self) -> Option<&Path> {
+        self.overlay_path.as_deref()
+    }
+
     /// Return a loader that uses `overlay_path` only when this loader does not
     /// already have an explicit overlay and the path exists.
     ///

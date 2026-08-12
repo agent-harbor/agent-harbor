@@ -568,11 +568,12 @@ async fn run() -> Result<()> {
         Some(Commands::Plan(args)) => args.run(&config_result.config, &ah_lib).await,
         Some(Commands::Exec(args)) => {
             let repo_root =
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-            args.clone().run(&repo_root, &config_result.config).await
+                cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                });
+            args.run(&repo_root, &config_result.config, &ah_lib).await
         }
-        Some(Commands::Design(args)) => args.run(&config_result.config).await,
-
+        Some(Commands::Design(args)) => args.run(&config_result.config, &ah_lib).await,
         Some(Commands::ShowSandboxExecution(args)) => args.run().await,
         Some(Commands::Tui(args)) => {
             args.run(

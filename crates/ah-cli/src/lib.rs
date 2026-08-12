@@ -33,8 +33,8 @@ pub mod design_cmd;
 pub(crate) mod display_session;
 pub mod editor;
 pub mod editor_mux;
-pub mod exec_cmd;
 pub mod enroll;
+pub mod exec_cmd;
 pub mod executor;
 pub mod extras;
 pub mod extras_resolve;
@@ -259,7 +259,9 @@ pub enum Commands {
     Spec(spec::SpecArgs),
     /// Generate a milestone plan from specs and features
     Plan(plan::PlanArgs),
+    /// Run a workflow script on the Generalized Workflow Engine
     Exec(exec_cmd::ExecArgs),
+    /// Design visual assets and websites via a Manager Agent
     Design(design_cmd::DesignArgs),
     ShowSandboxExecution(show_execution::ShowExecArgs),
     Config {
