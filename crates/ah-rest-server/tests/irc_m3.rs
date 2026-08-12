@@ -47,7 +47,7 @@ use ah_rest_server::irc_inbound::{
     IRC_DEGRADED_LAST_ERROR, IrcInboundContext, IrcInboundDispatcher,
 };
 
-use irc_fixtures::ErgoFixture;
+use irc_fixtures::{ErgoFixture, line_confirms_channel_member};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 
@@ -417,12 +417,12 @@ async fn irc_reconnect_with_backoff() {
     alice.handshake("alice", Some(("alice", "alicepass1"))).await;
     alice.write_line("JOIN #m3reconnect").await;
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    let names = alice
-        .wait_for_line(deadline, |l| {
-            l.contains(" 353 ") && l.contains("#m3reconnect") && l.contains(BOT_NICK)
+    let membership = alice
+        .wait_for_line(deadline, |line| {
+            line_confirms_channel_member(line, "#m3reconnect", BOT_NICK)
         })
         .await;
-    assert!(names.is_some(), "bot must join #m3reconnect on ergo A");
+    assert!(membership.is_some(), "bot must join #m3reconnect on ergo A");
 
     // Step 3 — kill ergo A.  Drop alice's session first (it would
     // otherwise hold a TCP half-open against ergo).
@@ -493,18 +493,14 @@ async fn irc_reconnect_with_backoff() {
     let mut alice_b = RawIrcSession::connect(&ergo_b.tcp_addr()).await;
     alice_b.handshake("alice", Some(("alice", "alicepass1"))).await;
     alice_b.write_line("JOIN #m3reconnect").await;
-    let bot_prefix = format!(":{BOT_NICK}!");
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    let names_b = alice_b
-        .wait_for_line(deadline, |l| {
-            // The bot's JOIN echo: `:ahbot!… JOIN #m3reconnect`
-            // OR (race winner) NAMES burst listing the bot.
-            (l.starts_with(&bot_prefix) && l.contains(" JOIN ") && l.contains("#m3reconnect"))
-                || (l.contains(" 353 ") && l.contains("#m3reconnect") && l.contains(BOT_NICK))
+    let membership_b = alice_b
+        .wait_for_line(deadline, |line| {
+            line_confirms_channel_member(line, "#m3reconnect", BOT_NICK)
         })
         .await;
     assert!(
-        names_b.is_some(),
+        membership_b.is_some(),
         "bot must reconnect + JOIN #m3reconnect on ergo B within 60s"
     );
 
@@ -597,13 +593,13 @@ async fn irc_flood_protection_token_bucket() {
     alice.handshake("alice", Some(("alice", "alicepass1"))).await;
     alice.write_line("JOIN #m3flood").await;
 
-    let names_deadline = std::time::Instant::now() + Duration::from_secs(8);
-    let names = alice
-        .wait_for_line(names_deadline, |l| {
-            l.contains(" 353 ") && l.contains("#m3flood") && l.contains(BOT_NICK)
+    let membership_deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let membership = alice
+        .wait_for_line(membership_deadline, |line| {
+            line_confirms_channel_member(line, "#m3flood", BOT_NICK)
         })
         .await;
-    assert!(names.is_some(), "bot must JOIN #m3flood");
+    assert!(membership.is_some(), "bot must JOIN #m3flood");
 
     // Trigger the burst: alice says "ahbot: go".  The dispatcher then
     // emits 10 PRIVMSGs back to the channel.
@@ -734,13 +730,13 @@ async fn irc_concurrent_install_supervisor() {
         alice.handshake(&nick, Some((&nick, &pass))).await;
         alice.write_line("JOIN #m3multi").await;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let names = alice
-            .wait_for_line(deadline, |l| {
-                l.contains(" 353 ") && l.contains("#m3multi") && l.contains(BOT_NICK)
+        let membership = alice
+            .wait_for_line(deadline, |line| {
+                line_confirms_channel_member(line, "#m3multi", BOT_NICK)
             })
             .await;
         assert!(
-            names.is_some(),
+            membership.is_some(),
             "bot must JOIN #m3multi on ergo #{i} within 10s"
         );
         alices.push(alice);

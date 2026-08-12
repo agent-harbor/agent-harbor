@@ -45,6 +45,45 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+use ah_bot_manager::IrcMessage;
+
+/// Return whether an IRC line proves that `nick` is present in `channel`.
+///
+/// IRC reports channel membership in two ordering-dependent ways: a client
+/// joining after `nick` sees `nick` in its `353` NAMES reply, while a client
+/// already in the channel sees `nick`'s subsequent `JOIN`. Tests must accept
+/// both events or they turn asynchronous worker startup into a race.
+pub fn line_confirms_channel_member(line: &str, channel: &str, nick: &str) -> bool {
+    let Some(message) = IrcMessage::parse(line) else {
+        return false;
+    };
+
+    match message.command.as_str() {
+        "353" => {
+            // RPL_NAMREPLY is `<client> <symbol> <channel> :<members>`.
+            // Match the protocol-defined channel slot so an unrelated
+            // parameter cannot make a reply for another channel pass.
+            message.params.get(2).is_some_and(|listed| listed.eq_ignore_ascii_case(channel))
+                && message.params.last().is_some_and(|members| {
+                    members.split_ascii_whitespace().any(|member| {
+                        member
+                            .trim_start_matches(['~', '&', '@', '%', '+'])
+                            .eq_ignore_ascii_case(nick)
+                    })
+                })
+        }
+        "JOIN" => {
+            let (joining_nick, _, _) = message.split_user_prefix();
+            joining_nick.eq_ignore_ascii_case(nick)
+                && message
+                    .params
+                    .first()
+                    .is_some_and(|joined| joined.eq_ignore_ascii_case(channel))
+        }
+        _ => false,
+    }
+}
+
 /// Allocate an OS-assigned free port on 127.0.0.1.
 pub fn pick_free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");

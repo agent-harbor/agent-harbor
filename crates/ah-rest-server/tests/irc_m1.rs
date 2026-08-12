@@ -36,7 +36,7 @@ use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::irc_inbound::{ScriptedIrcDispatcher, is_channel_mention};
 
-use irc_fixtures::ErgoFixture;
+use irc_fixtures::{ErgoFixture, line_confirms_channel_member};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 
@@ -315,21 +315,21 @@ async fn irc_m1_ergo_inbound_to_outbound() {
     });
 
     // Open alice's connection, join #testroom, and confirm the bot is
-    // already in the channel by inspecting alice's NAMES (353) reply.
+    // in the channel through either ordering-dependent membership event.
     let mut alice = RawIrcSession::connect(&ergo.tcp_addr()).await;
     alice.handshake("alice", Some(("alice", "alicepass1"))).await;
     alice.write_line("JOIN #testroom").await;
 
-    // Wait up to 5s for the bot to appear in #testroom NAMES.
-    let names_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let names_line = alice
-        .wait_for_line(names_deadline, |line| {
-            line.contains(" 353 ") && line.contains("#testroom") && line.contains(BOT_NICK)
+    // Wait up to 5s for the bot's membership to become observable.
+    let membership_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let membership_line = alice
+        .wait_for_line(membership_deadline, |line| {
+            line_confirms_channel_member(line, "#testroom", BOT_NICK)
         })
         .await;
     assert!(
-        names_line.is_some(),
-        "bot must appear in alice's #testroom NAMES list within 5s — \
+        membership_line.is_some(),
+        "bot membership in alice's #testroom must be observable within 5s — \
          confirms the supervisor's worker connected + joined"
     );
 

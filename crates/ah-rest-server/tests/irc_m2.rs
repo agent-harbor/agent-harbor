@@ -52,7 +52,7 @@ use ah_rest_server::irc_inbound::{
     ScriptedIrcDispatcher,
 };
 
-use irc_fixtures::ErgoFixture;
+use irc_fixtures::{ErgoFixture, line_confirms_channel_member};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 
@@ -220,6 +220,47 @@ async fn respond_ping_if_any(line: &str, writer: &mut WriteHalf<TcpStream>) {
 
 const BOT_NICK: &str = "ahbot";
 const BOT_PASSWORD: &str = "botpass1";
+
+/// Verifies membership readiness accepts both IRC event orderings.
+///
+/// @tag irc
+/// @tag regression
+#[test]
+fn channel_membership_accepts_names_and_late_join() {
+    assert!(line_confirms_channel_member(
+        ":ah.test.local 353 bob = #TESTROOM :@AhBoT bob",
+        "#testroom",
+        BOT_NICK,
+    ));
+    assert!(line_confirms_channel_member(
+        ":AHBOT!ahbot@localhost JOIN :#TESTROOM",
+        "#testroom",
+        BOT_NICK,
+    ));
+}
+
+/// Verifies membership readiness requires an exact nick and channel match.
+///
+/// @tag irc
+/// @tag regression
+#[test]
+fn channel_membership_rejects_lookalikes_and_other_channels() {
+    assert!(!line_confirms_channel_member(
+        ":ah.test.local 353 bob = #testroom :ahbot-helper bob",
+        "#testroom",
+        BOT_NICK,
+    ));
+    assert!(!line_confirms_channel_member(
+        ":ah.test.local 353 bob = #other :ahbot bob",
+        "#testroom",
+        BOT_NICK,
+    ));
+    assert!(!line_confirms_channel_member(
+        ":ahbot!ahbot@localhost JOIN :#other",
+        "#testroom",
+        BOT_NICK,
+    ));
+}
 
 // reason: this test seed helper aggregates the IRC install fixture
 // inputs; collapsing them into a struct would just duplicate the
@@ -639,15 +680,15 @@ async fn irc_channel_flow_a_token_bind() {
     alice.write_line("JOIN #testroom").await;
 
     // Wait for the bot to appear in the channel.
-    let names_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let names = alice
-        .wait_for_line(names_deadline, |line| {
-            line.contains(" 353 ") && line.contains("#testroom") && line.contains(BOT_NICK)
+    let membership_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let membership = alice
+        .wait_for_line(membership_deadline, |line| {
+            line_confirms_channel_member(line, "#testroom", BOT_NICK)
         })
         .await;
     assert!(
-        names.is_some(),
-        "bot must appear in #testroom NAMES within 5s"
+        membership.is_some(),
+        "bot membership in #testroom must be observable within 5s"
     );
 
     // Send the /connect with the project-bind token.
@@ -772,13 +813,16 @@ async fn irc_channel_flow_b_workspace_picker() {
     alice.handshake("alice", Some(("alice", "alicepass1"))).await;
     alice.write_line("JOIN #testroom").await;
 
-    let names_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let names = alice
-        .wait_for_line(names_deadline, |line| {
-            line.contains(" 353 ") && line.contains("#testroom") && line.contains(BOT_NICK)
+    let membership_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let membership = alice
+        .wait_for_line(membership_deadline, |line| {
+            line_confirms_channel_member(line, "#testroom", BOT_NICK)
         })
         .await;
-    assert!(names.is_some(), "bot must appear in #testroom NAMES");
+    assert!(
+        membership.is_some(),
+        "bot membership in #testroom must be observable"
+    );
 
     // Bare /connect in-channel — bot PMs the picker to alice.
     alice.privmsg("#testroom", &format!("{BOT_NICK}: /connect")).await;
@@ -876,23 +920,44 @@ async fn irc_unbound_sender_dropped_in_channel() {
     let inner_scripted = wiring.inner_scripted.clone();
     state.irc_dispatcher = Some(Arc::new(wiring.dispatcher));
 
+    // Join before starting the AH server so this regression deterministically
+    // exercises the valid ordering where Bob sees the bot's later JOIN event,
+    // not a NAMES reply that already contains the bot.
+    let mut bob = RawIrcSession::connect(&ergo.tcp_addr()).await;
+    bob.handshake("bob", Some(("bob", "bobpass1"))).await;
+    bob.write_line("JOIN #testroom").await;
+    let bob_joined = bob
+        .wait_for_line(std::time::Instant::now() + Duration::from_secs(5), |line| {
+            ah_bot_manager::IrcMessage::parse(line).is_some_and(|message| {
+                message.command == "366"
+                    && message
+                        .params
+                        .get(1)
+                        .is_some_and(|channel| channel.eq_ignore_ascii_case("#testroom"))
+            })
+        })
+        .await;
+    assert!(
+        bob_joined.is_some(),
+        "bob must join #testroom before AH starts"
+    );
+
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
     let serve = tokio::spawn(async move {
         let _ = bound.serve().await;
     });
 
-    let mut bob = RawIrcSession::connect(&ergo.tcp_addr()).await;
-    bob.handshake("bob", Some(("bob", "bobpass1"))).await;
-    bob.write_line("JOIN #testroom").await;
-
-    let names_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let names = bob
-        .wait_for_line(names_deadline, |line| {
-            line.contains(" 353 ") && line.contains("#testroom") && line.contains(BOT_NICK)
+    let membership_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let membership = bob
+        .wait_for_line(membership_deadline, |line| {
+            line_confirms_channel_member(line, "#testroom", BOT_NICK)
         })
         .await;
-    assert!(names.is_some(), "bot must appear in #testroom NAMES");
+    assert!(
+        membership.is_some(),
+        "bot membership in #testroom must be observable"
+    );
 
     // Bob is NOT bound — channel mention must be dropped silently.
     bob.privmsg("#testroom", &format!("{BOT_NICK}: hello")).await;
