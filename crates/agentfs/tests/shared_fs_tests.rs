@@ -124,12 +124,89 @@ const PREEXISTING_FSKIT_MOUNT: &str = ".cache/agent-harbor/fskit_mount";
 /// default that caused unnecessary disk pressure during full-suite runs.
 const BUMP_ALLOCATOR_TEST_DEVICE_SIZE_MB: u32 = 4096;
 
+const REUSABLE_MOUNT_HEALTH_PROBE_BYTES: u64 = 2;
+
+/// InMemory grows a file's backing `Vec` to its logical length. The large-file
+/// test seeks to 2 GiB + 1 and writes one byte, so it needs 2 GiB + 2 bytes even
+/// though the operation is sparse at the VFS layer. Include the health probe's
+/// retained allocation so an exact-boundary admission remains sufficient.
+const LARGE_FILE_2GB_REQUIRED_CAPACITY_BYTES: u64 =
+    2 * 1024 * 1024 * 1024 + 2 + REUSABLE_MOUNT_HEALTH_PROBE_BYTES;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReusableMountCapacity {
+    Sufficient { available_bytes: u64 },
+    Insufficient { available_bytes: u64 },
+    ProbeFailed,
+}
+
+/// Assess whether a capacity probe can safely admit a workload to a reusable mount.
+///
+/// `statvfs(2)` reports capacity as a block count and fragment size. Treat an
+/// unavailable probe, a nonsensical zero fragment size, or multiplication
+/// overflow as indeterminate so callers use an isolated mount instead.
+fn assess_reusable_mount_capacity(
+    probe: Option<(u64, u64)>,
+    required_bytes: u64,
+) -> ReusableMountCapacity {
+    let Some((available_blocks, fragment_size)) = probe else {
+        return ReusableMountCapacity::ProbeFailed;
+    };
+    if fragment_size == 0 {
+        return ReusableMountCapacity::ProbeFailed;
+    }
+    let Some(available_bytes) = available_blocks.checked_mul(fragment_size) else {
+        return ReusableMountCapacity::ProbeFailed;
+    };
+
+    if available_bytes >= required_bytes {
+        ReusableMountCapacity::Sufficient { available_bytes }
+    } else {
+        ReusableMountCapacity::Insufficient { available_bytes }
+    }
+}
+
+#[cfg(unix)]
+fn statvfs_value_to_u64<T: TryInto<u64>>(value: T) -> Option<u64> {
+    value.try_into().ok()
+}
+
+fn probe_reusable_mount_capacity(mount_point: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = std::ffi::CString::new(mount_point.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `statvfs` initializes every field before returning success.
+        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } != 0 {
+            return None;
+        }
+        Some((
+            statvfs_value_to_u64(stats.f_bavail)?,
+            statvfs_value_to_u64(stats.f_frsize)?,
+        ))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = mount_point;
+        None
+    }
+}
+
 /// Check if a pre-existing mount is available at the given absolute mount point.
 ///
 /// Returns the mount point path if `mount_point` exists, is an actual
 /// mount (verified via the `mount` command output), and is functionally healthy
-/// (can create, read back, and remove a probe file).
-fn try_preexisting_mount_at(mount_point: &Path) -> Option<PathBuf> {
+/// (can create, read back, and remove a probe file). When
+/// `required_capacity_bytes` is `Some`, capacity must also be determinable and
+/// sufficient; this is used only for reusable FUSE mounts, which can fall back
+/// to a fresh standalone mount.
+fn try_preexisting_mount_at(
+    mount_point: &Path,
+    required_capacity_bytes: Option<u64>,
+) -> Option<PathBuf> {
     if !mount_point.exists() {
         return None;
     }
@@ -141,6 +218,35 @@ fn try_preexisting_mount_at(mount_point: &Path) -> Option<PathBuf> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !mount_output_contains_mount_point(&stdout, mount_point) {
         return None;
+    }
+
+    // Check capacity before the functional probe so a known-insufficient
+    // log-structured mount is not mutated merely to decide against reusing it.
+    if let Some(required_bytes) = required_capacity_bytes {
+        match assess_reusable_mount_capacity(
+            probe_reusable_mount_capacity(mount_point),
+            required_bytes,
+        ) {
+            ReusableMountCapacity::Sufficient { .. } => {}
+            ReusableMountCapacity::Insufficient { available_bytes } => {
+                eprintln!(
+                    "Reusable FUSE mount {} has {} available bytes, but this test requires at \
+                     least {}; using a fresh standalone FUSE mount",
+                    mount_point.display(),
+                    available_bytes,
+                    required_bytes
+                );
+                return None;
+            }
+            ReusableMountCapacity::ProbeFailed => {
+                eprintln!(
+                    "Could not determine available capacity for reusable FUSE mount {}; using a \
+                     fresh standalone FUSE mount",
+                    mount_point.display()
+                );
+                return None;
+            }
+        }
     }
 
     // Verify the mount is functionally healthy by doing a write/read/delete probe.
@@ -223,6 +329,50 @@ agentfs@local on /tmp/agentfs-fuse-agent-harbor-abc123-old (macfuse, local, node
             output,
             Path::new("/tmp/agentfs-fuse-agent-harbor")
         ));
+    }
+
+    #[test]
+    fn reusable_mount_capacity_accepts_exact_requirement() {
+        assert_eq!(
+            assess_reusable_mount_capacity(Some((512, 4096)), 512 * 4096),
+            ReusableMountCapacity::Sufficient {
+                available_bytes: 512 * 4096
+            }
+        );
+    }
+
+    #[test]
+    fn reusable_mount_capacity_rejects_one_byte_short() {
+        assert_eq!(
+            assess_reusable_mount_capacity(Some((511, 4096)), 511 * 4096 + 1),
+            ReusableMountCapacity::Insufficient {
+                available_bytes: 511 * 4096
+            }
+        );
+    }
+
+    #[test]
+    fn reusable_mount_capacity_rejects_overflow() {
+        assert_eq!(
+            assess_reusable_mount_capacity(Some((u64::MAX, 2)), 1),
+            ReusableMountCapacity::ProbeFailed
+        );
+    }
+
+    #[test]
+    fn reusable_mount_capacity_rejects_failed_probe() {
+        assert_eq!(
+            assess_reusable_mount_capacity(None, 0),
+            ReusableMountCapacity::ProbeFailed
+        );
+    }
+
+    #[test]
+    fn reusable_mount_capacity_rejects_zero_fragment_size() {
+        assert_eq!(
+            assess_reusable_mount_capacity(Some((u64::MAX, 0)), 0),
+            ReusableMountCapacity::ProbeFailed
+        );
     }
 }
 
@@ -327,7 +477,11 @@ impl TestSetup {
     /// `just create-test-filesystems`; FSKit BumpAllocator tests intentionally
     /// use a fresh mount because bump allocations are not reclaimed when
     /// per-test subdirectories are deleted.
-    async fn new(transport: Transport, backstore: BackstoreConfig) -> Result<Self, AgentFsError> {
+    async fn new(
+        transport: Transport,
+        backstore: BackstoreConfig,
+        minimum_reusable_fuse_capacity_bytes: Option<u64>,
+    ) -> Result<Self, AgentFsError> {
         // Use the same worktree-isolated FUSE path as the daemon code. Falling
         // back to a fresh FUSE mount prevents a stale global mount from another
         // worktree from satisfying the test.
@@ -337,7 +491,9 @@ impl TestSetup {
             _ => None,
         };
         if let Some(mount_path) = preexisting_path {
-            if let Some(mount_point) = try_preexisting_mount_at(&mount_path) {
+            let required_capacity =
+                minimum_reusable_fuse_capacity_bytes.filter(|_| transport == Transport::Fuse);
+            if let Some(mount_point) = try_preexisting_mount_at(&mount_path, required_capacity) {
                 let subdir = create_test_subdir(&mount_point)?;
                 return Ok(Self {
                     working_dir: subdir,
@@ -693,6 +849,7 @@ async fn run_fs_test(
     cmd: &str,
     skip_for_fskit: Option<&str>,
     skip_for_fuse: Option<&str>,
+    minimum_reusable_fuse_capacity_bytes: Option<u64>,
 ) {
     if !transport_available(transport) {
         let msg = format!(
@@ -730,21 +887,22 @@ async fn run_fs_test(
         );
         skip_void!(msg);
     }
-    let setup = match TestSetup::new(transport, backstore).await {
-        Ok(s) => s,
-        Err(e) => {
-            let msg = format!(
-                "{} for {} transport ({:?} backstore): setup failed: {}",
-                test_fn_name, transport, backstore, e
-            );
-            assert!(
-                !transport_is_mandatory(transport),
-                "{msg}\nA WinFSP mount/setup failure on Windows is a real bug, \
+    let setup =
+        match TestSetup::new(transport, backstore, minimum_reusable_fuse_capacity_bytes).await {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!(
+                    "{} for {} transport ({:?} backstore): setup failed: {}",
+                    test_fn_name, transport, backstore, e
+                );
+                assert!(
+                    !transport_is_mandatory(transport),
+                    "{msg}\nA WinFSP mount/setup failure on Windows is a real bug, \
                  not a skip."
-            );
-            skip_void!(&msg);
-        }
-    };
+                );
+                skip_void!(&msg);
+            }
+        };
     let result = setup.run_command(cmd, &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
     result.unwrap_or_else(|e| {
@@ -786,6 +944,7 @@ macro_rules! fs_test {
                     $cmd,
                     None,
                     None,
+                    None,
                 )
                 .await;
             }
@@ -804,6 +963,7 @@ macro_rules! fs_test {
                     stringify!($test_fn),
                     $cmd,
                     Some($reason),
+                    None,
                     None,
                 )
                 .await;
@@ -824,6 +984,27 @@ macro_rules! fs_test {
                     $cmd,
                     None,
                     Some($reason),
+                    None,
+                )
+                .await;
+            }
+        }
+    };
+    ($test_fn:ident, $cmd:expr, minimum_reusable_fuse_capacity_bytes = $required:expr) => {
+        emit_full_transport_cases! {
+            #[tokio::test]
+            async fn $test_fn(
+                #[case] transport: Transport,
+                #[case] backstore: BackstoreConfig,
+            ) {
+                run_fs_test(
+                    transport,
+                    backstore,
+                    stringify!($test_fn),
+                    $cmd,
+                    None,
+                    None,
+                    Some($required),
                 )
                 .await;
             }
@@ -855,7 +1036,7 @@ emit_full_transport_cases! {
 
         require_test_helper!(transport);
 
-        let setup = match TestSetup::new(transport, backstore).await {
+        let setup = match TestSetup::new(transport, backstore, None).await {
             Ok(s) => s,
             Err(e) => {
                 let msg = format!(
@@ -1047,7 +1228,11 @@ fs_test!(
     "open-creat-eacces-parent-ops"
 );
 fs_test!(test_open_fifo_nonblock_ops, "open-fifo-nonblock-ops");
-fs_test!(test_large_file_2gb_ops, "large-file-2gb-ops");
+fs_test!(
+    test_large_file_2gb_ops,
+    "large-file-2gb-ops",
+    minimum_reusable_fuse_capacity_bytes = LARGE_FILE_2GB_REQUIRED_CAPACITY_BYTES
+);
 fs_test!(
     test_utimensat_symlink_follow_ops,
     "utimensat-symlink-follow-ops"
