@@ -1,0 +1,518 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! End-to-end coverage for the Generalized Workflow Engine surface:
+//! `ah exec`, `ah design`, and the compiled workflow routers under
+//! `ah-lib/dist/workflows/`.
+//!
+//! A full run drives real agent sessions against a REST daemon and is not
+//! reproducible hermetically. What IS reproducible — and what every regression
+//! in this area has actually been — is the contract between the Rust engine and
+//! the TypeScript routers:
+//!
+//!   1. Each router picks the right loop script for its flags.
+//!   2. A multi-word goal survives as ONE argument through the directive line.
+//!   3. Flags the CLI forwards are flags the router accepts (an unknown option
+//!      is a hard commander error, not a warning).
+//!   4. Prompts come from `ah-lib/workflows/`, and an ah-lib overlay overrides
+//!      them — the property that makes prompts operator-tunable at all.
+//!
+//! These run `node` against the compiled `ah-lib/dist`, which `just test-rust`
+//! guarantees via its `build-loop-driver` prerequisite. When that build has not
+//! been run (a bare `cargo nextest`), the tests record a skip rather than
+//! failing on a missing artifact.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn ah_lib_dir() -> PathBuf {
+    repo_root().join("ah-lib")
+}
+
+fn workflow_script(name: &str) -> PathBuf {
+    ah_lib_dir().join("dist").join("workflows").join(format!("{name}.js"))
+}
+
+fn loop_script(relative: &str) -> PathBuf {
+    ah_lib_dir().join("dist").join("loops").join(relative)
+}
+
+/// Whether the compiled workflow scripts and a node interpreter are available.
+/// Records a CI skip and returns false when they are not.
+fn workflows_available(test_name: &str) -> bool {
+    if !workflow_script("spec").exists() {
+        ci_skip_tracker::record_skipped_test(
+            test_name,
+            "ah-lib/dist not built — run `just build-loop-driver`",
+        );
+        return false;
+    }
+    if Command::new("node").arg("--version").output().is_err() {
+        ci_skip_tracker::record_skipped_test(test_name, "no node interpreter on PATH");
+        return false;
+    }
+    true
+}
+
+/// Run a compiled script with `node` and return `(stdout, stderr, success)`.
+fn run_node(script: &Path, args: &[&str], env: &[(&str, &Path)]) -> (String, String, bool) {
+    let mut cmd = Command::new("node");
+    cmd.arg(script).args(args).current_dir(repo_root());
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    let out = cmd.output().expect("run node");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.success(),
+    )
+}
+
+fn run_workflow(name: &str, args: &[&str]) -> (String, String, bool) {
+    run_node(&workflow_script(name), args, &[])
+}
+
+/// The single `@run-script` directive a router emitted.
+fn directive(stdout: &str) -> String {
+    let lines: Vec<&str> = stdout.lines().filter(|l| l.starts_with("@run-script ")).collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly one @run-script directive, got:\n{stdout}"
+    );
+    lines[0].trim_start_matches("@run-script ").to_string()
+}
+
+fn ah_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ah"))
+}
+
+// ---------------------------------------------------------------------------
+// Router dispatch
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spec_router_dispatches_every_documented_action() {
+    if !workflows_available("spec_router_dispatches_every_documented_action") {
+        return;
+    }
+
+    // `Spec-Writing.md` §Subcommands: new (rigid), refine (agentic default),
+    // consolidate (smart), status.
+    for (args, expected) in [
+        (vec!["new", "goal"], "loops/rigid/spec-new.js"),
+        (vec!["refine"], "loops/agentic/spec-refine.js"),
+        (vec!["refine", "--loop=rigid"], "loops/rigid/spec-refine.js"),
+        (vec!["refine", "--loop=smart"], "loops/smart/spec-refine.js"),
+        (vec!["consolidate"], "loops/smart/spec-consolidate.js"),
+        (vec!["status"], "loops/subcommands/spec-status.js"),
+    ] {
+        let (stdout, stderr, ok) = run_workflow("spec", &args);
+        assert!(ok, "`spec {args:?}` failed: {stderr}");
+        assert!(
+            directive(&stdout).starts_with(&format!("ah-lib/dist/{expected}")),
+            "`spec {args:?}` routed to the wrong loop:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn spec_refine_subtools_take_precedence_over_the_loop_mode() {
+    if !workflows_available("spec_refine_subtools_take_precedence_over_the_loop_mode") {
+        return;
+    }
+
+    // The agentic supervisor drives review and apply as separate rigid tools;
+    // asking for either must not start a whole campaign.
+    let (stdout, _, ok) = run_workflow("spec", &["refine", "--review-only", "--bundles=agentfs"]);
+    assert!(ok);
+    assert!(directive(&stdout).contains("loops/subcommands/spec-review-only.js"));
+
+    let (stdout, _, ok) = run_workflow("spec", &["refine", "--apply-findings=f.org"]);
+    assert!(ok);
+    assert!(directive(&stdout).contains("loops/subcommands/spec-apply-findings.js"));
+}
+
+#[test]
+fn implement_router_dispatches_on_the_outer_loop_mode() {
+    if !workflows_available("implement_router_dispatches_on_the_outer_loop_mode") {
+        return;
+    }
+
+    // Axis A from `Adaptive-Execution-Loops.milestones.org`.
+    let (stdout, _, ok) = run_workflow("implement", &["--loop=rigid"]);
+    assert!(ok);
+    assert!(directive(&stdout).contains("loops/rigid/implement.js"));
+
+    let (stdout, _, ok) = run_workflow("implement", &["--loop=agentic"]);
+    assert!(ok);
+    assert!(directive(&stdout).contains("loops/agentic/implement.js"));
+
+    // rigid is the documented default.
+    let (stdout, _, ok) = run_workflow("implement", &[]);
+    assert!(ok);
+    assert!(directive(&stdout).contains("loops/rigid/implement.js"));
+
+    // An unimplemented mode must say so rather than point at a missing script.
+    let (_, stderr, ok) = run_workflow("implement", &["--loop=smart"]);
+    assert!(!ok, "smart must not claim success");
+    assert!(
+        stderr.contains("not available through the workflow engine"),
+        "smart should explain itself, got: {stderr}"
+    );
+
+    let (_, stderr, ok) = run_workflow("implement", &["--loop=nonsense"]);
+    assert!(!ok);
+    assert!(stderr.contains("Unknown loop mode"), "got: {stderr}");
+}
+
+#[test]
+fn design_router_defaults_to_the_manager_driven_campaign() {
+    if !workflows_available("design_router_defaults_to_the_manager_driven_campaign") {
+        return;
+    }
+
+    // The playbooks are explicit that the rigid loop is the weaker option, so
+    // the default must be agentic.
+    let (stdout, _, ok) = run_workflow("design", &["logo", "a mark"]);
+    assert!(ok);
+    assert!(directive(&stdout).contains("loops/agentic/design.js"));
+
+    let (stdout, _, ok) = run_workflow("design", &["logo", "--loop=rigid", "a mark"]);
+    assert!(ok);
+    assert!(directive(&stdout).contains("loops/rigid/design.js"));
+
+    let (_, stderr, ok) = run_workflow("design", &[]);
+    assert!(!ok, "a design with no target must not proceed");
+    assert!(stderr.contains("No design target"), "got: {stderr}");
+}
+
+// ---------------------------------------------------------------------------
+// The directive contract
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_multi_word_goal_survives_as_one_argument() {
+    if !workflows_available("a_multi_word_goal_survives_as_one_argument") {
+        return;
+    }
+
+    // Whitespace-splitting the directive line turned every goal into several
+    // arguments with stray quotes attached. The router must quote it and the
+    // engine must put it back together as one token.
+    let (stdout, _, ok) = run_workflow("spec", &["new", "Build a task app"]);
+    assert!(ok);
+    let line = directive(&stdout);
+    assert!(
+        line.contains(r#""Build a task app""#),
+        "the goal must be emitted as one quoted token, got: {line}"
+    );
+
+    // An embedded quote must round-trip rather than terminate the argument.
+    let (stdout, _, ok) = run_workflow("spec", &["new", r#"a "quoted" goal"#]);
+    assert!(ok);
+    assert!(
+        directive(&stdout).contains(r#""a \"quoted\" goal""#),
+        "embedded quotes must be escaped: {stdout}"
+    );
+}
+
+#[test]
+fn every_flag_the_cli_forwards_is_a_flag_the_router_accepts() {
+    if !workflows_available("every_flag_the_cli_forwards_is_a_flag_the_router_accepts") {
+        return;
+    }
+
+    // Commander rejects an unknown option outright, so a flag the Rust side
+    // forwards but the router never declared is a hard failure at run time.
+    // These are the exact sets `ImplementArgs`/`PlanNewArgs`/`ResearchArgs`
+    // build.
+    let (stdout, stderr, ok) = run_workflow(
+        "implement",
+        &[
+            "--file=plan.milestones.org",
+            "--milestones=M1-M3",
+            "--guidance=focus on the parser",
+            "--agent=codex",
+            "--model=opus",
+            "--working-copy=in-place",
+            "--milestone-strategy=auto",
+            "--pin-agent",
+            "--no-sandbox",
+            "--non-interactive",
+            "--mode=opaque",
+            "--max-retries=3",
+            "--timeout=7200000",
+            "--auto-answer=all",
+        ],
+    );
+    assert!(ok, "implement rejected a forwarded flag: {stderr}");
+    let line = directive(&stdout);
+    for expected in [
+        "--file=plan.milestones.org",
+        "--milestones=M1-M3",
+        "--model=opus",
+        "--pin-agent",
+        "--no-sandbox",
+        "--non-interactive",
+    ] {
+        assert!(
+            line.contains(expected),
+            "implement dropped {expected}: {line}"
+        );
+    }
+
+    let (stdout, stderr, ok) = run_workflow(
+        "plan",
+        &[
+            "--from-spec=specs/p",
+            "--from-features=specs/f",
+            "--output=p.org",
+            "--milestones=8",
+            "--parallel-tracks",
+            "--tracks=backend",
+            "--tracks=frontend",
+            "--review",
+            "--iterations=auto",
+            "--no-final-review",
+            "--dry-run",
+            "--related-spec=a.md",
+            "--related-spec=b.md",
+            "--directory=specs/Public",
+            "--force",
+            "--skip-gate",
+            "--no-stream",
+            "a goal",
+        ],
+    );
+    assert!(ok, "plan rejected a forwarded flag: {stderr}");
+    let line = directive(&stdout);
+    // Repeatable flags must keep every value, not just the last.
+    assert!(line.contains("--tracks=backend") && line.contains("--tracks=frontend"));
+    assert!(line.contains("--related-spec=a.md") && line.contains("--related-spec=b.md"));
+    // Negated flags collapse onto one commander key and used to vanish.
+    assert!(
+        line.contains("--no-final-review"),
+        "dropped --no-final-review: {line}"
+    );
+    assert!(line.contains("--no-stream"), "dropped --no-stream: {line}");
+    assert!(line.contains("--skip-gate"), "dropped --skip-gate: {line}");
+
+    let (stdout, stderr, ok) = run_workflow(
+        "research",
+        &[
+            "--output-dir=specs/f",
+            "--project-name=demo",
+            "--include=chatgpt",
+            "--include=gemini",
+            "--iterations=3",
+            "--no-auto-halt",
+            "--no-stream",
+            "--json",
+            "--verbose",
+            "a description",
+        ],
+    );
+    assert!(ok, "research rejected a forwarded flag: {stderr}");
+    let line = directive(&stdout);
+    assert!(line.contains("--include=chatgpt") && line.contains("--include=gemini"));
+    assert!(
+        line.contains("--no-auto-halt"),
+        "dropped --no-auto-halt: {line}"
+    );
+    assert!(line.contains("--no-stream"), "dropped --no-stream: {line}");
+}
+
+// ---------------------------------------------------------------------------
+// Prompts live in ah-lib
+// ---------------------------------------------------------------------------
+
+#[test]
+fn design_prompts_are_rendered_from_ah_lib_templates() {
+    if !workflows_available("design_prompts_are_rendered_from_ah_lib_templates") {
+        return;
+    }
+
+    let (stdout, stderr, ok) = run_node(
+        &loop_script("rigid/design.js"),
+        &[
+            "--target=logo",
+            "--prompt=a mark",
+            "--styles=Minimalist",
+            "--dry-run",
+        ],
+        &[("AH_LIB_DIR", &ah_lib_dir())],
+    );
+    assert!(ok, "design dry-run failed: {stderr}");
+
+    // Text from `workflows/design/explore.md` and from the per-target fragment
+    // `workflows/design/targets/logo/guardrails.md` must both be present — the
+    // shared structure and the target-specific content are separate files.
+    assert!(
+        stdout.contains("@dry-run-prompt"),
+        "no prompt block: {stdout}"
+    );
+    assert!(
+        stdout.contains("Your assigned direction: Minimalist"),
+        "explore.md was not rendered: {stdout}"
+    );
+    assert!(
+        stdout.contains("legible at 16px"),
+        "the logo guardrails fragment was not included: {stdout}"
+    );
+    // No template variable may reach an agent unsubstituted.
+    assert!(
+        !stdout.contains("{{"),
+        "unsubstituted placeholder in: {stdout}"
+    );
+}
+
+#[test]
+fn an_ah_lib_overlay_overrides_a_workflow_prompt() {
+    if !workflows_available("an_ah_lib_overlay_overrides_a_workflow_prompt") {
+        return;
+    }
+
+    // The whole reason prompts live in ah-lib: `--ah-lib-overlay` must reach
+    // the loop scripts, not just the in-process consumers.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fragment_dir = tmp.path().join("workflows/design/targets/logo");
+    std::fs::create_dir_all(&fragment_dir).expect("mkdir");
+    std::fs::write(
+        fragment_dir.join("guardrails.md"),
+        "- OVERLAID GUARDRAIL: the mark must work as a 1-bit stencil.\n",
+    )
+    .expect("write overlay fragment");
+
+    let (stdout, stderr, ok) = run_node(
+        &loop_script("rigid/design.js"),
+        &[
+            "--target=logo",
+            "--prompt=a mark",
+            "--styles=Minimalist",
+            "--dry-run",
+        ],
+        &[
+            ("AH_LIB_DIR", &ah_lib_dir()),
+            ("AH_LIB_OVERLAY_DIR", tmp.path()),
+        ],
+    );
+    assert!(ok, "overlaid design dry-run failed: {stderr}");
+    assert!(
+        stdout.contains("OVERLAID GUARDRAIL"),
+        "the overlay fragment was ignored: {stdout}"
+    );
+    assert!(
+        !stdout.contains("legible at 16px"),
+        "the overlay must replace the built-in fragment, not append to it: {stdout}"
+    );
+    // Files absent from the overlay still resolve against the base tree.
+    assert!(
+        stdout.contains("Your assigned direction: Minimalist"),
+        "explore.md should still come from the base ah-lib: {stdout}"
+    );
+}
+
+#[test]
+fn the_agentic_refinement_driver_substitutes_every_campaign_variable() {
+    if !workflows_available("the_agentic_refinement_driver_substitutes_every_campaign_variable") {
+        return;
+    }
+
+    let (stdout, stderr, ok) = run_node(
+        &loop_script("agentic/spec-refine.js"),
+        &[
+            "--project-name=myproj",
+            "--output-dir=specs/myproj",
+            "--dry-run",
+        ],
+        &[("AH_LIB_DIR", &ah_lib_dir())],
+    );
+    assert!(ok, "agentic refine dry-run failed: {stderr}");
+
+    // The driver prompt is the canonical ah-lib playbook, pointed at this
+    // campaign's ledger.
+    assert!(stdout.contains("@dry-run-prompt"));
+    assert!(stdout.contains("myproj"), "campaign name missing: {stdout}");
+    assert!(
+        stdout.contains(".spec-refinement"),
+        "the ledger path must be the domain-specific one: {stdout}"
+    );
+    // `subagent-spec-refinement.md` uses the `${var}` spelling; none may leak.
+    assert!(
+        !stdout.contains("${"),
+        "unsubstituted driver variable in: {stdout}"
+    );
+}
+
+#[test]
+fn a_design_target_without_a_playbook_is_refused() {
+    if !workflows_available("a_design_target_without_a_playbook_is_refused") {
+        return;
+    }
+
+    // The Manager playbook is the spec for what a design campaign IS, so a
+    // target without one must fail rather than improvise.
+    let (_, stderr, ok) = run_node(
+        &loop_script("rigid/design.js"),
+        &["--target=poster", "--dry-run"],
+        &[("AH_LIB_DIR", &ah_lib_dir())],
+    );
+    assert!(!ok, "an unknown design target must not proceed");
+    assert!(
+        stderr.contains("agents/manager/design/poster.md"),
+        "the error should name the missing playbook: {stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CLI surface
+// ---------------------------------------------------------------------------
+
+#[test]
+fn design_help_documents_the_campaign_knobs() {
+    let out = Command::new(ah_bin())
+        .args(["design", "--help"])
+        .output()
+        .expect("run ah design --help");
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    for flag in [
+        "--loop",
+        "--agent",
+        "--manager",
+        "--styles",
+        "--concepts",
+        "--max-rounds",
+        "--score-threshold",
+        "--content-dir",
+        "--dry-run",
+    ] {
+        assert!(
+            help.contains(flag),
+            "ah design --help omits {flag}:\n{help}"
+        );
+    }
+}
+
+#[test]
+fn exec_names_the_build_step_when_a_workflow_is_missing() {
+    // A missing `ah-lib/dist` is the most common `ah exec` failure; the error
+    // must say how to fix it instead of reporting a bare spawn failure.
+    let out = Command::new(ah_bin())
+        .args(["exec", "no-such-workflow-xyz"])
+        .current_dir(repo_root())
+        .output()
+        .expect("run ah exec");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no-such-workflow-xyz") && stderr.contains("build-loop-driver"),
+        "unhelpful error: {stderr}"
+    );
+}
