@@ -62,8 +62,8 @@ export default defineConfig(
           allowDefaultProject: [
             '.commitlintrc.mjs',
             'eslint.config.mjs',
-            'packages/loop-driver/tests/*.ts',
-            'packages/loop-driver/vitest.config.ts',
+            'packages/*/tests/*.ts',
+            'packages/*/vitest.config.ts',
             'js-libs/*/tests/*.ts',
             'js-libs/*/vitest.config.ts',
             'js-libs/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',

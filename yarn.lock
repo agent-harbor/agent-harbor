@@ -246,6 +246,7 @@ __metadata:
     "@types/node": "npm:^24.10.1"
     commander: "npm:^13.1.0"
     typescript: "npm:5.9.3"
+    vitest: "npm:^3.1.4"
     zod: "npm:^4.1.13"
   languageName: unknown
   linkType: soft

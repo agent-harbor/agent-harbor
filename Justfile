@@ -4964,17 +4964,25 @@ test-vault-pki: identity-services-start
 # PATH dependency, no yarn shell wrapper.
 build-loop-driver:
     if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ] || [ ! -e node_modules/@agent-harbor/workflow-sdk ]; then yarn install --immutable; fi
-    cd packages/workflow-sdk && node ../../node_modules/typescript/bin/tsc
-    cd ah-lib && node ../node_modules/typescript/bin/tsc
-    cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc
-    cd js-libs/milestones-file && node ../../node_modules/typescript/bin/tsc
+    # Dependency order matters: each package resolves its imports through the
+    # `types`/`main` entries of the ones below it, which point into their
+    # `dist/`. Building `ah-lib` before `sdk`/`milestones-file` fails on a clean
+    # checkout with "Cannot find module '@agent-harbor/sdk'".
     cd js-libs/rest-client && node ../../node_modules/typescript/bin/tsc
     cd js-libs/sse-client && node ../../node_modules/typescript/bin/tsc
+    cd js-libs/milestones-file && node ../../node_modules/typescript/bin/tsc
+    cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc
+    cd packages/workflow-sdk && node ../../node_modules/typescript/bin/tsc
+    cd ah-lib && node ../node_modules/typescript/bin/tsc
     cd packages/loop-driver && node ../../node_modules/typescript/bin/tsc
 
 # Run loop driver tests
 test-loop-driver:
     yarn workspace @agent-harbor/loop-driver run test
+
+# Run the workflow SDK tests (arg parsing, prompt templates, refinement ledger)
+test-workflow-sdk:
+    yarn workspace @agent-harbor/workflow-sdk run test:run
 
 # Run loop driver CLI
 # Usage: just run-loop-driver --help

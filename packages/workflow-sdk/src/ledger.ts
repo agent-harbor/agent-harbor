@@ -1,0 +1,280 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Reader for the durable refinement ledger described in
+ * `specs/Public/Spec-Writing.md` §"The refinement ledger" — a milestone file in
+ * which each subsystem is a tracked unit and each round records the signals the
+ * normative convergence gate is evaluated against.
+ *
+ * This module is READ-ONLY on purpose. Ledger *writes* go through the
+ * TaskOrchestrationSDK's `appendMilestoneEntry`, which the server applies by
+ * parsing and re-emitting the file (see `Task-Orchestration-SDK.md`); a second
+ * writer here would be a second source of truth for the on-disk format.
+ */
+
+/** The three refinement domains that share this ledger machinery. */
+export type RefinementDomain = 'spec' | 'research' | 'plan';
+
+/** Directory (relative to the spec/features parent) holding the ledger. */
+export function ledgerDirForDomain(domain: RefinementDomain): string {
+  switch (domain) {
+    case 'spec':
+      return '.spec-refinement';
+    case 'research':
+      return '.feature-discovery';
+    case 'plan':
+      return '.plan-refinement';
+  }
+}
+
+/**
+ * Column vocabulary for a domain. The ledger fields are domain-agnostic; only
+ * the labels change so a completeness view reads in research vocabulary while
+ * the spec view keeps its soundness vocabulary.
+ */
+export function ledgerVocabulary(domain: RefinementDomain): {
+  newColumn: string;
+  sinceColumn: string;
+  verdictColumn: string;
+} {
+  switch (domain) {
+    case 'spec':
+      return {
+        newColumn: 'NewMustFix',
+        sinceColumn: 'RoundsSinceNewMustFix',
+        verdictColumn: 'Convergence',
+      };
+    case 'research':
+      return {
+        newColumn: 'FeaturesAdded',
+        sinceColumn: 'RoundsSinceNewFeature',
+        verdictColumn: 'Completeness',
+      };
+    case 'plan':
+      return {
+        newColumn: 'CoherenceGaps',
+        sinceColumn: 'RoundsSinceNewGap',
+        verdictColumn: 'Coherence',
+      };
+  }
+}
+
+/** One recorded refinement round. */
+export interface LedgerRound {
+  roundNumber: number;
+  reviewers: string[];
+  newMustFixCount: number;
+  contradictionsIntroduced: number;
+  frameChallengeOpenCount: number;
+  roundsSinceNewMustFix: number;
+  consolidationPasses: number;
+  convergenceVerdict: string;
+  checkpointCommit?: string;
+}
+
+/** One tracked subsystem (a milestone in the ledger file). */
+export interface LedgerSubsystem {
+  milestoneId: string;
+  bundleName: string;
+  status: string;
+  rounds: LedgerRound[];
+}
+
+export interface RefinementLedger {
+  subsystems: LedgerSubsystem[];
+}
+
+/** The four signals the normative convergence gate is evaluated against. */
+export interface ConvergenceSignals {
+  cleanIndependentReviewers: number;
+  contradictionsIntroduced: number;
+  frameChallengeOpenCount: number;
+  survivedReReviews: number;
+}
+
+function orgProperty(section: string, key: string): string | undefined {
+  const marker = `:${key}:`;
+  for (const line of section.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith(marker)) {
+      const value = trimmed.slice(marker.length).trim();
+      return value.length > 0 ? value : undefined;
+    }
+  }
+  return undefined;
+}
+
+function orgNumber(section: string, key: string): number {
+  const raw = orgProperty(section, key);
+  if (raw === undefined) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * Parse a refinement ledger.
+ *
+ * `** <id>: <bundle>` opens a subsystem; `**** Round <n>` opens a round inside
+ * it. Anything else is prose the gate does not depend on.
+ */
+export function parseRefinementLedger(content: string): RefinementLedger {
+  const subsystems: LedgerSubsystem[] = [];
+  let current: LedgerSubsystem | undefined;
+  let block: string[] = [];
+  let blockKind: 'subsystem' | 'round' | undefined;
+  let roundNumber = 0;
+
+  const flush = (): void => {
+    if (!blockKind || !current) {
+      block = [];
+      blockKind = undefined;
+      return;
+    }
+    const section = block.join('\n');
+    if (blockKind === 'subsystem') {
+      current.status = orgProperty(section, 'status') ?? 'planned';
+      current.bundleName = orgProperty(section, 'subsystem') ?? current.bundleName;
+    } else {
+      const reviewers = (orgProperty(section, 'reviewers') ?? '')
+        .split(',')
+        .map(entry => entry.trim())
+        .filter(entry => entry.length > 0 && entry !== 'none');
+      current.rounds.push({
+        roundNumber,
+        reviewers,
+        newMustFixCount: orgNumber(section, 'new_must_fix_count'),
+        contradictionsIntroduced: orgNumber(section, 'contradictions_introduced'),
+        frameChallengeOpenCount: orgNumber(section, 'frame_challenge_open_count'),
+        roundsSinceNewMustFix: orgNumber(section, 'rounds_since_new_must_fix'),
+        consolidationPasses: orgNumber(section, 'consolidation_passes'),
+        convergenceVerdict: orgProperty(section, 'convergence_verdict') ?? 'pending',
+        checkpointCommit: orgProperty(section, 'checkpoint_commit'),
+      });
+    }
+    block = [];
+    blockKind = undefined;
+  };
+
+  for (const line of content.split('\n')) {
+    const subsystemHeading = /^\*\*\s+([^:]+):\s*(.+?)\s*$/.exec(line);
+    const roundHeading = /^\*{4}\s+Round\s+(\d+)\s*$/.exec(line);
+
+    if (subsystemHeading) {
+      flush();
+      current = {
+        milestoneId: subsystemHeading[1].trim(),
+        bundleName: subsystemHeading[2].trim(),
+        status: 'planned',
+        rounds: [],
+      };
+      subsystems.push(current);
+      blockKind = 'subsystem';
+      continue;
+    }
+    if (roundHeading) {
+      flush();
+      roundNumber = Number.parseInt(roundHeading[1], 10);
+      blockKind = 'round';
+      continue;
+    }
+    if (blockKind) block.push(line);
+  }
+  flush();
+
+  return { subsystems };
+}
+
+/**
+ * Derive the convergence signals for a subsystem from its round history.
+ *
+ * A round that surfaced new must-fix findings resets both reviewer-cleanliness
+ * and the survived-re-review streak to zero: "the reviewer had less to say" is
+ * not progress, a clean round is.
+ */
+export function convergenceSignals(subsystem: LedgerSubsystem): ConvergenceSignals | undefined {
+  const latest = subsystem.rounds.at(-1);
+  if (!latest) return undefined;
+
+  const clean = latest.newMustFixCount === 0;
+  let survived = 0;
+  if (clean) {
+    for (const round of [...subsystem.rounds].reverse()) {
+      if (round.newMustFixCount !== 0) break;
+      survived++;
+    }
+  }
+
+  return {
+    cleanIndependentReviewers: clean ? new Set(latest.reviewers).size : 0,
+    contradictionsIntroduced: latest.contradictionsIntroduced,
+    frameChallengeOpenCount: latest.frameChallengeOpenCount,
+    survivedReReviews: survived,
+  };
+}
+
+/**
+ * The normative convergence gate (`Spec-Writing.md` §"Convergence gate"):
+ * ≥2 independent reviewers found no new must-fix gap, the latest round
+ * introduced no contradictions, the frame-challenge lens is empty, and the
+ * subsystem has survived ≥2 independent re-reviews.
+ */
+export function subsystemHasConverged(subsystem: LedgerSubsystem): boolean {
+  const signals = convergenceSignals(subsystem);
+  if (!signals) return false;
+  return (
+    signals.cleanIndependentReviewers >= 2 &&
+    signals.contradictionsIntroduced === 0 &&
+    signals.frameChallengeOpenCount === 0 &&
+    signals.survivedReReviews >= 2
+  );
+}
+
+/** A ledger is converged when it has subsystems and every one of them has. */
+export function ledgerFullyConverged(ledger: RefinementLedger): boolean {
+  return ledger.subsystems.length > 0 && ledger.subsystems.every(subsystemHasConverged);
+}
+
+/** Subsystems still needing work, in ledger order. */
+export function pendingSubsystems(ledger: RefinementLedger): LedgerSubsystem[] {
+  return ledger.subsystems.filter(subsystem => !subsystemHasConverged(subsystem));
+}
+
+/** Render the `ah spec status` dashboard for a parsed ledger. */
+export function renderLedgerStatus(
+  ledgerPath: string,
+  ledger: RefinementLedger,
+  domain: RefinementDomain,
+): string {
+  const { newColumn, sinceColumn, verdictColumn } = ledgerVocabulary(domain);
+  const lines = [
+    `Refinement ledger: ${ledgerPath}`,
+    [
+      'ID'.padEnd(8),
+      'Status'.padEnd(12),
+      'Subsystem'.padEnd(20),
+      newColumn.padEnd(14),
+      'Contradictions'.padEnd(18),
+      sinceColumn.padEnd(24),
+      verdictColumn,
+    ].join(' '),
+    '-'.repeat(115),
+  ];
+
+  for (const subsystem of ledger.subsystems) {
+    const latest = subsystem.rounds.at(-1);
+    lines.push(
+      [
+        subsystem.milestoneId.padEnd(8),
+        subsystem.status.padEnd(12),
+        subsystem.bundleName.padEnd(20),
+        String(latest?.newMustFixCount ?? 0).padEnd(14),
+        String(latest?.contradictionsIntroduced ?? 0).padEnd(18),
+        String(latest?.roundsSinceNewMustFix ?? 0).padEnd(24),
+        subsystemHasConverged(subsystem) ? 'converged' : (latest?.convergenceVerdict ?? 'pending'),
+      ].join(' '),
+    );
+  }
+
+  return lines.join('\n');
+}
