@@ -143,7 +143,8 @@ async fn remote_streamlocal_forward_roundtrip() {
         ssh_config: SshConfig::for_testing(),
         daemon_binary: daemon,
         fs_shim_binary: None,
-        idle_timeout_secs: None,
+        // Bound cleanup after a panic/drop without constraining active sessions.
+        idle_timeout_secs: Some(30),
         mode: ServerMode::default(),
         workdir: None,
         provision_source: Default::default(),
@@ -197,7 +198,8 @@ async fn remote_session_lifecycle_teardown() {
         ssh_config: SshConfig::for_testing(),
         daemon_binary: daemon,
         fs_shim_binary: None,
-        idle_timeout_secs: None,
+        // Bound cleanup after a panic/drop without constraining active sessions.
+        idle_timeout_secs: Some(30),
         mode: ServerMode::default(),
         workdir: None,
         provision_source: Default::default(),

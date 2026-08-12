@@ -986,7 +986,8 @@ async fn run_cell(agent: AgentType, mode: RemoteMode) -> CellResult {
                 ssh_config: sshd.ssh_config(),
                 daemon_binary: require_daemon(),
                 fs_shim_binary: Some(shim.clone()),
-                idle_timeout_secs: None,
+                // Bound cleanup if a matrix cell aborts before explicit close.
+                idle_timeout_secs: Some(60),
                 // The production agent-env matrix exercises the AgentFS overlay
                 // backend (shim-injected command-exec); in-place is covered by
                 // the M9 loopback test.
@@ -3172,7 +3173,8 @@ async fn run_real_agent_cell_inner(
         ssh_config: sshd.ssh_config(),
         daemon_binary: require_daemon(),
         fs_shim_binary: None,
-        idle_timeout_secs: None,
+        // Bound cleanup if a matrix cell aborts before explicit close.
+        idle_timeout_secs: Some(60),
         mode: ServerMode::InPlace,
         workdir: Some(workdir.clone()),
         provision_source: Default::default(),
@@ -4416,7 +4418,8 @@ async fn remote_agent_matrix_acp_terminal_command_lands_on_real_remote_fs() {
         ssh_config: sshd.ssh_config(),
         daemon_binary: require_daemon(),
         fs_shim_binary: None,
-        idle_timeout_secs: None,
+        // Bound cleanup if a matrix cell aborts before explicit close.
+        idle_timeout_secs: Some(60),
         mode: ServerMode::InPlace,
         workdir: Some(workdir.clone()),
         provision_source: Default::default(),
@@ -4586,7 +4589,8 @@ async fn remote_agent_matrix_acp_fs_write_lands_on_real_remote_fs() {
         ssh_config: sshd.ssh_config(),
         daemon_binary: require_daemon(),
         fs_shim_binary: None,
-        idle_timeout_secs: None,
+        // Bound cleanup if a matrix cell aborts before explicit close.
+        idle_timeout_secs: Some(60),
         mode: ServerMode::InPlace,
         workdir: Some(workdir.clone()),
         provision_source: Default::default(),
@@ -5024,7 +5028,8 @@ async fn run_native_tui_cell_inner(expect_routing: bool) -> anyhow::Result<Nativ
         ssh_config: sshd.ssh_config(),
         daemon_binary: require_daemon(),
         fs_shim_binary: None,
-        idle_timeout_secs: None,
+        // Bound cleanup if a matrix cell aborts before explicit close.
+        idle_timeout_secs: Some(60),
         mode: ServerMode::InPlace,
         workdir: Some(workdir.clone()),
         provision_source: Default::default(),
@@ -5613,7 +5618,8 @@ async fn run_native_real_agent_cell_inner_mode(
         ssh_config: sshd.ssh_config(),
         daemon_binary: require_daemon(),
         fs_shim_binary: None,
-        idle_timeout_secs: None,
+        // Bound cleanup if a matrix cell aborts before explicit close.
+        idle_timeout_secs: Some(60),
         mode: ServerMode::InPlace,
         workdir: Some(workdir.clone()),
         provision_source: Default::default(),

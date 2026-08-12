@@ -68,7 +68,11 @@ pub struct LaunchOptions {
     pub fs_socket: String,
     /// Remote command-exec socket path the daemon should bind.
     pub command_exec_socket: String,
-    /// Optional idle timeout in seconds (forwarded to `--idle-timeout`).
+    /// Optional managed idle-timeout override in seconds.
+    ///
+    /// `None` resolves to [`crate::DEFAULT_MANAGED_IDLE_TIMEOUT_SECS`]. Every
+    /// managed launch validates the resolved value and forwards a finite
+    /// `--idle-timeout`; zero never disables cleanup through this API.
     pub idle_timeout_secs: Option<u64>,
     /// Remote path of the deployed FS interpose shared library, forwarded to the
     /// daemon's `--fs-shim-path` so command-exec children preload it and their
@@ -97,7 +101,7 @@ pub struct LaunchOptions {
 ///
 /// ```sh
 /// nohup <binary> <fs_socket> --command-exec-socket <cmd_socket> \
-///       [--idle-timeout N] > <ready_file> 2> <log_file> &
+///       --idle-timeout N > <ready_file> 2> <log_file> &
 /// echo $!
 /// ```
 ///
@@ -107,10 +111,14 @@ pub async fn launch_daemon(
     executor: &dyn RemoteExecutor,
     opts: &LaunchOptions,
 ) -> Result<LaunchedDaemon> {
+    // `LaunchOptions` is public for custom orchestrators, so enforce the same
+    // managed policy here before invoking the executor. `RemoteSession::open`
+    // validates earlier still, before it creates any SSH state.
+    let idle_timeout_secs = crate::resolve_managed_idle_timeout(opts.idle_timeout_secs)?;
     let ready_file = format!("{}/daemon.ready", opts.scratch_dir.trim_end_matches('/'));
     let log_file = format!("{}/daemon.log", opts.scratch_dir.trim_end_matches('/'));
 
-    let daemon_cmd = build_daemon_command(opts);
+    let daemon_cmd = build_daemon_command(opts, idle_timeout_secs);
 
     let launch = build_launch_command(&daemon_cmd, &ready_file, &log_file);
 
@@ -176,7 +184,7 @@ pub async fn launch_daemon(
 /// [`LaunchOptions`]. Factored out so the flag wiring — in particular the
 /// `--fs-shim-path` deployment flag (M8 Part 1, §4.6) — has lowest-layer test
 /// coverage without a live SSH connection.
-fn build_daemon_command(opts: &LaunchOptions) -> String {
+pub(super) fn build_daemon_command(opts: &LaunchOptions, idle_timeout_secs: u64) -> String {
     let mut daemon_cmd = format!(
         "{} {} --command-exec-socket {} --mode {}",
         shell_quote(&opts.remote_binary),
@@ -187,9 +195,7 @@ fn build_daemon_command(opts: &LaunchOptions) -> String {
     if let Some(ref workdir) = opts.workdir {
         daemon_cmd.push_str(&format!(" --workdir {}", shell_quote(workdir)));
     }
-    if let Some(secs) = opts.idle_timeout_secs {
-        daemon_cmd.push_str(&format!(" --idle-timeout {}", secs));
-    }
+    daemon_cmd.push_str(&format!(" --idle-timeout {idle_timeout_secs}"));
     // Wire the deployed FS interpose shim so the command-exec service injects it
     // into every remote child (loopback FS interpose, §4.6). Without this the
     // daemon runs command-exec children with no FS interpose and they would NOT
@@ -233,6 +239,8 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::TestLog;
+    use ah_remote_exec::mock::MockRemoteExecutor;
 
     /// @tag ah-remote-session ssh-remote-sessions m1 launch
     /// @spec specs/Public/SSH-Remote-Sessions.md
@@ -270,7 +278,7 @@ mod tests {
             scratch_dir: "/scratch".into(),
             fs_socket: "/scratch/fs.sock".into(),
             command_exec_socket: "/scratch/command-exec.sock".into(),
-            idle_timeout_secs: None,
+            idle_timeout_secs: Some(crate::DEFAULT_MANAGED_IDLE_TIMEOUT_SECS),
             fs_shim_path: shim.map(|s| s.to_string()),
             mode: "agentfs".into(),
             workdir: None,
@@ -287,7 +295,10 @@ mod tests {
     /// @spec specs/Public/SSH-Remote-Sessions.md
     #[test]
     fn daemon_command_includes_fs_shim_path_when_set() {
-        let cmd = build_daemon_command(&opts_with_shim(Some("/scratch/agentfs-interpose-shim")));
+        let cmd = build_daemon_command(
+            &opts_with_shim(Some("/scratch/agentfs-interpose-shim")),
+            crate::DEFAULT_MANAGED_IDLE_TIMEOUT_SECS,
+        );
         assert!(
             cmd.contains("--fs-shim-path '/scratch/agentfs-interpose-shim'"),
             "daemon command must wire the deployed shim via --fs-shim-path; got: {cmd}"
@@ -304,7 +315,10 @@ mod tests {
     /// @spec specs/Public/SSH-Remote-Sessions.md
     #[test]
     fn daemon_command_omits_fs_shim_path_when_unset() {
-        let cmd = build_daemon_command(&opts_with_shim(None));
+        let cmd = build_daemon_command(
+            &opts_with_shim(None),
+            crate::DEFAULT_MANAGED_IDLE_TIMEOUT_SECS,
+        );
         assert!(
             !cmd.contains("--fs-shim-path"),
             "no shim path → no --fs-shim-path flag; got: {cmd}"
@@ -322,13 +336,16 @@ mod tests {
             command_exec_nonce: Some("nonce-abc123".into()),
             ..opts_with_shim(None)
         };
-        let cmd = build_daemon_command(&opts);
+        let cmd = build_daemon_command(&opts, crate::DEFAULT_MANAGED_IDLE_TIMEOUT_SECS);
         assert!(
             cmd.contains("--command-exec-nonce 'nonce-abc123'"),
             "must wire --command-exec-nonce when set; got: {cmd}"
         );
 
-        let cmd_none = build_daemon_command(&opts_with_shim(None));
+        let cmd_none = build_daemon_command(
+            &opts_with_shim(None),
+            crate::DEFAULT_MANAGED_IDLE_TIMEOUT_SECS,
+        );
         assert!(
             !cmd_none.contains("--command-exec-nonce"),
             "no nonce → no --command-exec-nonce flag; got: {cmd_none}"
@@ -348,7 +365,7 @@ mod tests {
             fs_shim_path: None,
             ..opts_with_shim(None)
         };
-        let cmd = build_daemon_command(&opts);
+        let cmd = build_daemon_command(&opts, crate::DEFAULT_MANAGED_IDLE_TIMEOUT_SECS);
         assert!(
             cmd.contains("--mode 'in-place'"),
             "must wire --mode in-place; got: {cmd}"
@@ -389,6 +406,37 @@ mod tests {
         assert!(
             launch.contains("& echo $!"),
             "each launch branch must print the background daemon PID; got: {launch}"
+        );
+    }
+
+    /// The lower-level launch API must reject invalid managed lifecycle policy
+    /// before executing even the initial detached-launch command.
+    ///
+    /// @tag ah-remote-session ssh-remote-sessions lifecycle idle-timeout
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[tokio::test]
+    async fn invalid_launch_timeout_is_rejected_before_remote_execution() {
+        let mut log = TestLog::new("invalid_launch_timeout_is_rejected_before_remote_execution");
+        let executor = MockRemoteExecutor::new("example.invalid", "test-user");
+        let opts = LaunchOptions {
+            idle_timeout_secs: Some(0),
+            ..opts_with_shim(None)
+        };
+
+        let error = launch_daemon(&executor, &opts)
+            .await
+            .expect_err("zero must not disable cleanup for a managed launch");
+        let commands = executor.recorded_commands();
+        log.record(format!("launch error: {error}"));
+        log.record(format!("recorded remote commands: {commands:?}"));
+
+        assert!(
+            matches!(error, ah_remote_exec::RemoteExecError::InvalidConfig { .. }),
+            "invalid timeout must return InvalidConfig: {error}"
+        );
+        assert!(
+            commands.is_empty(),
+            "invalid timeout must be rejected before remote execution: {commands:?}"
         );
     }
 }

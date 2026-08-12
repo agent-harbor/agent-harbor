@@ -110,7 +110,8 @@ async fn ah_ssh_inplace_agent_edits_real_remote_fs() {
         ssh_config: sshd.ssh_config(),
         daemon_binary: daemon,
         fs_shim_binary: None,
-        idle_timeout_secs: None,
+        // Bound cleanup after a panic/drop without constraining active sessions.
+        idle_timeout_secs: Some(30),
         mode: ServerMode::default(), // in-place (the spec default)
         workdir: Some(workdir.clone()),
         provision_source: Default::default(),

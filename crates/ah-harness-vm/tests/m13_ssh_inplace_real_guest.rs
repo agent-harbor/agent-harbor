@@ -311,7 +311,8 @@ timeline:
             ssh_config,
             daemon_binary: daemon.clone(),
             fs_shim_binary: None, // in-place ignores it
-            idle_timeout_secs: None,
+            // VM startup is slower, but failed tests must still self-clean.
+            idle_timeout_secs: Some(120),
             mode: ServerMode::InPlace,
             workdir: Some(workdir.clone()),
             provision_source: Default::default(), // Auto → SCP upload

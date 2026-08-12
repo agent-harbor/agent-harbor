@@ -105,7 +105,8 @@ async fn remote_fs_perf_budget() {
         ssh_config: sshd.ssh_config(),
         daemon_binary: daemon,
         fs_shim_binary: None,
-        idle_timeout_secs: None,
+        // Bound cleanup after a panic/drop without constraining active sessions.
+        idle_timeout_secs: Some(30),
         mode: ServerMode::Agentfs,
         workdir: None,
         provision_source: Default::default(),

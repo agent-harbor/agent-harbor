@@ -1,24 +1,69 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! M7 resilience: killing the local task leaves no remote daemon, child, socket,
-//! or scratch dir (SSH-Remote-Sessions §9). Runs over real `ssh localhost` via
-//! the `ah_remote_exec::test_support::LocalSshd` fixture.
+//! M7 resilience: dropping an unclosed managed session leaves no remote daemon,
+//! child, socket, or scratch dir after its finite idle timeout
+//! (SSH-Remote-Sessions §9). This does not cover the intentionally detached
+//! `ah task --remote` transport, whose local agent-exit supervision remains
+//! pending. Runs over real `ssh localhost` via the
+//! `ah_remote_exec::test_support::LocalSshd` fixture.
 //!
 //! @tag ah-remote-session ssh-remote-sessions m7 loopback layer2
 //! @spec specs/Public/SSH-Remote-Sessions.md
 
 #![cfg(unix)]
 
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentfs_client::{AgentFsClient, ClientConfig};
+use ah_domain_types::OperatingSystem;
 use ah_recorder::command_exec::{SpawnAck, SpawnRequest};
 use ah_remote_exec::test_support::LocalSshd;
-use ah_remote_exec::{RemoteExecutor, SshRemoteExecutor};
+use ah_remote_exec::{RemoteExecError, RemoteExecutor, RemoteHost, SshConfig, SshRemoteExecutor};
 use ah_remote_session::{RemoteSession, RemoteSessionConfig, ServerMode};
 use tokio::net::UnixStream;
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(test_name: &str) -> Self {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("test clock before epoch")
+            .as_nanos();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-remote-session");
+        fs::create_dir_all(&dir).expect("create remote-session test log directory");
+        let path = dir.join(format!("{test_name}-{}-{unique}.log", std::process::id()));
+        let file = File::create(&path).expect("create unique remote-session test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl std::fmt::Display) {
+        writeln!(self.file, "{message}").expect("write remote-session test log");
+        self.file.flush().expect("flush remote-session test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "remote-session test log: {} ({} bytes)",
+                self.path.display(),
+                size
+            );
+        }
+    }
+}
 
 /// Keep ControlMaster / forward sockets under the AF_UNIX path cap (mirrors the
 /// M1 loopback suite).
@@ -90,6 +135,61 @@ async fn drop_control_master(control_path: &std::path::Path, conn: &str) {
         .await;
 }
 
+/// Invalid managed lifecycle policies are rejected before SSH key validation,
+/// ControlMaster construction, scratch creation, deployment, or daemon launch.
+///
+/// @tag ah-remote-session ssh-remote-sessions m7 lifecycle idle-timeout
+/// @spec specs/Public/SSH-Remote-Sessions.md
+#[tokio::test]
+async fn invalid_managed_idle_timeout_is_rejected_before_remote_side_effects() {
+    let mut log =
+        TestLog::new("invalid_managed_idle_timeout_is_rejected_before_remote_side_effects");
+    let missing_key = PathBuf::from(format!(
+        "/tmp/ah-remote-session-missing-key-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("test clock before epoch")
+            .as_nanos()
+    ));
+    let host = RemoteHost::with_key_file(
+        "127.0.0.1",
+        "invalid-timeout-test",
+        missing_key.clone(),
+        OperatingSystem::Linux,
+    )
+    .with_port(1);
+    let result = RemoteSession::open(RemoteSessionConfig {
+        host,
+        ssh_config: SshConfig::for_testing(),
+        daemon_binary: PathBuf::from("/missing/ah-remote-session-daemon"),
+        fs_shim_binary: None,
+        idle_timeout_secs: Some(0),
+        mode: ServerMode::InPlace,
+        workdir: None,
+        provision_source: Default::default(),
+        command_exec_nonce: None,
+    })
+    .await;
+
+    let error = match result {
+        Ok(mut session) => {
+            let _ = session.close().await;
+            panic!("zero timeout unexpectedly opened a managed remote session")
+        }
+        Err(error) => error,
+    };
+    log.record(format!("open rejected before SSH: {error}"));
+    assert!(
+        matches!(error, RemoteExecError::InvalidConfig { .. }),
+        "timeout validation must win over the deliberately invalid SSH key/host: {error}"
+    );
+    assert!(
+        !missing_key.exists(),
+        "validation must not create or modify the configured SSH key path"
+    );
+}
+
 /// A brief SSH interruption is recovered without aborting the session; an
 /// unrecoverable drop ends with a truthful error (SSH-Remote-Sessions §9, M7).
 ///
@@ -116,7 +216,8 @@ async fn remote_session_survives_transient_disconnect() {
         ssh_config: sshd.ssh_config(),
         daemon_binary: daemon,
         fs_shim_binary: None,
-        idle_timeout_secs: None,
+        // Bound cleanup after a panic/drop without constraining active sessions.
+        idle_timeout_secs: Some(30),
         mode: ServerMode::Agentfs,
         workdir: None,
         provision_source: Default::default(),
@@ -241,9 +342,11 @@ async fn remote_session_survives_transient_disconnect() {
 /// disconnect, then idle-times-out and removes its scratch dir recursively.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_session_no_orphans_after_kill() {
+    let mut log = TestLog::new("remote_session_no_orphans_after_kill");
     use_short_socket_tmpdir();
     let sshd = LocalSshd::start().expect("local sshd fixture");
     let daemon = require_daemon();
+    log.record(format!("daemon binary: {}", daemon.display()));
 
     // A short idle timeout so the daemon reaps itself promptly once the local
     // side goes away.
@@ -270,7 +373,22 @@ async fn remote_session_no_orphans_after_kill() {
 
     let daemon_pid = session.daemon_pid();
     let scratch = session.scratch_dir().to_string();
+    let deployed_binary = format!("{scratch}/ah-remote-session-daemon");
+    let remote_fs_socket = session.remote_fs_socket().display().to_string();
+    let remote_command_socket = session.remote_command_exec_socket().display().to_string();
+    let local_fs = session.local_fs_socket().to_path_buf();
     let local_cmd = session.local_command_exec_socket().to_path_buf();
+    let local_socket_dir = local_fs.parent().expect("local socket parent").to_path_buf();
+    let control_socket = session
+        .control_master_socket_path()
+        .await
+        .expect("managed session ControlMaster path");
+    log.record(format!(
+        "opened pid={daemon_pid} scratch={scratch} local_fs={} local_cmd={} control={}",
+        local_fs.display(),
+        local_cmd.display(),
+        control_socket.display()
+    ));
     // A unique, silent, long-running remote command so we can detect an orphan.
     let marker = 2_100_000u64 + u64::from(std::process::id() % 100_000);
     // `[s]leep` so the pgrep process's own command line (which contains the
@@ -296,8 +414,14 @@ async fn remote_session_no_orphans_after_kill() {
 
     // Wait until the command is actually running on the remote.
     let mut running = false;
-    for _ in 0..60 {
+    let running_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < running_deadline {
         let out = probe.exec(&pgrep, Duration::from_secs(10)).await.unwrap();
+        log.record(format!(
+            "child startup probe stdout={:?} stderr={:?}",
+            out.stdout_trimmed(),
+            out.stderr.trim()
+        ));
         if !out.stdout_trimmed().is_empty() {
             running = true;
             break;
@@ -309,16 +433,48 @@ async fn remote_session_no_orphans_after_kill() {
         "the remote command should be running before the kill"
     );
 
-    // Simulate the local task being killed: drop the forwarded command-exec
-    // connection without a graceful session close.
+    // Simulate an unclosed managed-session owner disappearing: drop the
+    // forwarded command-exec connection and then the session without calling
+    // close(). Drop
+    // synchronously removes local forwarding ownership; the mandatory finite
+    // daemon policy provides remote cleanup after the last connection closes.
     drop(stream);
+    drop(session);
+    log.record("dropped command stream and RemoteSession without close()".to_string());
 
-    // Nothing should remain: child reaped (disconnect-kill), daemon idle-timed-out
-    // and exited, scratch dir removed recursively.
+    let local_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < local_deadline
+        && (local_fs.exists()
+            || local_cmd.exists()
+            || local_socket_dir.exists()
+            || control_socket.exists())
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    log.record(format!(
+        "local cleanup fs={} cmd={} dir={} control={}",
+        local_fs.exists(),
+        local_cmd.exists(),
+        local_socket_dir.exists(),
+        control_socket.exists()
+    ));
+    assert!(
+        !local_fs.exists()
+            && !local_cmd.exists()
+            && !local_socket_dir.exists()
+            && !control_socket.exists(),
+        "dropping a managed session must tear down both forwards, their socket directory, \
+         and its ControlMaster"
+    );
+
+    // Nothing remote should remain: child reaped (disconnect-kill), daemon
+    // idle-timed-out, and the sockets/deployed binary/scratch removed recursively.
     let mut child_gone = false;
     let mut daemon_gone = false;
     let mut scratch_gone = false;
-    for _ in 0..40 {
+    let mut remote_artifacts_gone = false;
+    let cleanup_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < cleanup_deadline {
         let c = probe.exec(&pgrep, Duration::from_secs(10)).await.unwrap();
         let d = probe
             .exec(
@@ -334,19 +490,40 @@ async fn remote_session_no_orphans_after_kill() {
             )
             .await
             .unwrap();
+        let artifacts = probe
+            .exec(
+                &format!(
+                    "for path in '{scratch}' '{remote_fs_socket}' '{remote_command_socket}' \
+                     '{deployed_binary}'; do test ! -e \"$path\" || exit 1; done"
+                ),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
         child_gone = c.stdout_trimmed().is_empty();
         daemon_gone = d.stdout_trimmed() == "dead";
         scratch_gone = s.stdout_trimmed() == "no";
-        if child_gone && daemon_gone && scratch_gone {
+        remote_artifacts_gone = artifacts.exit_code == 0;
+        log.record(format!(
+            "cleanup probe child={:?} daemon={:?} scratch={:?} artifact_exit={} \
+             artifact_stderr={:?}",
+            c.stdout_trimmed(),
+            d.stdout_trimmed(),
+            s.stdout_trimmed(),
+            artifacts.exit_code,
+            artifacts.stderr.trim()
+        ));
+        if child_gone && daemon_gone && remote_artifacts_gone {
             break;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
     assert!(
-        child_gone && daemon_gone && scratch_gone,
+        child_gone && daemon_gone && scratch_gone && remote_artifacts_gone,
         "no orphans after local kill: child_gone={child_gone} (no orphaned remote command), \
          daemon_gone={daemon_gone} (daemon idle-timed-out), \
-         scratch_gone={scratch_gone} (scratch dir removed)"
+         scratch_gone={scratch_gone} (scratch dir removed), \
+         remote_artifacts_gone={remote_artifacts_gone} (sockets and deployed binary removed)"
     );
 }

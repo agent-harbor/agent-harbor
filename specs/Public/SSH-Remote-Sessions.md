@@ -332,9 +332,20 @@ AF_UNIX or loopback-TCP endpoint that OpenSSH-for-Windows can forward.
 - **Binary provenance.** The deployed daemon binary is checksum-verified after
   upload; a future enhancement signs it and pins the checksum in the local
   session record.
-- **Teardown.** On session end (or SSH disconnect) the daemon exits, removes its
-  socket and scratch dir, and reaps any remaining child processes. The local
-  side tears down forwards and the ControlMaster.
+- **Teardown.** `RemoteSession::close()` tears down the local forwards and
+  ControlMaster, sends `SIGTERM` to the daemon, and removes the per-session
+  scratch directory. Dropping an unclosed managed session synchronously tears
+  down its local SSH resources; because `Drop` cannot send the asynchronous
+  remote signal, the daemon's mandatory finite idle timeout is the cleanup
+  backstop. The daemon then reaps command children and recursively removes its
+  sockets, deployed binary, logs, and scratch directory.
+- **Managed timeout policy.** Omitting `RemoteSessionConfig::idle_timeout_secs`
+  resolves to 3600 seconds. Explicit managed values must be 1 through 604800
+  seconds (seven days); zero and larger values are rejected before SSH or remote
+  filesystem side effects. Active FS or command-exec connections pause the idle
+  clock, so the policy bounds abandoned sessions without limiting active ones.
+  Direct standalone `ah-remote-session-daemon` operators may omit
+  `--idle-timeout` or pass `0` only when an external supervisor owns teardown.
 
 ## 8. Performance
 
@@ -356,13 +367,24 @@ local AgentFS) is part of the hardening milestone.
 ## 9. Failure Modes and Lifecycle
 
 - **SSH drop mid-session:** the forwarded sockets close; in-flight FS ops fail
-  with `EIO`; the recorder surfaces a terminal error and the task ends with a
-  truthful non-zero status. A bounded auto-reconnect (reusing
-  `ah-remote-exec`'s retry/backoff) is a hardening deliverable.
+  with `EIO`. Transport loss does not signal the detached remote daemon to exit.
+  `RemoteSession::ensure_connected()` performs bounded reconnect using
+  `ah-remote-exec` retry/backoff while the daemon remains alive; if the session
+  is abandoned, closing the forwarded connections lets the mandatory managed
+  idle timeout expire and trigger daemon cleanup.
 - **Daemon crash on remote:** detected via channel EOF; same handling as SSH
-  drop; scratch dir cleanup runs on next connect.
+  drop. An external reaper may remove crash residue on the next connection; the
+  daemon cannot run its own teardown after an unhandled process crash.
 - **Orphaned remote children:** the daemon tracks spawned PIDs and kills them on
-  shutdown; a reaper sweeps the session scratch dir.
+  connection teardown and shutdown. Signal, explicit-close, and idle-timeout
+  shutdown paths sweep the complete session scratch directory.
+- **Detached `ah task --remote` local transport:** the task launcher currently
+  transfers the two `ssh -N -L` forwards and ControlMaster out of Rust ownership
+  so the multiplexer-hosted agent can outlive the command that created it. The
+  managed daemon timeout bounds remote resources, but cannot signal those local
+  SSH processes. Agent-exit supervision for this intentionally detached local
+  transport remains required; transport loss or remote idle cleanup must not be
+  documented as providing it.
 - **Stale deploy:** checksum mismatch triggers re-upload.
 
 ## 10. Testing Strategy

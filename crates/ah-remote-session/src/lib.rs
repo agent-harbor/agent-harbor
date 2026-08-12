@@ -42,6 +42,21 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+/// Default idle timeout for a daemon launched through [`RemoteSession`].
+///
+/// Managed sessions never launch an immortal daemon. Callers that omit
+/// [`RemoteSessionConfig::idle_timeout_secs`] receive this one-hour policy;
+/// standalone daemon operators may still explicitly opt out at the daemon CLI.
+pub const DEFAULT_MANAGED_IDLE_TIMEOUT_SECS: u64 = 60 * 60;
+
+/// Largest idle timeout accepted for a daemon launched through [`RemoteSession`].
+///
+/// Seven days is deliberately generous for intermittently active development
+/// sessions while still rejecting values that are operationally equivalent to
+/// disabling cleanup. A live connection pauses the idle clock, so this limit
+/// does not cap the duration of an active session.
+pub const MAX_MANAGED_IDLE_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// Configuration for opening a [`RemoteSession`].
 #[derive(Debug, Clone)]
 pub struct RemoteSessionConfig {
@@ -63,7 +78,13 @@ pub struct RemoteSessionConfig {
     /// need no FS interpose (SSH-Remote-Sessions §1.1). It is deployed only for
     /// `agentfs`/`sandbox` modes.
     pub fs_shim_binary: Option<PathBuf>,
-    /// Optional idle-timeout (seconds) passed to the remote daemon.
+    /// Idle timeout override in seconds for the managed remote daemon.
+    ///
+    /// `None` resolves to [`DEFAULT_MANAGED_IDLE_TIMEOUT_SECS`]. Explicit values
+    /// must be between 1 and [`MAX_MANAGED_IDLE_TIMEOUT_SECS`] inclusive; zero
+    /// is rejected rather than silently disabling cleanup. The lower-level
+    /// standalone daemon CLI retains its explicit no-timeout mode for operators
+    /// that supervise its complete lifecycle themselves.
     pub idle_timeout_secs: Option<u64>,
     /// Server backend mode (SSH-Remote-Sessions §1.1). The spec default is
     /// [`ServerMode::InPlace`]; construct with `ServerMode::default()` for it.
@@ -102,7 +123,9 @@ impl RemoteSessionConfig {
 /// available via [`RemoteSession::local_fs_socket`] /
 /// [`RemoteSession::local_command_exec_socket`]; a local client connects to
 /// those exactly as it would to a local daemon. Call [`RemoteSession::close`]
-/// (or drop the value) to tear everything down.
+/// for eager local and remote teardown. Dropping an unclosed value tears down
+/// local SSH resources synchronously and leaves bounded remote cleanup to the
+/// managed idle timeout.
 pub struct RemoteSession {
     executor: SshRemoteExecutor,
     host: RemoteHost,
@@ -117,18 +140,23 @@ pub struct RemoteSession {
     /// SHA-256 of the daemon binary deployed for this session — checksum-pinned
     /// provenance the caller can record/verify (M7).
     daemon_sha256: String,
+    idle_timeout_secs: u64,
     closed: bool,
 }
 
 impl RemoteSession {
     /// Open a remote session: connect, probe, deploy, launch, and forward.
     pub async fn open(config: RemoteSessionConfig) -> Result<Self> {
+        // Resolve and validate the managed cleanup policy before constructing an
+        // SSH executor or creating any local/remote side effects. In particular,
+        // `Some(0)` must never reach the daemon CLI, where zero means opt out.
+        let idle_timeout_secs = resolve_managed_idle_timeout(config.idle_timeout_secs)?;
         let RemoteSessionConfig {
             host,
             mut ssh_config,
             daemon_binary,
             fs_shim_binary,
-            idle_timeout_secs,
+            idle_timeout_secs: _,
             mode,
             workdir,
             provision_source,
@@ -253,7 +281,7 @@ impl RemoteSession {
             scratch_dir: scratch_dir.clone(),
             fs_socket: format!("{scratch_dir}/fs.sock"),
             command_exec_socket: format!("{scratch_dir}/command-exec.sock"),
-            idle_timeout_secs,
+            idle_timeout_secs: Some(idle_timeout_secs),
             fs_shim_path: remote_fs_shim,
             mode: mode_flag.to_string(),
             workdir: workdir.clone(),
@@ -314,6 +342,7 @@ impl RemoteSession {
             command_exec_forward: Some(command_exec_forward),
             local_socket_dir: Some(local_socket_dir),
             daemon_sha256,
+            idle_timeout_secs,
             closed: false,
         })
     }
@@ -614,20 +643,42 @@ impl RemoteSession {
 impl Drop for RemoteSession {
     fn drop(&mut self) {
         if !self.closed {
-            // Best-effort synchronous teardown of the forwards. The async
-            // remote-signal path cannot run from Drop; the forwards' own Drop
-            // kills the ssh processes, and the daemon's idle timeout (when set)
-            // or its SSH-disconnect handling reaps it. We log so a caller that
-            // forgot to `close()` sees it.
+            // Best-effort synchronous teardown of the local forwards and
+            // ControlMaster. Drop cannot run the async remote SIGTERM path, so
+            // the mandatory managed idle timeout is the remote cleanup backstop.
+            // Merely losing SSH does not send a lifecycle signal to the detached
+            // daemon; once forwarded connections close, its idle clock advances.
             warn!(
-                "RemoteSession dropped without close(); forwards torn down via Drop, \
-                 remote daemon will exit on idle timeout / SSH disconnect"
+                idle_timeout_secs = self.idle_timeout_secs,
+                "RemoteSession dropped without close(); local SSH resources are being torn \
+                 down and the remote daemon will self-clean after its bounded idle timeout"
             );
             self.fs_forward.take();
             self.command_exec_forward.take();
             self.local_socket_dir.take();
         }
     }
+}
+
+/// Resolve the managed-daemon cleanup policy without performing side effects.
+fn resolve_managed_idle_timeout(requested: Option<u64>) -> Result<u64> {
+    let seconds = requested.unwrap_or(DEFAULT_MANAGED_IDLE_TIMEOUT_SECS);
+    validate_managed_idle_timeout(seconds)
+}
+
+/// Validate an already-resolved managed timeout for lower-level launch callers.
+pub(crate) fn validate_managed_idle_timeout(seconds: u64) -> Result<u64> {
+    if !(1..=MAX_MANAGED_IDLE_TIMEOUT_SECS).contains(&seconds) {
+        return Err(ah_remote_exec::RemoteExecError::InvalidConfig {
+            message: format!(
+                "remote-session idle timeout must be between 1 and \
+                 {MAX_MANAGED_IDLE_TIMEOUT_SECS} seconds for managed sessions; got {seconds}. \
+                 Use the standalone ah-remote-session-daemon CLI only when an external \
+                 supervisor owns an explicit no-timeout lifecycle"
+            ),
+        });
+    }
+    Ok(seconds)
 }
 
 /// Minimal single-quote shell escaping for paths embedded in remote commands.
@@ -644,4 +695,105 @@ fn uuid_like() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or_default();
     format!("{}-{:x}", std::process::id(), nanos)
+}
+
+#[cfg(test)]
+mod test_log {
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub(crate) struct TestLog {
+        path: PathBuf,
+        file: File,
+    }
+
+    impl TestLog {
+        pub(crate) fn new(test_name: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("test clock before epoch")
+                .as_nanos();
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-remote-session");
+            fs::create_dir_all(&dir).expect("create remote-session test log directory");
+            let path = dir.join(format!("{test_name}-{}-{unique}.log", std::process::id()));
+            let file = File::create(&path).expect("create unique remote-session test log");
+            Self { path, file }
+        }
+
+        pub(crate) fn record(&mut self, message: impl std::fmt::Display) {
+            writeln!(self.file, "{message}").expect("write remote-session test log");
+            self.file.flush().expect("flush remote-session test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "remote-session test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_log::TestLog;
+
+    /// Managed sessions always resolve to a finite cleanup timeout, and invalid
+    /// opt-out/effectively-unbounded values are rejected by the pure policy
+    /// resolver that `RemoteSession::open` calls before constructing SSH state.
+    ///
+    /// @tag ah-remote-session ssh-remote-sessions lifecycle idle-timeout
+    /// @spec specs/Public/SSH-Remote-Sessions.md
+    #[test]
+    fn managed_idle_timeout_policy_is_finite_and_validated() {
+        let mut log = TestLog::new("managed_idle_timeout_policy_is_finite_and_validated");
+        let default = resolve_managed_idle_timeout(None).expect("default timeout must resolve");
+        log.record(format!("resolved default timeout: {default}"));
+        assert_eq!(default, DEFAULT_MANAGED_IDLE_TIMEOUT_SECS);
+        let command = launch::build_daemon_command(
+            &launch::LaunchOptions {
+                remote_binary: "/scratch/ah-remote-session-daemon".into(),
+                scratch_dir: "/scratch".into(),
+                fs_socket: "/scratch/fs.sock".into(),
+                command_exec_socket: "/scratch/command-exec.sock".into(),
+                idle_timeout_secs: None,
+                fs_shim_path: None,
+                mode: "in-place".into(),
+                workdir: Some("/workspace".into()),
+                command_exec_nonce: None,
+                ready_timeout: launch::DEFAULT_READY_TIMEOUT,
+            },
+            default,
+        );
+        log.record(format!("managed daemon command: {command}"));
+        assert!(
+            command.contains(&format!("--idle-timeout {default}")),
+            "managed launch must wire the resolved finite timeout: {command}"
+        );
+
+        let explicit = resolve_managed_idle_timeout(Some(2)).expect("short timeout is valid");
+        log.record(format!("resolved explicit timeout: {explicit}"));
+        assert_eq!(explicit, 2);
+
+        for invalid in [0, MAX_MANAGED_IDLE_TIMEOUT_SECS + 1, u64::MAX] {
+            let error = resolve_managed_idle_timeout(Some(invalid))
+                .expect_err("invalid managed timeout must be rejected");
+            log.record(format!("rejected {invalid}: {error}"));
+            assert!(
+                matches!(error, ah_remote_exec::RemoteExecError::InvalidConfig { .. }),
+                "invalid timeout must return InvalidConfig: {error}"
+            );
+        }
+    }
 }

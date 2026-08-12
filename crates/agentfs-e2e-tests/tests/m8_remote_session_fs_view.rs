@@ -192,7 +192,8 @@ async fn remote_session_child_shares_agent_fs_view() {
         ssh_config: sshd.ssh_config(),
         daemon_binary: require_daemon(),
         fs_shim_binary: Some(shim.clone()),
-        idle_timeout_secs: None,
+        // Bound cleanup if the E2E test aborts before explicit close.
+        idle_timeout_secs: Some(60),
         // This e2e asserts the AgentFS overlay FS view (the M2/M3/M8 path).
         mode: ServerMode::Agentfs,
         workdir: None,

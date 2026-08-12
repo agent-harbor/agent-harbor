@@ -107,8 +107,10 @@ pub struct RemoteSessionConfig {
     pub upper_dir: Option<PathBuf>,
     /// Optional working directory for the embedded AgentFS overlay.
     pub workdir: Option<PathBuf>,
-    /// Idle timeout: after this much time with no live FS connection the daemon
-    /// tears down. `None` disables the idle timeout.
+    /// Idle timeout: after this much time with no live FS or command-exec
+    /// connection the daemon tears down. `None` is the low-level standalone
+    /// opt-out and requires an external lifecycle supervisor; managed
+    /// `ah_remote_session::RemoteSession` launches always provide a finite value.
     pub idle_timeout: Option<Duration>,
     /// Absolute path of the FS interpose shared library on the *remote* host.
     /// Remote children spawned by the command-exec service preload this shim so
@@ -289,7 +291,7 @@ impl ChildRegistry {
 struct Shared {
     /// Set when teardown has been requested (signal or idle timeout).
     shutdown: AtomicBool,
-    /// Number of FS connections currently being served.
+    /// Number of FS or command-exec connections currently being served.
     #[cfg_attr(not(unix), allow(dead_code))]
     active_connections: AtomicU64,
     /// Monotonic timestamp (ms since process start) of the last connection

@@ -67,8 +67,9 @@ pub enum TaskWorkingCopyMode {
 /// Idle timeout (seconds) handed to the remote-session daemon for a
 /// `ah task --remote` run. After the locally-launched agent (which runs detached
 /// past this `ah task` invocation) disconnects, the daemon self-reaps once idle
-/// for this long. See `specs/Public/SSH-Remote-Sessions.md` §7/§9 (M7 owns
-/// supervised teardown on agent exit).
+/// for this long. See `specs/Public/SSH-Remote-Sessions.md` §7/§9. This bounds
+/// remote daemon/scratch lifetime; the intentionally detached local SSH
+/// forwarding processes require separate agent-exit supervision.
 const REMOTE_SESSION_IDLE_TIMEOUT_SECS: u64 = 3600;
 
 /// Owns a live [`ah_remote_session::RemoteSession`] for a detached `ah task
@@ -77,7 +78,8 @@ const REMOTE_SESSION_IDLE_TIMEOUT_SECS: u64 = 3600;
 /// The agent runs in a multiplexer pane that outlives this `ah task` process, so
 /// on drop we intentionally *detach* the session — its `ssh -N -L` forwards are
 /// kept alive (not killed) so the detached agent's interpose shims keep
-/// reaching the remote daemon. The daemon's idle-timeout reaps the remote side.
+/// reaching the remote daemon. The daemon's idle-timeout reaps the remote side;
+/// it does not itself signal the intentionally detached local SSH processes.
 /// Call [`DetachedRemoteSession::close`] to tear everything down eagerly instead
 /// (used on an error before launch).
 struct DetachedRemoteSession {
@@ -108,9 +110,10 @@ impl Drop for DetachedRemoteSession {
         if let Some(session) = self.session.take() {
             // Detach: keep the forwards alive for the detached agent. The
             // `ssh -N -L` children survive this process's exit (they are
-            // separate processes); the remote daemon's idle-timeout reaps the
-            // remote side. We `forget` rather than `drop` so `RemoteSession`'s
-            // own Drop (which tears the forwards down) does not run.
+            // separate processes); the remote daemon's idle-timeout reaps only
+            // the remote side. We `forget` rather than `drop` so
+            // `RemoteSession`'s own Drop (which tears the forwards down) does
+            // not run. Agent-exit supervision must own eventual local cleanup.
             std::mem::forget(session);
             tracing::debug!(
                 "Detached remote session; forwards left alive for the detached agent, \
@@ -1419,7 +1422,8 @@ impl TaskCreateArgs {
             // outlives this `ah task` invocation, so the session is intentionally
             // *detached* (its forwards kept alive) here and the remote daemon's
             // idle-timeout reaps the remote side after the agent disconnects.
-            // Supervised teardown on agent exit is the M7 hardening deliverable.
+            // The local forward processes are intentionally detached here and
+            // require separate agent-exit supervision.
             let remote_wiring = self.open_remote_session_and_env(&resolved_config.json).await?;
             if let Some((env_vars, _detached_session)) = remote_wiring {
                 launch_params = launch_params.environment_variables(env_vars);
@@ -2141,8 +2145,8 @@ impl TaskCreateArgs {
                 daemon_binary,
                 fs_shim_binary,
                 // Reap the remote daemon after the agent disconnects (the agent
-                // runs detached past this `ah task` invocation; M7 owns
-                // supervised teardown on agent exit).
+                // runs detached past this `ah task` invocation). This bounds the
+                // remote daemon; local forward supervision is a separate concern.
                 idle_timeout_secs: Some(REMOTE_SESSION_IDLE_TIMEOUT_SECS),
                 // Default in-place; `--agentfs`/`--sandbox` flip to the overlay.
                 mode: mode.server_mode,

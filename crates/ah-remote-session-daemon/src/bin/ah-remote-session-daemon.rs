@@ -93,8 +93,10 @@ struct Cli {
     #[arg(long)]
     upper_dir: Option<String>,
 
-    /// Idle timeout in seconds. After this many seconds with no live FS
-    /// connection the daemon tears down. Omit or set to 0 to disable.
+    /// Idle timeout in seconds. After this many seconds with no live connection
+    /// the daemon tears down. Omit or set to 0 only when an external supervisor
+    /// owns the complete standalone-daemon lifecycle. Managed `RemoteSession`
+    /// launches always pass a validated finite value.
     #[arg(long)]
     idle_timeout: Option<u64>,
 

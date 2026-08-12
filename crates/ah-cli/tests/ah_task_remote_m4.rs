@@ -100,7 +100,8 @@ async fn open_session(sshd: &LocalSshd, host: ah_remote_exec::RemoteHost) -> Rem
         ssh_config: sshd.ssh_config(),
         daemon_binary: require_daemon(),
         fs_shim_binary: None,
-        idle_timeout_secs: None,
+        // Bound cleanup if the integration test aborts before explicit close.
+        idle_timeout_secs: Some(30),
         mode: ServerMode::InPlace,
         workdir: None,
         provision_source: Default::default(),
